@@ -660,9 +660,11 @@ pub const DFlash2Model = struct {
                 @memcpy(self.ctx_k[li][slot * kvd ..][0..kvd], self.ing_k[0..kvd]);
                 @memcpy(self.ctx_v[li][slot * kvd ..][0..kvd], self.ing_v[0..kvd]);
             }
+            // Per position, so an error on a later one leaves the ring and
+            // the counter in agreement.
+            self.ctx_count = abs_pos + 1;
+            self.kv_seq_len = self.ctx_count;
         }
-        self.ctx_count = start + n_pos;
-        self.kv_seq_len = self.ctx_count;
     }
 
     /// Draft one block: `gamma` proposal tokens following `anchor`.
@@ -1247,3 +1249,17 @@ test "dflash2 init frees everything when an allocation fails" {
     t.initWeights();
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitDFlash2, .{ &t.mock, &t.cpu_be });
 }
+
+test "dflash2 ingestContext keeps the positions written before KVCacheFull" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    const small_ctx: u32 = 3;
+    try t.load(small_ctx);
+    defer t.deinit();
+    const feat = TestDFlash2.features(5);
+    try std.testing.expectError(error.KVCacheFull, t.m.ingestContext(&feat, 0, 5));
+    try std.testing.expectEqual(@as(usize, small_ctx), t.m.contextLen());
+    try std.testing.expectEqual(@as(usize, small_ctx), t.m.kv_seq_len);
+}
+
