@@ -126,12 +126,15 @@ const WGPUInstanceDescriptor = extern struct {
     required_limits: ?*anyopaque = null,
 };
 
+/// webgpu.h `WGPURequestAdapterOptions`. wgpu reads every field, so a
+/// missing trailing field makes it read past the struct.
 const WGPURequestAdapterOptions = extern struct {
     next_in_chain: ?*anyopaque = null,
     feature_level: u32 = 0,
     power_preference: u32 = 0,
     force_fallback_adapter: u32 = 0,
     backend_type: u32 = 0,
+    compatible_surface: ?*anyopaque = null,
 };
 
 const WGPURequestAdapterCallbackInfo = extern struct {
@@ -2413,4 +2416,9 @@ test "fuzz: all webgpu functions" {
             }
         }
     }.f, .{});
+}
+
+test "WGPURequestAdapterOptions has the webgpu.h size" {
+    // nextInChain, four u32 enums/bools, compatibleSurface.
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(usize) + 4 * @sizeOf(u32)), @sizeOf(WGPURequestAdapterOptions));
 }
