@@ -1923,6 +1923,11 @@ pub const Ds4Model = struct {
             // Skipped entirely when the experts are already device-resident
             // (prefaultLocalExperts), the host pages were DONTNEED'd, so a
             // WILLNEED here would re-read the working set from disk per token.
+            // Deliberate exception to the no-syscall decode rule: the routed
+            // experts (most of the model) are demand-paged from the mmap, and
+            // without this hint each token stalls on synchronous page faults
+            // for the experts it picked. madvise is advisory, so its failure
+            // loses no data (prefetchRange).
             if (!self.experts_resident and (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux)) {
                 if (self.expert_cache) |ec| {
                     // Record activations for profiling
@@ -2034,6 +2039,9 @@ pub const Ds4Model = struct {
                         } else if (self.expert_cache != null) {
                             // SSD streaming: pread expert data into heap pool buffer.
                             // Heap buffers are Metal-safe (no mmap page fault risk).
+                            // Deliberate exception to the no-syscall decode rule, only
+                            // with an expert cache: experts that do not fit in RAM are
+                            // read from the model file per token (preadExpert).
                             const gate_data = self.preadExpert(ge.data_ptr + eid * gs, gs, @intCast(n_scratch * 3));
                             const up_data = self.preadExpert(ue.data_ptr + eid * us, us, @intCast(n_scratch * 3 + 1));
                             // MLX mxfp4 mode: override dtype for correct GEMV kernel
@@ -3665,10 +3673,17 @@ pub const Ds4Model = struct {
     }
 
     /// Read expert weight data via pread into a pool buffer slot (GGUF only).
+    /// The per-token pread is a deliberate exception to the no-syscall decode
+    /// rule: on SSD-streamed models it beats faulting the mmap. It loses no
+    /// data on failure: a short or failed read, or an expert larger than a
+    /// slot, returns the mmap pointer to the same bytes.
     fn preadExpert(self: *Ds4Model, data_ptr: [*]const u8, size: usize, slot: u32) [*]const u8 {
         if (self.gguf_fd < 0 or self.expert_pool.len == 0 or self.gguf_mmap_base == null)
             return data_ptr;
         if (slot >= self.expert_pool_slots) return data_ptr;
+        // A truncated copy would hand the GEMV a pool pointer whose tail is
+        // another expert's stale bytes.
+        if (size > self.expert_pool_slot_size) return data_ptr;
 
         // Compute file offset from mmap pointer
         const mmap_base = self.gguf_mmap_base.?;
@@ -3676,20 +3691,19 @@ pub const Ds4Model = struct {
         const pool_ptr = self.expert_pool.ptr + @as(usize, slot) * self.expert_pool_slot_size;
 
         // pread: read directly from file into heap buffer
-        const actual_size = @min(size, self.expert_pool_slot_size);
         var total_read: usize = 0;
-        while (total_read < actual_size) {
+        while (total_read < size) {
             const n = std.posix.system.pread(
                 self.gguf_fd,
                 pool_ptr + total_read,
-                actual_size - total_read,
+                size - total_read,
                 @intCast(offset + total_read),
             );
             if (n <= 0) break;
             total_read += @intCast(n);
         }
 
-        if (total_read == actual_size) return pool_ptr;
+        if (total_read == size) return pool_ptr;
         return data_ptr; // fallback to mmap if pread failed
     }
 
@@ -4029,6 +4043,9 @@ fn cpuGemvQ8_0(w_ptr: [*]const u8, x: []const f32, y: []f32, n_in: usize) void {
 
 /// Hint the OS to start paging in a memory range from the mmap'd model file.
 /// Non-blocking, the kernel reads pages in the background while we continue.
+/// Called per token on the decode path: a deliberate exception to the
+/// no-syscall rule for SSD-streamed experts. Advisory only, so a failed
+/// madvise loses nothing and is ignored.
 fn prefetchRange(ptr: [*]const u8, len: usize) void {
     const page_size: usize = std.heap.page_size_min;
     const addr = @intFromPtr(ptr);
@@ -4534,4 +4551,29 @@ test "Ds4 forwardTree rejects a tree past the prefill chunk or the context" {
     try std.testing.expectError(error.BufferTooLarge, m.forwardTree(ids[0..too_many], ids[0..too_many], &masks, @intCast(too_many)));
     m.kv_seq_len = m.max_seq_len - 1;
     try std.testing.expectError(error.KVCacheFull, m.forwardTree(ids[0..2], ids[0..2], &masks, 2));
+}
+
+test "Ds4 preadExpert reads into the pool only when the whole expert fits" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The mmap and the file hold the same bytes, as in SSD streaming.
+    const image = "0123456789abcdef";
+    try tmp.dir.writeFile(io, .{ .sub_path = "experts", .data = image });
+    const file = try tmp.dir.openFile(io, "experts", .{});
+    defer file.close(io);
+
+    var pool: [8]u8 = @splat(0);
+    var m: Ds4Model = undefined;
+    m.gguf_fd = file.handle;
+    m.gguf_mmap_base = image.ptr;
+    m.expert_pool = &pool;
+    m.expert_pool_slots = 1;
+    m.expert_pool_slot_size = pool.len;
+
+    const fits = m.preadExpert(image.ptr + 4, 4, 0);
+    try std.testing.expectEqual(@as([*]const u8, &pool), fits);
+    try std.testing.expectEqualStrings("4567", pool[0..4]);
+    // Larger than a slot: the mmap bytes, never a truncated pool copy.
+    try std.testing.expectEqual(@as([*]const u8, image.ptr), m.preadExpert(image.ptr, image.len, 0));
 }
