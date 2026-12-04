@@ -526,24 +526,17 @@ pub const Qwen4ExpModel = struct {
         }
         self.n_qsa = n_qsa;
 
-        self.conv_states = try allocator.alloc([]f32, nl);
-        self.ssm_states = try allocator.alloc([]f32, nl);
-        self.dn_ssm_a = try allocator.alloc([]f32, nl);
-        self.dn_dt_bias = try allocator.alloc([]f32, nl);
-        self.dn_conv_w = try allocator.alloc([]f32, nl);
-        self.dn_ssm_norm_w = try allocator.alloc([]f32, nl);
-        @memset(self.conv_states, &.{});
-        @memset(self.ssm_states, &.{});
-        @memset(self.dn_ssm_a, &.{});
-        @memset(self.dn_dt_bias, &.{});
-        @memset(self.dn_conv_w, &.{});
-        @memset(self.dn_ssm_norm_w, &.{});
-
+        // Empty each outer slice right after its alloc: a later failure runs
+        // init's errdefer deinit, which frees every entry.
+        inline for (.{ &self.conv_states, &self.ssm_states, &self.dn_ssm_a, &self.dn_dt_bias, &self.dn_conv_w, &self.dn_ssm_norm_w }) |field| {
+            field.* = try allocator.alloc([]f32, nl);
+            @memset(field.*, &.{});
+        }
         self.qsa_k = try allocator.alloc([]u8, n_qsa);
-        self.qsa_v = try allocator.alloc([]u8, n_qsa);
-        self.qsa_idx_k = try allocator.alloc([]f32, n_qsa);
         @memset(self.qsa_k, &.{});
+        self.qsa_v = try allocator.alloc([]u8, n_qsa);
         @memset(self.qsa_v, &.{});
+        self.qsa_idx_k = try allocator.alloc([]f32, n_qsa);
         @memset(self.qsa_idx_k, &.{});
 
         const kv_bytes = kv_quant.kvByteOffset(.f32, self.max_seq_len * kvd);
@@ -1507,4 +1500,16 @@ test "Qwen4Exp dense QSA steps store the indexer key" {
     const n_steps: usize = 8;
     for (0..n_steps) |i| _ = try m.forward(@intCast(i));
     for (m.qsa_idx_k[0][0 .. n_steps * Q4Synth.idx_dim]) |v| try std.testing.expect(!std.math.isNan(v));
+}
+
+fn initDeinitQwen4Exp(allocator: Allocator, s: *Q4Synth) !void {
+    var m = try s.load(allocator);
+    m.deinit();
+}
+
+test "Qwen4Exp init frees everything when an allocation fails" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitQwen4Exp, .{s});
 }
