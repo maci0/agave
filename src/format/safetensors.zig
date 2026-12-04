@@ -2522,6 +2522,17 @@ fn parseDType(s: []const u8) DType {
     return .unknown; // unsupported dtypes
 }
 
+/// On-disk bytes per element for a dtype `parseDType` produced, or null for
+/// `.unknown` (a safetensors dtype this loader does not map).
+fn storageElemBytes(dtype: DType) ?u64 {
+    return switch (dtype) {
+        .f32, .mlx_q, .gptq => 4,
+        .f16, .bf16 => 2,
+        .fp8_e4m3, .nvfp4 => 1,
+        else => null,
+    };
+}
+
 // ── Shard header parser ───────────────────────────────────────────────────────
 
 /// Parse the JSON header of one shard and insert tensor entries into `tensors`.
@@ -2624,6 +2635,15 @@ fn parseShardHeader(
             if (i < json.len and json[i] == '}') i += 1;
 
             if (data_end < data_start) return error.InvalidSafeTensors;
+            // TensorInfo carries only dims, so consumers size reads from the
+            // shape: the byte span must match it exactly (the safetensors spec
+            // requires this too) or a short span lets them read past the shard.
+            var n_elements: u64 = 1;
+            for (dims[0..n_dims]) |d| n_elements = std.math.mul(u64, n_elements, d) catch return error.InvalidSafeTensors;
+            if (storageElemBytes(dtype)) |eb| {
+                const want = std.math.mul(u64, n_elements, eb) catch return error.InvalidSafeTensors;
+                if (data_end - data_start != want) return error.InvalidSafeTensors;
+            }
             const owned_name = try dupeString(allocator, owned, name_res.val);
             try tensors.put(owned_name, TensorEntry{
                 .shard_idx = shard_idx,
@@ -3421,7 +3441,7 @@ test "parseIndexJson collects shards in order" {
 test "parseShardHeader 5D shape" {
     const allocator = std.testing.allocator;
     const json =
-        \\{"__metadata__":{},"vision.proj.weight":{"dtype":"BF16","shape":[1152,2,16,16,3],"data_offsets":[0,1769472]}}
+        \\{"__metadata__":{},"vision.proj.weight":{"dtype":"BF16","shape":[1152,2,16,16,3],"data_offsets":[0,3538944]}}
     ;
 
     var tensors = std.StringHashMap(TensorEntry).init(allocator);
@@ -4642,4 +4662,39 @@ test "parseConfigJson rejects a fractional layer count as a u32 dimension" {
     // ...but no u32 dimension can be derived from it.
     try std.testing.expectEqual(@as(?u32, null), metaU32(&meta, "num_hidden_layers"));
     try std.testing.expectEqual(@as(?u32, null), metaFloatAsU32(v.float));
+}
+
+fn testParseShardHeader(json: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+    try parseShardHeader(allocator, json, 0, &tensors, &owned);
+}
+
+test "parseShardHeader rejects data_offsets shorter than shape x dtype" {
+    // 4096 x 4096 F32 is 64 MiB; a 4-byte span would let consumers read past the shard.
+    try std.testing.expectError(error.InvalidSafeTensors, testParseShardHeader(
+        \\{"w":{"dtype":"F32","shape":[4096,4096],"data_offsets":[0,4]}}
+    ));
+    try std.testing.expectError(error.InvalidSafeTensors, testParseShardHeader(
+        \\{"w":{"dtype":"U8","shape":[8],"data_offsets":[0,9]}}
+    ));
+    // Exact sizes still load, including a scalar and an unknown dtype.
+    try testParseShardHeader(
+        \\{"w":{"dtype":"F16","shape":[3,5],"data_offsets":[0,30]},"s":{"dtype":"I32","shape":[],"data_offsets":[32,36]},"x":{"dtype":"I64","shape":[2],"data_offsets":[40,41]}}
+    );
+}
+
+test "parseShardHeader rejects a shape whose element count overflows" {
+    try std.testing.expectError(error.InvalidSafeTensors, testParseShardHeader(
+        \\{"w":{"dtype":"F32","shape":[4294967296,4294967296],"data_offsets":[0,0]}}
+    ));
+    try std.testing.expectError(error.InvalidSafeTensors, testParseShardHeader(
+        \\{"w":{"dtype":"I64","shape":[4294967296,4294967296],"data_offsets":[0,0]}}
+    ));
 }
