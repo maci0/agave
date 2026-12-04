@@ -935,7 +935,7 @@ pub const Backend = union(enum) {
     }
 
     /// Clamped SiLU×mul: clamp gate and up to [-10,10], then silu(gate)*up, in
-    /// one dispatch. Metal's `clamped_silu_mul_f32` clamps gate only from above.
+    /// one dispatch.
     pub inline fn clampedSiluMul(self: Backend, gate: [*]const f32, up: [*]const f32, out: [*]f32, n: usize) void {
         switch (self) {
             inline else => |be| be.clampedSiluMul(gate, up, out, n),
@@ -3206,4 +3206,38 @@ test "a shader compile failure is fatal, a missing device is not" {
     }) |err| {
         try std.testing.expect(!BackendState.isKernelDefect(err));
     }
+}
+
+test "Metal clampedSiluMul GPU path matches the CPU reference past the clamp" {
+    // Metal routes n <= 16384 to the CPU kernel, so use more elements than that
+    // to reach the clamped_silu_mul_f32 shader. Gate and up span [-20, 20] so
+    // both clamp bounds are exercised.
+    if (comptime !(build_options.enable_metal and build_options.enable_cpu and builtin.target.os.tag == .macos)) return error.SkipZigTest;
+    const n: usize = 32768;
+    var metal = MetalBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.NoMetalDevice) return error.SkipZigTest;
+        return err;
+    };
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+
+    const gate = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(gate);
+    const up = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(up);
+    const want = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(want);
+    const got = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(got);
+    for (gate, up, 0..) |*g, *u, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+        g.* = -20.0 + 40.0 * t;
+        u.* = 20.0 - 40.0 * t;
+    }
+
+    cpu.clampedSiluMul(gate.ptr, up.ptr, want.ptr, n);
+    metal.clampedSiluMul(gate.ptr, up.ptr, got.ptr, n);
+    metal.sync();
+    // Relative to max(1, |want|): Metal exp is not bit-exact with the CPU one.
+    for (want, got) |w, g| try std.testing.expect(@abs(w - g) <= 1e-4 * @max(1.0, @abs(w)));
 }
