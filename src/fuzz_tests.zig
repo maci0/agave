@@ -104,7 +104,9 @@ test "fuzz: sampleToken no crash" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             var logits: [64]f32 = undefined;
-            for (&logits) |*v| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(@as(u32, @bitCast(v.*))))));
+            // Per-logit hashes start past the scalar hashes (2..5) below.
+            const logit_hash_base = 16;
+            for (&logits, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @intCast(logit_hash_base + i))));
             const temp: f32 = @as(f32, @floatFromInt(smith.valueWithHash(u8, 2))) / 100.0;
             const top_k: u32 = smith.valueWithHash(u8, 3);
             const top_p: f32 = @as(f32, @floatFromInt(smith.valueWithHash(u8, 4))) / 255.0;
@@ -1643,8 +1645,15 @@ test "fuzz: GGMLType tensorBytes no overflow" {
             const t = types[smith.indexWithHash(types.len, 0)];
             const n_elements: usize = smith.valueWithHash(u32, 1);
             const bytes = t.tensorBytes(n_elements);
-            // Must not wrap around to a small number
-            try std.testing.expect(bytes >= n_elements or n_elements == 0);
+            // Whole blocks, enough to hold every element, and at most one
+            // partial block more. Sub-byte types (Q4_0: 18 bytes per 32
+            // elements) are smaller than n_elements, so `bytes >= n` is wrong.
+            const bs = t.blockSize();
+            const bpb = t.bytesPerBlock();
+            try std.testing.expectEqual(@as(usize, 0), bytes % bpb);
+            const n_blocks = bytes / bpb;
+            try std.testing.expect(n_blocks * bs >= n_elements);
+            try std.testing.expect(n_blocks <= n_elements / bs + 1);
         }
     }.f, .{});
 }
