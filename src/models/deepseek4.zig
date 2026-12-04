@@ -63,6 +63,9 @@ const max_rope_pairs: usize = 32;
 /// Widest compressor projection (`2 * kv_lora_rank` on CSA layers): the
 /// `ape_f32` and `compressed` stack buffers in `attentionLayer`.
 const max_compressor_dim: usize = 2048;
+/// Tokens one weight-stationary MLX Q4 GEMM accumulates: the per-token
+/// accumulator arrays in `BatchedGemmQ4Ctx` and `mlx_ops.mlxGemmQ4`.
+const max_batched_q4_tokens: usize = 128;
 /// Largest weight `copyWeightsToHeap` copies; bigger ones stay on the mmap.
 const max_heap_copy_bytes: usize = 256 * 1024 * 1024;
 /// Cap on GGUF `context_length` when the caller passes no ctx_size.
@@ -3097,10 +3100,6 @@ pub const Ds4Model = struct {
         @memcpy(self.mtp_hc_state, self.new_hc[0 .. n_hc * e]);
     }
 
-    /// Batched forward for speculative verification.
-    /// Processes n_nodes tokens through all layers simultaneously.
-    /// Uses GEMM (matrix-matrix) instead of GEMV for weight projections.
-    /// Simplified: shared expert only, no HC mixing, no compressors.
     /// Maximum f32 temp buffer for dequant+SGEMM path (32MB = 8M floats).
     const max_dequant_f32_elems: usize = 8 * 1024 * 1024;
 
@@ -3297,9 +3296,9 @@ pub const Ds4Model = struct {
                 const sr = ctx.sc + row * ctx.gpr;
                 const br = ctx.bi + row * ctx.gpr;
 
-                // Per-token accumulators
-                var q_dots: [128]f32 = undefined;
-                var x_sums: [128]f32 = undefined;
+                std.debug.assert(ctx.n_tok <= max_batched_q4_tokens);
+                var q_dots: [max_batched_q4_tokens]f32 = undefined;
+                var x_sums: [max_batched_q4_tokens]f32 = undefined;
                 for (0..ctx.n_tok) |t_idx| {
                     q_dots[t_idx] = 0;
                     x_sums[t_idx] = 0;
@@ -3346,6 +3345,13 @@ pub const Ds4Model = struct {
         }
     };
 
+    /// Batched forward for speculative verification: runs `n_nodes` tokens
+    /// through every layer at once with GEMM in place of GEMV. Simplified:
+    /// shared expert only, no HC mixing, no compressors. Uses the `pf_*`
+    /// buffers allocated at init; leaves normed hidden states in `pf_hidden2`
+    /// for `treeLogits`. Errors: `BufferTooLarge` when `n_nodes` exceeds
+    /// `chunk_size`, `KVCacheFull` when the nodes do not fit in the context,
+    /// `Cancelled`, `MissingTensor`.
     pub fn forwardTree(
         self: *Ds4Model,
         token_ids: []const u32,
@@ -3354,8 +3360,11 @@ pub const Ds4Model = struct {
         n_nodes: u32,
     ) !void {
         if (n_nodes == 0) return;
-        self.cpu.pool = self.pool;
         const n: usize = n_nodes;
+        if (n > self.chunk_size) return error.BufferTooLarge;
+        if (self.kv_seq_len + n > self.max_seq_len) return error.KVCacheFull;
+        std.debug.assert(token_ids.len >= n and position_ids.len >= n);
+        self.cpu.pool = self.pool;
         const e = self.n_embd;
         const kd: usize = self.kv_lora_rank;
         const ql: usize = self.q_lora_rank;
@@ -3422,7 +3431,7 @@ pub const Ds4Model = struct {
             const q_b = try self.layerTensorReq(li, "attn_q_b.weight");
             // Batched Q_b: use weight-stationary mlxGemmQ4 with thread pool
             // to read the [32768×1024] weight matrix ONCE for all N tokens.
-            if (n > 1 and q_b.dtype == .mlx_q) blk: {
+            if (n > 1 and n <= max_batched_q4_tokens and q_b.dtype == .mlx_q) blk: {
                 const comp = model_mod.findMlxCompanion(self.fmt, q_b, ql) orelse break :blk;
                 if (comp.bits != 4) break :blk;
                 @memset(self.pf_q[0 .. n * nh * kd], 0);
@@ -3544,7 +3553,7 @@ pub const Ds4Model = struct {
                 // gate GEMM: [n, e] × [e, ff] → pf_q_a[0..n*ff] (reuse prefill buffer)
                 // up GEMM: [n, e] × [e, ff] → pf_kv_proj[0..n*ff] (reuse prefill buffer)
                 // This reads gate/up weights ONCE instead of N times.
-                if (n > 1 and n <= 128 and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
+                if (n > 1 and n <= max_batched_q4_tokens and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
                     // Weight-stationary batched MLX-Q4 GEMM: read weights ONCE for all N tokens.
                     // Requires companion scale/bias tensors (MLX affine format).
                     const g_comp = model_mod.findMlxCompanion(self.fmt, gt, e);
@@ -4511,4 +4520,18 @@ test "Ds4 init makes the allocations decode and forwardTree would make" {
     try std.testing.expect(m.tensor_overrides.contains("output.weight"));
     try std.testing.expectEqual(m.chunk_size * TestDs4.embd, m.pf_hidden.len);
     try std.testing.expectEqual(m.chunk_size, m.pf_positions.len);
+}
+
+test "Ds4 forwardTree rejects a tree past the prefill chunk or the context" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    var m = try t.initModel(std.testing.allocator);
+    defer m.deinit();
+    const ids: [TestDs4.ctx]u32 = @splat(0);
+    const masks: [1][8]u64 = @splat(@splat(0));
+    const too_many = m.chunk_size + 1;
+    try std.testing.expectError(error.BufferTooLarge, m.forwardTree(ids[0..too_many], ids[0..too_many], &masks, @intCast(too_many)));
+    m.kv_seq_len = m.max_seq_len - 1;
+    try std.testing.expectError(error.KVCacheFull, m.forwardTree(ids[0..2], ids[0..2], &masks, 2));
 }
