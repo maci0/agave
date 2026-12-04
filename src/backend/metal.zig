@@ -91,6 +91,14 @@ fn fillListedDevice(entry: *backend_mod.MetalDeviceListEntry, mtl_dev: objc.id) 
 const threadgroup_size: usize = 256;
 /// Softmax inputs smaller than this threshold run on CPU (GPU dispatch overhead dominates).
 const softmax_cpu_threshold: usize = 128;
+/// Upper bound on DeltaNet value heads (sizes the gate/beta scratch).
+const max_deltanet_v_heads: usize = 128;
+/// rmsNorm inputs at or below this many elements run on the CPU (deliberate
+/// CPU route, see `MetalBackend.rmsNorm`).
+const rms_norm_cpu_max_elems: usize = 8192;
+/// clampedSiluMul inputs at or below this many elements run on the CPU
+/// (deliberate CPU route); larger ones use the GPU kernel.
+const clamped_silu_mul_cpu_max_elems: usize = 16384;
 /// Maximum sequence length for the fused SDPA kernel.
 /// The kernel tiles over sl via sdpa_block_size=16 blocks, no per-element threadgroup allocation,
 /// so the true limit is the buffer size passed in (kv_cache allocation), not a kernel constraint.
@@ -99,6 +107,11 @@ const sdpa_max_seq_len: usize = 65536;
 /// Maximum per-head dimension for the fused SDPA kernel.
 /// hd ≤ 256 uses sdpa_fa2 (block_size=16), hd ≤ 512 uses sdpa_fa2_hd512 (block_size=8).
 const sdpa_max_head_dim: usize = 512;
+/// Largest head dim the block_size=16 `sdpa_fa2` kernels take; above it, `sdpa_fa2_hd512`.
+const sdpa_fa2_max_head_dim: usize = 256;
+/// Bytes in `MetalBackend.scratch_buf`: 4 f32 slots, the most any user indexes
+/// (ds4_fused_attn_proj keeps its grid-sync counter in slot 2).
+const scratch_buf_bytes: usize = 4 * @sizeOf(f32);
 /// Number of output rows processed per threadgroup in Q4_0 GEMV (must match q4_0_nr in gemv.metal).
 const q4_0_nr: usize = 4;
 /// Number of output rows processed per threadgroup in Q8_0 GEMV (must match q8_0_nr in gemv.metal).
@@ -211,6 +224,10 @@ pub const MetalBackend = struct {
     /// stats when nobody asked for them.
     sdpa_stats_scratch_max: [sdpa_max_heads]f32 = @splat(0),
     sdpa_stats_scratch_sum: [sdpa_max_heads]f32 = @splat(0),
+    /// deltaNet gate/beta kernel outputs. Written here, not into the
+    /// caller's alpha/beta inputs, so those stay untouched for a re-run.
+    dn_gate_scratch: [max_deltanet_v_heads]f32 = @splat(0),
+    dn_beta_scratch: [max_deltanet_v_heads]f32 = @splat(0),
     pipe_gemm_q8_0: objc.id,
     pipe_gemm_q4_0: objc.id,
     pipe_gemm_q4_k: objc.id,
@@ -271,13 +288,16 @@ pub const MetalBackend = struct {
     pipe_ds4_sdpa_turbo_hd512: objc.id,
     pipe_ds4_hc_head_weights: objc.id,
     pipe_ds4_fused_attn_proj: objc.id,
-    /// Scratch buffer for multi-pass reductions: 8 bytes = 2 × f32.
-    /// Used by softmax (3-pass: max at offset 0, sum at offset 4)
-    /// and l2Norm (2-pass: sum-of-squares at offset 0).
+    /// Scratch buffer for multi-pass reductions, `scratch_buf_bytes` long.
+    /// Softmax (3-pass): max at byte 0, sum at byte 4. l2Norm (2-pass):
+    /// sum-of-squares at byte 0. ds4_fused_attn_proj: sum-of-squares at
+    /// float 0, grid-sync atomic counter at float 2 (byte 8).
     scratch_buf: objc.id,
     /// Persistent command buffer for batching multiple dispatches.
     /// Created lazily on first encode, committed and cleared on flush().
     active_cmd: ?objc.id = null,
+    /// Autorelease pool pushed with `active_cmd` and popped by flush().
+    autorelease_pool: ?*anyopaque = null,
     /// Persistent compute encoder reused across dispatches within one command buffer.
     /// Memory barriers between dispatches ensure write visibility.
     /// Ended and cleared on flush(). Eliminates per-op encoder overhead.
@@ -363,12 +383,12 @@ pub const MetalBackend = struct {
         };
         errdefer release(library);
 
-        // Scratch buffer, 8 bytes, MTLResourceStorageModeShared (0)
+        // Scratch buffer, MTLResourceStorageModeShared (0)
         const scratch_buf = objc.msgSend(
             objc.id,
             device,
             objc.sel("newBufferWithLength:options:"),
-            .{ @as(objc.NSUInteger, 8), @as(objc.NSUInteger, 0) },
+            .{ @as(objc.NSUInteger, scratch_buf_bytes), @as(objc.NSUInteger, 0) },
         );
         errdefer release(scratch_buf);
 
@@ -598,8 +618,15 @@ pub const MetalBackend = struct {
         return self;
     }
 
-    /// Number of MSL compute pipelines compiled at init.
-    pub const n_pipelines: u32 = 104;
+    /// Number of MSL compute pipelines compiled at init: one per non-optional
+    /// `pipe_` field (`pipe_mega_auto` is built later, on demand).
+    pub const n_pipelines: u32 = blk: {
+        var count: u32 = 0;
+        for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |name, T| {
+            if (T == objc.id and std.mem.startsWith(u8, name, "pipe_")) count += 1;
+        }
+        break :blk count;
+    };
 
     /// Returns the Metal device name (e.g., "Apple M4 Pro").
     pub fn deviceName(self: *const MetalBackend) []const u8 {
@@ -839,10 +866,10 @@ pub const MetalBackend = struct {
             };
             return .{ .buf = buf, .offset = offset };
         }
-        // Fallback: copy the data into a Metal-managed buffer (extremely rare)
-        const copy_buf = self.makeBuffer(ptr, len);
-        self.cacheOrDefer(&self.buf_cache, addr, copy_buf, len);
-        return .{ .buf = copy_buf, .offset = 0 };
+        // No copy fallback: getBufRef also binds kernel outputs, and GPU
+        // writes into a copy never reach host memory.
+        std.log.err("Metal newBufferWithBytesNoCopy rejected {x}+{d}", .{ aligned_base, aligned_len });
+        @panic("Metal: cannot wrap host memory for GPU access");
     }
 
     /// Get a BufRef for weight data using makeBuffer (copy to Metal-managed memory).
@@ -897,6 +924,10 @@ pub const MetalBackend = struct {
     /// Memory barriers between dispatches ensure write visibility.
     fn getEncoder(self: *MetalBackend, pipeline: objc.id) objc.id {
         if (self.active_cmd == null) {
+            // commandBuffer, computeCommandEncoder and label strings are
+            // autoreleased; `flush` pops this pool once the buffer completes,
+            // or they pile up in the thread's pool for the process lifetime.
+            self.autorelease_pool = objc.autoreleasePoolPush();
             self.active_cmd = objc.msgSend(objc.id, self.queue, objc.sel("commandBuffer"), .{});
         }
         if (self.active_enc == null) {
@@ -905,10 +936,15 @@ pub const MetalBackend = struct {
         objc.msgSend(void, self.active_enc.?, objc.sel("setComputePipelineState:"), .{pipeline});
         // Label the encoder with the current pipeline name for Metal System Trace visibility.
         // This makes kernel names appear in Instruments GPU timelines (xctrace --template "Metal System Trace").
+        // Only under --profile (an NSString per dispatch otherwise); the label
+        // is consumed here so a later unlabelled op does not inherit it.
         if (self.active_pipeline_label) |lbl| {
-            const NSString = objc.getClass("NSString").?;
-            const ns_lbl = objc.msgSend(?objc.id, NSString, objc.sel("stringWithUTF8String:"), .{lbl});
-            if (ns_lbl) |ns| objc.msgSend(void, self.active_enc.?, objc.sel("setLabel:"), .{ns});
+            self.active_pipeline_label = null;
+            if (self.profile_counters) {
+                const NSString = objc.getClass("NSString").?;
+                const ns_lbl = objc.msgSend(?objc.id, NSString, objc.sel("stringWithUTF8String:"), .{lbl});
+                if (ns_lbl) |ns| objc.msgSend(void, self.active_enc.?, objc.sel("setLabel:"), .{ns});
+            }
         }
         return self.active_enc.?;
     }
@@ -996,6 +1032,10 @@ pub const MetalBackend = struct {
             objc.msgSend(void, cmd, objc.sel("commit"), .{});
             objc.msgSend(void, cmd, objc.sel("waitUntilCompleted"), .{});
             self.active_cmd = null;
+        }
+        if (self.autorelease_pool) |pool| {
+            objc.autoreleasePoolPop(pool);
+            self.autorelease_pool = null;
         }
     }
 
@@ -1181,10 +1221,11 @@ pub const MetalBackend = struct {
     // ── RMS Norm ──────────────────────────────────────────────
 
     /// output = rms_norm(input, weight, n, eps).
-    /// Fused single-dispatch: sum-of-squares + normalize in one threadgroup.
-    /// Data stays in threadgroup memory between phases, avoiding extra bandwidth.
+    /// Up to `rms_norm_cpu_max_elems` elements this runs on the CPU after
+    /// committing pending GPU work; above it, one fused dispatch
+    /// (sum-of-squares and normalize in one threadgroup).
     pub fn rmsNorm(self: *MetalBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
-        if (n <= 8192) {
+        if (n <= rms_norm_cpu_max_elems) {
             if (self.active_cmd != null) self.sync();
             var cpu = CpuBackend{ .pool = self.pool };
             cpu.rmsNorm(input, weight, output, n, eps);
@@ -1302,7 +1343,7 @@ pub const MetalBackend = struct {
 
     /// Clamped SiLU×mul: gate clamped to (-∞,10], up to [-10,10], out = silu(gate)*up.
     pub fn clampedSiluMul(self: *MetalBackend, gate: [*]const f32, up: [*]const f32, out: [*]f32, n: usize) void {
-        if (n <= 16384) {
+        if (n <= clamped_silu_mul_cpu_max_elems) {
             if (self.active_cmd != null) self.sync();
             var cpu = CpuBackend{ .pool = self.pool };
             cpu.clampedSiluMul(gate, up, out, n);
@@ -1852,7 +1893,7 @@ pub const MetalBackend = struct {
     /// Compile a composed megakernel from MSL source generated by mega_compose.zig.
     /// The source is appended to the base MSL (which provides building blocks).
     /// Call this at model init when --megakernel is enabled.
-    pub fn compileComposedMegakernel(self: *MetalBackend, composed_msl: []const u8) !void {
+    pub fn compileComposedMegakernel(self: *MetalBackend, composed_msl: []const u8) error{ NoFoundation, OutOfMemory, StringFailed, ShaderCompileFailed, FunctionNotFound, PipelineCreationFailed }!void {
         const NSString = objc.getClass("NSString") orelse return error.NoFoundation;
 
         // Concatenate base MSL (building blocks) + composed kernel at runtime.
@@ -1908,7 +1949,7 @@ pub const MetalBackend = struct {
         defer release(func);
 
         var pipe_err: ?objc.id = null;
-        self.pipe_mega_auto = objc.msgSend(
+        const pipe = objc.msgSend(
             ?objc.id,
             self.device,
             objc.sel("newComputePipelineStateWithFunction:error:"),
@@ -1923,6 +1964,8 @@ pub const MetalBackend = struct {
             }
             return error.PipelineCreationFailed;
         };
+        if (self.pipe_mega_auto) |old| release(old);
+        self.pipe_mega_auto = pipe;
     }
 
     /// Dispatch the auto-composed megakernel. Same 8-buffer binding as the
@@ -2277,7 +2320,7 @@ pub const MetalBackend = struct {
             4 => self.pipe_gemv_mlx_q4,
             6 => self.pipe_gemv_mlx_q6,
             8 => self.pipe_gemv_mlx_q8,
-            else => self.pipe_gemv_mlx_q4,
+            else => std.debug.panic("Metal MLX GEMV: unsupported bits {d}", .{bits}),
         };
         self.active_pipeline_label = "gemv_mlx_q_gpu";
         const enc = self.getEncoder(pipeline);
@@ -2429,7 +2472,8 @@ pub const MetalBackend = struct {
                     8 => mlx_words_per_group_q8,
                     6 => mlx_words_per_group_q6,
                     4 => mlx_words_per_group_q4,
-                    else => mlx_words_per_group_q2,
+                    2 => mlx_words_per_group_q2,
+                    else => std.debug.panic("Metal MLX GEMV: unsupported bits {d}", .{bits}),
                 };
                 const w_bytes_mlx = op.n * gpr * wpg * @sizeOf(u32);
                 const sb_bytes = op.n * gpr * @sizeOf(u16); // bf16 scales/biases
@@ -2444,7 +2488,8 @@ pub const MetalBackend = struct {
                     8 => self.pipe_gemv_mlx_q8,
                     6 => self.pipe_gemv_mlx_q6,
                     4 => self.pipe_gemv_mlx_q4,
-                    else => self.pipe_gemv_mlx_q2,
+                    2 => self.pipe_gemv_mlx_q2,
+                    else => std.debug.panic("Metal MLX GEMV: unsupported bits {d}", .{bits}),
                 };
                 const enc = self.getEncoder(pipe);
                 setBuf(enc, x_ref, 0);
@@ -2532,15 +2577,15 @@ pub const MetalBackend = struct {
             objc.msgSend(void, enc, objc.sel("memoryBarrierWithScope:"), .{barrier_scope_buffers});
     }
 
-    /// Commit all pending GPU commands and wait for completion.
-    /// Call before CPU code reads from buffers written by GPU ops.
-    /// On Apple Silicon's unified memory, this is the only synchronization
-    /// needed, zero-copy buffers mean no data transfer, just a fence.
     /// Minimum buffer size considered a "weight" buffer for volatile flush.
     /// Activation buffers (hidden, q_full, norms) are heap-allocated and stable.
     /// Weight buffers from mmap'd GGUF files can go stale when pages are evicted.
     const volatile_weight_threshold: usize = 256 * 1024;
 
+    /// Commit all pending GPU commands and wait for completion.
+    /// Call before CPU code reads from buffers written by GPU ops.
+    /// On Apple Silicon's unified memory, this is the only synchronization
+    /// needed, zero-copy buffers mean no data transfer, just a fence.
     pub fn sync(self: *MetalBackend) void {
         // Fast path: skip all work when no GPU commands or pending releases.
         if (self.active_cmd == null and self.active_enc == null) {
@@ -2580,7 +2625,7 @@ pub const MetalBackend = struct {
     /// GPU only wins when parallelism across many positions amortizes dispatch.
     /// Positions up to this threshold take the GPU path (and batch with the
     /// surrounding GPU GEMVs in the same command buffer); only head_dim above
-    /// `gpu_sdpa_max_head_dim` falls back to the CPU.
+    /// `sdpa_max_head_dim` falls back to the CPU.
     const sdpa_gpu_threshold: usize = 8192;
 
     /// Scratch the SDPA kernels write their per-head softmax stats into when
@@ -2658,6 +2703,8 @@ pub const MetalBackend = struct {
         // uncompressed decode uses the same path. CPU is faster than a GPU
         // round-trip for single-token decode of this layout.
         if (kv_type_k.cpuSdpaOnly() or kv_type_v.cpuSdpaOnly()) {
+            // Commit first: q and k_new may still be pending GPU GEMV outputs.
+            if (self.active_cmd != null) self.sync();
             cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
@@ -2671,11 +2718,15 @@ pub const MetalBackend = struct {
 
         // CPU fast path for short decode sequences: avoids GPU dispatch + sync overhead.
         // CPU SDPA handles hd≤512 (max_head_dim=512) and all quantized KV types natively.
-        if (sl <= sdpa_gpu_threshold and hd <= 512) {
+        // Without caller stats buffers the GPU kernels write into the
+        // backend's `sdpa_max_heads`-sized scratch, so more heads than that
+        // take the CPU too rather than write past it.
+        if ((sl <= sdpa_gpu_threshold or (head_max == null and nh > sdpa_max_heads)) and hd <= sdpa_max_head_dim) {
             if (self.active_cmd != null) self.sync();
             cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
+        if (head_max == null and nh > sdpa_max_heads) @panic("Metal SDPA: head count exceeds sdpa_max_heads and head_dim exceeds the CPU limit");
 
         if (sl > sdpa_max_seq_len) @panic("Metal SDPA: sequence length exceeds GPU limit (" ++ std.fmt.comptimePrint("{d}", .{sdpa_max_seq_len}) ++ "), reduce --ctx-size");
 
@@ -2684,6 +2735,7 @@ pub const MetalBackend = struct {
         // DS4's and reads turbo or q8_0 blocks only. Route to the CPU, which
         // reads f16 KV natively, rather than reach a kernel that refuses it.
         if (hd > sdpa_max_head_dim and (kv_type_k == .f16 or kv_type_v == .f16)) {
+            if (self.active_cmd != null) self.sync();
             cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
@@ -2691,13 +2743,14 @@ pub const MetalBackend = struct {
             // The hd512 DS4 kernel reports no stats, so a caller that needs
             // them takes the CPU instead of a silently zeroed denominator.
             if (head_max != null) {
+                if (self.active_cmd != null) self.sync();
                 cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
                 return;
             }
             self.ds4SdpaTurboHd512(q, keys, values, k_new, v_new, output, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
-        if (hd > 512) @panic("Metal SDPA: head_dim exceeds 512 limit");
+        if (hd > sdpa_max_head_dim) @panic("Metal SDPA: head_dim exceeds sdpa_max_head_dim");
 
         // ── KV append ──
         if (is_f32_k and is_f32_v) {
@@ -2731,7 +2784,7 @@ pub const MetalBackend = struct {
         // ── GPU SDPA: FlashAttention-2 ──
         if (is_f32_k and is_f32_v) {
             // Pure f32 path: select kernel by head dim (hd>256 → hd512 variant with block_size=8)
-            const sdpa_pipe = if (hd > 256) self.pipe_sdpa_hd512 else self.pipe_sdpa;
+            const sdpa_pipe = if (hd > sdpa_fa2_max_head_dim) self.pipe_sdpa_hd512 else self.pipe_sdpa;
             const f32_keys: [*]f32 = @ptrCast(@alignCast(keys.ptr));
             const f32_values: [*]f32 = @ptrCast(@alignCast(values.ptr));
             const q_ref = self.getBufRef(@ptrCast(q), nh * hd * @sizeOf(f32));
@@ -2874,18 +2927,11 @@ pub const MetalBackend = struct {
         self.endEncodeThreadgroups(enc, nh, sdpa_threadgroup_size);
     }
 
-    /// SDPA with per-head softmax stats for split-attention merge.
-    /// Fills identity stats (max=0, sum=1), GPU SDPA already produces
-    /// normalized output, so the merge formula treats it as-is.
     /// SDPA that also reports each head's softmax running max and
     /// denominator, so a partial over one slice of the sequence can be
-    /// merged with a partial over another (`splitSdpaMerge`).
-    ///
-    /// This used to run a plain SDPA and write max=0, sum=1. Those are not
-    /// this head's stats, they are the identity, and merging against them
-    /// silently weights the two partials wrongly; split attention over mixed
-    /// KV tiers avoided the merge entirely because of it. The kernels now
-    /// write the real values.
+    /// merged with a partial over another (`splitSdpaMerge`). The kernels
+    /// write the real values; identity stats (max=0, sum=1) would weight
+    /// the two partials wrongly.
     pub fn sdpaWithStats(self: *MetalBackend, q: [*]const f32, keys: []u8, values: []u8, k_new: [*]const f32, v_new: [*]const f32, output: [*]f32, head_max: [*]f32, head_sum: [*]f32, nh: usize, nkv: usize, hd: usize, seq_len: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
         if (nh > sdpa_max_heads) {
             // Beyond the scratch bound the dispatch below is still fine, but
@@ -3290,7 +3336,9 @@ pub const MetalBackend = struct {
         // uses TILE_T=8, with < 4 tokens, the tiles are mostly empty and GEMV is ~25% faster
         // per-token on M-series (MLX v0.31.2 benchmark). Batch the dispatches to reuse the
         // same command buffer; Metal schedules them concurrently on the GPU.
-        if (n_tok <= 3) {
+        // F16 has no GEMM kernel (`gemm_bf16` decodes every weight as bf16),
+        // so it takes the same per-token GEMV loop, which has an f16 kernel.
+        if (n_tok <= 3 or w.dtype == .f16) {
             self.beginBatch();
             for (0..n_tok) |t| {
                 self.gemv(x + t * n_in, w, y + t * n_out, n_out, n_in);
@@ -3301,7 +3349,7 @@ pub const MetalBackend = struct {
 
         const pipeline: objc.id = switch (w.dtype) {
             .f32 => self.pipe_gemm_f32,
-            .bf16, .f16 => self.pipe_gemm_bf16,
+            .bf16 => self.pipe_gemm_bf16,
             .q8_0 => self.pipe_gemm_q8_0,
             .q4_0 => self.pipe_gemm_q4_0,
             .q4_k => self.pipe_gemm_q4_k,
@@ -3604,13 +3652,13 @@ pub const MetalBackend = struct {
         const head_v_dim: usize = p.head_v_dim;
 
         // ── GPU Kernel 1: gate & beta ──
-        // gate_ref/beta_out_ref alias alpha_ref/beta_ref (in-place overwrite).
+        if (num_v_heads > max_deltanet_v_heads) @panic("Metal deltaNet: num_v_heads exceeds max_deltanet_v_heads");
         const alpha_ref = self.getBufRef(@ptrCast(alpha_buf), num_v_heads * @sizeOf(f32));
         const beta_ref = self.getBufRef(@ptrCast(beta_buf), num_v_heads * @sizeOf(f32));
         const ssm_a_ref = self.getBufRef(@ptrCast(ssm_a), num_v_heads * @sizeOf(f32));
         const dt_bias_ref = self.getBufRef(@ptrCast(dt_bias), num_v_heads * @sizeOf(f32));
-        const gate_ref = alpha_ref;
-        const beta_out_ref = beta_ref;
+        const gate_ref = self.getBufRef(@ptrCast(&self.dn_gate_scratch), num_v_heads * @sizeOf(f32));
+        const beta_out_ref = self.getBufRef(@ptrCast(&self.dn_beta_scratch), num_v_heads * @sizeOf(f32));
         {
             const n_heads_val: u32 = @intCast(num_v_heads);
             const enc = self.getEncoder(self.pipe_dn_gate_beta);
@@ -3895,7 +3943,7 @@ test "Metal backend gemvMlxQ4 matches CPU" {
 
     // Metal
     var y_metal: [n]f32 = undefined;
-    metal.gemvMlxQ(&x, @ptrCast(&weight), @ptrCast(&sc16), @ptrCast(&bi16), &y_metal, n, k, 4, 64);
+    metal.gemvMlxQGpu(&x, @ptrCast(&weight), @ptrCast(&sc16), @ptrCast(&bi16), &y_metal, n, k, 4, 64);
     metal.sync();
 
     for (0..n) |i| {
@@ -3938,7 +3986,7 @@ test "Metal backend gemvMlxQ4 large matrix" {
     defer al.free(y_metal);
 
     mlx_ops.mlxGemvRaw(x.ptr, weight.ptr, sc16.ptr, bi16.ptr, y_cpu.ptr, n, k, 4, mlx_group_size);
-    metal.gemvMlxQ(x.ptr, @ptrCast(weight.ptr), @ptrCast(sc16.ptr), @ptrCast(bi16.ptr), y_metal.ptr, n, k, 4, 64);
+    metal.gemvMlxQGpu(x.ptr, @ptrCast(weight.ptr), @ptrCast(sc16.ptr), @ptrCast(bi16.ptr), y_metal.ptr, n, k, 4, 64);
     metal.sync();
 
     for (0..n) |i| {
@@ -4018,7 +4066,7 @@ test "Metal tuning constants are valid" {
 
 test "Metal n_pipelines count" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 104), MetalBackend.n_pipelines);
+    try std.testing.expectEqual(@as(u32, 103), MetalBackend.n_pipelines);
 }
 
 // ── Helper to get a Metal backend or skip the test ──────────────
@@ -4869,7 +4917,10 @@ test "fuzz: all metal functions" {
     try std.testing.fuzz(.{}, struct {
         fn f(_: @TypeOf(.{}), smith: *std.testing.Smith) !void {
             const allocator = std.testing.allocator;
-            var be = MetalBackend.init(allocator) catch return;
+            var be = MetalBackend.init(allocator) catch |err| {
+                if (err == error.NoMetalDevice) return;
+                return err;
+            };
             defer be.deinit();
 
             // Random f32 buffers
@@ -4974,4 +5025,33 @@ test "fuzz: all metal functions" {
             be.sync();
         }
     }.f, .{});
+}
+
+test "Metal gemm with f16 weights matches CPU gemv per token" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var metal = MetalBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.NoMetalDevice) return error.SkipZigTest;
+        return err;
+    };
+    defer metal.deinit();
+
+    // n_tok >= 4 takes the tiled GEMM path, not the per-token GEMV loop.
+    const n_tok = 6;
+    const n_out = 16;
+    const n_in = 128;
+    var w: [n_out * n_in]f16 = undefined;
+    for (&w, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.0625);
+    var x: [n_tok * n_in]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) * 0.125 - 1.0;
+    const td = TensorData{ .data = @ptrCast(&w), .dtype = .f16 };
+
+    var y_metal: [n_tok * n_out]f32 = @splat(0);
+    metal.gemm(&x, td, &y_metal, n_tok, n_out, n_in);
+    metal.sync();
+
+    var cpu = CpuBackend{};
+    var y_cpu: [n_tok * n_out]f32 = undefined;
+    for (0..n_tok) |t| cpu.gemv(x[t * n_in ..].ptr, td, y_cpu[t * n_out ..].ptr, n_out, n_in);
+
+    for (y_cpu, y_metal) |c, m| try std.testing.expectApproxEqAbs(c, m, 1e-3);
 }

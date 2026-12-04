@@ -32,6 +32,7 @@ const CpuBackend = @import("cpu.zig").CpuBackend;
 const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const kv_quant = @import("../ops/kv_quant.zig");
+const mlx_ops = @import("../ops/mlx.zig");
 
 // ── Embedded HSACO ────────────────────────────────────────────────
 
@@ -61,6 +62,17 @@ const reduction_smem: u32 = 32;
 
 /// LDS bytes for sdpa_tree: 8 wave-reduce + 16 scores + 1 broadcast = 100 bytes.
 const tree_sdpa_smem: u32 = 100;
+
+/// LDS bytes per workgroup on AMD GPUs; caps the SDPA score buffer.
+const max_lds_bytes: u32 = 65536;
+
+/// Upper bound on DeltaNet value heads (stack arrays for gate/beta).
+const max_deltanet_v_heads: usize = 128;
+
+/// Bytes of one packed `LayerOffsets` record read by the megakernel (20 u64 fields).
+const mega_layer_offsets_bytes: usize = 160;
+/// Grid-sync counters the megakernel cycles through.
+const mega_sync_ctr_count: usize = 32;
 
 /// Size of the buffer for retrieving the HIP device name.
 const device_name_buf_size: usize = 256;
@@ -187,6 +199,10 @@ pub const RocmBackend = struct {
     /// Cached staging buffers for paged SDPA (avoid hot-path allocation).
     sdpa_flat_keys: ?[]f32 = null,
     sdpa_flat_vals: ?[]f32 = null,
+    /// Grow-only device copies of the paged SDPA staging data.
+    sdpa_paged_dev_k: DevStaging = .{},
+    sdpa_paged_dev_v: DevStaging = .{},
+    sdpa_paged_dev_bt: DevStaging = .{},
 
     /// Device name retrieved during initialization.
     device_name: [device_name_buf_size]u8 = undefined,
@@ -236,6 +252,12 @@ pub const RocmBackend = struct {
         capacity: usize,
     };
 
+    /// Grow-only device staging buffer, refilled from host on each use.
+    const DevStaging = struct {
+        dptr: DevicePtr = 0,
+        capacity: usize = 0,
+    };
+
     /// Activation buffer state, tracks data freshness between host and device.
     const BufState = enum { clean, dirty, stale };
 
@@ -247,8 +269,18 @@ pub const RocmBackend = struct {
 
     // ── Init / Deinit ───────────────────────────────────────────
 
-    /// Initialize the ROCm backend: load libamdhip64, create context, load HSACO kernels.
-    pub fn init(allocator: std.mem.Allocator, device_id: u32) !RocmBackend {
+    /// Errors from `init`.
+    pub const InitError = std.mem.Allocator.Error || error{
+        RocmNotAvailable,
+        RocmInitFailed,
+        NoRocmDevice,
+        HsacoEmpty,
+        HsacoLoadFailed,
+    };
+
+    /// Initialize the ROCm backend on `device_id`: load libamdhip64, select
+    /// the device, load the embedded HSACO kernels.
+    pub fn init(allocator: std.mem.Allocator, device_id: u32) InitError!RocmBackend {
         var self = RocmBackend{};
         self.allocator = allocator;
         self.budget_allocator = allocator;
@@ -300,7 +332,7 @@ pub const RocmBackend = struct {
         // Query GCN architecture
         if (self.lookup(FnDeviceGetAttribute, "hipDeviceGetAttribute")) |hipDeviceGetAttribute| {
             var gcn: c_int = 0;
-            if (hipDeviceGetAttribute(&gcn, hipDeviceAttributeGcnArch, 0) == HIP_SUCCESS and gcn > 0) {
+            if (hipDeviceGetAttribute(&gcn, hipDeviceAttributeGcnArch, @intCast(device_id)) == HIP_SUCCESS and gcn > 0) {
                 _ = std.mem.print(&self.gcn_arch_str, "gfx{d}", .{@as(u32, @intCast(gcn))}) catch {};
             }
         }
@@ -347,7 +379,7 @@ pub const RocmBackend = struct {
         self.fn_gemv_mxfp4_st = self.getFunction(hipModuleGetFunction, "gemv_mxfp4_st_kernel") catch null;
         self.fn_gemv_tq1_0 = self.getFunction(hipModuleGetFunction, "gemv_tq1_0_kernel") catch null;
         self.fn_gemv_tq2_0 = self.getFunction(hipModuleGetFunction, "gemv_tq2_0_kernel") catch null;
-        self.fn_rms_norm_multi = self.getFunction(hipModuleGetFunction, "rms_norm_multi_kernel") catch null; // loaded but rmsNormMulti() panics, GPU kernel not yet validated
+        self.fn_rms_norm_multi = self.getFunction(hipModuleGetFunction, "rms_norm_multi_kernel") catch null;
         self.fn_sdpa = self.getFunction(hipModuleGetFunction, "sdpa_kernel") catch null;
         self.fn_sdpa_turbo = self.getFunction(hipModuleGetFunction, "sdpa_turbo_kernel") catch null;
         self.fn_sdpa_tree = self.getFunction(hipModuleGetFunction, "sdpa_tree_kernel") catch null;
@@ -393,6 +425,9 @@ pub const RocmBackend = struct {
 
         if (self.sdpa_flat_keys) |buf| self.allocator.free(buf);
         if (self.sdpa_flat_vals) |buf| self.allocator.free(buf);
+        for ([_]DevStaging{ self.sdpa_paged_dev_k, self.sdpa_paged_dev_v, self.sdpa_paged_dev_bt }) |s| {
+            if (s.dptr != 0) _ = self.hipFree(@ptrFromInt(s.dptr));
+        }
         if (self.module != null) _ = self.hipModuleUnload(self.module);
         _ = self.hipDeviceSynchronize();
         self.lib.close();
@@ -430,6 +465,21 @@ pub const RocmBackend = struct {
 
     fn downloadFromDevice(self: *RocmBackend, dptr: DevicePtr, host_ptr: *anyopaque, size: usize) void {
         _ = hipCheck(self.hipMemcpy(host_ptr, @ptrFromInt(dptr), size, hipMemcpyDeviceToHost), "hipMemcpy(DtoH)");
+    }
+
+    /// Copy `size` host bytes into `slot`, growing it (2x) when too small.
+    /// The caller must have synced the device: a kernel still reading the
+    /// previous contents would see them overwritten.
+    fn stageToDevice(self: *RocmBackend, slot: *DevStaging, host_ptr: *const anyopaque, size: usize) DevicePtr {
+        if (slot.capacity < size) {
+            if (slot.dptr != 0) _ = self.hipFree(@ptrFromInt(slot.dptr));
+            const cap = @max(size, slot.capacity * 2);
+            slot.dptr = self.deviceAlloc(cap);
+            slot.capacity = cap;
+        }
+        if (!hipCheck(self.hipMemcpy(@ptrFromInt(slot.dptr), host_ptr, size, hipMemcpyHostToDevice), "hipMemcpy(staging HtoD)"))
+            @panic("hipMemcpy(HtoD) failed, staging buffer left uninitialized");
+        return slot.dptr;
     }
 
     fn memcpyDtoD(self: *RocmBackend, dst: DevicePtr, src: DevicePtr, size: usize) void {
@@ -629,6 +679,14 @@ pub const RocmBackend = struct {
         return dptr;
     }
 
+    /// Get device buffer for a norm weight, re-uploaded on every call. Models
+    /// reuse one host buffer for each layer's norm weight, so the permanent
+    /// address-keyed `buf_cache` would serve layer 0's weight to every layer.
+    fn getNormWeightBuf(self: *RocmBackend, weight: [*]const f32, size: usize) DevicePtr {
+        if (self.act_cache.getPtr(@intFromPtr(weight))) |act| act.state = .stale;
+        return self.getInputBuf(weight, size);
+    }
+
     /// Sync GPU, download dirty buffers to host, mark all entries stale.
     pub fn flushActivations(self: *RocmBackend) void {
         _ = hipCheck(self.hipDeviceSynchronize(), "hipDeviceSynchronize");
@@ -641,11 +699,23 @@ pub const RocmBackend = struct {
         }
     }
 
-    /// Remove a specific activation from cache after CPU writes.
+    /// Mark the activation holding `ptr` stale after a CPU write, so the next
+    /// GPU use re-uploads it. `ptr` may be a sub-range of a cached buffer.
+    /// The device buffer is kept: CPU-routed ops (embLookup) call this every
+    /// token. A dirty entry's GPU result is dropped, so call after a flush.
     pub fn invalidateAct(self: *RocmBackend, ptr: anytype) void {
         const addr = @intFromPtr(ptr);
-        if (self.act_cache.fetchRemove(addr)) |kv| {
-            _ = self.hipFree(@ptrFromInt(kv.value.dptr));
+        if (self.act_cache.getPtr(addr)) |act| {
+            act.state = .stale;
+            return;
+        }
+        var it = self.act_cache.iterator();
+        while (it.next()) |entry| {
+            const base = entry.key_ptr.*;
+            if (addr >= base and addr < base + entry.value_ptr.size) {
+                entry.value_ptr.state = .stale;
+                return;
+            }
         }
     }
 
@@ -669,7 +739,11 @@ pub const RocmBackend = struct {
         return false;
     }
 
+    /// Launch `func` on the null stream. Every kernel loads as optional at
+    /// init; an op that reaches here with a kernel missing from the HSACO
+    /// fails closed instead of logging a launch error and leaving garbage.
     fn launch(self: *RocmBackend, func: HipFunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
+        if (func == null) @panic("ROCm: kernel missing from the embedded HSACO, rebuild with `zig build amdgcn`");
         _ = hipCheck(self.hipLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, null, params, null), "hipLaunchKernel");
     }
 
@@ -806,7 +880,7 @@ pub const RocmBackend = struct {
     pub fn rmsNorm(self: *RocmBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
-        var d_w = self.getOrUpload(@ptrCast(weight), sz);
+        var d_w = self.getNormWeightBuf(weight, sz);
         var d_out = self.getOutputBuf(output, sz);
 
         var n_u32: u32 = @intCast(n);
@@ -870,7 +944,7 @@ pub const RocmBackend = struct {
         const sz = n * @sizeOf(f32);
         var d_a = self.getInPlaceBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
-        var d_w = self.getOrUpload(@ptrCast(weight), sz);
+        var d_w = self.getNormWeightBuf(weight, sz);
         var d_out = self.getOutputBuf(output, sz);
         var n_u32: u32 = @intCast(n);
         var eps_f32: f32 = eps;
@@ -887,7 +961,7 @@ pub const RocmBackend = struct {
             @panic("ROCm rmsNormAdd: kernel not loaded");
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
-        var d_w = self.getOrUpload(@ptrCast(weight), sz);
+        var d_w = self.getNormWeightBuf(weight, sz);
         var d_b = self.getInPlaceBuf(b, sz);
         var n_u32: u32 = @intCast(n);
         var eps_f32: f32 = eps;
@@ -902,8 +976,8 @@ pub const RocmBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *RocmBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
-        const blocks_per_row = (out_dim + 31) / 32;
-        const row_bytes = blocks_per_row * 34; // 34 bytes per Q8_0 block
+        const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
+        const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         var d_x = self.getInputBuf(x, in_dim * @sizeOf(f32));
         var d_w = self.getOrUpload(w, in_dim * row_bytes);
         var d_y = self.getOutputBuf(y, out_dim * @sizeOf(f32));
@@ -1015,10 +1089,13 @@ pub const RocmBackend = struct {
         self.launch(self.fn_gemv_nvfp4_st, @intCast(n), block_size, reduction_smem, &params);
     }
 
-    /// MLX affine quantized GEMV, uses existing ROCm MLX Q4 kernel.
-    pub fn gemvMlxQ(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, _: u32, _: u32) void {
-        const gpr = (k + 63) / 64;
-        const wpr = gpr * 8;
+    /// MLX affine quantized GEMV. Only the 4-bit, group-64 kernel exists on
+    /// ROCm; any other bit width or group size panics.
+    pub fn gemvMlxQ(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (bits != 4 or gs != mlx_ops.mlx_group_size)
+            std.debug.panic("ROCm MLX GEMV: no kernel for bits={d} group_size={d} (only 4-bit, group {d})", .{ bits, gs, mlx_ops.mlx_group_size });
+        const gpr = @divCeil(k, mlx_ops.mlx_group_size);
+        const wpr = gpr * mlx_ops.mlx_group_size * bits / @bitSizeOf(u32);
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(w_packed), n * wpr * @sizeOf(u32));
         var d_s = self.getOrUpload(@ptrCast(w_scales), n * gpr * @sizeOf(u16));
@@ -1036,12 +1113,14 @@ pub const RocmBackend = struct {
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
     }
 
-    /// MXFP4 SafeTensors GEMV.
-    pub fn gemvMxfp4St(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, _: usize, _: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    /// MXFP4 SafeTensors GEMV. The ROCm kernel decodes FP8 E4M3 scales over
+    /// groups of 16 only; `gs` 0 means that default. Anything else panics.
+    pub fn gemvMxfp4St(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, scale_fmt: mlx_ops.Mxfp4ScaleFormat) void {
+        if ((gs != 0 and gs != mlx_ops.mxfp4_group_size) or scale_fmt != .fp8_e4m3)
+            std.debug.panic("ROCm MXFP4 GEMV: no kernel for group_size={d} scale={s} (only {d}, fp8_e4m3)", .{ gs, @tagName(scale_fmt), mlx_ops.mxfp4_group_size });
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(w_packed), n * k / 2);
-        const mxfp4_gs: usize = 16; // NVIDIA MXFP4 group size (must match gemv_mxfp4_st.zig)
-        const gpr = @divCeil(k, mxfp4_gs);
+        const gpr = @divCeil(k, mlx_ops.mxfp4_group_size);
         var d_s = self.getOrUpload(@ptrCast(w_scale), n * gpr);
         var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
         var n_u32: u32 = @intCast(n);
@@ -1052,7 +1131,7 @@ pub const RocmBackend = struct {
         };
         self.launch(self.fn_gemv_mxfp4_st, @intCast(n), block_size, reduction_smem, &params);
     }
-    pub fn gemvMxfp4StGpu(self: *RocmBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4StGpu(self: *RocmBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
@@ -1132,7 +1211,7 @@ pub const RocmBackend = struct {
     pub fn rmsNormMulti(self: *RocmBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
         const sz = n_heads * head_dim * @sizeOf(f32);
         var d_data = self.getInPlaceBuf(data, sz);
-        var d_w = self.getOrUpload(@ptrCast(weight), head_dim * @sizeOf(f32));
+        var d_w = self.getNormWeightBuf(weight, head_dim * @sizeOf(f32));
         var n_heads_u32: u32 = @intCast(n_heads);
         var head_dim_u32: u32 = @intCast(head_dim);
         var eps_f32: f32 = eps;
@@ -1223,17 +1302,17 @@ pub const RocmBackend = struct {
         seq_pos: u32,
         n_blocks: u32,
     ) void {
-        var d_weights = self.getOrUpload(weights, n_layers * n_ff * n_embd);
-        var d_layer_offsets = self.getInputBuf(layer_offsets, n_layers * 160);
-        var d_kv_keys = self.getInPlaceBuf(kv_keys, n_layers * max_seq_len * n_kv * head_dim * @sizeOf(f32));
-        var d_kv_values = self.getInPlaceBuf(kv_values, n_layers * max_seq_len * n_kv * head_dim * @sizeOf(f32));
+        var d_weights = self.getOrUpload(weights, @as(usize, n_layers) * n_ff * n_embd);
+        var d_layer_offsets = self.getInputBuf(layer_offsets, @as(usize, n_layers) * mega_layer_offsets_bytes);
+        var d_kv_keys = self.getInPlaceBuf(kv_keys, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
+        var d_kv_values = self.getInPlaceBuf(kv_values, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
         var d_hidden = self.getInPlaceBuf(hidden, n_embd * @sizeOf(f32));
 
         const qkv_size = n_head * head_dim * 2 + n_kv * head_dim * 2;
         const scratch_elems = n_embd + 2 * n_ff + qkv_size + 1;
         var d_scratch = self.getOutputBuf(scratch, scratch_elems * @sizeOf(f32));
 
-        var d_sync_ctrs = self.getInPlaceBuf(sync_ctrs, 32 * @sizeOf(u32));
+        var d_sync_ctrs = self.getInPlaceBuf(sync_ctrs, mega_sync_ctr_count * @sizeOf(u32));
         var d_ss_scratch = self.getInPlaceBuf(ss_scratch, @sizeOf(u32));
 
         var p_n_layers: u32 = n_layers;
@@ -1401,8 +1480,9 @@ pub const RocmBackend = struct {
     fn getOrAllocKvBuf(self: *RocmBackend, addr: usize, required: usize, max_capacity: usize) DevicePtr {
         if (self.kv_dev_cache.getPtr(addr)) |kv| {
             if (kv.capacity >= required) return kv.dptr;
+            if (required > max_capacity) @panic("ROCm KV cache: required bytes exceed the host KV slice");
             // Grow: double until sufficient (capped at max_capacity)
-            var new_cap = kv.capacity;
+            var new_cap = @max(kv.capacity, 1);
             while (new_cap < required) new_cap = @min(new_cap * 2, max_capacity);
             const new_dptr = self.deviceAlloc(new_cap);
             self.memcpyDtoD(new_dptr, kv.dptr, kv.capacity);
@@ -1510,8 +1590,6 @@ pub const RocmBackend = struct {
 
             // LDS: sl+1 floats (scores + broadcast slot for wave-parallel softmax)
             const smem: u32 = (@as(u32, @intCast(sl)) + 1) * @sizeOf(f32);
-            // AMD LDS is typically 64KB; guard against oversize contexts.
-            const max_lds_bytes: u32 = 65536;
             if (smem > max_lds_bytes) {
                 std.log.err("ROCm SDPA: seq_len={d} requires {d} bytes LDS (max {d}). Use paged attention or reduce context.", .{ sl, smem, max_lds_bytes });
                 @panic("ROCm SDPA LDS exceeded, context too long for non-paged kernel");
@@ -1572,7 +1650,6 @@ pub const RocmBackend = struct {
 
             // LDS: sl+1 floats (scores + broadcast slot for wave-parallel softmax)
             const smem: u32 = (@as(u32, @intCast(sl)) + 1) * @sizeOf(f32);
-            const max_lds_bytes: u32 = 65536;
             if (smem > max_lds_bytes) {
                 std.log.err("ROCm SDPA turbo: seq_len={d} requires {d} bytes LDS (max {d}).", .{ sl, smem, max_lds_bytes });
                 @panic("ROCm SDPA LDS exceeded, context too long for non-paged kernel");
@@ -1645,10 +1722,10 @@ pub const RocmBackend = struct {
         }
 
         var d_q = self.getInputBuf(q, nh * hd * @sizeOf(f32));
-        var d_k = self.uploadToDevice(@ptrCast(flat_keys.ptr), flat_bytes);
-        var d_v = self.uploadToDevice(@ptrCast(flat_vals.ptr), flat_bytes);
+        var d_k = self.stageToDevice(&self.sdpa_paged_dev_k, @ptrCast(flat_keys.ptr), flat_bytes);
+        var d_v = self.stageToDevice(&self.sdpa_paged_dev_v, @ptrCast(flat_vals.ptr), flat_bytes);
         var d_out = self.getOutputBuf(output, nh * hd * @sizeOf(f32));
-        var d_bt = self.uploadToDevice(@ptrCast(kv_view.block_table.ptr), n_logical_blocks * @sizeOf(u32));
+        var d_bt = self.stageToDevice(&self.sdpa_paged_dev_bt, @ptrCast(kv_view.block_table.ptr), n_logical_blocks * @sizeOf(u32));
 
         var nh_u: u32 = @intCast(nh);
         var nkv_u: u32 = @intCast(nkv);
@@ -1665,16 +1742,11 @@ pub const RocmBackend = struct {
         };
 
         const smem: u32 = (sl + 1) * @sizeOf(f32);
-        const max_lds_bytes: u32 = 65536;
         if (smem > max_lds_bytes) {
             std.log.err("ROCm SDPA paged: seq_len={d} requires {d} bytes LDS (max {d}).", .{ sl, smem, max_lds_bytes });
             @panic("ROCm SDPA LDS exceeded, context too long for paged kernel");
         }
         self.launch(self.fn_sdpa_paged.?, @intCast(nh), block_size, smem, &params);
-
-        _ = self.hipFree(@ptrFromInt(d_k));
-        _ = self.hipFree(@ptrFromInt(d_v));
-        _ = self.hipFree(@ptrFromInt(d_bt));
     }
 
     /// See `Backend.reserveActivation`. Routes to the same helpers the ops use,
@@ -1773,8 +1845,9 @@ pub const RocmBackend = struct {
         const hvd = p.head_v_dim;
 
         self.flushActivations();
-        var gate_arr: [128]f32 = undefined;
-        var beta_arr: [128]f32 = undefined;
+        if (num_v > max_deltanet_v_heads) @panic("ROCm deltaNet: num_v_heads exceeds max_deltanet_v_heads");
+        var gate_arr: [max_deltanet_v_heads]f32 = undefined;
+        var beta_arr: [max_deltanet_v_heads]f32 = undefined;
         for (0..num_v) |h| {
             gate_arr[h] = ssm_a[h] * math_ops.softplus(alpha_buf[h] + dt_bias[h]);
             beta_arr[h] = math_ops.sigmoid(beta_buf[h]);
@@ -1809,7 +1882,7 @@ pub const RocmBackend = struct {
         var d_beta = self.getInputBuf(@as([*]const f32, &beta_arr), gate_sz);
         var d_z = self.getInputBuf(z_buf, v_sz);
         var d_norm = self.getOrUpload(@ptrCast(ssm_norm_w), norm_sz);
-        var d_state = self.getInputBuf(@as([*]const f32, @ptrCast(ssm_state.ptr)), state_sz);
+        var d_state = self.getInPlaceBuf(ssm_state.ptr, state_sz);
         var d_out = self.getOutputBuf(output, v_sz);
 
         var nvh: u32 = @intCast(num_v);
@@ -1827,8 +1900,6 @@ pub const RocmBackend = struct {
             @ptrCast(&hvd_u),  @ptrCast(&q_sc),    @ptrCast(&eps),
         };
         self.launch(self.fn_deltanet_recurrence, @intCast(num_v), 1, 0, &params);
-        self.invalidateAct(output);
-        self.invalidateAct(@as([*]f32, @ptrCast(ssm_state.ptr)));
     }
 };
 

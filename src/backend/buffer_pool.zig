@@ -37,7 +37,9 @@ pub fn BufferPool(comptime Handle: type) type {
         hits: u64,
         misses: u64,
 
-        pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
+        /// Empty pool holding at most `capacity` (> 0) buffers. The entry array
+        /// is allocated from `allocator`; release it with `deinit`.
+        pub fn init(allocator: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!Self {
             std.debug.assert(capacity > 0);
             return .{
                 .entries = try allocator.alloc(Entry, capacity),
@@ -48,6 +50,8 @@ pub fn BufferPool(comptime Handle: type) type {
             };
         }
 
+        /// Free the entry array. Pooled handles are not released: drain them
+        /// first and free each with the backend call that owns it.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.entries);
             self.* = undefined;
