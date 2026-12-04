@@ -373,6 +373,8 @@ pub const Gemma4Model = struct {
 
         const n_layers = getArchAny.u32_(f, arch, "block_count") orelse
             f.getMetaU32("num_hidden_layers") orelse default_n_layers;
+        // Every per-layer table is a [max_layers] array.
+        if (n_layers == 0 or n_layers > max_layers) return error.InvalidModelConfig;
         const n_embd = getArchAny.u32_(f, arch, "embedding_length") orelse
             f.getMetaU32("hidden_size") orelse default_n_embd;
         const vocab_size: u32 = if (f.getVocab()) |v| @intCast(v.len) else getArchAny.u32_(f, arch, "vocab_size") orelse default_vocab_size;
@@ -459,6 +461,9 @@ pub const Gemma4Model = struct {
             if (has_expert_tensors) default_n_experts else 0;
         const top_k_experts = if (n_experts == 0) @as(u32, 0) else getArchAny.u32_(f, arch, "expert_used_count") orelse
             f.getMetaU32("num_experts_per_tok") orelse default_top_k_experts;
+        // moeFfn selects into [max_active_experts] arrays.
+        if (n_experts > 0 and (top_k_experts == 0 or top_k_experts > max_active_experts or top_k_experts > n_experts))
+            return error.InvalidModelConfig;
         const moe_intermediate = if (n_experts == 0) @as(u32, 0) else getArchAny.u32_(f, arch, "expert_feed_forward_length") orelse
             f.getMetaU32("expert_intermediate_size") orelse default_moe_intermediate;
 
@@ -1121,7 +1126,7 @@ pub const Gemma4Model = struct {
     /// attends to all previous). MoE layers fall back to per-token routing.
     pub fn prefill(self: *Gemma4Model, token_ids: []const u32) !u32 {
         if (token_ids.len == 0) return error.MissingTensor;
-        if (token_ids.len > self.max_seq_len) return error.KVCacheFull;
+        if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
         const pad_id = self.image_pad_token_id;
         const has_image = self.image_embeddings != null and pad_id != 0 and self.n_visual_tokens > 0;
@@ -1133,7 +1138,9 @@ pub const Gemma4Model = struct {
             .f32, .bf16, .f16, .q8_0, .q4_0, .q4_k, .q5_k, .q6_k => true,
             else => false,
         };
-        const cs: usize = if (has_gemm) self.chunk_size else 1;
+        // chunk_size is set after init (ModelStorage.setChunkSize); the pf_*
+        // buffers and the sliding-layer KV headroom hold default_chunk_size.
+        const cs: usize = if (has_gemm) @min(self.chunk_size, default_chunk_size) else 1;
 
         // Fall back to sequential for: MoE, PLE, no GEMM, or single token.
         // NOTE: Gemma 4 12B (n_layers >= 48) uses sequential prefill, batched prefill
@@ -1162,6 +1169,11 @@ pub const Gemma4Model = struct {
         // For vision sequences (has_image), interleave text chunks with image batches:
         //   text span → prefillChunk (GEMM) → image span → forwardImageBatch → repeat.
         // This extends chunked prefill to VLMs (TGI v3.3.0 approach).
+        const e: usize = self.n_embd;
+        // Final hidden state of the last token processed: the last row of the
+        // last text chunk, or of the last image batch when the prompt ends in
+        // image pads. Each later chunk or batch replaces it.
+        var last_hidden: []const f32 = &.{};
         var offset: usize = 0;
         while (offset < token_ids.len) {
             if (has_image and token_ids[offset] == pad_id) {
@@ -1170,6 +1182,7 @@ pub const Gemma4Model = struct {
                 while (run_end < token_ids.len and token_ids[run_end] == pad_id) : (run_end += 1) {}
                 const n_img: u32 = @intCast(run_end - offset);
                 try self.forwardImageBatch(n_img);
+                last_hidden = self.image_hidden[(n_img - 1) * e ..][0..e];
                 offset = run_end;
             } else {
                 // Text span: find how many non-image tokens, then chunk-process
@@ -1179,7 +1192,8 @@ pub const Gemma4Model = struct {
                 var span_off: usize = 0;
                 while (span_off < span.len) {
                     const chunk_len = @min(cs, span.len - span_off);
-                    try self.prefillChunk(span[span_off..][0..chunk_len], @as(u32, @intCast(offset + span_off)));
+                    try self.prefillChunk(span[span_off..][0..chunk_len], @intCast(self.kv_seq_len));
+                    last_hidden = self.pf_hidden[(chunk_len - 1) * e ..][0..e];
                     span_off += chunk_len;
                 }
                 offset = span_end;
@@ -1187,9 +1201,7 @@ pub const Gemma4Model = struct {
         }
 
         // Final: rmsNorm + logits on the LAST token only
-        const last_in_chunk = (token_ids.len - 1) % cs;
-        const e: usize = self.n_embd;
-        @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+        @memcpy(self.hidden, last_hidden);
 
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
         self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);
@@ -1201,7 +1213,7 @@ pub const Gemma4Model = struct {
         self.be.sync();
         if (self.final_logit_softcap > 0.0) self.applySoftcap();
 
-        self.kv_seq_len = token_ids.len;
+        // prefillChunk and forwardImageBatch already advanced kv_seq_len.
         self.perf.addToken();
         return math_ops.argmax(self.logits_buf);
     }
@@ -1567,8 +1579,9 @@ pub const Gemma4Model = struct {
         // Reuse (or grow) the persistent image hidden state buffer: [np, ed]
         const needed = np * ed;
         if (self.image_hidden.len < needed) {
+            const grown = try self.allocator.alloc(f32, needed);
             if (self.image_hidden.len > 0) self.allocator.free(self.image_hidden);
-            self.image_hidden = self.allocator.alloc(f32, needed) catch return error.OutOfMemory;
+            self.image_hidden = grown;
         }
         const all_hidden = self.image_hidden[0..needed];
 
@@ -1604,7 +1617,12 @@ pub const Gemma4Model = struct {
 
             // Phase 1: Write ALL K/V to cache for this layer
             if (has_own_kv) {
+                // Reserve the whole image before the first write, as
+                // prefillAttention does: a sliding layer holds a window, not
+                // the context, so slots are local to its base.
+                const local0 = self.prepareKvBatch(li, image_start, np);
                 const kv_view = self.getLayerKvView(li);
+                if ((local0 + np) * kv_dim > kv_view.keys.len) return error.KVCacheFull;
                 const kw = self.fmt.layerTensor(layer_idx, "attn_k.weight") orelse return error.MissingTensor;
                 const vw = self.fmt.layerTensor(layer_idx, "attn_v.weight");
                 const norm_w = self.fmt.layerTensor(layer_idx, "attn_norm.weight") orelse return error.MissingTensor;
@@ -1644,8 +1662,8 @@ pub const Gemma4Model = struct {
 
                     // Write K/V to cache
                     self.be.sync();
-                    const k_off = pos * kv_dim;
-                    const v_off = pos * kv_dim;
+                    const k_off = (local0 + ti) * kv_dim;
+                    const v_off = k_off;
                     @memcpy(kv_view.keys[k_off..][0..kv_dim], self.k_buf[0..kv_dim]);
                     @memcpy(kv_view.values[v_off..][0..kv_dim], self.v_buf[0..kv_dim]);
                 }
@@ -1877,7 +1895,7 @@ pub const Gemma4Model = struct {
         // Dynamic budget: after multiple evictions, slightly increase budget
         // to reduce eviction frequency. Caps at max_seq_len.
         self.eviction_count += 1;
-        if (self.eviction_count % eviction_budget_grow_interval == 0 and self.kv_eviction_budget < self.max_seq_len - eviction_budget_increment) {
+        if (self.eviction_count % eviction_budget_grow_interval == 0 and self.kv_eviction_budget + eviction_budget_increment < self.max_seq_len) {
             self.kv_eviction_budget += eviction_budget_increment;
         }
 
@@ -2034,22 +2052,6 @@ pub const Gemma4Model = struct {
             .keys = self.layer_keys[src_layer],
             .values = self.layer_values[src_layer],
         };
-    }
-
-    const PagedKvView = kvcache.PagedKvView;
-
-    fn getPagedKvView(self: *Gemma4Model, layer: usize) PagedKvView {
-        return PagedKvView.initView(
-            self.seq_table.block_table[self.kv_source[layer]],
-            self.paged_cache.blocks,
-            self.paged_cache.block_size,
-            self.paged_cache.kv_dim,
-            self.kv_seq_len,
-        );
-    }
-
-    fn isMultiBlock(self: *Gemma4Model, layer: usize) bool {
-        return self.paged_cache.block_size > 0 and self.seq_table.block_table[self.kv_source[layer]].len > 1;
     }
 
     /// One attention layer: pre-norm → QKV → QK norm → V norm (tied K=V) → RoPE →
@@ -2272,21 +2274,9 @@ pub const Gemma4Model = struct {
                 .f32,
                 .f32,
             );
-        } else if (self.isMultiBlock(li)) {
-            self.be.sdpaPaged(
-                self.q_buf.ptr,
-                self.getPagedKvView(li),
-                self.k_buf.ptr,
-                self.v_buf.ptr,
-                self.attn_out.ptr,
-                nh,
-                nkv,
-                hd,
-                scale,
-                .f32,
-                .f32,
-            );
         } else {
+            // KV lives in layer_keys/layer_values, never in the paged blocks
+            // (those only back the vtable's block bookkeeping).
             attn_ops.scaledDotProductAttention(
                 self.q_buf.ptr,
                 kv_keys_bytes,
@@ -2544,7 +2534,7 @@ pub const Gemma4Model = struct {
 
         var top_experts: [max_active_experts]usize = undefined;
         var top_scores: [max_active_experts]f32 = undefined;
-        if (n_active > max_active_experts) @panic("gemma4 moeFfn: n_active exceeds max_active_experts");
+        std.debug.assert(n_active <= max_active_experts); // checked in init
         math_ops.topKExperts(self.router_buf[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
 
         // Normalize selected expert weights to sum to 1.
@@ -3672,4 +3662,105 @@ test "KV slots are independent sequences and switching is a swap" {
     try std.testing.expect(!m.selectKvSlot(max_kv_slots));
     try std.testing.expectEqual(@as(usize, 1), m.kv_seq_len);
     try std.testing.expectEqual(@as(f32, 22.0), m.layer_keys[0][0]);
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A two-layer dense Gemma 4 with f32 weights on the CPU backend, run long
+// enough to cross the 256-position paged KV block boundary.
+
+const Synth = model_mod.SyntheticDense;
+const test_ctx: u32 = 1024;
+
+/// Synthetic model plus everything it points into. Pinned: initialize in place.
+const TestGemma4 = struct {
+    synth: Synth,
+    meta_u32: [10]model_mod.MockFormat.MetaU32,
+    cpu_be: backend_mod.CpuBackend,
+    m: Gemma4Model,
+
+    fn init(self: *TestGemma4) !void {
+        self.setMeta();
+        try self.load();
+    }
+
+    /// Default metadata; tests overwrite entries before `load`.
+    fn setMeta(self: *TestGemma4) void {
+        self.meta_u32 = .{
+            .{ .key = "gemma4.block_count", .value = Synth.n_layers },
+            .{ .key = "gemma4.embedding_length", .value = Synth.embd },
+            .{ .key = "gemma4.attention.head_count", .value = Synth.n_head },
+            .{ .key = "gemma4.attention.head_count_kv", .value = Synth.n_head_kv },
+            .{ .key = "gemma4.attention.key_length", .value = Synth.head_dim },
+            .{ .key = "gemma4.feed_forward_length", .value = Synth.n_ff },
+            .{ .key = "gemma4.context_length", .value = test_ctx },
+            // Layer 1 is global: it takes the full-attention path.
+            .{ .key = "gemma4.attention.global_layer_interval", .value = 2 },
+            // Dense: no experts.
+            .{ .key = "gemma4.expert_count", .value = 0 },
+            .{ .key = "gemma4.expert_used_count", .value = 0 },
+        };
+    }
+
+    fn load(self: *TestGemma4) !void {
+        self.synth.init(&self.meta_u32);
+        self.cpu_be = .{};
+        self.m = try Gemma4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
+        self.m.block_allocator.setCachePtr(&self.m.paged_cache);
+    }
+
+    fn deinit(self: *TestGemma4) void {
+        self.m.deinit();
+    }
+};
+
+fn expectGemma4PrefillMatchesForward(splits: []const usize) !void {
+    const toks = Synth.tokens(300);
+    const batched = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(batched);
+    try batched.init();
+    defer batched.deinit();
+    const seq = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(seq);
+    try seq.init();
+    defer seq.deinit();
+
+    var start: usize = 0;
+    for (splits) |end| {
+        _ = try batched.m.prefill(toks[start..end]);
+        start = end;
+    }
+    for (toks[0..start]) |t| _ = try seq.m.forward(t);
+
+    try std.testing.expectEqual(start, batched.m.kv_seq_len);
+    try Synth.expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
+}
+
+test "Gemma4 prefill across KV blocks matches sequential forward" {
+    try expectGemma4PrefillMatchesForward(&.{300});
+}
+
+test "Gemma4 prefill continues from the current KV length" {
+    try expectGemma4PrefillMatchesForward(&.{ 100, 150 });
+}
+
+fn expectGemma4InitRejects(key: []const u8, value: u32) !void {
+    const t = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(t);
+    t.setMeta();
+    for (&t.meta_u32) |*e| {
+        if (std.mem.eql(u8, e.key, key)) e.value = value;
+    }
+    // expert_used_count is read only when the model has experts.
+    if (std.mem.eql(u8, key, "gemma4.expert_used_count")) t.meta_u32[8].value = 4;
+    try std.testing.expectError(error.InvalidModelConfig, t.load());
+}
+
+test "Gemma4 init rejects a layer count above max_layers" {
+    try expectGemma4InitRejects("gemma4.block_count", max_layers + 1);
+}
+
+test "Gemma4 init rejects more active experts than it can select" {
+    try expectGemma4InitRejects("gemma4.expert_used_count", max_active_experts + 1);
+    try expectGemma4InitRejects("gemma4.expert_used_count", 5);
 }

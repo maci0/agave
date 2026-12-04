@@ -512,19 +512,29 @@ pub const Qwen35Model = struct {
         self.ssm_beta_buf = try allocator.alloc(f32, self.ssm_dt_rank);
         errdefer allocator.free(self.ssm_beta_buf);
 
+        // The optional buffers below default to empty slices, so each group's
+        // errdefers are registered before its allocations, guarded on length.
+
         // MoE-specific buffers
+        errdefer if (self.router_logits.len > 0) allocator.free(self.router_logits);
+        errdefer if (self.moe_out.len > 0) allocator.free(self.moe_out);
         if (self.is_moe) {
             self.router_logits = try allocator.alloc(f32, self.n_experts);
             self.moe_out = try allocator.alloc(f32, self.n_embd);
         }
-        // Block-scoped errdefers above expire when the if-block ends normally.
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.router_logits.len > 0) allocator.free(self.router_logits);
-        errdefer if (self.moe_out.len > 0) allocator.free(self.moe_out);
 
         // Prefill buffers (page_allocator for GPU zero-copy, Metal's
         // newBufferWithBytesNoCopy requires page-aligned pointers).
         // Only allocated for dense non-MLX models that benefit from batched prefill.
+        errdefer if (self.pf_hidden.len > 0) std.heap.page_allocator.free(self.pf_hidden);
+        errdefer if (self.pf_hidden2.len > 0) std.heap.page_allocator.free(self.pf_hidden2);
+        errdefer if (self.pf_q.len > 0) std.heap.page_allocator.free(self.pf_q);
+        errdefer if (self.pf_k.len > 0) std.heap.page_allocator.free(self.pf_k);
+        errdefer if (self.pf_v.len > 0) std.heap.page_allocator.free(self.pf_v);
+        errdefer if (self.pf_attn_out.len > 0) std.heap.page_allocator.free(self.pf_attn_out);
+        errdefer if (self.pf_ff_gate.len > 0) std.heap.page_allocator.free(self.pf_ff_gate);
+        errdefer if (self.pf_ff_up.len > 0) std.heap.page_allocator.free(self.pf_ff_up);
+        errdefer if (self.pf_positions.len > 0) std.heap.page_allocator.free(self.pf_positions);
         if (!self.is_moe and !self.is_mlx) {
             const pa = std.heap.page_allocator;
             const cs = self.chunk_size;
@@ -539,18 +549,13 @@ pub const Qwen35Model = struct {
             self.pf_ff_up = try pa.alloc(f32, cs * self.n_ff);
             self.pf_positions = try pa.alloc(u32, cs);
         }
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.pf_hidden.len > 0) std.heap.page_allocator.free(self.pf_hidden);
-        errdefer if (self.pf_hidden2.len > 0) std.heap.page_allocator.free(self.pf_hidden2);
-        errdefer if (self.pf_q.len > 0) std.heap.page_allocator.free(self.pf_q);
-        errdefer if (self.pf_k.len > 0) std.heap.page_allocator.free(self.pf_k);
-        errdefer if (self.pf_v.len > 0) std.heap.page_allocator.free(self.pf_v);
-        errdefer if (self.pf_attn_out.len > 0) std.heap.page_allocator.free(self.pf_attn_out);
-        errdefer if (self.pf_ff_gate.len > 0) std.heap.page_allocator.free(self.pf_ff_gate);
-        errdefer if (self.pf_ff_up.len > 0) std.heap.page_allocator.free(self.pf_ff_up);
-        errdefer if (self.pf_positions.len > 0) std.heap.page_allocator.free(self.pf_positions);
 
         // MTP buffers: flat KV cache for single transformer layer
+        errdefer if (self.mtp_hidden_pre_norm.len > 0) allocator.free(self.mtp_hidden_pre_norm);
+        errdefer if (self.mtp_concat_buf.len > 0) allocator.free(self.mtp_concat_buf);
+        errdefer if (self.mtp_logits_buf.len > 0) allocator.free(self.mtp_logits_buf);
+        errdefer if (self.mtp_kv_keys.len > 0) allocator.free(self.mtp_kv_keys);
+        errdefer if (self.mtp_kv_values.len > 0) allocator.free(self.mtp_kv_values);
         if (self.n_mtp_layers > 0) {
             self.mtp_hidden_pre_norm = try allocator.alloc(f32, self.n_embd);
             self.mtp_concat_buf = try allocator.alloc(f32, self.n_embd * 2);
@@ -558,15 +563,8 @@ pub const Qwen35Model = struct {
             const kvd_bytes = std.math.mul(usize, @as(usize, self.n_head_kv) * @as(usize, self.head_dim), @sizeOf(f32)) catch return error.OutOfMemory;
             const kv_alloc = std.math.mul(usize, self.max_seq_len, kvd_bytes) catch return error.OutOfMemory;
             self.mtp_kv_keys = try allocator.alloc(u8, kv_alloc);
-            errdefer allocator.free(self.mtp_kv_keys);
             self.mtp_kv_values = try allocator.alloc(u8, kv_alloc);
         }
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.mtp_hidden_pre_norm.len > 0) allocator.free(self.mtp_hidden_pre_norm);
-        errdefer if (self.mtp_concat_buf.len > 0) allocator.free(self.mtp_concat_buf);
-        errdefer if (self.mtp_logits_buf.len > 0) allocator.free(self.mtp_logits_buf);
-        errdefer if (self.mtp_kv_keys.len > 0) allocator.free(self.mtp_kv_keys);
-        errdefer if (self.mtp_kv_values.len > 0) allocator.free(self.mtp_kv_values);
 
         const nl: usize = self.n_layers;
         const num_v_heads: usize = self.ssm_dt_rank;
@@ -597,6 +595,13 @@ pub const Qwen35Model = struct {
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
             try self.block_allocator.appendBlock(&self.seq_table);
         }
+        // The errdefers inside the branches above end with their blocks.
+        errdefer if (self.tiered_block_allocator) |*ta| {
+            ta.freeSeqTable(&self.seq_table);
+        } else {
+            self.block_allocator.freeSeqTable(&self.seq_table);
+            self.paged_cache.deinit();
+        };
 
         self.conv_states = try allocator.alloc([]f32, nl);
         errdefer allocator.free(self.conv_states);
@@ -894,9 +899,11 @@ pub const Qwen35Model = struct {
         );
     }
 
+    /// True when `layer`'s KV spans more than one paged block. Always false
+    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
+    /// it at one block) and leaves `paged_cache` undefined.
     fn isMultiBlock(self: *Qwen35Model, layer: usize) bool {
-        // Tiered KV uses its own block management; paged_cache.block_size=0 when tiered.
-        return self.paged_cache.block_size > 0 and self.seq_table.block_table[layer].len > 1;
+        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
     }
 
     // ---- MLX-aware GEMV dispatch ----
@@ -1795,6 +1802,7 @@ pub const Qwen35Model = struct {
     /// Run one token through the model, returning the argmax next token ID.
     pub fn forward(self: *Qwen35Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
+        try model_mod.checkTieredKvSpan(self);
 
         try model_mod.ensureKvBlock(self);
 
@@ -2033,36 +2041,48 @@ pub const Qwen35Model = struct {
     /// - Models with DeltaNet SSM layers (sequential recurrence)
     /// - Tensor parallelism active (TP > 1)
     /// - Single token or chunk_size ≤ 1
+    /// Tokens are appended after the current `kv_seq_len`. Only positions
+    /// inside the first KV block are batched; the rest run through `forward`.
     pub fn prefill(self: *Qwen35Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return error.MissingTensor;
-        if (token_ids.len > self.max_seq_len) return error.KVCacheFull;
+        if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
         // Check if batched prefill is possible: buffers must be allocated
         // (not MoE, not MLX), no DeltaNet layers, no TP.
         const has_deltanet = for (self.layer_is_deltanet[0..self.n_layers]) |d| {
             if (d) break true;
         } else false;
+        // chunk_size is set after init (ModelStorage.setChunkSize); the pf_*
+        // buffers hold pf_positions.len tokens.
         const cs: usize = if (self.pf_hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture_layer_ids.len == 0)
-            self.chunk_size
+            @min(self.chunk_size, self.pf_positions.len)
         else
             1;
-        if (cs <= 1 or token_ids.len == 1) {
+        // sdpaPrefill reads and writes KV through the contiguous first block
+        // (getLayerKvView), so only positions inside it are batched.
+        const n_batched = @min(token_ids.len, model_mod.kvBlockSize(self) -| self.kv_seq_len);
+        if (cs <= 1 or n_batched <= 1) {
             var last: u32 = 0;
             for (token_ids) |tid| last = try self.forward(tid);
             return last;
         }
 
         var offset: usize = 0;
-        while (offset < token_ids.len) {
-            const chunk_len = @min(cs, token_ids.len - offset);
-            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(offset));
+        while (offset < n_batched) {
+            const chunk_len = @min(cs, n_batched - offset);
+            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
             offset += chunk_len;
+        }
+        if (n_batched < token_ids.len) {
+            var last: u32 = 0;
+            for (token_ids[n_batched..]) |tid| last = try self.forward(tid);
+            return last;
         }
 
         // Final: rmsNorm + logits on the LAST token only.
         // In batched mode, residuals are never deferred, pf_hidden has the
         // complete residual stream, so plain rmsNorm suffices (no addRmsNorm).
-        const last_in_chunk = (token_ids.len - 1) % cs;
+        const last_in_chunk = (n_batched - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
@@ -2074,7 +2094,7 @@ pub const Qwen35Model = struct {
         self.doGemv(self.hidden.ptr, ow, self.logits_buf.ptr, self.vocab_size, e);
 
         self.be.sync();
-        self.kv_seq_len = token_ids.len;
+        // prefillChunk already advanced kv_seq_len.
         self.perf.addToken();
         return math_ops.argmax(self.logits_buf);
     }
@@ -2275,6 +2295,8 @@ pub const Qwen35Model = struct {
 
     /// Send KV cache to a peer via transport (for disaggregated prefill/decode).
     pub fn sendKvCache(self: *Qwen35Model, transport: *TransportMod.Transport) !void {
+        // The transfer walks paged_cache, which a tiered model leaves undefined.
+        if (self.tiered_cache != null) return error.TieredKvTransferUnsupported;
         const kvd = self.paged_cache.kv_dim;
         const bs = self.paged_cache.block_size;
         const elems_per_block = @as(usize, bs) * kvd;
@@ -2296,6 +2318,7 @@ pub const Qwen35Model = struct {
 
     /// Receive KV cache from a peer via transport.
     pub fn recvKvCache(self: *Qwen35Model, transport: *TransportMod.Transport) !void {
+        if (self.tiered_cache != null) return error.TieredKvTransferUnsupported;
         const kvd = self.paged_cache.kv_dim;
         const bs = self.paged_cache.block_size;
         const elems_per_block = @as(usize, bs) * kvd;
@@ -2312,7 +2335,7 @@ pub const Qwen35Model = struct {
         // Ensure we have enough blocks
         while (self.kv_seq_len < seq_len) {
             if (self.kv_seq_len > 0 and self.kv_seq_len % bs == 0) {
-                self.block_allocator.appendBlock(&self.seq_table) catch break;
+                try self.block_allocator.appendBlock(&self.seq_table);
             }
             self.kv_seq_len += 1;
         }
@@ -2951,4 +2974,87 @@ test "fuzz: all qwen35 functions" {
             }
         }
     }.f, .{});
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A two-layer pure-attention Qwen3 with f32 weights on the CPU backend, run
+// long enough to cross the 256-position KV block boundary.
+
+const Synth = model_mod.SyntheticDense;
+const test_ctx: u32 = 1024;
+
+/// Synthetic model plus everything it points into. Pinned: initialize in place.
+const TestQwen35 = struct {
+    synth: Synth,
+    meta_u32: [8]model_mod.MockFormat.MetaU32,
+    cpu_be: backend_mod.CpuBackend,
+    m: Qwen35Model,
+
+    fn init(self: *TestQwen35) !void {
+        self.meta_u32 = .{
+            .{ .key = "qwen35.block_count", .value = Synth.n_layers },
+            .{ .key = "qwen35.embedding_length", .value = Synth.embd },
+            .{ .key = "qwen35.attention.head_count", .value = Synth.n_head },
+            .{ .key = "qwen35.attention.head_count_kv", .value = Synth.n_head_kv },
+            .{ .key = "qwen35.attention.key_length", .value = Synth.head_dim },
+            .{ .key = "qwen35.feed_forward_length", .value = Synth.n_ff },
+            .{ .key = "qwen35.context_length", .value = test_ctx },
+            .{ .key = "qwen35.full_attention_interval", .value = 1 },
+        };
+        self.synth.init(&self.meta_u32);
+        self.cpu_be = .{};
+        self.m = try Qwen35Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
+        self.m.block_allocator.setCachePtr(&self.m.paged_cache);
+    }
+
+    fn deinit(self: *TestQwen35) void {
+        self.m.deinit();
+    }
+};
+
+fn expectQwen35PrefillMatchesForward(splits: []const usize, prefill_chunk: usize) !void {
+    const toks = Synth.tokens(300);
+    const batched = try std.testing.allocator.create(TestQwen35);
+    defer std.testing.allocator.destroy(batched);
+    try batched.init();
+    defer batched.deinit();
+    const seq = try std.testing.allocator.create(TestQwen35);
+    defer std.testing.allocator.destroy(seq);
+    try seq.init();
+    defer seq.deinit();
+
+    // ModelStorage.setChunkSize writes the CLI prefill batch size here after init.
+    batched.m.chunk_size = prefill_chunk;
+    var start: usize = 0;
+    for (splits) |end| {
+        _ = try batched.m.prefill(toks[start..end]);
+        start = end;
+    }
+    for (toks[0..start]) |t| _ = try seq.m.forward(t);
+
+    try std.testing.expectEqual(start, batched.m.kv_seq_len);
+    try Synth.expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
+}
+
+test "Qwen35 prefill across KV blocks matches sequential forward" {
+    try expectQwen35PrefillMatchesForward(&.{300}, 256);
+}
+
+test "Qwen35 prefill continues from the current KV length" {
+    try expectQwen35PrefillMatchesForward(&.{ 100, 150 }, 256);
+}
+
+fn initDeinitQwen35(allocator: Allocator, synth: *Synth, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try Qwen35Model.init(allocator, synth.format(), .{ .cpu = cpu_be }, test_ctx, .f32, .f32, null);
+    m.block_allocator.setCachePtr(&m.paged_cache);
+    m.deinit();
+}
+
+test "Qwen35 init frees everything when an allocation fails" {
+    const tm = try std.testing.allocator.create(TestQwen35);
+    defer std.testing.allocator.destroy(tm);
+    try tm.init();
+    defer tm.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitQwen35, .{ &tm.synth, &tm.cpu_be });
 }

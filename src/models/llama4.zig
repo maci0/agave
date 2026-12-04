@@ -56,13 +56,20 @@ const default_rms_eps: f32 = 1e-5;
 /// Default NoPE interval: every Nth layer is global (NoPE). Value 4 means
 /// layers 3, 7, 11, ... are NoPE (3 RoPE then 1 NoPE repeating).
 const default_nope_interval: u32 = 4;
-/// Default chunk size for local (RoPE) chunked attention.
+/// Default chunk size for local (RoPE) chunked attention. A metadata value
+/// must be 0 (off) or a multiple of the KV block size, so every attention
+/// chunk starts on a block boundary.
 const default_chunk_size: u32 = 8192;
+/// Positions per paged KV block.
+const paged_block_size: u16 = 256;
 /// Default prefill chunk size (tokens per batched GEMM).
-/// Must not exceed paged_block_size (256), sdpaPrefill writes KV into a
-/// single-block view returned by getLayerKvView, so a larger chunk would
-/// overflow the block boundary.
+/// Must not exceed paged_block_size: sdpaPrefill writes KV into the
+/// single-block view returned by getLayerKvView.
 const default_pf_chunk_size: u32 = 256;
+comptime {
+    std.debug.assert(default_pf_chunk_size <= paged_block_size);
+    std.debug.assert(default_chunk_size % paged_block_size == 0);
+}
 /// Default fallback maximum sequence length.
 const default_max_seq_len: usize = 131072;
 /// Floor scale for NoPE temperature computation.
@@ -98,7 +105,7 @@ pub const Llama4Model = struct {
     /// NoPE interval: every Nth layer uses global NoPE attention.
     nope_interval: u32,
     /// Chunk size for local (RoPE) chunked attention.
-    chunk_size: u32,
+    attn_chunk_size: u32,
     /// Number of experts (0 = all layers dense).
     n_experts: u32,
     /// Number of active experts per token (top-k, always 1 for Llama 4).
@@ -196,6 +203,9 @@ pub const Llama4Model = struct {
         const expert_ff = f.getArchU32(arch, "expert_feed_forward_length") orelse n_ff;
         const max_ff: usize = @max(n_ff, expert_ff);
 
+        const attn_chunk_size = f.getArchU32(arch, "attention.sliding_window") orelse default_chunk_size;
+        if (attn_chunk_size % paged_block_size != 0) return error.InvalidModelConfig;
+
         var self = Llama4Model{
             .n_layers = n_layers,
             .n_embd = n_embd,
@@ -208,7 +218,7 @@ pub const Llama4Model = struct {
             .rms_eps = f.getArchF32(arch, "attention.layer_norm_rms_epsilon") orelse default_rms_eps,
             .eos_token_id = f.getMetaU32("tokenizer.ggml.eos_token_id") orelse arch_mod.llama4_fallback_eos,
             .nope_interval = f.getArchU32(arch, "attention.sliding_window_pattern") orelse default_nope_interval,
-            .chunk_size = f.getArchU32(arch, "attention.sliding_window") orelse default_chunk_size,
+            .attn_chunk_size = attn_chunk_size,
             .n_experts = n_experts,
             .n_experts_active = n_experts_active,
             .attn_floor_scale = default_floor_scale,
@@ -231,7 +241,6 @@ pub const Llama4Model = struct {
             try ta.appendBlock(&self.seq_table);
             self.tiered_block_allocator = ta;
         } else {
-            const paged_block_size: u16 = 256;
             const blocks_per_layer = @divCeil(max_sl, paged_block_size);
             const num_blocks = nl * blocks_per_layer;
             self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim, num_blocks, paged_block_size);
@@ -241,6 +250,13 @@ pub const Llama4Model = struct {
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
             try self.block_allocator.appendBlock(&self.seq_table);
         }
+        // The errdefers inside the branches above end with their blocks.
+        errdefer if (self.tiered_block_allocator) |*ta| {
+            ta.freeSeqTable(&self.seq_table);
+        } else {
+            self.block_allocator.freeSeqTable(&self.seq_table);
+            self.paged_cache.deinit();
+        };
 
         self.hidden = try allocator.alloc(f32, n_embd);
         errdefer allocator.free(self.hidden);
@@ -358,6 +374,7 @@ pub const Llama4Model = struct {
     ///   8. FFN (dense SwiGLU or MoE top-1 + shared expert)
     pub fn forward(self: *Llama4Model, token_id: u32) !u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
+        try model_mod.checkTieredKvSpan(self);
 
         try model_mod.ensureKvBlock(self);
 
@@ -394,31 +411,42 @@ pub const Llama4Model = struct {
         return math_ops.argmax(self.logits_buf);
     }
 
-    /// Batched prefill: process all token_ids through all layers using batched
-    /// GEMM. Splits into chunks of `pf_chunk_size` tokens. Returns argmax of
-    /// the last token's logits.
+    /// Prefill: append token_ids after the current `kv_seq_len` and return the
+    /// argmax of the last token's logits. Positions inside the first KV block
+    /// run as batched GEMM in chunks of `pf_chunk_size` tokens; the rest run
+    /// one token at a time through `forward`.
     pub fn prefill(self: *Llama4Model, token_ids: []const u32) !u32 {
         if (token_ids.len == 0) return error.MissingTensor;
-        if (token_ids.len > self.max_seq_len) return error.KVCacheFull;
+        if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
         // MLX models: sequential per-token processing (no batched MLX GEMM kernel).
         const is_mlx = (self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor).dtype == .mlx_q;
         const cs: usize = if (is_mlx) 1 else self.pf_chunk_size;
-        if (cs <= 1 or token_ids.len == 1) {
+        // sdpaPrefill reads and writes KV through the contiguous first block
+        // (getLayerKvView), so only positions inside it are batched. Those are
+        // also inside the first attention chunk (attn_chunk_size is 0 or a
+        // multiple of the block size), so full causal attention is exact there.
+        const n_batched = @min(token_ids.len, model_mod.kvBlockSize(self) -| self.kv_seq_len);
+        if (cs <= 1 or n_batched <= 1) {
             var last: u32 = 0;
             for (token_ids) |tid| last = try self.forward(tid);
             return last;
         }
 
         var offset: usize = 0;
-        while (offset < token_ids.len) {
-            const chunk_len = @min(cs, token_ids.len - offset);
-            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(offset));
+        while (offset < n_batched) {
+            const chunk_len = @min(cs, n_batched - offset);
+            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
             offset += chunk_len;
+        }
+        if (n_batched < token_ids.len) {
+            var last: u32 = 0;
+            for (token_ids[n_batched..]) |tid| last = try self.forward(tid);
+            return last;
         }
 
         // Final: rmsNorm + logits on the LAST token only
-        const last_in_chunk = (token_ids.len - 1) % cs;
+        const last_in_chunk = (n_batched - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
@@ -431,7 +459,7 @@ pub const Llama4Model = struct {
 
         self.be.sync();
 
-        self.kv_seq_len = token_ids.len;
+        // prefillChunk already advanced kv_seq_len.
         self.perf.addToken();
         return math_ops.argmax(self.logits_buf);
     }
@@ -772,10 +800,28 @@ pub const Llama4Model = struct {
         const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        if (!is_nope and self.chunk_size > 0) {
-            // Chunked attention: attend within non-overlapping chunks of chunk_size.
-            // Window start = floor(pos / chunk_size) * chunk_size
-            const cs: usize = self.chunk_size;
+        if (!is_nope and self.attn_chunk_size > 0 and self.isMultiBlock(li)) {
+            // Chunked attention over paged KV. attn_chunk_size is a multiple of
+            // the block size (checked at init), so the window is whole blocks.
+            const cs: usize = self.attn_chunk_size;
+            const win_start = (self.kv_seq_len / cs) * cs;
+            self.be.sdpaPaged(
+                self.q_buf.ptr,
+                self.getPagedKvView(li, win_start),
+                self.k_buf.ptr,
+                self.v_buf.ptr,
+                self.attn_out.ptr,
+                nh,
+                nkv,
+                hd,
+                attn_scale,
+                .f32,
+                .f32,
+            );
+        } else if (!is_nope and self.attn_chunk_size > 0) {
+            // Chunked attention: attend within non-overlapping chunks of attn_chunk_size.
+            // Window start = floor(pos / attn_chunk_size) * attn_chunk_size
+            const cs: usize = self.attn_chunk_size;
             const win_start = (self.kv_seq_len / cs) * cs;
             const win_len = self.kv_seq_len + 1 - win_start;
             attn_ops.scaledDotProductAttention(
@@ -801,7 +847,7 @@ pub const Llama4Model = struct {
             // Full attention with paged KV cache
             self.be.sdpaPaged(
                 self.q_buf.ptr,
-                self.getPagedKvView(li),
+                self.getPagedKvView(li, 0),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -1040,18 +1086,25 @@ pub const Llama4Model = struct {
 
     const PagedKvView = kvcache.PagedKvView;
 
-    fn getPagedKvView(self: *Llama4Model, layer: usize) PagedKvView {
+    /// Paged view of `layer`'s KV from position `first_pos` (a multiple of the
+    /// block size) to `kv_seq_len`. Paged cache only.
+    fn getPagedKvView(self: *Llama4Model, layer: usize, first_pos: usize) PagedKvView {
+        const bs: usize = self.paged_cache.block_size;
+        std.debug.assert(first_pos % bs == 0 and first_pos <= self.kv_seq_len);
         return PagedKvView.initView(
-            self.seq_table.block_table[layer],
+            self.seq_table.block_table[layer][first_pos / bs ..],
             self.paged_cache.blocks,
             self.paged_cache.block_size,
             self.paged_cache.kv_dim,
-            self.kv_seq_len,
+            self.kv_seq_len - first_pos,
         );
     }
 
+    /// True when `layer`'s KV spans more than one paged block. Always false
+    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
+    /// it at one block).
     fn isMultiBlock(self: *Llama4Model, layer: usize) bool {
-        return self.paged_cache.block_size > 0 and self.seq_table.block_table[layer].len > 1;
+        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
     }
 
     /// Embedding lookup: fetch token embedding from weight table.
@@ -1382,4 +1435,141 @@ test "fuzz: all llama4 pub functions" {
             try std.testing.expect(m.cancelled.load(.monotonic));
         }
     }.f, .{});
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A two-layer dense Llama 4 with f32 weights, small enough for the CPU
+// backend, run long enough to cross the 256-position KV block boundary.
+
+const Synth = model_mod.SyntheticDense;
+const test_ctx: u32 = 1024;
+const testTokens = Synth.tokens;
+const expectLogitsClose = Synth.expectLogitsClose;
+
+/// Synthetic model plus everything it points into. Pinned: initialize in place.
+const TestLlama4 = struct {
+    synth: Synth,
+    meta_u32: [9]model_mod.MockFormat.MetaU32,
+    cpu_be: backend_mod.CpuBackend,
+    m: Llama4Model,
+
+    fn init(self: *TestLlama4, attn_chunk: u32, nope_interval: u32) !void {
+        self.meta_u32 = .{
+            .{ .key = "llama4.block_count", .value = Synth.n_layers },
+            .{ .key = "llama4.embedding_length", .value = Synth.embd },
+            .{ .key = "llama4.attention.head_count", .value = Synth.n_head },
+            .{ .key = "llama4.attention.head_count_kv", .value = Synth.n_head_kv },
+            .{ .key = "llama4.attention.key_length", .value = Synth.head_dim },
+            .{ .key = "llama4.feed_forward_length", .value = Synth.n_ff },
+            .{ .key = "llama4.context_length", .value = test_ctx },
+            .{ .key = "llama4.attention.sliding_window", .value = attn_chunk },
+            .{ .key = "llama4.attention.sliding_window_pattern", .value = nope_interval },
+        };
+        self.synth.init(&self.meta_u32);
+        self.cpu_be = .{};
+        self.m = try Llama4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
+        self.m.block_allocator.setCachePtr(&self.m.paged_cache);
+    }
+
+    fn deinit(self: *TestLlama4) void {
+        self.m.deinit();
+    }
+};
+
+test "Llama4 prefill across KV blocks matches sequential forward" {
+    const toks = testTokens(300);
+    const batched = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(batched);
+    try batched.init(512, 2);
+    defer batched.deinit();
+    const seq = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(seq);
+    try seq.init(512, 2);
+    defer seq.deinit();
+
+    _ = try batched.m.prefill(&toks);
+    for (toks) |t| _ = try seq.m.forward(t);
+
+    try std.testing.expectEqual(toks.len, batched.m.kv_seq_len);
+    try expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
+}
+
+test "Llama4 prefill continues from the current KV length" {
+    const toks = testTokens(150);
+    const batched = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(batched);
+    try batched.init(512, 2);
+    defer batched.deinit();
+    const seq = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(seq);
+    try seq.init(512, 2);
+    defer seq.deinit();
+
+    _ = try batched.m.prefill(toks[0..100]);
+    _ = try batched.m.prefill(toks[100..]);
+    for (toks) |t| _ = try seq.m.forward(t);
+
+    try std.testing.expectEqual(toks.len, batched.m.kv_seq_len);
+    try expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
+}
+
+test "Llama4 chunked attention reads every KV block in its window" {
+    // A 512-position window over 300 positions is full attention, so the
+    // chunked path must match a model with chunking off.
+    const toks = testTokens(300);
+    const chunked = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(chunked);
+    try chunked.init(512, 0);
+    defer chunked.deinit();
+    const full = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(full);
+    try full.init(0, 0);
+    defer full.deinit();
+
+    for (toks) |t| {
+        _ = try chunked.m.forward(t);
+        _ = try full.m.forward(t);
+    }
+    try expectLogitsClose(full.m.logits_buf, chunked.m.logits_buf);
+}
+
+test "Llama4 chunked attention restarts at a chunk boundary in a later KV block" {
+    // With a 256-position window, positions 256.. attend only to themselves.
+    // RoPE scores depend on relative position, so a fresh model fed only the
+    // tail tokens must produce the same logits.
+    const toks = testTokens(300);
+    const window: u32 = paged_block_size;
+    const long = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(long);
+    try long.init(window, 0);
+    defer long.deinit();
+    const tail = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tail);
+    try tail.init(window, 0);
+    defer tail.deinit();
+
+    for (toks) |t| _ = try long.m.forward(t);
+    for (toks[window..]) |t| _ = try tail.m.forward(t);
+    try expectLogitsClose(tail.m.logits_buf, long.m.logits_buf);
+}
+
+test "Llama4 init rejects an attention chunk that is not a whole number of KV blocks" {
+    const tm = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tm);
+    try std.testing.expectError(error.InvalidModelConfig, tm.init(paged_block_size + 1, 0));
+}
+
+fn initDeinitLlama4(allocator: Allocator, synth: *Synth, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try Llama4Model.init(allocator, synth.format(), .{ .cpu = cpu_be }, test_ctx, .f32, .f32, null);
+    m.block_allocator.setCachePtr(&m.paged_cache);
+    m.deinit();
+}
+
+test "Llama4 init frees everything when an allocation fails" {
+    const tm = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tm);
+    try tm.init(paged_block_size, 2);
+    defer tm.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitLlama4, .{ &tm.synth, &tm.cpu_be });
 }
