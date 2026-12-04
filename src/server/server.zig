@@ -859,7 +859,11 @@ const Server = struct {
         for (self.conversations.items[0..n], 0..) |*conv, i| {
             const msgs = try arena.alloc(Message, conv.messages.items.len);
             for (conv.messages.items, 0..) |m, j| {
-                msgs[j] = .{ .role = m.role, .content = try arena.dupe(u8, m.content) };
+                msgs[j] = .{
+                    .role = m.role,
+                    .content = try arena.dupe(u8, m.content),
+                    .tool_call_id = if (m.tool_call_id) |id| try arena.dupe(u8, id) else null,
+                };
             }
             views[i] = .{
                 .id = conv.id,
@@ -915,31 +919,23 @@ const Server = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var views_buf: [max_conversations]conv_store.ConvView = undefined;
-        var n: usize = 0;
+        var views: []conv_store.ConvView = &.{};
         var active_id: u32 = 0;
         var next_id: u32 = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            n = @min(self.conversations.items.len, max_conversations);
-            for (self.conversations.items[0..n], 0..) |*conv, i| {
-                views_buf[i] = .{
-                    .id = conv.id,
-                    .title = arena.dupe(u8, conv.titleSlice()) catch {
-                        self.metrics.recordConvStoreSaveFailure();
-                        return;
-                    },
-                    .messages = arena.dupe(Message, conv.messages.items) catch {
-                        self.metrics.recordConvStoreSaveFailure();
-                        return;
-                    },
-                };
-            }
+            // Deep copy: the save runs unlocked, and a concurrent delete,
+            // /clear or /reset wipes and frees the live message slices.
+            views = self.snapshotConversationsLocked(arena) catch |err| {
+                self.metrics.recordConvStoreSaveFailure();
+                std.log.err("conversation snapshot failed: {}; history is not persisted", .{err});
+                return;
+            };
             active_id = self.active_id;
             next_id = self.next_id;
         }
-        self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views_buf[0..n]);
+        self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views);
     }
 
     /// Restore conversations from `conv_store_path`. Caller must hold self.mutex
@@ -10458,4 +10454,45 @@ test "every chat template declares usable tool and reasoning delimiters" {
         try std.testing.expect(t.tool_call_close.len > 0);
         try std.testing.expect(!std.mem.eql(u8, t.tool_call_open, t.tool_call_close));
     }
+}
+
+test "conversation snapshot survives a delete and keeps tool_call_id" {
+    // persistConversations saves the snapshot after releasing `mutex`, so a
+    // concurrent delete, /clear or /reset can wipe and free the live messages
+    // mid-save. The snapshot must own every slice, tool_call_id included.
+    const allocator = std.testing.allocator;
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(allocator),
+    };
+    defer server.idem.deinit();
+    defer server.conversations.deinit(allocator);
+
+    var conv = Conversation{ .id = 1 };
+    try conv.messages.append(allocator, .{
+        .role = .tool,
+        .content = try allocator.dupe(u8, "ok"),
+        .tool_call_id = try allocator.dupe(u8, "call_1"),
+    });
+    try server.conversations.append(allocator, conv);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const views = try server.snapshotConversationsLocked(arena_state.allocator());
+
+    // The delete that races the unlocked save.
+    server.conversations.items[0].freeMessages(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), views.len);
+    try std.testing.expectEqualStrings("ok", views[0].messages[0].content);
+    try std.testing.expectEqualStrings("call_1", views[0].messages[0].tool_call_id orelse "");
 }
