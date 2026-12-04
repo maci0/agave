@@ -698,17 +698,11 @@ pub const VisionEncoder = struct {
     /// Only called when self.debug is true.
     fn dumpBuf(self: *const VisionEncoder, filename: []const u8, data: []const f32) void {
         _ = self;
-        const fd = std.posix.openat(std.posix.AT.FDCWD, filename, .{
-            .ACCMODE = .RDWR,
-            .CREAT = true,
-        }, 0o644) catch |err| {
-            std.log.warn("vision debug: failed to create {s}: {s}", .{ filename, @errorName(err) });
+        writeDump(std.posix.AT.FDCWD, filename, data) catch |err| {
+            std.log.warn("vision debug: failed to write {s}: {s}", .{ filename, @errorName(err) });
             return;
         };
-        defer _ = std.posix.system.close(fd);
-        const bytes: []const u8 = @as([*]const u8, @ptrCast(data.ptr))[0 .. data.len * @sizeOf(f32)];
-        _ = std.posix.system.write(fd, bytes.ptr, bytes.len);
-        std.log.info("vision debug: dumped {s} ({d} floats, {d} bytes)", .{ filename, data.len, bytes.len });
+        std.log.info("vision debug: dumped {s} ({d} floats, {d} bytes)", .{ filename, data.len, data.len * @sizeOf(f32) });
     }
 
     // ── Preprocessing ─────────────────────────────────────────────
@@ -1536,6 +1530,24 @@ pub const VisionEncoder = struct {
 };
 
 // ── Module-level helper functions ─────────────────────────────────
+
+/// Write `data` as raw f32 bytes to `filename` under `dir`, replacing any
+/// earlier contents.
+fn writeDump(dir: std.posix.fd_t, filename: []const u8, data: []const f32) (std.posix.OpenError || error{WriteFailed})!void {
+    const fd = try std.posix.openat(dir, filename, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    }, 0o644);
+    defer _ = std.posix.system.close(fd);
+    const bytes = std.mem.sliceAsBytes(data);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) return error.WriteFailed;
+        off += @intCast(n);
+    }
+}
 
 /// Weight dtypes `batchGemm` hands to `Backend.gemm`. The vision encoder has
 /// no other matmul path.
@@ -2468,6 +2480,18 @@ test "vision init rejects a Qwen head_dim not divisible by 4" {
     // embd 8 over 4 heads is head_dim 2.
     tv.setMeta("clip.vision.attention.head_count", 4);
     try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision writeDump replaces a longer earlier dump" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long = [_]f32{ 1, 2, 3, 4 };
+    const short = [_]f32{5};
+    try writeDump(tmp.dir.handle, "dump.bin", &long);
+    try writeDump(tmp.dir.handle, "dump.bin", &short);
+    var buf: [64]u8 = undefined;
+    const got = try tmp.dir.readFile(std.testing.io, "dump.bin", &buf);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&short), got);
 }
 
 test "attention_chunk_size guard" {
