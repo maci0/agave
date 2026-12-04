@@ -170,6 +170,31 @@ pub const Llama4Model = struct {
 
     // ── Initialization ──────────────────────────────────────────
 
+    /// Reject at load what the FFN paths would otherwise hit mid-forward. A
+    /// layer with a router is MoE: it needs the packed expert tensors, an
+    /// expert count the router logits cover, a top-k that fits the
+    /// `max_active_experts` selection arrays, and a shared expert that is
+    /// either absent or complete. Every other layer needs dense gate, up and down.
+    fn validateFfnTensors(f: Format, n_layers: u32, n_experts: u32, n_active: u32) error{ MissingTensor, InvalidModelConfig }!void {
+        const moe_names = [_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+        const shared_names = [_][]const u8{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+        const dense_names = [_][]const u8{ "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
+        for (0..n_layers) |l| {
+            const li: u32 = @intCast(l);
+            if (f.layerTensor(li, "ffn_gate_inp.weight") == null) {
+                for (dense_names) |s| if (f.layerTensor(li, s) == null) return error.MissingTensor;
+                continue;
+            }
+            if (n_active == 0 or n_active > max_active_experts or n_active > n_experts) return error.InvalidModelConfig;
+            for (moe_names) |s| if (f.layerTensor(li, s) == null) return error.MissingTensor;
+            var n_shared: usize = 0;
+            for (shared_names) |s| {
+                if (f.layerTensor(li, s) != null) n_shared += 1;
+            }
+            if (n_shared != 0 and n_shared != shared_names.len) return error.MissingTensor;
+        }
+    }
+
     /// Initialize the model from format metadata and allocate all working buffers.
     /// When `tiered_cache` is provided, the model uses tiered block allocation
     /// instead of creating its own PagedKvCache (the tiered cache is owned externally).
@@ -202,6 +227,7 @@ pub const Llama4Model = struct {
 
         const attn_chunk_size = f.getArchU32(arch, "attention.sliding_window") orelse default_chunk_size;
         if (attn_chunk_size % paged_block_size != 0) return error.InvalidModelConfig;
+        try validateFfnTensors(f, n_layers, n_experts, n_experts_active);
 
         var self = Llama4Model{
             .n_layers = n_layers,
@@ -572,18 +598,18 @@ pub const Llama4Model = struct {
             try self.prefillMoeLayer(li, n_tok);
         } else {
             // Dense FFN: fully batched
-            self.prefillDenseFFN(li, n_tok);
+            try self.prefillDenseFFN(li, n_tok);
         }
     }
 
     /// Dense SwiGLU FFN during prefill: batched gate+up GEMM, siluMul, down GEMM, residual.
-    fn prefillDenseFFN(self: *Llama4Model, li: u32, n_tok: usize) void {
+    fn prefillDenseFFN(self: *Llama4Model, li: u32, n_tok: usize) !void {
         const e: usize = self.n_embd;
         const ff: usize = self.n_ff;
 
-        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return;
-        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return;
-        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return;
+        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
+        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
+        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
         self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
         self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
 
@@ -629,10 +655,7 @@ pub const Llama4Model = struct {
 
             // Softmax over router logits
             {
-                var max_logit: f32 = self.router_logits[0];
-                for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-                    max_logit = self.router_logits[i];
-                };
+                const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
                 var sum_e: f32 = 0.0;
                 for (0..n_exp) |i| {
                     self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -681,8 +704,8 @@ pub const Llama4Model = struct {
 
             // Shared expert (optional)
             if (shared_gate) |sg| {
-                const su = shared_up orelse continue;
-                const sd = shared_down orelse continue;
+                const su = shared_up orelse return error.MissingTensor;
+                const sd = shared_down orelse return error.MissingTensor;
                 const shared_ff: usize = @intCast(sg.dims[0]);
 
                 self.be.beginBatch();
@@ -955,10 +978,7 @@ pub const Llama4Model = struct {
 
         // Softmax over router logits, then top-K selection
         {
-            var max_logit: f32 = self.router_logits[0];
-            for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-                max_logit = self.router_logits[i];
-            };
+            const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
             var sum_e: f32 = 0.0;
             for (0..n_exp) |i| {
                 self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -1489,6 +1509,45 @@ test "Llama4 chunked attention restarts at a chunk boundary in a later KV block"
     for (toks) |t| _ = try long.m.forward(t);
     for (toks[window..]) |t| _ = try tail.m.forward(t);
     try expectLogitsClose(tail.m.logits_buf, long.m.logits_buf);
+}
+
+/// Layer-0 tensors named by `names`, all pointing at one dummy byte.
+fn ffnMock(comptime names: []const []const u8) [names.len]model_mod.MockFormat.NamedTensor {
+    const dummy = struct {
+        var byte: u8 = 0;
+    };
+    var out: [names.len]model_mod.MockFormat.NamedTensor = undefined;
+    inline for (names, 0..) |n, i| out[i] = .{ .name = "blk.0." ++ n, .info = .{
+        .name = "blk.0." ++ n,
+        .n_dims = 1,
+        .dims = .{ 1, 0, 0, 0 },
+        .dtype = .f32,
+        .data_ptr = @ptrCast(&dummy.byte),
+    } };
+    return out;
+}
+
+test "Llama4 load rejects a dense layer missing an FFN tensor" {
+    var tensors = ffnMock(&.{ "ffn_gate.weight", "ffn_up.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    try std.testing.expectError(error.MissingTensor, Llama4Model.validateFfnTensors(mock.format(), 1, 0, 1));
+}
+
+test "Llama4 load rejects an expert config the router cannot select from" {
+    var tensors = ffnMock(&.{ "ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    const f = mock.format();
+    try Llama4Model.validateFfnTensors(f, 1, 16, 1);
+    // MoE detected from tensors while expert_count defaulted to 0.
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 0, 1));
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 128, max_active_experts + 1));
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 4, 5));
+}
+
+test "Llama4 load rejects a partial shared expert" {
+    var tensors = ffnMock(&.{ "ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    try std.testing.expectError(error.MissingTensor, Llama4Model.validateFfnTensors(mock.format(), 1, 16, 1));
 }
 
 test "Llama4 init rejects an attention chunk that is not a whole number of KV blocks" {
