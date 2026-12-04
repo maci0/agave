@@ -148,13 +148,9 @@ pub const PagedKvCache = struct {
             return;
         }
         // Debug-mode per-block double-free check: scan free list for this block.
-        if (builtin.mode.runtimeSafety()) {
-            for (self.free_list.items) |fid| {
-                if (fid == block_id) {
-                    std.log.warn("freeBlock: block {d} already on free list, ignoring double-free", .{block_id});
-                    return;
-                }
-            }
+        if (builtin.mode.runtimeSafety() and std.mem.findScalar(u32, self.free_list.items, block_id) != null) {
+            std.log.warn("freeBlock: block {d} already on free list, ignoring double-free", .{block_id});
+            return;
         }
         // ref_count == 0 is the shared "block is free" marker (see CacheBlock);
         // the paged cache must agree with TieredKvCache or a released block
