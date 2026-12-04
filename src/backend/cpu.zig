@@ -64,7 +64,7 @@ fn detectCpuModel() []const u8 {
 
     if (cpu_model_detected.load(.acquire)) return cpu_model_buf[0..cpu_model_len];
 
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         var len: usize = cpu_model_buf.len;
         const rc = std.c.sysctlbyname("machdep.cpu.brand_string", &cpu_model_buf, &len, null, 0);
         if (rc == 0 and len > 0) {
@@ -73,7 +73,7 @@ fn detectCpuModel() []const u8 {
             cpu_model_detected.store(true, .release);
             return cpu_model_buf[0..cpu_model_len];
         }
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         // x86 uses "model name\t: ...", ARM uses "Model\t: ..." or "Hardware\t: ...".
         var read_buf: [cpuinfo_read_buf_size]u8 = undefined;
         const data = readSmallFile("/proc/cpuinfo", &read_buf);
@@ -88,9 +88,9 @@ fn detectCpuModel() []const u8 {
             "Hardware\t: ", // older ARM kernels
         };
         for (needles) |needle| {
-            if (std.mem.indexOf(u8, data, needle)) |pos| {
+            if (std.mem.find(u8, data, needle)) |pos| {
                 const start = pos + needle.len;
-                const end = std.mem.indexOfScalarPos(u8, data, start, '\n') orelse data.len;
+                const end = std.mem.findScalarPos(u8, data, start, '\n') orelse data.len;
                 const name_len = @min(end - start, cpu_model_buf.len);
                 @memcpy(cpu_model_buf[0..name_len], data[start..][0..name_len]);
                 cpu_model_len = name_len;
@@ -101,14 +101,14 @@ fn detectCpuModel() []const u8 {
         // ARM/RISC-V without a friendly name: return implementer+part as fallback.
         const impl_needle = "CPU implementer\t: ";
         const part_needle = "CPU part\t: ";
-        if (std.mem.indexOf(u8, data, impl_needle)) |ipos| {
+        if (std.mem.find(u8, data, impl_needle)) |ipos| {
             const istart = ipos + impl_needle.len;
-            const iend = std.mem.indexOfScalarPos(u8, data, istart, '\n') orelse data.len;
-            const ppos = std.mem.indexOf(u8, data, part_needle) orelse 0;
+            const iend = std.mem.findScalarPos(u8, data, istart, '\n') orelse data.len;
+            const ppos = std.mem.find(u8, data, part_needle) orelse 0;
             const pstart = if (ppos > 0) ppos + part_needle.len else 0;
-            const pend = if (ppos > 0) std.mem.indexOfScalarPos(u8, data, pstart, '\n') orelse data.len else 0;
+            const pend = if (ppos > 0) std.mem.findScalarPos(u8, data, pstart, '\n') orelse data.len else 0;
             if (ppos > 0) {
-                const n = std.fmt.bufPrint(&cpu_model_buf, "ARM impl={s} part={s}", .{ data[istart..iend], data[pstart..pend] }) catch {
+                const n = std.mem.print(&cpu_model_buf, "ARM impl={s} part={s}", .{ data[istart..iend], data[pstart..pend] }) catch {
                     cpu_model_detected.store(true, .release);
                     return "";
                 };
@@ -130,7 +130,7 @@ fn detectCpuModel() []const u8 {
 /// `vm.page_free_count`) as 64-bit. Probe 64-bit first, then fall back to
 /// 32-bit so a 32-bit key does not report 0 on a claimed macOS target.
 fn sysctlU64(comptime name: [*:0]const u8) usize {
-    if (comptime builtin.os.tag != .macos) return 0;
+    if (comptime builtin.target.os.tag != .macos) return 0;
     var val64: u64 = 0;
     var len: usize = @sizeOf(u64);
     if (std.c.sysctlbyname(name, @ptrCast(&val64), &len, null, 0) == 0 and len == @sizeOf(u64))
@@ -144,7 +144,7 @@ fn sysctlU64(comptime name: [*:0]const u8) usize {
 
 /// Parse a Linux sysfs cache size file (e.g., "32K", "4096K", "16M").
 fn parseSysfsCacheSize(path: []const u8) usize {
-    if (comptime builtin.os.tag != .linux) return 0;
+    if (comptime builtin.target.os.tag != .linux) return 0;
     var buf: [32]u8 = undefined;
     const raw = readSmallFile(path, &buf);
     if (raw.len == 0) return 0;
@@ -168,7 +168,7 @@ fn parseSysfsCacheSize(path: []const u8) usize {
 /// Read a kB-denominated `/proc/meminfo` line ("MemTotal:  16342156 kB") and
 /// return it in bytes. Returns 0 when the line is absent or malformed.
 fn parseMeminfoKb(data: []const u8, needle: []const u8) usize {
-    const pos = std.mem.indexOf(u8, data, needle) orelse return 0;
+    const pos = std.mem.find(u8, data, needle) orelse return 0;
     var i = pos + needle.len;
     while (i < data.len and data[i] == ' ') i += 1;
     var val: usize = 0;
@@ -181,9 +181,9 @@ fn parseMeminfoKb(data: []const u8, needle: []const u8) usize {
 }
 
 pub fn detectSystemMem() usize {
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         return sysctlU64("hw.memsize");
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         var read_buf: [meminfo_read_buf_size]u8 = undefined;
         return parseMeminfoKb(readSmallFile("/proc/meminfo", &read_buf), "MemTotal:");
     }
@@ -192,13 +192,13 @@ pub fn detectSystemMem() usize {
 
 /// Detect available (free) system memory in bytes.
 pub fn detectAvailMem() usize {
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         // vm.page_free_count × hw.pagesize, conservative (free pages only)
         const free_pages = sysctlU64("vm.page_free_count");
         const page_size = sysctlU64("hw.pagesize");
         if (free_pages > 0 and page_size > 0) return std.math.mul(usize, free_pages, page_size) catch 0;
         return 0;
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         var read_buf: [memavail_read_buf_size]u8 = undefined;
         return parseMeminfoKb(readSmallFile("/proc/meminfo", &read_buf), "MemAvailable:");
     }
@@ -221,20 +221,20 @@ fn cacheSlot(level: u8, typ: []const u8) enum { none, l1, l2, l3 } {
 }
 
 fn detectLinuxCacheSizes() CacheSizes {
-    if (comptime builtin.os.tag != .linux) return .{};
+    if (comptime builtin.target.os.tag != .linux) return .{};
     var result: CacheSizes = .{};
     var path_buf: [sysfs_cache_path_buf_size]u8 = undefined;
     var type_buf: [sysfs_cache_type_buf_size]u8 = undefined;
     var level_buf: [sysfs_cache_level_buf_size]u8 = undefined;
     var idx: usize = 0;
     while (idx < sysfs_cache_index_max) : (idx += 1) {
-        const type_path = std.fmt.bufPrint(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/type", .{idx}) catch continue;
+        const type_path = std.mem.print(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/type", .{idx}) catch continue;
         const typ = std.mem.trimEnd(u8, readSmallFile(type_path, &type_buf), "\n ");
         if (typ.len == 0) continue;
-        const level_path = std.fmt.bufPrint(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/level", .{idx}) catch continue;
+        const level_path = std.mem.print(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/level", .{idx}) catch continue;
         const level_raw = std.mem.trimEnd(u8, readSmallFile(level_path, &level_buf), "\n ");
         const level = std.fmt.parseInt(u8, level_raw, 10) catch continue;
-        const size_path = std.fmt.bufPrint(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/size", .{idx}) catch continue;
+        const size_path = std.mem.print(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/size", .{idx}) catch continue;
         const size = parseSysfsCacheSize(size_path);
         if (size == 0) continue;
         switch (cacheSlot(level, typ)) {
@@ -255,13 +255,13 @@ fn detectLinuxCacheSizes() CacheSizes {
 
 /// Detect CPU cache sizes (L1 data, L2, L3) in bytes.
 pub fn detectCacheSizes() CacheSizes {
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         return .{
             .l1 = sysctlU64("hw.l1dcachesize"),
             .l2 = sysctlU64("hw.l2cachesize"),
             .l3 = sysctlU64("hw.l3cachesize"),
         };
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         return detectLinuxCacheSizes();
     }
     return .{};
@@ -331,7 +331,7 @@ fn markSiblingList(data: []const u8, out: *CpuBitSet) void {
 /// exposes no usable topology (anything but Linux); callers fall back to
 /// `std.Thread.getCpuCount`.
 pub fn physicalCoreIds(out: []u32) usize {
-    if (comptime builtin.os.tag != .linux) return 0;
+    if (comptime builtin.target.os.tag != .linux) return 0;
     const linux = std.os.linux;
     // The scan below indexes `allowed` by bit, so the cap must fit the mask on
     // every word size (cpu_set_t is CPU_SETSIZE bytes, i.e. 1024 bits).
@@ -355,7 +355,7 @@ pub fn physicalCoreIds(out: []u32) usize {
         n += 1;
         bitSet(&claimed, cpu);
 
-        const path = std.fmt.bufPrint(
+        const path = std.mem.print(
             &path_buf,
             "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list",
             .{cpu},
@@ -369,10 +369,10 @@ pub fn physicalCoreIds(out: []u32) usize {
 /// where topology is unavailable. See `physicalCoreIds` for why this is the
 /// right pool size for bandwidth-bound work.
 pub fn detectPhysicalCores() usize {
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         const n = sysctlU64("hw.physicalcpu");
         if (n > 0) return n;
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         var ids: [max_logical_cpus]u32 = undefined;
         const n = physicalCoreIds(&ids);
         if (n > 0) return n;
@@ -400,7 +400,7 @@ pub fn detectOsVersion() []const u8 {
 
     if (os_version_detected.load(.acquire)) return os_version_buf[0..os_version_len];
 
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         // macOS: Try kern.osproductversion first (e.g., "14.2.1"), fall back to kern.osrelease
         var len: usize = os_version_buf.len - os_prefix_len;
         const rc = std.c.sysctlbyname("kern.osproductversion", os_version_buf[os_prefix_len..].ptr, &len, null, 0);
@@ -412,7 +412,7 @@ pub fn detectOsVersion() []const u8 {
             os_version_detected.store(true, .release);
             return os_version_buf[0..os_version_len];
         }
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         const uts = std.posix.uname();
         @memcpy(os_version_buf[0..os_prefix_len], "Linux ");
         // uts.release is a null-terminated array; find the null
@@ -556,7 +556,7 @@ pub const CpuBackend = struct {
         const V8 = @Vector(8, f32);
         const block_elems = quant.quant_block_elems; // 32
         const block_bytes = quant.q8_0_block_bytes; // 34
-        const blocks_per_row = (out_dim + block_elems - 1) / block_elems;
+        const blocks_per_row = @divCeil(out_dim, block_elems);
         @memset(y[0..out_dim], 0);
         for (0..in_dim) |j| {
             const xj = x[j];
@@ -948,7 +948,7 @@ pub const CpuBackend = struct {
     pub fn gemm(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
         // Accelerate.framework: full SGEMM for F32 weights (AMX-accelerated, ~4× faster)
         // Only available when Metal/Accelerate is linked (enable_metal controls this).
-        if (comptime builtin.os.tag == .macos and build_options.enable_metal) {
+        if (comptime builtin.target.os.tag == .macos and build_options.enable_metal) {
             if (w.dtype == .f32) {
                 const accel = @import("accelerate.zig");
                 accel.sgemm(n_tok, n_out, n_in, x, @ptrCast(@alignCast(w.data)), y);
@@ -1531,7 +1531,7 @@ test "markSiblingList, malformed input marks nothing extra" {
 test "physicalCoreIds, ids are ascending, distinct, and no more than logical CPUs" {
     var ids: [128]u32 = undefined;
     const n = physicalCoreIds(&ids);
-    if (comptime builtin.os.tag != .linux) {
+    if (comptime builtin.target.os.tag != .linux) {
         try std.testing.expectEqual(@as(usize, 0), n);
         return;
     }
@@ -1568,10 +1568,10 @@ test "detectCacheSizes, returns reasonable values" {
 
 test "detectOsVersion, returns non-empty string" {
     const version = detectOsVersion();
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         try std.testing.expect(version.len > 0);
         try std.testing.expect(std.mem.startsWith(u8, version, "macOS "));
-    } else if (comptime builtin.os.tag == .linux) {
+    } else if (comptime builtin.target.os.tag == .linux) {
         try std.testing.expect(version.len > 0);
         try std.testing.expect(std.mem.startsWith(u8, version, "Linux "));
     }
@@ -1579,7 +1579,7 @@ test "detectOsVersion, returns non-empty string" {
 
 test "detectAvailMem, returns something" {
     const avail = detectAvailMem();
-    if (comptime builtin.os.tag == .macos or builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
         // Running hosts expose a positive available-memory estimate.
         try std.testing.expect(avail > 0);
         // Sanity upper bound: less than 16 PiB (guards against unit mistakes).
@@ -1596,7 +1596,7 @@ test "parallel constants, values are reasonable" {
 // ── Autotune tests ───────────────────────────────────────────────
 
 test "parseSysfsCacheSize, returns 0 on non-linux or valid size" {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         // index0 exists on real hardware; it may be L1i or L1d depending on arch.
         const size = parseSysfsCacheSize("/sys/devices/system/cpu/cpu0/cache/index0/size");
         try std.testing.expect(size > 0);
@@ -1622,7 +1622,7 @@ test "detectCpuModel, returns non-empty on supported platforms" {
     cpu_model_detected.store(false, .release);
     cpu_model_len = 0;
     const model = detectCpuModel();
-    if (comptime builtin.os.tag == .macos or builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
         try std.testing.expect(model.len > 0);
     }
     // Calling again should return cached result (idempotent).
@@ -1631,7 +1631,7 @@ test "detectCpuModel, returns non-empty on supported platforms" {
 }
 
 test "sysctlU64, returns 0 on non-macos" {
-    if (comptime builtin.os.tag != .macos) {
+    if (comptime builtin.target.os.tag != .macos) {
         const val = sysctlU64("hw.memsize");
         try std.testing.expectEqual(@as(usize, 0), val);
     } else {
@@ -1643,7 +1643,7 @@ test "sysctlU64, returns 0 on non-macos" {
 
 test "detectCacheSizes, L1 is non-zero on real hardware" {
     const caches = detectCacheSizes();
-    if (comptime builtin.os.tag == .macos or builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
         // On real hardware L1 data cache is always present (typically 32K-128K).
         try std.testing.expect(caches.l1 > 0);
         // L1 should be at most 1 MB (sanity upper bound).

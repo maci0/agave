@@ -341,7 +341,7 @@ const rotor_rotation: Rotation = .{
 /// TurboQuant (f16 norm + packed indices).
 fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]const f32, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
 
     for (0..nb) |blk| {
         const base = blk * turbo_block_size;
@@ -383,7 +383,7 @@ fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]con
 fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const bb = comptime turboBlockBytes(bits);
     const codebook = comptime lloydMaxCodebook(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
     var sum: f32 = 0;
 
@@ -421,7 +421,7 @@ fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_d
 fn rotorMulAccum(comptime bits: u3, comptime rot: Rotation, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
     const codebook = comptime lloydMaxCodebook(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
 
     for (0..nb) |blk| {
@@ -773,7 +773,7 @@ fn storeF16(dst: [*]u8, src: [*]const f32, n: usize) void {
 }
 
 fn storeQ8_0(dst: [*]u8, src: [*]const f32, n: usize) void {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
         const base = b * block_size;
         const count = @min(block_size, n - base);
@@ -801,7 +801,7 @@ fn storeQ8_0(dst: [*]u8, src: [*]const f32, n: usize) void {
 }
 
 fn storeInt8(dst: [*]u8, src: [*]const f32, n: usize) void {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
         const base = b * block_size;
         const count = @min(block_size, n - base);
@@ -842,7 +842,7 @@ fn storeFp8(dst: [*]u8, src: [*]const f32, n: usize) void {
 }
 
 fn storeNvfp4(dst: [*]u8, src: [*]const f32, n: usize) void {
-    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    const nb = @divCeil(n, nvfp4_block);
     for (0..nb) |b| {
         const base = b * nvfp4_block;
         const count = @min(nvfp4_block, n - base);
@@ -945,7 +945,7 @@ fn dotF16(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 }
 
 fn dotQ8_0(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     var sum: f32 = 0;
     for (0..nb) |b| {
         const bp = kv_data + b * q8_0_block_bytes;
@@ -971,7 +971,7 @@ fn dotQ8_0(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 }
 
 fn dotInt8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     var sum: f32 = 0;
     for (0..nb) |b| {
         const bp = kv_data + b * int8_block_bytes;
@@ -1015,7 +1015,7 @@ fn dotFp8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 }
 
 fn dotNvfp4(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
-    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    const nb = @divCeil(n, nvfp4_block);
     var sum: f32 = 0;
     for (0..nb) |b| {
         const bp = kv_data + b * nvfp4_block_bytes;
@@ -1083,7 +1083,7 @@ pub fn kvScaledCopy(out: [*]f32, weight: f32, kv_data: [*]const u8, n: usize, kv
 
 /// Q8_0 scaled copy: out[i] = weight * scale * i8_val (no read of out).
 fn scaledCopyQ8_0(out: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
         const bp = kv_data + b * q8_0_block_bytes;
         const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
@@ -1156,7 +1156,7 @@ fn mulAccF16(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
 }
 
 fn mulAccQ8_0(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
         const bp = kv_data + b * q8_0_block_bytes;
         const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
@@ -1178,7 +1178,7 @@ fn mulAccQ8_0(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
 }
 
 fn mulAccInt8(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const nb = (n + block_size - 1) / block_size;
+    const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
         const bp = kv_data + b * int8_block_bytes;
         const scale: f32 = @as(*align(1) const f32, @ptrCast(bp)).*;
@@ -1216,7 +1216,7 @@ fn mulAccFp8(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
 }
 
 fn mulAccNvfp4(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const nb = (n + nvfp4_block - 1) / nvfp4_block;
+    const nb = @divCeil(n, nvfp4_block);
     for (0..nb) |b| {
         const bp = kv_data + b * nvfp4_block_bytes;
         const scale: f32 = quant.fp8e4m3ToF32(bp[0]);
@@ -1275,7 +1275,7 @@ fn mulAccNvfp4DsMla(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) vo
 /// Block layout: [f16 norm (2 bytes)] [packed indices (bits*32/8 bytes)]
 fn turboStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
 
     for (0..nb) |blk| {
         const base = blk * turbo_block_size;
@@ -1436,7 +1436,7 @@ inline fn unpackIndices(comptime bits: u3, src: []const u8, indices: *[32]u8) vo
 fn turboDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const bb = comptime turboBlockBytes(bits);
     const codebook = comptime lloydMaxCodebook(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2; // packed index bytes per block
 
     var sum: f32 = 0;
@@ -1488,7 +1488,7 @@ fn turboDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usi
 fn turboMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
     const codebook = comptime lloydMaxCodebook(bits);
-    const nb = (n + turbo_block_size - 1) / turbo_block_size;
+    const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
 
     for (0..nb) |blk| {
@@ -1780,7 +1780,7 @@ test "nvfp4_ds_mla 512-d roundtrip keeps rope" {
         try std.testing.expectApproxEqAbs(expected, recon[idx], 1e-4);
     }
 
-    var nvfp4_buf: [((ds_mla_latent_dim + nvfp4_block - 1) / nvfp4_block) * nvfp4_block_bytes]u8 = undefined;
+    var nvfp4_buf: [(@divCeil(ds_mla_latent_dim, nvfp4_block)) * nvfp4_block_bytes]u8 = undefined;
     kvStore(&nvfp4_buf, &src, ds_mla_latent_dim, .nvfp4);
     var nvfp4_recon: [ds_mla_latent_dim]f32 = @splat(0);
     kvMulAccum(&nvfp4_recon, 1.0, &nvfp4_buf, ds_mla_latent_dim, .nvfp4);

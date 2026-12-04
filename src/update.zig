@@ -68,21 +68,21 @@ pub fn sameRelease(running: []const u8, tag: []const u8) bool {
 /// targets is `none`; appending it asks for an asset the release does not publish.
 pub fn targetTriple(buf: []u8, arch: []const u8, os_name: []const u8, abi: []const u8) []const u8 {
     if (std.mem.eql(u8, abi, "none")) {
-        return std.fmt.bufPrint(buf, "{s}-{s}", .{ arch, os_name }) catch buf[0..0];
+        return std.mem.print(buf, "{s}-{s}", .{ arch, os_name }) catch buf[0..0];
     }
-    return std.fmt.bufPrint(buf, "{s}-{s}-{s}", .{ arch, os_name, abi }) catch buf[0..0];
+    return std.mem.print(buf, "{s}-{s}-{s}", .{ arch, os_name, abi }) catch buf[0..0];
 }
 
 pub fn thisTarget(buf: []u8) []const u8 {
-    return targetTriple(buf, @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.abi));
+    return targetTriple(buf, @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi));
 }
 
 pub fn writeAssetName(buf: []u8, tag: []const u8, target: []const u8) error{NameTooLong}![]const u8 {
-    return std.fmt.bufPrint(buf, "agave-{s}-{s}", .{ tag, target }) catch return error.NameTooLong;
+    return std.mem.print(buf, "agave-{s}-{s}", .{ tag, target }) catch return error.NameTooLong;
 }
 
 pub fn writeSidecarName(buf: []u8, asset_name: []const u8) error{NameTooLong}![]const u8 {
-    return std.fmt.bufPrint(buf, "{s}.sha256", .{asset_name}) catch return error.NameTooLong;
+    return std.mem.print(buf, "{s}.sha256", .{asset_name}) catch return error.NameTooLong;
 }
 
 fn repoPartOk(part: []const u8) bool {
@@ -96,7 +96,7 @@ fn repoPartOk(part: []const u8) bool {
 
 /// `owner/name` only. A URL, a second slash, or an empty side is not a repo.
 pub fn validRepo(text: []const u8) bool {
-    if (std.mem.indexOf(u8, text, "://") != null) return false;
+    if (std.mem.find(u8, text, "://") != null) return false;
     const slash = std.mem.findScalar(u8, text, '/') orelse return false;
     const owner = text[0..slash];
     const name = text[slash + 1 ..];
@@ -108,7 +108,7 @@ pub fn validRepo(text: []const u8) bool {
 /// any bytes are requested.
 pub fn releaseApiUrl(buf: []u8, repo: []const u8) error{ BadRepo, NameTooLong }![]const u8 {
     if (!validRepo(repo)) return error.BadRepo;
-    return std.fmt.bufPrint(buf, "https://api.github.com/repos/{s}/releases/latest", .{repo}) catch
+    return std.mem.print(buf, "https://api.github.com/repos/{s}/releases/latest", .{repo}) catch
         return error.NameTooLong;
 }
 
@@ -132,7 +132,7 @@ pub fn trustedGithubUrl(url: []const u8) bool {
         if (std.ascii.toLower(url[i]) != c) return false;
     }
     const rest = url[prefix.len..];
-    if (std.mem.indexOfAny(u8, rest, "@\\ \t\r\n") != null) return false;
+    if (std.mem.findAny(u8, rest, "@\\ \t\r\n") != null) return false;
     const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
     var host = rest[0..slash];
     if (std.mem.findScalar(u8, host, ':')) |colon| {
@@ -205,7 +205,7 @@ pub fn replaceVerified(
         const link = link_buf[0..n];
         if (link.len > 0 and link[0] == '/') break :blk link;
         const dir_end = std.mem.findScalarLast(u8, dest_name, '/') orelse break :blk link;
-        break :blk std.fmt.bufPrint(&joined_buf, "{s}/{s}", .{ dest_name[0..dir_end], link }) catch break :blk link;
+        break :blk std.mem.print(&joined_buf, "{s}/{s}", .{ dest_name[0..dir_end], link }) catch break :blk link;
     } else |err| switch (err) {
         error.NotLink, error.FileNotFound => dest_name,
         else => return err,
@@ -218,15 +218,15 @@ pub fn replaceVerified(
 }
 
 pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
+    return std.mem.print(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
 }
 
 pub fn formatNewRelease(buf: []u8, tag: []const u8, running: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "New release: {s} (running {s})", .{ tag, running });
+    return std.mem.print(buf, "New release: {s} (running {s})", .{ tag, running });
 }
 
 pub fn formatInstalled(buf: []u8, tag: []const u8, path: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "Installed {s} to {s}", .{ tag, path });
+    return std.mem.print(buf, "Installed {s} to {s}", .{ tag, path });
 }
 
 pub fn parseRelease(arena: std.mem.Allocator, body: []const u8) !Release {
@@ -287,7 +287,7 @@ fn writeOut(bytes: []const u8) void {
 
 fn fail(comptime fmt: []const u8, args: anytype) u8 {
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "Error: " ++ fmt ++ "\n", args) catch "Error: update failed\n";
+    const line = std.mem.print(&buf, "Error: " ++ fmt ++ "\n", args) catch "Error: update failed\n";
     writeErr(line);
     return 1;
 }
@@ -314,7 +314,7 @@ fn setFetchSocketTimeout(req: std.http.Client.Request, seconds: i64) void {
         std.mem.asBytes(&timeout),
     ) catch |err| {
         var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "Warning: could not set the {d}s read timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set read timeout\n";
+        const line = std.mem.print(&buf, "Warning: could not set the {d}s read timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set read timeout\n";
         writeErr(line);
     };
 }
@@ -377,8 +377,8 @@ fn fetchBody(
 
 fn replaceExecutable(io: std.Io, gpa: std.mem.Allocator, asset: []const u8) ![]const u8 {
     const exe = try std.process.executablePathAlloc(io, gpa);
-    const base = std.fs.path.basename(exe);
-    if (std.fs.path.dirname(exe)) |dir_path| {
+    const base = std.Io.Dir.path.basename(exe);
+    if (std.Io.Dir.path.dirname(exe)) |dir_path| {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
         try replaceVerified(io, dir, base, .replaced, asset);
@@ -437,13 +437,13 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
             repo_arg = arg["--repo=".len..];
         } else if (arg.len > 0 and arg[0] == '-') {
             var buf: [160]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "Error: unknown option '{s}'\n", .{arg}) catch "Error: unknown option\n";
+            const line = std.mem.print(&buf, "Error: unknown option '{s}'\n", .{arg}) catch "Error: unknown option\n";
             writeErr(line);
             writeErr("Run 'agave update --help' for more information.\n");
             return 2;
         } else {
             var buf: [160]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "Error: unexpected argument '{s}'\n", .{arg}) catch "Error: unexpected argument\n";
+            const line = std.mem.print(&buf, "Error: unexpected argument '{s}'\n", .{arg}) catch "Error: unexpected argument\n";
             writeErr(line);
             writeErr("Run 'agave update --help' for more information.\n");
             return 2;
@@ -459,7 +459,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     const api = releaseApiUrl(&api_buf, repo) catch {
         const shown = repo[0..@min(repo.len, 80)];
         var msg: [160]u8 = undefined;
-        const line = std.fmt.bufPrint(&msg, "Error: want owner/repo, not a URL (got '{s}')\n", .{shown}) catch
+        const line = std.mem.print(&msg, "Error: want owner/repo, not a URL (got '{s}')\n", .{shown}) catch
             "Error: want owner/repo, not a URL\n";
         writeErr(line);
         return 2;
@@ -468,7 +468,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     const token = config.getenv("GITHUB_TOKEN");
     var bearer_buf: [256]u8 = undefined;
     const bearer: ?[]const u8 = if (token) |t|
-        std.fmt.bufPrint(&bearer_buf, "Bearer {s}", .{t}) catch null
+        std.mem.print(&bearer_buf, "Bearer {s}", .{t}) catch null
     else
         null;
 
@@ -598,7 +598,7 @@ test "update: this target is the name the release matrix publishes" {
     }
     var live_buf: [64]u8 = undefined;
     var via_buf: [64]u8 = undefined;
-    const want = targetTriple(&via_buf, @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.abi));
+    const want = targetTriple(&via_buf, @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi));
     const got = thisTarget(&live_buf);
     try std.testing.expectEqualStrings(want, got);
     try std.testing.expect(!std.mem.endsWith(u8, got, "-none"));
@@ -820,7 +820,7 @@ test "fuzz: parseRelease over hostile GitHub API JSON" {
             const fuzzed = raw[0..len];
             var env_buf: [2048]u8 = undefined;
             const body: []const u8 = if (smith.boolWeightedWithHash(1, 1, 2)) blk: {
-                const built = std.fmt.bufPrint(&env_buf, "{{\"tag_name\":\"{s}\",\"html_url\":\"{s}\",\"assets\":{s}", .{
+                const built = std.mem.print(&env_buf, "{{\"tag_name\":\"{s}\",\"html_url\":\"{s}\",\"assets\":{s}", .{
                     fuzzed,
                     fuzzed,
                     fuzzed,

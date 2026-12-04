@@ -793,7 +793,7 @@ test "fuzz: all image functions" {
                 var buf: [256]u8 = undefined;
                 const w: u32 = @as(u32, smith.valueWithHash(u8, 200) % 4) + 1;
                 const h: u32 = @as(u32, smith.valueWithHash(u8, 201) % 4) + 1;
-                const hdr = std.fmt.bufPrint(&buf, "P6\n{d} {d}\n255\n", .{ w, h }) catch unreachable;
+                const hdr = std.mem.print(&buf, "P6\n{d} {d}\n255\n", .{ w, h }) catch unreachable;
                 const pixel_bytes = @as(usize, w) * h * rgb_channels;
                 if (hdr.len + pixel_bytes <= buf.len) {
                     for (buf[hdr.len .. hdr.len + pixel_bytes], 0..) |*b, i| {

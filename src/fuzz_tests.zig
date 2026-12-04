@@ -407,7 +407,7 @@ test "fuzz: CLI arg parser" {
             if (result.option("max-tokens")) |raw| {
                 if (result.optionU32("max-tokens")) |n| {
                     var buf: [16]u8 = undefined;
-                    const printed = try std.fmt.bufPrint(&buf, "{d}", .{n});
+                    const printed = try std.mem.print(&buf, "{d}", .{n});
                     try std.testing.expect(std.mem.endsWith(u8, raw, printed));
                 }
             }
@@ -3100,7 +3100,7 @@ test "fuzz: nested chat/completions JSON messages + tools" {
             }
 
             var body: [512]u8 = undefined;
-            const n = std.fmt.bufPrint(&body,
+            const n = std.mem.print(&body,
                 \\{{"model":"m","temperature":{d},"messages":[{{"role":"user","content":"{s}"}}],"tools":[{{"type":"function","function":{{"name":"{s}"}}}}],"stream":true}}
             , .{
                 @as(f32, @floatFromInt(smith.valueWithHash(u8, 2))) / 64.0,
@@ -3150,7 +3150,7 @@ test "fuzz: vision form/json image extract + base64 + decode" {
 
             // OpenAI-style JSON body
             var json_body: [400]u8 = undefined;
-            const jn = std.fmt.bufPrint(&json_body,
+            const jn = std.mem.print(&json_body,
                 \\{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{s}"}}}}]}}]}}
             , .{b64_buf[0..b64_len]}) catch return;
             const extracted = json.extractJsonImage(json_body[0..jn.len]);
@@ -3176,7 +3176,7 @@ test "fuzz: vision form/json image extract + base64 + decode" {
 
             // Form-encoded image field (URL-encoded base64 marker path)
             var form_body: [400]u8 = undefined;
-            const fn_written = std.fmt.bufPrint(&form_body, "message=hi&image=data%3Aimage%2Fpng%3Bbase64%2C{s}&stream=1", .{b64_buf[0..b64_len]}) catch return;
+            const fn_written = std.mem.print(&form_body, "message=hi&image=data%3Aimage%2Fpng%3Bbase64%2C{s}&stream=1", .{b64_buf[0..b64_len]}) catch return;
             if (json.extractFormImage(form_body[0..fn_written.len])) |form_b64| {
                 const url_decoded = json.urlDecode(allocator, form_b64) catch return;
                 defer allocator.free(url_decoded);
@@ -3256,7 +3256,7 @@ test "fuzz: Anthropic stop_sequences + logit_bias structure-aware" {
                 if (b.* < 0x20 or b.* == '"' or b.* == '\\') b.* = 's';
             }
             var body: [384]u8 = undefined;
-            const n = std.fmt.bufPrint(&body,
+            const n = std.mem.print(&body,
                 \\{{"temperature":{d},"stop_sequences":["{s}","</s>"],"logit_bias":{{"{d}":{d},"999":-100}},"response_format":{{"type":"json_object"}}}}
             , .{
                 @as(f32, @floatFromInt(smith.valueWithHash(u8, 2))) / 32.0,
@@ -3284,7 +3284,7 @@ test "fuzz: grammar fromJsonSchema nested + maskLogits" {
             var schema: [320]u8 = undefined;
             const kinds = [_][]const u8{ "string", "number", "integer", "boolean", "object", "array" };
             const kind = kinds[smith.indexWithHash(kinds.len, 0)];
-            const n = std.fmt.bufPrint(&schema,
+            const n = std.mem.print(&schema,
                 \\{{"type":"object","properties":{{"a":{{"type":"{s}","enum":["x","y"]}},"b":{{"type":"array","items":{{"type":"string"}}}}}},"required":["a"]}}
             , .{kind}) catch return;
             var g = grammar_mod.Grammar.fromJsonSchema(allocator, schema[0..n.len]) catch {

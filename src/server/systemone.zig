@@ -443,7 +443,7 @@ test "rejects more score levels and choices than a label alphabet holds" {
     var name_buf: [16]u8 = undefined;
     for (0..27) |i| {
         if (i > 0) try buf.append(allocator, ',');
-        try buf.appendSlice(allocator, try std.fmt.bufPrint(&name_buf, "\"v{d}\":\"\"", .{i}));
+        try buf.appendSlice(allocator, try std.mem.print(&name_buf, "\"v{d}\":\"\"", .{i}));
     }
     try buf.appendSlice(allocator, "}}}}");
     try std.testing.expectError(error.OptionCount, parseRequest(allocator, buf.items));
@@ -462,10 +462,10 @@ test "renderPrompt lists every option under its label" {
     };
     var buf: [512]u8 = undefined;
     const prompt = renderPrompt(&buf, "printer on fire", q) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "printer on fire") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "A) low: can wait") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "printer on fire") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "A) low: can wait") != null);
     // No description, so no trailing colon.
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "B) high\n") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "B) high\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "Answer:"));
 }
 

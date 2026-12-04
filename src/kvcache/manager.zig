@@ -6,6 +6,7 @@
 //! so SDPA kernels do not import this file.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 // Block tier classification lives in tiered.zig; import it from there directly
@@ -147,7 +148,7 @@ pub const PagedKvCache = struct {
             return;
         }
         // Debug-mode per-block double-free check: scan free list for this block.
-        if (std.debug.runtime_safety) {
+        if (builtin.mode.runtimeSafety()) {
             for (self.free_list.items) |fid| {
                 if (fid == block_id) {
                     std.log.warn("freeBlock: block {d} already on free list, ignoring double-free", .{block_id});

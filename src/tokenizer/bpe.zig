@@ -185,7 +185,7 @@ pub const BpeTokenizer = struct {
     // Keys and values are owned by this allocator.
     // Atomic spinlock guards concurrent encode from server connection threads
     // (Zig 0.16 Mutex lives on Io; tokenizer has no Io context).
-    word_cache: std.StringHashMapUnmanaged([]u32) = .{},
+    word_cache: std.StringHashMapUnmanaged([]u32) = .empty,
     /// Heap owned by word_cache keys plus values, tracked so the entry cap
     /// cannot be the only bound on memory. Guarded by word_cache_lock.
     word_cache_bytes: usize = 0,
@@ -655,7 +655,7 @@ pub const BpeTokenizer = struct {
             {
                 var scan = start;
                 while (scan < text.len) {
-                    const rel = std.mem.indexOfAny(u8, text[scan..], &special_scan_needles) orelse break;
+                    const rel = std.mem.findAny(u8, text[scan..], &special_scan_needles) orelse break;
                     scan += rel;
                     if (self.matchSpecialAt(text, scan)) |st| {
                         best_pos = scan;
@@ -856,7 +856,7 @@ pub const BpeTokenizer = struct {
                 i += spm_prefix.len;
             } else {
                 const remaining = text[i..];
-                const next = std.mem.indexOf(u8, remaining, spm_prefix) orelse remaining.len;
+                const next = std.mem.find(u8, remaining, spm_prefix) orelse remaining.len;
                 if (n + next > out.len) return null;
                 @memcpy(out[n..][0..next], remaining[0..next]);
                 n += next;
@@ -886,7 +886,7 @@ pub const BpeTokenizer = struct {
                 (tok[0] == '[' and tok[tok.len - 1] == ']')))
             {
                 special_count += 1;
-                if (std.mem.indexOf(u8, tok, "im_start") != null or std.mem.indexOf(u8, tok, "im_end") != null) {
+                if (std.mem.find(u8, tok, "im_start") != null or std.mem.find(u8, tok, "im_end") != null) {
                     std.log.info("[bpe] Found ChatML special token: '{s}' = {}", .{ tok, i });
                 }
                 try self.registerSpecial(owned_tok, id);
@@ -898,7 +898,7 @@ pub const BpeTokenizer = struct {
         var priority: u32 = 0;
         for (merges) |merge_line| {
             if (merge_line.len == 0 or merge_line[0] == '#') continue;
-            const sp = std.mem.indexOf(u8, merge_line, " ") orelse continue;
+            const sp = std.mem.find(u8, merge_line, " ") orelse continue;
             const first = merge_line[0..sp];
             const second = merge_line[sp + 1 ..];
             var key_buf: [merge_key_buf_size]u8 = undefined;
@@ -1007,7 +1007,7 @@ pub const BpeTokenizer = struct {
                 var scan: usize = start + 1;
                 const scan_end = start + max_reach;
                 while (scan < scan_end) {
-                    const rel = std.mem.indexOfAny(u8, text[scan..scan_end], &special_scan_needles) orelse break;
+                    const rel = std.mem.findAny(u8, text[scan..scan_end], &special_scan_needles) orelse break;
                     scan += rel;
                     if (self.matchSpecialAt(text, scan)) |_| {
                         max_reach = scan - start;
@@ -1063,7 +1063,7 @@ pub const BpeTokenizer = struct {
                 // Fall back to single byte as unknown
                 // Try to find the byte as a hex token like <0xNN>
                 var hex_buf: [6]u8 = undefined;
-                const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{text[start]}) catch {
+                const hex = std.mem.print(&hex_buf, "<0x{X:0>2}>", .{text[start]}) catch {
                     start += 1;
                     continue;
                 };
@@ -1108,7 +1108,7 @@ pub const BpeTokenizer = struct {
                     i += spm_prefix.len;
                 } else {
                     const remaining = tok[i..];
-                    const next = std.mem.indexOf(u8, remaining, spm_prefix) orelse remaining.len;
+                    const next = std.mem.find(u8, remaining, spm_prefix) orelse remaining.len;
                     try result.appendSlice(self.allocator, remaining[0..next]);
                     i += next;
                 }
@@ -1634,7 +1634,7 @@ test "fuzz: loadFromGGUF with fuzzed vocab and merges" {
             // A fuzzer-chosen '\n' splits vocab entries from merge rules, so
             // both halves carry attacker bytes and the split moves each run.
             const cut = @min(
-                (std.mem.indexOfScalar(u8, blob_s, '\n') orelse blob_s.len -| 1) + 1,
+                (std.mem.findScalar(u8, blob_s, '\n') orelse blob_s.len -| 1) + 1,
                 blob_s.len,
             );
 

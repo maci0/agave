@@ -7,7 +7,7 @@
 /// Memory fence, prevents LLVM from optimizing away global memory stores.
 /// Required when using callconv(.nvptx_device) instead of .kernel (Zig 0.16 LLVM workaround).
 pub fn memoryFence() void {
-    asm volatile ("" ::: "memory");
+    asm volatile ("" ::: .{ .memory = true });
 }
 
 // ── Thread indexing ─────────────────────────────────────────────

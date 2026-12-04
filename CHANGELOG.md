@@ -11,6 +11,14 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Changed
+- **Zig 0.17.1 is now required.** `.zigversion`, `build.zig.zon` `.minimum_zig_version` and the Dockerfile checksums move from 0.17.0; `zig build` refuses any other compiler. Committed PTX is byte-identical under 0.17.1. The source no longer uses std aliases that 0.17 deprecates and 0.18 removes (`std.fmt.bufPrint`, `std.fmt.allocPrint`, `std.mem.indexOf*`, `std.mem.copyForwards`, `std.fs.max_path_bytes`, `std.fs.path`, `@import("builtin").os`, `std.debug.runtime_safety`, `std.unicode.utf8Decode`, `std.heap.DebugAllocator`), and host-side ceil divisions use `@divCeil`.
+- `zig build` no longer reruns build.zig on every invocation: `python3` and `ld.lld` are found by `findProgramLazy` at make time instead of `findProgram`, which poisoned the configure cache. A missing interpreter now fails only the step that needs it, with "program not found" and the paths searched.
+
+### Fixed
+- Form-encoded request bodies with malformed UTF-8 after percent-decoding (bad continuation byte, overlong form) kept the bad bytes instead of replacing them with U+FFFD. `urlDecode` compared `utf8Decode`'s result against an error it never returns, so only lead-byte and truncation errors were repaired.
+- The line editor could garble text when the cursor jumped left (Home, word delete) further than the free space left in its buffer: the shift used `std.mem.copyForwards` on overlapping memory with the destination ahead of the source, which that function does not support. It now uses `@memmove`.
+
 ## [0.15.0] - 2026-11-06
 
 

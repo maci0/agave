@@ -66,7 +66,7 @@ pub fn getHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
     var iter = std.mem.splitSequence(u8, headers, "\r\n");
     var found: ?[]const u8 = null;
     while (iter.next()) |line| {
-        const colon = std.mem.indexOf(u8, line, ":") orelse continue;
+        const colon = std.mem.find(u8, line, ":") orelse continue;
         if (colon == name.len and std.ascii.eqlIgnoreCase(line[0..name.len], name)) {
             if (found != null) return null;
             found = std.mem.trim(u8, line[colon + 1 ..], " \t");
@@ -152,7 +152,7 @@ pub fn originMatchesHost(origin: []const u8, host: []const u8) bool {
     else
         return false;
     if (rest.len == 0) return false;
-    if (std.mem.indexOfAny(u8, rest, "/@?#")) |_| return false;
+    if (std.mem.findAny(u8, rest, "/@?#")) |_| return false;
     return std.ascii.eqlIgnoreCase(rest, host);
 }
 
@@ -178,12 +178,12 @@ pub fn isCrossSiteFetch(headers: []const u8) bool {
 pub fn hostnameFromHost(host: []const u8) []const u8 {
     if (host.len == 0) return host;
     if (host[0] == '[') {
-        if (std.mem.indexOfScalar(u8, host, ']')) |end| {
+        if (std.mem.findScalar(u8, host, ']')) |end| {
             if (end > 1) return host[1..end];
         }
         return host;
     }
-    if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| {
+    if (std.mem.findScalarLast(u8, host, ':')) |colon| {
         const port = host[colon + 1 ..];
         if (port.len > 0) {
             for (port) |c| {
@@ -262,7 +262,7 @@ pub const HttpRequest = struct {
 
 /// Split a raw request-target into path and query (without leading `?`).
 pub fn splitPathQuery(raw_path: []const u8) struct { path: []const u8, query: []const u8 } {
-    if (std.mem.indexOf(u8, raw_path, "?")) |q| {
+    if (std.mem.find(u8, raw_path, "?")) |q| {
         return .{ .path = raw_path[0..q], .query = raw_path[q + 1 ..] };
     }
     return .{ .path = raw_path, .query = "" };
@@ -271,10 +271,10 @@ pub fn splitPathQuery(raw_path: []const u8) struct { path: []const u8, query: []
 /// Parse an HTTP/1.1 request-line body (`METHOD SP request-target SP HTTP-version`).
 /// Returns null if the line lacks two spaces (malformed).
 pub fn parseRequestLine(req_line: []const u8) ?struct { method: []const u8, path: []const u8, query: []const u8, version: []const u8 } {
-    const sp1 = std.mem.indexOf(u8, req_line, " ") orelse return null;
+    const sp1 = std.mem.find(u8, req_line, " ") orelse return null;
     const method = req_line[0..sp1];
     const rest = req_line[sp1 + 1 ..];
-    const sp2 = std.mem.indexOf(u8, rest, " ") orelse return null;
+    const sp2 = std.mem.find(u8, rest, " ") orelse return null;
     const raw_path = rest[0..sp2];
     const version = std.mem.trim(u8, rest[sp2 + 1 ..], " \t");
     const pq = splitPathQuery(raw_path);
@@ -286,7 +286,7 @@ pub fn extractQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
     var iter = std.mem.splitScalar(u8, query, '&');
     while (iter.next()) |pair| {
         if (pair.len == 0) continue;
-        if (std.mem.indexOf(u8, pair, "=")) |eq| {
+        if (std.mem.find(u8, pair, "=")) |eq| {
             if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
         } else if (std.mem.eql(u8, pair, key)) {
             return "";
@@ -320,7 +320,7 @@ pub const HttpReadResult = union(enum) {
 pub fn hasHeader(headers: []const u8, name: []const u8) bool {
     var iter = std.mem.splitSequence(u8, headers, "\r\n");
     while (iter.next()) |line| {
-        const colon = std.mem.indexOf(u8, line, ":") orelse continue;
+        const colon = std.mem.find(u8, line, ":") orelse continue;
         if (colon == name.len and std.ascii.eqlIgnoreCase(line[0..name.len], name)) return true;
     }
     return false;
@@ -334,7 +334,7 @@ pub fn parseContentLength(headers: []const u8) ?usize {
     var iter = std.mem.splitSequence(u8, headers, "\r\n");
     var found: ?usize = null;
     while (iter.next()) |line| {
-        const colon = std.mem.indexOf(u8, line, ":") orelse continue;
+        const colon = std.mem.find(u8, line, ":") orelse continue;
         if (colon == header_name.len and std.ascii.eqlIgnoreCase(line[0..header_name.len], header_name)) {
             // OWS is SP and HTAB (RFC 9110 5.6.3); trimming SP only rejected a
             // tab-separated value every other header parser here accepts.
@@ -363,14 +363,14 @@ pub fn readHttpRequest(stream: TcpStream, buf: []u8, max_body: usize) HttpReadRe
         if (n == 0) return .connection_closed;
         const scan_start = if (total >= 3) total - 3 else 0;
         total += n;
-        if (std.mem.indexOf(u8, buf[scan_start..total], "\r\n\r\n")) |pos| {
+        if (std.mem.find(u8, buf[scan_start..total], "\r\n\r\n")) |pos| {
             hdr_end = scan_start + pos;
             break;
         }
     } else return .{ .malformed = "" };
 
     // Parse request line: "GET /path HTTP/1.1"
-    const req_line_end = std.mem.indexOf(u8, buf[0..hdr_end], "\r\n") orelse return .{ .malformed = "" };
+    const req_line_end = std.mem.find(u8, buf[0..hdr_end], "\r\n") orelse return .{ .malformed = "" };
     const req_line = buf[0..req_line_end];
     const parsed_line = parseRequestLine(req_line) orelse return .{ .malformed = "" };
     const method = parsed_line.method;

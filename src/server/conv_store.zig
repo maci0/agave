@@ -113,17 +113,17 @@ pub fn defaultPath(buf: []u8) ?[]u8 {
 fn formatDefaultPath(buf: []u8, xdg: ?[]const u8, home: ?[]const u8) ?[]u8 {
     if (xdg) |dir| {
         if (dir.len > 0)
-            return std.fmt.bufPrint(buf, "{s}/agave/conversations.json", .{dir}) catch null;
+            return std.mem.print(buf, "{s}/agave/conversations.json", .{dir}) catch null;
     }
     const h = home orelse return null;
     if (h.len == 0) return null;
-    return std.fmt.bufPrint(buf, "{s}/.cache/agave/conversations.json", .{h}) catch null;
+    return std.mem.print(buf, "{s}/.cache/agave/conversations.json", .{h}) catch null;
 }
 
 /// Create parent directories of `path` (mkdir -p). Returns the first mkdir
 /// failure so `save` can report the directory it could not create.
 fn ensureParent(path: []const u8) !void {
-    const parent = std.fs.path.dirname(path) orelse return;
+    const parent = std.Io.Dir.path.dirname(path) orelse return;
     if (parent.len == 0) return;
     try mkdirP(parent);
 }
@@ -235,10 +235,10 @@ fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8)
                 needs_escape = true;
                 break;
             }
-            _ = std.unicode.utf8Decode(src[i..][0..seq_len]) catch {
+            if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len])) {
                 needs_escape = true;
                 break;
-            };
+            }
             i += seq_len;
         }
         if (!needs_escape) {
@@ -296,7 +296,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
 /// inode at 0600 anyway. A filesystem without modes, or a path that is gone
 /// by now, is not an error.
 fn restrictToOwner(path: []const u8) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= path_buf.len) return;
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
@@ -307,7 +307,7 @@ fn restrictToOwner(path: []const u8) void {
 /// Best-effort: the copy is a second chance, and the live file is still intact
 /// at this point, so a failure here costs the sidecar, not the store.
 fn preserveOverflow(path: []const u8, data: []const u8) void {
-    var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".overflow") orelse {
         std.log.err("conversation store: store at {s} exceeds the load caps and no free {s}.overflow[.n] name is left ({d} kept); the part past the caps is lost on the next save", .{ path, path, max_sidecar_copies });
         return;
@@ -361,7 +361,7 @@ pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void
     // with no slot. Treat the repeat as the no-op it is.
     if (snapshotAlreadyKept(allocator, path, data)) return;
 
-    var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".deleted") orelse {
         std.log.err("conversation store: no free {s}.deleted[.n] name is left ({d} kept); this deletion is recoverable only from the backup tier", .{ path, max_sidecar_copies });
         return;
@@ -623,7 +623,7 @@ fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
 const max_sidecar_copies: usize = 8;
 
 fn sidecarExists(path: []const u8) bool {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return false;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -639,15 +639,15 @@ fn sidecarExists(path: []const u8) bool {
 /// the failure looks like progress while a later, different deletion loses
 /// its last copy.
 fn snapshotAlreadyKept(allocator: Allocator, path: []const u8, data: []const u8) bool {
-    var first_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const first = std.fmt.bufPrint(&first_buf, "{s}.deleted", .{path}) catch return true;
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch return true;
     if (readFile(allocator, first)) |kept| {
         defer allocator.free(kept);
         if (std.mem.eql(u8, kept, data)) return true;
     } else |_| {}
-    var numbered: [std.fs.max_path_bytes]u8 = undefined;
+    var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (1..max_sidecar_copies) |n| {
-        const candidate = std.fmt.bufPrint(&numbered, "{s}.deleted.{d}", .{ path, n }) catch continue;
+        const candidate = std.mem.print(&numbered, "{s}.deleted.{d}", .{ path, n }) catch continue;
         if (readFile(allocator, candidate)) |kept| {
             defer allocator.free(kept);
             if (std.mem.eql(u8, kept, data)) return true;
@@ -659,13 +659,13 @@ fn snapshotAlreadyKept(allocator: Allocator, path: []const u8, data: []const u8)
 /// First free `{path}{suffix}`, then the first free `{path}{suffix}.{n}` up to
 /// `max_sidecar_copies`. Null when the name does not fit or every slot is taken.
 fn freeSidecarPath(buf: []u8, path: []const u8, suffix: []const u8) ?[]u8 {
-    const first = std.fmt.bufPrint(buf, "{s}{s}", .{ path, suffix }) catch return null;
+    const first = std.mem.print(buf, "{s}{s}", .{ path, suffix }) catch return null;
     if (!sidecarExists(first)) return first;
-    var numbered: [std.fs.max_path_bytes]u8 = undefined;
+    var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (1..max_sidecar_copies) |n| {
-        const candidate = std.fmt.bufPrint(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch return null;
+        const candidate = std.mem.print(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch return null;
         if (sidecarExists(candidate)) continue;
-        return std.fmt.bufPrint(buf, "{s}", .{candidate}) catch null;
+        return std.mem.print(buf, "{s}", .{candidate}) catch null;
     }
     return null;
 }
@@ -673,11 +673,11 @@ fn freeSidecarPath(buf: []u8, path: []const u8, suffix: []const u8) ?[]u8 {
 /// Name of sidecar slot `n`: the bare suffix for the first, `.N` after it.
 fn sidecarIndexSuffix(n: usize, buf: []u8) ![]const u8 {
     if (n == 0) return buf[0..0];
-    return std.fmt.bufPrint(buf, ".{d}", .{n});
+    return std.mem.print(buf, ".{d}", .{n});
 }
 
 fn quarantine(path: []const u8, data: []const u8) !void {
-    var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".corrupt") orelse return error.TooManyQuarantines;
     durable.renameOver(path, dest) catch |err| {
         // Rename is preferred so the live path is vacated. If it fails, copy
@@ -691,7 +691,7 @@ fn quarantine(path: []const u8, data: []const u8) !void {
 }
 
 fn mkdirP(path: []const u8) !void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len == 0) return;
     if (path.len >= buf.len) return error.NameTooLong;
     @memcpy(buf[0..path.len], path);
@@ -727,22 +727,22 @@ fn mkdirP(path: []const u8) !void {
 /// directory, so a shared name lets one truncate or quarantine another's
 /// store mid-test.
 fn testPath(buf: []u8, name: []const u8) []u8 {
-    return std.fmt.bufPrint(buf, "test_conv_store_{d}_{s}", .{ std.c.getpid(), name }) catch unreachable;
+    return std.mem.print(buf, "test_conv_store_{d}_{s}", .{ std.c.getpid(), name }) catch unreachable;
 }
 
 /// Suffix `durable_file.replace` appends to the live path for its sibling tmp.
 fn tmpSuffix() []const u8 {
-    return std.fmt.bufPrint(&tmp_suffix_buf, ".tmp.{d}", .{std.c.getpid()}) catch unreachable;
+    return std.mem.print(&tmp_suffix_buf, ".tmp.{d}", .{std.c.getpid()}) catch unreachable;
 }
 
 var tmp_suffix_buf: [32]u8 = undefined;
 
 fn testPathSuffix(buf: []u8, path: []const u8, suffix: []const u8) []u8 {
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ path, suffix }) catch unreachable;
+    return std.mem.print(buf, "{s}{s}", .{ path, suffix }) catch unreachable;
 }
 
 fn deleteTestPath(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -751,7 +751,7 @@ fn deleteTestPath(path: []const u8) void {
 
 /// Permission bits of `path`, or `null` when it cannot be stat'ed.
 fn testPathMode(path: []const u8) ?u32 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -776,10 +776,10 @@ fn testPathMode(path: []const u8) ?u32 {
 
 test "a saved store is owner-only, and a store an older agave left wide is tightened on load" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "mode.json");
     defer deleteTestPath(path);
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     const msgs = [_]Message{.{ .role = .user, .content = "my address is 1 Main St" }};
@@ -817,9 +817,9 @@ test "defaultPath prefers XDG_CACHE_HOME then HOME/.cache" {
 
 test "load caps conversations at the save cap instead of dropping silently" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "capped.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".overflow"));
@@ -851,9 +851,9 @@ test "load caps conversations at the save cap instead of dropping silently" {
 
 test "load keeps conversation ids unique and preserves the dropped record" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "dupid.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".overflow"));
@@ -882,9 +882,9 @@ test "load keeps conversation ids unique and preserves the dropped record" {
 
 test "load clips an over-long non-ASCII title on a character boundary" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "utf8_title.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -901,10 +901,10 @@ test "load clips an over-long non-ASCII title on a character boundary" {
 
 test "save/load round-trips conversations and tool ids" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "roundtrip.json");
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var corrupt_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var corrupt_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&tmp_buf, path, tmpSuffix()));
     defer deleteTestPath(testPathSuffix(&corrupt_buf, path, ".corrupt"));
@@ -935,9 +935,9 @@ test "save/load round-trips conversations and tool ids" {
 
 test "load quarantines corrupt store" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "corrupt.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -954,12 +954,12 @@ test "load quarantines corrupt store" {
 
 test "a second corrupt store does not overwrite the first quarantine" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "recorrupt.json");
-    var first_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var second_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const first_copy = std.fmt.bufPrint(&first_buf, "{s}.corrupt", .{path}) catch unreachable;
-    const second_copy = std.fmt.bufPrint(&second_buf, "{s}.corrupt.1", .{path}) catch unreachable;
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first_copy = std.mem.print(&first_buf, "{s}.corrupt", .{path}) catch unreachable;
+    const second_copy = std.mem.print(&second_buf, "{s}.corrupt.1", .{path}) catch unreachable;
     defer deleteTestPath(path);
     defer deleteTestPath(first_copy);
     defer deleteTestPath(second_copy);
@@ -985,15 +985,15 @@ test "a second corrupt store does not overwrite the first quarantine" {
 }
 
 test "sidecar slots are bounded and never overwritten" {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "slots");
-    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var index_buf: [16]u8 = undefined;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Fill every slot: `.corrupt` plus `.corrupt.1` through `.corrupt.7`.
     for (0..max_sidecar_copies) |n| {
         const index = try sidecarIndexSuffix(n, &index_buf);
-        const name = std.fmt.bufPrint(&name_buf, "{s}.corrupt{s}", .{ path, index }) catch unreachable;
+        const name = std.mem.print(&name_buf, "{s}.corrupt{s}", .{ path, index }) catch unreachable;
         try durable.replacePrivate(name, "x");
     }
     // Every slot holds a distinct copy, so the next event has nowhere to put
@@ -1001,19 +1001,19 @@ test "sidecar slots are bounded and never overwritten" {
     try std.testing.expect(freeSidecarPath(&buf, path, ".corrupt") == null);
     for (0..max_sidecar_copies) |n| {
         const index = try sidecarIndexSuffix(n, &index_buf);
-        const name = std.fmt.bufPrint(&name_buf, "{s}.corrupt{s}", .{ path, index }) catch unreachable;
+        const name = std.mem.print(&name_buf, "{s}.corrupt{s}", .{ path, index }) catch unreachable;
         deleteTestPath(name);
     }
 }
 
 test "snapshotBeforeDelete keeps the store a deletion is about to destroy" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "deleted.json");
-    var first_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var second_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const first_copy = std.fmt.bufPrint(&first_buf, "{s}.deleted", .{path}) catch unreachable;
-    const second_copy = std.fmt.bufPrint(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first_copy = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch unreachable;
+    const second_copy = std.mem.print(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
     defer deleteTestPath(path);
     defer deleteTestPath(first_copy);
     defer deleteTestPath(second_copy);
@@ -1042,12 +1042,12 @@ test "snapshotBeforeDelete keeps the store a deletion is about to destroy" {
 
 test "snapshotBeforeDelete run twice on the same store keeps one copy" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "deleted-twice.json");
-    var first_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var second_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const first_copy = std.fmt.bufPrint(&first_buf, "{s}.deleted", .{path}) catch unreachable;
-    const second_copy = std.fmt.bufPrint(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first_copy = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch unreachable;
+    const second_copy = std.mem.print(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
     defer deleteTestPath(path);
     defer deleteTestPath(first_copy);
     defer deleteTestPath(second_copy);
@@ -1071,10 +1071,10 @@ test "snapshotBeforeDelete run twice on the same store keeps one copy" {
 
 test "snapshotBeforeDelete on a missing store writes nothing and does not fail" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "nosnapshot.json");
-    var copy_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const copy = std.fmt.bufPrint(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
+    var copy_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = std.mem.print(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
     defer deleteTestPath(copy);
 
     // Nothing to preserve, so this is a no-op rather than a failure the
@@ -1089,10 +1089,10 @@ test "a deleted conversation survives in the pre-deletion snapshot" {
     // until the next backup, so it has to be a loadable store after the
     // mutation, not a copy of one.
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "afterdelete.json");
-    var copy_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const copy = std.fmt.bufPrint(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
+    var copy_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = std.mem.print(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
     defer deleteTestPath(path);
     defer deleteTestPath(copy);
 
@@ -1114,9 +1114,9 @@ test "a deleted conversation survives in the pre-deletion snapshot" {
 
 test "load quarantines a store whose ids overflow u32" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "wideid.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -1130,9 +1130,9 @@ test "load quarantines a store whose ids overflow u32" {
 
 test "load quarantines a store truncated mid-object" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "truncated.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -1146,15 +1146,15 @@ test "load quarantines a store truncated mid-object" {
 }
 
 test "load missing file is FileNotFound" {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try std.testing.expectError(error.FileNotFound, load(std.testing.allocator, testPath(&path_buf, "missing.json")));
 }
 
 test "load leaves a newer store in place instead of quarantining it" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "future.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -1170,9 +1170,9 @@ test "load leaves a newer store in place instead of quarantining it" {
 
 test "load OOM does not quarantine a valid store" {
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "oom.json");
-    var suf_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     defer deleteTestPath(path);
     defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
 
@@ -1209,7 +1209,7 @@ test "fuzz: store parse caps, and a load/save round trip preserves what loaded" 
             smith.bytesWithHash(&body, 0);
             const body_len = smith.indexWithHash(body.len + 1, 1);
             var envelope: [512]u8 = undefined;
-            const data = std.fmt.bufPrint(&envelope, "{{\"version\":1,\"active_id\":{d},\"next_id\":{d},\"conversations\":{s}", .{
+            const data = std.mem.print(&envelope, "{{\"version\":1,\"active_id\":{d},\"next_id\":{d},\"conversations\":{s}", .{
                 smith.indexWithHash(8, 2),
                 @as(u32, @intCast(smith.indexWithHash(8, 3))) + 1,
                 body[0..body_len],

@@ -74,7 +74,7 @@ const InferenceContext = struct {
 
 fn writeErr(ctx: *InferenceContext, code: WasmError, comptime fmt: []const u8, args: anytype) void {
     ctx.last_error = @backingInt(code);
-    const msg = std.fmt.bufPrint(&ctx.output_buf, fmt, args) catch "";
+    const msg = std.mem.print(&ctx.output_buf, fmt, args) catch "";
     ctx.output_len = msg.len;
 }
 
@@ -145,7 +145,7 @@ export fn agave_init(model_ptr: [*]const u8, model_len: usize) usize {
 
     ctx.ready = true;
     ctx.last_error = 0;
-    const msg = std.fmt.bufPrint(&ctx.output_buf, "Loaded: {s} ({d} layers, {d}D, vocab={d})", .{
+    const msg = std.mem.print(&ctx.output_buf, "Loaded: {s} ({d} layers, {d}D, vocab={d})", .{
         ctx.model_name,
         ctx.n_layers,
         ctx.n_embd,
@@ -205,7 +205,7 @@ export fn agave_generate(ctx_ptr: usize, prompt_ptr: [*]allowzero const u8, prom
     }
 
     ctx.last_error = 0;
-    const msg = std.fmt.bufPrint(&ctx.output_buf, "[{s}] Tokenized {d} tokens from prompt. " ++
+    const msg = std.mem.print(&ctx.output_buf, "[{s}] Tokenized {d} tokens from prompt. " ++
         "Model: {d} layers, {d}D. " ++
         "Forward pass pending Zig wasm32 codegen fix.", .{
         ctx.model_name,

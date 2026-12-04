@@ -1150,11 +1150,11 @@ pub const MetalBackend = struct {
     fn gemvThreadgroupSize(dtype: DType, k: usize) usize {
         const nb: usize = switch (dtype) {
             // 32-element block formats
-            .q4_0, .q4_1, .q5_0, .q8_0, .iq4_nl => (k + quant_block_elems - 1) / quant_block_elems,
+            .q4_0, .q4_1, .q5_0, .q8_0, .iq4_nl => @divCeil(k, quant_block_elems),
             // 256-element superblock formats
-            .q4_k, .q5_k, .q6_k, .q2_k, .q3_k, .iq4_xs, .iq2_xxs => (k + quant_super_block_elems - 1) / quant_super_block_elems,
+            .q4_k, .q5_k, .q6_k, .q2_k, .q3_k, .iq4_xs, .iq2_xxs => @divCeil(k, quant_super_block_elems),
             // MLX 4-bit: 64-element groups, each thread processes one group
-            .mlx_q => (k + mlx_group_size - 1) / mlx_group_size,
+            .mlx_q => @divCeil(k, mlx_group_size),
             // Element-level formats, always fully utilized at 256 threads
             else => threadgroup_size,
         };
@@ -1167,13 +1167,13 @@ pub const MetalBackend = struct {
     /// (e.g. Q4_0 with NR=4) process multiple output rows per threadgroup.
     fn gemvThreadgroups(dtype: DType, n: usize) usize {
         return switch (dtype) {
-            .q4_0 => (n + q4_0_nr - 1) / q4_0_nr,
-            .q8_0 => (n + q8_0_nr - 1) / q8_0_nr,
-            .q4_k, .q5_k, .q6_k => (n + q4_k_nr - 1) / q4_k_nr,
-            .q2_k => (n + q2_k_nr - 1) / q2_k_nr,
-            .q3_k => (n + q3_k_nr - 1) / q3_k_nr,
-            .bf16 => (n + bf16_nr - 1) / bf16_nr,
-            .f16 => (n + f16_nr - 1) / f16_nr,
+            .q4_0 => @divCeil(n, q4_0_nr),
+            .q8_0 => @divCeil(n, q8_0_nr),
+            .q4_k, .q5_k, .q6_k => @divCeil(n, q4_k_nr),
+            .q2_k => @divCeil(n, q2_k_nr),
+            .q3_k => @divCeil(n, q3_k_nr),
+            .bf16 => @divCeil(n, bf16_nr),
+            .f16 => @divCeil(n, f16_nr),
             else => n,
         };
     }
@@ -1428,7 +1428,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const gpr = (n_embd + mlx_group_size - 1) / mlx_group_size;
+        const gpr = @divCeil(n_embd, mlx_group_size);
         const w_bytes = n_ff * gpr * mlx_words_per_group_q4 * @sizeOf(u32);
         const sb_bytes = n_ff * gpr * @sizeOf(u16);
         const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
@@ -2054,7 +2054,7 @@ pub const MetalBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     pub fn gemvT(self: *MetalBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
         const x_ref = self.getBufRef(@ptrCast(x), in_dim * @sizeOf(f32));
-        const blocks_per_row = (out_dim + simd_width - 1) / simd_width;
+        const blocks_per_row = @divCeil(out_dim, simd_width);
         const w_bytes = in_dim * blocks_per_row * q8_0_block_bytes;
         const w_ref = self.getBufRef(w, w_bytes);
         const y_ref = self.getBufRef(@ptrCast(y), out_dim * @sizeOf(f32));
@@ -2294,7 +2294,7 @@ pub const MetalBackend = struct {
 
     /// GPU-native MXFP4 SafeTensors GEMV for heap-resident weight data.
     pub fn gemvMxfp4StGpu(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
-        const gpr: usize = (k + gs - 1) / gs;
+        const gpr: usize = @divCeil(k, gs);
         const wpg: usize = gs / 8;
         const w_bytes = n * gpr * wpg * 4;
         const s_bytes = n * gpr;
@@ -2331,7 +2331,7 @@ pub const MetalBackend = struct {
     /// GPTQ INT4 GEMV on Metal GPU.
     pub fn gemvGptq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const words_per_row = k / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
@@ -2358,7 +2358,7 @@ pub const MetalBackend = struct {
     /// HQQ INT4 GEMV on Metal GPU.
     /// w_q: [n, k/2] packed nibbles; scale/zero: [n, k/group_size] bf16 stored as u8 pairs.
     pub fn gemvHqq(self: *MetalBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(w_q), n * (k / 2) * @sizeOf(u8));
@@ -2385,7 +2385,7 @@ pub const MetalBackend = struct {
     /// AWQ INT4 GEMV on Metal GPU.
     pub fn gemvAwq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const n_words = n / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(qweight), k * n_words * @sizeOf(u32));
@@ -3162,7 +3162,7 @@ pub const MetalBackend = struct {
         const anr = self.getWeightBufRef(@ptrCast(attn_norm_w), n_embd * @sizeOf(f32));
         // q_a: weight + scales + biases (getWeightBufRef for mmap safety)
         const gs_qa = fused_params[4];
-        const qa_gpr = (n_embd + gs_qa - 1) / gs_qa;
+        const qa_gpr = @divCeil(n_embd, gs_qa);
         const qa_wpg = gs_qa * 4 / 32;
         const qaw_r = self.getWeightBufRef(@ptrCast(q_a_w), ql * qa_gpr * qa_wpg * 4);
         const qas_r = self.getWeightBufRef(@ptrCast(q_a_s), ql * qa_gpr * 2);
@@ -3170,14 +3170,14 @@ pub const MetalBackend = struct {
         const qanr = self.getWeightBufRef(@ptrCast(q_a_norm_w), ql * @sizeOf(f32));
         // q_b
         const gs_qb = fused_params[5];
-        const qb_gpr = (ql + gs_qb - 1) / gs_qb;
+        const qb_gpr = @divCeil(ql, gs_qb);
         const qb_wpg = gs_qb * 4 / 32;
         const qbw_r = self.getWeightBufRef(@ptrCast(q_b_w), nhkd * qb_gpr * qb_wpg * 4);
         const qbs_r = self.getWeightBufRef(@ptrCast(q_b_s), nhkd * qb_gpr * 2);
         const qbb_r = self.getWeightBufRef(@ptrCast(q_b_b), nhkd * qb_gpr * 2);
         // kv_a
         const gs_kv = fused_params[6];
-        const kv_gpr = (n_embd + gs_kv - 1) / gs_kv;
+        const kv_gpr = @divCeil(n_embd, gs_kv);
         const kv_wpg = gs_kv * 4 / 32;
         const kvw_r = self.getWeightBufRef(@ptrCast(kv_a_w), kd * kv_gpr * kv_wpg * 4);
         const kvs_r = self.getWeightBufRef(@ptrCast(kv_a_s), kd * kv_gpr * 2);
@@ -3639,7 +3639,7 @@ pub const MetalBackend = struct {
             setBuf(enc, co_ref, 3);
             setBytes(enc, @ptrCast(&conv_ch_val), @sizeOf(u32), 4);
             setBytes(enc, @ptrCast(&d_conv_val), @sizeOf(u32), 5);
-            const n_groups = (conv_ch + threadgroup_size - 1) / threadgroup_size;
+            const n_groups = @divCeil(conv_ch, threadgroup_size);
             self.endEncodeThreadgroups(enc, n_groups, threadgroup_size);
         }
 
@@ -3713,7 +3713,7 @@ pub const MetalBackend = struct {
 const builtin = @import("builtin");
 
 test "Metal backend init and silu" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3737,7 +3737,7 @@ test "Metal backend init and silu" {
 }
 
 test "Metal backend rmsNorm" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3760,7 +3760,7 @@ test "Metal backend rmsNorm" {
 }
 
 test "Metal backend add" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3781,7 +3781,7 @@ test "Metal backend add" {
 }
 
 test "Metal backend gemvNvfp4St basic" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3804,7 +3804,7 @@ test "Metal backend gemvNvfp4St basic" {
 }
 
 test "Metal backend gemvNvfp4St multi-row" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3828,7 +3828,7 @@ test "Metal backend gemvNvfp4St multi-row" {
 }
 
 test "Metal backend gemvMlxQ4 basic" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3859,7 +3859,7 @@ test "Metal backend gemvMlxQ4 basic" {
 }
 
 test "Metal backend gemvMlxQ4 matches CPU" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var metal = MetalBackend.init(allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3870,7 +3870,7 @@ test "Metal backend gemvMlxQ4 matches CPU" {
     // Test with k=128 (2 groups), n=4 rows
     const k = 128;
     const n = 4;
-    const gpr = (k + mlx_group_size - 1) / mlx_group_size; // = 2
+    const gpr = @divCeil(k, mlx_group_size); // = 2
     const wpg = 8;
 
     // Fill x with a pattern
@@ -3904,7 +3904,7 @@ test "Metal backend gemvMlxQ4 matches CPU" {
 }
 
 test "Metal backend gemvMlxQ4 large matrix" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const al = std.testing.allocator;
     var metal = MetalBackend.init(al) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
@@ -3914,7 +3914,7 @@ test "Metal backend gemvMlxQ4 large matrix" {
 
     const k = 2560;
     const n = 64;
-    const gpr = (k + mlx_group_size - 1) / mlx_group_size; // 40
+    const gpr = @divCeil(k, mlx_group_size); // 40
     const wpg = 8;
 
     const x = try al.alloc(f32, k);
@@ -3947,7 +3947,7 @@ test "Metal backend gemvMlxQ4 large matrix" {
 }
 
 test "Metal gemvThreadgroupSize calculations" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
 
     // Q4_0: 32-element blocks, k=256 means 8 blocks -> round up to 32 (SIMD width)
@@ -3965,7 +3965,7 @@ test "Metal gemvThreadgroupSize calculations" {
 }
 
 test "Metal gemvThreadgroups calculations" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
 
     // Q4_0 with NR=4
@@ -3988,7 +3988,7 @@ test "Metal gemvThreadgroups calculations" {
 }
 
 test "Metal tuning constants are valid" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
 
     try testing.expect(threadgroup_size > 0);
@@ -4017,13 +4017,13 @@ test "Metal tuning constants are valid" {
 }
 
 test "Metal n_pipelines count" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u32, 104), MetalBackend.n_pipelines);
 }
 
 // ── Helper to get a Metal backend or skip the test ──────────────
 fn getTestBackend() !MetalBackend {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     return MetalBackend.init(std.testing.allocator) catch |err| {
         if (err == error.NoMetalDevice) return error.SkipZigTest;
         return err;
@@ -4558,7 +4558,7 @@ test "MetalBackend.sdpaWithStats" {
 }
 
 test "MetalBackend.gemvMxfp4St signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.gemvMxfp4St);
         const info = @typeInfo(F);
@@ -4568,7 +4568,7 @@ test "MetalBackend.gemvMxfp4St signature" {
 }
 
 test "MetalBackend.gemvGptq signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.gemvGptq);
         const info = @typeInfo(F);
@@ -4578,7 +4578,7 @@ test "MetalBackend.gemvGptq signature" {
 }
 
 test "MetalBackend.gemvHqq signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         _ = &MetalBackend.gemvHqq;
         const F = @TypeOf(MetalBackend.gemvHqq);
@@ -4589,7 +4589,7 @@ test "MetalBackend.gemvHqq signature" {
 }
 
 test "MetalBackend.gemvAwq signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.gemvAwq);
         const info = @typeInfo(F);
@@ -4599,7 +4599,7 @@ test "MetalBackend.gemvAwq signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluQ8 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluQ8);
         const info = @typeInfo(F);
@@ -4609,7 +4609,7 @@ test "MetalBackend.fusedFfnGateUpSiluQ8 signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluQ4K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluQ4K);
         const info = @typeInfo(F);
@@ -4618,7 +4618,7 @@ test "MetalBackend.fusedFfnGateUpSiluQ4K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluQ40 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluQ40);
         const info = @typeInfo(F);
@@ -4627,7 +4627,7 @@ test "MetalBackend.fusedFfnGateUpSiluQ40 signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpGeluQ8 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpGeluQ8);
         const info = @typeInfo(F);
@@ -4636,7 +4636,7 @@ test "MetalBackend.fusedFfnGateUpGeluQ8 signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpGeluQ4K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpGeluQ4K);
         const info = @typeInfo(F);
@@ -4645,7 +4645,7 @@ test "MetalBackend.fusedFfnGateUpGeluQ4K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpGeluQ40 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpGeluQ40);
         const info = @typeInfo(F);
@@ -4654,7 +4654,7 @@ test "MetalBackend.fusedFfnGateUpGeluQ40 signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluQ6K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluQ6K);
         const info = @typeInfo(F);
@@ -4663,7 +4663,7 @@ test "MetalBackend.fusedFfnGateUpSiluQ6K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpGeluQ6K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpGeluQ6K);
         const info = @typeInfo(F);
@@ -4672,7 +4672,7 @@ test "MetalBackend.fusedFfnGateUpGeluQ6K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluQ5K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluQ5K);
         const info = @typeInfo(F);
@@ -4681,7 +4681,7 @@ test "MetalBackend.fusedFfnGateUpSiluQ5K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpGeluQ5K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpGeluQ5K);
         const info = @typeInfo(F);
@@ -4690,7 +4690,7 @@ test "MetalBackend.fusedFfnGateUpGeluQ5K signature" {
 }
 
 test "MetalBackend.fusedFfnGateUpSiluMlxQ4 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.fusedFfnGateUpSiluMlxQ4);
         const info = @typeInfo(F);
@@ -4700,7 +4700,7 @@ test "MetalBackend.fusedFfnGateUpSiluMlxQ4 signature" {
 }
 
 test "MetalBackend.dispatchMegakernelQwen35Q8 signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.dispatchMegakernelQwen35Q8);
         const info = @typeInfo(F);
@@ -4710,7 +4710,7 @@ test "MetalBackend.dispatchMegakernelQwen35Q8 signature" {
 }
 
 test "MetalBackend.dispatchMegakernelGemmaQ4K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.dispatchMegakernelGemmaQ4K);
         const info = @typeInfo(F);
@@ -4719,7 +4719,7 @@ test "MetalBackend.dispatchMegakernelGemmaQ4K signature" {
 }
 
 test "MetalBackend.dispatchMegakernelQwen35Q4K signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.dispatchMegakernelQwen35Q4K);
         const info = @typeInfo(F);
@@ -4728,7 +4728,7 @@ test "MetalBackend.dispatchMegakernelQwen35Q4K signature" {
 }
 
 test "MetalBackend.dispatchMegakernelAuto signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.dispatchMegakernelAuto);
         const info = @typeInfo(F);
@@ -4737,7 +4737,7 @@ test "MetalBackend.dispatchMegakernelAuto signature" {
 }
 
 test "MetalBackend.compileComposedMegakernel signature" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     comptime {
         const F = @TypeOf(MetalBackend.compileComposedMegakernel);
         const info = @typeInfo(F);

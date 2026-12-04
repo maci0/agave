@@ -49,7 +49,7 @@ pub const PFlashState = struct {
     pub fn init(allocator: Allocator, cfg: PFlashConfig, max_tokens: usize) !PFlashState {
         if (cfg.block_size == 0) return error.InvalidArgument;
         const bs = @as(usize, cfg.block_size);
-        const n_blocks = (max_tokens + bs - 1) / bs;
+        const n_blocks = @divCeil(max_tokens, bs);
         const block_scores = try allocator.alloc(f32, n_blocks);
         errdefer allocator.free(block_scores);
         const selected = try allocator.alloc(bool, n_blocks);
@@ -153,7 +153,7 @@ pub fn buildCompressedPrompt(state: *PFlashState, token_ids: []const u32) []cons
     const cfg = state.config;
     const bs = @as(usize, cfg.block_size);
     std.debug.assert(token_ids.len >= state.orig_len);
-    const n_blocks = (state.orig_len + bs - 1) / bs;
+    const n_blocks = @divCeil(state.orig_len, bs);
     // Force-select last block (tail context always needed)
     if (n_blocks > 0) state.selected[n_blocks - 1] = true;
 
@@ -215,7 +215,7 @@ pub fn pflashPrefill(
     // Score blocks by recency heuristic (approximates attention-weight importance;
     // replace with KV-based scoring once attention weight extraction is integrated).
     const bs = @as(usize, cfg.block_size);
-    const n_blocks = (token_ids.len + bs - 1) / bs;
+    const n_blocks = @divCeil(token_ids.len, bs);
     for (0..n_blocks) |bi| {
         const recency = @as(f32, @floatFromInt(bi + 1)) / @as(f32, @floatFromInt(n_blocks));
         state.block_scores[bi] = recency;

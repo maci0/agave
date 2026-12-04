@@ -68,7 +68,7 @@ const panic_log_fallback = "agave: panic\n";
 /// 0 outside a request (startup, shutdown, background workers).
 fn logRequestPanic(msg: []const u8, ra: ?usize) noreturn {
     var buf: [panic_log_buf_size]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "agave: panic req={d}: {s}\n", .{ server.currentRequestId(), msg }) catch panic_log_fallback;
+    const line = std.mem.print(&buf, "agave: panic req={d}: {s}\n", .{ server.currentRequestId(), msg }) catch panic_log_fallback;
     _ = std.posix.system.write(stderr_file.handle, line.ptr, line.len);
     std.debug.defaultPanic(msg, ra);
 }
@@ -93,7 +93,7 @@ fn videoFrameBase(buf: []u8) []const u8 {
     if (config.getenv("TMPDIR")) |dir| return dir;
     if (config.getenv("XDG_CACHE_HOME")) |dir| return dir;
     const home = config.homeDir() orelse return default_tmp_base;
-    return std.fmt.bufPrint(buf, "{s}/.cache", .{home}) catch default_tmp_base;
+    return std.mem.print(buf, "{s}/.cache", .{home}) catch default_tmp_base;
 }
 
 /// Monotonic milliseconds for interval math (model load, preload, prefill,
@@ -232,13 +232,13 @@ var g_environ: *std.process.Environ.Map = undefined;
 
 fn print(comptime fmt: []const u8, args: anytype) void {
     var buf: [print_buf_size]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    const text = std.mem.print(&buf, fmt, args) catch return;
     _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
 }
 
 fn eprint(comptime fmt: []const u8, args: anytype) void {
     var buf: [print_buf_size]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    const text = std.mem.print(&buf, fmt, args) catch return;
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 
@@ -431,9 +431,9 @@ fn preloadRegionProgress(data: []align(std.heap.page_size_min) const u8, loaded:
             }
             append(&buf, &pos, "\xe2\x96\x8c "); // ▌ + space
             const text = if (g_color)
-                std.fmt.bufPrint(buf[pos..], "loading {d:.1} {s} ({d}%)\x1b[0m", .{ fsize.val, fsize.unit, pct }) catch ""
+                std.mem.print(buf[pos..], "loading {d:.1} {s} ({d}%)\x1b[0m", .{ fsize.val, fsize.unit, pct }) catch ""
             else
-                std.fmt.bufPrint(buf[pos..], "loading {d:.1} {s} ({d}%)", .{ fsize.val, fsize.unit, pct }) catch "";
+                std.mem.print(buf[pos..], "loading {d:.1} {s} ({d}%)", .{ fsize.val, fsize.unit, pct }) catch "";
             pos += text.len;
             _ = std.posix.system.write(stderr_file.handle, buf[0..pos].ptr, pos);
         }
@@ -1050,7 +1050,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             eprint("Warning: --kv-ssd-path has no effect without --kv-tiers\n", .{});
     } else if (kv_tiers_val) |tiers_str| {
         // Warn about SSD flags when --kv-tiers doesn't include ssd
-        if (std.mem.indexOf(u8, tiers_str, "ssd") == null) {
+        if (std.mem.find(u8, tiers_str, "ssd") == null) {
             if (res.option("kv-ssd-path") != null)
                 eprint("Warning: --kv-ssd-path has no effect without ssd in --kv-tiers\n", .{});
             if (res.option("kv-ssd-budget") != null)
@@ -1931,7 +1931,7 @@ fn shortOptionList(buf: []u8) []const u8 {
     var pos: usize = 0;
     for (cli_specs) |spec| {
         const s = spec.short orelse continue;
-        const text = std.fmt.bufPrint(buf[pos..], "-{c} (--{s}) ", .{ s, spec.long }) catch break;
+        const text = std.mem.print(buf[pos..], "-{c} (--{s}) ", .{ s, spec.long }) catch break;
         pos += text.len;
     }
     return std.mem.trimEnd(u8, buf[0..pos], " ");
@@ -2044,12 +2044,12 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
 
     var buf: [1024]u8 = undefined;
     const msg = if (cli.json)
-        std.fmt.bufPrint(&buf,
+        std.mem.print(&buf,
             \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1}}}
             \\
         , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms })
     else
-        std.fmt.bufPrint(&buf,
+        std.mem.print(&buf,
             \\
             \\Benchmark Results:
             \\  Prefill: {d} tokens in {d:.1} ms ({d:.1} tok/s)
@@ -2163,12 +2163,12 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
 
         var buf: [256]u8 = undefined;
         if (cli.json) {
-            const msg = std.fmt.bufPrint(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1}}}", .{ ctx_len, slice.len, pf_tps, dec_tps }) catch continue;
+            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1}}}", .{ ctx_len, slice.len, pf_tps, dec_tps }) catch continue;
             if (emitted > 0) _ = std.posix.system.write(stdout_file.handle, ",", 1);
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
             emitted += 1;
         } else {
-            const msg = std.fmt.bufPrint(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch continue;
+            const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch continue;
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
         }
     }
@@ -2506,8 +2506,8 @@ pub fn main(init: std.process.Init) !void {
                 eprint("Error: failed to open '{s}': {}\n", .{ cli.model_path, e });
             }
             if (e == error.FileNotFound) {
-                if (std.mem.indexOfScalar(u8, cli.model_path, '/') == null and
-                    std.mem.indexOfScalar(u8, cli.model_path, '.') == null)
+                if (std.mem.findScalar(u8, cli.model_path, '/') == null and
+                    std.mem.findScalar(u8, cli.model_path, '.') == null)
                 {
                     const subs = [_][]const u8{ "pull", "calibrate", "update", "help" };
                     for (subs) |sub| {
@@ -2729,7 +2729,7 @@ pub fn main(init: std.process.Init) !void {
     } else {
         // Asymmetric: show "K-type / V-type" and average bpe
         const kv_label_buf = &disp_info.kv_asym_name_buf;
-        disp_info.kv_asym_name_len = if (std.fmt.bufPrint(kv_label_buf, "{s}-K / {s}-V", .{ cli.kv_type_k.name(), cli.kv_type_v.name() })) |s| s.len else |_| 0;
+        disp_info.kv_asym_name_len = if (std.mem.print(kv_label_buf, "{s}-K / {s}-V", .{ cli.kv_type_k.name(), cli.kv_type_v.name() })) |s| s.len else |_| 0;
         disp_info.kv_type_name = kv_label_buf[0..disp_info.kv_asym_name_len];
         disp_info.kv_bpe = (cli.kv_type_k.bitsPerElement() + cli.kv_type_v.bitsPerElement()) / 2.0;
     }
@@ -3082,8 +3082,8 @@ fn initAndRun(
             eprint("Error: --kv-tiers requires a unified-memory backend\n", .{});
             return false;
         }
-        const has_ram = std.mem.indexOf(u8, tiers_str, "ram") != null;
-        const has_ssd = std.mem.indexOf(u8, tiers_str, "ssd") != null;
+        const has_ram = std.mem.find(u8, tiers_str, "ram") != null;
+        const has_ssd = std.mem.find(u8, tiers_str, "ssd") != null;
 
         const ram_gb: usize = if (cli.kv_ram_budget) |b|
             @as(usize, b)
@@ -3222,7 +3222,7 @@ fn initAndRun(
         if (cli.tp_peers == null and cli.tp_degree > 1) {
             const peer_discovery = @import("parallel/peer_discovery.zig");
             if (peer_discovery.discoverPeer(cli.tp_rank, cli.tp_degree, tp_discovery_port)) |ip| {
-                const ip_str = std.fmt.bufPrint(&tp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
+                const ip_str = std.mem.print(&tp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
                 if (ip_str.len > 0) cli.tp_peers = ip_str;
             }
         }
@@ -3248,7 +3248,7 @@ fn initAndRun(
         if (cli.tp_peers == null) {
             const peer_discovery = @import("parallel/peer_discovery.zig");
             if (peer_discovery.discoverPeer(cli.tp_rank, cli.pp_degree, pp_discovery_port)) |ip| {
-                const ip_str = std.fmt.bufPrint(&pp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
+                const ip_str = std.mem.print(&pp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
                 if (ip_str.len > 0) cli.tp_peers = ip_str;
             }
         }
@@ -3421,7 +3421,7 @@ fn initAndRun(
                             for (0..k_pinned) |j| {
                                 const eid = top_ids[j];
                                 for ([_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |suffix| {
-                                    const name = std.fmt.bufPrint(&pin_buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
+                                    const name = std.mem.print(&pin_buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
                                     if (fmt.getTensor(name)) |t| {
                                         const stride = t.dataByteLen() / @as(usize, n_exp);
                                         const range = t.data_ptr + eid * stride;
@@ -3463,7 +3463,7 @@ fn initAndRun(
             // Pin shared expert weights (always activated, every layer)
             for ([_][]const u8{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" }) |suffix| {
                 var buf: [128]u8 = undefined;
-                const name = std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
+                const name = std.mem.print(&buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
                 if (fmt.getTensor(name)) |t| {
                     if (ec.pinExpert(t.data_ptr, t.dataByteLen())) auto_pin += 1;
                 }
@@ -3471,7 +3471,7 @@ fn initAndRun(
             // Pin router gate (small, always read for expert routing)
             {
                 var buf: [128]u8 = undefined;
-                const name = std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_inp.weight", .{li}) catch continue;
+                const name = std.mem.print(&buf, "blk.{d}.ffn_gate_inp.weight", .{li}) catch continue;
                 if (fmt.getTensor(name)) |t| {
                     if (ec.pinExpert(t.data_ptr, t.dataByteLen())) auto_pin += 1;
                 }
@@ -3562,7 +3562,7 @@ fn initAndRun(
                 std.mem.endsWith(u8, name, ".gguf"))
             {
                 if (best == null or std.mem.lessThan(u8, name, best.?)) {
-                    const full = std.fmt.bufPrint(&auto_mmproj_buf, "{s}/{s}", .{ model_dir, name }) catch continue;
+                    const full = std.mem.print(&auto_mmproj_buf, "{s}/{s}", .{ model_dir, name }) catch continue;
                     best = full;
                 }
             }
@@ -3624,7 +3624,7 @@ fn initAndRun(
                 const grid: u32 = ve.patch_size * 2;
                 const orig = image.getImageDimensions(allocator, g_io, image_path) catch break :blk ve.image_size;
                 const side = @max(orig.width, orig.height);
-                const rounded = ((side + grid - 1) / grid) * grid;
+                const rounded = (@divCeil(side, grid)) * grid;
                 if (rounded > ve.image_size) {
                     std.log.warn("Qwen VL: native resolution {d}×{d} exceeds allocated buffer size {d}, capping to {d}", .{ rounded, rounded, ve.image_size, ve.image_size });
                     break :blk ve.image_size;
@@ -3672,7 +3672,7 @@ fn initAndRun(
             var tmp_buf: [tmp_path_buf_size]u8 = undefined;
             // Wall nanos: the tag must stay unique across concurrent agave
             // processes; monotonic time is boot-relative and can collide.
-            const tmp_dir_slice = std.fmt.bufPrint(&tmp_buf, "{s}/agave_video_{d}", .{ tmp_base, nanoTimestamp() }) catch video_tmp_fallback;
+            const tmp_dir_slice = std.mem.print(&tmp_buf, "{s}/agave_video_{d}", .{ tmp_base, nanoTimestamp() }) catch video_tmp_fallback;
             // The directory is pid+time unique, so createDir can only fail for
             // a real reason. Continuing would make ffmpeg fail on a missing
             // output path and report a video problem instead.
@@ -3686,9 +3686,9 @@ fn initAndRun(
 
             // Extract frames using ffmpeg: one PNG per second (or custom fps)
             var fps_buf: [32]u8 = undefined;
-            const fps_str = std.fmt.bufPrint(&fps_buf, "fps={d:.2}", .{cli.video_fps}) catch "fps=1";
+            const fps_str = std.mem.print(&fps_buf, "fps={d:.2}", .{cli.video_fps}) catch "fps=1";
             var fp_buf: [400]u8 = undefined;
-            const frame_pattern = std.fmt.bufPrint(&fp_buf, "{s}/frame_%04d.png", .{tmp_dir_slice}) catch "";
+            const frame_pattern = std.mem.print(&fp_buf, "{s}/frame_%04d.png", .{tmp_dir_slice}) catch "";
             var ffmpeg_failed = false;
             {
                 const ffmpeg_argv = [_][]const u8{ "ffmpeg", "-i", video_path, "-vf", fps_str, frame_pattern, "-y", "-loglevel", "quiet" };
@@ -3772,7 +3772,7 @@ fn initAndRun(
                     // Skipping a frame silently would encode a video from an
                     // arbitrary subset of its timeline, so each skip is counted
                     // and the first offender is named.
-                    const frame_path = std.fmt.bufPrint(&frame_path_buf2, "{s}/{s}", .{ tmp_dir_slice, name }) catch {
+                    const frame_path = std.mem.print(&frame_path_buf2, "{s}/{s}", .{ tmp_dir_slice, name }) catch {
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = name;
                         continue;
@@ -4459,7 +4459,7 @@ fn generateDiffusion(
 
     var total_generated: u32 = 0;
     var block_count: u32 = 0;
-    const max_blocks = (cli.max_tokens + canvas_len - 1) / canvas_len;
+    const max_blocks = @divCeil(cli.max_tokens, canvas_len);
 
     // Track timing.
     const gen_start_ms = milliTimestamp();
@@ -5927,8 +5927,8 @@ test "shortOptionList names every alias with its long form" {
     const list = shortOptionList(&buf);
     for (cli_specs) |spec| {
         const s = spec.short orelse continue;
-        const want = try std.fmt.bufPrint(&want_buf, "-{c} (--{s})", .{ s, spec.long });
-        try std.testing.expect(std.mem.indexOf(u8, list, want) != null);
+        const want = try std.mem.print(&want_buf, "-{c} (--{s})", .{ s, spec.long });
+        try std.testing.expect(std.mem.find(u8, list, want) != null);
     }
     try std.testing.expect(std.mem.endsWith(u8, list, ")"));
 }
@@ -6080,13 +6080,13 @@ test "jsonNeedsPrompt skips exit-early flags" {
 test "usage_text documents every cli_spec" {
     for (cli_specs) |spec| {
         var needle_buf: [80]u8 = undefined;
-        const needle = std.fmt.bufPrint(&needle_buf, "--{s}", .{spec.long}) catch unreachable;
-        try std.testing.expect(std.mem.indexOf(u8, usage_text, needle) != null);
+        const needle = std.mem.print(&needle_buf, "--{s}", .{spec.long}) catch unreachable;
+        try std.testing.expect(std.mem.find(u8, usage_text, needle) != null);
     }
 }
 
 test "usage_text lists qwen4-exp" {
-    try std.testing.expect(std.mem.indexOf(u8, usage_text, "qwen4-exp") != null);
+    try std.testing.expect(std.mem.find(u8, usage_text, "qwen4-exp") != null);
     try std.testing.expectEqualStrings(supported_arch_help, "gemma4, diffusion-gemma, qwen35, qwen4exp, qwen4-exp, deepseek4, llama4");
 }
 
@@ -6107,15 +6107,15 @@ test "man page documents every cli_spec" {
     defer std.testing.allocator.free(page);
     for (cli_specs) |spec| {
         var needle_buf: [80]u8 = undefined;
-        const needle = std.fmt.bufPrint(&needle_buf, "--{s}", .{spec.long}) catch unreachable;
-        std.testing.expect(std.mem.indexOf(u8, page, needle) != null) catch |err| {
+        const needle = std.mem.print(&needle_buf, "--{s}", .{spec.long}) catch unreachable;
+        std.testing.expect(std.mem.find(u8, page, needle) != null) catch |err| {
             std.debug.print("man/agave.1 does not document --{s}: run `bash scripts/gen-manpage.sh`\n", .{spec.long});
             return err;
         };
         if (spec.short) |sh| {
             var short_buf: [8]u8 = undefined;
-            const short = std.fmt.bufPrint(&short_buf, "-{c}", .{sh}) catch unreachable;
-            std.testing.expect(std.mem.indexOf(u8, page, short) != null) catch |err| {
+            const short = std.mem.print(&short_buf, "-{c}", .{sh}) catch unreachable;
+            std.testing.expect(std.mem.find(u8, page, short) != null) catch |err| {
                 std.debug.print("man/agave.1 does not document {s}: run `bash scripts/gen-manpage.sh`\n", .{short});
                 return err;
             };
@@ -6123,15 +6123,15 @@ test "man page documents every cli_spec" {
     }
     // The architecture list is the one part of usage_text the generator spells
     // out instead of reading back, so it is pinned on both sides.
-    try std.testing.expect(std.mem.indexOf(u8, page, supported_arch_help) != null);
+    try std.testing.expect(std.mem.find(u8, page, supported_arch_help) != null);
 
     // The `.TH` header carries the product SemVer, which the generator reads
     // from build.zig.zon. A release commit that bumps the version without
     // rerunning the generator otherwise ships a page stamped with the previous
     // release, and `man agave` reports the wrong version to whoever reads it.
     var header_buf: [64]u8 = undefined;
-    const header = std.fmt.bufPrint(&header_buf, ".TH AGAVE 1 \"\" \"agave {s}\"", .{version}) catch unreachable;
-    std.testing.expect(std.mem.indexOf(u8, page, header) != null) catch |err| {
+    const header = std.mem.print(&header_buf, ".TH AGAVE 1 \"\" \"agave {s}\"", .{version}) catch unreachable;
+    std.testing.expect(std.mem.find(u8, page, header) != null) catch |err| {
         std.debug.print("man/agave.1 does not carry the .TH header for {s}: run `bash scripts/gen-manpage.sh`\n", .{version});
         return err;
     };
@@ -6265,7 +6265,7 @@ test "cpu kernels import no backend module" {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
-        const path = try std.fmt.allocPrint(std.testing.allocator, "src/backend/kernels/cpu/{s}", .{entry.name});
+        const path = try std.testing.allocator.print("src/backend/kernels/cpu/{s}", .{entry.name});
         defer std.testing.allocator.free(path);
         const src = Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(kernel_src_max_bytes)) catch |err| {
             std.debug.print("cannot read {s}: {t}\n", .{ path, err });
@@ -6276,12 +6276,12 @@ test "cpu kernels import no backend module" {
         // `backend.zig` is the dispatcher; a kernel reaches it as
         // "../../backend.zig" or "../../../backend.zig".
         var offset: usize = 0;
-        while (std.mem.indexOfPos(u8, src, offset, "@import(")) |at| {
+        while (std.mem.findPos(u8, src, offset, "@import(")) |at| {
             offset = at + 1;
             const rest = src[offset..];
-            const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            const line_end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             const line = rest[0..line_end];
-            if (std.mem.indexOf(u8, line, "backend.zig") != null) {
+            if (std.mem.find(u8, line, "backend.zig") != null) {
                 std.debug.print("{s} imports the backend dispatcher: {s}\n" ++
                     "  import ops/quant.zig or format/dtype.zig for block layouts and types\n", .{ path, line });
                 return error.TestUnexpectedResult;

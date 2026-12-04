@@ -586,7 +586,7 @@ pub const Qwen35Model = struct {
             // Paged KV cache: small fixed-size blocks allocated on demand.
             // Memory scales with actual sequence length, not max context.
             const paged_block_size: u16 = 256;
-            const blocks_per_layer = (self.max_seq_len + paged_block_size - 1) / paged_block_size;
+            const blocks_per_layer = @divCeil(self.max_seq_len, paged_block_size);
             const num_blocks = nl * blocks_per_layer;
             const block_size = paged_block_size;
             self.paged_cache = try PagedKvCache.init(allocator, nl, nkv_dim, num_blocks, block_size);
@@ -1011,10 +1011,10 @@ pub const Qwen35Model = struct {
             self.be.gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
             return;
         }
-        const wi = std.mem.lastIndexOf(u8, exp_t.name, ".weight") orelse return;
+        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse return;
         var sbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
         const prefix = exp_t.name[0..wi];
-        const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{prefix}) catch return;
+        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return;
         const st = self.fmt.getTensor(s_name) orelse return;
         if (st.dtype == .unknown) {
             // MXFP4: dims [n_experts, rows, groups_per_row], U8, per-expert = dims[1]*dims[2]
@@ -1024,7 +1024,7 @@ pub const Qwen35Model = struct {
         } else {
             // MLX affine: dims [n_experts, rows, groups_per_row], BF16, per-expert = dims[1]*dims[2]*2
             var bbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
-            const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{prefix}) catch return;
+            const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return;
             const bt = self.fmt.getTensor(b_name) orelse return;
             const s_stride = if (st.n_dims >= 3) @as(usize, @intCast(st.dims[1])) * @as(usize, @intCast(st.dims[2])) * 2 else st.numElements() * 2;
             // Infer bits from weight tensor: bits = words_per_row * 32 / k.
@@ -1799,7 +1799,7 @@ pub const Qwen35Model = struct {
         try model_mod.ensureKvBlock(self);
 
         if (self.perf.enabled) {
-            if (comptime builtin.os.tag == .macos) switch (self.be) {
+            if (comptime builtin.target.os.tag == .macos) switch (self.be) {
                 .metal => |be| be.resetCounters(),
                 else => {},
             };
@@ -2008,7 +2008,7 @@ pub const Qwen35Model = struct {
         self.be.sync();
         // Log dispatch stats on first generated token
         if (self.perf.enabled and self.kv_seq_len == 1) {
-            if (comptime builtin.os.tag == .macos) switch (self.be) {
+            if (comptime builtin.target.os.tag == .macos) switch (self.be) {
                 .metal => |be| std.log.warn("Metal stats: {d} dispatches, {d} barriers, {d} syncs", .{
                     be.dispatch_count, be.barrier_count, be.sync_count,
                 }),
@@ -2284,7 +2284,7 @@ pub const Qwen35Model = struct {
         // Send block data for each layer
         for (0..self.n_layers) |li| {
             const bt = self.seq_table.block_table[li];
-            const n_blocks = (self.kv_seq_len + bs - 1) / bs;
+            const n_blocks = @divCeil(self.kv_seq_len, bs);
             for (0..n_blocks) |bi| {
                 const block_id = bt[bi];
                 const blk = self.paged_cache.blocks[block_id];
@@ -2308,7 +2308,7 @@ pub const Qwen35Model = struct {
         else
             return error.Cancelled;
         // Allocate blocks for the received sequence
-        const n_blocks = (seq_len + bs - 1) / bs;
+        const n_blocks = @divCeil(seq_len, bs);
         // Ensure we have enough blocks
         while (self.kv_seq_len < seq_len) {
             if (self.kv_seq_len > 0 and self.kv_seq_len % bs == 0) {
@@ -2480,7 +2480,7 @@ const expertWeightStride = model_mod.expertWeightStride;
 /// recover the true dot product magnitude.
 fn applyNvfp4Scale(fmt: Format, buf: []f32, layer: u32, expert: usize, proj: []const u8) void {
     var nb: [256]u8 = undefined;
-    const n = std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ layer, expert, proj }) catch return;
+    const n = std.mem.print(&nb, "model.language_model.layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ layer, expert, proj }) catch return;
     const t = fmt.getTensor(n) orelse return;
     const gs = @as(*const f32, @ptrCast(@alignCast(t.data_ptr))).*;
     // A NaN/inf global scale would poison every element of the buffer.

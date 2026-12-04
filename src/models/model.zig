@@ -683,11 +683,11 @@ pub fn expertStride(t: format_mod.TensorInfo) usize {
 /// Returns true if handled, false if the tensor is not mlx_q (caller should use be.gemv).
 pub fn mlxGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const f32, t: format_mod.TensorInfo, y: [*]f32, n: usize, k: usize) bool {
     if (t.dtype != .mlx_q) return false;
-    const wi = std.mem.lastIndexOf(u8, t.name, ".weight") orelse return false;
+    const wi = std.mem.findLast(u8, t.name, ".weight") orelse return false;
     var sbuf: [tensor_name_buf_size]u8 = undefined;
     var bbuf: [tensor_name_buf_size]u8 = undefined;
     const prefix = t.name[0..wi];
-    const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{prefix}) catch return false;
+    const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return false;
     const st = fmt.getTensor(s_name) orelse return false;
 
     if (st.dtype == .unknown) {
@@ -697,7 +697,7 @@ pub fn mlxGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const f32,
         be.gemvMxfp4St(x, t.data_ptr, st.data_ptr, y, n, k, mxfp4_gs, sf);
     } else {
         // MLX affine: BF16 scales + biases
-        const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{prefix}) catch return false;
+        const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return false;
         const bt = fmt.getTensor(b_name) orelse return false;
         // Detect bits per-tensor from weight dimensions: bits = words_per_row * 32 / k.
         // This handles mixed-quant models where default config bits differs from per-layer overrides.
@@ -741,14 +741,14 @@ pub fn inferMxfp4GroupSize(st: format_mod.TensorInfo, k: usize) usize {
 /// Returns null for non-MLX tensors, MXFP4 tensors, or when companions are missing.
 pub fn findMlxCompanion(fmt: format_mod.Format, t: format_mod.TensorInfo, k: usize) ?MlxCompanion {
     if (t.dtype != .mlx_q) return null;
-    const wi = std.mem.lastIndexOf(u8, t.name, ".weight") orelse return null;
+    const wi = std.mem.findLast(u8, t.name, ".weight") orelse return null;
     var sbuf: [tensor_name_buf_size]u8 = undefined;
     var bbuf: [tensor_name_buf_size]u8 = undefined;
     const prefix = t.name[0..wi];
-    const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{prefix}) catch return null;
+    const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return null;
     const st = fmt.getTensor(s_name) orelse return null;
     if (st.dtype == .unknown) return null; // MXFP4, not affine MLX
-    const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{prefix}) catch return null;
+    const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return null;
     const bt = fmt.getTensor(b_name) orelse return null;
     const bits: u32 = if (t.n_dims >= 2 and k > 0)
         @intCast(@as(u64, t.dims[t.n_dims - 1]) * bits_per_u32_word / @as(u64, @intCast(k)))
@@ -766,11 +766,11 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
         // Compressed-tensors NVFP4: separate weight + scale tensors.
         // Build companion scale tensor name: replace ".weight" with ".scales"
         var name_buf: [tensor_name_buf_size]u8 = undefined;
-        const dot_pos = std.mem.lastIndexOfScalar(u8, t.name, '.') orelse {
+        const dot_pos = std.mem.findScalarLast(u8, t.name, '.') orelse {
             be.gemv(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n, k);
             return;
         };
-        const s_name = std.fmt.bufPrint(&name_buf, "{s}.scales", .{t.name[0..dot_pos]}) catch {
+        const s_name = std.mem.print(&name_buf, "{s}.scales", .{t.name[0..dot_pos]}) catch {
             be.gemv(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n, k);
             return;
         };
@@ -778,7 +778,7 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
             be.gemvNvfp4St(x, t.data_ptr, scales.data_ptr, y, n, k);
             be.sync();
             // NVFP4: GEMV output = sum(e2m1 * fp8_scale * x), divide by weight_global_scale
-            const gs_name = std.fmt.bufPrint(&name_buf, "{s}.global_scale", .{t.name[0..dot_pos]}) catch "";
+            const gs_name = std.mem.print(&name_buf, "{s}.global_scale", .{t.name[0..dot_pos]}) catch "";
             if (gs_name.len > 0) {
                 if (fmt.getTensor(gs_name)) |gs_t| {
                     const gs = @as(*const f32, @ptrCast(@alignCast(gs_t.data_ptr))).*;
@@ -802,12 +802,12 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
             if (std.mem.endsWith(u8, t.name, ".qweight")) {
                 break :blk t.name[0 .. t.name.len - ".qweight".len];
             }
-            break :blk t.name[0..(std.mem.lastIndexOfScalar(u8, t.name, '.') orelse t.name.len)];
+            break :blk t.name[0..(std.mem.findScalarLast(u8, t.name, '.') orelse t.name.len)];
         };
         var s_buf: [tensor_name_buf_size]u8 = undefined;
         var z_buf: [tensor_name_buf_size]u8 = undefined;
-        const s_name = std.fmt.bufPrint(&s_buf, "{s}.scales", .{base_name}) catch "";
-        const z_name = std.fmt.bufPrint(&z_buf, "{s}.qzeros", .{base_name}) catch "";
+        const s_name = std.mem.print(&s_buf, "{s}.scales", .{base_name}) catch "";
+        const z_name = std.mem.print(&z_buf, "{s}.qzeros", .{base_name}) catch "";
         const scales_t = if (s_name.len > 0) fmt.getTensor(s_name) else null;
         const zeros_t = if (z_name.len > 0) fmt.getTensor(z_name) else null;
         if (scales_t) |st| {
@@ -835,11 +835,11 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
         const base_name = if (std.mem.endsWith(u8, t.name, ".W_q"))
             t.name[0 .. t.name.len - ".W_q".len]
         else
-            t.name[0..(std.mem.lastIndexOfScalar(u8, t.name, '.') orelse t.name.len)];
+            t.name[0..(std.mem.findScalarLast(u8, t.name, '.') orelse t.name.len)];
         var s_buf: [tensor_name_buf_size]u8 = undefined;
         var z_buf: [tensor_name_buf_size]u8 = undefined;
-        const s_name = std.fmt.bufPrint(&s_buf, "{s}.meta.scale", .{base_name}) catch "";
-        const z_name = std.fmt.bufPrint(&z_buf, "{s}.meta.zero", .{base_name}) catch "";
+        const s_name = std.mem.print(&s_buf, "{s}.meta.scale", .{base_name}) catch "";
+        const z_name = std.mem.print(&z_buf, "{s}.meta.zero", .{base_name}) catch "";
         const scales_t = if (s_name.len > 0) fmt.getTensor(s_name) else null;
         const zeros_t = if (z_name.len > 0) fmt.getTensor(z_name) else null;
         if (scales_t != null and zeros_t != null) {

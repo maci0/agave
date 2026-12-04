@@ -96,7 +96,7 @@ pub fn discoverPeer(rank: u32, world_size: u32, port: u16) ?[4]u8 {
 /// The beacon rank 0 broadcasts. Workers parse the payload in
 /// `beaconMatchesThisGroup`, so both ends of the wire format go through here.
 fn formatBeacon(buf: []u8, port: u16, world_size: u32) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{s}{d}:{d}", .{ beacon_prefix, port, world_size }) catch null;
+    return std.mem.print(buf, "{s}{d}:{d}", .{ beacon_prefix, port, world_size }) catch null;
 }
 
 fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
@@ -147,7 +147,7 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
         if (n > 0) {
             const msg = resp[0..@intCast(n)];
             if (std.mem.startsWith(u8, msg, join_prefix)) {
-                const peer_ip = @as([4]u8, @bitCast(from_addr.addr));
+                const peer_ip = std.mem.toBytes(from_addr.addr);
                 std.log.info("discovery: peer joined from {d}.{d}.{d}.{d}", .{ peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3] });
                 return peer_ip;
             }
@@ -264,7 +264,7 @@ test "discovery, a beacon rank 0 sends is one a worker accepts" {
 
 test "discovery, join message format" {
     var join_msg: [max_msg_len]u8 = undefined;
-    const msg = std.fmt.bufPrint(&join_msg, "{s}{d}", .{ join_prefix, @as(u32, 1) }) catch "";
+    const msg = std.mem.print(&join_msg, "{s}{d}", .{ join_prefix, @as(u32, 1) }) catch "";
     try @import("std").testing.expectEqualStrings("AGAVE-JOIN:1", msg);
 }
 
@@ -407,12 +407,12 @@ fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16) ?[4]u8 {
         if (!std.mem.startsWith(u8, msg, beacon_prefix)) continue;
         if (!beaconMatchesThisGroup(msg[beacon_prefix.len..], port, world_size)) continue;
 
-        const peer_ip = @as([4]u8, @bitCast(from_addr.addr));
+        const peer_ip = std.mem.toBytes(from_addr.addr);
         std.log.info("discovery: found rank 0 at {d}.{d}.{d}.{d}", .{ peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3] });
 
         // Send join response back to rank 0
         var join_msg: [max_msg_len]u8 = undefined;
-        const join = std.fmt.bufPrint(&join_msg, "{s}{d}", .{ join_prefix, rank }) catch return null;
+        const join = std.mem.print(&join_msg, "{s}{d}", .{ join_prefix, rank }) catch return null;
         var reply_addr: posix.sockaddr.in = .{
             .port = std.mem.nativeToBig(u16, port),
             .addr = from_addr.addr,

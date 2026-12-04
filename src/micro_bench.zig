@@ -128,12 +128,12 @@ fn fdWriteAll(fd: std.posix.fd_t, bytes: []const u8) void {
 
 fn print(comptime fmt: []const u8, args: anytype) void {
     var buf: [output_buf_size]u8 = undefined;
-    fdWriteAll(stdout_file.handle, std.fmt.bufPrint(&buf, fmt, args) catch return);
+    fdWriteAll(stdout_file.handle, std.mem.print(&buf, fmt, args) catch return);
 }
 
 fn eprint(comptime fmt: []const u8, args: anytype) void {
     var buf: [output_buf_size]u8 = undefined;
-    fdWriteAll(stderr_file.handle, std.fmt.bufPrint(&buf, fmt, args) catch return);
+    fdWriteAll(stderr_file.handle, std.mem.print(&buf, fmt, args) catch return);
 }
 
 // ── CLI parsing ──────────────────────────────────────────────────
@@ -1047,7 +1047,7 @@ fn fillSyntheticQ4_K(buf: []u8, n_rows: usize, k: usize) void {
 }
 
 fn fillSyntheticQ8_0(buf: []u8, n_rows: usize, k: usize) void {
-    const nb = (k + quant_group_size - 1) / quant_group_size;
+    const nb = @divCeil(k, quant_group_size);
     for (buf, 0..) |*v, i| v.* = @truncate(i % 256);
     for (0..n_rows * nb) |blk| {
         buf[blk * q8_0_block_bytes] = synthetic_scale_byte_0;
@@ -1059,7 +1059,7 @@ fn fillSyntheticQ8_0(buf: []u8, n_rows: usize, k: usize) void {
 /// 32 elements. Only the scale is pinned to a finite fp16; the rest is arbitrary
 /// bit patterns, which is what a kernel must handle anyway.
 fn fillSyntheticQ5_0(buf: []u8, n_rows: usize, k: usize) void {
-    const nb = (k + quant_group_size - 1) / quant_group_size;
+    const nb = @divCeil(k, quant_group_size);
     for (buf, 0..) |*v, i| v.* = @truncate(i % 256);
     for (0..n_rows * nb) |blk| {
         buf[blk * q5_0_block_bytes] = synthetic_scale_byte_0;
@@ -1096,7 +1096,7 @@ fn fillSyntheticQuantBytes(buf: []u8) void {
 
 /// Constructs a Q4_0 weight buffer with synthetic scale + nibble data.
 fn fillSyntheticQ4_0(buf: []u8, n_rows: usize, k: usize) void {
-    const nb = (k + quant_group_size - 1) / quant_group_size;
+    const nb = @divCeil(k, quant_group_size);
     for (buf, 0..) |*v, i| v.* = @truncate(i % 256);
     for (0..n_rows * nb) |blk| {
         buf[blk * q4_0_block_bytes] = synthetic_scale_byte_0;
@@ -1227,7 +1227,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n) catch return;
             defer page.free(y);
-            const nb = (k + quant_group_size - 1) / quant_group_size;
+            const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q8_0_block_bytes;
             const total_w = n * row_bytes;
             const w = page.alloc(u8, total_w) catch return;
@@ -1304,16 +1304,16 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                     dequantQ4KRowDotHost(w[dbg * row_bytes_v ..][0..row_bytes_v], x, &ref_y);
                     var b1: [64]u8 = undefined;
                     var b2: [64]u8 = undefined;
-                    const rs = std.fmt.bufPrint(&b1, "{d:.6}", .{ref_y}) catch "?";
-                    const gs = std.fmt.bufPrint(&b2, "{d:.6}", .{y[dbg]}) catch "?";
+                    const rs = std.mem.print(&b1, "{d:.6}", .{ref_y}) catch "?";
+                    const gs = std.mem.print(&b2, "{d:.6}", .{y[dbg]}) catch "?";
                     var b3: [160]u8 = undefined;
-                    const ln = std.fmt.bufPrint(&b3, "{{\"row\":{d},\"gpu\":{s},\"ref\":{s}}}\n", .{ dbg, gs, rs }) catch "";
+                    const ln = std.mem.print(&b3, "{{\"row\":{d},\"gpu\":{s},\"ref\":{s}}}\n", .{ dbg, gs, rs }) catch "";
                     fdWriteAll(stdout_file.handle, ln);
                 }
                 var err_buf: [64]u8 = undefined;
-                const err_str = std.fmt.bufPrint(&err_buf, "{d}", .{max_err}) catch "?";
+                const err_str = std.mem.print(&err_buf, "{d}", .{max_err}) catch "?";
                 var buf: [128]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "{{\"validation\":{{\"rows\":{d},\"max_rel_err\":\"{s}\"}}}}\n", .{ check_rows, err_str }) catch "";
+                const msg = std.mem.print(&buf, "{{\"validation\":{{\"rows\":{d},\"max_rel_err\":\"{s}\"}}}}\n", .{ check_rows, err_str }) catch "";
                 fdWriteAll(stdout_file.handle, msg);
             }
         },
@@ -1323,7 +1323,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n) catch return;
             defer page.free(y);
-            const nb = (k + quant_group_size - 1) / quant_group_size;
+            const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q4_0_block_bytes;
             const total_w = n * row_bytes;
             const w = page.alloc(u8, total_w) catch return;
@@ -1358,7 +1358,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n) catch return;
             defer page.free(y);
-            const nb = (k + quant_group_size - 1) / quant_group_size;
+            const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q5_0_block_bytes;
             const w = page.alloc(u8, n * row_bytes) catch return;
             defer page.free(w);
@@ -1424,7 +1424,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n) catch return;
             defer page.free(y);
-            const nb = (k + geom.elems - 1) / geom.elems;
+            const nb = @divCeil(k, geom.elems);
             const row_bytes = nb * geom.bytes;
             const w = page.alloc(u8, n * row_bytes) catch return;
             defer page.free(w);
@@ -1444,7 +1444,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n_tok * n) catch return;
             defer page.free(y);
-            const nb = (k + quant_group_size - 1) / quant_group_size;
+            const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q8_0_block_bytes;
             const w = page.alloc(u8, n * row_bytes) catch return;
             defer page.free(w);
@@ -1473,7 +1473,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n_tok * n) catch return;
             defer page.free(y);
-            const nb = (k + quant_group_size - 1) / quant_group_size;
+            const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q4_0_block_bytes;
             const w = page.alloc(u8, n * row_bytes) catch return;
             defer page.free(w);
@@ -1776,7 +1776,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(x);
             const y = page.alloc(f32, n) catch return;
             defer page.free(y);
-            const blocks_per_row = (n + quant_group_size - 1) / quant_group_size;
+            const blocks_per_row = @divCeil(n, quant_group_size);
             const w = page.alloc(u8, k * blocks_per_row * q8_0_block_bytes) catch return;
             defer page.free(w);
 
@@ -2400,12 +2400,10 @@ const getQuantName = Format.getQuantName;
 // ── Entry point ──────────────────────────────────────────────────
 
 /// Entry point for the agave-bench micro-benchmark binary.
-pub fn main(init: std.process.Init.Minimal) u8 {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) u8 {
+    const allocator = init.gpa;
 
-    const cli = parseCli(init.args) orelse return 0;
+    const cli = parseCli(init.minimal.args) orelse return 0;
 
     // E2E mode: load model and run end-to-end inference benchmark
     if (cli.mode == .e2e) {
@@ -2455,11 +2453,11 @@ test "parseKernelName invalid" {
 
 test "kernel_names_joined lists every Kernel" {
     inline for (@typeInfo(Kernel).@"enum".field_names) |f| {
-        try std.testing.expect(std.mem.indexOf(u8, kernel_names_joined, f) != null);
+        try std.testing.expect(std.mem.find(u8, kernel_names_joined, f) != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, kernel_names_joined, "rms_norm_multi") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kernel_names_joined, "add_aliased") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kernel_names_joined, "silu_mul_aliased") != null);
+    try std.testing.expect(std.mem.find(u8, kernel_names_joined, "rms_norm_multi") != null);
+    try std.testing.expect(std.mem.find(u8, kernel_names_joined, "add_aliased") != null);
+    try std.testing.expect(std.mem.find(u8, kernel_names_joined, "silu_mul_aliased") != null);
 }
 
 test "wrapWords empty and single" {

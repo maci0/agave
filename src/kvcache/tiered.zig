@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const is_freestanding = builtin.os.tag == .freestanding;
+const is_freestanding = builtin.target.os.tag == .freestanding;
 const Io = if (is_freestanding) struct {
     pub const File = void;
 } else std.Io;
@@ -28,7 +28,7 @@ const Allocator = std.mem.Allocator;
 /// Delete a file by path using C unlink (avoids Io dependency).
 fn deleteFileByPath(path: []const u8) void {
     if (comptime is_freestanding) return;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -236,8 +236,8 @@ pub const TieredKvCache = struct {
         var ssd_file: ?SsdFile = null;
         if (ssd_path) |path| {
             // Reject path traversal, null bytes, and absolute paths in user-supplied SSD cache path.
-            if (std.mem.indexOf(u8, path, "..") != null or
-                std.mem.indexOfScalar(u8, path, 0) != null or
+            if (std.mem.find(u8, path, "..") != null or
+                std.mem.findScalar(u8, path, 0) != null or
                 (path.len > 0 and (path[0] == '/' or path[0] == '\\')))
                 return error.InvalidPath;
             const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
@@ -248,7 +248,7 @@ pub const TieredKvCache = struct {
             // store. A file created 0644 by an older agave, or loosened since,
             // stays world-readable under a create-only mode, so tighten it.
             if (!is_freestanding) {
-                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 if (path.len < path_buf.len) {
                     @memcpy(path_buf[0..path.len], path);
                     path_buf[path.len] = 0;
@@ -741,7 +741,7 @@ pub const TieredKvCache = struct {
 
         // Debug-mode per-block double-free check: scan ALL tier free lists (tier
         // may have changed since previous free due to promotion/demotion).
-        if (std.debug.runtime_safety) {
+        if (builtin.mode.runtimeSafety()) {
             for (self.vram_free_list.items) |fid| {
                 if (fid == block_id) {
                     std.log.err("freeBlockInner: block {d} already on vram free list (double-free)", .{block_id});
@@ -1071,7 +1071,7 @@ test "TieredKvCache SSD round-trip preserves data" {
     const allocator = std.testing.allocator;
     // Use PID-based unique name to avoid collisions between parallel test runs.
     var path_buf: [128]u8 = undefined;
-    const ssd_path = std.fmt.bufPrint(&path_buf, "test_ssd_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_{d}.tmp", .{std.c.getpid()}) catch unreachable;
 
     // 0 VRAM, 1 RAM, 1 SSD, first allocBlock goes to RAM
     var cache = try TieredKvCache.init(allocator, 1, 4, 0, 1, 1, 16, ssd_path);
@@ -1114,7 +1114,7 @@ test "TieredKvCache SSD round-trip preserves data" {
 test "freed SSD slot is not resurrected with a stale spill" {
     const allocator = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
-    const ssd_path = std.fmt.bufPrint(&path_buf, "test_ssd_free_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_free_{d}.tmp", .{std.c.getpid()}) catch unreachable;
 
     // 0 VRAM, 0 RAM, 1 SSD: every allocation comes off the SSD free list.
     var cache = try TieredKvCache.init(allocator, 1, 4, 0, 0, 1, 16, ssd_path);

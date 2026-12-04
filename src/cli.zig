@@ -138,7 +138,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
             const rest = arg[2..];
 
             // Check for --name=value form
-            if (std.mem.indexOfScalar(u8, rest, '=')) |eq_pos| {
+            if (std.mem.findScalar(u8, rest, '=')) |eq_pos| {
                 const name = rest[0..eq_pos];
                 const value = rest[eq_pos + 1 ..];
                 // Always store in options (not flags) so callers can detect and

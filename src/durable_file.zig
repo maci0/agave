@@ -19,7 +19,7 @@ const builtin = @import("builtin");
 const sim_clock = @import("sim_clock.zig");
 
 /// fsync is a no-op on targets without a real POSIX file descriptor.
-const posix_sync = builtin.os.tag != .wasi and builtin.os.tag != .freestanding;
+const posix_sync = builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding;
 
 // ── Deterministic fault injection ────────────────────────────────────────
 //
@@ -128,7 +128,7 @@ pub fn syncFd(fd: std.posix.fd_t) !void {
 /// `openat` error (parent unreadable/unreachable).
 pub fn syncParent(path: []const u8) !void {
     if (comptime !posix_sync) return;
-    const parent = std.fs.path.dirname(path) orelse ".";
+    const parent = std.Io.Dir.path.dirname(path) orelse ".";
     const fd = try std.posix.openat(std.posix.AT.FDCWD, parent, .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
@@ -140,8 +140,8 @@ pub fn syncParent(path: []const u8) !void {
 
 /// Rename `old_path` over `new_path`. Both must be on the same filesystem.
 pub fn renameOver(old_path: []const u8, new_path: []const u8) !void {
-    var old_z: [std.fs.max_path_bytes]u8 = undefined;
-    var new_z: [std.fs.max_path_bytes]u8 = undefined;
+    var old_z: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var new_z: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (old_path.len >= old_z.len or new_path.len >= new_z.len) return error.NameTooLong;
     @memcpy(old_z[0..old_path.len], old_path);
     old_z[old_path.len] = 0;
@@ -172,7 +172,7 @@ pub fn replacePrivate(path: []const u8, data: []const u8) !void {
 }
 
 fn replaceWithMode(path: []const u8, data: []const u8, file_mode: std.posix.mode_t) !void {
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = try tmpPath(&tmp_buf, path);
 
     if (injectIfArmed(.open)) |mode| return faultError(mode);
@@ -244,12 +244,12 @@ fn writeAll(fd: std.posix.fd_t, data: []const u8) !void {
 /// is one process driving one timeline, where the call counter is unique per
 /// write and identical across replays.
 fn tmpPath(buf: []u8, path: []const u8) ![]u8 {
-    if (comptime !posix_sync) return std.fmt.bufPrint(buf, "{s}.tmp", .{path}) catch error.NameTooLong;
+    if (comptime !posix_sync) return std.mem.print(buf, "{s}.tmp", .{path}) catch error.NameTooLong;
     if (sim_clock.isOverridden()) {
         const seq = tmp_seq.fetchAdd(1, .monotonic);
-        return std.fmt.bufPrint(buf, "{s}.tmp.{d}", .{ path, seq }) catch error.NameTooLong;
+        return std.mem.print(buf, "{s}.tmp.{d}", .{ path, seq }) catch error.NameTooLong;
     }
-    return std.fmt.bufPrint(buf, "{s}.tmp.{d}", .{ path, std.c.getpid() }) catch error.NameTooLong;
+    return std.mem.print(buf, "{s}.tmp.{d}", .{ path, std.c.getpid() }) catch error.NameTooLong;
 }
 
 /// Per-process tmp sequence used in place of the pid under a clock override.
@@ -257,7 +257,7 @@ fn tmpPath(buf: []u8, path: []const u8) ![]u8 {
 var tmp_seq = std.atomic.Value(u32).init(0);
 
 fn closeFd(fd: std.posix.fd_t) void {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         _ = std.posix.system.close(fd);
     } else {
         _ = std.c.close(fd);
@@ -268,7 +268,7 @@ fn closeFd(fd: std.posix.fd_t) void {
 /// the descriptor released when close reports an error, so a retry could close
 /// a descriptor another thread opened in the meantime.
 fn closeFdChecked(fd: std.posix.fd_t) !void {
-    const rc: isize = if (comptime builtin.os.tag == .linux)
+    const rc: isize = if (comptime builtin.target.os.tag == .linux)
         @intCast(std.posix.system.close(fd))
     else
         @intCast(std.c.close(fd));
@@ -276,7 +276,7 @@ fn closeFdChecked(fd: std.posix.fd_t) !void {
 }
 
 fn deletePath(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -287,7 +287,7 @@ fn readPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{}, 0);
     defer closeFd(fd);
     const size: usize = blk: {
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.target.os.tag == .linux) {
             var st: std.os.linux.Statx = undefined;
             const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &st);
             if (rc != 0) return error.StatFailed;
@@ -316,12 +316,12 @@ fn readPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 /// `backend.zig` compiles these tests, so a shared live path lets one
 /// overwrite the other's file mid-test.
 fn testPath(buf: []u8, name: []const u8) []u8 {
-    return std.fmt.bufPrint(buf, "test_durable_file_{d}_{s}", .{ std.c.getpid(), name }) catch unreachable;
+    return std.mem.print(buf, "test_durable_file_{d}_{s}", .{ std.c.getpid(), name }) catch unreachable;
 }
 
 test "replace round-trips bytes and removes tmp" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "roundtrip.bin");
     const payload = "agave-durable-replace";
     try replace(path, payload);
@@ -332,7 +332,7 @@ test "replace round-trips bytes and removes tmp" {
     try std.testing.expectEqualStrings(payload, got);
 
     // Sibling tmp must not remain after a successful replace.
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = tmpPath(&tmp_buf, path) catch unreachable;
     const tmp_fd = std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{}, 0) catch |err| {
         try std.testing.expect(err == error.FileNotFound);
@@ -345,8 +345,8 @@ test "replace round-trips bytes and removes tmp" {
 
 test "replacePrivate writes owner-only, replace writes shared" {
     if (comptime !posix_sync) return;
-    var shared_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var private_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var shared_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var private_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const shared_path = testPath(&shared_buf, "modeshared.bin");
     const private_path = testPath(&private_buf, "modeprivate.bin");
     try replace(shared_path, "shared");
@@ -364,11 +364,11 @@ test "replacePrivate writes owner-only, replace writes shared" {
 /// `std.c.stat` is not declared for arm64 darwin in this Zig release, and
 /// `std.c.fstatat` is declared for darwin but empty on Linux.
 fn fileMode(path: []const u8) u32 {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= path_buf.len) return 0;
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var st: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
@@ -397,7 +397,7 @@ fn readUmask() std.c.mode_t {
 
 test "replace overwrites previous contents atomically" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "overwrite.bin");
     try replace(path, "v1");
     defer deletePath(path);
@@ -409,21 +409,21 @@ test "replace overwrites previous contents atomically" {
 
 test "tmp path drops the pid under a clock override" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "tmp_name.bin");
-    const prefix = try std.fmt.allocPrint(std.testing.allocator, "{s}.tmp.", .{path});
+    const prefix = try std.testing.allocator.print("{s}.tmp.", .{path});
     defer std.testing.allocator.free(prefix);
 
-    var buf_a: [std.fs.max_path_bytes]u8 = undefined;
-    const pid_suffix = try std.fmt.allocPrint(std.testing.allocator, ".tmp.{d}", .{std.c.getpid()});
+    var buf_a: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const pid_suffix = try std.testing.allocator.print(".tmp.{d}", .{std.c.getpid()});
     defer std.testing.allocator.free(pid_suffix);
     try std.testing.expect(std.mem.endsWith(u8, try tmpPath(&buf_a, path), pid_suffix));
 
     sim_clock.setOverrideMs(1_700_000_000_000);
     defer sim_clock.setOverrideMs(null);
 
-    var buf_b: [std.fs.max_path_bytes]u8 = undefined;
-    var buf_c: [std.fs.max_path_bytes]u8 = undefined;
+    var buf_b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf_c: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const b = try tmpPath(&buf_b, path);
     const c = try tmpPath(&buf_c, path);
     // Each write gets its own tmp, so a restart still finds the leftover.
@@ -439,8 +439,8 @@ test "tmp path drops the pid under a clock override" {
     // above takes one number, the crashing one the next.
     try replace(path, "old");
     defer deletePath(path);
-    var leftover_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const leftover = try std.fmt.bufPrint(&leftover_buf, "{s}{d}", .{ prefix, c_seq + 2 });
+    var leftover_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const leftover = try std.mem.print(&leftover_buf, "{s}{d}", .{ prefix, c_seq + 2 });
     defer deletePath(leftover);
     armFault(.write, .crash);
     defer clearFault();
@@ -464,13 +464,13 @@ const post_rename_steps = [_]Step{ .rename, .dir_sync };
 test "injected crash before rename leaves the live file intact" {
     if (comptime !posix_sync) return;
     for (pre_rename_steps) |step| {
-        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "crash_pre_{s}.bin", .{@tagName(step)});
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "crash_pre_{s}.bin", .{@tagName(step)});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);
-        var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const tmp_path = try tmpPath(&tmp_buf, path);
         defer deletePath(tmp_path);
 
@@ -489,9 +489,9 @@ test "injected crash before rename leaves the live file intact" {
 test "injected crash after rename publishes the new contents" {
     if (comptime !posix_sync) return;
     for (post_rename_steps) |step| {
-        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "crash_post_{s}.bin", .{@tagName(step)});
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "crash_post_{s}.bin", .{@tagName(step)});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);
@@ -511,11 +511,11 @@ test "injected crash after rename publishes the new contents" {
 
 test "injected crash is a one-shot that a retry clears" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "crash_retry.bin");
     try replace(path, "old");
     defer deletePath(path);
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = try tmpPath(&tmp_buf, path);
     defer deletePath(tmp_path);
 
@@ -533,13 +533,13 @@ test "injected crash is a one-shot that a retry clears" {
 test "injected recoverable fault returns error and cleans the tmp" {
     if (comptime !posix_sync) return;
     for (pre_rename_steps) |step| {
-        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "fail_{s}.bin", .{@tagName(step)});
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "fail_{s}.bin", .{@tagName(step)});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);
-        var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const tmp_path = try tmpPath(&tmp_buf, path);
         defer deletePath(tmp_path);
 
@@ -562,11 +562,11 @@ test "injected recoverable fault returns error and cleans the tmp" {
 
 test "torn tmp from a crashed partial write never reaches the live path" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "torn_write.bin");
     try replace(path, "old");
     defer deletePath(path);
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = try tmpPath(&tmp_buf, path);
     defer deletePath(tmp_path);
 
@@ -593,7 +593,7 @@ test "torn tmp from a crashed partial write never reaches the live path" {
 
 test "fault is disarmed by default and after clearFault" {
     if (comptime !posix_sync) return;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "fault_disarmed.bin");
     defer deletePath(path);
     // Arming then clearing must restore the plain production sequence.

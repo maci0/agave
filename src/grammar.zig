@@ -1062,7 +1062,7 @@ const SchemaConverter = struct {
 
             // Generate sub-rule for this property's value
             var sub_name_buf: [64]u8 = undefined;
-            const sub_name = std.fmt.bufPrint(&sub_name_buf, "{s}-{s}", .{ name, prop_names[i] }) catch "prop";
+            const sub_name = std.mem.print(&sub_name_buf, "{s}-{s}", .{ name, prop_names[i] }) catch "prop";
             try self.emitRule(sub_name, prop_schemas[i], depth + 1);
             try self.emit(sub_name);
         }
@@ -1075,7 +1075,7 @@ const SchemaConverter = struct {
         var item_rule: []const u8 = "value";
         var sub_name_buf: [64]u8 = undefined;
         if (items_schema) |is| {
-            const sub = std.fmt.bufPrint(&sub_name_buf, "{s}-item", .{name}) catch "item";
+            const sub = std.mem.print(&sub_name_buf, "{s}-item", .{name}) catch "item";
             try self.emitRule(sub, is, depth + 1);
             item_rule = sub;
         }
@@ -1145,8 +1145,8 @@ const SchemaConverter = struct {
     // Simple JSON field extraction for schema parsing
     fn extractJsonStr(json: []const u8, field: []const u8) ?[]const u8 {
         var buf: [64]u8 = undefined;
-        const needle = std.fmt.bufPrint(&buf, "\"{s}\"", .{field}) catch return null;
-        const idx = std.mem.indexOf(u8, json, needle) orelse return null;
+        const needle = std.mem.print(&buf, "\"{s}\"", .{field}) catch return null;
+        const idx = std.mem.find(u8, json, needle) orelse return null;
         var i = idx + needle.len;
         while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
         if (i >= json.len or json[i] != '"') return null;
@@ -1158,8 +1158,8 @@ const SchemaConverter = struct {
 
     fn findJsonDelimited(json: []const u8, field: []const u8, open: u8, close: u8) ?[]const u8 {
         var buf: [64]u8 = undefined;
-        const needle = std.fmt.bufPrint(&buf, "\"{s}\"", .{field}) catch return null;
-        const idx = std.mem.indexOf(u8, json, needle) orelse return null;
+        const needle = std.mem.print(&buf, "\"{s}\"", .{field}) catch return null;
+        const idx = std.mem.find(u8, json, needle) orelse return null;
         var i = idx + needle.len;
         while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
         if (i >= json.len or json[i] != open) return null;

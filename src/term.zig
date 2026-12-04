@@ -134,13 +134,13 @@ pub const Parser = struct {
                             .mods = .{ .alt = true },
                         } } };
                     if (buf.len < 1 + seq_len) return .{}; // need more data
-                    const cp = std.unicode.utf8Decode(buf[1..][0..seq_len]) catch
+                    const d = decodeAt(buf, 1) orelse
                         return .{ .n = 2, .event = .{ .key_press = .{
                             .codepoint = buf[1],
                             .mods = .{ .alt = true },
                         } } };
                     return .{ .n = 1 + seq_len, .event = .{ .key_press = .{
-                        .codepoint = cp,
+                        .codepoint = d.cp,
                         .mods = .{ .alt = true },
                     } } };
                 }
@@ -177,9 +177,9 @@ pub const Parser = struct {
         if (b >= 0x80) {
             const len = std.unicode.utf8ByteSequenceLength(b) catch return .{ .n = 1 };
             if (buf.len < len) return .{}; // need more data
-            const cp = std.unicode.utf8Decode(buf[0..len]) catch return .{ .n = 1 };
+            const d = decodeAt(buf, 0) orelse return .{ .n = 1 };
             return .{ .n = len, .event = .{ .key_press = .{
-                .codepoint = cp,
+                .codepoint = d.cp,
                 .text = buf[0..len],
             } } };
         }
@@ -216,7 +216,7 @@ pub const Parser = struct {
                         // Parse the numeric parameter between '[' and '~'
                         const param_slice = buf[2..i];
                         // Find parameter before any ';' (modifier follows ';')
-                        const semi = std.mem.indexOfScalar(u8, param_slice, ';');
+                        const semi = std.mem.findScalar(u8, param_slice, ';');
                         const num_slice = if (semi) |s| param_slice[0..s] else param_slice;
                         const num = std.fmt.parseUnsigned(u16, num_slice, 10) catch break :blk @as(u21, 0);
                         break :blk switch (num) {
@@ -270,8 +270,9 @@ pub const Cluster = struct {
 fn decodeAt(s: []const u8, i: usize) ?struct { cp: u21, end: usize } {
     const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
     if (i + seq_len > s.len) return null;
-    const cp = std.unicode.utf8Decode(s[i..][0..seq_len]) catch return null;
-    return .{ .cp = cp, .end = i + seq_len };
+    const view = std.unicode.Utf8View.init(s[i..][0..seq_len]) catch return null;
+    var it = view.iterator();
+    return .{ .cp = it.nextCodepoint().?, .end = i + seq_len };
 }
 
 /// Advance past one extended grapheme cluster starting at `i`.
@@ -337,10 +338,10 @@ pub fn utf8BytePrefix(s: []const u8, max_bytes: usize) []const u8 {
             if (start + seq_len > cap) {
                 len = start;
             } else {
-                _ = std.unicode.utf8Decode(s[start..][0..seq_len]) catch {
+                if (!std.unicode.utf8ValidateSlice(s[start..][0..seq_len])) {
                     len = start;
                     break;
-                };
+                }
                 len = start + seq_len;
             }
             break;
@@ -677,7 +678,7 @@ pub const TextInput = struct {
             const new_idx = self.cursor -| n;
             const dst = self.buffer[new_idx + self.gap_size ..];
             const src = self.buffer[new_idx..self.cursor];
-            std.mem.copyForwards(u8, dst, src);
+            @memmove(dst[0..src.len], src);
             self.cursor = new_idx;
         }
 
@@ -688,7 +689,7 @@ pub const TextInput = struct {
             std.debug.assert(new_idx + self.gap_size <= self.buffer.len);
             const dst = self.buffer[self.cursor..];
             const src = self.buffer[self.cursor + self.gap_size .. new_idx + self.gap_size];
-            std.mem.copyForwards(u8, dst, src);
+            @memmove(dst[0..src.len], src);
             self.cursor = new_idx;
         }
 
@@ -879,6 +880,24 @@ test "key matches ctrl" {
     const key: Key = .{ .codepoint = 'c', .mods = .{ .ctrl = true } };
     try std.testing.expect(key.matches('c', .{ .ctrl = true }));
     try std.testing.expect(!key.matches('c', .{}));
+}
+
+test "gap buffer moveGapLeft past a gap smaller than the move" {
+    var buf = TextInput.Buffer.init(std.testing.allocator);
+    defer buf.deinit();
+
+    try buf.insertSliceAtCursor("x");
+    // Fill until the gap is narrower than the text before the cursor, so the
+    // shift source and destination overlap with the destination ahead.
+    var c: u8 = 'a';
+    while (buf.gap_size > 2) : (c = if (c == 'z') 'a' else c + 1) try buf.insertSliceAtCursor(&.{c});
+    const expected = try std.testing.allocator.dupe(u8, buf.firstHalf());
+    defer std.testing.allocator.free(expected);
+    try std.testing.expect(buf.gap_size < expected.len);
+
+    buf.moveGapLeft(expected.len);
+    try std.testing.expectEqualStrings("", buf.firstHalf());
+    try std.testing.expectEqualStrings(expected, buf.secondHalf());
 }
 
 test "gap buffer basics" {

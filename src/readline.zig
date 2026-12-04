@@ -75,7 +75,7 @@ pub const LineEditor = struct {
             const evicted = @constCast(self.history[0]);
             @memset(evicted, 0);
             self.allocator.free(evicted);
-            std.mem.copyForwards([]const u8, self.history[0 .. max_history - 1], self.history[1..max_history]);
+            @memmove(self.history[0 .. max_history - 1], self.history[1..max_history]);
             self.history[max_history - 1] = dupe;
         }
     }
@@ -298,7 +298,7 @@ pub const LineEditor = struct {
         if (query.len == 0 or self.hist_len == 0) return null;
         var i: usize = start orelse self.hist_len - 1;
         while (true) {
-            if (std.mem.indexOf(u8, self.history[i], query) != null) return i;
+            if (std.mem.find(u8, self.history[i], query) != null) return i;
             if (i == 0) break;
             i -= 1;
         }
@@ -326,7 +326,7 @@ pub const LineEditor = struct {
             return;
         }
         var cbuf: [cursor_buf_size]u8 = undefined;
-        const s = std.fmt.bufPrint(&cbuf, "\r\x1b[{d}C", .{col}) catch return;
+        const s = std.mem.print(&cbuf, "\r\x1b[{d}C", .{col}) catch return;
         self.writeAll(s);
     }
 
@@ -472,7 +472,7 @@ test "addHistory evicts oldest when full" {
     // Fill history to max
     for (0..max_history) |i| {
         var buf: [32]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "entry-{d}", .{i}) catch unreachable;
+        const s = std.mem.print(&buf, "entry-{d}", .{i}) catch unreachable;
         editor.addHistory(s);
     }
     try std.testing.expectEqual(max_history, editor.hist_len);

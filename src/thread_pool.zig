@@ -75,7 +75,7 @@ pub const ThreadPool = struct {
     /// No-op off Linux. macOS exposes no thread-to-core binding (its affinity
     /// API is an advisory hint and does nothing on Apple Silicon).
     pub fn setAffinity(self: *ThreadPool, core_ids: []const u32) void {
-        if (comptime builtin.os.tag != .linux) return;
+        if (comptime builtin.target.os.tag != .linux) return;
         const n = @min(core_ids.len, max_workers);
         @memcpy(self.core_ids[0..n], core_ids[0..n]);
         self.n_core_ids = n;
@@ -84,7 +84,7 @@ pub const ThreadPool = struct {
     /// Bind the calling thread to one logical CPU. Failure is ignored: an
     /// unpinned worker is slower under SMT contention, never incorrect.
     fn pinSelf(cpu: u32) void {
-        if (comptime builtin.os.tag != .linux) return;
+        if (comptime builtin.target.os.tag != .linux) return;
         const linux = std.os.linux;
         // CPU_SETSIZE is the mask size in bytes, not in words: the bit capacity
         // is @bitSizeOf(cpu_set_t) (1024 on every word size). Multiplying by

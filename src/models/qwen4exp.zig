@@ -451,7 +451,7 @@ pub const Qwen4ExpModel = struct {
             break :blk r;
         };
         const width = @min(self.max_seq_len, self.indexer_top_k + ratio -| 1);
-        const n_blocks = (self.max_seq_len + ratio - 1) / ratio;
+        const n_blocks = @divCeil(self.max_seq_len, ratio);
         const idx_dim: usize = self.indexer_head_size;
         const idx_qh: usize = self.indexer_n_head;
 
@@ -850,7 +850,7 @@ pub const Qwen4ExpModel = struct {
         self.be.silu(self.ple_conv_out.ptr, self.ple_conv_out.ptr, hc_dim);
         if (hist > 0) {
             if (hist > 1) {
-                std.mem.copyForwards(f32, self.ple_conv_hist[0 .. (hist - 1) * hc_dim], self.ple_conv_hist[hc_dim .. hist * hc_dim]);
+                @memmove(self.ple_conv_hist[0 .. (hist - 1) * hc_dim], self.ple_conv_hist[hc_dim .. hist * hc_dim]);
             }
             @memcpy(self.ple_conv_hist[(hist - 1) * hc_dim ..][0..hc_dim], self.ple_conv_in);
         }
@@ -1005,7 +1005,7 @@ pub const Qwen4ExpModel = struct {
         kv_quant.kvStore(self.qsa_k[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.k_buf.ptr, kvd, .f32);
         kv_quant.kvStore(self.qsa_v[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.v_buf.ptr, kvd, .f32);
 
-        const n_blocks = (n_after + ratio - 1) / ratio;
+        const n_blocks = @divCeil(n_after, ratio);
         const knw = self.normAsF32(kn, idx_dim);
         var b: usize = 0;
         while (b < n_blocks) : (b += 1) {

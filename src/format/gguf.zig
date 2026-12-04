@@ -355,12 +355,12 @@ pub const GGUFFile = struct {
         const gguf_sfx = ".gguf";
         if (!std.mem.endsWith(u8, shard1_path, gguf_sfx)) return;
         const stem = shard1_path[0 .. shard1_path.len - gguf_sfx.len];
-        const of_pos = std.mem.lastIndexOf(u8, stem, "-of-") orelse return;
+        const of_pos = std.mem.findLast(u8, stem, "-of-") orelse return;
         const total_str = stem[of_pos + 4 ..];
         const total = std.fmt.parseInt(u32, total_str, 10) catch return;
         if (total < 2) return;
         const pre = stem[0..of_pos];
-        const dash_pos = std.mem.lastIndexOfScalar(u8, pre, '-') orelse return;
+        const dash_pos = std.mem.findScalarLast(u8, pre, '-') orelse return;
         const idx1_str = pre[dash_pos + 1 .. of_pos];
         // The padded name below is built from a [shard_digits]u8 buffer, so a
         // wider first-shard index would slice past it.
@@ -379,8 +379,8 @@ pub const GGUFFile = struct {
             // Build shard path.
             var idx_raw_buf: [shard_digits]u8 = undefined;
             var tot_raw_buf: [shard_digits]u8 = undefined;
-            const idx_raw = std.fmt.bufPrint(&idx_raw_buf, "{d}", .{si}) catch continue;
-            const tot_raw = std.fmt.bufPrint(&tot_raw_buf, "{d}", .{total}) catch continue;
+            const idx_raw = std.mem.print(&idx_raw_buf, "{d}", .{si}) catch continue;
+            const tot_raw = std.mem.print(&tot_raw_buf, "{d}", .{total}) catch continue;
             // Skip if formatted index/total is wider than the first shard's padding width
             // (e.g., shard "1-of-10" → idx_width=1, but shard 10 formats as "10" len=2).
             if (idx_raw.len > idx_width or tot_raw.len > idx_width) continue;
@@ -389,7 +389,7 @@ pub const GGUFFile = struct {
             @memcpy(idx_buf[idx_width - idx_raw.len .. idx_width], idx_raw);
             @memcpy(tot_buf[idx_width - tot_raw.len .. idx_width], tot_raw);
 
-            const shard_name = std.fmt.allocPrint(self.allocator, "{s}{s}-of-{s}{s}", .{
+            const shard_name = self.allocator.print("{s}{s}-of-{s}{s}", .{
                 base_prefix, idx_buf[0..idx_width], tot_buf[0..idx_width], gguf_sfx,
             }) catch continue;
             defer self.allocator.free(shard_name);
@@ -616,7 +616,7 @@ pub const GGUFFile = struct {
         var buf: [name_buf_size]u8 = undefined;
         const arch_prefix = self.getMetaStr("general.architecture") orelse return null;
         const gguf_suffix = hfKeyToGgufSuffix(key) orelse return null;
-        const gguf_key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
+        const gguf_key = std.mem.print(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
         return self.getMetaU32(gguf_key);
     }
     fn fmtGetMetaF32(self: *GGUFFile, key: []const u8) ?f32 {
@@ -624,7 +624,7 @@ pub const GGUFFile = struct {
         var buf: [name_buf_size]u8 = undefined;
         const arch_prefix = self.getMetaStr("general.architecture") orelse return null;
         const gguf_suffix = hfKeyToGgufSuffix(key) orelse return null;
-        const gguf_key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
+        const gguf_key = std.mem.print(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
         return self.getMetaF32(gguf_key);
     }
 
@@ -633,7 +633,7 @@ pub const GGUFFile = struct {
         var buf: [name_buf_size]u8 = undefined;
         const arch_prefix = self.getMetaStr("general.architecture") orelse return null;
         const gguf_suffix = hfKeyToGgufSuffix(key) orelse return null;
-        const gguf_key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
+        const gguf_key = std.mem.print(&buf, "{s}.{s}", .{ arch_prefix, gguf_suffix }) catch return null;
         return self.getMetaStr(gguf_key);
     }
     fn fmtGetMetaU32Array(self: *GGUFFile, key: []const u8) ?[]const u32 {
@@ -1116,26 +1116,26 @@ fn hfNameToGguf(name: []const u8, buf: *[name_buf_size]u8) ?[]const u8 {
 
     // Top-level tensors
     if (std.mem.startsWith(u8, stripped, "embed_tokens.")) {
-        return std.fmt.bufPrint(buf, "token_embd.{s}", .{stripped["embed_tokens.".len..]}) catch null;
+        return std.mem.print(buf, "token_embd.{s}", .{stripped["embed_tokens.".len..]}) catch null;
     }
     if (std.mem.startsWith(u8, stripped, "norm.")) {
-        return std.fmt.bufPrint(buf, "output_norm.{s}", .{stripped["norm.".len..]}) catch null;
+        return std.mem.print(buf, "output_norm.{s}", .{stripped["norm.".len..]}) catch null;
     }
     if (std.mem.startsWith(u8, stripped, "lm_head.")) {
-        return std.fmt.bufPrint(buf, "output.{s}", .{stripped["lm_head.".len..]}) catch null;
+        return std.mem.print(buf, "output.{s}", .{stripped["lm_head.".len..]}) catch null;
     }
 
     // Layer tensors: layers.{i}.{hf_component}.{attr} → blk.{i}.{gguf_component}.{attr}
     if (std.mem.startsWith(u8, stripped, "layers.")) {
         const rest = stripped["layers.".len..];
-        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const dot1 = std.mem.findScalar(u8, rest, '.') orelse return null;
         const layer_str = rest[0..dot1];
         const suffix = rest[dot1 + 1 ..];
 
         for (hf_gguf_layer_map) |mapping| {
             if (std.mem.startsWith(u8, suffix, mapping[0])) {
                 const attr = suffix[mapping[0].len..]; // e.g., ".weight"
-                return std.fmt.bufPrint(buf, "blk.{s}.{s}{s}", .{ layer_str, mapping[1], attr }) catch null;
+                return std.mem.print(buf, "blk.{s}.{s}{s}", .{ layer_str, mapping[1], attr }) catch null;
             }
         }
     }
@@ -1495,7 +1495,7 @@ test "GGMLType blockSize and bytesPerBlock consistency" {
     // 512 elements = 2 blocks = 288 bytes
     try std.testing.expectEqual(@as(usize, 288), GGMLType.q4_k.tensorBytes(512));
     // Verify: n_blocks = ceil(512/256) = 2, 2 * 144 = 288
-    const n_blocks = (512 + 256 - 1) / 256;
+    const n_blocks = @divCeil(512, 256);
     try std.testing.expectEqual(@as(usize, 288), n_blocks * GGMLType.q4_k.bytesPerBlock());
 }
 
@@ -1910,7 +1910,7 @@ test "fuzz: GGUF fromBuffer structured metadata and tensors" {
             var kv_i: u64 = 0;
             while (kv_i < n_kv) : (kv_i += 1) {
                 var key_buf: [8]u8 = undefined;
-                const key = std.fmt.bufPrint(&key_buf, "k{d}", .{kv_i}) catch return;
+                const key = std.mem.print(&key_buf, "k{d}", .{kv_i}) catch return;
                 if (!writeStr(&buf, &pos, key)) return;
                 const vtype: u32 = switch (smith.valueWithHash(u8, @truncate(10 + kv_i)) % 6) {
                     0 => @backingInt(MetaValueType.uint32),
@@ -1968,7 +1968,7 @@ test "fuzz: GGUF fromBuffer structured metadata and tensors" {
             var t: u64 = 0;
             while (t < n_tensors) : (t += 1) {
                 var name_buf: [8]u8 = undefined;
-                const name = std.fmt.bufPrint(&name_buf, "t{d}", .{t}) catch return;
+                const name = std.mem.print(&name_buf, "t{d}", .{t}) catch return;
                 if (!writeStr(&buf, &pos, name)) return;
                 if (buf.len - pos < 4 + 8 + 4 + 8) return;
                 std.mem.writeInt(u32, buf[pos..][0..4], 1, .little); // n_dims

@@ -61,9 +61,9 @@ pub const BlockMask = struct {
 /// Pattern: global blocks + sliding window.
 pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_len: usize) !BlockMask {
     const bs = @as(usize, pattern.block_size);
-    const n_blocks: u32 = @intCast((seq_len + bs - 1) / bs);
+    const n_blocks: u32 = @intCast(@divCeil(seq_len, bs));
     const n_bits = @as(u64, n_blocks) * n_blocks;
-    const n_words = (n_bits + BlockMask.bits_per_word - 1) / BlockMask.bits_per_word;
+    const n_words = @divCeil(n_bits, BlockMask.bits_per_word);
     const data = try allocator.alloc(u64, @intCast(n_words));
     @memset(data, 0);
 

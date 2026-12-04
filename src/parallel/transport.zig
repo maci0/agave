@@ -41,8 +41,8 @@ const tcp_accept_timeout_ms: i32 = 300_000;
 const builtin = @import("builtin");
 const sim_clock = @import("../sim_clock.zig");
 const config = @import("../config.zig");
-const shm_O_CREAT: c_int = if (builtin.os.tag == .macos) 0x200 else 0o100;
-const shm_O_EXCL: c_int = if (builtin.os.tag == .macos) 0x800 else 0o200;
+const shm_O_CREAT: c_int = if (builtin.target.os.tag == .macos) 0x200 else 0o100;
+const shm_O_EXCL: c_int = if (builtin.target.os.tag == .macos) 0x800 else 0o200;
 const shm_O_RDWR: c_int = 0o2;
 const shm_PROT_RW: c_int = 0x1 | 0x2;
 const shm_MAP_SHARED: c_int = 0x01;
@@ -74,7 +74,7 @@ const FdInfo = struct {
 };
 
 fn fdInfo(fd: c_int) !FdInfo {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var sx: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .UID = true, .SIZE = true }, &sx);
         if (rc != 0) return error.StatFailed;

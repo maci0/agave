@@ -909,8 +909,8 @@ test "Metrics: updateKvBlocks sets gauge values" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_blocks_used 42\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_blocks_total 100\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_blocks_used 42\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_blocks_total 100\n") != null);
 }
 
 test "Metrics: cache counters exposed in Prometheus output" {
@@ -925,11 +925,11 @@ test "Metrics: cache counters exposed in Prometheus output" {
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_hits_total 2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_misses_total 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_prefix_tokens_reused_total 80\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_hits_total 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_misses_total 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_prefix_tokens_reused_total 80\n") != null);
     // Total prompt tokens: hit(50,200) + hit(30,150) + miss(100) = 450
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_prefix_tokens_total 450\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_prefix_tokens_total 450\n") != null);
 }
 
 // ── Additional recording function tests ──────────────────────────
@@ -1040,12 +1040,12 @@ test "Metrics: updateKvTiers sets per-tier gauges" {
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_tier_blocks{tier=\"vram\",state=\"used\"} 50\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_tier_blocks{tier=\"vram\",state=\"total\"} 200\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_tier_blocks{tier=\"ram\",state=\"used\"} 30\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_tier_blocks{tier=\"ssd\",state=\"total\"} 40\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_tier_blocks{tier=\"vram\",state=\"used\"} 50\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_tier_blocks{tier=\"vram\",state=\"total\"} 200\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_tier_blocks{tier=\"ram\",state=\"used\"} 30\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_tier_blocks{tier=\"ssd\",state=\"total\"} 40\n") != null);
     // VRAM tier feeds the derived GPU ratio.
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_gpu_cache_usage_perc 0.2500\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_gpu_cache_usage_perc 0.2500\n") != null);
 }
 
 test "Metrics: setKvDemotions publishes both tiers" {
@@ -1056,8 +1056,8 @@ test "Metrics: setKvDemotions publishes both tiers" {
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_demotions_vram_to_ram_total 7\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_demotions_ram_to_ssd_total 3\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_demotions_vram_to_ram_total 7\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_demotions_ram_to_ssd_total 3\n") != null);
 }
 
 test "Metrics: recordInterTokenLatency updates histogram and sum" {
@@ -1243,7 +1243,7 @@ test "Metrics: renderPrometheus with process_start_time" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_process_start_time_seconds 1700000000\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_process_start_time_seconds 1700000000\n") != null);
 }
 
 test "Metrics: renderPrometheus, TPOT histogram rendered" {
@@ -1255,10 +1255,10 @@ test "Metrics: renderPrometheus, TPOT histogram rendered" {
     const output = writer.buffered();
     // The name alone also appears in the unconditional # HELP / # TYPE lines,
     // so the series lines have to be checked for the data to be covered.
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_time_per_output_token_seconds_bucket{le=\"0.005\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_time_per_output_token_seconds_bucket{le=\"0.01\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_time_per_output_token_seconds_sum 0.005\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_time_per_output_token_seconds_count 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_time_per_output_token_seconds_bucket{le=\"0.005\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_time_per_output_token_seconds_bucket{le=\"0.01\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_time_per_output_token_seconds_sum 0.005\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_time_per_output_token_seconds_count 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, queue time histogram rendered" {
@@ -1268,10 +1268,10 @@ test "Metrics: renderPrometheus, queue time histogram rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_queue_time_seconds_bucket{le=\"0.01\"} 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_queue_time_seconds_bucket{le=\"0.05\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_queue_time_seconds_sum 0.025\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_queue_time_seconds_count 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_queue_time_seconds_bucket{le=\"0.01\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_queue_time_seconds_bucket{le=\"0.05\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_queue_time_seconds_sum 0.025\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_queue_time_seconds_count 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, prompt token histogram rendered" {
@@ -1281,10 +1281,10 @@ test "Metrics: renderPrometheus, prompt token histogram rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_prompt_tokens_bucket{le=\"64\"} 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_prompt_tokens_bucket{le=\"128\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_prompt_tokens_sum 100\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_prompt_tokens_count 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_prompt_tokens_bucket{le=\"64\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_prompt_tokens_bucket{le=\"128\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_prompt_tokens_sum 100\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_prompt_tokens_count 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, generation token histogram rendered" {
@@ -1294,10 +1294,10 @@ test "Metrics: renderPrometheus, generation token histogram rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_generation_tokens_bucket{le=\"128\"} 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_generation_tokens_bucket{le=\"256\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_generation_tokens_sum 200\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_request_generation_tokens_count 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_generation_tokens_bucket{le=\"128\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_generation_tokens_bucket{le=\"256\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_generation_tokens_sum 200\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_request_generation_tokens_count 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, GPU KV cache rendered" {
@@ -1307,7 +1307,7 @@ test "Metrics: renderPrometheus, GPU KV cache rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_gpu_cache_usage_perc 0.2500\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_gpu_cache_usage_perc 0.2500\n") != null);
 }
 
 test "Metrics: renderPrometheus, ITL histogram rendered" {
@@ -1317,10 +1317,10 @@ test "Metrics: renderPrometheus, ITL histogram rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_inter_token_latency_seconds_bucket{le=\"0.005\"} 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_inter_token_latency_seconds_bucket{le=\"0.01\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_inter_token_latency_seconds_sum 0.010\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_inter_token_latency_seconds_count 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_inter_token_latency_seconds_bucket{le=\"0.005\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_inter_token_latency_seconds_bucket{le=\"0.01\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_inter_token_latency_seconds_sum 0.010\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_inter_token_latency_seconds_count 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, cache config rendered" {
@@ -1330,7 +1330,7 @@ test "Metrics: renderPrometheus, cache config rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_cache_config_info{block_size=\"16\",num_gpu_blocks=\"512\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_cache_config_info{block_size=\"16\",num_gpu_blocks=\"512\"} 1\n") != null);
 }
 
 test "Metrics: renderPrometheus, kv_cache_usage_perc calculated" {
@@ -1340,7 +1340,7 @@ test "Metrics: renderPrometheus, kv_cache_usage_perc calculated" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_kv_cache_usage_perc 0.5000\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_kv_cache_usage_perc 0.5000\n") != null);
 }
 
 test "Metrics: renderPrometheus, prefix cache hit rate calculated" {
@@ -1354,7 +1354,7 @@ test "Metrics: renderPrometheus, prefix cache hit rate calculated" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_prefix_cache_hit_rate 0.7500\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_prefix_cache_hit_rate 0.7500\n") != null);
 }
 
 test "fuzz: all Metrics recording functions" {
@@ -1422,5 +1422,5 @@ test "Metrics: renderPrometheus, throughput rendered" {
     var writer: std.Io.Writer = .fixed(&buf);
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, output, "agave_tokens_per_second 50.00\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "agave_tokens_per_second 50.00\n") != null);
 }

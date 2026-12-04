@@ -117,7 +117,7 @@ pub fn mlxGemvRows(
     gs: usize,
 ) void {
     if (bits != 2 and bits != 4 and bits != 6 and bits != 8) @panic("MLX GEMV: unsupported bits per weight (expected 2, 4, 6, or 8)");
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpg = wordsPerGroup(bits, gs);
     const wpr = gpr * wpg;
 
@@ -325,7 +325,7 @@ pub fn mlxMxfp4GemvRows(
     gs: usize,
     scale_fmt: Mxfp4ScaleFormat,
 ) void {
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpg: usize = gs * bits_per_nibble / bits_per_u32;
     const wpr = gpr * wpg;
 
@@ -446,7 +446,7 @@ pub fn mlxGemmQ4(
     const nibble_shifts: VecU32 = .{ 0, 4, 8, 12, 16, 20, 24, 28 };
     const mask4: VecU32 = @splat(0xF);
 
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpg = wordsPerGroup(4, gs);
     const wpr = gpr * wpg;
 
@@ -525,7 +525,7 @@ pub fn mlxEmbLookup(
 ) void {
     if (bits != 2 and bits != 4 and bits != 6 and bits != 8) @panic("MLX GEMV: unsupported bits per weight (expected 2, 4, 6, or 8)");
     const gs = mlx_group_size;
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpg = wordsPerGroup(bits, gs);
     const wpr = gpr * wpg;
     const wr = pw + row * wpr;

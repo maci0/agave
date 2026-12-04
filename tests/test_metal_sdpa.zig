@@ -7,7 +7,7 @@ const sdpa_harness = @import("sdpa_harness");
 
 test "Metal SDPA FlashAttention-2 dual-delta correctness" {
     // Skip if not on macOS
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     // Skip if Metal not available
     var metal_be = MetalBackend.init(std.testing.allocator) catch |err| {

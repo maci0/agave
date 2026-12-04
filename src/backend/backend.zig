@@ -119,10 +119,10 @@ pub const BackendInfo = struct {
     l3_cache: usize = 0,
 
     /// Host architecture string (e.g., "aarch64", "x86_64").
-    arch: []const u8 = @tagName(builtin.cpu.arch),
+    arch: []const u8 = @tagName(builtin.target.cpu.arch),
 
     /// Host OS string (e.g., "macos", "linux").
-    os: []const u8 = @tagName(builtin.os.tag),
+    os: []const u8 = @tagName(builtin.target.os.tag),
 };
 
 /// CPU cache sizes returned by detectCacheSizes().
@@ -190,7 +190,7 @@ pub fn pageAlignRange(ptr: [*]const u8, len: usize) PageRange {
 /// page-at-a-time and is not. Best effort: an unsupported platform or a range
 /// the kernel declines to prefault just means the register pays the fault cost.
 pub fn hostPrefault(ptr: [*]const u8, len: usize) void {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return;
     if (len == 0) return;
     const r = pageAlignRange(ptr, len);
     const aligned: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(r.base);
@@ -233,7 +233,7 @@ pub const CpuGemv = struct {
 /// Apple Accelerate SGEMM/SGEMV. Empty on non-macOS so Linux does not link
 /// `cblas`. Callers must still comptime-guard with `os.tag == .macos` and
 /// `enable_metal` (Accelerate is linked with Metal).
-pub const accelerate = if (builtin.os.tag == .macos and build_options.enable_metal)
+pub const accelerate = if (builtin.target.os.tag == .macos and build_options.enable_metal)
     @import("accelerate.zig")
 else
     struct {};
@@ -250,7 +250,7 @@ pub const MetalDeviceListEntry = struct {
 
 /// Fill `out` with Metal devices. Returns the number of entries written.
 pub fn listMetalDevices(out: []MetalDeviceListEntry) usize {
-    if (comptime build_options.enable_metal and builtin.os.tag == .macos) {
+    if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
         return @import("metal.zig").listDevices(out);
     }
     return 0;
@@ -616,7 +616,7 @@ else
 /// Metal GPU backend.
 /// On non-macOS platforms, aliases NullBackend so the tagged union remains valid;
 /// the .metal variant is simply never constructed.
-pub const MetalBackend = if (build_options.enable_metal and builtin.os.tag == .macos)
+pub const MetalBackend = if (build_options.enable_metal and builtin.target.os.tag == .macos)
     @import("metal.zig").MetalBackend
 else
     NullBackend;
@@ -1357,7 +1357,7 @@ pub const BackendChoice = enum { auto, cpu, metal, vulkan, cuda, rocm, webgpu };
 /// cleaned up via defer in the caller.
 pub const BackendState = struct {
     cpu_be: CpuBackend = .{},
-    metal_be: if (builtin.os.tag == .macos) MetalBackend else void = undefined,
+    metal_be: if (builtin.target.os.tag == .macos) MetalBackend else void = undefined,
     vulkan_be: VulkanBackend = undefined,
     cuda_be: CudaBackend = undefined,
     rocm_be: RocmBackend = undefined,
@@ -1433,7 +1433,7 @@ pub const BackendState = struct {
                     }
                 },
                 .metal => {
-                    if (comptime build_options.enable_metal and builtin.os.tag == .macos) {
+                    if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
                         self.metal_be = MetalBackend.init(allocator) catch |err| {
                             failClosedOnKernelDefect("Metal", err);
                             if (comptime build_options.enable_cpu) {
@@ -1527,7 +1527,7 @@ pub const BackendState = struct {
                 },
                 .auto => {
                     // Try Metal (macOS only)
-                    if (comptime build_options.enable_metal and builtin.os.tag == .macos) {
+                    if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
                         self.metal_be = MetalBackend.init(allocator) catch {
                             if (comptime build_options.enable_cuda) {
                                 self.cuda_be = CudaBackend.init(allocator, device_id) catch {
@@ -1665,7 +1665,7 @@ test "hostPrefault, tolerates zero length and unmapped-tail ranges" {
 }
 
 test "listMetalDevices, no Metal import off macOS" {
-    if (comptime builtin.os.tag == .macos) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .macos) return error.SkipZigTest;
     var buf: [4]MetalDeviceListEntry = undefined;
     try std.testing.expectEqual(@as(usize, 0), listMetalDevices(&buf));
 }
@@ -1840,8 +1840,8 @@ test "BackendInfo, default values" {
     try std.testing.expectEqualStrings("", info.driver_version);
     try std.testing.expectEqual(@as(u32, 0), info.n_threads);
     try std.testing.expectEqual(@as(usize, 0), info.system_mem);
-    try std.testing.expectEqualStrings(@tagName(builtin.cpu.arch), info.arch);
-    try std.testing.expectEqualStrings(@tagName(builtin.os.tag), info.os);
+    try std.testing.expectEqualStrings(@tagName(builtin.target.cpu.arch), info.arch);
+    try std.testing.expectEqualStrings(@tagName(builtin.target.os.tag), info.os);
 }
 
 test "BackendInfo, custom values" {

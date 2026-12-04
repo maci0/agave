@@ -461,7 +461,7 @@ test "ring eviction keeps a bounded replay set" {
 
     for (0..capacity * 2) |i| {
         var buf: [16]u8 = undefined;
-        const k = try std.fmt.bufPrint(&buf, "k{d}", .{i});
+        const k = try std.mem.print(&buf, "k{d}", .{i});
         const t = try claimKey(&l, k, 0);
         l.complete(k, test_route, test_owner, t, 1, "200 OK", "text/html", "body");
     }
@@ -470,14 +470,14 @@ test "ring eviction keeps a bounded replay set" {
     // asserted first: the fresh claims below evict live slots.
     for (capacity..capacity * 2) |i| {
         var buf: [16]u8 = undefined;
-        const k = try std.fmt.bufPrint(&buf, "k{d}", .{i});
+        const k = try std.mem.print(&buf, "k{d}", .{i});
         const c = l.claim(k, test_route, test_owner, 2);
         try testing.expect(c == .replay);
         c.replay.deinit(testing.allocator);
     }
     for (0..capacity) |i| {
         var buf: [16]u8 = undefined;
-        const k = try std.fmt.bufPrint(&buf, "k{d}", .{i});
+        const k = try std.mem.print(&buf, "k{d}", .{i});
         try testing.expect(l.claim(k, test_route, test_owner, 2) == .fresh);
     }
 }
@@ -504,7 +504,7 @@ test "a full ring never steals a live in-flight claim" {
     var label_lens: [capacity]usize = undefined;
     var tokens: [capacity]u64 = undefined;
     for (0..capacity) |i| {
-        label_lens[i] = (try std.fmt.bufPrint(&labels[i], "k{d}", .{i})).len;
+        label_lens[i] = (try std.mem.print(&labels[i], "k{d}", .{i})).len;
         tokens[i] = try claimKey(&l, labels[i][0..label_lens[i]], 0);
         try testing.expect(tokens[i] != 0);
     }
@@ -541,7 +541,7 @@ test "slot reuse does not leak the previous body" {
 
     for (0..capacity + 4) |i| {
         var buf: [16]u8 = undefined;
-        const k = try std.fmt.bufPrint(&buf, "k{d}", .{i});
+        const k = try std.mem.print(&buf, "k{d}", .{i});
         const t = try claimKey(&l, k, 0);
         l.complete(k, test_route, test_owner, t, 0, "200 OK", "text/html", "secret-body");
     }

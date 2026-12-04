@@ -285,7 +285,7 @@ pub const RocmBackend = struct {
 
         // Store device name for display
         if (hipDeviceGetName(&self.device_name, @intCast(device_name_buf_size), @intCast(device_id)) == HIP_SUCCESS) {
-            self.device_name_len = std.mem.indexOfScalar(u8, &self.device_name, 0) orelse device_name_buf_size;
+            self.device_name_len = std.mem.findScalar(u8, &self.device_name, 0) orelse device_name_buf_size;
         }
 
         // Query HIP runtime version
@@ -293,7 +293,7 @@ pub const RocmBackend = struct {
             var ver: c_int = 0;
             if (hipRuntimeGetVersion(&ver) == HIP_SUCCESS and ver > 0) {
                 const v: u32 = @intCast(ver);
-                _ = std.fmt.bufPrint(&self.hip_ver_str, "HIP {d}.{d}", .{ v / hip_version_major_divisor, (v / hip_version_minor_divisor) % hip_version_minor_modulus }) catch {};
+                _ = std.mem.print(&self.hip_ver_str, "HIP {d}.{d}", .{ v / hip_version_major_divisor, (v / hip_version_minor_divisor) % hip_version_minor_modulus }) catch {};
             }
         }
 
@@ -301,7 +301,7 @@ pub const RocmBackend = struct {
         if (self.lookup(FnDeviceGetAttribute, "hipDeviceGetAttribute")) |hipDeviceGetAttribute| {
             var gcn: c_int = 0;
             if (hipDeviceGetAttribute(&gcn, hipDeviceAttributeGcnArch, 0) == HIP_SUCCESS and gcn > 0) {
-                _ = std.fmt.bufPrint(&self.gcn_arch_str, "gfx{d}", .{@as(u32, @intCast(gcn))}) catch {};
+                _ = std.mem.print(&self.gcn_arch_str, "gfx{d}", .{@as(u32, @intCast(gcn))}) catch {};
             }
         }
 
@@ -737,7 +737,7 @@ pub const RocmBackend = struct {
         const words_per_row = k / 8;
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_qw = self.getOrUpload(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         var d_sc = self.getOrUpload(@ptrCast(scales), n * n_groups * @sizeOf(u16));
         const z_words = n_groups * ((n + 7) / 8);
         var d_qz = self.getOrUpload(@ptrCast(qzeros), z_words * @sizeOf(u32));
@@ -758,7 +758,7 @@ pub const RocmBackend = struct {
     pub fn gemvAwq(self: *RocmBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const func = self.fn_gemv_awq orelse @panic("ROCm gemvAwq: kernel not loaded");
         const n_words = n / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_qw = self.getOrUpload(@ptrCast(qweight), k * n_words * @sizeOf(u32));
         var d_sc = self.getOrUpload(@ptrCast(scales), n_groups * n * @sizeOf(u16));
@@ -782,7 +782,7 @@ pub const RocmBackend = struct {
     pub fn gemvHqq(self: *RocmBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const func = self.fn_gemv_hqq orelse @panic("ROCm gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_wq = self.getOrUpload(@ptrCast(w_q), n * bytes_per_row * @sizeOf(u8));
@@ -829,7 +829,7 @@ pub const RocmBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_silu, grid, block_size, 0, &params);
     }
 
@@ -841,7 +841,7 @@ pub const RocmBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_gelu, grid, block_size, 0, &params);
     }
 
@@ -854,7 +854,7 @@ pub const RocmBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_add, grid, block_size, 0, &params);
     }
 
@@ -943,7 +943,7 @@ pub const RocmBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_mul, grid, block_size, 0, &params);
     }
 
@@ -970,7 +970,7 @@ pub const RocmBackend = struct {
             @ptrCast(&hd_u32), @ptrCast(&rd_u32),  @ptrCast(&theta_f32),
         };
         const pairs = n_heads * rope_dim / 2;
-        const grid: u32 = @intCast((pairs + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(pairs, block_size));
         self.launch(self.fn_rope, grid, block_size, 0, &params);
     }
 
@@ -1041,7 +1041,7 @@ pub const RocmBackend = struct {
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(w_packed), n * k / 2);
         const mxfp4_gs: usize = 16; // NVIDIA MXFP4 group size (must match gemv_mxfp4_st.zig)
-        const gpr = (k + mxfp4_gs - 1) / mxfp4_gs;
+        const gpr = @divCeil(k, mxfp4_gs);
         var d_s = self.getOrUpload(@ptrCast(w_scale), n * gpr);
         var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
         var n_u32: u32 = @intCast(n);
@@ -1071,7 +1071,7 @@ pub const RocmBackend = struct {
             @ptrCast(&d_data), // in-place output
             @ptrCast(&n_u32),
         };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_sigmoid_mul, grid, block_size, 0, &params);
     }
 
@@ -1095,7 +1095,7 @@ pub const RocmBackend = struct {
             @ptrCast(&d_out),
             @ptrCast(&n_u32),
         };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_silu_mul, grid, block_size, 0, &params);
     }
 
@@ -1124,7 +1124,7 @@ pub const RocmBackend = struct {
             @ptrCast(&d_out),
             @ptrCast(&n_u32),
         };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_gelu_mul.?, grid, block_size, 0, &params);
     }
 
@@ -1163,7 +1163,7 @@ pub const RocmBackend = struct {
             @ptrCast(&stride_u32),
             @ptrCast(&n_pairs_u32),
         };
-        const grid: u32 = @intCast((total + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(total, block_size));
         self.launch(self.fn_deinterleave, grid, block_size, 0, &params);
     }
 
@@ -1180,7 +1180,7 @@ pub const RocmBackend = struct {
             @ptrCast(&d_qg),   @ptrCast(&d_q),    @ptrCast(&d_g),
             @ptrCast(&hd_u32), @ptrCast(&nh_u32),
         };
-        const grid: u32 = @intCast((total + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(total, block_size));
         self.launch(self.fn_split_qgate, grid, block_size, 0, &params);
     }
 

@@ -271,7 +271,7 @@ pub const DiffusionGemmaModel = struct {
             try ta.appendBlock(&self.seq_table);
             self.tiered_block_allocator = ta;
         } else {
-            const blocks_per_layer = (max_seq + paged_block_size - 1) / paged_block_size;
+            const blocks_per_layer = @divCeil(max_seq, paged_block_size);
             const num_blocks = nl * blocks_per_layer;
             self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim, num_blocks, paged_block_size);
             errdefer self.paged_cache.deinit();
@@ -492,7 +492,7 @@ pub const DiffusionGemmaModel = struct {
     /// Get a tensor from model.decoder.layers.{li}.{suffix}.
     fn lt(self: *DiffusionGemmaModel, li: u32, suffix: []const u8) ?TensorInfo {
         var buf: [name_buf_size]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, "model.decoder.layers.{d}.{s}", .{ li, suffix }) catch return null;
+        const name = std.mem.print(&buf, "model.decoder.layers.{d}.{s}", .{ li, suffix }) catch return null;
         return self.fmt.getTensor(name);
     }
 

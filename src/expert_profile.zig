@@ -166,13 +166,13 @@ pub const ExpertProfile = struct {
         while (lines.next()) |line| {
             const t = std.mem.trim(u8, line, " \t\r,");
             if (std.mem.startsWith(u8, t, "\"n_layers\"")) {
-                const col = std.mem.lastIndexOfScalar(u8, t, ':') orelse continue;
+                const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
                 n_layers = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
             } else if (std.mem.startsWith(u8, t, "\"n_experts\"")) {
-                const col = std.mem.lastIndexOfScalar(u8, t, ':') orelse continue;
+                const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
                 n_experts = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
             } else if (std.mem.startsWith(u8, t, "\"total_tokens\"")) {
-                const col = std.mem.lastIndexOfScalar(u8, t, ':') orelse continue;
+                const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
                 total_tokens = std.fmt.parseInt(u64, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
             }
         }
@@ -187,7 +187,7 @@ pub const ExpertProfile = struct {
         var lines2 = std.mem.splitScalar(u8, data, '\n');
         while (lines2.next()) |line| {
             const t = std.mem.trim(u8, line, " \t\r");
-            if (std.mem.indexOf(u8, t, "\"layers\"") != null) {
+            if (std.mem.find(u8, t, "\"layers\"") != null) {
                 in_layers = true;
                 continue;
             }
@@ -195,8 +195,8 @@ pub const ExpertProfile = struct {
             if (!std.mem.startsWith(u8, t, "[")) continue;
             if (layer_idx >= n_layers) break;
             // Parse comma-separated numbers between [ and ]
-            const inner_start = std.mem.indexOfScalar(u8, t, '[') orelse continue;
-            const inner_end = std.mem.lastIndexOfScalar(u8, t, ']') orelse continue;
+            const inner_start = std.mem.findScalar(u8, t, '[') orelse continue;
+            const inner_end = std.mem.findScalarLast(u8, t, ']') orelse continue;
             const inner = t[inner_start + 1 .. inner_end];
             var nums = std.mem.splitScalar(u8, inner, ',');
             var ei: usize = 0;

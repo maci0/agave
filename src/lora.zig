@@ -105,7 +105,7 @@ fn applyLoraGgufFile(
         const base_suffix = lora_a_name[0 .. lora_a_name.len - ".lora_a".len];
 
         var b_buf: [512]u8 = undefined;
-        const lora_b_name = std.fmt.bufPrint(&b_buf, "{s}.lora_b", .{base_suffix}) catch {
+        const lora_b_name = std.mem.print(&b_buf, "{s}.lora_b", .{base_suffix}) catch {
             std.log.warn("LoRA: tensor name too long, skipping: {s}", .{base_suffix});
             continue;
         };
@@ -131,7 +131,7 @@ fn applyLoraGgufFile(
         const base_ti: *gguf.TensorInfo = blk: {
             if (base_gguf.tensors.getPtr(base_suffix)) |p| break :blk p;
             var w_buf: [512]u8 = undefined;
-            const w_name = std.fmt.bufPrint(&w_buf, "{s}.weight", .{base_suffix}) catch {
+            const w_name = std.mem.print(&w_buf, "{s}.weight", .{base_suffix}) catch {
                 std.log.warn("LoRA: tensor name too long, skipping: {s}", .{base_suffix});
                 continue;
             };
@@ -247,7 +247,7 @@ fn addLoraMatrix(
 ) void {
     // macOS: use Accelerate SGEMM (AMX-accelerated, ~4× faster than NEON scalar).
     // merged[n,k] += scale * b[n,rank] @ a[rank,k], beta=1 accumulates in place.
-    if (comptime builtin.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos) {
         const build_options = @import("build_options");
         if (comptime build_options.enable_metal) {
             backend_mod.accelerate.sgemmAdd(n, k, rank, scale, b.ptr, a.ptr, merged.ptr);
@@ -472,8 +472,8 @@ test "fuzz: LoRA adapter merge over hostile GGUF" {
 
             var a_name_buf: [700]u8 = undefined;
             var b_name_buf: [700]u8 = undefined;
-            const a0_name = std.fmt.bufPrint(&a_name_buf, "{s}.lora_a", .{p0_suffix}) catch return;
-            const b0_name = std.fmt.bufPrint(&b_name_buf, "{s}.lora_b", .{p0_suffix}) catch return;
+            const a0_name = std.mem.print(&a_name_buf, "{s}.lora_a", .{p0_suffix}) catch return;
+            const b0_name = std.mem.print(&b_name_buf, "{s}.lora_b", .{p0_suffix}) catch return;
 
             // Data buffers sized for the largest declared shape; declared
             // dims choose how much of each the merge actually reads, mirroring

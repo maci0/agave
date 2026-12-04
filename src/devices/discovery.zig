@@ -74,7 +74,7 @@ pub fn enumerate() DeviceList {
     var list = DeviceList{};
 
     // GPU backends
-    if (comptime build_options.enable_metal and builtin.os.tag == .macos) enumerateMetal(&list);
+    if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) enumerateMetal(&list);
     if (comptime build_options.enable_cuda) enumerateCuda(&list);
     if (comptime build_options.enable_rocm) enumerateRocm(&list);
     if (comptime build_options.enable_vulkan) enumerateVulkan(&list);
@@ -90,9 +90,9 @@ pub fn enumerate() DeviceList {
 fn enumerateCpu(list: *DeviceList) void {
     const n_threads = std.Thread.getCpuCount() catch 1;
     var dev = DeviceInfo{ .backend = .cpu, .device_id = 0 };
-    const msg = std.fmt.bufPrint(&dev.name, "{d} threads", .{n_threads}) catch "";
+    const msg = std.mem.print(&dev.name, "{d} threads", .{n_threads}) catch "";
     dev.name_len = msg.len;
-    if (comptime builtin.os.tag != .freestanding) {
+    if (comptime builtin.target.os.tag != .freestanding) {
         const backend_mod = @import("../backend/backend.zig");
         dev.total_mem = backend_mod.detectSystemMem();
     }
@@ -102,7 +102,7 @@ fn enumerateCpu(list: *DeviceList) void {
 // ── Metal ────────────────────────────────────────────────────────────
 
 fn enumerateMetal(list: *DeviceList) void {
-    if (comptime builtin.os.tag != .macos) return;
+    if (comptime builtin.target.os.tag != .macos) return;
     const backend_mod = @import("../backend/backend.zig");
     var buf: [max_devices]backend_mod.MetalDeviceListEntry = undefined;
     const n = backend_mod.listMetalDevices(&buf);
@@ -112,7 +112,7 @@ fn enumerateMetal(list: *DeviceList) void {
         @memcpy(dev.name[0..copy_len], src.name[0..copy_len]);
         dev.name_len = copy_len;
         dev.total_mem = src.total_mem;
-        const cc = std.fmt.bufPrint(&dev.compute_cap, "Metal", .{}) catch "";
+        const cc = std.mem.print(&dev.compute_cap, "Metal", .{}) catch "";
         dev.cc_len = cc.len;
         list.add(dev);
     }
@@ -133,7 +133,7 @@ fn enumerateCuda(list: *DeviceList) void {
     const FnCtxCreate = *const fn (*?*anyopaque, c_uint, CUdevice) callconv(.c) CUresult;
     const FnCtxDestroy = *const fn (?*anyopaque) callconv(.c) CUresult;
 
-    const cuda_lib_name = switch (builtin.os.tag) {
+    const cuda_lib_name = switch (builtin.target.os.tag) {
         .linux => "libcuda.so.1",
         .windows => "nvcuda.dll",
         else => "libcuda.dylib",
@@ -170,7 +170,7 @@ fn enumerateCuda(list: *DeviceList) void {
         // Name
         var name_c: [name_buf_size]u8 = @splat(0);
         if (cuDeviceGetName(&name_c, name_buf_size, cuda_dev) == CUDA_SUCCESS) {
-            dev.name_len = std.mem.indexOfScalar(u8, &name_c, 0) orelse name_buf_size;
+            dev.name_len = std.mem.findScalar(u8, &name_c, 0) orelse name_buf_size;
             @memcpy(dev.name[0..dev.name_len], name_c[0..dev.name_len]);
         }
 
@@ -179,7 +179,7 @@ fn enumerateCuda(list: *DeviceList) void {
         var sm_minor: c_int = 0;
         _ = cuDeviceGetAttribute(&sm_major, cuDeviceComputeCapability_major, cuda_dev);
         _ = cuDeviceGetAttribute(&sm_minor, cuDeviceComputeCapability_minor, cuda_dev);
-        const cc = std.fmt.bufPrint(&dev.compute_cap, "sm_{d}{d}", .{ sm_major, sm_minor }) catch "";
+        const cc = std.mem.print(&dev.compute_cap, "sm_{d}{d}", .{ sm_major, sm_minor }) catch "";
         dev.cc_len = cc.len;
 
         // UMA
@@ -246,7 +246,7 @@ fn enumerateRocm(list: *DeviceList) void {
         if (hipDeviceGetName) |getName| {
             var name_c: [name_buf_size]u8 = @splat(0);
             if (getName(&name_c, name_buf_size, i) == HIP_SUCCESS) {
-                dev.name_len = std.mem.indexOfScalar(u8, &name_c, 0) orelse name_buf_size;
+                dev.name_len = std.mem.findScalar(u8, &name_c, 0) orelse name_buf_size;
                 @memcpy(dev.name[0..dev.name_len], name_c[0..dev.name_len]);
             }
         }
@@ -316,7 +316,7 @@ fn enumerateVulkan(list: *DeviceList) void {
     const FnGetPhysDevProps = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(.c) void;
     const FnGetPhysDevMemProps = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.c) void;
 
-    const vk_lib_name = switch (builtin.os.tag) {
+    const vk_lib_name = switch (builtin.target.os.tag) {
         .macos => "libvulkan.1.dylib",
         .windows => "vulkan-1.dll",
         else => "libvulkan.so.1",
@@ -350,7 +350,7 @@ fn enumerateVulkan(list: *DeviceList) void {
         vkGetPhysicalDeviceProperties(phys_devs[i], &props);
 
         var dev = DeviceInfo{ .backend = .vulkan, .device_id = @intCast(i) };
-        dev.name_len = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
+        dev.name_len = std.mem.findScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
         @memcpy(dev.name[0..@min(dev.name_len, name_buf_size)], props.deviceName[0..@min(dev.name_len, name_buf_size)]);
         if (dev.name_len > name_buf_size) dev.name_len = name_buf_size;
 
@@ -468,7 +468,7 @@ test "enumerate, always includes CPU" {
 
 test "DeviceInfo, displayName with bufPrint" {
     var dev = DeviceInfo{ .backend = .cpu, .device_id = 0 };
-    const msg = std.fmt.bufPrint(&dev.name, "{d} threads", .{@as(u32, 12)}) catch "";
+    const msg = std.mem.print(&dev.name, "{d} threads", .{@as(u32, 12)}) catch "";
     dev.name_len = msg.len;
     try @import("std").testing.expectEqualStrings("12 threads", dev.displayName());
 }
@@ -524,7 +524,7 @@ test "enumerate, returns DeviceList with at least one device" {
     // CPU device should have a name with "threads" in it
     const cpu_name = last.displayName();
     try std.testing.expect(cpu_name.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, cpu_name, "threads") != null);
+    try std.testing.expect(std.mem.find(u8, cpu_name, "threads") != null);
 }
 
 test "printDeviceTable writes a table for mixed devices" {
@@ -569,7 +569,7 @@ pub fn printDeviceTable(list: *const DeviceList) void {
     for (list.slice()) |dev| {
         const mem_gb = @as(f64, @floatFromInt(dev.total_mem)) / (1024 * 1024 * 1024);
         const uma_str: []const u8 = if (dev.is_uma) "UMA" else "   ";
-        const line = std.fmt.bufPrint(buf[pos..], "  {s}:{d}  {s:<24} {d:>5.1} GB  {s}  {s}\n", .{
+        const line = std.mem.print(buf[pos..], "  {s}:{d}  {s:<24} {d:>5.1} GB  {s}  {s}\n", .{
             @tagName(dev.backend),
             dev.device_id,
             dev.displayName(),

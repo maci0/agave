@@ -170,15 +170,15 @@ pub fn runGoldenTest(
     };
 
     // Skip if backend not available on this platform
-    if (std.mem.eql(u8, backend, "metal") and builtin.os.tag != .macos) {
+    if (std.mem.eql(u8, backend, "metal") and builtin.target.os.tag != .macos) {
         return error.SkipZigTest;
     }
-    if (std.mem.eql(u8, backend, "vulkan") and builtin.os.tag == .macos) {
+    if (std.mem.eql(u8, backend, "vulkan") and builtin.target.os.tag == .macos) {
         return error.SkipZigTest; // No Vulkan on macOS (MoltenVK not tested)
     }
-    if (std.mem.eql(u8, backend, "cuda") and builtin.os.tag != .linux) return error.SkipZigTest; // CUDA backend only tested on Linux
+    if (std.mem.eql(u8, backend, "cuda") and builtin.target.os.tag != .linux) return error.SkipZigTest; // CUDA backend only tested on Linux
     if (std.mem.eql(u8, backend, "rocm")) {
-        if (skip_rocm or builtin.cpu.arch != .x86_64) {
+        if (skip_rocm or builtin.target.cpu.arch != .x86_64) {
             return error.SkipZigTest;
         }
     }
@@ -227,7 +227,7 @@ pub fn runGoldenTest(
 
     // Write output under tests/golden_outputs (gitignored) so verify_output.py can read it.
     Io.Dir.cwd().createDir(io, "tests/golden_outputs", .default_dir) catch {};
-    const tmp_file = try std.fmt.allocPrint(allocator, "tests/golden_outputs/{s}_{s}.json", .{ model_name, backend });
+    const tmp_file = try allocator.print("tests/golden_outputs/{s}_{s}.json", .{ model_name, backend });
     defer allocator.free(tmp_file);
 
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_file, .data = stdout });
@@ -292,7 +292,7 @@ pub fn runGoldenTest(
         else => true,
     };
     if (verify_failed) {
-        if (std.mem.indexOf(u8, verify.stderr, "Reference not found") != null) {
+        if (std.mem.find(u8, verify.stderr, "Reference not found") != null) {
             // No golden reference: skip so CI shows this test as skipped, not passed.
             // A passing-without-comparison test gives false confidence.
             std.debug.print("SKIP: No golden reference for {s}/{s}\n", .{ model_name, backend });

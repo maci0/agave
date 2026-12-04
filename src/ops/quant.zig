@@ -297,7 +297,7 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
         },
         .q8_0 => {
             const V8 = @Vector(8, f32);
-            const n_blocks = (n + quant_block_elems - 1) / quant_block_elems;
+            const n_blocks = @divCeil(n, quant_block_elems);
             for (0..n_blocks) |b| {
                 const blk = data[b * q8_0_block_bytes ..];
                 const scale: f32 = @floatCast(@as(*const f16, @ptrCast(@alignCast(blk))).*);
@@ -321,7 +321,7 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
         .q4_0 => {
             // Split packing: byte j holds element j in low nibble, element j+16 in high nibble.
             // (Matches llama.cpp dequantize_row_q4_0 and gemvQ4_0 split packing.)
-            const n_blocks = (n + quant_block_elems - 1) / quant_block_elems;
+            const n_blocks = @divCeil(n, quant_block_elems);
             for (0..n_blocks) |b| {
                 const blk = data[b * q4_0_block_bytes ..];
                 const scale: f32 = @floatCast(@as(*const f16, @ptrCast(@alignCast(blk))).*);
@@ -342,7 +342,7 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
             // (Matches gemvIQ4_NL split packing; different from Q4_0 interleaved packing.)
             const bpb = iq4_nl_block_bytes;
             const qk = quant_block_elems;
-            const nb = (n + qk - 1) / qk;
+            const nb = @divCeil(n, qk);
             for (0..nb) |b| {
                 const blk = data[b * bpb ..];
                 const d: f32 = @floatCast(@as(*const f16, @ptrCast(@alignCast(blk))).*);
@@ -367,7 +367,7 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
             // Effective: d * (s - 32) * iq4_xs_scale_unit * iq4nl_table[nibble]
             const bpb = iq4_xs_block_bytes;
             const qk = iq4_xs_block_elems;
-            const nb = (n + qk - 1) / qk;
+            const nb = @divCeil(n, qk);
             for (0..nb) |b| {
                 const blk = data[b * bpb ..];
                 const d: f32 = @floatCast(@as(*const f16, @ptrCast(@alignCast(blk))).*);

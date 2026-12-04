@@ -158,14 +158,14 @@ pub fn wantsJson(args: std.process.Args) bool {
 pub fn writeError(args: std.process.Args, kind: []const u8, message: []const u8) void {
     if (!wantsJson(args)) return;
     var buf: [192]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{{\"error\":{{\"kind\":\"{s}\",\"message\":\"{s}\"}}}}\n", .{ kind, message }) catch return;
+    const line = std.mem.print(&buf, "{{\"error\":{{\"kind\":\"{s}\",\"message\":\"{s}\"}}}}\n", .{ kind, message }) catch return;
     writeStderr(line);
 }
 
 pub fn printVersionCommand(args: std.process.Args) void {
     if (wantsJson(args)) {
         var buf: [80]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "{{\"version\":\"{s}\"}}\n", .{display.version}) catch return;
+        const line = std.mem.print(&buf, "{{\"version\":\"{s}\"}}\n", .{display.version}) catch return;
         writeStdout(line);
         return;
     }
@@ -282,17 +282,17 @@ test "schema document is clispec 0.3" {
     var buf: [8192]u8 = undefined;
     const doc = try renderSchema(&buf, "0.13.0", &.{});
     try std.testing.expect(std.mem.startsWith(u8, doc, "{\"clispec\":\"0.3\""));
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"name\":\"agave\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"version\":\"0.13.0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"piped\":\"text\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"name\":\"--output\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"kind\":\"usage\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"name\":\"version\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"agave\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"version\":\"0.13.0\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"piped\":\"text\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--output\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"kind\":\"usage\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"version\"") != null);
     try std.testing.expect(std.mem.endsWith(u8, doc, "\n"));
 
     const filtered = try renderSchema(&buf, "0.13.0", &.{"pull"});
-    try std.testing.expect(std.mem.indexOf(u8, filtered, "\"name\":\"pull\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, filtered, "\"name\":\"version\"") == null);
+    try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"pull\"") != null);
+    try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"version\"") == null);
     try std.testing.expectError(error.Unknown, renderSchema(&buf, "0.13.0", &.{"nope"}));
 }
 

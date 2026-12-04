@@ -394,7 +394,7 @@ pub const Gemma4Model = struct {
             var key_buf_kv: [format_mod.arch_key_buf_size]u8 = undefined;
             // Try arch prefix then "gemma4" base (handles "gemma4_text" → "gemma4" fallback).
             for ([_][]const u8{ arch, "gemma4" }) |pfx| {
-                const kv_key_tmp = std.fmt.bufPrint(&key_buf_kv, "{s}.attention.head_count_kv", .{pfx}) catch continue;
+                const kv_key_tmp = std.mem.print(&key_buf_kv, "{s}.attention.head_count_kv", .{pfx}) catch continue;
                 if (f.getMetaU32Array(kv_key_tmp)) |arr| {
                     var mn: u32 = std.math.maxInt(u32);
                     for (arr) |v| if (v < mn) {
@@ -471,7 +471,7 @@ pub const Gemma4Model = struct {
             var ff_key_buf: [format_mod.arch_key_buf_size]u8 = undefined;
             const ff_arr = blk: {
                 for ([_][]const u8{ arch, "gemma4" }) |pfx| {
-                    const ff_key = std.fmt.bufPrint(&ff_key_buf, "{s}.feed_forward_length", .{pfx}) catch continue;
+                    const ff_key = std.mem.print(&ff_key_buf, "{s}.feed_forward_length", .{pfx}) catch continue;
                     if (f.getMetaU32Array(ff_key)) |arr| break :blk arr;
                     if (std.mem.eql(u8, pfx, arch) and std.mem.eql(u8, arch, "gemma4")) break :blk null;
                 }
@@ -542,7 +542,7 @@ pub const Gemma4Model = struct {
             var key_buf: [format_mod.arch_key_buf_size]u8 = undefined;
             const sw_pattern_arr = blk: {
                 for ([_][]const u8{ arch, "gemma4" }) |pfx| {
-                    const sw_key = std.fmt.bufPrint(&key_buf, "{s}.attention.sliding_window_pattern", .{pfx}) catch continue;
+                    const sw_key = std.mem.print(&key_buf, "{s}.attention.sliding_window_pattern", .{pfx}) catch continue;
                     if (f.getMetaU32Array(sw_key)) |arr| break :blk arr;
                     if (std.mem.eql(u8, pfx, arch) and std.mem.eql(u8, arch, "gemma4")) break :blk null;
                 }
@@ -660,7 +660,7 @@ pub const Gemma4Model = struct {
             // Try arch prefix then "gemma4" base (handles "gemma4_text" QAT variants).
             const kv_arr = blk: {
                 for ([_][]const u8{ arch, "gemma4" }) |pfx| {
-                    const kv_key = std.fmt.bufPrint(&key_buf, "{s}.attention.head_count_kv", .{pfx}) catch continue;
+                    const kv_key = std.mem.print(&key_buf, "{s}.attention.head_count_kv", .{pfx}) catch continue;
                     if (f.getMetaU32Array(kv_key)) |arr| break :blk arr;
                     if (std.mem.eql(u8, pfx, arch) and std.mem.eql(u8, arch, "gemma4")) break :blk null;
                 }
@@ -835,7 +835,7 @@ pub const Gemma4Model = struct {
             self.tiered_block_allocator = ta;
         } else {
             const paged_block_size: u16 = 256;
-            const blocks_per_layer = (max_sl + paged_block_size - 1) / paged_block_size;
+            const blocks_per_layer = @divCeil(max_sl, paged_block_size);
             const num_blocks = nl * blocks_per_layer;
             const block_size = paged_block_size;
             self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim_for_cache, num_blocks, block_size);
@@ -1919,8 +1919,8 @@ pub const Gemma4Model = struct {
             const keys = self.layer_keys[src];
             const vals = self.layer_values[src];
             const moved = p.keep * kvd;
-            std.mem.copyForwards(f32, keys[0..moved], keys[from * kvd ..][0..moved]);
-            std.mem.copyForwards(f32, vals[0..moved], vals[from * kvd ..][0..moved]);
+            @memmove(keys[0..moved], keys[from * kvd ..][0..moved]);
+            @memmove(vals[0..moved], vals[from * kvd ..][0..moved]);
             self.layer_kv_base[src] = p.base;
         }
         return p.local;
@@ -2762,8 +2762,8 @@ pub const Gemma4Model = struct {
                 base_name.len;
             var sbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
             var bbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
-            const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{base_name[0..prefix_len]}) catch return;
-            const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{base_name[0..prefix_len]}) catch return;
+            const s_name = std.mem.print(&sbuf, "{s}.scales", .{base_name[0..prefix_len]}) catch return;
+            const b_name = std.mem.print(&bbuf, "{s}.biases", .{base_name[0..prefix_len]}) catch return;
             const st = self.fmt.getTensor(s_name) orelse return;
             const bt = self.fmt.getTensor(b_name) orelse return;
             companion = .{ .scales = st.data_ptr, .biases = bt.data_ptr, .group_size = model_mod.inferMlxGroupSize(st, k) };

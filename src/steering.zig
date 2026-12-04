@@ -72,7 +72,7 @@ pub const DirectionalSteering = struct {
     /// File must contain exactly n_layers × n_embd × 4 bytes.
     pub fn init(
         allocator: Allocator,
-        io: anytype,
+        io: std.Io,
         path: []const u8,
         n_layers: u32,
         n_embd: u32,
@@ -85,10 +85,7 @@ pub const DirectionalSteering = struct {
         // index with the true layer count. Fail closed instead.
         const expected_floats = std.math.mul(usize, @as(usize, n_layers), @as(usize, n_embd)) catch return error.SteeringFileSizeMismatch;
         const expected_bytes = std.math.mul(usize, expected_floats, @sizeOf(f32)) catch return error.SteeringFileSizeMismatch;
-        const Io = @TypeOf(io);
-        const Dir = if (@hasDecl(Io, "Dir")) Io.Dir else std.fs.Dir;
-
-        const file = try Dir.cwd().openFile(io, path, .{});
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
 
         const directions = try allocator.alloc(f32, expected_floats);

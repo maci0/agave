@@ -232,7 +232,7 @@ pub const ExpertCache = struct {
     /// be exceeded, the pin table is full, or the mlock syscall fails.
     /// Startup-only, never call on the hot path.
     pub fn pinExpert(self: *ExpertCache, ptr: [*]const u8, len: usize) bool {
-        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return false;
+        if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
         if (self.n_pinned >= self.pinned_ranges.len) return false;
         if (self.total_pinned_bytes + len > max_pinned_bytes) return false;
         if (len == 0) return false;
@@ -253,7 +253,7 @@ pub const ExpertCache = struct {
     /// Unpin all previously mlocked expert ranges via munlock.
     /// Called from `deinit` before freeing allocations.
     fn unpinAll(self: *ExpertCache) void {
-        if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+        if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return;
         for (self.pinned_ranges[0..self.n_pinned]) |range| {
             std.process.unlockMemory(range.ptr[0..range.len]) catch {};
         }

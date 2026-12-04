@@ -192,32 +192,32 @@ pub const Format = struct {
     /// Get a u32 metadata value with architecture-prefixed key (e.g., "gemma3.block_count").
     pub fn getArchU32(self: Format, arch: []const u8, suffix: []const u8) ?u32 {
         var buf: [arch_key_buf_size]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
+        const key = std.mem.print(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
         return self.getMetaU32(key);
     }
     /// Get the first element of a u32 array metadata value with architecture-prefixed key.
     /// Used for per-layer arrays like attention.head_count_kv in Gemma 4.
     pub fn getArchArrayFirstU32(self: Format, arch: []const u8, suffix: []const u8) ?u32 {
         var buf: [arch_key_buf_size]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
+        const key = std.mem.print(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
         return self.getMetaArrayFirstU32(key);
     }
     /// Get an f32 metadata value with architecture-prefixed key.
     pub fn getArchF32(self: Format, arch: []const u8, suffix: []const u8) ?f32 {
         var buf: [arch_key_buf_size]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
+        const key = std.mem.print(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
         return self.getMetaF32(key);
     }
     /// Get a u32 array with architecture-prefixed key (e.g. "qwen4exp.ple.layers").
     pub fn getArchU32Array(self: Format, arch: []const u8, suffix: []const u8) ?[]const u32 {
         var buf: [arch_key_buf_size]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
+        const key = std.mem.print(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
         return self.getMetaU32Array(key);
     }
     /// Get a u64 array with architecture-prefixed key (e.g. "qwen4exp.ple.layer_multipliers").
     pub fn getArchU64Array(self: Format, arch: []const u8, suffix: []const u8) ?[]const u64 {
         var buf: [arch_key_buf_size]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
+        const key = std.mem.print(&buf, "{s}.{s}", .{ arch, suffix }) catch return null;
         return self.getMetaU64Array(key);
     }
 
@@ -225,7 +225,7 @@ pub const Format = struct {
     /// E.g., layerTensor(3, "attn_q.weight") looks up "blk.3.attn_q.weight".
     pub fn layerTensor(self: Format, li: u32, suffix: []const u8) ?TensorInfo {
         var buf: [layer_name_buf_size]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ li, suffix }) catch return null;
+        const name = std.mem.print(&buf, "blk.{d}.{s}", .{ li, suffix }) catch return null;
         return self.getTensor(name);
     }
 
@@ -420,7 +420,7 @@ pub fn buildPrefetchPlan(
     for (0..n_layers) |li| {
         const base = count;
         for (prefetch_suffixes) |suffix| {
-            const name = std.fmt.bufPrint(&scratch, "blk.{d}.{s}", .{ li, suffix }) catch continue;
+            const name = std.mem.print(&scratch, "blk.{d}.{s}", .{ li, suffix }) catch continue;
             const info = (get_tensor(ptr, name) orelse continue);
             const range = pageAlignedRange(info.data_ptr, info.dataByteLen()) orelse continue;
             total[count] = range;
@@ -701,10 +701,10 @@ test "TensorInfo numElements overflow protection" {
 test "Format getArchU32 and getArchF32 formatting" {
     // Test that arch key formatting works correctly by verifying buffer format
     var buf: [arch_key_buf_size]u8 = undefined;
-    const key = std.fmt.bufPrint(&buf, "{s}.{s}", .{ "gemma3", "block_count" }) catch unreachable;
+    const key = std.mem.print(&buf, "{s}.{s}", .{ "gemma3", "block_count" }) catch unreachable;
     try std.testing.expectEqualStrings("gemma3.block_count", key);
 
-    const key2 = std.fmt.bufPrint(&buf, "{s}.{s}", .{ "qwen3_5_moe_text", "attention.head_count" }) catch unreachable;
+    const key2 = std.mem.print(&buf, "{s}.{s}", .{ "qwen3_5_moe_text", "attention.head_count" }) catch unreachable;
     try std.testing.expectEqualStrings("qwen3_5_moe_text.attention.head_count", key2);
 }
 
@@ -712,10 +712,10 @@ test "Format layerTensor name formatting" {
     // Verify the layer tensor name format string
     const layer_name_buf_sz: usize = 128;
     var buf: [layer_name_buf_sz]u8 = undefined;
-    const name0 = std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ @as(u32, 0), "attn_q.weight" }) catch unreachable;
+    const name0 = std.mem.print(&buf, "blk.{d}.{s}", .{ @as(u32, 0), "attn_q.weight" }) catch unreachable;
     try std.testing.expectEqualStrings("blk.0.attn_q.weight", name0);
 
-    const name42 = std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ @as(u32, 42), "ffn_gate_exps.weight" }) catch unreachable;
+    const name42 = std.mem.print(&buf, "blk.{d}.{s}", .{ @as(u32, 42), "ffn_gate_exps.weight" }) catch unreachable;
     try std.testing.expectEqualStrings("blk.42.ffn_gate_exps.weight", name42);
 }
 

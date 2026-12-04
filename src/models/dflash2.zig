@@ -479,10 +479,10 @@ pub const DFlash2Model = struct {
     /// Look up "layers.{li}.{hf}" plus its bare (suffix-stripped) spelling.
     fn tryTensorHF(self: *const DFlash2Model, li: u32, comptime hf_suffix: []const u8) !?TensorInfo {
         var buf: [160]u8 = undefined;
-        const full = std.fmt.bufPrint(&buf, "layers.{d}." ++ hf_suffix ++ ".weight", .{li}) catch return error.MissingTensor;
+        const full = std.mem.print(&buf, "layers.{d}." ++ hf_suffix ++ ".weight", .{li}) catch return error.MissingTensor;
         if (self.fmt.getTensor(full)) |t| return t;
         var buf2: [160]u8 = undefined;
-        const bare = std.fmt.bufPrint(&buf2, "layers.{d}." ++ hf_suffix, .{li}) catch return error.MissingTensor;
+        const bare = std.mem.print(&buf2, "layers.{d}." ++ hf_suffix, .{li}) catch return error.MissingTensor;
         if (self.fmt.getTensor(bare)) |t| return t;
         return null;
     }
@@ -532,7 +532,7 @@ pub const DFlash2Model = struct {
             .q_norm => "self_attn.q_norm.weight",
             .k_norm => "self_attn.k_norm.weight",
         };
-        const name = std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ li, hf_suffix }) catch return error.MissingTensor;
+        const name = std.mem.print(&buf, "layers.{d}.{s}", .{ li, hf_suffix }) catch return error.MissingTensor;
         if (self.fmt.getTensor(name)) |t| return self.dequantNorm(t, n);
         const gguf_suffix = switch (kind) {
             .input => "attn_norm.weight",

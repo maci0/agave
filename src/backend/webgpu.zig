@@ -936,7 +936,7 @@ pub const WebGpuBackend = struct {
             storageEntry(1, out_buf, size),
             uniformEntry(2, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_silu, &entries, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_silu, &entries, @intCast(@divCeil(n, workgroup_size)));
         self.cacheGpuResult(output, out_buf, size);
     }
 
@@ -955,7 +955,7 @@ pub const WebGpuBackend = struct {
             storageEntry(1, out_buf, size),
             uniformEntry(2, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_gelu, &entries, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_gelu, &entries, @intCast(@divCeil(n, workgroup_size)));
         self.cacheGpuResult(output, out_buf, size);
     }
 
@@ -978,7 +978,7 @@ pub const WebGpuBackend = struct {
             storageEntry(2, out_buf, size),
             uniformEntry(3, params_buf, Params),
         };
-        self.dispatchCompute(pipe, &entries, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(pipe, &entries, @intCast(@divCeil(n, workgroup_size)));
         self.cacheGpuResult(out, out_buf, size);
     }
 
@@ -1079,7 +1079,7 @@ pub const WebGpuBackend = struct {
             storageEntry(0, data_buf, size),
             uniformEntry(1, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_rope, &entries, @intCast((half_rope + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_rope, &entries, @intCast(@divCeil(half_rope, workgroup_size)));
         self.cacheGpuResult(data, data_buf, size);
     }
 
@@ -1283,7 +1283,7 @@ pub const WebGpuBackend = struct {
             storageEntry(1, dst_buf, size),
             uniformEntry(2, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_add_scaled, &entries, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_add_scaled, &entries, @intCast(@divCeil(n, workgroup_size)));
         self.cacheGpuResult(dst, dst_buf, size);
     }
 
@@ -1304,7 +1304,7 @@ pub const WebGpuBackend = struct {
             storageEntry(1, gate_buf, size),
             uniformEntry(2, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_sigmoid_mul, &entries, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_sigmoid_mul, &entries, @intCast(@divCeil(n, workgroup_size)));
         self.cacheGpuResult(data, data_buf, size);
     }
 
@@ -1327,7 +1327,7 @@ pub const WebGpuBackend = struct {
             storageEntry(2, out_b_buf, out_size),
             uniformEntry(3, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_deinterleave, &entries, @intCast((total_elems + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_deinterleave, &entries, @intCast(@divCeil(total_elems, workgroup_size)));
         self.cacheGpuResult(out_a, out_a_buf, out_size);
         self.cacheGpuResult(out_b, out_b_buf, out_size);
     }
@@ -1351,7 +1351,7 @@ pub const WebGpuBackend = struct {
             storageEntry(2, g_buf, out_size),
             uniformEntry(3, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_split_qgate, &entries, @intCast((total_elems + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_split_qgate, &entries, @intCast(@divCeil(total_elems, workgroup_size)));
         self.cacheGpuResult(q_out, q_buf, out_size);
         self.cacheGpuResult(g_out, g_buf, out_size);
     }
@@ -1799,7 +1799,7 @@ pub const WebGpuBackend = struct {
 
     pub fn gemvGptq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const words_per_row = k / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = n * words_per_row * @sizeOf(u32);
         const s_sz = n * n_groups * @sizeOf(u16);
@@ -1835,7 +1835,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvAwq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = k * (n / 8) * @sizeOf(u32);
         const s_sz = n_groups * n * @sizeOf(u16);
@@ -1873,7 +1873,7 @@ pub const WebGpuBackend = struct {
     /// HQQ INT4 GEMV on WebGPU.
     /// w_q: packed uint8 nibbles [n * k/2], scale/zero: bf16 packed two-per-u32 [n * k/group_size].
     pub fn gemvHqq(self: *WebGpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const wq_sz = n * (k / 2); // packed nibbles: 2 per byte
         const sq_sz = n * n_groups * @sizeOf(u16); // bf16 scale
@@ -1952,7 +1952,7 @@ pub const WebGpuBackend = struct {
             storageEntry(4, b_buf, if (conv_bias != null) ch_sz else @sizeOf(f32)),
             uniformEntry(5, params_buf, Params),
         };
-        self.dispatchCompute(self.pipe_conv1d, &entries, @intCast((conv_ch + workgroup_size - 1) / workgroup_size));
+        self.dispatchCompute(self.pipe_conv1d, &entries, @intCast(@divCeil(conv_ch, workgroup_size)));
         self.cacheGpuResult(output, o_buf, ch_sz);
 
         // Update conv state ring buffer (shift left, append new input)

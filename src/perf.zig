@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const is_freestanding = builtin.os.tag == .freestanding;
+const is_freestanding = builtin.target.os.tag == .freestanding;
 const Io = if (is_freestanding) void else std.Io;
 const sim_clock = @import("sim_clock.zig");
 
@@ -61,10 +61,10 @@ const report_buf_size: usize = 4096;
 
 /// Accumulates wall-clock time per operation type across all tokens.
 pub const PerfCounters = struct {
-    /// Per-operation invocation counts, indexed by `@intFromEnum(Op)`.
+    /// Per-operation invocation counts, indexed by `@backingInt(Op)`.
     counts: [n_ops]u64 = @splat(0),
     /// Cumulative elapsed monotonic microseconds per operation, indexed by
-    /// `@intFromEnum(Op)`.
+    /// `@backingInt(Op)`.
     times_us: [n_ops]u64 = @splat(0),
     /// Total tokens generated since last reset (used for per-token averaging).
     n_tokens: u64 = 0,
@@ -106,7 +106,7 @@ pub const PerfCounters = struct {
         var buf: [report_buf_size]u8 = undefined;
         const eprintFn = struct {
             fn w(b: []u8, comptime fmt: []const u8, args: anytype) void {
-                const text = std.fmt.bufPrint(b, fmt, args) catch return;
+                const text = std.mem.print(b, fmt, args) catch return;
                 _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
             }
         }.w;

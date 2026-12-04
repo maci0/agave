@@ -154,8 +154,8 @@ pub const SpecState = struct {
         // 30% of k, reduce current_k by 1 (floor at 1). When acceptance is > 80%,
         // increase current_k by 1 (ceiling at configured k).
         if (self.adaptive_k_enabled) {
-            std.mem.copyForwards(u32, self.recent_accepted[0..7], self.recent_accepted[1..8]);
-            std.mem.copyForwards(u32, self.recent_drafted[0..7], self.recent_drafted[1..8]);
+            @memmove(self.recent_accepted[0..7], self.recent_accepted[1..8]);
+            @memmove(self.recent_drafted[0..7], self.recent_drafted[1..8]);
             self.recent_accepted[7] = accepted;
             self.recent_drafted[7] = self.n_draft;
             if (self.total_rounds >= 8) {

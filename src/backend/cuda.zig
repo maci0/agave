@@ -98,7 +98,7 @@ const cuda_version_major_divisor: u32 = 1000;
 const cuda_version_minor_divisor: u32 = 10;
 
 /// Library name varies by platform.
-const cuda_lib_name = switch (builtin.os.tag) {
+const cuda_lib_name = switch (builtin.target.os.tag) {
     .linux => "libcuda.so.1",
     .windows => "nvcuda.dll",
     else => "libcuda.dylib",
@@ -486,7 +486,7 @@ pub const CudaBackend = struct {
 
         // Store device name for display
         if (cuDeviceGetName(&self.device_name, @intCast(device_name_buf_size), dev) == CUDA_SUCCESS) {
-            self.device_name_len = std.mem.indexOfScalar(u8, &self.device_name, 0) orelse device_name_buf_size;
+            self.device_name_len = std.mem.findScalar(u8, &self.device_name, 0) orelse device_name_buf_size;
         }
 
         // Detect UMA (integrated GPU sharing host memory)
@@ -523,12 +523,12 @@ pub const CudaBackend = struct {
 
         // Format info strings for display
         if (self.sm_major > 0) {
-            _ = std.fmt.bufPrint(&self.cc_str, "sm_{d}{d}", .{ self.sm_major, self.sm_minor }) catch {
+            _ = std.mem.print(&self.cc_str, "sm_{d}{d}", .{ self.sm_major, self.sm_minor }) catch {
                 @memcpy(self.cc_str[0..3], "sm_");
             };
         }
         if (self.driver_version > 0) {
-            _ = std.fmt.bufPrint(&self.drv_str, "CUDA {d}.{d}", .{ self.driver_version / cuda_version_major_divisor, (self.driver_version % cuda_version_major_divisor) / cuda_version_minor_divisor }) catch {
+            _ = std.mem.print(&self.drv_str, "CUDA {d}.{d}", .{ self.driver_version / cuda_version_major_divisor, (self.driver_version % cuda_version_major_divisor) / cuda_version_minor_divisor }) catch {
                 @memcpy(self.drv_str[0..4], "CUDA");
             };
         }
@@ -1276,7 +1276,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_data), @ptrCast(&d_gate), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_sigmoid_mul, grid, block_size, 0, &params);
     }
 
@@ -1289,7 +1289,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_silu_mul, grid, block_size, 0, &params);
     }
 
@@ -1310,7 +1310,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_gelu_mul, grid, block_size, 0, &params);
     }
 
@@ -1594,7 +1594,7 @@ pub const CudaBackend = struct {
             @ptrCast(&d_in),       @ptrCast(&d_a),         @ptrCast(&d_b),
             @ptrCast(&stride_u32), @ptrCast(&n_pairs_u32),
         };
-        const grid: u32 = @intCast((total + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(total, block_size));
         self.launch(self.fn_deinterleave, grid, block_size, 0, &params);
     }
 
@@ -1611,7 +1611,7 @@ pub const CudaBackend = struct {
             @ptrCast(&d_qg),   @ptrCast(&d_q),    @ptrCast(&d_g),
             @ptrCast(&hd_u32), @ptrCast(&nh_u32),
         };
-        const grid: u32 = @intCast((total + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(total, block_size));
         self.launch(self.fn_split_qgate, grid, block_size, 0, &params);
     }
 
@@ -1733,7 +1733,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_silu, grid, block_size, 0, &params);
     }
 
@@ -1745,7 +1745,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_gelu, grid, block_size, 0, &params);
     }
 
@@ -1758,7 +1758,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_add, grid, block_size, 0, &params);
     }
 
@@ -1829,7 +1829,7 @@ pub const CudaBackend = struct {
             @ptrCast(&d_src),     @ptrCast(&d_dst),
             @ptrCast(&scale_f32), @ptrCast(&n_u32),
         };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_add_scaled, grid, block_size, 0, &params);
     }
 
@@ -1842,7 +1842,7 @@ pub const CudaBackend = struct {
 
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast((n + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(n, block_size));
         self.launch(self.fn_mul, grid, block_size, 0, &params);
     }
 
@@ -1869,7 +1869,7 @@ pub const CudaBackend = struct {
             @ptrCast(&hd_u32), @ptrCast(&rd_u32),  @ptrCast(&theta_f32),
         };
         const pairs = n_heads * rope_dim / 2;
-        const grid: u32 = @intCast((pairs + block_size - 1) / block_size);
+        const grid: u32 = @intCast(@divCeil(pairs, block_size));
         self.launch(self.fn_rope, grid, block_size, 0, &params);
     }
 
@@ -1975,7 +1975,7 @@ pub const CudaBackend = struct {
     /// MLX affine quantized GEMV: packed int (4/6/8-bit) + BF16 scales/biases, group_size=64.
     pub fn gemvMlxQ(self: *CudaBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, _: u32) void {
         const mlx_group_size: usize = mlx_ops.mlx_group_size;
-        const gpr = (k + mlx_group_size - 1) / mlx_group_size;
+        const gpr = @divCeil(k, mlx_group_size);
         const wpg: usize = mlx_group_size * bits / bits_per_u32_word;
         const w_bytes = n * gpr * wpg * @sizeOf(u32);
         const sb_bytes = n * gpr * @sizeOf(u16);
@@ -2010,7 +2010,7 @@ pub const CudaBackend = struct {
     /// MXFP4, 32/E8M0 for MLX community experts and DeepSeek-V4-Flash-0731).
     pub fn gemvMxfp4St(self: *CudaBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs_in: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
         const mxfp4_gs: usize = if (gs_in > 0) gs_in else mlx_ops.mxfp4_group_size;
-        const gpr = (k + mxfp4_gs - 1) / mxfp4_gs;
+        const gpr = @divCeil(k, mxfp4_gs);
         const wpg: usize = mxfp4_gs * 4 / 32; // nibbles per group / 8 per word
         const w_bytes = n * gpr * wpg * @sizeOf(u32);
 
@@ -2124,7 +2124,7 @@ pub const CudaBackend = struct {
     pub fn gemvGptq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const func = self.fn_gemv_gptq orelse @panic("CUDA gemvGptq: kernel not loaded");
         const words_per_row = k / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
@@ -2147,7 +2147,7 @@ pub const CudaBackend = struct {
     pub fn gemvAwq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const func = self.fn_gemv_awq orelse @panic("CUDA gemvAwq: kernel not loaded");
         const n_words = n / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(qweight), k * n_words * @sizeOf(u32));
@@ -2172,7 +2172,7 @@ pub const CudaBackend = struct {
     pub fn gemvHqq(self: *CudaBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const func = self.fn_gemv_hqq orelse @panic("CUDA gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
 
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_wq = self.getOrUpload(@ptrCast(w_q), n * bytes_per_row * @sizeOf(u8));
@@ -2558,7 +2558,7 @@ pub const CudaBackend = struct {
             @ptrCast(&hd_u),    @ptrCast(&rd_u),
             @ptrCast(&theta_v),
         };
-        const grid = @as(u32, @intCast((total + block_size - 1) / block_size));
+        const grid = @as(u32, @intCast(@divCeil(total, block_size)));
         self.launch(self.fn_rope_batched, grid, block_size, 0, &params);
     }
 
@@ -2935,7 +2935,7 @@ test "CUDA GEMV grid size calculations" {
 
     // Elementwise grid: ceil(n/block_size)
     const n: usize = 1000;
-    const grid = (n + block_size - 1) / block_size;
+    const grid = @divCeil(n, block_size);
     try testing.expectEqual(@as(usize, 4), grid); // ceil(1000/256) = 4
 }
 
@@ -3048,7 +3048,7 @@ test "CUDA lib_name is platform-appropriate" {
     const name = CudaBackend.lib_name;
     try std.testing.expect(name.len > 0);
     // Must contain "cuda" (case-insensitive check via known platform values)
-    const expected = switch (builtin.os.tag) {
+    const expected = switch (builtin.target.os.tag) {
         .linux => "libcuda.so.1",
         .windows => "nvcuda.dll",
         else => "libcuda.dylib",

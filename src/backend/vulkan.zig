@@ -491,11 +491,11 @@ const FnUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.c) void;
 fn formatVkCachePath(buf: []u8, xdg: ?[]const u8, home: ?[]const u8) ?[]u8 {
     if (xdg) |dir| {
         if (dir.len > 0)
-            return std.fmt.bufPrint(buf, "{s}/agave/vk_pipeline_cache.bin", .{dir}) catch null;
+            return std.mem.print(buf, "{s}/agave/vk_pipeline_cache.bin", .{dir}) catch null;
     }
     const h = home orelse return null;
     if (h.len == 0) return null;
-    return std.fmt.bufPrint(buf, "{s}/.cache/agave/vk_pipeline_cache.bin", .{h}) catch null;
+    return std.mem.print(buf, "{s}/.cache/agave/vk_pipeline_cache.bin", .{h}) catch null;
 }
 
 fn vkCachePath(buf: *[512]u8) ?[]u8 {
@@ -523,9 +523,9 @@ fn loadVkCacheFile(allocator: std.mem.Allocator) ?[]u8 {
     const path = vkCachePath(&path_buf) orelse return null;
     const P = std.posix;
     const fd = P.openat(P.AT.FDCWD, path, .{}, 0) catch return null;
-    defer _ = if (comptime builtin.os.tag == .linux) P.system.close(fd) else std.c.close(fd);
+    defer _ = if (comptime builtin.target.os.tag == .linux) P.system.close(fd) else std.c.close(fd);
     const file_size: usize = blk: {
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.target.os.tag == .linux) {
             var buf: std.os.linux.Statx = undefined;
             const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
             if (rc != 0) return null;
@@ -554,7 +554,7 @@ fn loadVkCacheFile(allocator: std.mem.Allocator) ?[]u8 {
 fn saveVkCacheFile(data: []const u8) void {
     var path_buf: [512]u8 = undefined;
     const path = vkCachePath(&path_buf) orelse return;
-    mkdirParents(std.fs.path.dirname(path) orelse return);
+    mkdirParents(std.Io.Dir.path.dirname(path) orelse return);
     // Atomic replace: a crash mid-write must not truncate a previously good cache.
     @import("../durable_file.zig").replace(path, data) catch |err| {
         std.log.warn("Vulkan pipeline cache save failed ({s}): {}", .{ path, err });
@@ -570,7 +570,7 @@ const FnCmdPushDescriptorSet = *const fn (VkCommandBuffer, c_int, VkPipelineLayo
 
 // ── Library name ────────────────────────────────────────────────
 
-const vk_lib_name = switch (builtin.os.tag) {
+const vk_lib_name = switch (builtin.target.os.tag) {
     .macos => "libvulkan.1.dylib",
     .linux => "libvulkan.so.1",
     .windows => "vulkan-1.dll",
@@ -665,7 +665,7 @@ const workgroup_size: u32 = 256;
 const max_workgroups_per_dim: u32 = 65535;
 /// KosmicKrisp SIGSEGVs in vkCreateComputePipelines when a disk pipeline
 /// cache from a prior run is replayed (seen after MXFP4 push-constant change).
-const persist_pipeline_cache = builtin.os.tag != .macos;
+const persist_pipeline_cache = builtin.target.os.tag != .macos;
 
 /// Maximum sequence length for the fused SDPA kernel (limited by shared memory).
 const sdpa_max_seq_len: usize = 4096;
@@ -1047,13 +1047,13 @@ pub const VulkanBackend = struct {
             var props: VkPhysicalDeviceProperties = undefined;
             getProps(self.phys_device, &props);
             self.api_version = props.apiVersion;
-            const name_len = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
+            const name_len = std.mem.findScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
             @memcpy(self.device_name[0..name_len], props.deviceName[0..name_len]);
             self.device_name_len = name_len;
             // Format "Vulkan X.Y" from VK_API_VERSION
             const vk_major = (props.apiVersion >> 22) & 0x7F;
             const vk_minor = (props.apiVersion >> 12) & 0x3FF;
-            _ = std.fmt.bufPrint(&self.vk_ver_str, "Vulkan {d}.{d}", .{ vk_major, vk_minor }) catch {
+            _ = std.mem.print(&self.vk_ver_str, "Vulkan {d}.{d}", .{ vk_major, vk_minor }) catch {
                 @memcpy(self.vk_ver_str[0..6], "Vulkan");
             };
         }
@@ -1827,7 +1827,7 @@ pub const VulkanBackend = struct {
     /// `max_workgroups_per_dim`. Shaders that index by workgroup must use
     /// `gl_WorkGroupID.y * 65535 + gl_WorkGroupID.x`.
     fn dispatchWorkgroups(self: *VulkanBackend, n_groups: u32) void {
-        const gy = (n_groups + max_workgroups_per_dim - 1) / max_workgroups_per_dim;
+        const gy = @divCeil(n_groups, max_workgroups_per_dim);
         const gx = @min(n_groups, max_workgroups_per_dim);
         self.vkCmdDispatch(self.cmd_buf, gx, gy, 1);
     }
@@ -2015,7 +2015,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, o_buf };
         const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_silu, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_silu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// GELU activation: output[i] = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
@@ -2027,7 +2027,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, o_buf };
         const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_gelu, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_gelu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// out[i] = a[i] + b[i]
@@ -2040,7 +2040,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
         const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_add, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_add, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// Transposed GEMV for Q8_0 3D weights: y[out_dim] = W^T @ x[in_dim].
@@ -2078,7 +2078,7 @@ pub const VulkanBackend = struct {
         const params = Params{ .n = @intCast(n), .scale = scale };
         const bufs = [_]VkBuf{ s_buf, d_buf };
         const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_add_scaled, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_add_scaled, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
@@ -2118,7 +2118,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
         const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// In-place softmax. Single-dispatch fused kernel with subgroup reduction.
@@ -2199,7 +2199,7 @@ pub const VulkanBackend = struct {
 
         const bufs = [_]VkBuf{ token_id_buf, table_buf, output_buf };
         const sizes = [_]usize{ token_id_sz, table_sz, output_sz };
-        const n_groups = (dim + workgroup_size - 1) / workgroup_size;
+        const n_groups = @divCeil(dim, workgroup_size);
 
         self.dispatch(self.pipe_embedding, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(n_groups));
         self.downloadF32(output_buf.mem, output, dim);
@@ -2245,7 +2245,7 @@ pub const VulkanBackend = struct {
 
         const bufs = [_]VkBuf{ input_buf, state_buf, conv_w_buf, output_buf, bias_vk };
         const sizes = [_]usize{ conv_ch_sz, state_sz, conv_w_sz, conv_ch_sz, if (conv_b != null) conv_ch_sz else @sizeOf(f32) };
-        const n_groups = (conv_ch + workgroup_size - 1) / workgroup_size;
+        const n_groups = @divCeil(conv_ch, workgroup_size);
 
         self.dispatch(self.pipe_conv1d, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(n_groups));
         // Download result (downloadF32 submits pending work first)
@@ -2356,7 +2356,7 @@ pub const VulkanBackend = struct {
     /// GPTQ INT4 GEMV on Vulkan GPU.
     pub fn gemvGptq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         const words_per_row = k / 8;
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = n * words_per_row * @sizeOf(u32);
         const s_sz = n * n_groups * @sizeOf(u16);
@@ -2381,7 +2381,7 @@ pub const VulkanBackend = struct {
 
     /// AWQ INT4 GEMV on Vulkan GPU.
     pub fn gemvAwq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = k * (n / 8) * @sizeOf(u32);
         const s_sz = n_groups * n * @sizeOf(u16);
@@ -2407,7 +2407,7 @@ pub const VulkanBackend = struct {
     /// HQQ INT4 GEMV on Vulkan GPU.
     /// w_q: packed uint8 nibbles [n * k/2], scale/zero: bf16 packed two-per-u32 [n * k/group_size].
     pub fn gemvHqq(self: *VulkanBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const n_groups = (k + group_size - 1) / group_size;
+        const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const wq_sz = n * (k / 2); // bytes: 2 nibbles per byte
         const sq_sz = n * n_groups * @sizeOf(u16); // bf16 scale array
@@ -2438,7 +2438,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ d_buf, g_buf };
         const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_sigmoid_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_sigmoid_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// Fused SiLU + multiply.
@@ -2450,7 +2450,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
         const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_silu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_silu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// SwiGLU with clamped gate/up values to [-10, 10] (prevents exp overflow in SiLU).
@@ -2470,7 +2470,7 @@ pub const VulkanBackend = struct {
         const params = [1]u32{@intCast(n)};
         const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
         const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_gelu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast((n + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_gelu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
     }
 
     /// In-place per-head rmsNorm.
@@ -2505,7 +2505,7 @@ pub const VulkanBackend = struct {
         const params = [2]u32{ @intCast(stride), @intCast(n_pairs) };
         const bufs = [_]VkBuf{ in_buf, a_buf, b_buf };
         const buf_sizes = [_]usize{ sz * 2, sz, sz };
-        self.dispatch(self.pipe_deinterleave, &bufs, &buf_sizes, @ptrCast(&params), 8, @intCast((total + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_deinterleave, &bufs, &buf_sizes, @ptrCast(&params), 8, @intCast(@divCeil(total, workgroup_size)));
     }
 
     /// Split concatenated Q+gate per-head data into separate arrays.
@@ -2518,7 +2518,7 @@ pub const VulkanBackend = struct {
         const params = [2]u32{ @intCast(head_dim), @intCast(n_heads) };
         const bufs = [_]VkBuf{ qg_buf, q_buf, g_buf };
         const buf_sizes = [_]usize{ sz * 2, sz, sz };
-        self.dispatch(self.pipe_split_qgate, &bufs, &buf_sizes, @ptrCast(&params), 8, @intCast((total + workgroup_size - 1) / workgroup_size));
+        self.dispatch(self.pipe_split_qgate, &bufs, &buf_sizes, @ptrCast(&params), 8, @intCast(@divCeil(total, workgroup_size)));
     }
 
     /// Batched GEMV, sequential dispatch on Vulkan.
@@ -3091,7 +3091,7 @@ test "Vulkan tuning constants are valid" {
     try testing.expect(emb_max_vocab_size > max_workgroups_per_dim);
     try testing.expectEqual(@as(u32, 16), mxfp4_push_bytes);
     try testing.expectEqual(@as(u32, 8), mxfp4_min_group_size);
-    try testing.expectEqual(builtin.os.tag != .macos, persist_pipeline_cache);
+    try testing.expectEqual(builtin.target.os.tag != .macos, persist_pipeline_cache);
 }
 
 test "Vulkan pipeline binding counts" {
@@ -3147,7 +3147,7 @@ test "vkCachePath prefers XDG_CACHE_HOME then HOME/.cache" {
 
 test "Vulkan n_pipelines and lib_name" {
     try std.testing.expectEqual(@as(u32, 49), VulkanBackend.n_pipelines);
-    const expected_lib = switch (builtin.os.tag) {
+    const expected_lib = switch (builtin.target.os.tag) {
         .macos => "libvulkan.1.dylib",
         .linux => "libvulkan.so.1",
         .windows => "vulkan-1.dll",

@@ -263,11 +263,11 @@ fn runParity(comptime tag: std.meta.Tag(Backend), comptime name: []const u8) !vo
 }
 
 test "Vulkan matches CPU on every decode-loop op" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try runParity(.vulkan, "Vulkan");
 }
 
 test "ROCm matches CPU on every decode-loop op" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     try runParity(.rocm, "ROCm");
 }

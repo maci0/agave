@@ -32,7 +32,7 @@ fn historyPush(history: []u32, len: *usize, token: u32) void {
         len.* += 1;
     } else {
         const keep = history.len / 2;
-        std.mem.copyForwards(u32, history[0..keep], history[history.len - keep ..]);
+        @memmove(history[0..keep], history[history.len - keep ..]);
         @memset(history[keep..], 0);
         len.* = keep;
         history[len.*] = token;
@@ -503,7 +503,7 @@ pub const LookaheadState = struct {
                 self.branch_len[i] = bl + 1;
             } else {
                 // Shift branch left, append new token
-                std.mem.copyForwards(u32, &self.branches[i], self.branches[i][1..max_window]);
+                @memmove(self.branches[i][0 .. max_window - 1], self.branches[i][1..max_window]);
                 self.branches[i][max_window - 1] = next_tokens[i];
             }
         }

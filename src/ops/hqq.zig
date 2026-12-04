@@ -39,7 +39,7 @@ pub fn hqqGemvRows(
     group_size: u32,
 ) void {
     const gs: usize = group_size;
-    const n_groups = (k_in + gs - 1) / gs;
+    const n_groups = @divCeil(k_in, gs);
     const half_k = (k_in + 1) / 2; // bytes per row
 
     const sparse_threshold: f32 = 0.005;

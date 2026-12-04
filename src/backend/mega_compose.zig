@@ -221,7 +221,7 @@ fn emitParamsStruct(buf: []u8, pos: *usize, desc: ModelDesc) void {
             while (i < desc_inner.n_layers) : (i += 1) {
                 if (i > 0) appendSlice(b, p, ",");
                 var num_buf: [16]u8 = undefined;
-                const s = std.fmt.bufPrint(&num_buf, "{d}", .{get(desc_inner, i)}) catch return;
+                const s = std.mem.print(&num_buf, "{d}", .{get(desc_inner, i)}) catch return;
                 appendSlice(b, p, s);
             }
             appendSlice(b, p, "};\n");
@@ -236,7 +236,7 @@ fn emitParamsStruct(buf: []u8, pos: *usize, desc: ModelDesc) void {
             while (i < desc_inner.n_layers) : (i += 1) {
                 if (i > 0) appendSlice(b, p, ",");
                 var num_buf: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&num_buf, "{d:.1}", .{get(desc_inner, i)}) catch return;
+                const s = std.mem.print(&num_buf, "{d:.1}", .{get(desc_inner, i)}) catch return;
                 appendSlice(b, p, s);
             }
             appendSlice(b, p, "};\n");
@@ -844,10 +844,10 @@ test "composeMSL uniform model does not emit per-layer arrays" {
     };
     const msl = composeMSL(&buf, desc);
     // Uniform model should use p.n_head, not per-layer arrays
-    try std.testing.expect(std.mem.indexOf(u8, msl, "struct MegaAutoParams") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "cur_n_head = p.n_head") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "cur_n_head = layer_n_head[li]") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "constant uint layer_n_head[]") == null);
+    try std.testing.expect(std.mem.find(u8, msl, "struct MegaAutoParams") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "cur_n_head = p.n_head") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "cur_n_head = layer_n_head[li]") == null);
+    try std.testing.expect(std.mem.find(u8, msl, "constant uint layer_n_head[]") == null);
 }
 
 test "composeMSL per-layer variation uses baked arrays" {
@@ -872,11 +872,11 @@ test "composeMSL per-layer variation uses baked arrays" {
 
     const msl = composeMSL(&buf, desc);
     // With per-layer variation, kernel should use layer arrays
-    try std.testing.expect(std.mem.indexOf(u8, msl, "struct MegaAutoParams") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "constant uint layer_n_head[]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "constant uint layer_head_dim[]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "cur_n_head = layer_n_head[li]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "cur_head_dim = layer_head_dim[li]") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "struct MegaAutoParams") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "constant uint layer_n_head[]") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "constant uint layer_head_dim[]") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "cur_n_head = layer_n_head[li]") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "cur_head_dim = layer_head_dim[li]") != null);
 }
 
 test "composeMSL Q5_K and Q6_K quant variants" {
@@ -900,8 +900,8 @@ test "composeMSL Q5_K and Q6_K quant variants" {
         .layer_types = ModelDesc.uniform(2, .attention),
     };
     const msl5 = composeMSL(&buf, desc5);
-    try std.testing.expect(std.mem.indexOf(u8, msl5, "mega_gemv_q5k") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl5, "mega_gemv_q4k") == null);
+    try std.testing.expect(std.mem.find(u8, msl5, "mega_gemv_q5k") != null);
+    try std.testing.expect(std.mem.find(u8, msl5, "mega_gemv_q4k") == null);
 
     // Q6_K
     const desc6 = ModelDesc{
@@ -921,7 +921,7 @@ test "composeMSL Q5_K and Q6_K quant variants" {
         .layer_types = ModelDesc.uniform(2, .attention),
     };
     const msl6 = composeMSL(&buf, desc6);
-    try std.testing.expect(std.mem.indexOf(u8, msl6, "mega_gemv_q6k") != null);
+    try std.testing.expect(std.mem.find(u8, msl6, "mega_gemv_q6k") != null);
 }
 
 test "composeMSL generates valid kernel for Gemma Q4_K" {
@@ -944,13 +944,13 @@ test "composeMSL generates valid kernel for Gemma Q4_K" {
     };
     const msl = composeMSL(&buf, desc);
     // Should contain the kernel entry point
-    try std.testing.expect(std.mem.indexOf(u8, msl, "kernel void megakernel_auto") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "kernel void megakernel_auto") != null);
     // Should contain GELU activation
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_gelu_mul") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_gelu_mul") != null);
     // Should contain Q4_K GEMV
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_gemv_q4k") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_gemv_q4k") != null);
     // Should contain SDPA
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_sdpa_inline") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_sdpa_inline") != null);
 }
 
 test "composeMSL generates Qwen SiLU with fused residual" {
@@ -974,10 +974,10 @@ test "composeMSL generates Qwen SiLU with fused residual" {
         .layer_types = ModelDesc.qwenHybrid(24, 4),
     };
     const msl = composeMSL(&buf, desc);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "kernel void megakernel_auto") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_silu_mul") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_add_rms_norm") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_gemv_q8") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "kernel void megakernel_auto") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_silu_mul") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_add_rms_norm") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_gemv_q8") != null);
 }
 
 test "fuzz: all mega_compose functions" {
@@ -1047,8 +1047,8 @@ test "composeMSL generates ReLU² FFN" {
         .layer_types = layer_types,
     };
     const msl = composeMSL(&buf, desc);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "kernel void megakernel_auto") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_relu_squared") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_gemv_q8") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "mega_rms_norm") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "kernel void megakernel_auto") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_relu_squared") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_gemv_q8") != null);
+    try std.testing.expect(std.mem.find(u8, msl, "mega_rms_norm") != null);
 }

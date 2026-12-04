@@ -268,7 +268,7 @@ test "a windowed cache holds the same window a full cache would" {
         const n = @min(batch, total - pos);
         const p = placeBatch(window, cap, base, pos, n);
         if (p.move_from) |from| {
-            std.mem.copyForwards(f32, windowed[0..p.keep], windowed[from..][0..p.keep]);
+            @memmove(windowed[0..p.keep], windowed[from..][0..p.keep]);
             base = p.base;
         }
         // Write the batch into both caches.

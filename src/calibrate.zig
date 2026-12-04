@@ -45,7 +45,7 @@ var mod_io: Io = undefined;
 
 fn eprint(comptime fmt: []const u8, args: anytype) void {
     var buf: [print_buf_size]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    const text = std.mem.print(&buf, fmt, args) catch return;
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 
@@ -490,10 +490,10 @@ const CalibrationResult = struct {
 ///               [n_layers * n_q_heads * n_bands] f32, concentration
 fn writeCalFile(result: *const CalibrationResult, path: []const u8) !void {
     const io = mod_io;
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Pid-qualified so a concurrent calibration of the same path cannot
     // truncate this tmp or rename its own bytes into the live file.
-    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{d}", .{ path, std.c.getpid() }) catch return error.NameTooLong;
+    const tmp_path = std.mem.print(&tmp_buf, "{s}.tmp.{d}", .{ path, std.c.getpid() }) catch return error.NameTooLong;
     const file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .read = true });
     var fd_open = true;
     errdefer {
@@ -552,7 +552,7 @@ pub fn calPathForModel(buf: []u8, model_path: []const u8) ?[]const u8 {
     const path = std.mem.trimEnd(u8, model_path, "/");
     if (path.len == 0) return null;
     const stem = if (std.mem.endsWith(u8, path, ".gguf")) path[0 .. path.len - 5] else path;
-    return std.fmt.bufPrint(buf, "{s}.cal", .{stem}) catch null;
+    return std.mem.print(buf, "{s}.cal", .{stem}) catch null;
 }
 
 /// Read calibration data from a .cal file and return TriCalibration structs
@@ -915,7 +915,7 @@ test "writeCalFile and readCalFile roundtrip" {
 
     // Write to a temp file with PID to avoid collisions in parallel runs
     var tmp_path_buf: [64]u8 = undefined;
-    const tmp_path = std.fmt.bufPrint(&tmp_path_buf, "test_cal_{d}.cal", .{std.c.getpid()}) catch unreachable;
+    const tmp_path = std.mem.print(&tmp_path_buf, "test_cal_{d}.cal", .{std.c.getpid()}) catch unreachable;
     writeCalFile(&result, tmp_path) catch |e| {
         std.debug.print("writeCalFile failed: {}\n", .{e});
         return error.TestFailed;
@@ -1023,7 +1023,7 @@ test "readCalFile rejects header with overflow-inducing dimensions" {
 
     // Write to temp file
     var tmp_path_buf: [64]u8 = undefined;
-    const tmp_path = std.fmt.bufPrint(&tmp_path_buf, "test_overflow_{d}.cal", .{std.c.getpid()}) catch unreachable;
+    const tmp_path = std.mem.print(&tmp_path_buf, "test_overflow_{d}.cal", .{std.c.getpid()}) catch unreachable;
     const file = try Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{ .read = true });
     try file.writePositionalAll(std.testing.io, &buf, 0);
     file.close(std.testing.io);

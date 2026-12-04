@@ -42,9 +42,9 @@ pub fn gptqGemvRows(
     group_size: u32,
 ) void {
     const gs: usize = group_size;
-    const n_groups = (k + gs - 1) / gs;
+    const n_groups = @divCeil(k, gs);
     const words_per_row = k / gptq_nibbles_per_u32;
-    const zeros_row_words = (n + gptq_nibbles_per_u32 - 1) / gptq_nibbles_per_u32;
+    const zeros_row_words = @divCeil(n, gptq_nibbles_per_u32);
 
     for (start_row..start_row + n_rows) |row| {
         var sum: f32 = 0.0;

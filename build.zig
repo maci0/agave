@@ -48,19 +48,24 @@ pub fn build(b: *std.Build) void {
 
     const link_metal = enable_metal and target.result.os.tag == .macos;
 
-    const pin_spawned_python = struct {
-        fn apply(cmd: *std.Build.Step.Run) void {
+    // A bare `python3` in addSystemCommand surfaces as an exec failure with no
+    // name in the message. A FindProgram step resolves it at make time, so a
+    // missing interpreter fails the step that wanted it with "program not
+    // found", and configure stays cacheable (`findProgram` poisons the
+    // configure cache, rerunning build.zig on every `zig build`).
+    const python3 = b.findProgramLazy(.{ .names = &.{"python3"} });
+    const pythonCmd = struct {
+        /// Run step with python3 as argv[0] and a pinned locale, timezone and hash seed.
+        fn create(owner: *std.Build, py: std.Build.LazyPath, name: []const u8) *std.Build.Step.Run {
+            const cmd = std.Build.Step.Run.create(owner, name);
+            cmd.addFileArg(py);
             cmd.setEnvironmentVariable("LC_ALL", "C");
             cmd.setEnvironmentVariable("TZ", "UTC");
             cmd.setEnvironmentVariable("PYTHONHASHSEED", "0");
             cmd.setEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+            return cmd;
         }
-    }.apply;
-
-    // A bare `python3` in addSystemCommand surfaces as an exec failure with no
-    // name in the message. Resolve it up front so a missing interpreter names
-    // itself and the step that wanted it.
-    const python3 = b.findProgram(.{ .names = &.{"python3"} });
+    }.create;
 
     // A Run step inherits the process working directory unless told otherwise,
     // so `zig build --build-file <path>/build.zig` from anywhere else ran
@@ -107,10 +112,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const ptx_step = b.step("ptx", "Compile CUDA kernels to PTX (nvptx64)");
-    if (python3 == null) {
-        ptx_step.dependOn(&b.addFail("python3 not found; zig build ptx runs src/backend/kernels/cuda/fix_kernel_alias.py").step);
-    }
-    if (python3) |py| {
+    {
         const kernel_files = [_][]const u8{
             // Core ops
             "all",             "silu",           "gelu",          "add",            "mul",
@@ -166,8 +168,7 @@ pub fn build(b: *std.Build) void {
             // Pass the fixup script via addFileArg so the build graph tracks it as an
             // input (rebuilds when the script changes) and avoids configure-time getPath
             // absolute host paths (same pattern as the ROCm fixup below).
-            const fixup = b.addSystemCommand(&.{py});
-            pin_spawned_python(fixup);
+            const fixup = pythonCmd(b, python3, b.fmt("fix_kernel_alias {s}", .{name}));
             fixup.addFileArg(b.path("src/backend/kernels/cuda/fix_kernel_alias.py"));
             fixup.addFileArg(ptx.getEmittedAsm());
             const fixed_ptx = fixup.captureStdOut(.{});
@@ -184,14 +185,9 @@ pub fn build(b: *std.Build) void {
     // zig-out/rocm/kernels.o, a relocatable ELF for manual linking, not the HSACO.
     const amdgcn_step = b.step("amdgcn", "Compile ROCm kernels to AMDGCN ISA");
     // The HSACO link needs lld (ROCm ships it at /opt/rocm/lib/llvm/bin/ld.lld).
-    const ld_lld = b.findProgram(.{ .names = &.{"ld.lld"} });
-    if (python3 == null) {
-        amdgcn_step.dependOn(&b.addFail("python3 not found; zig build amdgcn runs src/backend/kernels/rocm/fix_kd_isa.py").step);
-    }
-    if (ld_lld == null) {
-        amdgcn_step.dependOn(&b.addFail("ld.lld not found; add ROCm's llvm bin dir (/opt/rocm/lib/llvm/bin) to PATH").step);
-    }
-    if (python3 != null and ld_lld != null) {
+    // If it is not found, add ROCm's llvm bin dir to PATH.
+    const ld_lld = b.findProgramLazy(.{ .names = &.{"ld.lld"} });
+    {
         const obj = b.addObject(.{
             .name = "rocm_kernels",
             .root_module = b.createModule(.{
@@ -229,15 +225,16 @@ pub fn build(b: *std.Build) void {
         // Pass the fixup script via addFileArg so the build graph tracks it as an
         // input (rebuilds when the script changes) and avoids configure-time getPath
         // absolute host paths.
-        const fix_obj = b.addSystemCommand(&.{python3.?});
-        pin_spawned_python(fix_obj);
+        const fix_obj = pythonCmd(b, python3, "fix_kd_isa");
         fix_obj.addFileArg(b.path("src/backend/kernels/rocm/fix_kd_isa.py"));
         fix_obj.addFileArg(obj.getEmittedBin());
-        const fixed_obj = fix_obj.addOutputFileArg("kernels_fixed.o");
+        const fixed_obj = fix_obj.addOutputFileArg2("kernels_fixed.o", .{});
         fix_obj.step.dependOn(&obj.step);
 
-        const link = b.addSystemCommand(&.{ ld_lld.?, "-shared", "-o" });
-        const hsaco_out = link.addOutputFileArg("kernels.hsaco");
+        const link = std.Build.Step.Run.create(b, "link kernels.hsaco");
+        link.addFileArg(ld_lld);
+        link.addArgs(&.{ "-shared", "-o" });
+        const hsaco_out = link.addOutputFileArg2("kernels.hsaco", .{});
         link.addFileArg(fixed_obj);
         link.step.dependOn(&fix_obj.step);
 
@@ -624,58 +621,40 @@ pub fn build(b: *std.Build) void {
         fmt_check_step.dependOn(&fmt_check_cmd.step);
 
         const docs_check_step = b.step("docs-check", "Docs hygiene (scripts/check-docs.py + its SemVer guard tests)");
-        if (python3) |py| {
-            const docs_check_cmd = b.addSystemCommand(&.{ py, "scripts/check-docs.py" });
-            docs_check_cmd.setCwd(repo_cwd);
-            pin_spawned_python(docs_check_cmd);
-            docs_check_cmd.has_side_effects = true;
-            docs_check_step.dependOn(&docs_check_cmd.step);
-            // CI's docs-check job runs the guard's own tests; keeping them in
-            // `check` means a broken guard fails locally, not after a push.
-            const docs_check_test_cmd = b.addSystemCommand(&.{ py, "scripts/test_check_docs.py" });
-            docs_check_test_cmd.setCwd(repo_cwd);
-            pin_spawned_python(docs_check_test_cmd);
-            docs_check_test_cmd.has_side_effects = true;
-            docs_check_step.dependOn(&docs_check_test_cmd.step);
-        } else {
-            docs_check_step.dependOn(&b.addFail(
-                "python3 not found; zig build check needs Python 3.11+ for scripts/check-docs.py",
-            ).step);
-        }
+        const docs_check_cmd = pythonCmd(b, python3, "check-docs");
+        docs_check_cmd.addArg("scripts/check-docs.py");
+        docs_check_cmd.setCwd(repo_cwd);
+        docs_check_cmd.has_side_effects = true;
+        docs_check_step.dependOn(&docs_check_cmd.step);
+        // CI's docs-check job runs the guard's own tests; keeping them in
+        // `check` means a broken guard fails locally, not after a push.
+        const docs_check_test_cmd = pythonCmd(b, python3, "test_check_docs");
+        docs_check_test_cmd.addArg("scripts/test_check_docs.py");
+        docs_check_test_cmd.setCwd(repo_cwd);
+        docs_check_test_cmd.has_side_effects = true;
+        docs_check_step.dependOn(&docs_check_test_cmd.step);
 
         // Decode throughput and greedy determinism against committed
         // baselines. Not in `check` or `ci`: it needs model files and the
         // machine that recorded the baselines, so it stays a deliberate run.
         const gate_step = b.step("gate", "Decode throughput and determinism vs benchmarks/baselines.json (needs models; see benchmarks/README.md)");
-        if (python3) |py| {
-            const gate_cmd = b.addSystemCommand(&.{ py, "scripts/perf-gate.py" });
-            gate_cmd.setCwd(repo_cwd);
-            pin_spawned_python(gate_cmd);
-            gate_cmd.has_side_effects = true;
-            gate_cmd.addPassthruArgs();
-            gate_step.dependOn(&gate_cmd.step);
-        } else {
-            gate_step.dependOn(&b.addFail(
-                "python3 not found; zig build gate needs Python 3.11+ for scripts/perf-gate.py",
-            ).step);
-        }
+        const gate_cmd = pythonCmd(b, python3, "perf-gate");
+        gate_cmd.addArg("scripts/perf-gate.py");
+        gate_cmd.setCwd(repo_cwd);
+        gate_cmd.has_side_effects = true;
+        gate_cmd.addPassthruArgs();
+        gate_step.dependOn(&gate_cmd.step);
 
         // The committed web bundles are minified, so the notices of the Preact
         // and Radix code inside them exist nowhere in the release. The
         // GPL-3.0-or-later grant requires them to travel with it, and a notices
         // file nobody re-checks goes stale on the first dependency bump.
         const third_party_step = b.step("check-third-party", "THIRD_PARTY_NOTICES.md covers every package bundled into the committed web artifacts (CI fmt-check job)");
-        if (python3) |py| {
-            const third_party_cmd = b.addSystemCommand(&.{ py, "scripts/check-third-party-notices.py" });
-            third_party_cmd.setCwd(repo_cwd);
-            pin_spawned_python(third_party_cmd);
-            third_party_cmd.has_side_effects = true;
-            third_party_step.dependOn(&third_party_cmd.step);
-        } else {
-            third_party_step.dependOn(&b.addFail(
-                "python3 not found; zig build check-third-party needs Python 3.11+ for scripts/check-third-party-notices.py",
-            ).step);
-        }
+        const third_party_cmd = pythonCmd(b, python3, "check-third-party-notices");
+        third_party_cmd.addArg("scripts/check-third-party-notices.py");
+        third_party_cmd.setCwd(repo_cwd);
+        third_party_cmd.has_side_effects = true;
+        third_party_step.dependOn(&third_party_cmd.step);
 
         const lint_web_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-web.sh" });
         lint_web_cmd.setCwd(repo_cwd);
@@ -876,6 +855,10 @@ fn linkPlatform(
 /// Returns null when every filter matched, and otherwise prints why and aborts
 /// the configure before any test artifact is compiled.
 fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) ?void {
+    // The scan reads src/ and tests/ recursively at configure time, which
+    // dependOnDirectoryContents cannot express (it is not recursive); without
+    // this, a cached configuration would skip the check after a test rename.
+    b.graph.poisonCache();
     const io = b.graph.io;
     const arena = b.graph.arena;
     const max_source_bytes: std.Io.Limit = .limited(16 << 20);
@@ -895,7 +878,7 @@ fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) ?void {
             while (lines.next()) |line| {
                 const name = testDeclName(line) orelse continue;
                 for (filters, 0..) |filter, i| {
-                    if (!matched[i] and std.mem.indexOf(u8, name, filter) != null) matched[i] = true;
+                    if (!matched[i] and std.mem.find(u8, name, filter) != null) matched[i] = true;
                 }
             }
         }
@@ -920,6 +903,6 @@ fn testDeclName(line: []const u8) ?[]const u8 {
     const prefix = "test \"";
     if (!std.mem.startsWith(u8, line, prefix)) return null;
     const rest = line[prefix.len..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    const end = std.mem.findScalar(u8, rest, '"') orelse return null;
     return rest[0..end];
 }

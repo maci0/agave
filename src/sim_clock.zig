@@ -23,7 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const is_freestanding = builtin.os.tag == .freestanding;
+const is_freestanding = builtin.target.os.tag == .freestanding;
 
 /// Sentinel: no override installed (milliNow falls through to the wall clock).
 const no_override: i64 = std.math.minInt(i64);

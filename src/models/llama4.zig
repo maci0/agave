@@ -232,7 +232,7 @@ pub const Llama4Model = struct {
             self.tiered_block_allocator = ta;
         } else {
             const paged_block_size: u16 = 256;
-            const blocks_per_layer = (max_sl + paged_block_size - 1) / paged_block_size;
+            const blocks_per_layer = @divCeil(max_sl, paged_block_size);
             const num_blocks = nl * blocks_per_layer;
             self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim, num_blocks, paged_block_size);
             errdefer self.paged_cache.deinit();

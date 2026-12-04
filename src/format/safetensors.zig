@@ -168,7 +168,7 @@ pub const SafeTensorsDir = struct {
         defer shard_name_to_idx.deinit();
 
         {
-            const index_path = try std.fs.path.join(allocator, &.{ dir_path, "model.safetensors.index.json" });
+            const index_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "model.safetensors.index.json" });
             defer allocator.free(index_path);
 
             var index_valid = false;
@@ -186,7 +186,7 @@ pub const SafeTensorsDir = struct {
                 };
                 // Verify the first shard actually exists on disk.
                 if (shard_name_list.items.len > 0) {
-                    const check_path = try std.fs.path.join(allocator, &.{ dir_path, shard_name_list.items[0] });
+                    const check_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, shard_name_list.items[0] });
                     defer allocator.free(check_path);
                     const check_z = try allocator.dupeSentinel(u8, check_path, 0);
                     defer allocator.free(check_z);
@@ -226,7 +226,7 @@ pub const SafeTensorsDir = struct {
         }
 
         for (shard_name_list.items, 0..) |shard_name, si| {
-            const shard_path = try std.fs.path.join(allocator, &.{ dir_path, shard_name });
+            const shard_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, shard_name });
             defer allocator.free(shard_path);
 
             std.log.debug("[st] opening shard {d}: '{s}'", .{ si, shard_path });
@@ -277,7 +277,7 @@ pub const SafeTensorsDir = struct {
 
         // --- 3. Parse config.json -------------------------------------------
         {
-            const cfg_path = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
+            const cfg_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "config.json" });
             defer allocator.free(cfg_path);
 
             if (readFile(allocator, cfg_path)) |cfg_json| {
@@ -293,7 +293,7 @@ pub const SafeTensorsDir = struct {
         var vocab: ?[][]u8 = null;
         var merges: ?[][]u8 = null;
         {
-            const tok_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
+            const tok_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, "tokenizer.json" });
             defer allocator.free(tok_path);
 
             if (readFile(allocator, tok_path)) |tok_json| {
@@ -834,21 +834,21 @@ fn ggufToHfName(name: []const u8, buf: *[name_buf_size]u8, prefix: []const u8) ?
     for (gguf_hf_toplevel_map) |entry| {
         if (std.mem.startsWith(u8, name, entry[0])) {
             const attr = name[entry[0].len..];
-            return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ prefix, entry[1], attr }) catch null;
+            return std.mem.print(buf, "{s}{s}{s}", .{ prefix, entry[1], attr }) catch null;
         }
     }
 
     // Layer tensors: "blk.{i}.{component}.{attr}"
     if (std.mem.startsWith(u8, name, "blk.")) {
         const rest = name["blk.".len..];
-        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const dot1 = std.mem.findScalar(u8, rest, '.') orelse return null;
         const layer_str = rest[0..dot1];
         const suffix = rest[dot1 + 1 ..]; // e.g. "attn_q.weight"
-        const dot2 = std.mem.indexOfScalar(u8, suffix, '.') orelse {
+        const dot2 = std.mem.findScalar(u8, suffix, '.') orelse {
             // No attribute suffix (e.g., "ssm_a" → "linear_attn.A_log")
             for (gguf_hf_layer_map) |mapping| {
                 if (std.mem.eql(u8, suffix, mapping[0])) {
-                    return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}", .{ prefix, layer_str, mapping[1] }) catch null;
+                    return std.mem.print(buf, "{s}layers.{s}.{s}", .{ prefix, layer_str, mapping[1] }) catch null;
                 }
             }
             return null;
@@ -858,12 +858,12 @@ fn ggufToHfName(name: []const u8, buf: *[name_buf_size]u8, prefix: []const u8) ?
 
         // Special case: ssm_dt.bias → linear_attn.dt_bias (HF uses underscore, not dot)
         if (std.mem.eql(u8, component, "ssm_dt") and std.mem.eql(u8, attr, "bias")) {
-            return std.fmt.bufPrint(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ prefix, layer_str }) catch null;
+            return std.mem.print(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ prefix, layer_str }) catch null;
         }
 
         for (gguf_hf_layer_map) |mapping| {
             if (std.mem.eql(u8, component, mapping[0])) {
-                return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}.{s}", .{ prefix, layer_str, mapping[1], attr }) catch null;
+                return std.mem.print(buf, "{s}layers.{s}.{s}.{s}", .{ prefix, layer_str, mapping[1], attr }) catch null;
             }
         }
     }
@@ -888,7 +888,7 @@ const GgufHfNameIter = struct {
                 self.map_idx += 1;
                 if (std.mem.startsWith(u8, self.name, entry[0])) {
                     const attr = self.name[entry[0].len..];
-                    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ self.prefix, entry[1], attr }) catch null;
+                    return std.mem.print(buf, "{s}{s}{s}", .{ self.prefix, entry[1], attr }) catch null;
                 }
             }
             return null;
@@ -897,16 +897,16 @@ const GgufHfNameIter = struct {
         // Layer tensors: iterate all matching entries in gguf_hf_layer_map.
         if (!std.mem.startsWith(u8, self.name, "blk.")) return null;
         const rest = self.name["blk.".len..];
-        const dot1 = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const dot1 = std.mem.findScalar(u8, rest, '.') orelse return null;
         const layer_str = rest[0..dot1];
         const suffix = rest[dot1 + 1 ..];
-        const dot2 = std.mem.indexOfScalar(u8, suffix, '.') orelse {
+        const dot2 = std.mem.findScalar(u8, suffix, '.') orelse {
             // No attribute suffix (e.g., "ssm_a")
             while (self.map_idx < gguf_hf_layer_map.len) {
                 const mapping = gguf_hf_layer_map[self.map_idx];
                 self.map_idx += 1;
                 if (std.mem.eql(u8, suffix, mapping[0])) {
-                    return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}", .{ self.prefix, layer_str, mapping[1] }) catch null;
+                    return std.mem.print(buf, "{s}layers.{s}.{s}", .{ self.prefix, layer_str, mapping[1] }) catch null;
                 }
             }
             return null;
@@ -917,14 +917,14 @@ const GgufHfNameIter = struct {
         // Special case: ssm_dt.bias
         if (self.map_idx == 0 and std.mem.eql(u8, component, "ssm_dt") and std.mem.eql(u8, attr, "bias")) {
             self.map_idx = gguf_hf_layer_map.len; // Exhaust after this
-            return std.fmt.bufPrint(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ self.prefix, layer_str }) catch null;
+            return std.mem.print(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ self.prefix, layer_str }) catch null;
         }
 
         while (self.map_idx < gguf_hf_layer_map.len) {
             const mapping = gguf_hf_layer_map[self.map_idx];
             self.map_idx += 1;
             if (std.mem.eql(u8, component, mapping[0])) {
-                return std.fmt.bufPrint(buf, "{s}layers.{s}.{s}.{s}", .{ self.prefix, layer_str, mapping[1], attr }) catch null;
+                return std.mem.print(buf, "{s}layers.{s}.{s}.{s}", .{ self.prefix, layer_str, mapping[1], attr }) catch null;
             }
         }
         return null;
@@ -1011,7 +1011,7 @@ fn qwen38VisionAliasAt(name: []const u8, idx: usize, buf: *[name_buf_size]u8) ?[
         const parsed = parseDecimalPrefix(rest) orelse return null;
         if (parsed.rest.len == 0 or parsed.rest[0] != '.') return null;
         const suffix = parsed.rest[1..];
-        const dot = std.mem.indexOfScalar(u8, suffix, '.') orelse return null;
+        const dot = std.mem.findScalar(u8, suffix, '.') orelse return null;
         const component = suffix[0..dot];
         const attr = suffix[dot + 1 ..];
         var match_i: usize = 0;
@@ -1019,7 +1019,7 @@ fn qwen38VisionAliasAt(name: []const u8, idx: usize, buf: *[name_buf_size]u8) ?[
             if (!std.mem.eql(u8, component, m[0])) continue;
             for (qwen38_vision_prefixes) |pfx| {
                 if (match_i == idx) {
-                    return std.fmt.bufPrint(buf, "{s}blocks.{d}.{s}.{s}", .{ pfx, parsed.val, m[1], attr }) catch null;
+                    return std.mem.print(buf, "{s}blocks.{d}.{s}.{s}", .{ pfx, parsed.val, m[1], attr }) catch null;
                 }
                 match_i += 1;
             }
@@ -1033,7 +1033,7 @@ fn qwen38VisionAliasAt(name: []const u8, idx: usize, buf: *[name_buf_size]u8) ?[
         const attr = name[m[0].len..];
         for (qwen38_vision_prefixes) |pfx| {
             if (match_i == idx) {
-                return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ pfx, m[1], attr }) catch null;
+                return std.mem.print(buf, "{s}{s}{s}", .{ pfx, m[1], attr }) catch null;
             }
             match_i += 1;
         }
@@ -1055,14 +1055,14 @@ fn qwen38MtpAliasAt(name: []const u8, n_layers: u32, idx: usize, buf: *[name_buf
         const nextn_rest = suffix["nextn.".len..];
         for (qwen38_mtp_nextn_map) |m| {
             if (std.mem.eql(u8, nextn_rest, m[0])) {
-                const copied = std.fmt.bufPrint(buf, "{s}", .{m[1]}) catch return null;
+                const copied = std.mem.print(buf, "{s}", .{m[1]}) catch return null;
                 return copied;
             }
         }
         return null;
     }
 
-    const dot = std.mem.indexOfScalar(u8, suffix, '.');
+    const dot = std.mem.findScalar(u8, suffix, '.');
     const component = if (dot) |d| suffix[0..d] else suffix;
     const attr = if (dot) |d| suffix[d + 1 ..] else "";
     var match_i: usize = 0;
@@ -1070,9 +1070,9 @@ fn qwen38MtpAliasAt(name: []const u8, n_layers: u32, idx: usize, buf: *[name_buf
         if (!std.mem.eql(u8, component, m[0])) continue;
         if (match_i == idx) {
             if (attr.len == 0) {
-                return std.fmt.bufPrint(buf, "mtp.layers.{d}.{s}", .{ depth, m[1] }) catch null;
+                return std.mem.print(buf, "mtp.layers.{d}.{s}", .{ depth, m[1] }) catch null;
             }
-            return std.fmt.bufPrint(buf, "mtp.layers.{d}.{s}.{s}", .{ depth, m[1], attr }) catch null;
+            return std.mem.print(buf, "mtp.layers.{d}.{s}.{s}", .{ depth, m[1], attr }) catch null;
         }
         match_i += 1;
     }
@@ -1134,7 +1134,7 @@ fn ggufKeyToHf(key: []const u8) ?[]const u8 {
     // Try all possible dot positions to handle arch names with dots (e.g. "qwen3_5_moe_text").
     {
         var pos: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, key, pos, '.')) |dot| {
+        while (std.mem.findScalarPos(u8, key, pos, '.')) |dot| {
             const suffix = key[dot + 1 ..];
             for (gguf_hf_meta_map) |mapping| {
                 if (std.mem.eql(u8, suffix, mapping[0])) return mapping[1];
@@ -1176,7 +1176,7 @@ fn lookupMetaAllTranslations(config_meta: *const std.StringHashMap(MetaValue), k
     // Try aliases: extract GGUF suffix at each dot position
     {
         var pos2: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, key, pos2, '.')) |dot| {
+        while (std.mem.findScalarPos(u8, key, pos2, '.')) |dot| {
             const suffix = key[dot + 1 ..];
             for (gguf_hf_meta_aliases) |alias| {
                 if (std.mem.eql(u8, suffix, alias[0])) {
@@ -1259,15 +1259,15 @@ fn fuseNvfp4Experts(
     const prefix = for (hf_prefixes) |pfx| {
         var probe_buf: [fusion_name_buf_size]u8 = undefined;
         // MoE: experts.0.gate_proj.weight_packed
-        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.mlp.experts.0.gate_proj.weight_packed", .{pfx}) catch null) |name| {
+        if (std.mem.print(&probe_buf, "{s}layers.0.mlp.experts.0.gate_proj.weight_packed", .{pfx}) catch null) |name| {
             if (tensors.contains(name)) break pfx;
         }
         // Dense: gate_proj.weight_packed (no expert index)
-        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.mlp.gate_proj.weight_packed", .{pfx}) catch null) |name| {
+        if (std.mem.print(&probe_buf, "{s}layers.0.mlp.gate_proj.weight_packed", .{pfx}) catch null) |name| {
             if (tensors.contains(name)) break pfx;
         }
         // Dense attention: self_attn.q_proj.weight_packed
-        if (std.fmt.bufPrint(&probe_buf, "{s}layers.0.self_attn.q_proj.weight_packed", .{pfx}) catch null) |name| {
+        if (std.mem.print(&probe_buf, "{s}layers.0.self_attn.q_proj.weight_packed", .{pfx}) catch null) |name| {
             if (tensors.contains(name)) break pfx;
         }
     } else return;
@@ -1350,10 +1350,10 @@ fn fuseSingleNvfp4Tensor(
     var name_buf: [fusion_name_buf_size]u8 = undefined;
     var s_buf: [fusion_name_buf_size]u8 = undefined;
 
-    const w_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.{s}.weight_packed", .{ prefix, layer, hf_name }) catch return;
+    const w_name = std.mem.print(&name_buf, "{s}layers.{d}.{s}.weight_packed", .{ prefix, layer, hf_name }) catch return;
     const w_entry = tensors.get(w_name) orelse return;
 
-    const s_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.{s}.weight_scale", .{ prefix, layer, hf_name }) catch return;
+    const s_name = std.mem.print(&s_buf, "{s}layers.{d}.{s}.weight_scale", .{ prefix, layer, hf_name }) catch return;
     const s_entry = tensors.get(s_name) orelse return;
 
     const w_rows = if (w_entry.n_dims >= 1) w_entry.dims[0] else return;
@@ -1363,7 +1363,7 @@ fn fuseSingleNvfp4Tensor(
 
     // Create GGUF weight entry: blk.{l}.{component}.weight
     var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_w = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_component }) catch return;
+    const gguf_w = std.mem.print(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_component }) catch return;
     const owned_w = try dupeString(allocator, owned, gguf_w);
     try fused.put(owned_w, TensorEntry{
         .shard_idx = w_entry.shard_idx,
@@ -1376,7 +1376,7 @@ fn fuseSingleNvfp4Tensor(
 
     // Create GGUF scale entry: blk.{l}.{component}.scales
     var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_s = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_component }) catch return;
+    const gguf_s = std.mem.print(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_component }) catch return;
     const owned_s = try dupeString(allocator, owned, gguf_s);
     try fused.put(owned_s, TensorEntry{
         .shard_idx = s_entry.shard_idx,
@@ -1389,19 +1389,19 @@ fn fuseSingleNvfp4Tensor(
 
     // Create GGUF global_scale entry: blk.{l}.{component}.global_scale
     var gs_buf2: [fusion_name_buf_size]u8 = undefined;
-    const gs_name = std.fmt.bufPrint(&gs_buf2, "{s}layers.{d}.{s}.weight_global_scale", .{ prefix, layer, hf_name }) catch return;
+    const gs_name = std.mem.print(&gs_buf2, "{s}layers.{d}.{s}.weight_global_scale", .{ prefix, layer, hf_name }) catch return;
     if (tensors.get(gs_name)) |gs_entry| {
         var gguf_gs_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_gs = std.fmt.bufPrint(&gguf_gs_buf2, "blk.{d}.{s}.global_scale", .{ layer, gguf_component }) catch return;
+        const gguf_gs = std.mem.print(&gguf_gs_buf2, "blk.{d}.{s}.global_scale", .{ layer, gguf_component }) catch return;
         const owned_gs = try dupeString(allocator, owned, gguf_gs);
         try fused.put(owned_gs, gs_entry);
     }
     // Create GGUF input_scale entry: blk.{l}.{component}.input_scale
     var is_buf: [fusion_name_buf_size]u8 = undefined;
-    const is_name = std.fmt.bufPrint(&is_buf, "{s}layers.{d}.{s}.input_global_scale", .{ prefix, layer, hf_name }) catch return;
+    const is_name = std.mem.print(&is_buf, "{s}layers.{d}.{s}.input_global_scale", .{ prefix, layer, hf_name }) catch return;
     if (tensors.get(is_name)) |is_entry| {
         var gguf_is_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_is = std.fmt.bufPrint(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, gguf_component }) catch return;
+        const gguf_is = std.mem.print(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, gguf_component }) catch return;
         const owned_is = try dupeString(allocator, owned, gguf_is);
         try fused.put(owned_is, is_entry);
     }
@@ -1428,12 +1428,12 @@ fn fuseOneProjection(
     var name_buf: [fusion_name_buf_size]u8 = undefined;
 
     // Look up expert 0 weight_packed tensor.
-    const e0_weight_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_packed", .{ prefix, layer, hf_proj }) catch return;
+    const e0_weight_name = std.mem.print(&name_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_packed", .{ prefix, layer, hf_proj }) catch return;
     const e0_w = tensors.get(e0_weight_name) orelse return;
 
     // Look up expert 0 weight_scale tensor.
     var s_buf: [fusion_name_buf_size]u8 = undefined;
-    const e0_scale_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_scale", .{ prefix, layer, hf_proj }) catch return;
+    const e0_scale_name = std.mem.print(&s_buf, "{s}layers.{d}.mlp.experts.0.{s}.weight_scale", .{ prefix, layer, hf_proj }) catch return;
     const e0_s = tensors.get(e0_scale_name) orelse return;
 
     // Compute per-expert byte sizes (checked to prevent overflow from crafted shapes).
@@ -1452,7 +1452,7 @@ fn fuseOneProjection(
     var en_buf: [fusion_name_buf_size]u8 = undefined;
     var sn_buf: [fusion_name_buf_size]u8 = undefined;
     for (1..n_experts) |ei| {
-        const ei_w_name = std.fmt.bufPrint(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch {
+        const ei_w_name = std.mem.print(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch {
             contiguous = false;
             break;
         };
@@ -1472,7 +1472,7 @@ fn fuseOneProjection(
             break;
         }
         // Also verify scales are contiguous.
-        const ei_s_name = std.fmt.bufPrint(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch {
+        const ei_s_name = std.mem.print(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch {
             contiguous = false;
             break;
         };
@@ -1530,7 +1530,7 @@ fn fuseOneProjection(
             const ei_s_dst_end = std.math.add(usize, ei_s_off, s_bytes) catch continue;
             if (ei_w_dst_end > total_w or ei_s_dst_end > total_s) continue;
             // Copy weight_packed
-            const ei_w_name2 = std.fmt.bufPrint(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch continue;
+            const ei_w_name2 = std.mem.print(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch continue;
             const ei_w2 = tensors.get(ei_w_name2) orelse continue;
             if (ei_w2.shard_idx >= shard_data.len) continue;
             const w_shard = shard_data[ei_w2.shard_idx];
@@ -1542,7 +1542,7 @@ fn fuseOneProjection(
                 }
             }
             // Copy weight_scale
-            const ei_s_name2 = std.fmt.bufPrint(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch continue;
+            const ei_s_name2 = std.mem.print(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch continue;
             const ei_s2 = tensors.get(ei_s_name2) orelse continue;
             if (ei_s2.shard_idx >= shard_data.len) continue;
             const s_shard = shard_data[ei_s2.shard_idx];
@@ -1557,7 +1557,7 @@ fn fuseOneProjection(
 
         // Create synthetic GGUF entries pointing to repacked buffers
         var gguf_w_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_w_name2 = std.fmt.bufPrint(&gguf_w_buf2, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
+        const gguf_w_name2 = std.mem.print(&gguf_w_buf2, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
         const owned_w_name2 = try dupeString(allocator, owned, gguf_w_name2);
         // Store as a special shard_idx that signals "use repacked data"
         // We add a new shard entry with the repacked buffer
@@ -1581,7 +1581,7 @@ fn fuseOneProjection(
         });
 
         var gguf_s_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_s_name2 = std.fmt.bufPrint(&gguf_s_buf2, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
+        const gguf_s_name2 = std.mem.print(&gguf_s_buf2, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
         const owned_s_name2 = try dupeString(allocator, owned, gguf_s_name2);
         try fused.put(owned_s_name2, TensorEntry{
             .shard_idx = max_shard_count,
@@ -1601,7 +1601,7 @@ fn fuseOneProjection(
             };
             var gs_buf3: [fusion_name_buf_size]u8 = undefined;
             for (0..n_experts) |gi| {
-                const gi_gs = std.fmt.bufPrint(&gs_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                const gi_gs = std.mem.print(&gs_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
                     gs_array2[gi] = 1.0;
                     continue;
                 };
@@ -1619,7 +1619,7 @@ fn fuseOneProjection(
             }
             var gguf_gs3: [fusion_name_buf_size]u8 = undefined;
             const bn = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
-            const gsn = std.fmt.bufPrint(&gguf_gs3, "blk.{d}.{s}.global_scale", .{ layer, bn }) catch return;
+            const gsn = std.mem.print(&gguf_gs3, "blk.{d}.{s}.global_scale", .{ layer, bn }) catch return;
             const owned_gsn = try dupeString(allocator, owned, gsn);
             const gs_end = std.math.add(usize, @intFromPtr(gs_array2.ptr), std.math.mul(usize, n_experts, @sizeOf(f32)) catch return) catch return;
             try fused.put(owned_gsn, TensorEntry{ .shard_idx = max_shard_count, .data_start = @intFromPtr(gs_array2.ptr), .data_end = gs_end, .dtype = .f32, .n_dims = 1, .dims = .{ n_experts, 0, 0, 0 } });
@@ -1632,7 +1632,7 @@ fn fuseOneProjection(
             };
             var is_buf3: [fusion_name_buf_size]u8 = undefined;
             for (0..n_experts) |gi| {
-                const gi_is = std.fmt.bufPrint(&is_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+                const gi_is = std.mem.print(&is_buf3, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
                     is_array[gi] = 1.0;
                     continue;
                 };
@@ -1649,7 +1649,7 @@ fn fuseOneProjection(
                 is_array[gi] = 1.0;
             }
             var gguf_is3: [fusion_name_buf_size]u8 = undefined;
-            const isn = std.fmt.bufPrint(&gguf_is3, "blk.{d}.{s}.input_scale", .{ layer, bn }) catch return;
+            const isn = std.mem.print(&gguf_is3, "blk.{d}.{s}.input_scale", .{ layer, bn }) catch return;
             const owned_isn = try dupeString(allocator, owned, isn);
             const is_end = std.math.add(usize, @intFromPtr(is_array.ptr), std.math.mul(usize, n_experts, @sizeOf(f32)) catch return) catch return;
             try fused.put(owned_isn, TensorEntry{ .shard_idx = max_shard_count, .data_start = @intFromPtr(is_array.ptr), .data_end = is_end, .dtype = .f32, .n_dims = 1, .dims = .{ n_experts, 0, 0, 0 } });
@@ -1660,7 +1660,7 @@ fn fuseOneProjection(
     // Create synthetic GGUF-named weight entry: blk.{l}.ffn_{proj}_exps.weight
     // dtype = .nvfp4, dims = [out, in/2, n_experts] (expertWeightStride uses dims[0]*dims[1])
     var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_w_name = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
+    const gguf_w_name = std.mem.print(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
     const owned_w_name = try dupeString(allocator, owned, gguf_w_name);
     try fused.put(owned_w_name, TensorEntry{
         .shard_idx = e0_w.shard_idx,
@@ -1674,7 +1674,7 @@ fn fuseOneProjection(
     // Create synthetic GGUF-named scale entry: blk.{l}.ffn_{proj}_exps.scales
     // dtype = .fp8_e4m3, dims = [out, in/16, n_experts]
     var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_s_name = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
+    const gguf_s_name = std.mem.print(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
     const owned_s_name = try dupeString(allocator, owned, gguf_s_name);
     try fused.put(owned_s_name, TensorEntry{
         .shard_idx = e0_s.shard_idx,
@@ -1694,7 +1694,7 @@ fn fuseOneProjection(
         };
         var gs_name_buf2: [fusion_name_buf_size]u8 = undefined;
         for (0..n_experts) |gi| {
-            const gi_gs_name = std.fmt.bufPrint(&gs_name_buf2, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+            const gi_gs_name = std.mem.print(&gs_name_buf2, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
                 gs_array[gi] = 1.0;
                 continue;
             };
@@ -1722,7 +1722,7 @@ fn fuseOneProjection(
         };
         var is_buf_c: [fusion_name_buf_size]u8 = undefined;
         for (0..n_experts) |gi| {
-            const gi_is = std.fmt.bufPrint(&is_buf_c, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
+            const gi_is = std.mem.print(&is_buf_c, "{s}layers.{d}.mlp.experts.{d}.{s}.input_global_scale", .{ prefix, layer, gi, hf_proj }) catch {
                 is_array[gi] = 1.0;
                 continue;
             };
@@ -1744,7 +1744,7 @@ fn fuseOneProjection(
 
         var gguf_gs_buf: [fusion_name_buf_size]u8 = undefined;
         const base_name = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
-        const gguf_gs_name = std.fmt.bufPrint(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base_name }) catch return;
+        const gguf_gs_name = std.mem.print(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base_name }) catch return;
         const owned_gs_name = try dupeString(allocator, owned, gguf_gs_name);
         const gs_c_end = std.math.add(usize, @intFromPtr(gs_array.ptr), std.math.mul(usize, n_experts, @sizeOf(f32)) catch return) catch return;
         try fused.put(owned_gs_name, TensorEntry{
@@ -1757,7 +1757,7 @@ fn fuseOneProjection(
         });
 
         var gguf_is_buf: [fusion_name_buf_size]u8 = undefined;
-        const isn = std.fmt.bufPrint(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, base_name }) catch return;
+        const isn = std.mem.print(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, base_name }) catch return;
         const owned_isn = try dupeString(allocator, owned, isn);
         const is_c_end = std.math.add(usize, @intFromPtr(is_array.ptr), std.math.mul(usize, n_experts, @sizeOf(f32)) catch return) catch return;
         try fused.put(owned_isn, TensorEntry{
@@ -1794,17 +1794,17 @@ fn fuseSharedExpertProjection(
     // Try both "shared_expert" (singular, compressed-tensors) and "shared_experts" (plural, HF default)
     const shared_prefixes = [_][]const u8{ "shared_expert", "shared_experts" };
     for (shared_prefixes) |sp| {
-        const w_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_packed", .{ prefix, layer, sp, hf_proj }) catch continue;
+        const w_name = std.mem.print(&name_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_packed", .{ prefix, layer, sp, hf_proj }) catch continue;
         const w_entry = tensors.get(w_name) orelse continue;
 
         var s_buf: [fusion_name_buf_size]u8 = undefined;
-        const s_name = std.fmt.bufPrint(&s_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
+        const s_name = std.mem.print(&s_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
         const s_entry = tensors.get(s_name) orelse continue;
 
         // Create GGUF-named weight entry: blk.{l}.ffn_{proj}_shexp.weight
         // For shared expert (single tensor), use 2D dims [out, in/2] with nvfp4 dtype.
         var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_w = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch continue;
+        const gguf_w = std.mem.print(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch continue;
         const owned_w = try dupeString(allocator, owned, gguf_w);
         try fused.put(owned_w, TensorEntry{
             .shard_idx = w_entry.shard_idx,
@@ -1817,7 +1817,7 @@ fn fuseSharedExpertProjection(
 
         // Create GGUF-named scale entry: blk.{l}.ffn_{proj}_shexp.scales
         var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_s = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch continue;
+        const gguf_s = std.mem.print(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch continue;
         const owned_s = try dupeString(allocator, owned, gguf_s);
         try fused.put(owned_s, TensorEntry{
             .shard_idx = s_entry.shard_idx,
@@ -1830,11 +1830,11 @@ fn fuseSharedExpertProjection(
 
         // Global scale for shared expert
         var gs_buf: [fusion_name_buf_size]u8 = undefined;
-        const gs_name = std.fmt.bufPrint(&gs_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_global_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
+        const gs_name = std.mem.print(&gs_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_global_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
         if (tensors.get(gs_name)) |gs_entry| {
             var gguf_gs_buf: [fusion_name_buf_size]u8 = undefined;
             const base = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
-            const gguf_gs = std.fmt.bufPrint(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base }) catch continue;
+            const gguf_gs = std.mem.print(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base }) catch continue;
             const owned_gs = try dupeString(allocator, owned, gguf_gs);
             try fused.put(owned_gs, gs_entry);
         }
@@ -1876,7 +1876,7 @@ fn fuseDs4Flash0731(
     // Probe: official DS4 Flash layout has ffn.experts.0.w1.weight.
     {
         var probe_buf: [fusion_name_buf_size]u8 = undefined;
-        const probe = std.fmt.bufPrint(&probe_buf, "layers.0.ffn.experts.0.w1.weight", .{}) catch return;
+        const probe = std.mem.print(&probe_buf, "layers.0.ffn.experts.0.w1.weight", .{}) catch return;
         if (!tensors.contains(probe)) return;
     }
     if (config_meta.get("model_type")) |mt| {
@@ -1952,7 +1952,7 @@ fn fuseDs4Flash0731(
         };
         for (shared) |pj| {
             var hf_buf: [fusion_name_buf_size]u8 = undefined;
-            const hf_name = std.fmt.bufPrint(&hf_buf, "layers.{d}.ffn.shared_experts.{s}.weight", .{ li, pj.hf }) catch continue;
+            const hf_name = std.mem.print(&hf_buf, "layers.{d}.ffn.shared_experts.{s}.weight", .{ li, pj.hf }) catch continue;
             fuseDs4Fp8ToBf16(allocator, tensors, fused, repacked_u8_list, shard_data, @intCast(li), hf_name, "blk.{d}.{s}.weight", pj.gguf, owned) catch |err| {
                 std.log.warn("DS4 Flash fusion: layer {d} shared {s} failed: {}", .{ li, pj.hf, err });
             };
@@ -1972,7 +1972,7 @@ fn fuseDs4Flash0731(
         };
         for (attn) |a| {
             var hf_buf: [fusion_name_buf_size]u8 = undefined;
-            const hf_name = std.fmt.bufPrint(&hf_buf, "layers.{d}.{s}", .{ li, a.hf }) catch continue;
+            const hf_name = std.mem.print(&hf_buf, "layers.{d}.{s}", .{ li, a.hf }) catch continue;
             fuseDs4Fp8ToBf16(allocator, tensors, fused, repacked_u8_list, shard_data, @intCast(li), hf_name, "blk.{d}.{s}", a.gguf, owned) catch |err| {
                 std.log.warn("DS4 Flash fusion: layer {d} attn {s} failed: {}", .{ li, a.hf, err });
             };
@@ -2005,7 +2005,7 @@ fn fuseDs4RoutedExperts(
     owned: *std.ArrayList([]u8),
 ) !void {
     var name_buf: [fusion_name_buf_size]u8 = undefined;
-    const e0_name = std.fmt.bufPrint(&name_buf, "layers.{d}.ffn.experts.0.{s}.weight", .{ layer, hf_proj }) catch return;
+    const e0_name = std.mem.print(&name_buf, "layers.{d}.ffn.experts.0.{s}.weight", .{ layer, hf_proj }) catch return;
     const e0 = tensors.get(e0_name) orelse return;
 
     // Sanity-check the packed weight shape (validate against expert 0).
@@ -2033,7 +2033,7 @@ fn fuseDs4RoutedExperts(
 
     var s_buf: [fusion_name_buf_size]u8 = undefined;
     for (0..n_experts) |ei| {
-        const e_name = std.fmt.bufPrint(&name_buf, "layers.{d}.ffn.experts.{d}.{s}.weight", .{ layer, ei, hf_proj }) catch continue;
+        const e_name = std.mem.print(&name_buf, "layers.{d}.ffn.experts.{d}.{s}.weight", .{ layer, ei, hf_proj }) catch continue;
         const e = tensors.get(e_name) orelse continue;
         if (e.shard_idx >= shard_data.len) continue;
         const sh = shard_data[e.shard_idx];
@@ -2043,7 +2043,7 @@ fn fuseDs4RoutedExperts(
         if (src_end > sh.data.len) continue;
         w_ptrs[ei] = @intFromPtr(sh.data.ptr + src_start);
 
-        const es_name = std.fmt.bufPrint(&s_buf, "layers.{d}.ffn.experts.{d}.{s}.scale", .{ layer, ei, hf_proj }) catch continue;
+        const es_name = std.mem.print(&s_buf, "layers.{d}.ffn.experts.{d}.{s}.scale", .{ layer, ei, hf_proj }) catch continue;
         const es = tensors.get(es_name) orelse continue;
         if (es.shard_idx >= shard_data.len) continue;
         const ssh = shard_data[es.shard_idx];
@@ -2055,7 +2055,7 @@ fn fuseDs4RoutedExperts(
 
     // Create the fused entries (pointer tables).
     var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_w = std.fmt.bufPrint(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_name }) catch return;
+    const gguf_w = std.mem.print(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_name }) catch return;
     const owned_w = try dupeString(allocator, owned, gguf_w);
     try fused.put(owned_w, TensorEntry{
         .shard_idx = max_shard_count,
@@ -2067,7 +2067,7 @@ fn fuseDs4RoutedExperts(
     });
 
     var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_s = std.fmt.bufPrint(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_name }) catch return;
+    const gguf_s = std.mem.print(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_name }) catch return;
     const owned_s = try dupeString(allocator, owned, gguf_s);
     try fused.put(owned_s, TensorEntry{
         .shard_idx = max_shard_count,
@@ -2114,9 +2114,9 @@ fn fuseDs4Fp8ToBf16(
     // as "<name>.scale" (the .weight suffix is dropped, not appended).
     var s_buf: [fusion_name_buf_size]u8 = undefined;
     const s_name = if (std.mem.endsWith(u8, hf_name, ".weight"))
-        (std.fmt.bufPrint(&s_buf, "{s}.scale", .{hf_name[0 .. hf_name.len - ".weight".len]}) catch return)
+        (std.mem.print(&s_buf, "{s}.scale", .{hf_name[0 .. hf_name.len - ".weight".len]}) catch return)
     else
-        (std.fmt.bufPrint(&s_buf, "{s}.scale", .{hf_name}) catch return);
+        (std.mem.print(&s_buf, "{s}.scale", .{hf_name}) catch return);
     const s = tensors.get(s_name) orelse return;
     if (s.shard_idx >= shard_data.len) return;
     const ssh = shard_data[s.shard_idx];
@@ -2157,7 +2157,7 @@ fn fuseDs4Fp8ToBf16(
     }
 
     var gguf_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_name = std.fmt.bufPrint(&gguf_buf, gguf_pattern, .{ layer, gguf_proj }) catch return;
+    const gguf_name = std.mem.print(&gguf_buf, gguf_pattern, .{ layer, gguf_proj }) catch return;
     const owned_name = try dupeString(allocator, owned, gguf_name);
     try fused.put(owned_name, TensorEntry{
         .shard_idx = max_shard_count,
@@ -2216,10 +2216,10 @@ fn f32ToBf16(f: f32) u16 {
 /// and has no null bytes.
 fn isSafeShardName(name: []const u8) bool {
     if (name.len == 0) return false;
-    if (std.mem.indexOf(u8, name, "..") != null) return false;
-    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
-    if (std.mem.indexOfScalar(u8, name, '\\') != null) return false;
-    if (std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    if (std.mem.find(u8, name, "..") != null) return false;
+    if (std.mem.findScalar(u8, name, '/') != null) return false;
+    if (std.mem.findScalar(u8, name, '\\') != null) return false;
+    if (std.mem.findScalar(u8, name, 0) != null) return false;
     return true;
 }
 
@@ -2324,7 +2324,7 @@ fn dupeString(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) 
 /// Duplicate a JSON string value, unescaping \\, \", \n, \t, \r, \b, \f, \/, and \uXXXX.
 fn dupeUnescaped(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
     // Fast path: no backslashes means no escapes
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) {
+    if (std.mem.findScalar(u8, s, '\\') == null) {
         return dupeString(allocator, owned, s);
     }
     var buf = std.ArrayList(u8).empty;
@@ -2855,7 +2855,7 @@ fn parseDflashConfigObject(
         i = skipWs(json, i);
         if (i >= json.len) break;
 
-        const dflash_key = try std.fmt.allocPrint(allocator, "dflash.{s}", .{key_res.val});
+        const dflash_key = try allocator.print("dflash.{s}", .{key_res.val});
         defer allocator.free(dflash_key);
         const owned_key = try dupeString(allocator, owned, dflash_key);
 
@@ -2886,12 +2886,12 @@ fn parseDflashConfigObject(
                 for (vals.items, 0..) |v, vi| {
                     if (vi > 0) try joined.append(allocator, ',');
                     var num_buf: [24]u8 = undefined;
-                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{v}) catch continue;
+                    const s = std.mem.print(&num_buf, "{d}", .{v}) catch continue;
                     try joined.appendSlice(allocator, s);
                 }
                 const owned_val = try dupeString(allocator, owned, joined.items);
                 try meta.put(owned_key, .{ .string = owned_val });
-                const len_key = try std.fmt.allocPrint(allocator, "dflash.{s}_len", .{key_res.val});
+                const len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
                 defer allocator.free(len_key);
                 const owned_len_key = try dupeString(allocator, owned, len_key);
                 try meta.put(owned_len_key, .{ .uint = vals.items.len });
@@ -3223,7 +3223,7 @@ fn parseMerges(
             i = skipWs(json, i);
             if (i < json.len and json[i] == ']') i += 1;
             // Join "a" + " " + "b"
-            const joined = try std.fmt.allocPrint(allocator, "{s} {s}", .{ first.val, second.val });
+            const joined = try allocator.print("{s} {s}", .{ first.val, second.val });
             try owned.append(allocator, joined);
             try list.append(allocator, joined);
         } else {
@@ -4028,14 +4028,14 @@ test "gguf_hf_layer_map and hf_gguf_layer_map bidirectional consistency" {
     };
     for (round_trips) |rt| {
         // GGUF→HF: blk.0.{gguf}.weight → model.layers.0.{hf}.weight
-        const gguf_name_str = std.fmt.bufPrint(&buf, "blk.0.{s}.weight", .{rt.gguf}) catch unreachable;
+        const gguf_name_str = std.mem.print(&buf, "blk.0.{s}.weight", .{rt.gguf}) catch unreachable;
         var name_buf2: [name_buf_size]u8 = undefined;
         const hf_result = ggufToHfName(gguf_name_str, &name_buf2, "model.") orelse {
             std.debug.print("GGUF→HF failed for: {s}\n", .{rt.gguf});
             return error.MissingMapping;
         };
         var expected_buf: [name_buf_size]u8 = undefined;
-        const expected = std.fmt.bufPrint(&expected_buf, "model.layers.0.{s}.weight", .{rt.hf}) catch unreachable;
+        const expected = std.mem.print(&expected_buf, "model.layers.0.{s}.weight", .{rt.hf}) catch unreachable;
         try std.testing.expectEqualStrings(expected, hf_result);
     }
 }
@@ -4411,9 +4411,9 @@ test "fuzz: all safetensors functions" {
             // isSafeShardName: path traversal / null-byte rejection
             const safe = isSafeShardName(blob[0..blob_len]);
             if (safe) {
-                try std.testing.expect(std.mem.indexOf(u8, blob[0..blob_len], "..") == null);
-                try std.testing.expect(std.mem.indexOfScalar(u8, blob[0..blob_len], '/') == null);
-                try std.testing.expect(std.mem.indexOfScalar(u8, blob[0..blob_len], 0) == null);
+                try std.testing.expect(std.mem.find(u8, blob[0..blob_len], "..") == null);
+                try std.testing.expect(std.mem.findScalar(u8, blob[0..blob_len], '/') == null);
+                try std.testing.expect(std.mem.findScalar(u8, blob[0..blob_len], 0) == null);
             }
 
             // skipValue / parseString / parseDType on truncated + nested inputs
@@ -4442,7 +4442,7 @@ test "fuzz: all safetensors functions" {
                 }
                 const dtypes = [_][]const u8{ "F32", "F16", "BF16", "U32", "F8_E4M3", "U8", "I32", "NOPE" };
                 const dt = dtypes[smith.indexWithHash(dtypes.len, 13)];
-                const written = std.fmt.bufPrint(&hdr_json,
+                const written = std.mem.print(&hdr_json,
                     \\{{"__metadata__":{{"x":"y"}},"{s}":{{"dtype":"{s}","shape":[{d},{d}],"data_offsets":[{d},{d}]}}}}
                 , .{
                     name_san[0..nlen],
@@ -4505,7 +4505,7 @@ test "fuzz: all safetensors functions" {
                 var idx_json: [400]u8 = undefined;
                 const paths = [_][]const u8{ "model-00001.safetensors", "../escape.safetensors", "a/b.safetensors", "ok.safetensors" };
                 const shard = paths[smith.indexWithHash(paths.len, 19)];
-                const written = std.fmt.bufPrint(&idx_json,
+                const written = std.mem.print(&idx_json,
                     \\{{"metadata":{{}},"weight_map":{{"w.weight":"{s}","w2.weight":"{s}"}}}}
                 , .{ shard, paths[smith.indexWithHash(paths.len, 20)] }) catch null;
                 if (written) |js| {
@@ -4538,7 +4538,7 @@ test "fuzz: all safetensors functions" {
             // config.json (nested rope_parameters / text_config)
             {
                 var cfg: [400]u8 = undefined;
-                const written = std.fmt.bufPrint(&cfg,
+                const written = std.mem.print(&cfg,
                     \\{{"hidden_size":{d},"text_config":{{"num_layers":{d},"rope_parameters":{{"factor":{d}}}}},"eos_token_id":[{d},{d}],"flag":true}}
                 , .{
                     smith.valueWithHash(u16, 21),
@@ -4570,7 +4570,7 @@ test "fuzz: all safetensors functions" {
             // tokenizer.json (vocab + merges + added_tokens)
             {
                 var tok: [400]u8 = undefined;
-                const written = std.fmt.bufPrint(&tok,
+                const written = std.mem.print(&tok,
                     \\{{"model":{{"vocab":{{"a":{d},"b":{d}}},"merges":["a b","b c"]}},"added_tokens":[{{"id":{d},"content":"<pad>"}}]}}
                 , .{
                     smith.valueWithHash(u8, 26) % 32,

@@ -348,7 +348,7 @@ test "fuzz: mtp safetensors header, no trap and no out-of-image tensor" {
             const end = start + smith.indexWithHash(24, 5);
 
             var header_buf: [192]u8 = undefined;
-            const header = std.fmt.bufPrint(&header_buf, "{{\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ name, dtype, d0, d1, start, end }) catch return;
+            const header = std.mem.print(&header_buf, "{{\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ name, dtype, d0, d1, start, end }) catch return;
             const img = try imageFor(allocator, header, "0123456789abcdef0123456789abcdef");
             defer allocator.free(img);
 

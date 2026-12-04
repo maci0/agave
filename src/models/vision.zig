@@ -1364,7 +1364,7 @@ pub const VisionEncoder = struct {
     /// Look up a block-scoped tensor by block index and suffix.
     fn blockTensor(self: *VisionEncoder, bi: u32, suffix: []const u8) ?TensorInfo {
         var buf: [name_buf_size]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, "v.blk.{d}.{s}", .{ bi, suffix }) catch return null;
+        const name = std.mem.print(&buf, "v.blk.{d}.{s}", .{ bi, suffix }) catch return null;
         return self.fmt.getTensor(name);
     }
 
@@ -1412,11 +1412,11 @@ pub const VisionEncoder = struct {
         if (!self.fmt.is_safetensors) return false;
         if (self.fmt.qwen35MlxNormsShifted()) return false;
         if (std.mem.endsWith(u8, t.name, ".bias")) return false;
-        const is_norm = std.mem.indexOf(u8, t.name, "norm") != null or
-            std.mem.indexOf(u8, t.name, "ln1") != null or
-            std.mem.indexOf(u8, t.name, "ln2") != null or
-            std.mem.indexOf(u8, t.name, "post_ln") != null or
-            std.mem.indexOf(u8, t.name, "ln_q") != null;
+        const is_norm = std.mem.find(u8, t.name, "norm") != null or
+            std.mem.find(u8, t.name, "ln1") != null or
+            std.mem.find(u8, t.name, "ln2") != null or
+            std.mem.find(u8, t.name, "post_ln") != null or
+            std.mem.find(u8, t.name, "ln_q") != null;
         if (!is_norm) return false;
         if (std.mem.endsWith(u8, t.name, ".weight")) {
             var bias_buf: [name_buf_size]u8 = undefined;

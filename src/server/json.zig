@@ -13,7 +13,7 @@ const extract_field_buf_size: usize = 256;
 
 /// Build a quoted JSON key needle (`"field"`) into the provided buffer.
 fn quoteFieldKey(buf: *[extract_field_buf_size]u8, field: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "\"{s}\"", .{field}) catch null;
+    return std.mem.print(buf, "\"{s}\"", .{field}) catch null;
 }
 
 const max_api_messages: usize = 128;
@@ -122,7 +122,7 @@ pub const SamplingParams = struct {
     /// for escape-free sequences).
     fn setStopSeq(self: *SamplingParams, idx: usize, raw: []const u8) void {
         self.stop[idx] = raw;
-        if (std.mem.indexOfScalar(u8, raw, '\\') == null) return;
+        if (std.mem.findScalar(u8, raw, '\\') == null) return;
         if (raw.len > stop_seq_max_len) return;
         const decoded = jsonUnescapeInto(&self.stop_storage[idx], raw) orelse return;
         self.stop[idx] = decoded;
@@ -228,7 +228,7 @@ pub fn extractFloatField(json: []const u8, field: []const u8) ?f32 {
 /// has no Inf/NaN; callers must not emit `{d}` of a computed float into JSON.
 pub fn formatFiniteF32(buf: []u8, v: f32) []const u8 {
     if (!std.math.isFinite(v)) return "null";
-    return std.fmt.bufPrint(buf, "{d:.6}", .{v}) catch "null";
+    return std.mem.print(buf, "{d:.6}", .{v}) catch "null";
 }
 
 /// Scan past a JSON string value starting at `start` (just after the opening `"`).
@@ -261,7 +261,7 @@ fn skipToJsonValue(json: []const u8, pos: usize) ?usize {
 /// Returns the index of the first non-whitespace character after the colon, or null.
 fn findFieldValuePos(json_buf: []const u8, needle: []const u8, search_start: *usize) ?usize {
     while (search_start.* < json_buf.len) {
-        const rel = std.mem.indexOf(u8, json_buf[search_start.*..], needle) orelse return null;
+        const rel = std.mem.find(u8, json_buf[search_start.*..], needle) orelse return null;
         const after = search_start.* + rel + needle.len;
         search_start.* = after;
         var i = after;
@@ -287,7 +287,7 @@ pub fn extractField(json: []const u8, field: []const u8) ?[]const u8 {
     // (no colon follows), so we advance past false matches.
     var search_start: usize = 0;
     while (search_start < json.len) {
-        const rel = std.mem.indexOf(u8, json[search_start..], needle) orelse return null;
+        const rel = std.mem.find(u8, json[search_start..], needle) orelse return null;
         const after = search_start + rel + needle.len;
         const start = skipToJsonValue(json, after) orelse {
             search_start = after;
@@ -451,7 +451,7 @@ pub fn extractLastMessage(json: []const u8) ?[]const u8 {
     var pos: usize = 0;
     const content_key = "\"content\"";
     while (pos < json.len) {
-        const idx = std.mem.indexOf(u8, json[pos..], content_key) orelse break;
+        const idx = std.mem.find(u8, json[pos..], content_key) orelse break;
         const abs = pos + idx + content_key.len;
         if (skipToJsonValue(json, abs)) |start| {
             const end = findJsonStringEnd(json, start);
@@ -562,8 +562,8 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
             }
         } else {
             var sbuf: [64]u8 = undefined;
-            const needle = std.fmt.bufPrint(&sbuf, "\"{s}\"", .{stop_field}) catch continue;
-            if (std.mem.indexOf(u8, body, needle)) |idx| {
+            const needle = std.mem.print(&sbuf, "\"{s}\"", .{stop_field}) catch continue;
+            if (std.mem.find(u8, body, needle)) |idx| {
                 var si = idx + needle.len;
                 while (si < body.len and (body[si] == ' ' or body[si] == ':')) : (si += 1) {}
                 if (si < body.len and body[si] == '[') {
@@ -596,15 +596,15 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
         var i: usize = 0;
         while (i < lb_str.len and result.logit_bias_count < max_logit_bias) {
             // Find quoted key (token ID)
-            if (std.mem.indexOfScalarPos(u8, lb_str, i, '"')) |q1| {
-                if (std.mem.indexOfScalarPos(u8, lb_str, q1 + 1, '"')) |q2| {
+            if (std.mem.findScalarPos(u8, lb_str, i, '"')) |q1| {
+                if (std.mem.findScalarPos(u8, lb_str, q1 + 1, '"')) |q2| {
                     const key = lb_str[q1 + 1 .. q2];
                     const tid = std.fmt.parseInt(u32, key, 10) catch {
                         i = q2 + 1;
                         continue;
                     };
                     // Find colon then value
-                    if (std.mem.indexOfScalarPos(u8, lb_str, q2 + 1, ':')) |colon| {
+                    if (std.mem.findScalarPos(u8, lb_str, q2 + 1, ':')) |colon| {
                         var vi = colon + 1;
                         while (vi < lb_str.len and lb_str[vi] == ' ') vi += 1;
                         // Find end of number
@@ -858,7 +858,7 @@ fn findObjectStart(json: []const u8, pos: *usize) ?usize {
 /// Message content slices point into the original JSON body, valid for the request lifetime.
 pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessages {
     const msgs_key = "\"messages\"";
-    const msgs_pos = std.mem.indexOf(u8, json, msgs_key) orelse return null;
+    const msgs_pos = std.mem.find(u8, json, msgs_key) orelse return null;
     var i = msgs_pos + msgs_key.len;
 
     // Skip to array start
@@ -980,7 +980,7 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
 pub fn extractFormField(body: []const u8, field: []const u8) ?[]const u8 {
     var parts = std.mem.splitScalar(u8, body, '&');
     while (parts.next()) |part| {
-        const eq = std.mem.indexOf(u8, part, "=") orelse continue;
+        const eq = std.mem.find(u8, part, "=") orelse continue;
         if (std.mem.eql(u8, part[0..eq], field)) return part[eq + 1 ..];
     }
     return null;
@@ -1055,12 +1055,12 @@ pub fn extractFormImage(body: []const u8) ?[]const u8 {
     const field_val = extractFormField(body, "image") orelse return null;
     // URL-encoded form values encode ',' as '%2C', so check both variants.
     const marker = "base64,";
-    if (std.mem.indexOf(u8, field_val, marker)) |idx| {
+    if (std.mem.find(u8, field_val, marker)) |idx| {
         return field_val[idx + marker.len ..];
     }
     // Try URL-encoded comma
     const encoded_marker = "base64%2C";
-    if (std.mem.indexOf(u8, field_val, encoded_marker)) |idx| {
+    if (std.mem.find(u8, field_val, encoded_marker)) |idx| {
         return field_val[idx + encoded_marker.len ..];
     }
     return null;
@@ -1074,20 +1074,20 @@ pub fn extractFormImage(body: []const u8) ?[]const u8 {
 pub fn extractJsonImage(body: []const u8) ?[]const u8 {
     // OpenAI format: data URI with base64
     const marker = "data:image/";
-    if (std.mem.indexOf(u8, body, marker)) |idx| {
+    if (std.mem.find(u8, body, marker)) |idx| {
         const after = body[idx + marker.len ..];
         const b64_marker = ";base64,";
-        if (std.mem.indexOf(u8, after, b64_marker)) |b64_idx| {
+        if (std.mem.find(u8, after, b64_marker)) |b64_idx| {
             const start = idx + marker.len + b64_idx + b64_marker.len;
             const remaining = body[start..];
-            const end = std.mem.indexOfScalar(u8, remaining, '"') orelse return null;
+            const end = std.mem.findScalar(u8, remaining, '"') orelse return null;
             if (end > 0) return body[start .. start + end];
         }
     }
     // Anthropic format: {"type": "base64", ..., "data": "..."}
-    if (std.mem.indexOf(u8, body, "\"base64\"")) |_| {
+    if (std.mem.find(u8, body, "\"base64\"")) |_| {
         if (extractField(body, "data")) |data| {
-            if (data.len > 100 and std.mem.indexOf(u8, data[0..10], "image") == null) {
+            if (data.len > 100 and std.mem.find(u8, data[0..10], "image") == null) {
                 return data;
             }
         }
@@ -1111,7 +1111,7 @@ fn jsonHasTypeValue(body: []const u8, want: []const u8) bool {
     const needle = quoteFieldKey(&buf, "type") orelse return false;
     var search_start: usize = 0;
     while (search_start < body.len) {
-        const rel = std.mem.indexOf(u8, body[search_start..], needle) orelse return false;
+        const rel = std.mem.find(u8, body[search_start..], needle) orelse return false;
         const after = search_start + rel + needle.len;
         const start = skipToJsonValue(body, after) orelse {
             search_start = after;
@@ -1181,12 +1181,12 @@ pub fn urlDecode(allocator: Allocator, input: []const u8) ![]u8 {
     i = 0;
     while (i < result.items.len) {
         const seq_len = std.unicode.utf8ByteSequenceLength(result.items[i]) catch {
-            result.replaceRange(allocator, i, 1, utf8_replacement) catch break;
+            try result.replaceRange(allocator, i, 1, utf8_replacement);
             i += utf8_replacement.len;
             continue;
         };
-        if (i + seq_len > result.items.len or std.unicode.utf8Decode(result.items[i..][0..seq_len]) == error.InvalidUtf8) {
-            result.replaceRange(allocator, i, 1, utf8_replacement) catch break;
+        if (i + seq_len > result.items.len or !std.unicode.utf8ValidateSlice(result.items[i..][0..seq_len])) {
+            try result.replaceRange(allocator, i, 1, utf8_replacement);
             i += utf8_replacement.len;
             continue;
         }
@@ -1250,7 +1250,7 @@ fn jsonEscapeStep(src: []const u8, i: usize) struct { out: []const u8, n: usize 
         return .{ .out = utf8_replacement, .n = 1 };
     if (i + seq_len > src.len)
         return .{ .out = utf8_replacement, .n = 1 };
-    _ = std.unicode.utf8Decode(src[i..][0..seq_len]) catch
+    if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len]))
         return .{ .out = utf8_replacement, .n = 1 };
     return .{ .out = src[i .. i + seq_len], .n = seq_len };
 }
@@ -1486,7 +1486,7 @@ pub fn jsonUnescapeInto(dst: []u8, src: []const u8) ?[]const u8 {
 /// Returns the input unchanged (via @constCast) when no escapes are present.
 /// Caller must check ptr equality to determine if the result was allocated.
 pub fn jsonUnescape(allocator: Allocator, input: []const u8) ![]u8 {
-    if (std.mem.indexOf(u8, input, "\\") == null) return @constCast(input);
+    if (std.mem.find(u8, input, "\\") == null) return @constCast(input);
 
     // Decoded output is never longer than input, so input.len always fits.
     const buf = try allocator.alloc(u8, input.len);
@@ -1917,7 +1917,7 @@ test "parseSampling json_schema" {
     var s = SamplingParams{};
     parseSampling(&s, "{\"json_schema\": \"{\\\"type\\\": \\\"string\\\"}\"}");
     try std.testing.expect(s.json_schema != null);
-    try std.testing.expect(std.mem.indexOf(u8, s.json_schema.?, "string") != null);
+    try std.testing.expect(std.mem.find(u8, s.json_schema.?, "string") != null);
 }
 
 test "parseSampling response_format object json_object" {
@@ -1997,7 +1997,7 @@ test "parseTools basic" {
     const tool = tp.tools[0].?;
     try std.testing.expectEqualStrings("get_weather", tool.name);
     try std.testing.expectEqualStrings("Get weather", tool.description);
-    try std.testing.expect(std.mem.indexOf(u8, tool.parameters_json, "object") != null);
+    try std.testing.expect(std.mem.find(u8, tool.parameters_json, "object") != null);
 }
 
 test "parseTools no tools" {
@@ -2018,7 +2018,7 @@ test "parseToolsAnthropic flat format" {
     try std.testing.expectEqualStrings("any", tp.tool_choice);
     try std.testing.expectEqualStrings("get_weather", tp.tools[0].?.name);
     try std.testing.expectEqualStrings("Get weather", tp.tools[0].?.description);
-    try std.testing.expect(std.mem.indexOf(u8, tp.tools[0].?.parameters_json, "properties") != null);
+    try std.testing.expect(std.mem.find(u8, tp.tools[0].?.parameters_json, "properties") != null);
     try std.testing.expectEqualStrings("search", tp.tools[1].?.name);
 }
 
@@ -2030,7 +2030,7 @@ test "parseToolsAnthropic reads the Responses API parameters spelling" {
     try std.testing.expectEqual(@as(u32, 1), tp.tool_count);
     try std.testing.expectEqualStrings("get_weather", tp.tools[0].?.name);
     try std.testing.expectEqualStrings("Get weather", tp.tools[0].?.description);
-    try std.testing.expect(std.mem.indexOf(u8, tp.tools[0].?.parameters_json, "properties") != null);
+    try std.testing.expect(std.mem.find(u8, tp.tools[0].?.parameters_json, "properties") != null);
 }
 
 test "parseToolsAnthropic absent or malformed" {
@@ -2058,15 +2058,15 @@ test "fuzz: parseToolsAnthropic" {
             var i: u32 = 0;
             while (i < tp.tool_count) : (i += 1) {
                 const t = tp.tools[i] orelse return error.TestUnexpectedResult;
-                try std.testing.expect(std.mem.indexOf(u8, body, t.name) != null);
+                try std.testing.expect(std.mem.find(u8, body, t.name) != null);
                 if (t.description.len > 0)
-                    try std.testing.expect(std.mem.indexOf(u8, body, t.description) != null);
+                    try std.testing.expect(std.mem.find(u8, body, t.description) != null);
                 // Default "{}" is a static literal; otherwise it is a body subslice.
                 if (!std.mem.eql(u8, t.parameters_json, "{}"))
-                    try std.testing.expect(std.mem.indexOf(u8, body, t.parameters_json) != null);
+                    try std.testing.expect(std.mem.find(u8, body, t.parameters_json) != null);
             }
             if (!std.mem.eql(u8, tp.tool_choice, "auto"))
-                try std.testing.expect(std.mem.indexOf(u8, body, tp.tool_choice) != null);
+                try std.testing.expect(std.mem.find(u8, body, tp.tool_choice) != null);
         }
 
         fn f(_: void, smith: *std.testing.Smith) !void {
@@ -2089,7 +2089,7 @@ test "fuzz: parseToolsAnthropic" {
             const name = inner[0..@min(inner_len, 24)];
             const desc = inner[0..@min(inner_len, 40)];
             var body: [384]u8 = undefined;
-            const n = std.fmt.bufPrint(&body,
+            const n = std.mem.print(&body,
                 \\{{"tools":[{{"name":"{s}","description":"{s}","input_schema":{{"type":"object","properties":{{"q":{{"type":"string"}}}}}}}},{{"description":"skip"}},{{"name":"{s}"}}],"tool_choice":"any"}}
             , .{ name, desc, name }) catch return;
             const tp = parseToolsAnthropic(body[0..n.len]);
@@ -2098,7 +2098,7 @@ test "fuzz: parseToolsAnthropic" {
                 try std.testing.expectEqual(@as(u32, 2), tp.tool_count);
                 try std.testing.expectEqualStrings(name, tp.tools[0].?.name);
                 try std.testing.expectEqualStrings(desc, tp.tools[0].?.description);
-                try std.testing.expect(std.mem.indexOf(u8, tp.tools[0].?.parameters_json, "properties") != null);
+                try std.testing.expect(std.mem.find(u8, tp.tools[0].?.parameters_json, "properties") != null);
                 try std.testing.expectEqualStrings(name, tp.tools[1].?.name);
                 try std.testing.expectEqualStrings("any", tp.tool_choice);
             }
@@ -2233,7 +2233,7 @@ test "parseSampling logit_bias scientific notation" {
 test "parseSampling logit_bias rejects non-finite values" {
     // Digit overflow → Inf from parseFloat; must not enter logit_bias_vals.
     const huge = "999999999999999999999999999999999999999999999";
-    const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"logit_bias\": {{\"1\": {s}, \"2\": 1.5}}}}", .{huge});
+    const body = try std.testing.allocator.print("{{\"logit_bias\": {{\"1\": {s}, \"2\": 1.5}}}}", .{huge});
     defer std.testing.allocator.free(body);
     var s = SamplingParams{};
     parseSampling(&s, body);
@@ -2276,7 +2276,7 @@ test "parseSampling response_format json_schema with nested schema" {
         \\{"response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {"name": {"type": "string"}}}}}}
     );
     try std.testing.expect(s.json_schema != null);
-    try std.testing.expect(std.mem.indexOf(u8, s.json_schema.?, "object") != null);
+    try std.testing.expect(std.mem.find(u8, s.json_schema.?, "object") != null);
     try std.testing.expect(!s.json_mode);
 }
 
@@ -2295,8 +2295,8 @@ test "parseSampling json_schema is taken from response_format not a sibling sche
         \\{"schema": {"type": "string"}, "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}}
     );
     try std.testing.expect(s.json_schema != null);
-    try std.testing.expect(std.mem.indexOf(u8, s.json_schema.?, "object") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s.json_schema.?, "string") == null);
+    try std.testing.expect(std.mem.find(u8, s.json_schema.?, "object") != null);
+    try std.testing.expect(std.mem.find(u8, s.json_schema.?, "string") == null);
 }
 
 test "extractLastMessage returns last content" {
@@ -2332,6 +2332,15 @@ test "urlDecode strips null bytes" {
     const decoded = try urlDecode(allocator, "a%00b");
     defer allocator.free(decoded);
     try std.testing.expectEqualStrings("ab", decoded);
+}
+
+test "urlDecode replaces malformed multi-byte sequences" {
+    const allocator = std.testing.allocator;
+    // Bad continuation byte, overlong NUL, truncated 3-byte lead at end.
+    const decoded = try urlDecode(allocator, "%C3%28a%C0%80b%E2%82");
+    defer allocator.free(decoded);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
+    try std.testing.expectEqualStrings("\xef\xbf\xbd(a\xef\xbf\xbd\xef\xbf\xbdb\xef\xbf\xbd\xef\xbf\xbd", decoded);
 }
 
 test "urlDecode passthrough" {

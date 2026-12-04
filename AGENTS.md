@@ -149,7 +149,7 @@ Applies to committed markdown, code comments, commit messages and PR bodies.
 - Durations: `sim_clock.monoMilli` / `sim_clock.monoNano` (CLOCK_MONOTONIC; override drives tests, and `--sim-clock-ms` drives a whole run). `sim_clock.milliNow` is REALTIME: logs, seeds, epoch only. Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
 - Futex: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
 - Mutex: `Io.Mutex`, `lockUncancelable(io)` / `unlock(io)`, where an `Io` is in scope. Code without one (tokenizer, tiered KV cache, one-time init) locks with a `std.atomic.Value` spinlock.
-- Allocators: `init.gpa`, or `std.heap.DebugAllocator` in standalone tools.
+- Allocators: `init.gpa`. `std.heap.DebugAllocator` is deprecated; its replacement `SafeAllocator` never reuses memory, so it does not belong in benchmarks or long runs.
 - Build: `mod.link_libc = true`, `mod.linkFramework("Metal", .{})` on Module, not Step.Compile.
 - `@Type()` is gone: `@Int()`, `@Enum()`, `@Struct()`, `@Union()`.
 - ArrayList: `.empty`, pass allocator to every method (`list.append(allocator, val)`).
@@ -158,5 +158,9 @@ Applies to committed markdown, code comments, commit messages and PR bodies.
 - **`@hasDecl` sees only `pub` decls.** Every optional model method probed by the `Model.from` vtable (`forwardTree`, `restoreSsmState`, `exportKvPrefix`, …) must be `pub fn` or the capability silently turns off. Test mocks included.
 - `@typeInfo` is struct-of-arrays: `.@"struct".field_names` / `.field_types`, `.@"enum".field_names` / `.field_values`, `.@"fn".param_types`. No `.fields`, no `field.name` / `field.type`.
 - `allocator.dupeZ(T, m)` is `allocator.dupeSentinel(T, m, 0)`. `std.ascii.indexOfIgnoreCase` is `findIgnoreCase`.
+- Deprecated aliases (removed after 0.18), do not reintroduce: `std.fmt.bufPrint` is `std.mem.print`; `std.fmt.allocPrint(a, ...)` is `a.print(...)`; `std.mem.indexOf*` / `lastIndexOf*` are `find*` (`findScalar`, `findScalarLast`, `findLast`, ...); `std.fs.max_path_bytes` / `std.fs.path` are `std.Io.Dir.max_path_bytes` / `std.Io.Dir.path`; `@import("builtin").os` / `.cpu` / `.abi` are `builtin.target.os` / ...; `std.debug.runtime_safety` is `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` is `utf8ValidateSlice` (validate only) or `Utf8View` (decode).
+- `std.mem.copyForwards` is `@memmove`, which needs equal lengths: slice the destination (`@memmove(dst[0..src.len], src)`).
+- Ceil division is `@divCeil(a, b)`, not `(a + b - 1) / b`. Host code uses it; GPU/CPU kernel sources under `src/backend/kernels/` keep the manual form, because changing them regenerates committed artifacts and needs perf numbers.
+- `@bitCast` is logical-bit: int to `[N]u8` puts the least significant byte first on every target, and extern structs are rejected. For memory bytes use `std.mem.toBytes` / `@ptrCast`.
 - Optimize modes are lowercase: `.debug` / `.safe` / `.fast` / `.small`. The `.Debug` / `.ReleaseFast` spellings are aliases removed after 0.18. `std.builtin` is an alias of `std.lang`.
-- Build: `b.findProgram(.{ .names = &.{"x"} })` returns `?[]const u8` (no error union); `b.build_root` is `b.root` (a `Cache.Path`, so `b.root.openDir(io, sub, .{})`); `if (b.args)` is `run.addPassthruArgs()`; `b.graph.zig_lib_directory` is gone, so a `Step.Compile.TestRunner` cannot name the stock runner and tests use the default.
+- Build: `b.findProgram` poisons the configure cache (build.zig reruns on every `zig build`); use `b.findProgramLazy`, which returns a `LazyPath` and fails the step that needs it. `addOutputFileArg` is `addOutputFileArg2(path, .{})`. `b.build_root` is `b.root` (a `Cache.Path`, so `b.root.openDir(io, sub, .{})`); `if (b.args)` is `run.addPassthruArgs()`; `b.graph.zig_lib_directory` is gone, so a `Step.Compile.TestRunner` cannot name the stock runner and tests use the default.

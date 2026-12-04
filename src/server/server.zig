@@ -367,7 +367,7 @@ fn appendStopWindow(buf: *[scheduler_stop_buf_size]u8, len: *usize, piece: []con
         len.* += piece.len;
     } else {
         const keep = scheduler_stop_buf_size - piece.len;
-        std.mem.copyForwards(u8, buf[0..keep], buf[len.* - keep .. len.*]);
+        @memmove(buf[0..keep], buf[len.* - keep .. len.*]);
         @memcpy(buf[keep..][0..piece.len], piece);
         len.* = scheduler_stop_buf_size;
     }
@@ -749,7 +749,7 @@ const Server = struct {
         // Opaque title only, never store user message text (may contain PII).
         const conv = &self.conversations.items[self.conversations.items.len - 1];
         var title_buf: [24]u8 = undefined;
-        const title = std.fmt.bufPrint(&title_buf, "Chat {d}", .{id}) catch "Chat";
+        const title = std.mem.print(&title_buf, "Chat {d}", .{id}) catch "Chat";
         conv.setTitle(title);
         return conv;
     }
@@ -1195,7 +1195,7 @@ fn slog(comptime fmt: []const u8, args: anytype) void {
     g_server.stdout_mutex.lockUncancelable(g_server.io);
     defer g_server.stdout_mutex.unlock(g_server.io);
     var buf: [slog_buf_size]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch {
+    const text = std.mem.print(&buf, fmt, args) catch {
         const trunc = "[slog truncated]\n";
         _ = std.posix.system.write(stderr_file.handle, trunc.ptr, trunc.len);
         return;
@@ -1335,7 +1335,8 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
             i += 1;
             continue;
         };
-        const cp = std.unicode.utf8Decode(input[i..][0..seq_len]) catch unreachable;
+        var cp_it = std.unicode.Utf8View.initUnchecked(input[i..][0..seq_len]).iterator();
+        const cp = cp_it.nextCodepoint().?;
         const is_control = (cp < 0x20 and cp != ' ') or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
         if (is_control or out + seq_len > buf.len) {
             if (out < buf.len) {
@@ -1356,7 +1357,7 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
 fn utf8SequenceLen(s: []const u8, i: usize) ?usize {
     const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
     if (i + seq_len > s.len) return null;
-    _ = std.unicode.utf8Decode(s[i..][0..seq_len]) catch return null;
+    if (!std.unicode.utf8ValidateSlice(s[i..][0..seq_len])) return null;
     return seq_len;
 }
 
@@ -1442,7 +1443,7 @@ const DetokenizeTokens = union(enum) {
 /// array is reported rather than truncated, so the caller returns 400.
 fn parseDetokenizeTokens(body: []const u8, out: []u32) DetokenizeTokens {
     var n_toks: usize = 0;
-    if (std.mem.indexOf(u8, body, "\"tokens\"")) |ti| {
+    if (std.mem.find(u8, body, "\"tokens\"")) |ti| {
         var di = ti + "\"tokens\"".len;
         while (di < body.len and (body[di] == ' ' or body[di] == ':')) : (di += 1) {}
         if (di < body.len and body[di] == '[') {
@@ -1532,7 +1533,7 @@ fn validateAuth(server: *const Server, headers: []const u8) bool {
     const key = server.api_key orelse return true; // No auth configured
     var iter = std.mem.splitSequence(u8, headers, "\r\n");
     while (iter.next()) |line| {
-        const colon = std.mem.indexOf(u8, line, ":") orelse continue;
+        const colon = std.mem.find(u8, line, ":") orelse continue;
         const name = line[0..colon];
         // Authorization: Bearer <key>
         if (colon == "authorization".len and std.ascii.eqlIgnoreCase(name, "authorization")) {
@@ -1588,7 +1589,7 @@ fn checkRateLimit(server: *Server, prompt_tokens: u32) ?u32 {
 /// Write a complete HTTP response (status line + headers + body).
 fn sendResponse(stream: http.TcpStream, status: []const u8, content_type: []const u8, body: []const u8) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ status, content_type, body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ status, content_type, body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         std.log.warn("req={d} response header overflow (body={d})", .{ log_request_id, body.len });
         return;
     };
@@ -1670,7 +1671,7 @@ fn statusCodeOf(status_line: []const u8) u16 {
 /// answer the first execution produced.
 fn sendIdempotentReplay(stream: http.TcpStream, replay: Idempotency.Replay) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nIdempotent-Replay: true\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ replay.status_line, replay.content_type, replay.body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nIdempotent-Replay: true\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ replay.status_line, replay.content_type, replay.body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         std.log.warn("req={d} replay header overflow (body={d})", .{ log_request_id, replay.body.len });
         return;
     };
@@ -1685,7 +1686,7 @@ fn sendIdempotentReplay(stream: http.TcpStream, replay: Idempotency.Replay) void
 
 fn sendDocumentNotModified(stream: http.TcpStream, etag: []const u8) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
         not_modified_headers ++
         "Connection: {s}\r\n\r\n", .{ etag, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         std.log.warn("req={d} 304 header overflow", .{log_request_id});
@@ -1709,7 +1710,7 @@ fn sendHtmlPage(stream: http.TcpStream, req_headers: []const u8) u16 {
     const body: []const u8 = if (use_gzip) gzip_body else html_page;
     const encoding_hdr: []const u8 = if (use_gzip) "Content-Encoding: gzip\r\n" else "";
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\n{s}ETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\n{s}ETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
         http.security_headers_base ++ http.document_cache_headers ++
         "Connection: {s}\r\n\r\n", .{ body.len, encoding_hdr, etag, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         sendHtml(stream, html_page);
@@ -1792,7 +1793,7 @@ fn buildToolSystemPrompt(allocator: Allocator, tmpl: ChatTemplate, tp: *const js
 /// ChatML's `<tool_call>` pair is parsed by declaring it, not by adding a
 /// branch here.
 fn hasToolCalls(text: []const u8, tags: ToolTags) bool {
-    return std.mem.indexOf(u8, text, tags.open) != null;
+    return std.mem.find(u8, text, tags.open) != null;
 }
 
 /// Drop tool-call tag markup from assistant text that is returned as plain
@@ -1804,12 +1805,12 @@ fn hasToolCalls(text: []const u8, tags: ToolTags) bool {
 fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) error{OutOfMemory}![]const u8 {
     const tc_start_tag = tags.open;
     const tc_end_tag = tags.close;
-    if (std.mem.indexOf(u8, text, tc_start_tag) == null) return text;
+    if (std.mem.find(u8, text, tc_start_tag) == null) return text;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < text.len) {
-        const start = std.mem.indexOfPos(u8, text, i, tc_start_tag) orelse {
+        const start = std.mem.findPos(u8, text, i, tc_start_tag) orelse {
             try out.appendSlice(allocator, text[i..]);
             break;
         };
@@ -1817,7 +1818,7 @@ fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) err
         const body = start + tc_start_tag.len;
         // No closing tag: the rest of the text is an unfinished payload the
         // server never validated, so it is dropped rather than returned.
-        const end = std.mem.indexOfPos(u8, text, body, tc_end_tag) orelse break;
+        const end = std.mem.findPos(u8, text, body, tc_end_tag) orelse break;
         i = end + tc_end_tag.len;
     }
     return out.toOwnedSlice(allocator) catch text;
@@ -1899,9 +1900,9 @@ fn nextAllowedToolCall(text: []const u8, search_pos: *usize, ctx: ToolCallCtx) ?
     const tc_start_tag = ctx.tags.open;
     const tc_end_tag = ctx.tags.close;
     while (search_pos.* < text.len) {
-        const tc_start = std.mem.indexOfPos(u8, text, search_pos.*, tc_start_tag) orelse return null;
+        const tc_start = std.mem.findPos(u8, text, search_pos.*, tc_start_tag) orelse return null;
         const json_start = tc_start + tc_start_tag.len;
-        const tc_end = std.mem.indexOfPos(u8, text, json_start, tc_end_tag) orelse return null;
+        const tc_end = std.mem.findPos(u8, text, json_start, tc_end_tag) orelse return null;
         const tc_json = text[json_start..tc_end];
         search_pos.* = tc_end + tc_end_tag.len;
         const name = json.extractField(tc_json, "name") orelse continue;
@@ -1974,7 +1975,7 @@ fn splitThinkingWith(text: []const u8, think_open: []const u8, think_close: []co
     if (think_open.len == 0 or think_close.len == 0) return .{ .reasoning = "", .content = text };
     // Pattern: <think>REASONING</think>CONTENT
     if (std.mem.startsWith(u8, text, think_open)) {
-        if (std.mem.indexOf(u8, text, think_close)) |end| {
+        if (std.mem.find(u8, text, think_close)) |end| {
             const reasoning = text[think_open.len..end];
             const content = blk2: {
                 var s = text[end + think_close.len ..];
@@ -1985,8 +1986,8 @@ fn splitThinkingWith(text: []const u8, think_open: []const u8, think_close: []co
         }
     }
     // Pattern: text contains <think>...</think> anywhere
-    if (std.mem.indexOf(u8, text, think_open)) |start| {
-        if (std.mem.indexOf(u8, text[start..], think_close)) |rel_end| {
+    if (std.mem.find(u8, text, think_open)) |start| {
+        if (std.mem.find(u8, text[start..], think_close)) |rel_end| {
             const reasoning = text[start + think_open.len .. start + rel_end];
             const after = text[start + rel_end + think_close.len ..];
             const content = blk2: {
@@ -2034,7 +2035,7 @@ fn buildAnthropicToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, 
         defer if (escaped_name.ptr != name.ptr) ctx.allocator.free(escaped_name);
 
         const prefix: []const u8 = if (call_idx > 0) "," else "";
-        const entry = std.fmt.bufPrint(blocks_buf[blocks_pos..], "{s}" ++
+        const entry = std.mem.print(blocks_buf[blocks_pos..], "{s}" ++
             \\{{"type":"tool_use","id":"toolu_{d}_{d}","name":"{s}","input":{s}}}
         , .{ prefix, req_id, call_idx, escaped_name, args_obj }) catch {
             std.log.warn("req={d} anthropic tool call response exceeded {d} byte buffer: dropped calls from index {d}", .{ log_request_id, blocks_buf.len, call_idx });
@@ -2046,7 +2047,7 @@ fn buildAnthropicToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, 
 
     if (call_idx == 0) return "";
 
-    return std.fmt.bufPrint(buf,
+    return std.mem.print(buf,
         \\{{"id":"msg_{d}","type":"message","role":"assistant","content":[{s}],"model":"{s}","stop_reason":"tool_use","stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
     , .{ req_id, blocks_buf[0..blocks_pos], ctx.model_name, prompt_tokens, completion_tokens }) catch "";
 }
@@ -2071,7 +2072,7 @@ fn buildToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, created: 
         defer call.deinit(ctx.allocator);
 
         const prefix: []const u8 = if (call_idx > 0) "," else "";
-        const entry = std.fmt.bufPrint(tc_buf[tc_pos..], "{s}" ++
+        const entry = std.mem.print(tc_buf[tc_pos..], "{s}" ++
             \\{{"id":"call_{d}_{d}","type":"function","function":{{"name":"{s}","arguments":"{s}"}}}}
         , .{ prefix, req_id, call_idx, call.name, call.args }) catch {
             // Buffer full: remaining <tool_call> tags are dropped. Log loudly so
@@ -2086,7 +2087,7 @@ fn buildToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, created: 
 
     if (call_idx == 0) return "";
 
-    return std.fmt.bufPrint(buf,
+    return std.mem.print(buf,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{s}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
     , .{ req_id, created, ctx.model_name, system_fingerprint, tc_buf[0..tc_pos], prompt_tokens, completion_tokens, total }) catch "";
 }
@@ -2113,7 +2114,7 @@ fn buildResponsesToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, 
         defer call.deinit(ctx.allocator);
 
         const prefix: []const u8 = if (call_idx > 0) "," else "";
-        const entry = std.fmt.bufPrint(fc_buf[fc_pos..], "{s}" ++
+        const entry = std.mem.print(fc_buf[fc_pos..], "{s}" ++
             \\{{"type":"function_call","id":"fc_{d}_{d}","call_id":"call_{d}_{d}","name":"{s}","arguments":"{s}","status":"completed"}}
         , .{ prefix, req_id, call_idx, req_id, call_idx, call.name, call.args }) catch {
             std.log.warn("req={d} responses function_call exceeded {d} byte buffer: dropped calls from index {d}", .{ log_request_id, fc_buf.len, call_idx });
@@ -2125,7 +2126,7 @@ fn buildResponsesToolCallResponse(buf: []u8, raw_text: []const u8, req_id: u64, 
 
     if (call_idx == 0) return "";
 
-    return std.fmt.bufPrint(buf,
+    return std.mem.print(buf,
         \\{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","output":[{s}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}
     , .{ req_id, created, ctx.model_name, fc_buf[0..fc_pos], prompt_tokens, completion_tokens, total }) catch "";
 }
@@ -2163,15 +2164,15 @@ fn sendJsonErrorEx(stream: http.TcpStream, status: []const u8, err_type: []const
     var param_buf: [48]u8 = undefined;
     const param_json: []const u8 = if (param) |p| blk: {
         if (!isSafeErrorToken(p)) break :blk "null";
-        break :blk (std.fmt.bufPrint(&param_buf, "\"{s}\"", .{p}) catch "null");
+        break :blk (std.mem.print(&param_buf, "\"{s}\"", .{p}) catch "null");
     } else "null";
     var code_buf: [48]u8 = undefined;
     const code_json: []const u8 = if (code) |c| blk: {
         if (!isSafeErrorToken(c)) break :blk "null";
-        break :blk (std.fmt.bufPrint(&code_buf, "\"{s}\"", .{c}) catch "null");
+        break :blk (std.mem.print(&code_buf, "\"{s}\"", .{c}) catch "null");
     } else "null";
     var buf: [error_body_buf_size]u8 = undefined;
-    const json_body = std.fmt.bufPrint(&buf,
+    const json_body = std.mem.print(&buf,
         \\{{"error":{{"message":"{s}","type":"{s}","param":{s},"code":{s}}}}}
     , .{ escaped_msg, escaped_type, param_json, code_json }) catch {
         std.log.warn("req={d} error body overflow type={s}", .{ log_request_id, err_type });
@@ -2210,7 +2211,7 @@ fn sendSseHeaders(stream: http.TcpStream) bool {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
     // Cache-Control comes only from security_headers (no-store). Emitting a second
     // Cache-Control: no-cache here produced duplicate headers and ambiguous caching.
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: keep-alive\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: keep-alive\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} SSE header overflow ({d} bytes available)", .{ log_request_id, hdr_buf_size });
         return false;
     };
@@ -2228,9 +2229,9 @@ fn send429(stream: http.TcpStream, retry_after: u32) void {
     g_server.metrics.recordRateLimit();
     std.log.warn("req={d} rate limited (retry_after={d}s)", .{ log_request_id, retry_after });
     var buf: [error_body_buf_size]u8 = undefined;
-    const body = std.fmt.bufPrint(&buf, "{{\"error\":{{\"message\":\"Rate limit exceeded. Retry after {d} seconds.\",\"type\":\"rate_limit_exceeded\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}}}", .{retry_after}) catch rate_limit_fallback;
+    const body = std.mem.print(&buf, "{{\"error\":{{\"message\":\"Rate limit exceeded. Retry after {d} seconds.\",\"type\":\"rate_limit_exceeded\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}}}", .{retry_after}) catch rate_limit_fallback;
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         // Always respond, a hung client is worse than a response without Retry-After.
         std.log.warn("req={d} 429 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "429 Too Many Requests", "application/json", body);
@@ -2249,7 +2250,7 @@ fn send429(stream: http.TcpStream, retry_after: u32) void {
 /// Send 503 with Retry-After (connection capacity / spawn failure).
 fn send503Retry(stream: http.TcpStream, body: []const u8, retry_after: u32) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         std.log.warn("req={d} 503 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "503 Service Unavailable", "application/json", body);
         return;
@@ -2527,7 +2528,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
         }
         var opts_buf: [hdr_buf_size]u8 = undefined;
-        const opts_hdr = std.fmt.bufPrint(&opts_buf, "HTTP/1.1 204 No Content\r\n" ++
+        const opts_hdr = std.mem.print(&opts_buf, "HTTP/1.1 204 No Content\r\n" ++
             "{s}" ++
             "Access-Control-Allow-Methods: {s}\r\n" ++
             "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n" ++
@@ -2572,17 +2573,17 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // When API key is configured and auth is not provided, return only
         // liveness status, omit model/version/backend to prevent fingerprinting.
         if (g_server.api_key != null and !validateAuth(g_server, req.headers)) {
-            const minimal = std.fmt.bufPrint(&buf,
+            const minimal = std.mem.print(&buf,
                 \\{{"status":"{s}","reason":"{s}"}}
             , .{ status, reason }) catch return;
             sendResponse(stream, http_status, "application/json", minimal);
             return;
         }
         const kv_seq_len = kvSeqLenSnapshot();
-        const json_body = std.fmt.bufPrint(&buf,
+        const json_body = std.mem.print(&buf,
             \\{{"status":"{s}","reason":"{s}","version":"{s}","model":"{s}","backend":"{s}","uptime_s":{d},"active_connections":{d},"requests_total":{d},"requests_completed":{d},"requests_failed":{d},"requests_cancelled":{d},"queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d},"kv_seq_len":{d},"ctx_size":{d},"scheduler_errors":{d},"kv_demotions":{d},"sleeping":{s}}}
         , .{ status, reason, engine_version, g_server.model_name, g_server.backend_name, uptime, g_server.metrics.active_connections.load(.monotonic), g_server.metrics.requests_total.load(.monotonic), hv.completed, hv.failed, hv.cancelled, hv.queue, hv.kv_used, hv.kv_total, kv_seq_len, g_server.ctx_size, hv.sched_errs, hv.kv_demotions, if (hv.sleeping) "true" else "false" }) catch
-            std.fmt.bufPrint(&buf, "{{\"status\":\"{s}\"}}", .{status}) catch return;
+            std.mem.print(&buf, "{{\"status\":\"{s}\"}}", .{status}) catch return;
         sendResponse(stream, http_status, "application/json", json_body);
         return;
     }
@@ -2596,7 +2597,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         if (hv.shutting_down) {
             if (authed) {
                 var sbuf: [health_buf_size]u8 = undefined;
-                const sjson = std.fmt.bufPrint(&sbuf,
+                const sjson = std.mem.print(&sbuf,
                     \\{{"status":"shutting_down","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
                 , .{ hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"shutting_down\"}";
                 sendResponse(stream, "503 Service Unavailable", "application/json", sjson);
@@ -2606,13 +2607,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         } else if (!hv.ready()) {
             if (authed) {
                 var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.fmt.bufPrint(&rbuf,
+                const rjson = std.mem.print(&rbuf,
                     \\{{"status":"degraded","reason":"{s}","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
                 , .{ hv.reasonStr(), hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"degraded\"}";
                 sendResponse(stream, "503 Service Unavailable", "application/json", rjson);
             } else {
                 var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.fmt.bufPrint(&rbuf,
+                const rjson = std.mem.print(&rbuf,
                     \\{{"status":"degraded","reason":"{s}"}}
                 , .{hv.reasonStr()}) catch "{\"status\":\"degraded\"}";
                 sendResponse(stream, "503 Service Unavailable", "application/json", rjson);
@@ -2620,7 +2621,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         } else {
             if (authed) {
                 var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.fmt.bufPrint(&rbuf,
+                const rjson = std.mem.print(&rbuf,
                     \\{{"status":"ready","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
                 , .{ hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"ready\"}";
                 sendJson(stream, rjson);
@@ -2661,7 +2662,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
     if (is_get and std.mem.eql(u8, path, "/favicon.ico")) {
         var fav_buf: [short_hdr_buf_size]u8 = undefined;
-        const fav_hdr = std.fmt.bufPrint(&fav_buf, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch return;
+        const fav_hdr = std.mem.print(&fav_buf, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch return;
         stream.writeAll(fav_hdr) catch return;
         return;
     }
@@ -2682,7 +2683,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const kv_pos = kvSeqLenSnapshot();
         const has_vision = g_server.vision_encoder != null;
         const mtp_depth = g_server.model.getMtpDepth();
-        const json_body = std.fmt.bufPrint(&buf,
+        const json_body = std.mem.print(&buf,
             \\{{"object":"list","data":[{{"id":"{s}","object":"model","created":{d},"owned_by":"agave","backend":"{s}","kv_seq_len":{d},"ctx_size":{d},"n_layers":{d},"n_embd":{d},"vocab_size":{d},"vision":{s},"mtp_depth":{d}}}]}}
         , .{ g_server.model_name, g_server.start_time, g_server.backend_name, kv_pos, g_server.ctx_size, g_server.model.nLayers(), g_server.model.nEmbd(), g_server.model.vocabSize(), if (has_vision) "true" else "false", mtp_depth }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
@@ -2829,7 +2830,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // tags must not find it in the content either.
             const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
             defer plain.deinit(g_server.allocator);
-            break :blk std.fmt.bufPrint(&resp_buf,
+            break :blk std.mem.print(&resp_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
             , .{ req_id, created, g_server.model_name, system_fingerprint, plain.text, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
                 std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
@@ -2859,7 +2860,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     return;
                 };
                 defer if (content_escaped.ptr != split.content.ptr) g_server.allocator.free(content_escaped);
-                break :blk std.fmt.bufPrint(&resp_buf,
+                break :blk std.mem.print(&resp_buf,
                     \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","reasoning_content":"{s}","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
                 , .{ req_id, created, g_server.model_name, system_fingerprint, reasoning_escaped, content_escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
                     std.log.warn("req={d} response buffer overflow (reasoning)", .{log_request_id});
@@ -2869,7 +2870,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     return;
                 };
             }
-            break :blk std.fmt.bufPrint(&resp_buf,
+            break :blk std.mem.print(&resp_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
             , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
                 std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
@@ -2955,7 +2956,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const created = timestamp();
         const total = gen.stats.tokens_generated + gen.stats.prompt_tokens;
         var resp_buf: [response_buf_size]u8 = undefined;
-        const json_body = std.fmt.bufPrint(&resp_buf,
+        const json_body = std.mem.print(&resp_buf,
             \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"text":"{s}","index":0,"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
         , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
@@ -3039,7 +3040,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             switch (bad) {
                 .multi_token_label => |label| {
                     var msg_buf: [160]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&msg_buf, "label '{s}' is not a single token for this model's tokenizer", .{label}) catch "a label is not a single token for this model's tokenizer";
+                    const msg = std.mem.print(&msg_buf, "label '{s}' is not a single token for this model's tokenizer", .{label}) catch "a label is not a single token for this model's tokenizer";
                     sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", msg, "questions", "invalid_value");
                     g_server.metrics.recordClientError();
                     logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -3100,7 +3101,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 };
                 defer wipeFreeTokens(g_server.allocator, tids);
                 var resp_buf2: [response_buf_size]u8 = undefined;
-                const resp2 = std.fmt.bufPrint(&resp_buf2, "{{\"count\":{d},\"model\":\"{s}\"}}", .{ tids.len, g_server.model_name }) catch {
+                const resp2 = std.mem.print(&resp_buf2, "{{\"count\":{d},\"model\":\"{s}\"}}", .{ tids.len, g_server.model_name }) catch {
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
                     g_server.metrics.recordFailure();
                     logRequestDone(method, path, 500, elapsedMs(request_start));
@@ -3143,7 +3144,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         // Build JSON response with token count
         var resp_buf: [response_buf_size]u8 = undefined;
-        const resp = std.fmt.bufPrint(&resp_buf,
+        const resp = std.mem.print(&resp_buf,
             \\{{"count":{d},"model":"{s}"}}
         , .{ token_ids.len, g_server.model_name }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
@@ -3197,7 +3198,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         defer if (escaped.ptr != decoded.ptr) wipeFree(g_server.allocator, escaped);
         var final_buf: [response_buf_size]u8 = undefined;
         defer @memset(&final_buf, 0);
-        const resp = std.fmt.bufPrint(&final_buf,
+        const resp = std.mem.print(&final_buf,
             \\{{"text":"{s}","model":"{s}"}}
         , .{ escaped, g_server.model_name }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
@@ -3243,7 +3244,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
         }
         var info_buf: [health_buf_size]u8 = undefined;
-        const info_json = std.fmt.bufPrint(&info_buf,
+        const info_json = std.mem.print(&info_buf,
             \\{{"seq_len":{d},"cached_prefix_len":{d},"prefix_hash":"{x}","kv_used":{d},"kv_total":{d}}}
         , .{ seq_len, cached_prefix_len, hash, kv_used, kv_total }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
@@ -3369,7 +3370,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 return;
             }
             var import_buf: [clear_response_buf_size]u8 = undefined;
-            const import_resp = std.fmt.bufPrint(&import_buf, "{{\"imported\":{d}}}", .{n_tokens}) catch "{\"ok\":true}";
+            const import_resp = std.mem.print(&import_buf, "{{\"imported\":{d}}}", .{n_tokens}) catch "{\"ok\":true}";
             sendJson(stream, import_resp);
             g_server.completeIdempotencyKey("200 OK", "application/json", import_resp);
             g_server.metrics.recordCompletion();
@@ -3480,7 +3481,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             "";
         const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
         defer plain.deinit(g_server.allocator);
-        const json_body = if (tc_body.len > 0) tc_body else std.fmt.bufPrint(&resp_buf,
+        const json_body = if (tc_body.len > 0) tc_body else std.mem.print(&resp_buf,
             \\{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}
         , .{ req_id, created, g_server.model_name, resp_stop_reason, plain.text, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
@@ -3653,7 +3654,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         var resp_buf: [response_buf_size]u8 = undefined;
         const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
         defer plain.deinit(g_server.allocator);
-        const json_body = std.fmt.bufPrint(&resp_buf,
+        const json_body = std.mem.print(&resp_buf,
             \\{{"id":"msg_{d}","type":"message","role":"assistant","content":[{{"type":"text","text":"{s}"}}],"model":"{s}","stop_reason":"{s}","stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
         , .{ req_id, plain.text, g_server.model_name, stop_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated }) catch {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
@@ -3735,7 +3736,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
             g_server.persistConversations();
             var nbuf: [clear_response_buf_size]u8 = undefined;
-            const njson = std.fmt.bufPrint(&nbuf,
+            const njson = std.mem.print(&nbuf,
                 \\{{"ok":true,"id":{d}}}
             , .{new_id}) catch "{\"ok\":true}";
             sendJson(stream, njson);
@@ -3817,7 +3818,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const was_active = delete_result.?;
             g_server.persistConversations();
             var dbuf: [clear_response_buf_size]u8 = undefined;
-            const djson = std.fmt.bufPrint(&dbuf,
+            const djson = std.mem.print(&dbuf,
                 \\{{"ok":true,"cleared":{s}}}
             , .{if (was_active) "true" else "false"}) catch "{\"ok\":true}";
             sendJson(stream, djson);
@@ -3993,7 +3994,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         };
         defer if (regen_escaped.ptr != regen_result.data.ptr) g_server.allocator.free(regen_escaped);
         var regen_html_buf: [response_buf_size]u8 = undefined;
-        const regen_html = std.fmt.bufPrint(&regen_html_buf,
+        const regen_html = std.mem.print(&regen_html_buf,
             \\<div class="msg assistant" data-tokens="{d}" data-time="{d}" data-tps="{d:.2}" data-prefill-tokens="{d}" data-prefill-ms="{d}" data-prefill-tps="{d:.1}">{s}</div>
         , .{ regen_result.stats.tokens_generated, regen_result.stats.time_ms, regen_result.stats.tokens_per_sec, regen_result.stats.prompt_tokens, regen_result.stats.prefill_ms, regen_result.stats.prefill_tps, regen_escaped }) catch "<div class=\"msg assistant\">Error</div>";
         sendHtmlResponse(stream, regen_status, regen_html);
@@ -4250,7 +4251,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         };
         defer if (escaped_resp.ptr != result.data.ptr) wipeFree(g_server.allocator, escaped_resp);
         var html_buf: [response_buf_size]u8 = undefined;
-        const html = std.fmt.bufPrint(&html_buf,
+        const html = std.mem.print(&html_buf,
             \\<div class="msg user">{s}</div><div class="msg assistant" data-tokens="{d}" data-time="{d}" data-tps="{d:.2}" data-prefill-tokens="{d}" data-prefill-ms="{d}" data-prefill-tps="{d:.1}">{s}</div>
         , .{ escaped_user, result.stats.tokens_generated, result.stats.time_ms, result.stats.tokens_per_sec, result.stats.prompt_tokens, result.stats.prefill_ms, result.stats.prefill_tps, escaped_resp }) catch "<div class=\"msg assistant\">Error</div>";
         sendHtmlResponse(stream, chat_status, html);
@@ -4267,14 +4268,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             var hdr_buf: [hdr_buf_size]u8 = undefined;
             var body_buf: [error_body_buf_size]u8 = undefined;
             const body = if (ep.is_anthropic)
-                std.fmt.bufPrint(&body_buf,
+                std.mem.print(&body_buf,
                     \\{{"type":"error","error":{{"type":"invalid_request_error","message":"Method not allowed. {s}"}}}}
                 , .{ep.msg}) catch method_not_allowed_anthropic
             else
-                std.fmt.bufPrint(&body_buf,
+                std.mem.print(&body_buf,
                     \\{{"error":{{"message":"Method not allowed. {s}","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}}}
                 , .{ep.msg}) catch method_not_allowed_openai;
-            const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAllow: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, ep.allow, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+            const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAllow: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, ep.allow, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
                 // Prefer a body without Allow over a silent drop (hung client).
                 sendResponse(stream, "405 Method Not Allowed", "application/json", body);
                 g_server.metrics.recordClientError();
@@ -4365,7 +4366,7 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
         std.log.info("req={d} chat command /model", .{log_request_id});
         const escaped_name = json.htmlEscape(g_server.allocator, g_server.model_name) catch return null;
         defer if (escaped_name.ptr != g_server.model_name.ptr) g_server.allocator.free(escaped_name);
-        return std.fmt.bufPrint(&cmd_buf,
+        return std.mem.print(&cmd_buf,
             \\<div class="msg assistant" data-tokens="0" data-time="0" data-tps="0">Model: {s}</div>
         , .{escaped_name}) catch null;
     }
@@ -5207,7 +5208,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
                     stop_text_len += tok_text.len;
                 } else {
                     const keep = stop_buf_size - tok_text.len;
-                    std.mem.copyForwards(u8, stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
+                    @memmove(stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
                     @memcpy(stop_text_buf[keep..][0..tok_text.len], tok_text);
                     stop_text_len = stop_buf_size;
                 }
@@ -5220,8 +5221,8 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
             // Update thinking block state for budget tracking (vocab lookup, no per-token alloc).
             if (sampling.thinking_budget_tokens > 0 and next < vocab_texts_gen.len) {
                 const tk_text = vocab_texts_gen[next];
-                if (std.mem.indexOf(u8, tk_text, "<think>") != null) g_in_think_block = true;
-                if (std.mem.indexOf(u8, tk_text, "</think>") != null) g_in_think_block = false;
+                if (std.mem.find(u8, tk_text, "<think>") != null) g_in_think_block = true;
+                if (std.mem.find(u8, tk_text, "</think>") != null) g_in_think_block = false;
                 if (g_in_think_block) g_n_think_tokens += 1;
             }
             last = next;
@@ -5379,7 +5380,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, reset: b
         const tps: f32 = tokensPerSec(token_count, time_ms);
 
         var stats_buf: [stats_buf_size]u8 = undefined;
-        const stats_json = std.fmt.bufPrint(&stats_buf,
+        const stats_json = std.mem.print(&stats_buf,
             \\{{"done":true,"n":{d},"ms":{d},"tps":{d:.2},"pn":{d},"pms":0,"ptps":0.0}}
         , .{ token_count, time_ms, tps, prompt_token_count }) catch "";
         if (stats_json.len > 0) _ = sseWriteData(stream, stats_json);
@@ -5546,7 +5547,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, reset: b
     // Send final stats event
     if (!client_disconnected) _ = flushStreamHoldback(stream, &chat_hb, emitChatStreamEvent);
     var stats_buf: [stats_buf_size]u8 = undefined;
-    const stats_json = std.fmt.bufPrint(&stats_buf,
+    const stats_json = std.mem.print(&stats_buf,
         \\{{"done":true,"n":{d},"ms":{d},"tps":{d:.2},"pn":{d},"pms":{d},"ptps":{d:.1}}}
     , .{ token_count, time_ms, tps, prompt_token_count, prefill_ms, prefill_tps }) catch "";
     if (stats_json.len > 0) _ = sseWriteData(stream, stats_json);
@@ -5741,7 +5742,7 @@ fn emitChatStreamEvent(stream: http.TcpStream, text: []const u8) bool {
     }
     const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
-    const event = std.fmt.bufPrint(&buf, "data: {{\"t\":\"{s}\"}}\n\n", .{escaped}) catch {
+    const event = std.mem.print(&buf, "data: {{\"t\":\"{s}\"}}\n\n", .{escaped}) catch {
         std.log.warn("req={d} SSE token event exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
         return true;
     };
@@ -5811,7 +5812,7 @@ fn sendAnthropicError(stream: http.TcpStream, status_code: []const u8, err_type:
     };
     defer if (escaped_type.ptr != err_type.ptr) g_server.allocator.free(escaped_type);
     var buf: [error_body_buf_size]u8 = undefined;
-    const json_body = std.fmt.bufPrint(&buf,
+    const json_body = std.mem.print(&buf,
         \\{{"type":"error","error":{{"type":"{s}","message":"{s}"}}}}
     , .{ escaped_type, escaped_msg }) catch {
         std.log.warn("req={d} anthropic error body overflow type={s}", .{ log_request_id, err_type });
@@ -5828,9 +5829,9 @@ fn sendAnthropic429(stream: http.TcpStream, retry_after: u32) void {
     g_server.metrics.recordRateLimit();
     std.log.warn("req={d} anthropic rate limited (retry_after={d}s)", .{ log_request_id, retry_after });
     var buf: [error_body_buf_size]u8 = undefined;
-    const body = std.fmt.bufPrint(&buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded. Retry after {d} seconds.\"}}}}", .{retry_after}) catch anthropic_rate_limit_fallback;
+    const body = std.mem.print(&buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded. Retry after {d} seconds.\"}}}}", .{retry_after}) catch anthropic_rate_limit_fallback;
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
         // Always respond, a hung client is worse than a response without Retry-After.
         std.log.warn("req={d} anthropic 429 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "429 Too Many Requests", "application/json", body);
@@ -5849,7 +5850,7 @@ fn sendAnthropic429(stream: http.TcpStream, retry_after: u32) void {
 /// Send an SSE event with both event type and data (Anthropic streaming format).
 fn sseWriteEvent(stream: http.TcpStream, event_type: []const u8, data: []const u8) bool {
     var event_buf: [response_buf_size + 64]u8 = undefined;
-    const event = std.fmt.bufPrint(&event_buf, "event: {s}\ndata: {s}\n\n", .{ event_type, data }) catch return false;
+    const event = std.mem.print(&event_buf, "event: {s}\ndata: {s}\n\n", .{ event_type, data }) catch return false;
     stream.writeAll(event) catch return false;
     return true;
 }
@@ -5885,7 +5886,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
 
     // message_start event
     var msg_buf: [response_buf_size]u8 = undefined;
-    const msg_start = std.fmt.bufPrint(&msg_buf,
+    const msg_start = std.mem.print(&msg_buf,
         \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":0}}}}}}
     , .{ req_id, g_server.model_name, input_tokens }) catch return stream_status_client_gone;
     if (!sseWriteEvent(stream, "message_start", msg_start)) return stream_status_client_gone;
@@ -5916,7 +5917,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
             defer if (escaped_name.ptr != name.ptr) ctx.allocator.free(escaped_name);
 
             var blk_buf: [sse_event_buf_size]u8 = undefined;
-            const block_start = std.fmt.bufPrint(&blk_buf,
+            const block_start = std.mem.print(&blk_buf,
                 \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"toolu_{d}_{d}","name":"{s}"}}}}
             , .{ call_idx, req_id, call_idx, escaped_name }) catch {
                 std.log.warn("req={d} stream anthropic tool call chunk overflow: skipping call {d}", .{ log_request_id, call_idx });
@@ -5930,7 +5931,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
             defer if (escaped_args.ptr != args_obj.ptr and escaped_args.len > 0) g_server.allocator.free(escaped_args);
             if (escaped_args.len > 0) {
                 var dbuf: [response_buf_size]u8 = undefined;
-                const delta = std.fmt.bufPrint(&dbuf,
+                const delta = std.mem.print(&dbuf,
                     \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
                 , .{ call_idx, escaped_args }) catch {
                     std.log.warn("req={d} anthropic tool input_json_delta exceeded buffer ({d} bytes), truncating call {d}", .{ log_request_id, escaped_args.len, call_idx });
@@ -5940,7 +5941,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
             }
 
             var stop_buf: [64]u8 = undefined;
-            const block_stop = std.fmt.bufPrint(&stop_buf,
+            const block_stop = std.mem.print(&stop_buf,
                 \\{{"type":"content_block_stop","index":{d}}}
             , .{call_idx}) catch continue;
             if (!sseWriteEvent(stream, "content_block_stop", block_stop)) return stream_status_client_gone;
@@ -6102,7 +6103,7 @@ fn resolveAnthropicToolInput(allocator: Allocator, tc_json: []const u8, call_idx
 /// Emit message_delta + message_stop for an already-closed content block set.
 fn sendAnthropicMessageEnd(stream: http.TcpStream, stop_reason: []const u8, token_count: u32) void {
     var delta_buf: [response_buf_size]u8 = undefined;
-    const delta = std.fmt.bufPrint(&delta_buf,
+    const delta = std.mem.print(&delta_buf,
         \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":null}},"usage":{{"output_tokens":{d}}}}}
     , .{ stop_reason, token_count }) catch {
         std.log.warn("req={d} anthropic message_delta exceeded buffer", .{log_request_id});
@@ -6134,7 +6135,7 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
 
     // message_start event
     var msg_buf: [response_buf_size]u8 = undefined;
-    const msg_start = std.fmt.bufPrint(&msg_buf,
+    const msg_start = std.mem.print(&msg_buf,
         \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":0}}}}}}
     , .{ req_id, g_server.model_name, input_tokens }) catch return stream_status_client_gone;
     if (!sseWriteEvent(stream, "message_start", msg_start)) return stream_status_client_gone;
@@ -6458,7 +6459,7 @@ fn sendAnthropicFinalEvents(stream: http.TcpStream, stop_reason: []const u8, tok
         \\{"type":"content_block_stop","index":0}
     );
     var delta_buf: [response_buf_size]u8 = undefined;
-    const delta = std.fmt.bufPrint(&delta_buf,
+    const delta = std.mem.print(&delta_buf,
         \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":null}},"usage":{{"output_tokens":{d}}}}}
     , .{ stop_reason, token_count }) catch {
         std.log.warn("req={d} anthropic message_delta exceeded buffer", .{log_request_id});
@@ -6490,7 +6491,7 @@ fn emitAnthropicDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
     }
     const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
-    const data = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
+    const data = std.mem.print(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
         std.log.warn("req={d} anthropic SSE delta exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
         return true;
     };
@@ -6530,7 +6531,7 @@ fn startResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: 
 /// response.content_part.added.
 fn sendResponsesStartEvents(stream: http.TcpStream, req_id: u64, created: i64) void {
     var buf: [response_buf_size]u8 = undefined;
-    const created_evt = std.fmt.bufPrint(&buf,
+    const created_evt = std.mem.print(&buf,
         \\{{"type":"response.created","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"usage":null}}}}
     , .{ req_id, created, g_server.model_name }) catch return;
     _ = sseWriteEvent(stream, "response.created", created_evt);
@@ -6564,7 +6565,7 @@ fn emitResponsesDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
     }
     const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
-    const data = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
+    const data = std.mem.print(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
         std.log.warn("req={d} responses SSE delta exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
         return true;
     };
@@ -6595,7 +6596,7 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
     var buf: [response_buf_size]u8 = undefined;
     const total = input_tokens + output_tokens;
 
-    const text_done = std.fmt.bufPrint(&buf,
+    const text_done = std.mem.print(&buf,
         \\{{"type":"response.output_text.done","item_id":"msg_0","output_index":0,"content_index":0,"text":"{s}"}}
     , .{escaped_text}) catch {
         std.log.warn("req={d} responses output_text.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
@@ -6603,7 +6604,7 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
     };
     _ = sseWriteEvent(stream, "response.output_text.done", text_done);
 
-    const part_done = std.fmt.bufPrint(&buf,
+    const part_done = std.mem.print(&buf,
         \\{{"type":"response.content_part.done","item_id":"msg_0","output_index":0,"content_index":0,"part":{{"type":"output_text","text":"{s}"}}}}
     , .{escaped_text}) catch {
         std.log.warn("req={d} responses content_part.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
@@ -6611,7 +6612,7 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
     };
     _ = sseWriteEvent(stream, "response.content_part.done", part_done);
 
-    const item_done = std.fmt.bufPrint(&buf,
+    const item_done = std.mem.print(&buf,
         \\{{"type":"response.output_item.done","output_index":0,"item":{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}}}
     , .{escaped_text}) catch {
         std.log.warn("req={d} responses output_item.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
@@ -6619,7 +6620,7 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
     };
     _ = sseWriteEvent(stream, "response.output_item.done", item_done);
 
-    const completed = std.fmt.bufPrint(&buf,
+    const completed = std.mem.print(&buf,
         \\{{"type":"response.completed","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}}}
     , .{ req_id, created, g_server.model_name, stop_reason, escaped_text, input_tokens, output_tokens, total }) catch {
         std.log.warn("req={d} responses completed event exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
@@ -6987,7 +6988,7 @@ fn generateResponsesStream(stream: http.TcpStream, prompt: []const u8, max_token
 /// monomorphized at comptime, no dispatch cost.
 fn sseWriteData(stream: anytype, data: []const u8) bool {
     var event_buf: [response_buf_size + 16]u8 = undefined;
-    const event = std.fmt.bufPrint(&event_buf, "data: {s}\n\n", .{data}) catch return false;
+    const event = std.mem.print(&event_buf, "data: {s}\n\n", .{data}) catch return false;
     stream.writeAll(event) catch return false;
     return true;
 }
@@ -7044,7 +7045,7 @@ const finish_reason_json_buf_size: usize = 16;
 /// `finish_reason_json` is the raw JSON value: `null` for intermediate chunks,
 /// `"stop"`/`"length"` for the final one. Returns null when `buf` is too small.
 fn formatContentDeltaChunk(buf: []u8, model_name: []const u8, req_id: u64, created: i64, content_piece: []const u8, finish_reason_json: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf,
+    return std.mem.print(buf,
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"role":"assistant","content":"{s}"}},"finish_reason":{s}}}]}}
     , .{ req_id, created, model_name, content_piece, finish_reason_json }) catch null;
 }
@@ -7060,7 +7061,7 @@ fn writeStreamedContent(stream: anytype, chunk_buf: []u8, model_name: []const u8
         const final = end == escaped_content.len;
         var fr_buf: [finish_reason_json_buf_size]u8 = undefined;
         const fr_json: []const u8 = if (final)
-            std.fmt.bufPrint(&fr_buf, "\"{s}\"", .{finish_reason}) catch "null"
+            std.mem.print(&fr_buf, "\"{s}\"", .{finish_reason}) catch "null"
         else
             "null";
         const chunk = formatContentDeltaChunk(chunk_buf, model_name, req_id, created, piece, fr_json) orelse {
@@ -7113,7 +7114,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
             defer call.deinit(ctx.allocator);
 
             // First chunk: role + tool call header
-            const role_chunk = std.fmt.bufPrint(&chunk_buf,
+            const role_chunk = std.mem.print(&chunk_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{{"index":{d},"id":"call_{d}_{d}","type":"function","function":{{"name":"{s}","arguments":"{s}"}}}}]}},"finish_reason":null}}]}}
             , .{ req_id, created, g_server.model_name, call_idx, req_id, call_idx, call.name, call.args }) catch {
                 std.log.warn("req={d} stream tool call chunk overflow: skipping call {d}", .{ log_request_id, call_idx });
@@ -7126,7 +7127,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
 
     if (call_idx > 0) {
         // Final chunk with finish_reason
-        const finish = std.fmt.bufPrint(&chunk_buf,
+        const finish = std.mem.print(&chunk_buf,
             \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{}},"finish_reason":"tool_calls"}}]}}
         , .{ req_id, created, g_server.model_name }) catch "";
         if (finish.len > 0) {
@@ -7147,7 +7148,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
     // Usage chunk + DONE
     if (sampling.stream_include_usage) {
         const total = gen.stats.tokens_generated + gen.stats.prompt_tokens;
-        const usage = std.fmt.bufPrint(&chunk_buf,
+        const usage = std.mem.print(&chunk_buf,
             \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
         , .{ req_id, created, g_server.model_name, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch "";
         if (usage.len > 0) {
@@ -7201,7 +7202,7 @@ fn formatLogprobs(buf: []u8, tok: *Tokenizer, token_text: []const u8, info: Logp
     var pos: usize = 0;
     var lp_buf: [32]u8 = undefined;
     const lp_s = json.formatFiniteF32(&lp_buf, info.token_logprob);
-    const header = std.fmt.bufPrint(buf, "\"logprobs\":{{\"content\":[{{\"token\":\"{s}\",\"logprob\":{s},\"top_logprobs\":[", .{ token_text, lp_s }) catch return "";
+    const header = std.mem.print(buf, "\"logprobs\":{{\"content\":[{{\"token\":\"{s}\",\"logprob\":{s},\"top_logprobs\":[", .{ token_text, lp_s }) catch return "";
     pos = header.len;
     for (0..info.count) |i| {
         const top_decoded = decodeTokenText(tok, info.top_ids[i]) orelse continue;
@@ -7211,7 +7212,7 @@ fn formatLogprobs(buf: []u8, tok: *Tokenizer, token_text: []const u8, info: Logp
         const prefix: []const u8 = if (i > 0) "," else "";
         var top_lp_buf: [32]u8 = undefined;
         const top_lp_s = json.formatFiniteF32(&top_lp_buf, info.top_logprobs[i]);
-        const entry = std.fmt.bufPrint(buf[pos..], "{s}{{\"token\":\"{s}\",\"logprob\":{s}}}", .{ prefix, top_escaped, top_lp_s }) catch return "";
+        const entry = std.mem.print(buf[pos..], "{s}{{\"token\":\"{s}\",\"logprob\":{s}}}", .{ prefix, top_escaped, top_lp_s }) catch return "";
         pos += entry.len;
     }
     const tail = "]}]}";
@@ -7252,20 +7253,20 @@ fn writeOpenAiChunk(
 
     const chunk = if (is_chat) blk: {
         break :blk if (has_lp)
-            std.fmt.bufPrint(chunk_buf,
+            std.mem.print(chunk_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"content":"{s}"}},{s},"finish_reason":null}}]}}
             , .{ req_id, created, g_server.model_name, escaped, lp_json })
         else
-            std.fmt.bufPrint(chunk_buf,
+            std.mem.print(chunk_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"content":"{s}"}},"finish_reason":null}}]}}
             , .{ req_id, created, g_server.model_name, escaped });
     } else blk: {
         break :blk if (has_lp)
-            std.fmt.bufPrint(chunk_buf,
+            std.mem.print(chunk_buf,
                 \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":0,{s},"finish_reason":null}}]}}
             , .{ req_id, created, g_server.model_name, escaped, lp_json })
         else
-            std.fmt.bufPrint(chunk_buf,
+            std.mem.print(chunk_buf,
                 \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":0,"finish_reason":null}}]}}
             , .{ req_id, created, g_server.model_name, escaped });
     };
@@ -7317,7 +7318,7 @@ fn sendUsageChunk(stream: http.TcpStream, chunk_buf: *[response_buf_size]u8, req
     const total = prompt_tokens + completion_tokens;
     const id_prefix: []const u8 = if (is_chat) "chatcmpl" else "cmpl";
     const obj_type: []const u8 = if (is_chat) "chat.completion.chunk" else "text_completion";
-    const chunk = std.fmt.bufPrint(chunk_buf,
+    const chunk = std.mem.print(chunk_buf,
         \\{{"id":"{s}-{d}","object":"{s}","created":{d},"model":"{s}","choices":[],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
     , .{ id_prefix, req_id, obj_type, created, g_server.model_name, prompt_tokens, completion_tokens, total }) catch {
         std.log.warn("req={d} SSE usage chunk exceeded buffer", .{log_request_id});
@@ -7335,7 +7336,7 @@ fn sendFinalChunk(stream: http.TcpStream, chunk_buf: *[response_buf_size]u8, req
     else
         \\"text":""
     ;
-    const final = std.fmt.bufPrint(chunk_buf,
+    const final = std.mem.print(chunk_buf,
         \\{{"id":"{s}-{d}","object":"{s}","created":{d},"model":"{s}","choices":[{{"index":0,{s},"finish_reason":"{s}"}}]}}
     , .{ id_prefix, req_id, obj_type, created, g_server.model_name, delta_or_text, finish_reason }) catch {
         std.log.warn("req={d} SSE final chunk exceeded buffer", .{log_request_id});
@@ -7370,7 +7371,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     // UTF-8 holdback shared by both streaming paths below.
     var chunk_hb = Utf8Holdback{};
     if (is_chat) {
-        const initial = std.fmt.bufPrint(&chunk_buf,
+        const initial = std.mem.print(&chunk_buf,
             \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"role":"assistant","content":""}},"finish_reason":null}}]}}
         , .{ req_id, created, g_server.model_name }) catch "";
         if (initial.len > 0) _ = sseWriteData(stream, initial);
@@ -7764,8 +7765,8 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         // Check if the first token is the start of a thinking block
         if (think_budget > 0 and token_ids.len > 0 and !g_server.isEog(first_gen_token) and first_gen_token < vocab_texts_s.len) {
             const ft_text = vocab_texts_s[first_gen_token];
-            if (std.mem.indexOf(u8, ft_text, "<think>") != null) in_think_block = true;
-            if (std.mem.indexOf(u8, ft_text, "</think>") != null) in_think_block = false;
+            if (std.mem.find(u8, ft_text, "<think>") != null) in_think_block = true;
+            if (std.mem.find(u8, ft_text, "</think>") != null) in_think_block = false;
             if (in_think_block) think_token_count += 1;
         }
 
@@ -7891,8 +7892,8 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
             // Update thinking block state for next iteration (vocab lookup, no per-token alloc).
             if (think_budget > 0 and next < vocab_texts_s.len) {
                 const tok_text = vocab_texts_s[next];
-                if (std.mem.indexOf(u8, tok_text, "<think>") != null) in_think_block = true;
-                if (std.mem.indexOf(u8, tok_text, "</think>") != null) in_think_block = false;
+                if (std.mem.find(u8, tok_text, "<think>") != null) in_think_block = true;
+                if (std.mem.find(u8, tok_text, "</think>") != null) in_think_block = false;
                 if (in_think_block) think_token_count += 1;
             }
 
@@ -8150,7 +8151,7 @@ pub fn run(config: ServerConfig) !void {
     server.start_time = timestamp();
     server.start_mono_ms = milliTimestamp();
 
-    var conv_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var conv_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (config.no_conv_store) {
         server.conv_store_path = null;
     } else if (config.conv_store_path) |p| {
@@ -8234,9 +8235,9 @@ pub fn run(config: ServerConfig) !void {
         // Port-in-use is by far the most common listen failure; give it an
         // hint naming the fix instead of a raw error name (matches pull/main error style).
         const msg = if (err == error.AddressInUse)
-            std.fmt.bufPrint(&buf, "Error: port {d} is already in use (another server may be running).\n  Start on a different port with --port <PORT>.\n", .{port}) catch ""
+            std.mem.print(&buf, "Error: port {d} is already in use (another server may be running).\n  Start on a different port with --port <PORT>.\n", .{port}) catch ""
         else
-            std.fmt.bufPrint(&buf, "Error: failed to listen on port {d}: {s}\n", .{ port, @errorName(err) }) catch "";
+            std.mem.print(&buf, "Error: failed to listen on port {d}: {s}\n", .{ port, @errorName(err) }) catch "";
         _ = std.posix.system.write(stderr_file.handle, msg.ptr, msg.len);
         return error.ListenError;
     };
@@ -8251,7 +8252,7 @@ pub fn run(config: ServerConfig) !void {
 
     const t = getTimeComponents();
     var buf: [hdr_buf_size]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, model_name, backend_name, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null) "yes" else "no" }) catch "";
+    const msg = std.mem.print(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, model_name, backend_name, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null) "yes" else "no" }) catch "";
     _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
 
     // Install graceful shutdown handlers for SIGTERM and SIGINT.
@@ -8408,9 +8409,9 @@ fn collectSseFrames(allocator: Allocator, raw: []const u8) !std.ArrayList([]cons
     var frames = std.ArrayList([]const u8).empty;
     errdefer frames.deinit(allocator);
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, raw, pos, "data: ")) |start| {
+    while (std.mem.findPos(u8, raw, pos, "data: ")) |start| {
         const payload_start = start + "data: ".len;
-        const end = std.mem.indexOfPos(u8, raw, payload_start, "\n\n") orelse break;
+        const end = std.mem.findPos(u8, raw, payload_start, "\n\n") orelse break;
         try frames.append(allocator, raw[payload_start..end]);
         pos = end + 2;
     }
@@ -8420,10 +8421,10 @@ fn collectSseFrames(allocator: Allocator, raw: []const u8) !std.ArrayList([]cons
 test "formatContentDeltaChunk emits content and finish reason" {
     var buf: [512]u8 = undefined;
     const chunk = formatContentDeltaChunk(&buf, "m", 7, 1234, "hello", "\"stop\"").?;
-    try std.testing.expect(std.mem.indexOf(u8, chunk, "\"content\":\"hello\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, chunk, "\"finish_reason\":\"stop\"") != null);
+    try std.testing.expect(std.mem.find(u8, chunk, "\"content\":\"hello\"") != null);
+    try std.testing.expect(std.mem.find(u8, chunk, "\"finish_reason\":\"stop\"") != null);
     const pending = formatContentDeltaChunk(&buf, "m", 7, 1234, "x", "null").?;
-    try std.testing.expect(std.mem.indexOf(u8, pending, "\"finish_reason\":null") != null);
+    try std.testing.expect(std.mem.find(u8, pending, "\"finish_reason\":null") != null);
     // Undersized buffer must be reported, not truncated.
     try std.testing.expect(formatContentDeltaChunk(buf[0..32], "m", 7, 1234, "hello", "\"stop\"") == null);
 }
@@ -8438,8 +8439,8 @@ test "writeStreamedContent emits single delta for short output" {
     var frames = try collectSseFrames(allocator, collected.items);
     defer frames.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), frames.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[0], "\"content\":\"hi\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[0], "\"finish_reason\":\"stop\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[0], "\"content\":\"hi\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[0], "\"finish_reason\":\"stop\"") != null);
 }
 
 test "writeStreamedContent splits oversized output across deltas" {
@@ -8456,18 +8457,18 @@ test "writeStreamedContent splits oversized output across deltas" {
     var frames = try collectSseFrames(allocator, collected.items);
     defer frames.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), frames.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[0], "\"finish_reason\":null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[1], "\"finish_reason\":null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[2], "\"finish_reason\":\"length\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[0], "\"finish_reason\":null") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[1], "\"finish_reason\":null") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[2], "\"finish_reason\":\"length\"") != null);
     // Reassembled pieces must equal the input exactly, no dropped bytes.
     var reassembled = std.ArrayList(u8).empty;
     defer reassembled.deinit(allocator);
     const fr_key = ",\"finish_reason\"";
     for (frames.items) |f| {
         const key = "\"content\":\"";
-        const s = std.mem.indexOf(u8, f, key).? + key.len;
-        const fr = std.mem.indexOf(u8, f, fr_key).?;
-        const e = std.mem.lastIndexOf(u8, f[0..fr], "\"").?;
+        const s = std.mem.find(u8, f, key).? + key.len;
+        const fr = std.mem.find(u8, f, fr_key).?;
+        const e = std.mem.findLast(u8, f[0..fr], "\"").?;
         try reassembled.appendSlice(allocator, f[s..e]);
     }
     try std.testing.expectEqualStrings(content, reassembled.items);
@@ -8483,8 +8484,8 @@ test "writeStreamedContent emits empty delta with finish reason" {
     var frames = try collectSseFrames(allocator, collected.items);
     defer frames.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), frames.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[0], "\"content\":\"\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames.items[0], "\"finish_reason\":\"stop\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[0], "\"content\":\"\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.items[0], "\"finish_reason\":\"stop\"") != null);
 }
 
 test "getTimeComponents wraps pre-epoch timestamps" {
@@ -8515,7 +8516,7 @@ test "log timestamps render with an explicit UTC marker" {
     sim_clock.setOverrideMs(3_661_000); // 1h 1m 1s
     const t = getTimeComponents();
     var buf: [32]u8 = undefined;
-    const line = try std.fmt.bufPrint(&buf, log_time_fmt ++ " req={d}\n", .{ t.hours, t.minutes, t.seconds, @as(u64, 7) });
+    const line = try std.mem.print(&buf, log_time_fmt ++ " req={d}\n", .{ t.hours, t.minutes, t.seconds, @as(u64, 7) });
     try std.testing.expectEqualStrings("[01:01:01Z] req=7\n", line);
 }
 
@@ -8776,12 +8777,12 @@ test "304 revalidates under the same cache key and claims no body" {
     // accepted gzip with the gzip entry, and one that carries
     // `Content-Length: 0` contradicts the length the 200 reported (RFC 9110
     // 15.4.5), which is how a revalidation turns into a truncated document.
-    try std.testing.expect(std.mem.indexOf(u8, not_modified_headers, "Vary: Accept-Encoding\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, not_modified_headers, "Cache-Control: private, no-cache\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, not_modified_headers, "Content-Length") == null);
+    try std.testing.expect(std.mem.find(u8, not_modified_headers, "Vary: Accept-Encoding\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, not_modified_headers, "Cache-Control: private, no-cache\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, not_modified_headers, "Content-Length") == null);
     // The same ETag names both the 200 and its 304, so a cache that stored
     // either one revalidates against the other.
-    try std.testing.expect(std.mem.indexOf(u8, not_modified_headers, "ETag") == null);
+    try std.testing.expect(std.mem.find(u8, not_modified_headers, "ETag") == null);
 }
 
 test "gzipAlloc shrinks the chat UI and round-trips" {
@@ -8806,12 +8807,12 @@ test "chat UI head pulls no third-party asset" {
     // loadMarkdown / loadHighlightJs), so nothing third-party sits on the first
     // paint. The pinned URL is the marker that the deferred loader is shipped at
     // all. The head may dns-prefetch the CDN hostname but must not fetch its assets.
-    const head_end = std.mem.indexOf(u8, html_page, "</head>").?;
+    const head_end = std.mem.find(u8, html_page, "</head>").?;
     const head = html_page[0..head_end];
-    try std.testing.expect(std.mem.indexOf(u8, head, "https://cdn.jsdelivr.net/npm/") == null);
-    try std.testing.expect(std.mem.indexOf(u8, head, "rel=\"dns-prefetch\" href=\"https://cdn.jsdelivr.net\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, head, "<script src=") == null);
-    try std.testing.expect(std.mem.indexOf(u8, html_page, "https://cdn.jsdelivr.net/npm/marked@") != null);
+    try std.testing.expect(std.mem.find(u8, head, "https://cdn.jsdelivr.net/npm/") == null);
+    try std.testing.expect(std.mem.find(u8, head, "rel=\"dns-prefetch\" href=\"https://cdn.jsdelivr.net\"") != null);
+    try std.testing.expect(std.mem.find(u8, head, "<script src=") == null);
+    try std.testing.expect(std.mem.find(u8, html_page, "https://cdn.jsdelivr.net/npm/marked@") != null);
 }
 
 test "chat UI streams by appending and times out a stalled CDN script" {
@@ -8822,12 +8823,12 @@ test "chat UI streams by appending and times out a stalled CDN script" {
     const markdown_source = @embedFile("../web/chat/markdown.ts");
     // Each stream flush used to reset textContent, rewriting the whole message
     // every 60ms; the DOM keeps one text node and appends the delta instead.
-    try std.testing.expect(std.mem.indexOf(u8, message_source, "node.appendData(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, message_source, "next.startsWith(painted)") != null);
+    try std.testing.expect(std.mem.find(u8, message_source, "node.appendData(") != null);
+    try std.testing.expect(std.mem.find(u8, message_source, "next.startsWith(painted)") != null);
     // A CDN that stalls fires no load or error event, so the load promise has
     // to give up on its own for the plain-text fallback to settle.
-    try std.testing.expect(std.mem.indexOf(u8, markdown_source, "CDN_SCRIPT_TIMEOUT_MS") != null);
-    try std.testing.expect(std.mem.indexOf(u8, markdown_source, "settle('timeout')") != null);
+    try std.testing.expect(std.mem.find(u8, markdown_source, "CDN_SCRIPT_TIMEOUT_MS") != null);
+    try std.testing.expect(std.mem.find(u8, markdown_source, "settle('timeout')") != null);
 }
 
 test "sanitizeClientRequestId accepts correlation tokens" {
@@ -8920,8 +8921,8 @@ test "nextAllowedToolCall skips undeclared names" {
     const ctx = testToolCallCtx(&tp, &reg);
     var pos: usize = 0;
     const first = nextAllowedToolCall(text, &pos, ctx) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, first, "get_weather") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "rm") == null);
+    try std.testing.expect(std.mem.find(u8, first, "get_weather") != null);
+    try std.testing.expect(std.mem.find(u8, first, "rm") == null);
     try std.testing.expect(nextAllowedToolCall(text, &pos, ctx) == null);
 }
 
@@ -8980,12 +8981,12 @@ test "buildResponsesToolCallResponse emits function_call items for declared tool
     const ctx = testToolCallCtx(&tp, &reg);
     var buf: [response_buf_size]u8 = undefined;
     const out = buildResponsesToolCallResponse(&buf, text, 7, 100, 3, 4, ctx);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"function_call\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"get_weather\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"arguments\":\"{\\\"city\\\": \\\"Paris\\\"}\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"type\":\"function_call\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"get_weather\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"arguments\":\"{\\\"city\\\": \\\"Paris\\\"}\"") != null);
     // The undeclared name never reaches the response.
-    try std.testing.expect(std.mem.indexOf(u8, out, "rm") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"total_tokens\":7") != null);
+    try std.testing.expect(std.mem.find(u8, out, "rm") == null);
+    try std.testing.expect(std.mem.find(u8, out, "\"total_tokens\":7") != null);
 }
 
 test "buildToolCallResponse stops at max_tool_calls_per_response" {
@@ -9018,7 +9019,7 @@ test "buildToolCallResponse stops at max_tool_calls_per_response" {
     // never become calls for the client to run.
     var counted: usize = 0;
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, out, pos, "\"id\":\"call_")) |at| {
+    while (std.mem.findPos(u8, out, pos, "\"id\":\"call_")) |at| {
         counted += 1;
         pos = at + 1;
     }
@@ -9052,7 +9053,7 @@ test "nextAllowedToolCall accepts registry names" {
     const ctx = testToolCallCtx(&tp, &reg);
     var pos: usize = 0;
     const hit = nextAllowedToolCall(text, &pos, ctx) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, hit, "search") != null);
+    try std.testing.expect(std.mem.find(u8, hit, "search") != null);
 }
 
 test "nextAllowedToolCall rejects payload without name" {
@@ -9487,7 +9488,7 @@ test "re-run: a replayed conversation create changes no stored state" {
     // exact sequence the route performs and asserts the property that matters:
     // run it twice, and the store holds what one run leaves.
     var path_buf: [256]u8 = undefined;
-    const store_path = std.fmt.bufPrint(&path_buf, "test_server_rerun_{d}.json", .{std.c.getpid()}) catch unreachable;
+    const store_path = std.mem.print(&path_buf, "test_server_rerun_{d}.json", .{std.c.getpid()}) catch unreachable;
     // `unlink` takes a C string and `bufPrint` does not NUL-terminate.
     var nul_buf: [257]u8 = undefined;
     @memcpy(nul_buf[0..store_path.len], store_path);
@@ -9536,7 +9537,7 @@ test "re-run: a replayed conversation create changes no stored state" {
             try std.testing.expect(new_id != 0);
             s.persistConversations();
             var nbuf: [clear_response_buf_size]u8 = undefined;
-            const body = std.fmt.bufPrint(&nbuf, "{{\"ok\":true,\"id\":{d}}}", .{new_id}) catch unreachable;
+            const body = std.mem.print(&nbuf, "{{\"ok\":true,\"id\":{d}}}", .{new_id}) catch unreachable;
             s.completeIdempotencyKey("200 OK", "application/json", body);
             return try allocator.dupe(u8, body);
         }
@@ -9705,7 +9706,7 @@ test "fuzz: all server functions" {
             {
                 const val = smith.valueWithHash(u16, 0x10);
                 var hdr_buf: [64]u8 = undefined;
-                const hdr = std.fmt.bufPrint(&hdr_buf, "Content-Length: {d}\r\nHost: x", .{val}) catch unreachable;
+                const hdr = std.mem.print(&hdr_buf, "Content-Length: {d}\r\nHost: x", .{val}) catch unreachable;
                 const parsed = http.parseContentLength(hdr);
                 std.debug.assert(parsed != null);
                 std.debug.assert(parsed.? == @as(usize, val));
@@ -9730,7 +9731,7 @@ test "fuzz: all server functions" {
                 // Must never crash; must not accept unless constant-time match
                 const accepted_junk = validateAuth(&server, auth_hdr[0..auth_len]);
                 // Random bytes matching the exact secret are vanishingly unlikely
-                std.debug.assert(!accepted_junk or std.mem.indexOf(u8, auth_hdr[0..auth_len], "fuzz-secret-key") != null);
+                std.debug.assert(!accepted_junk or std.mem.find(u8, auth_hdr[0..auth_len], "fuzz-secret-key") != null);
                 // Positive cases
                 std.debug.assert(validateAuth(&server, "Authorization: Bearer fuzz-secret-key\r\n"));
                 std.debug.assert(validateAuth(&server, "x-api-key: fuzz-secret-key\r\n"));
@@ -9798,7 +9799,7 @@ test "fuzz: all server functions" {
                 // Invariant: path + optional '?' + query reconstructs the input
                 if (pq.query.len == 0 and path_len > 0 and path_buf[path_len - 1] != '?') {
                     std.debug.assert(std.mem.eql(u8, pq.path, path_buf[0..path_len]));
-                } else if (std.mem.indexOf(u8, path_buf[0..path_len], "?")) |q| {
+                } else if (std.mem.find(u8, path_buf[0..path_len], "?")) |q| {
                     std.debug.assert(std.mem.eql(u8, pq.path, path_buf[0..q]));
                     std.debug.assert(std.mem.eql(u8, pq.query, path_buf[q + 1 .. path_len]));
                 }
@@ -9810,7 +9811,7 @@ test "fuzz: all server functions" {
                 _ = http.extractQueryParam(path_buf[0..path_len], "n_tokens");
 
                 var q_struct: [128]u8 = undefined;
-                const qn = std.fmt.bufPrint(&q_struct, "n_tokens={d}&foo={s}&n_tokens={d}", .{
+                const qn = std.mem.print(&q_struct, "n_tokens={d}&foo={s}&n_tokens={d}", .{
                     smith.valueWithHash(u16, 0x54),
                     key_buf[0..@min(key_len, 8)],
                     smith.valueWithHash(u16, 0x55),
@@ -9834,7 +9835,7 @@ test "fuzz: all server functions" {
 
                 // Structure-aware well-formed request lines
                 var good: [160]u8 = undefined;
-                const gn = std.fmt.bufPrint(&good, "POST /v1/chat/completions?n_tokens={d} HTTP/1.1", .{
+                const gn = std.mem.print(&good, "POST /v1/chat/completions?n_tokens={d} HTTP/1.1", .{
                     smith.valueWithHash(u16, 0x62),
                 }) catch unreachable;
                 const parsed = http.parseRequestLine(gn).?;
@@ -9858,7 +9859,7 @@ test "fuzz: all server functions" {
                     rand_toks.count <= out_ids.len);
 
                 var good_body: [128]u8 = undefined;
-                const bn = std.fmt.bufPrint(&good_body, "{{\"tokens\":[{d},{d},9999999999]}}", .{
+                const bn = std.mem.print(&good_body, "{{\"tokens\":[{d},{d},9999999999]}}", .{
                     smith.valueWithHash(u16, 0x72),
                     smith.valueWithHash(u32, 0x73),
                 }) catch unreachable;
@@ -9903,7 +9904,7 @@ test "fuzz: http.readHttpRequest over socket" {
             // request line.
             if (smith.valueWithHash(u8, 2) & 1 == 0) {
                 const body_len: usize = smith.valueWithHash(u8, 3) % 16;
-                const skeleton = std.fmt.bufPrint(
+                const skeleton = std.mem.print(
                     &payload_buf,
                     "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {d}\r\nHost: t\r\n\r\n",
                     .{body_len},
@@ -9945,7 +9946,7 @@ test "fuzz: http.readHttpRequest over socket" {
                         try std.testing.expect(@intFromPtr(s.ptr) + s.len <= @intFromPtr(&read_buf) + read_buf.len);
                     }
                     // The request-target is split on spaces before path/query exist.
-                    try std.testing.expect(std.mem.indexOfScalar(u8, req.path, ' ') == null);
+                    try std.testing.expect(std.mem.findScalar(u8, req.path, ' ') == null);
                 },
                 // Both are valid outcomes for arbitrary input.
                 .malformed => {},
@@ -9977,7 +9978,7 @@ test "fuzz: HTTP header and request-line helpers" {
                 const h0 = @intFromPtr(headers.ptr);
                 const h1 = h0 + headers.len;
                 try std.testing.expect(v0 >= h0 and v1 <= h1);
-                try std.testing.expect(std.mem.indexOf(u8, val, "\r\n") == null);
+                try std.testing.expect(std.mem.find(u8, val, "\r\n") == null);
             }
 
             // parseRequestLine + splitPathQuery: parsed slices stay inside the
@@ -9988,7 +9989,7 @@ test "fuzz: HTTP header and request-line helpers" {
                 for ([_][]const u8{ line.method, line.path, line.query }) |s| {
                     const s0 = @intFromPtr(s.ptr);
                     try std.testing.expect(s0 >= h0 and s0 + s.len <= h1);
-                    try std.testing.expect(std.mem.indexOfScalar(u8, s, ' ') == null);
+                    try std.testing.expect(std.mem.findScalar(u8, s, ' ') == null);
                 }
             }
 
@@ -10003,7 +10004,7 @@ test "fuzz: HTTP header and request-line helpers" {
             // regardless of surrounding junk (RFC 7230 §3.3.3 smuggling guard).
             _ = http.parseContentLength(headers);
             var dup_buf: [128]u8 = undefined;
-            const dup = std.fmt.bufPrint(&dup_buf, "Content-Length: 5\r\n{s}\r\ncontent-length: 7", .{headers[0..@min(headers.len, 64)]}) catch return;
+            const dup = std.mem.print(&dup_buf, "Content-Length: 5\r\n{s}\r\ncontent-length: 7", .{headers[0..@min(headers.len, 64)]}) catch return;
             try std.testing.expect(http.parseContentLength(dup) == null);
 
             // originMatchesHost: a positive verdict implies scheme-stripped
@@ -10017,7 +10018,7 @@ test "fuzz: HTTP header and request-line helpers" {
                 else
                     origin["http://".len..];
                 try std.testing.expect(std.ascii.eqlIgnoreCase(rest, host));
-                try std.testing.expect(std.mem.indexOfAny(u8, rest, "/@?#") == null);
+                try std.testing.expect(std.mem.findAny(u8, rest, "/@?#") == null);
             }
 
             // sanitizeClientRequestId: either rejects (0) or copies the whole
@@ -10131,15 +10132,15 @@ test "fuzz: model output tool-call, thinking, and tool-input parsers" {
             // bodies instead of only unrelated bytes.
             var args_buf: [320]u8 = undefined;
             const args = switch (smith.indexWithHash(3, 2)) {
-                0 => std.fmt.bufPrint(&args_buf, "{s}", .{n}) catch return,
-                1 => std.fmt.bufPrint(&args_buf, "\"{{\\\"{s}\"", .{n}) catch return,
-                else => std.fmt.bufPrint(&args_buf, "[\"{s}\"]", .{n}) catch return,
+                0 => std.mem.print(&args_buf, "{s}", .{n}) catch return,
+                1 => std.mem.print(&args_buf, "\"{{\\\"{s}\"", .{n}) catch return,
+                else => std.mem.print(&args_buf, "[\"{s}\"]", .{n}) catch return,
             };
             var payload_buf: [512]u8 = undefined;
-            const payload = std.fmt.bufPrint(&payload_buf, "{{\"name\":\"get_weather\",\"arguments\":{s}}}", .{args}) catch return;
+            const payload = std.mem.print(&payload_buf, "{{\"name\":\"get_weather\",\"arguments\":{s}}}", .{args}) catch return;
 
             var text_buf: [1024]u8 = undefined;
-            const text = std.fmt.bufPrint(&text_buf, "{s}<tool_call>{s}</tool_call><think>{s}</think>{s}", .{ n, payload, n, n }) catch return;
+            const text = std.mem.print(&text_buf, "{s}<tool_call>{s}</tool_call><think>{s}</think>{s}", .{ n, payload, n, n }) catch return;
 
             const ctx = testToolCallCtx(&tp, &reg);
             var pos: usize = 0;
@@ -10208,12 +10209,12 @@ test "deleting a conversation keeps the store as it was before the delete" {
     // until the next backup. Ordering guard: snapshotting after the save would
     // preserve the already-emptied store, and this test would see zero.
     const allocator = std.testing.allocator;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "test_server_delpredelete_{d}.json", .{std.c.getpid()}) catch unreachable;
-    var snap_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const snap = std.fmt.bufPrint(&snap_buf, "{s}.deleted", .{path}) catch unreachable;
-    var cpath: [std.fs.max_path_bytes:0]u8 = undefined;
-    var csnap: [std.fs.max_path_bytes:0]u8 = undefined;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.mem.print(&path_buf, "test_server_delpredelete_{d}.json", .{std.c.getpid()}) catch unreachable;
+    var snap_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const snap = std.mem.print(&snap_buf, "{s}.deleted", .{path}) catch unreachable;
+    var cpath: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    var csnap: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
     defer {
         @memcpy(cpath[0..path.len], path);
         cpath[path.len] = 0;
@@ -10283,7 +10284,7 @@ test "every sampling site that filters by min_p also applies xtc" {
 fn countCalls(source: []const u8, needle: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, source, i, needle)) |at| {
+    while (std.mem.findPos(u8, source, i, needle)) |at| {
         n += 1;
         i = at + needle.len;
     }
@@ -10339,10 +10340,10 @@ test "writeDecisionAnswer emits the System One shape per question type" {
         const q = systemone.Question{ .name = "tier", .kind = .choice, .options = &options };
         try writeDecisionAnswer(&w, q, &[_]f32{ 0.25, 0.75 });
         const out = w.buffered();
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"choice\":\"high\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"confidence\":0.750000") != null);
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"low\":0.250000") != null);
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"high\":0.750000") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"choice\":\"high\"") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"confidence\":0.750000") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"low\":0.250000") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"high\":0.750000") != null);
     }
 
     {
@@ -10356,9 +10357,9 @@ test "writeDecisionAnswer emits the System One shape per question type" {
         try writeDecisionAnswer(&w, q, &[_]f32{ 0.07, 0.91, 0.02 });
         const out = w.buffered();
         // Probability-weighted mean of the indices, so it lands off a level.
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"score\":0.950000") != null);
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"legend\":{\"0\":\"calm\",\"1\":\"mildly annoyed\",\"2\":\"angry\"}") != null);
-        try std.testing.expect(std.mem.indexOf(u8, out, "\"2\":0.020000") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"score\":0.950000") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"legend\":{\"0\":\"calm\",\"1\":\"mildly annoyed\",\"2\":\"angry\"}") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\"2\":0.020000") != null);
     }
 }
 
@@ -10372,8 +10373,8 @@ test "writeDecisionAnswer escapes names and option values" {
     try writeDecisionAnswer(&w, q, &[_]f32{ 0.9, 0.1 });
     const out = w.buffered();
     try std.testing.expect(std.mem.startsWith(u8, out, "\"say \\\"hi\\\"\":"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"choice\":\"a\\\"b\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"a\\\"b\":0.900000") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"choice\":\"a\\\"b\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"a\\\"b\":0.900000") != null);
 }
 
 test "known_endpoints route /v1/systemone as POST only" {

@@ -25,7 +25,7 @@ pub const PeerAddr = struct { host: [4]u8, port: u16 };
 pub fn parseIpv4(s: []const u8, out: *[4]u8) bool {
     if (s.len == 0) return false;
     if (s[0] == '.' or s[s.len - 1] == '.') return false;
-    if (std.mem.indexOf(u8, s, "..") != null) return false;
+    if (std.mem.find(u8, s, "..") != null) return false;
     var parts: [4]u8 = .{ 0, 0, 0, 0 };
     var part_idx: usize = 0;
     var acc: u32 = 0;
@@ -51,7 +51,7 @@ pub fn parseIpv4(s: []const u8, out: *[4]u8) bool {
 /// Parse "host:port" or "host" peer address string. Returns null on invalid input.
 pub fn parsePeerAddr(peers_str: []const u8, fallback_port: u16) ?PeerAddr {
     var result = PeerAddr{ .host = .{ 0, 0, 0, 0 }, .port = fallback_port };
-    if (std.mem.indexOfScalar(u8, peers_str, ':')) |colon| {
+    if (std.mem.findScalar(u8, peers_str, ':')) |colon| {
         result.port = std.fmt.parseInt(u16, peers_str[colon + 1 ..], 10) catch return null;
         if (!parseIpv4(peers_str[0..colon], &result.host)) return null;
     } else {

@@ -242,35 +242,35 @@ fn fmtCompact(buf: *[16]u8, n: u64) []const u8 {
     if (n >= 1_000_000_000) {
         const b = n / 1_000_000_000;
         const frac = (n % 1_000_000_000) / 100_000_000;
-        if (frac > 0) return std.fmt.bufPrint(buf, "{d}.{d}B", .{ b, frac }) catch "";
-        return std.fmt.bufPrint(buf, "{d}B", .{b}) catch "";
+        if (frac > 0) return std.mem.print(buf, "{d}.{d}B", .{ b, frac }) catch "";
+        return std.mem.print(buf, "{d}B", .{b}) catch "";
     }
     if (n >= 1_000_000) {
         const m = n / 1_000_000;
         const frac = (n % 1_000_000) / 100_000;
-        if (frac > 0) return std.fmt.bufPrint(buf, "{d}.{d}M", .{ m, frac }) catch "";
-        return std.fmt.bufPrint(buf, "{d}M", .{m}) catch "";
+        if (frac > 0) return std.mem.print(buf, "{d}.{d}M", .{ m, frac }) catch "";
+        return std.mem.print(buf, "{d}M", .{m}) catch "";
     }
     if (n >= 1_000) {
-        return std.fmt.bufPrint(buf, "{d}K", .{n / 1_000}) catch "";
+        return std.mem.print(buf, "{d}K", .{n / 1_000}) catch "";
     }
-    return std.fmt.bufPrint(buf, "{d}", .{n}) catch "";
+    return std.mem.print(buf, "{d}", .{n}) catch "";
 }
 
 /// Formats milliseconds as duration: 21515 → "21.5s", 800 → "800ms".
 fn fmtDuration(buf: *[16]u8, ms: u64) []const u8 {
     if (ms >= duration_whole_seconds_threshold) {
-        return std.fmt.bufPrint(buf, "{d}s", .{ms / 1000}) catch "";
+        return std.mem.print(buf, "{d}s", .{ms / 1000}) catch "";
     }
     if (ms >= 1_000) {
-        return std.fmt.bufPrint(buf, "{d}.{d}s", .{ ms / 1000, (ms % 1000) / duration_tenths_divisor }) catch "";
+        return std.mem.print(buf, "{d}.{d}s", .{ ms / 1000, (ms % 1000) / duration_tenths_divisor }) catch "";
     }
-    return std.fmt.bufPrint(buf, "{d}ms", .{ms}) catch "";
+    return std.mem.print(buf, "{d}ms", .{ms}) catch "";
 }
 
 /// Append formatted text to a position-tracked buffer. Silently truncates on overflow.
 fn bufAppend(b: []u8, p: *usize, comptime fmt_str: []const u8, args: anytype) void {
-    const s = std.fmt.bufPrint(b[p.*..], fmt_str, args) catch return;
+    const s = std.mem.print(b[p.*..], fmt_str, args) catch return;
     p.* += s.len;
 }
 
@@ -340,7 +340,7 @@ pub const Display = struct {
         const safe_name = sanitizeMetadata(&name_san_buf, info.name);
         var buf: [out_buf_size]u8 = undefined;
         const text = if (self.verbose)
-            std.fmt.bufPrint(&buf, "agave {s} \xc2\xb7 {s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s} \xc2\xb7 {s} \xc2\xb7 {d}L/{d}E/{d}FFN/{d}H/{d}KV/hd{d} ({d}+{d}ms)\n", .{
+            std.mem.print(&buf, "agave {s} \xc2\xb7 {s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s} \xc2\xb7 {s} \xc2\xb7 {d}L/{d}E/{d}FFN/{d}H/{d}KV/hd{d} ({d}+{d}ms)\n", .{
                 safe_name,
                 info.arch_name,
                 info.quant,
@@ -357,7 +357,7 @@ pub const Display = struct {
                 info.warmup_ms,
             }) catch return
         else
-            std.fmt.bufPrint(&buf, "agave {s} \xc2\xb7 {s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s} \xc2\xb7 {s}\n", .{
+            std.mem.print(&buf, "agave {s} \xc2\xb7 {s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s} \xc2\xb7 {s}\n", .{
                 safe_name,
                 info.arch_name,
                 info.quant,
@@ -401,11 +401,11 @@ pub const Display = struct {
         if (info.n_params > 0) {
             var pb: [16]u8 = undefined;
             const ps = fmtCompact(&pb, info.n_params);
-            lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{s} \xc2\xb7 {s} \xc2\xb7 {s} params \xc2\xb7 {d:.1}{s} \xc2\xb7 {d:.1} bits/weight", .{
+            lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{s} \xc2\xb7 {s} \xc2\xb7 {s} params \xc2\xb7 {d:.1}{s} \xc2\xb7 {d:.1} bits/weight", .{
                 info.arch_name, info.quant, ps, fsize.val, fsize.unit, info.bitsPerWeight(),
             }) catch "";
         } else {
-            lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s}", .{
+            lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{s} \xc2\xb7 {s} \xc2\xb7 {d:.1}{s}", .{
                 info.arch_name, info.quant, fsize.val, fsize.unit,
             }) catch "";
         }
@@ -416,19 +416,19 @@ pub const Display = struct {
             const has_ff = info.ff_dim > 0;
             const has_exp = info.n_experts > 0;
             if (has_ff and has_exp) {
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 FFN {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d} \xc2\xb7 {d}/{d} experts", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 FFN {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d} \xc2\xb7 {d}/{d} experts", .{
                     info.n_layers, info.n_embed, info.ff_dim, info.n_heads, info.n_kv_heads, info.head_dim, info.n_experts_used, info.n_experts,
                 }) catch "";
             } else if (has_ff) {
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 FFN {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d}", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 FFN {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d}", .{
                     info.n_layers, info.n_embed, info.ff_dim, info.n_heads, info.n_kv_heads, info.head_dim,
                 }) catch "";
             } else if (has_exp) {
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d} \xc2\xb7 {d}/{d} experts", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d} \xc2\xb7 {d}/{d} experts", .{
                     info.n_layers, info.n_embed, info.n_heads, info.n_kv_heads, info.head_dim, info.n_experts_used, info.n_experts,
                 }) catch "";
             } else {
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d}", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{d} layers \xc2\xb7 embed {d} \xc2\xb7 {d} heads ({d} KV) \xc2\xb7 dim {d}", .{
                     info.n_layers, info.n_embed, info.n_heads, info.n_kv_heads, info.head_dim,
                 }) catch "";
             }
@@ -442,7 +442,7 @@ pub const Display = struct {
             if (info.vocab_size > 0) {
                 var nb: [16]u8 = undefined;
                 const ns = fmtCompact(&nb, info.vocab_size);
-                const s = std.fmt.bufPrint(line_bufs[n_lines][p..], "{s} vocab", .{ns}) catch "";
+                const s = std.mem.print(line_bufs[n_lines][p..], "{s} vocab", .{ns}) catch "";
                 p += s.len;
             }
             if (info.ctx_size > 0) {
@@ -468,13 +468,13 @@ pub const Display = struct {
                 if (kv_elems != null and kv_bytes > 0) {
                     const kvs = formatSize(kv_bytes);
                     const kv_label = info.kv_type_name;
-                    const s = std.fmt.bufPrint(line_bufs[n_lines][p..], "{s} context \xc2\xb7 KV cache {s} ({d:.1}{s})", .{ ns, kv_label, kvs.val, kvs.unit }) catch "";
+                    const s = std.mem.print(line_bufs[n_lines][p..], "{s} context \xc2\xb7 KV cache {s} ({d:.1}{s})", .{ ns, kv_label, kvs.val, kvs.unit }) catch "";
                     p += s.len;
                 } else if (kv_elems == null) {
-                    const s = std.fmt.bufPrint(line_bufs[n_lines][p..], "{s} context \xc2\xb7 KV cache n/a (size overflows)", .{ns}) catch "";
+                    const s = std.mem.print(line_bufs[n_lines][p..], "{s} context \xc2\xb7 KV cache n/a (size overflows)", .{ns}) catch "";
                     p += s.len;
                 } else {
-                    const s = std.fmt.bufPrint(line_bufs[n_lines][p..], "{s} context", .{ns}) catch "";
+                    const s = std.mem.print(line_bufs[n_lines][p..], "{s} context", .{ns}) catch "";
                     p += s.len;
                 }
             }
@@ -487,7 +487,7 @@ pub const Display = struct {
                 }
                 var nb: [16]u8 = undefined;
                 const ns = fmtCompact(&nb, @as(u64, @intFromFloat(info.rope_theta)));
-                const s = std.fmt.bufPrint(line_bufs[n_lines][p..], "RoPE \xce\xb8={s}", .{ns}) catch "";
+                const s = std.mem.print(line_bufs[n_lines][p..], "RoPE \xce\xb8={s}", .{ns}) catch "";
                 p += s.len;
             }
             if (p > 0) {
@@ -501,11 +501,11 @@ pub const Display = struct {
             if (info.warmup_ms > 0) {
                 var db: [16]u8 = undefined;
                 const ds = fmtDuration(&db, info.warmup_ms);
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{s} \xc2\xb7 {d}ms load + {s} warmup", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{s} \xc2\xb7 {d}ms load + {s} warmup", .{
                     info.be_name, info.load_ms, ds,
                 }) catch "";
             } else {
-                lines[n_lines] = std.fmt.bufPrint(&line_bufs[n_lines], "{s} \xc2\xb7 loaded in {d}ms", .{
+                lines[n_lines] = std.mem.print(&line_bufs[n_lines], "{s} \xc2\xb7 loaded in {d}ms", .{
                     info.be_name, info.load_ms,
                 }) catch "";
             }
@@ -700,7 +700,7 @@ pub const Display = struct {
     pub fn showPrefillStart(self: Display, token_count: usize) void {
         if (self.mode == .json) return;
         var buf: [out_buf_size]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "prefill {d} tokens...", .{token_count}) catch return;
+        const text = std.mem.print(&buf, "prefill {d} tokens...", .{token_count}) catch return;
         writeStderr(text);
     }
 
@@ -729,7 +729,7 @@ pub const Display = struct {
     pub fn printStatsPlain(self: Display, stats: GenStats) void {
         var buf: [out_buf_size]u8 = undefined;
         const text = if (self.verbose)
-            std.fmt.bufPrint(&buf, "{d} tok \xc2\xb7 {d:.1} tok/s \xc2\xb7 prefill {d} tok in {d}ms ({d:.0} tok/s)\n", .{
+            std.mem.print(&buf, "{d} tok \xc2\xb7 {d:.1} tok/s \xc2\xb7 prefill {d} tok in {d}ms ({d:.0} tok/s)\n", .{
                 stats.token_count,
                 stats.tokPerSec(),
                 stats.prefill_token_count,
@@ -737,7 +737,7 @@ pub const Display = struct {
                 stats.prefillTokPerSec(),
             }) catch return
         else
-            std.fmt.bufPrint(&buf, "{d} tok \xc2\xb7 {d:.1} tok/s \xc2\xb7 {d}ms prefill\n", .{
+            std.mem.print(&buf, "{d} tok \xc2\xb7 {d:.1} tok/s \xc2\xb7 {d}ms prefill\n", .{
                 stats.token_count,
                 stats.tokPerSec(),
                 stats.prefill_ms,
@@ -754,7 +754,7 @@ pub const Display = struct {
     pub fn printJsonPrompt(_: Display, info: ModelInfo, output_text: []const u8, stats: GenStats) void {
         emitJsonPrompt(info, output_text, stats) catch |err| {
             var buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "Error: --json output was not written ({s}); the response text and metadata exceed the {d} byte JSON buffer. Re-run with a smaller --max-tokens.\n", .{ @errorName(err), json_out_buf_size }) catch return;
+            const msg = std.mem.print(&buf, "Error: --json output was not written ({s}); the response text and metadata exceed the {d} byte JSON buffer. Re-run with a smaller --max-tokens.\n", .{ @errorName(err), json_out_buf_size }) catch return;
             writeStderr(msg);
         };
     }
@@ -806,7 +806,7 @@ pub const Display = struct {
     pub fn printJsonModelInfo(_: Display, info: ModelInfo) void {
         emitJsonModelInfo(info) catch |err| {
             var buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "Error: --model-info --json was not written ({s}); the metadata exceeds the {d} byte JSON buffer.\n", .{ @errorName(err), out_buf_size }) catch return;
+            const msg = std.mem.print(&buf, "Error: --model-info --json was not written ({s}); the metadata exceeds the {d} byte JSON buffer.\n", .{ @errorName(err), out_buf_size }) catch return;
             writeStderr(msg);
         };
     }
@@ -868,7 +868,7 @@ pub const Display = struct {
         // Format as "1.2GB"
         {
             var sbuf: [file_size_buf_size]u8 = undefined;
-            const stxt = std.fmt.bufPrint(&sbuf, "{d:.1}{s}", .{ fsize.val, fsize.unit }) catch "?";
+            const stxt = std.mem.print(&sbuf, "{d:.1}{s}", .{ fsize.val, fsize.unit }) catch "?";
             try jw.write(stxt);
         }
         try jw.objectField("load_ms");
@@ -1102,7 +1102,7 @@ test "sanitizeMetadata does not split a trailing UTF-8 character" {
 
 test "version is non-empty semver-shaped product string" {
     try std.testing.expect(version.len >= 5);
-    try std.testing.expect(std.mem.indexOfScalar(u8, version, '.') != null);
+    try std.testing.expect(std.mem.findScalar(u8, version, '.') != null);
 }
 
 test "Display.init" {

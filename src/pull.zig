@@ -90,7 +90,7 @@ fn sleepRetry(attempt: u32) void {
 /// bypass), spaces, quotes, and other URL/JSON metacharacters.
 fn isSafeFilename(name: []const u8) bool {
     if (name.len == 0 or name.len > 255) return false;
-    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    if (std.mem.find(u8, name, "..") != null) return false;
     for (name) |c| {
         switch (c) {
             'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
@@ -262,7 +262,7 @@ pub const PullError = error{
 /// Print a formatted message to stderr.
 fn eprint(comptime fmt: []const u8, args: anytype) void {
     var buf: [print_buf_size]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    const text = std.mem.print(&buf, fmt, args) catch return;
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 
@@ -414,14 +414,14 @@ pub fn parseArgs(args_iter: *std.process.Args.Iterator) PullError!?PullArgs {
     }
 
     // Validate org/repo format: exactly one slash, no path traversal.
-    const slash_pos = std.mem.indexOfScalar(u8, result.repo, '/') orelse {
+    const slash_pos = std.mem.findScalar(u8, result.repo, '/') orelse {
         eprint("Error: repository must be in 'org/repo' format, got '{s}'\n", .{result.repo});
         eprint("  Example: agave pull Qwen/Qwen3.5-27B-GGUF\n", .{});
         return PullError.InvalidRepoFormat;
     };
-    if (std.mem.indexOfScalarPos(u8, result.repo, slash_pos + 1, '/') != null or
+    if (std.mem.findScalarPos(u8, result.repo, slash_pos + 1, '/') != null or
         slash_pos == 0 or slash_pos == result.repo.len - 1 or
-        std.mem.indexOf(u8, result.repo, "..") != null or
+        std.mem.find(u8, result.repo, "..") != null or
         !isValidRepoName(result.repo))
     {
         eprint("Error: repository must be in 'org/repo' format, got '{s}'\n", .{result.repo});
@@ -478,7 +478,7 @@ pub fn listModelFiles(allocator: Allocator, repo: []const u8, token: ?[]const u8
     const arena_alloc = arena.allocator();
 
     // Build API URL: {endpoint}/api/models/{repo}
-    const url = std.fmt.allocPrint(arena_alloc, "{s}/api/models/{s}", .{ try hfApiBase(), repo }) catch |e| switch (e) {
+    const url = arena_alloc.print("{s}/api/models/{s}", .{ try hfApiBase(), repo }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
     };
 
@@ -764,9 +764,9 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
             const size_gb = @as(f64, @floatFromInt(f.size)) / bytes_per_gb;
             var buf: [print_buf_size]u8 = undefined;
             if (f.size > 0) {
-                fileWrite(stdout, std.fmt.bufPrint(&buf, "  {s}  ({d:.1} GB)\n", .{ f.filename, size_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ f.filename, size_gb }) catch continue);
             } else {
-                fileWrite(stdout, std.fmt.bufPrint(&buf, "  {s}\n", .{f.filename}) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{f.filename}) catch continue);
             }
         }
     }
@@ -775,13 +775,13 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
         if (files.len > 0) fileWrite(stdout, "\n");
         var buf: [print_buf_size]u8 = undefined;
         const total_gb = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gb;
-        fileWrite(stdout, std.fmt.bufPrint(&buf, "SafeTensors:  {d} shard(s)  ({d:.1} GB total)\n", .{ st.shards.len, total_gb }) catch "SafeTensors:\n");
+        fileWrite(stdout, std.mem.print(&buf, "SafeTensors:  {d} shard(s)  ({d:.1} GB total)\n", .{ st.shards.len, total_gb }) catch "SafeTensors:\n");
         for (st.shards, st.shard_sizes) |shard, size| {
             if (size > 0) {
                 const shard_gb = @as(f64, @floatFromInt(size)) / bytes_per_gb;
-                fileWrite(stdout, std.fmt.bufPrint(&buf, "  {s}  ({d:.1} GB)\n", .{ shard, shard_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ shard, shard_gb }) catch continue);
             } else {
-                fileWrite(stdout, std.fmt.bufPrint(&buf, "  {s}\n", .{shard}) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{shard}) catch continue);
             }
         }
         if (st.has_config) fileWrite(stdout, "  config.json\n");
@@ -805,7 +805,7 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
     var auth_buf: [256]u8 = undefined;
     defer @memset(&auth_buf, 0);
     const auth_value = if (token) |t|
-        std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{t}) catch return PullError.HttpRequestFailed
+        std.mem.print(&auth_buf, "Bearer {s}", .{t}) catch return PullError.HttpRequestFailed
     else
         null;
 
@@ -894,13 +894,13 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
 
     // HF_HOME takes highest precedence (e.g. /data/huggingface)
     if (config.getenv("HF_HOME")) |hf_home| {
-        return std.fmt.allocPrint(allocator, "{s}/hub/models--{s}", .{ hf_home, repo_escaped }) catch
+        return allocator.print("{s}/hub/models--{s}", .{ hf_home, repo_escaped }) catch
             return error.OutOfMemory;
     }
 
     // XDG_CACHE_HOME overrides default cache location
     if (config.getenv("XDG_CACHE_HOME")) |xdg| {
-        return std.fmt.allocPrint(allocator, "{s}/huggingface/hub/models--{s}", .{ xdg, repo_escaped }) catch
+        return allocator.print("{s}/huggingface/hub/models--{s}", .{ xdg, repo_escaped }) catch
             return error.OutOfMemory;
     }
 
@@ -910,7 +910,7 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
         return PullError.HomeNotSet;
     };
 
-    return std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/hub/models--{s}", .{ home, repo_escaped }) catch
+    return allocator.print("{s}/.cache/huggingface/hub/models--{s}", .{ home, repo_escaped }) catch
         return error.OutOfMemory;
 }
 
@@ -955,9 +955,9 @@ const CachePaths = struct {
 fn cachePaths(pa: Allocator, repo: []const u8, commit_sha: []const u8) (PullError || Allocator.Error)!CachePaths {
     const cache_dir = try hfCacheDir(pa, repo);
     const paths = CachePaths{
-        .blobs = try std.fmt.allocPrint(pa, "{s}/blobs", .{cache_dir}),
-        .snapshots = try std.fmt.allocPrint(pa, "{s}/snapshots/{s}", .{ cache_dir, commit_sha }),
-        .refs = try std.fmt.allocPrint(pa, "{s}/refs", .{cache_dir}),
+        .blobs = try pa.print("{s}/blobs", .{cache_dir}),
+        .snapshots = try pa.print("{s}/snapshots/{s}", .{ cache_dir, commit_sha }),
+        .refs = try pa.print("{s}/refs", .{cache_dir}),
     };
     try ensureDir(paths.blobs);
     try ensureDir(paths.snapshots);
@@ -989,7 +989,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     };
 
     // Split repo into org and name.
-    const slash_idx = std.mem.indexOfScalar(u8, repo, '/') orelse {
+    const slash_idx = std.mem.findScalar(u8, repo, '/') orelse {
         eprint("Warning: repo '{s}' has no org/name separator, skipping agave symlink\n", .{repo});
         return;
     };
@@ -997,7 +997,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     const name = repo[slash_idx + 1 ..];
 
     // Create $HOME/.cache/agave/models/{org}/
-    const agave_dir = std.fmt.allocPrint(allocator, "{s}/.cache/agave/models/{s}", .{ home, org }) catch {
+    const agave_dir = allocator.print("{s}/.cache/agave/models/{s}", .{ home, org }) catch {
         eprint("Warning: OOM creating agave cache path for {s}/{s}\n", .{ org, name });
         return;
     };
@@ -1008,7 +1008,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     };
 
     // Create symlink: $HOME/.cache/agave/models/{org}/{repo_name} -> snapshot_dir
-    const link_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ agave_dir, name }) catch {
+    const link_path = allocator.print("{s}/{s}", .{ agave_dir, name }) catch {
         eprint("Warning: OOM creating agave symlink path for {s}/{s}\n", .{ org, name });
         return;
     };
@@ -1016,7 +1016,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
 
     // Atomic symlink replacement: create at temp path with a unique suffix to
     // prevent TOCTOU races (CWE-367), then rename over target.
-    const tmp_path = std.fmt.allocPrint(allocator, "{s}.tmp.{x}", .{
+    const tmp_path = allocator.print("{s}.tmp.{x}", .{
         link_path, tempSuffix(),
     }) catch {
         eprint("Warning: OOM creating temp path for agave symlink {s}/{s}\n", .{ org, name });
@@ -1132,7 +1132,7 @@ fn downloadFile(
     token: ?[]const u8,
     expected_size: u64,
 ) PullError!void {
-    const url = std.fmt.allocPrint(allocator, "{s}/{s}/resolve/main/{s}", .{ try hfApiBase(), repo, filename }) catch
+    const url = allocator.print("{s}/{s}/resolve/main/{s}", .{ try hfApiBase(), repo, filename }) catch
         return PullError.DownloadFailed;
     defer allocator.free(url);
 
@@ -1228,13 +1228,13 @@ fn downloadFileOnce(
     var auth_buf: [256]u8 = undefined;
     defer @memset(&auth_buf, 0);
     const auth_value: ?[]const u8 = if (token) |t|
-        std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{t}) catch return PullError.DownloadFailed
+        std.mem.print(&auth_buf, "Bearer {s}", .{t}) catch return PullError.DownloadFailed
     else
         null;
 
     var range_buf: [64]u8 = undefined;
     const range_value: ?[]const u8 = if (existing_size > 0)
-        std.fmt.bufPrint(&range_buf, "bytes={d}-", .{existing_size}) catch return PullError.DownloadFailed
+        std.mem.print(&range_buf, "bytes={d}-", .{existing_size}) catch return PullError.DownloadFailed
     else
         null;
 
@@ -1508,13 +1508,13 @@ fn detectGgufShardCount(filename: []const u8) u32 {
     if (!std.mem.endsWith(u8, filename, gguf_sfx)) return 0;
     const stem = filename[0 .. filename.len - gguf_sfx.len];
     // Find the last two hyphen-separated digit groups: "…-NNNNN-of-MMMMM"
-    const of_pos = std.mem.lastIndexOf(u8, stem, "-of-") orelse return 0;
+    const of_pos = std.mem.findLast(u8, stem, "-of-") orelse return 0;
     const total_str = stem[of_pos + 4 ..];
     const total = std.fmt.parseInt(u32, total_str, 10) catch return 0;
     if (total < 2) return 0;
     // Verify the preceding group is also digits
     const pre = stem[0..of_pos];
-    const dash_pos = std.mem.lastIndexOfScalar(u8, pre, '-') orelse return 0;
+    const dash_pos = std.mem.findScalarLast(u8, pre, '-') orelse return 0;
     const idx_str = pre[dash_pos + 1 ..];
     _ = std.fmt.parseInt(u32, idx_str, 10) catch return 0;
     return total;
@@ -1528,16 +1528,16 @@ fn buildShardFilename(allocator: Allocator, shard1: []const u8, idx: u32, total:
     // check the suffix rather than trusting the caller's shard count.
     if (!std.mem.endsWith(u8, shard1, gguf_sfx)) return error.InvalidShardName;
     const stem = shard1[0 .. shard1.len - gguf_sfx.len];
-    const of_pos = std.mem.lastIndexOf(u8, stem, "-of-") orelse return error.InvalidShardName;
-    const pre_dash = std.mem.lastIndexOfScalar(u8, stem[0..of_pos], '-') orelse return error.InvalidShardName;
+    const of_pos = std.mem.findLast(u8, stem, "-of-") orelse return error.InvalidShardName;
+    const pre_dash = std.mem.findScalarLast(u8, stem[0..of_pos], '-') orelse return error.InvalidShardName;
     const base = stem[0 .. pre_dash + 1]; // includes trailing dash
     const idx1_str = stem[pre_dash + 1 .. of_pos];
     const width = idx1_str.len; // e.g. 5 for "00001"
     // Format idx and total with zero-padding to match original width
     var idx_buf: [16]u8 = undefined;
     var tot_buf: [16]u8 = undefined;
-    const idx_raw = std.fmt.bufPrint(&idx_buf, "{d}", .{idx}) catch return error.InvalidShardName;
-    const tot_raw = std.fmt.bufPrint(&tot_buf, "{d}", .{total}) catch return error.InvalidShardName;
+    const idx_raw = std.mem.print(&idx_buf, "{d}", .{idx}) catch return error.InvalidShardName;
+    const tot_raw = std.mem.print(&tot_buf, "{d}", .{total}) catch return error.InvalidShardName;
     // Guard against malformed filenames where digit width is too narrow for the values.
     if (idx_raw.len > width or tot_raw.len > width) return error.InvalidShardName;
     // Pad with leading zeros
@@ -1545,7 +1545,7 @@ fn buildShardFilename(allocator: Allocator, shard1: []const u8, idx: u32, total:
     @memcpy(idx_padded[width - idx_raw.len .. width], idx_raw);
     var tot_padded: [16]u8 = @splat('0');
     @memcpy(tot_padded[width - tot_raw.len .. width], tot_raw);
-    return std.fmt.allocPrint(allocator, "{s}{s}-of-{s}{s}", .{
+    return allocator.print("{s}{s}-of-{s}{s}", .{
         base, idx_padded[0..width], tot_padded[0..width], gguf_sfx,
     });
 }
@@ -1603,7 +1603,7 @@ fn pullGgufModel(
     const refs_dir = cache.refs;
 
     // Check if already downloaded.
-    const blob_path = std.fmt.allocPrint(pa, "{s}/{s}", .{ blobs_dir, selected.filename }) catch return error.OutOfMemory;
+    const blob_path = pa.print("{s}/{s}", .{ blobs_dir, selected.filename }) catch return error.OutOfMemory;
 
     const already_complete = isLocalBlobComplete(blob_path, selected.size);
     if (already_complete) {
@@ -1638,8 +1638,8 @@ fn pullGgufModel(
                 }
             }
             const shard_gb = @as(f64, @floatFromInt(shard_size)) / bytes_per_gb;
-            const shard_blob = std.fmt.allocPrint(pa, "{s}/{s}", .{ blobs_dir, shard_name }) catch return error.OutOfMemory;
-            const shard_link = std.fmt.allocPrint(pa, "{s}/{s}", .{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
+            const shard_blob = pa.print("{s}/{s}", .{ blobs_dir, shard_name }) catch return error.OutOfMemory;
+            const shard_link = pa.print("{s}/{s}", .{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
 
             const shard_done = isLocalBlobComplete(shard_blob, shard_size);
             if (shard_done) {
@@ -1651,7 +1651,7 @@ fn pullGgufModel(
                 try downloadFile(allocator, args.repo, shard_name, shard_blob, args.token, shard_size);
                 eprint("  shard {d}/{d} complete.\n", .{ shard_idx, total_shards });
             }
-            try atomicSymlink(pa, std.fmt.allocPrint(pa, "../../blobs/{s}", .{shard_name}) catch return error.OutOfMemory, shard_link);
+            try atomicSymlink(pa, pa.print("../../blobs/{s}", .{shard_name}) catch return error.OutOfMemory, shard_link);
         }
     }
 
@@ -1661,10 +1661,10 @@ fn pullGgufModel(
     }
 
     // Create snapshot symlink (relative path).
-    const snapshot_link = std.fmt.allocPrint(pa, "{s}/{s}", .{ snapshots_dir, selected.filename }) catch
+    const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, selected.filename }) catch
         return error.OutOfMemory;
 
-    const relative_blob = std.fmt.allocPrint(pa, "../../blobs/{s}", .{selected.filename}) catch
+    const relative_blob = pa.print("../../blobs/{s}", .{selected.filename}) catch
         return error.OutOfMemory;
 
     try atomicSymlink(pa, relative_blob, snapshot_link);
@@ -1700,7 +1700,7 @@ fn pullSafeTensorsModel(
     const refs_dir = cache.refs;
 
     for (st.shards, st.shard_sizes, 0..) |shard, expected_size, i| {
-        const blob_path = std.fmt.allocPrint(pa, "{s}/{s}", .{ blobs_dir, shard }) catch return error.OutOfMemory;
+        const blob_path = pa.print("{s}/{s}", .{ blobs_dir, shard }) catch return error.OutOfMemory;
 
         const already_complete = isLocalBlobComplete(blob_path, expected_size);
         if (already_complete) {
@@ -1713,11 +1713,11 @@ fn pullSafeTensorsModel(
         }
 
         // Create snapshot symlink for this shard.
-        const snapshot_link = std.fmt.allocPrint(pa, "{s}/{s}", .{ snapshots_dir, shard }) catch {
+        const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, shard }) catch {
             eprint("Warning: OOM creating symlink for shard {s}\n", .{shard});
             continue;
         };
-        const relative_blob = std.fmt.allocPrint(pa, "../../blobs/{s}", .{shard}) catch {
+        const relative_blob = pa.print("../../blobs/{s}", .{shard}) catch {
             eprint("Warning: OOM creating symlink for shard {s}\n", .{shard});
             continue;
         };
@@ -1760,7 +1760,7 @@ fn pullSidecarFile(
     filename: []const u8,
     expected_size: u64,
 ) (PullError || Allocator.Error)!void {
-    const blob_path = std.fmt.allocPrint(pa, "{s}/{s}", .{ blobs_dir, filename }) catch
+    const blob_path = pa.print("{s}/{s}", .{ blobs_dir, filename }) catch
         return error.OutOfMemory;
     if (isLocalBlobComplete(blob_path, expected_size)) {
         eprint("Already downloaded: {s}\n", .{filename});
@@ -1770,9 +1770,9 @@ fn pullSidecarFile(
         // complete is accepted by every later run's size check.
         try downloadFile(allocator, args.repo, filename, blob_path, args.token, expected_size);
     }
-    const snapshot_link = std.fmt.allocPrint(pa, "{s}/{s}", .{ snapshots_dir, filename }) catch
+    const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, filename }) catch
         return error.OutOfMemory;
-    const relative_blob = std.fmt.allocPrint(pa, "../../blobs/{s}", .{filename}) catch
+    const relative_blob = pa.print("../../blobs/{s}", .{filename}) catch
         return error.OutOfMemory;
     try atomicSymlink(pa, relative_blob, snapshot_link);
 }
@@ -1781,7 +1781,7 @@ fn pullSidecarFile(
 /// Errors are returned: a snapshot link that is not published makes the whole
 /// pull unusable, and the path is printed to stdout for scripting.
 fn atomicSymlink(pa: Allocator, target: []const u8, link_path: []const u8) !void {
-    const tmp_link = try std.fmt.allocPrint(pa, "{s}.tmp.{x}", .{
+    const tmp_link = try pa.print("{s}.tmp.{x}", .{
         link_path, tempSuffix(),
     });
     defer pa.free(tmp_link);
@@ -1800,7 +1800,7 @@ fn atomicSymlink(pa: Allocator, target: []const u8, link_path: []const u8) !void
 
 /// Write the commit SHA to refs/main.
 fn writeRefsMain(pa: Allocator, refs_dir: []const u8, commit_sha: []const u8) void {
-    const refs_main = std.fmt.allocPrint(pa, "{s}/main", .{refs_dir}) catch |err| {
+    const refs_main = pa.print("{s}/main", .{refs_dir}) catch |err| {
         eprint("Warning: could not allocate refs/main path: {}\n", .{err});
         return;
     };
@@ -2127,7 +2127,7 @@ test "isLocalBlobComplete rejects truncated sidecar so rerun re-downloads" {
     const io = std.testing.io;
     mod_io = io;
     var path_buf: [80]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "test_pull_sidecar_{d}.json", .{std.c.getpid()});
+    const path = try std.mem.print(&path_buf, "test_pull_sidecar_{d}.json", .{std.c.getpid()});
     defer Io.Dir.cwd().deleteFile(io, path) catch {};
 
     {
@@ -2150,7 +2150,7 @@ test "isLocalBlobComplete rejects truncated sidecar so rerun re-downloads" {
 test "verifyGgufBlob removes corrupt blob so rerun re-downloads" {
     const io = std.testing.io;
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "test_pull_{d}.gguf", .{std.c.getpid()});
+    const path = try std.mem.print(&path_buf, "test_pull_{d}.gguf", .{std.c.getpid()});
     defer Io.Dir.cwd().deleteFile(io, path) catch {};
 
     // Corrupt content at full expected size: right size, wrong magic.
@@ -2177,7 +2177,7 @@ test "verifyGgufBlob removes corrupt blob so rerun re-downloads" {
 test "verifyGgufBlob accepts valid header and short-magic file is removed" {
     const io = std.testing.io;
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "test_pull_short_{d}.gguf", .{std.c.getpid()});
+    const path = try std.mem.print(&path_buf, "test_pull_short_{d}.gguf", .{std.c.getpid()});
     defer Io.Dir.cwd().deleteFile(io, path) catch {};
 
     // Fewer than 4 readable bytes: truncated header counts as corrupt.
@@ -2364,7 +2364,7 @@ test "fuzz: pull helper functions" {
             const safe = isSafeFilename(input);
             // If safe, only allowlisted characters and no "..".
             if (safe) {
-                try std.testing.expect(std.mem.indexOf(u8, input, "..") == null);
+                try std.testing.expect(std.mem.find(u8, input, "..") == null);
                 try std.testing.expect(input.len <= 255);
                 for (input) |c| {
                     const ok = (c >= 'a' and c <= 'z') or
@@ -2544,7 +2544,7 @@ test "fuzz: GGUF shard filename parse and rebuild" {
             // buildShardFilename is only ever called with a name that already
             // parsed; anything else must be refused rather than truncated.
             if (!std.mem.endsWith(u8, name, ".gguf") or
-                std.mem.indexOf(u8, name, "-of-") == null)
+                std.mem.find(u8, name, "-of-") == null)
             {
                 try std.testing.expectError(error.InvalidShardName, buildShardFilename(allocator, name, 1, 2));
             }

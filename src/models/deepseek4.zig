@@ -725,7 +725,7 @@ pub const Ds4Model = struct {
     /// worker must pass their own buffer: `self.name_buf` is shared, and
     /// `getTensor` hashes and compares the slice while another worker rewrites it.
     fn layerTensorInto(self: *Ds4Model, buf: []u8, li: usize, suffix: []const u8) ?TensorInfo {
-        const name = std.fmt.bufPrint(buf, "blk.{d}.{s}", .{ li, suffix }) catch return null;
+        const name = std.mem.print(buf, "blk.{d}.{s}", .{ li, suffix }) catch return null;
         return self.fmt.getTensor(name);
     }
 
@@ -2205,7 +2205,7 @@ pub const Ds4Model = struct {
         var buf: [64]u8 = undefined;
 
         // attn_norm
-        const atn_name = std.fmt.bufPrint(&buf, "mtp.{d}.attn_norm.weight", .{layer}) catch return;
+        const atn_name = std.mem.print(&buf, "mtp.{d}.attn_norm.weight", .{layer}) catch return;
         if (mtp.get(atn_name)) |atn_t| {
             var atn_f32: [4096]f32 = undefined;
             self.dequantBf16(&atn_f32, atn_t.data_ptr, e);
@@ -2216,13 +2216,13 @@ pub const Ds4Model = struct {
         // KV projection
         var b1: [64]u8 = undefined;
         var b2: [64]u8 = undefined;
-        const kv_w = mtp.get(std.fmt.bufPrint(&b1, "mtp.{d}.attn.wkv.weight", .{layer}) catch return);
-        const kv_s = mtp.get(std.fmt.bufPrint(&b2, "mtp.{d}.attn.wkv.scale", .{layer}) catch return);
+        const kv_w = mtp.get(std.mem.print(&b1, "mtp.{d}.attn.wkv.weight", .{layer}) catch return);
+        const kv_s = mtp.get(std.mem.print(&b2, "mtp.{d}.attn.wkv.scale", .{layer}) catch return);
         if (kv_w == null or kv_s == null) return;
         gemv_mxfp8_fn(self.expert_scratch.ptr, kv_w.?.data_ptr, kv_s.?.data_ptr, self.kv_proj.ptr, kd, e, @intCast(kv_s.?.shape[1]));
         // kv_norm
         var b3: [64]u8 = undefined;
-        if (mtp.get(std.fmt.bufPrint(&b3, "mtp.{d}.attn.kv_norm.weight", .{layer}) catch return)) |kvn_t| {
+        if (mtp.get(std.mem.print(&b3, "mtp.{d}.attn.kv_norm.weight", .{layer}) catch return)) |kvn_t| {
             var kvn_f32: [512]f32 = undefined;
             self.dequantBf16(&kvn_f32, kvn_t.data_ptr, kd);
             self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
@@ -2255,13 +2255,13 @@ pub const Ds4Model = struct {
         // Q projection: wq_a → q_norm → wq_b
         var b4: [64]u8 = undefined;
         var b5: [64]u8 = undefined;
-        const qa_w = mtp.get(std.fmt.bufPrint(&b4, "mtp.{d}.attn.wq_a.weight", .{layer}) catch return);
-        const qa_s = mtp.get(std.fmt.bufPrint(&b5, "mtp.{d}.attn.wq_a.scale", .{layer}) catch return);
+        const qa_w = mtp.get(std.mem.print(&b4, "mtp.{d}.attn.wq_a.weight", .{layer}) catch return);
+        const qa_s = mtp.get(std.mem.print(&b5, "mtp.{d}.attn.wq_a.scale", .{layer}) catch return);
         if (qa_w == null or qa_s == null) return;
         const ql: usize = self.q_lora_rank;
         gemv_mxfp8_fn(self.expert_scratch.ptr, qa_w.?.data_ptr, qa_s.?.data_ptr, self.q_compressed.ptr, ql, e, @intCast(qa_s.?.shape[1]));
         var b6: [64]u8 = undefined;
-        if (mtp.get(std.fmt.bufPrint(&b6, "mtp.{d}.attn.q_norm.weight", .{layer}) catch return)) |qn_t| {
+        if (mtp.get(std.mem.print(&b6, "mtp.{d}.attn.q_norm.weight", .{layer}) catch return)) |qn_t| {
             var qn_f32: [1024]f32 = undefined;
             self.dequantBf16(&qn_f32, qn_t.data_ptr, ql);
             self.computeBackend().rmsNorm(self.q_compressed.ptr, &qn_f32, self.q_compressed.ptr, ql, self.rms_eps);
@@ -2269,8 +2269,8 @@ pub const Ds4Model = struct {
         }
         var b7: [64]u8 = undefined;
         var b8: [64]u8 = undefined;
-        const qb_w = mtp.get(std.fmt.bufPrint(&b7, "mtp.{d}.attn.wq_b.weight", .{layer}) catch return);
-        const qb_s = mtp.get(std.fmt.bufPrint(&b8, "mtp.{d}.attn.wq_b.scale", .{layer}) catch return);
+        const qb_w = mtp.get(std.mem.print(&b7, "mtp.{d}.attn.wq_b.weight", .{layer}) catch return);
+        const qb_s = mtp.get(std.mem.print(&b8, "mtp.{d}.attn.wq_b.scale", .{layer}) catch return);
         if (qb_w == null or qb_s == null) return;
         const nh = self.n_head;
         gemv_mxfp8_fn(self.q_compressed.ptr, qb_w.?.data_ptr, qb_s.?.data_ptr, self.q_full.ptr, nh * kd, ql, @intCast(qb_s.?.shape[1]));
@@ -2350,10 +2350,10 @@ pub const Ds4Model = struct {
         var b10: [64]u8 = undefined;
         var b11: [64]u8 = undefined;
         var b12: [64]u8 = undefined;
-        const woa_w = mtp.get(std.fmt.bufPrint(&b9, "mtp.{d}.attn.wo_a.weight", .{layer}) catch return);
-        const woa_s = mtp.get(std.fmt.bufPrint(&b10, "mtp.{d}.attn.wo_a.scale", .{layer}) catch return);
-        const wob_w = mtp.get(std.fmt.bufPrint(&b11, "mtp.{d}.attn.wo_b.weight", .{layer}) catch return);
-        const wob_s = mtp.get(std.fmt.bufPrint(&b12, "mtp.{d}.attn.wo_b.scale", .{layer}) catch return);
+        const woa_w = mtp.get(std.mem.print(&b9, "mtp.{d}.attn.wo_a.weight", .{layer}) catch return);
+        const woa_s = mtp.get(std.mem.print(&b10, "mtp.{d}.attn.wo_a.scale", .{layer}) catch return);
+        const wob_w = mtp.get(std.mem.print(&b11, "mtp.{d}.attn.wo_b.weight", .{layer}) catch return);
+        const wob_s = mtp.get(std.mem.print(&b12, "mtp.{d}.attn.wo_b.scale", .{layer}) catch return);
         if (woa_w == null or woa_s == null or wob_w == null or wob_s == null) return;
         const og: usize = self.o_groups; // 8
         const olr: usize = self.o_lora_rank; // 1024
@@ -2388,7 +2388,7 @@ pub const Ds4Model = struct {
         var buf: [64]u8 = undefined;
 
         // ffn_norm
-        const fn_name = std.fmt.bufPrint(&buf, "mtp.{d}.ffn_norm.weight", .{layer}) catch return;
+        const fn_name = std.mem.print(&buf, "mtp.{d}.ffn_norm.weight", .{layer}) catch return;
         if (mtp.get(fn_name)) |fn_t| {
             var fn_f32: [4096]f32 = undefined;
             self.dequantBf16(&fn_f32, fn_t.data_ptr, e);
@@ -2403,12 +2403,12 @@ pub const Ds4Model = struct {
         var b4: [64]u8 = undefined;
         var b5: [64]u8 = undefined;
         var b6: [64]u8 = undefined;
-        const gw = mtp.get(std.fmt.bufPrint(&b1, "mtp.{d}.ffn.shared_experts.w1.weight", .{layer}) catch return);
-        const gs = mtp.get(std.fmt.bufPrint(&b2, "mtp.{d}.ffn.shared_experts.w1.scale", .{layer}) catch return);
-        const uw = mtp.get(std.fmt.bufPrint(&b3, "mtp.{d}.ffn.shared_experts.w3.weight", .{layer}) catch return);
-        const us = mtp.get(std.fmt.bufPrint(&b4, "mtp.{d}.ffn.shared_experts.w3.scale", .{layer}) catch return);
-        const dw = mtp.get(std.fmt.bufPrint(&b5, "mtp.{d}.ffn.shared_experts.w2.weight", .{layer}) catch return);
-        const ds2 = mtp.get(std.fmt.bufPrint(&b6, "mtp.{d}.ffn.shared_experts.w2.scale", .{layer}) catch return);
+        const gw = mtp.get(std.mem.print(&b1, "mtp.{d}.ffn.shared_experts.w1.weight", .{layer}) catch return);
+        const gs = mtp.get(std.mem.print(&b2, "mtp.{d}.ffn.shared_experts.w1.scale", .{layer}) catch return);
+        const uw = mtp.get(std.mem.print(&b3, "mtp.{d}.ffn.shared_experts.w3.weight", .{layer}) catch return);
+        const us = mtp.get(std.mem.print(&b4, "mtp.{d}.ffn.shared_experts.w3.scale", .{layer}) catch return);
+        const dw = mtp.get(std.mem.print(&b5, "mtp.{d}.ffn.shared_experts.w2.weight", .{layer}) catch return);
+        const ds2 = mtp.get(std.mem.print(&b6, "mtp.{d}.ffn.shared_experts.w2.scale", .{layer}) catch return);
         if (gw == null or gs == null or uw == null or us == null or dw == null or ds2 == null) return;
         const ff: usize = @intCast(gw.?.shape[0]); // 2048
         gemv_mxfp8_fn(self.mtp_hidden_buf.ptr, gw.?.data_ptr, gs.?.data_ptr, self.ff_gate_scratch.ptr, ff, e, @intCast(gs.?.shape[1]));
@@ -2506,7 +2506,7 @@ pub const Ds4Model = struct {
         if (self.epDegree() <= 1) return;
         const ne = self.n_experts;
         const Range = struct { ptr: [*]const u8, len: usize };
-        var ranges: std.ArrayListUnmanaged(Range) = .empty;
+        var ranges: std.ArrayList(Range) = .empty;
         defer ranges.deinit(self.allocator);
         for (0..self.n_layers) |li| {
             const projs = [_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
@@ -2520,7 +2520,7 @@ pub const Ds4Model = struct {
                 var s_tbl: ?[*]const [*]const u8 = null;
                 var s_buf: [name_buf_size]u8 = undefined;
                 const prefix = tn[0 .. tn.len - ".weight".len];
-                const s_name = std.fmt.bufPrint(&s_buf, "{s}.scales", .{prefix}) catch null;
+                const s_name = std.mem.print(&s_buf, "{s}.scales", .{prefix}) catch null;
                 if (s_name) |sn| {
                     if (self.fmt.getTensor(sn)) |st| {
                         if (st.n_dims == 2 and st.dims[1] == 1) {
@@ -2601,7 +2601,7 @@ pub const Ds4Model = struct {
     fn expertPackSize(self: *const Ds4Model, tensor_name: []const u8) usize {
         const e = self.n_embd;
         const ff = self.ff_exp;
-        if (std.mem.indexOf(u8, tensor_name, "down") != null) return e * (ff / 2);
+        if (std.mem.find(u8, tensor_name, "down") != null) return e * (ff / 2);
         return ff * (e / 2);
     }
 
@@ -2616,8 +2616,8 @@ pub const Ds4Model = struct {
         if (!self.fmt.is_safetensors) return false;
         // Expert weights use mxfp4 mode (check tensor name for "exps" or "switch_mlp")
         const name = t.name;
-        return std.mem.indexOf(u8, name, "exps") != null or
-            std.mem.indexOf(u8, name, "switch_mlp") != null;
+        return std.mem.find(u8, name, "exps") != null or
+            std.mem.find(u8, name, "switch_mlp") != null;
     }
 
     fn doGemv(self: *Ds4Model, x: [*]const f32, t_raw: TensorInfo, y: [*]f32, n: usize, k: usize) void {
@@ -2659,10 +2659,10 @@ pub const Ds4Model = struct {
         const tbl: [*]const [*]const u8 = @ptrCast(@alignCast(exp_t.data_ptr));
         const data = tbl[ei];
         if (@intFromPtr(data) == 0) return false;
-        const wi = std.mem.lastIndexOf(u8, exp_t.name, ".weight") orelse return false;
+        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse return false;
         var sbuf: [name_buf_size]u8 = undefined;
         const prefix = exp_t.name[0..wi];
-        const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{prefix}) catch return false;
+        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return false;
         const st = self.fmt.getTensor(s_name) orelse return false;
         if (!(st.dtype == .unknown or st.dtype == .nvfp4)) return false;
         if (!(st.n_dims == 2 and st.dims[1] == 1)) return false;
@@ -2671,7 +2671,7 @@ pub const Ds4Model = struct {
         const s_data = stbl[ei];
         if (@intFromPtr(s_data) == 0) return false;
         const mxfp4_gs: usize = ds4_flash_fp4_group_size;
-        const gpr = (k + mxfp4_gs - 1) / mxfp4_gs;
+        const gpr = @divCeil(k, mxfp4_gs);
         const wpg: usize = mxfp4_gs * 4 / 32;
         const w_bytes = n * gpr * wpg * @sizeOf(u32);
         out_w.* = self.be.getWeightDevicePtr(data, w_bytes);
@@ -2703,10 +2703,10 @@ pub const Ds4Model = struct {
             self.computeBackend().gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
             return;
         }
-        const wi = std.mem.lastIndexOf(u8, exp_t.name, ".weight") orelse return;
+        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse return;
         var sbuf: [name_buf_size]u8 = undefined;
         const prefix = exp_t.name[0..wi];
-        const s_name = std.fmt.bufPrint(&sbuf, "{s}.scales", .{prefix}) catch return;
+        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return;
         const st = self.fmt.getTensor(s_name) orelse return;
         if (st.dtype == .unknown or st.dtype == .nvfp4) {
             const s_is_tbl = (st.n_dims == 2 and st.dims[1] == 1);
@@ -2750,7 +2750,7 @@ pub const Ds4Model = struct {
             }
         } else {
             var bbuf: [name_buf_size]u8 = undefined;
-            const b_name = std.fmt.bufPrint(&bbuf, "{s}.biases", .{prefix}) catch return;
+            const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return;
             const bt = self.fmt.getTensor(b_name) orelse return;
             const s_stride = if (st.n_dims >= 3)
                 @as(usize, @intCast(st.dims[1])) * @as(usize, @intCast(st.dims[2])) * 2
@@ -2809,9 +2809,9 @@ pub const Ds4Model = struct {
         var b1: [64]u8 = undefined;
         var b2: [64]u8 = undefined;
         var b3: [64]u8 = undefined;
-        const fn_name = std.fmt.bufPrint(&b1, "mtp.{d}.hc_" ++ stem ++ "_fn", .{layer}) catch return;
-        const base_name = std.fmt.bufPrint(&b2, "mtp.{d}.hc_" ++ stem ++ "_base", .{layer}) catch return;
-        const scale_name = std.fmt.bufPrint(&b3, "mtp.{d}.hc_" ++ stem ++ "_scale", .{layer}) catch return;
+        const fn_name = std.mem.print(&b1, "mtp.{d}.hc_" ++ stem ++ "_fn", .{layer}) catch return;
+        const base_name = std.mem.print(&b2, "mtp.{d}.hc_" ++ stem ++ "_base", .{layer}) catch return;
+        const scale_name = std.mem.print(&b3, "mtp.{d}.hc_" ++ stem ++ "_scale", .{layer}) catch return;
         const fn_t = mtp.get(fn_name) orelse return;
         const base_t = mtp.get(base_name) orelse return;
         const scale_t = mtp.get(scale_name) orelse return;
@@ -3288,8 +3288,8 @@ pub const Ds4Model = struct {
                         .n_out = nh * kd,
                         .k = ql,
                         .gs = comp.group_size,
-                        .gpr = (ql + comp.group_size - 1) / comp.group_size,
-                        .wpr = ((ql + comp.group_size - 1) / comp.group_size) * (comp.group_size * 4 / 32),
+                        .gpr = @divCeil(ql, comp.group_size),
+                        .wpr = (@divCeil(ql, comp.group_size)) * (comp.group_size * 4 / 32),
                     };
                     pool.parallelFor(nh * kd, 128, @ptrCast(&ctx), BatchedGemmQ4Ctx.work);
                 } else {
