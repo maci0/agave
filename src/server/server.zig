@@ -9156,6 +9156,18 @@ test "parseContentLength accepts tab OWS" {
     try std.testing.expectEqual(@as(?usize, 42), http.parseContentLength("Content-Length: \t 42 \t\r\nHost: x"));
 }
 
+test "parseContentLength accepts only 1*DIGIT" {
+    // RFC 9110 8.6: a sign, digit separator or empty value is not a length. A
+    // front proxy that reads these differently disagrees on where the body
+    // ends, which is request smuggling (CWE-444).
+    try std.testing.expectEqual(@as(?usize, null), http.parseContentLength("Content-Length: +10\r\nHost: x"));
+    try std.testing.expectEqual(@as(?usize, null), http.parseContentLength("Content-Length: 1_0\r\nHost: x"));
+    try std.testing.expectEqual(@as(?usize, null), http.parseContentLength("Content-Length: \r\nHost: x"));
+    try std.testing.expectEqual(@as(?usize, null), http.parseContentLength("Content-Length: -0\r\nHost: x"));
+    try std.testing.expectEqual(@as(?usize, null), http.parseContentLength("Content-Length: 1 0\r\nHost: x"));
+    try std.testing.expectEqual(@as(?usize, 10), http.parseContentLength("Content-Length: 010\r\nHost: x"));
+}
+
 test "splitPathQuery strips query from path" {
     const no_q = http.splitPathQuery("/v1/kv_cache");
     try std.testing.expectEqualStrings("/v1/kv_cache", no_q.path);
