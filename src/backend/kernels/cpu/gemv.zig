@@ -96,12 +96,9 @@ pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n:
         .iq2_xxs => @import("gemv_iq_small.zig").gemvIQ2_XXS(x, w_data, y, n, k),
         .iq2_xs => @import("gemv_iq_small.zig").gemvIQ2_XS(x, w_data, y, n, k),
         .iq2_s => @import("gemv_iq_small.zig").gemvIQ2_S(x, w_data, y, n, k),
-        .iq1_s => @import("gemv_iq_small.zig").gemvIQ1_S(x, w_data, y, n, k),
-        .iq1_m => @import("gemv_iq_small.zig").gemvIQ1_M(x, w_data, y, n, k),
-        .mlx_q, .gptq, .awq, .hqq, .unknown => {
-            std.log.warn("GEMV: unsupported dtype {s}, output zeroed", .{@tagName(dtype)});
-            @memset(y[0..n], 0);
-        },
+        // No CPU kernel. Fail closed like the GPU backends instead of
+        // returning fabricated logits.
+        inline .iq1_s, .iq1_m, .mlx_q, .gptq, .awq, .hqq, .unknown => |t| @panic("CPU GEMV: no kernel for dtype " ++ @tagName(t)),
     }
 }
 
@@ -210,10 +207,7 @@ test "fuzz: all gemv functions" {
             gemvSeq(&x, &w_buf, .nvfp4, &y, N, K);
             gemvSeq(&x, &w_buf, .tq1_0, &y, N, K);
             gemvSeq(&x, &w_buf, .tq2_0, &y, N, K);
-            gemvSeq(&x, &w_buf, .mlx_q, &y, N, K);
-            gemvSeq(&x, &w_buf, .gptq, &y, N, K);
-            gemvSeq(&x, &w_buf, .awq, &y, N, K);
-            gemvSeq(&x, &w_buf, .unknown, &y, N, K);
+            // .iq1_s, .iq1_m, .mlx_q, .gptq, .awq, .hqq and .unknown panic by design.
         }
     }.f, .{});
 }
