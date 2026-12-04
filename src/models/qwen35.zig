@@ -593,7 +593,7 @@ pub const Qwen35Model = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         // The errdefers inside the branches above end with their blocks.
         errdefer if (self.tiered_block_allocator) |*ta| {
@@ -899,13 +899,6 @@ pub const Qwen35Model = struct {
         );
     }
 
-    /// True when `layer`'s KV spans more than one paged block. Always false
-    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
-    /// it at one block) and leaves `paged_cache` undefined.
-    fn isMultiBlock(self: *Qwen35Model, layer: usize) bool {
-        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
-    }
-
     // ---- MLX-aware GEMV dispatch ----
 
     /// Dispatch GEMV: handles MLX quantized weights via model_mod.dispatchGemv.
@@ -1152,7 +1145,7 @@ pub const Qwen35Model = struct {
         // SDPA
         t = self.perf.start();
         const kv_view = self.getLayerKvView(li);
-        if (self.isMultiBlock(li)) {
+        if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 q_ptr,
                 self.getPagedKvView(li),

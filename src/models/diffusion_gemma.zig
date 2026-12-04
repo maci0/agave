@@ -282,7 +282,7 @@ pub const DiffusionGemmaModel = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         // Function-scoped errdefer: covers try calls below the if/else block
         // (block-scoped errdefers above only guard within their branch).
@@ -575,13 +575,6 @@ pub const DiffusionGemmaModel = struct {
         );
     }
 
-    /// True when `layer`'s KV spans more than one paged block. Always false
-    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
-    /// it at one block) and leaves `paged_cache` undefined.
-    fn isMultiBlock(self: *DiffusionGemmaModel, layer: usize) bool {
-        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
-    }
-
     // ── Layer implementations (encoder / autoregressive) ──────────
 
     /// Single-token encoder layer: attention + MoE/dense FFN with residual.
@@ -626,7 +619,7 @@ pub const DiffusionGemmaModel = struct {
 
         // 4. KV cache + attention.
         const kv_view = self.getLayerKvView(li);
-        if (self.isMultiBlock(li)) {
+        if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 self.q_buf.ptr,
                 self.getPagedKvView(li, nkv * hd),

@@ -888,10 +888,28 @@ pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
     }
 }
 
+/// True when the next position falls outside paged KV block 0, so attention
+/// must read through the paged block table instead of block 0 alone.
+/// Always false under a tiered cache: `checkTieredKvSpan` stops it first.
+/// The model struct must have fields: tiered_cache, paged_cache, kv_seq_len.
+pub fn spansKvBlocks(self: anytype) bool {
+    return self.tiered_cache == null and self.kv_seq_len >= self.paged_cache.block_size;
+}
+
+/// Append paged KV blocks until `seq_table` covers `max_seq_len` positions.
+/// Called from init and `resetKvCache`, never per token: `appendBlock`
+/// reallocates every layer's block table, which the decode path must not do.
+/// The paged cache allocates all its blocks up front, so this only claims them.
+pub fn reservePagedKvBlocks(block_allocator: *BlockAllocator, seq_table: *SeqBlockTable, max_seq_len: usize) error{ OutOfBlocks, OutOfMemory }!void {
+    const needed = @max(1, @divCeil(max_seq_len, block_allocator.cache.block_size));
+    while (seq_table.block_table[0].len < needed) try block_allocator.appendBlock(seq_table);
+}
+
 /// Ensure a KV cache block is allocated for the next token position.
-/// Called at the start of each forward() pass. If the current sequence
-/// length would cross into a new block boundary, allocates one more block
-/// from either the tiered or paged block allocator.
+/// Called at the start of each forward() pass. Paged tables are reserved to
+/// `max_seq_len` (`reservePagedKvBlocks`) and tiered sequences stop at their
+/// first block (`checkTieredKvSpan`), so this appends only when a reset could
+/// not reserve the full table.
 ///
 /// The model struct must have fields: tiered_cache, paged_cache,
 /// kv_seq_len, seq_table, tiered_block_allocator, block_allocator.
@@ -913,11 +931,12 @@ pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
 }
 
 /// Reset the paged KV cache for a new conversation: free all blocks in the
-/// current sequence table, allocate a fresh table, and append the first block.
+/// current sequence table, allocate a fresh table, and reserve its blocks
+/// (paged: up to max_seq_len, tiered: the first block).
 /// Also resets kv_seq_len and the cancellation flag.
 ///
 /// The model struct must have fields: tiered_block_allocator, block_allocator,
-/// seq_table, n_layers, kv_seq_len, cancelled.
+/// seq_table, n_layers, max_seq_len, kv_seq_len, cancelled.
 ///
 /// The fresh table is allocated before the old one is freed: if that
 /// allocation fails, the old table stays in place (its blocks are reused from
@@ -944,8 +963,8 @@ pub fn resetKvCache(self: anytype) void {
         };
         self.block_allocator.freeSeqTable(&self.seq_table);
         self.seq_table = fresh;
-        self.block_allocator.appendBlock(&self.seq_table) catch |err| {
-            std.log.err("KV cache reset failed (appendBlock): {s}", .{@errorName(err)});
+        reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len) catch |err| {
+            std.log.err("KV cache reset failed (reservePagedKvBlocks): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
@@ -2314,6 +2333,7 @@ const KvMockModel = struct {
     tiered_block_allocator: ?TieredBlockAllocator = null,
     block_allocator: BlockAllocator,
     n_layers: usize = 2,
+    max_seq_len: usize = 8,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
@@ -2392,6 +2412,7 @@ test "resetKvCache frees old blocks and resets sequence state" {
         .seq_table = seq_table,
         .block_allocator = block_allocator,
         .kv_seq_len = 7,
+        .max_seq_len = 12,
         .cancelled = std.atomic.Value(bool).init(true),
     };
     // Grow to 2 blocks per layer first (kv_seq_len = 7 needs blocks 0 and 1).
@@ -2410,13 +2431,14 @@ test "resetKvCache frees old blocks and resets sequence state" {
     try std.testing.expectEqual(@as(usize, 0), mock.kv_seq_len);
     try std.testing.expectEqual(false, mock.cancelled.load(.acquire));
 
-    // Fresh table holds exactly one block per layer.
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[1].len);
+    // Fresh table is reserved up to max_seq_len (12 positions, block size 4),
+    // so decode never has to grow it.
+    try std.testing.expectEqual(@as(usize, 3), mock.seq_table.block_table[0].len);
+    try std.testing.expectEqual(@as(usize, 3), mock.seq_table.block_table[1].len);
 
-    // The 4 blocks freed from the old table were returned, minus the 2 taken
-    // by the fresh table: net free count grows by 2.
-    try std.testing.expectEqual(free_before_reset + 2, paged.freeCount());
+    // The 4 blocks freed from the old table were returned, minus the 6 taken
+    // by the fresh table: net free count drops by 2.
+    try std.testing.expectEqual(free_before_reset - 2, paged.freeCount());
 
     block_allocator.freeSeqTable(&mock.seq_table);
 }

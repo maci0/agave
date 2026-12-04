@@ -248,7 +248,7 @@ pub const Llama4Model = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         // The errdefers inside the branches above end with their blocks.
         errdefer if (self.tiered_block_allocator) |*ta| {
@@ -800,7 +800,7 @@ pub const Llama4Model = struct {
         const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        if (!is_nope and self.attn_chunk_size > 0 and self.isMultiBlock(li)) {
+        if (!is_nope and self.attn_chunk_size > 0 and model_mod.spansKvBlocks(self)) {
             // Chunked attention over paged KV. attn_chunk_size is a multiple of
             // the block size (checked at init), so the window is whole blocks.
             const cs: usize = self.attn_chunk_size;
@@ -843,7 +843,7 @@ pub const Llama4Model = struct {
                 .f32,
                 .f32,
             );
-        } else if (self.isMultiBlock(li)) {
+        } else if (model_mod.spansKvBlocks(self)) {
             // Full attention with paged KV cache
             self.be.sdpaPaged(
                 self.q_buf.ptr,
@@ -1098,13 +1098,6 @@ pub const Llama4Model = struct {
             self.paged_cache.kv_dim,
             self.kv_seq_len - first_pos,
         );
-    }
-
-    /// True when `layer`'s KV spans more than one paged block. Always false
-    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
-    /// it at one block).
-    fn isMultiBlock(self: *Llama4Model, layer: usize) bool {
-        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
     }
 
     /// Embedding lookup: fetch token embedding from weight table.
@@ -1512,6 +1505,24 @@ test "Llama4 prefill continues from the current KV length" {
 
     try std.testing.expectEqual(toks.len, batched.m.kv_seq_len);
     try expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
+}
+
+test "Llama4 decode past a KV block boundary leaves the block table alone" {
+    // appendBlock reallocates every layer's table; decode must not reach it.
+    const t = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(t);
+    try t.init(512, 2);
+    defer t.deinit();
+
+    const reserved = test_ctx / paged_block_size;
+    const table = t.m.seq_table.block_table[0];
+    try std.testing.expectEqual(reserved, table.len);
+    for (testTokens(300)) |tok| _ = try t.m.forward(tok);
+    try std.testing.expectEqual(table.ptr, t.m.seq_table.block_table[0].ptr);
+    try std.testing.expectEqual(table.len, t.m.seq_table.block_table[0].len);
+
+    t.m.resetCache();
+    try std.testing.expectEqual(reserved, t.m.seq_table.block_table[0].len);
 }
 
 test "Llama4 chunked attention reads every KV block in its window" {
