@@ -7905,6 +7905,13 @@ pub fn run(config: ServerConfig) !void {
     defer if (server.html_gzip.len != 0) allocator.free(server.html_gzip);
     defer server.idem.deinit();
 
+    // Speculative decoding lives only on the direct generation paths, which
+    // --serve reaches for grammar, json_schema and json_mode requests, and
+    // those exclude it because the draft loop does not apply the constraint.
+    if (config.draft_model != null) {
+        std.log.warn("speculative decoding is not used by --serve: every request runs on the continuous-batching scheduler, which has none. The draft model stays loaded but idle.", .{});
+    }
+
     // Initialize continuous batching scheduler and background thread.
     // The scheduler owns the model forward loop; HTTP handlers enqueue
     // requests and poll for results instead of calling model.forward() directly.

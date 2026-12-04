@@ -385,6 +385,8 @@ Browser inference entry point for running Agave in WebAssembly environments. Pro
 
 ### Speculative Decoding (`src/spec/`)
 
+Speculative decoding runs in CLI generation only. `--serve` puts every request on the continuous-batching scheduler, which has no draft/verify loop, so `--draft-model` and `--spec-mode` have no effect there; the server logs a warning at startup when a draft model is loaded.
+
 Agave supports 15 speculative decoding modes via `--spec-mode` (including `auto` and the `medusa` alias for `mtp`):
 
 | Module | Description |
