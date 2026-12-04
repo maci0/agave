@@ -6238,7 +6238,7 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
             });
             g_server.metrics.recordFailure();
         }
-        return streamFinishStatus(!anth_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
+        return streamFinishStatus(anth_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
     }
 
     // Direct forward path (fallback when scheduler is not active)
@@ -6765,7 +6765,7 @@ fn generateResponsesStream(stream: http.TcpStream, prompt: []const u8, max_token
             });
             g_server.metrics.recordFailure();
         }
-        return streamFinishStatus(!resp_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
+        return streamFinishStatus(resp_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
     }
 
     // Direct forward path (fallback when scheduler is not active)
@@ -7480,7 +7480,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
             });
             g_server.metrics.recordFailure();
         }
-        return streamFinishStatus(!chunk_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
+        return streamFinishStatus(chunk_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
     }
 
     // Direct forward path (fallback when scheduler is not active)
@@ -10495,4 +10495,18 @@ test "conversation snapshot survives a delete and keeps tool_call_id" {
     try std.testing.expectEqual(@as(usize, 1), views.len);
     try std.testing.expectEqualStrings("ok", views[0].messages[0].content);
     try std.testing.expectEqualStrings("call_1", views[0].messages[0].tool_call_id orelse "");
+}
+
+test "scheduler stream paths pass client_connected, not its negation" {
+    // streamFinishStatus takes `client_connected` first. Negating the
+    // `*_client_connected` flag logged every good stream as 499.
+    const source = @embedFile("server.zig");
+    var i: usize = 0;
+    const needle = "streamFinishStatus(!";
+    while (std.mem.findPos(u8, source, i, needle)) |at| {
+        const rest = source[at + needle.len ..];
+        const arg_end = std.mem.findScalar(u8, rest, ',') orelse rest.len;
+        try std.testing.expect(!std.mem.endsWith(u8, rest[0..arg_end], "_client_connected"));
+        i = at + needle.len;
+    }
 }
