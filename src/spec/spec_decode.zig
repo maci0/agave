@@ -425,7 +425,11 @@ pub fn draftMlpSpeculatorWithLogits(state: *SpecState, target_model: Model, draf
 /// Advances all branches in the lookahead window by running target.forward() once
 /// per branch slot. Then searches for any n-gram match with the current context.
 /// Returns number of draft tokens proposed (0 = no match, fallback to single decode).
+/// The branch forwards append to the target's cache; when nothing is drafted
+/// the target is rewound to its position on entry, so the caller's single
+/// decode fallback starts from the committed context.
 pub fn draftLookahead(state: *SpecState, target_model: *Model, last_token: u32, la_state: *ngram_mod.LookaheadState, context: []const u32) u32 {
+    const pre_draft_pos = target_model.kvSeqLen();
     // Advance each branch: run target.forward(branch_last_token) to extend
     var next_tokens: [ngram_mod.LookaheadState.max_branches]u32 = undefined;
     const n_branches = la_state.n_branches;
@@ -434,13 +438,21 @@ pub fn draftLookahead(state: *SpecState, target_model: *Model, last_token: u32, 
             la_state.branches[b][la_state.branch_len[b] - 1]
         else
             last_token;
-        const predicted = target_model.forward(branch_last) catch last_token;
-        next_tokens[b] = predicted;
+        next_tokens[b] = target_model.forward(branch_last) catch |err| {
+            std.log.warn("spec lookahead: branch forward failed: {s}", .{@errorName(err)});
+            rewindTarget(state, target_model, pre_draft_pos);
+            state.n_draft = 0;
+            return 0;
+        };
     }
     la_state.advance(next_tokens[0..n_branches]);
 
     // Search for n-gram match between any branch and current context tail
-    const match = la_state.findMatch(context) orelse return 0;
+    const match = la_state.findMatch(context) orelse {
+        rewindTarget(state, target_model, pre_draft_pos);
+        state.n_draft = 0;
+        return 0;
+    };
     const n = la_state.proposeContinuation(match.branch, match.match_len, state.k, &state.draft_tokens);
     state.n_draft = @intCast(n);
     return @intCast(n);
@@ -648,25 +660,17 @@ pub fn verifySequential(
     if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
     rewindTarget(state, target_model, pre_draft_pos);
     var accepted: u32 = 0;
-    // Prediction the target last made for the position after the committed
-    // prefix. On a forward failure that is the only token still consistent
-    // with the cache, so it becomes the round's next token.
-    var last_pred = last_accepted_token;
 
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         const target_next = target_model.forward(input) catch |err| {
             std.log.warn("spec verify: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
-            // The cache holds exactly `accepted` committed tokens here, so
-            // replaying the last draft token would put the cache and the
-            // emitted stream out of step. Emit the prediction that matches it.
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_pred);
+            return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
         const chosen = greedyWithPenalties(target_model, pen, target_next);
 
         if (chosen == state.draft_tokens[i]) {
             accepted += 1;
-            last_pred = chosen;
         } else {
             return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, chosen);
         }
@@ -676,7 +680,7 @@ pub fn verifySequential(
     const last_draft = state.draft_tokens[state.n_draft - 1];
     const bonus = target_model.forward(last_draft) catch |err| {
         std.log.warn("spec verify: bonus forward failed: {s}", .{@errorName(err)});
-        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_draft);
+        return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, greedyWithPenalties(target_model, pen, bonus));
 }
@@ -697,15 +701,12 @@ pub fn verifySampling(
     rewindTarget(state, target_model, pre_draft_pos);
     const vs = state.vocab_size;
     var accepted: u32 = 0;
-    // See verifySequential: on a forward failure the cache holds exactly
-    // `accepted` tokens, so the round emits the token that matches them.
-    var last_pred = last_accepted_token;
 
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         _ = target_model.forward(input) catch |err| {
             std.log.warn("spec sampling: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_pred);
+            return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
 
         // p is the target distribution we sample from, so the masks belong on it.
@@ -720,7 +721,6 @@ pub fn verifySampling(
         // Accept with probability min(1, p/q)
         if (q_tok > 0 and rng.float(f32) < @min(1.0, p_tok / q_tok)) {
             accepted += 1;
-            last_pred = draft_tok;
         } else {
             const correction = sampleResidual(tp, draft_lp, vs, rng, state.sampling_buf);
             return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, correction);
@@ -731,7 +731,7 @@ pub fn verifySampling(
     const last_draft = state.draft_tokens[state.n_draft - 1];
     _ = target_model.forward(last_draft) catch |err| {
         std.log.warn("spec sampling: bonus forward failed: {s}", .{@errorName(err)});
-        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_draft);
+        return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     const bonus = sampleTarget(target_model, pen, samp, rng);
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
@@ -751,7 +751,8 @@ pub fn verifyDDTree(
     rewindTarget(state, target_model, pre_draft_pos);
 
     var builder = ddtree.DDTreeBuilder{};
-    builder.budget = @min(budget, ddtree.max_budget);
+    // One mask row and bit go to the root token, so the tree gets the rest.
+    builder.budget = @min(budget, ddtree.max_budget - 1);
     builder.presort(state.depth_slices[0..state.n_draft]);
     builder.buildTree();
 
@@ -811,8 +812,9 @@ pub fn verifyDDTree(
                     // plus every accepted token, which is `accepted + 1`
                     // forwards. Leaving them out makes the next round read a
                     // context that predates the tokens this round emits.
-                    if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted + 1)) {
-                        return .{ .accepted = 0, .next_token = last_accepted_token };
+                    const committed = commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted + 1);
+                    if (committed < accepted + 1) {
+                        return abortRound(state, target_model, draft_model, committed, pre_draft_pos, last_accepted_token);
                     }
                     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, next);
                 }
@@ -820,19 +822,20 @@ pub fn verifyDDTree(
         } else {
             // Commit the root token: first_target was drawn from the logits of
             // the root node, whose only input is the token itself.
-            if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, 1)) {
-                return .{ .accepted = 0, .next_token = last_accepted_token };
+            if (commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, 1) < 1) {
+                return abortRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
             }
             return finishRound(state, target_model, draft_model, 0, pre_draft_pos, first_target);
         }
 
         // Commit accepted tokens to KV cache (forwardTree didn't modify cache)
-        if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted)) {
-            return .{ .accepted = 0, .next_token = last_accepted_token };
+        const committed = commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted);
+        if (committed < accepted) {
+            return abortRound(state, target_model, draft_model, committed, pre_draft_pos, last_accepted_token);
         }
         const bonus = target_model.forward(state.draft_tokens[accepted - 1]) catch |err| {
             std.log.warn("spec commit: bonus forward failed: {s}", .{@errorName(err)});
-            return .{ .accepted = accepted, .next_token = state.draft_tokens[accepted - 1] };
+            return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
         return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
     }
@@ -858,10 +861,7 @@ fn verifyDDTreeSequential(
     while (true) {
         const target_next = target_model.forward(input_tok) catch |err| {
             std.log.warn("spec ddtree: target forward failed after {d} accepted: {s}", .{ accepted, @errorName(err) });
-            // The cache holds exactly `accepted` tokens. Committing anything
-            // else would desync it from the tokens this round emits.
-            const emitted = if (accepted > 0) state.draft_tokens[accepted - 1] else last_accepted_token;
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, emitted);
+            return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
 
         if (tree.findChild(current_parent, target_next)) |child_idx| {
@@ -876,7 +876,10 @@ fn verifyDDTreeSequential(
         if (accepted >= builder.n_nodes) break;
     }
 
-    const bonus = target_model.forward(input_tok) catch input_tok;
+    const bonus = target_model.forward(input_tok) catch |err| {
+        std.log.warn("spec ddtree: bonus forward failed: {s}", .{@errorName(err)});
+        return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
+    };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
 }
 
@@ -889,25 +892,38 @@ fn verifyDDTreeSequential(
 /// `pre_draft_pos + count`, holding every emitted token except the round's
 /// `next_token`, which the next round feeds as its first input.
 ///
-/// Returns false if a forward failed, leaving the cache at the last position
-/// that did commit; the caller must then not report a prefix it cannot back.
+/// Returns how many tokens reached the cache: `count`, or fewer if a forward
+/// failed. A short count must go to `abortRound`, never report a prefix the
+/// cache cannot back.
 fn commitTargetPrefix(
     state: *SpecState,
     target_model: *Model,
     last_accepted_token: u32,
     pre_draft_pos: usize,
     count: u32,
-) bool {
+) u32 {
     rewindTarget(state, target_model, pre_draft_pos);
     var commit_tok = last_accepted_token;
     for (0..count) |i| {
         _ = target_model.forward(commit_tok) catch |err| {
             std.log.warn("spec commit: target forward failed at token {d}/{d}: {s}", .{ i, count, @errorName(err) });
-            return false;
+            return @intCast(i);
         };
-        commit_tok = state.draft_tokens[i];
+        // A full-depth chain has `count == max_draft_tokens + 1`: no input follows the last forward.
+        if (i + 1 < count) commit_tok = state.draft_tokens[i];
     }
-    return true;
+    return count;
+}
+
+/// Exit for a forward that failed after `committed` tokens of the round
+/// reached the target cache (`last_accepted_token`, then the drafts in order).
+/// The first draft missing from the cache becomes the next token, so the
+/// caller's `draft_tokens[0..accepted]` then `next_token` emits nothing twice
+/// and the next round feeds it in. With nothing committed there is no token to
+/// hand back, and the caller emits `last_accepted_token` again.
+fn abortRound(state: *SpecState, target_model: *Model, draft_model: *Model, committed: u32, pre_draft_pos: usize, last_accepted_token: u32) SpecResult {
+    if (committed == 0) return finishRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+    return finishRound(state, target_model, draft_model, committed - 1, pre_draft_pos, state.draft_tokens[committed - 1]);
 }
 
 /// Rewind the target to the round's committed position.
@@ -923,10 +939,14 @@ fn rewindTarget(state: *const SpecState, target_model: *Model, pre_draft_pos: us
 }
 
 /// Shared exit path: record stats, sync draft KV cache, return result.
+/// The drafter wrote `last_accepted_token` at `pre_draft_pos`, then draft j at
+/// `pre_draft_pos + j + 1` for j < n_draft - 1, so it keeps the target's
+/// `accepted + 1` tokens. On full acceptance it never forwarded the last draft
+/// and stays one token short of the target.
 fn finishRound(state: *SpecState, target_model: *Model, draft_model: *Model, accepted: u32, pre_draft_pos: usize, next_token: u32) SpecResult {
     state.recordRound(accepted);
     if (target_model.ptr != draft_model.ptr)
-        draft_model.setKvSeqLen(pre_draft_pos + accepted);
+        draft_model.setKvSeqLen(pre_draft_pos + @min(accepted + 1, state.n_draft));
     return .{ .accepted = accepted, .next_token = next_token };
 }
 
@@ -1042,8 +1062,11 @@ const RecurrentMock = struct {
     /// Stand-in for conv + recurrence state: one f32 the forwards accumulate.
     ssm_state: f32 = 0,
     forward_count: u32 = 0,
+    /// Forward call (0-based) that fails, leaving state untouched.
+    fail_at: u32 = std.math.maxInt(u32),
 
     pub fn forward(self: *RecurrentMock, _: u32) @import("../models/model.zig").ForwardError!u32 {
+        if (self.forward_count == self.fail_at) return error.KVCacheFull;
         self.ssm_state += 1.0;
         self.kv_seq_len += 1;
         self.forward_count += 1;
@@ -1108,6 +1131,113 @@ test "verify rewinds recurrent state the drafter advanced" {
     // Rewound to the snapshot (1.0), then exactly one verify forward.
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), mock.ssm_state, 1e-6);
     try std.testing.expectEqual(@as(usize, pre_draft_pos + 1), model.kvSeqLen());
+}
+
+fn testMockModel(mock: *RecurrentMock, logits: []f32) Model {
+    mock.logits_buf = logits;
+    return Model.from(RecurrentMock, mock);
+}
+
+test "verify forward failure does not emit the last accepted token twice" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 2 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+
+    // The mock predicts 7, so all three drafts match until forward 2 fails.
+    s.n_draft = 3;
+    s.draft_tokens[0..3].* = .{ 7, 7, 7 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    // The cache holds 1 and draft 0. Draft 1 is not in it, so it is the
+    // next token and only draft 0 counts as accepted.
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    try std.testing.expectEqual(@as(u32, 7), r.next_token);
+    try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+test "verify bonus failure reports the last draft as next, not accepted" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 2 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 2;
+    s.draft_tokens[0..2].* = .{ 7, 7 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+test "verify keeps the separate drafter's copy of the last accepted token" {
+    var logits: [8]f32 = @splat(0);
+    var target_mock = RecurrentMock{ .kv_seq_len = 10 };
+    var target = testMockModel(&target_mock, &logits);
+    // The drafter forwarded 1, 7, 3 at slots 10, 11, 12.
+    var draft_mock = RecurrentMock{ .kv_seq_len = 13 };
+    var draft_model = testMockModel(&draft_mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, target_mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 3;
+    s.draft_tokens[0..3].* = .{ 7, 3, 5 };
+    const r = verifySequential(&s, &target, &draft_model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    // Both caches hold 1 and 7.
+    try std.testing.expectEqual(target.kvSeqLen(), draft_model.kvSeqLen());
+}
+
+test "commitTargetPrefix replays a full-depth chain without reading past draft_tokens" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 0 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, max_draft_tokens, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    @memset(&s.draft_tokens, 7);
+    const count: u32 = max_draft_tokens + 1;
+    try std.testing.expectEqual(count, commitTargetPrefix(&s, &model, 1, 0, count));
+    try std.testing.expectEqual(@as(usize, count), model.kvSeqLen());
+}
+
+test "verifyDDTree with the maximum budget keeps the root inside the mask" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 0 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, max_draft_tokens, 100);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = max_draft_tokens;
+    for (0..max_draft_tokens) |d| {
+        const row = s.draft_log_probs[d * 100 ..][0..100];
+        for (row, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i)) * 0.01;
+        s.depth_slices[d] = row;
+    }
+    _ = verifyDDTree(&s, &model, &model, 1, ddtree.max_budget, 0);
+}
+
+test "draftLookahead rewinds the target when no branch matches" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    var la = ngram_mod.LookaheadState{};
+    la.seed(&.{ 1, 2, 3, 4, 5 });
+    const n = draftLookahead(&s, &model, 5, &la, &.{ 0, 0 });
+    try std.testing.expectEqual(@as(u32, 0), n);
+    try std.testing.expectEqual(@as(usize, 10), model.kvSeqLen());
+}
+
+test "draftLookahead stops on a forward error instead of drafting from it" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 1 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    var la = ngram_mod.LookaheadState{};
+    la.seed(&.{ 1, 2, 3, 4, 5 });
+    const before = la.branch_len;
+    try std.testing.expectEqual(@as(u32, 0), draftLookahead(&s, &model, 5, &la, &.{ 0, 0 }));
+    try std.testing.expectEqualSlices(usize, &before, &la.branch_len);
+    try std.testing.expectEqual(@as(usize, 10), model.kvSeqLen());
 }
 
 test "verify leaves attention-only models untouched by the rewind" {
