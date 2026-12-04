@@ -20,10 +20,6 @@ const ngram_mod = @import("ngram.zig");
 
 pub const max_draft_tokens: usize = 32;
 const log_softmax_eps: f32 = 1e-10;
-/// Minimum verification rounds before adaptive K profiling engages.
-const adaptive_k_min_rounds: u64 = 10;
-/// Minimum samples per draft length before including it in optimal K selection.
-const adaptive_k_min_samples: u32 = 3;
 
 /// Pre-allocated state for speculative decoding.
 pub const SpecState = struct {
@@ -42,10 +38,11 @@ pub const SpecState = struct {
     total_drafted: u64 = 0,
     total_rounds: u64 = 0,
 
-    /// Profile-guided adaptive K: adjust draft length based on acceptance history.
-    /// Tracks per-K acceptance rates to find optimal draft length.
-    k_accept_counts: [max_draft_tokens]u32 = @splat(0),
-    k_total_counts: [max_draft_tokens]u32 = @splat(0),
+    /// Per draft position p (recorded when adaptive K is enabled): rounds that
+    /// reached p with every earlier position accepted, and of those, rounds
+    /// that accepted p. Their ratio is the conditional acceptance `dsparkTrimDraft` uses.
+    pos_accept_counts: [max_draft_tokens]u32 = @splat(0),
+    pos_total_counts: [max_draft_tokens]u32 = @splat(0),
     adaptive_k_enabled: bool = false,
     /// Adaptive V2: current per-request k (starts at configured k, adjusts within request).
     current_k: u32 = 5,
@@ -103,8 +100,10 @@ pub const SpecState = struct {
         const bytes = model.ssmStateBytes();
         if (bytes == 0 or self.ssm_snapshot.len == bytes) return;
         if (self.ssm_snapshot.len > 0) allocator.free(self.ssm_snapshot);
-        self.ssm_snapshot = try allocator.alloc(u8, bytes);
+        // Empty until the alloc succeeds, so an OOM leaves nothing for deinit to free twice.
+        self.ssm_snapshot = &.{};
         self.ssm_snapshot_len = 0;
+        self.ssm_snapshot = try allocator.alloc(u8, bytes);
     }
 
     /// Capture the target's recurrent state at the round's committed position.
@@ -135,18 +134,20 @@ pub const SpecState = struct {
         return @as(f32, @floatFromInt(self.total_accepted)) / @as(f32, @floatFromInt(self.total_rounds));
     }
 
-    /// Record results of a speculative round: updates counters, per-K profiling
-    /// (when adaptive enabled), and sliding-window acceptance for adaptive V2.
+    /// Record results of a speculative round: updates counters, per-position
+    /// acceptance (when adaptive enabled), and sliding-window acceptance for adaptive V2.
     pub fn recordRound(self: *SpecState, accepted: u32) void {
         self.total_accepted += accepted;
         self.total_drafted += self.n_draft;
         self.total_rounds += 1;
 
-        // Profile-guided: record per-K acceptance for adaptive tuning
-        if (self.adaptive_k_enabled and self.n_draft > 0 and self.n_draft <= max_draft_tokens) {
-            const ki = self.n_draft - 1;
-            self.k_total_counts[ki] += 1;
-            self.k_accept_counts[ki] += accepted;
+        if (self.adaptive_k_enabled) {
+            // Positions past the first rejection were never judged.
+            const reached = @min(self.n_draft, accepted + 1, max_draft_tokens);
+            for (0..reached) |p| {
+                self.pos_total_counts[p] += 1;
+                self.pos_accept_counts[p] += @intFromBool(p < accepted);
+            }
         }
 
         // Adaptive V2: per-request sliding window (last 8 rounds).
@@ -177,38 +178,11 @@ pub const SpecState = struct {
         }
     }
 
-    /// Compute optimal K based on acceptance history.
-    /// Adaptive V2: uses current_k (per-request sliding window) when available,
-    /// falling back to the global profile-guided optimal.
-    /// Expected value: E[tokens] = k × accept_rate(k) + 1 (bonus token).
-    /// Cost model: verify cost ≈ 1 forward pass regardless of k (tree verify).
-    /// Optimal k maximizes E[tokens] / cost = k × accept_rate(k) + 1.
-    /// Returns the configured k if insufficient data for profiling.
+    /// Draft length for the next round: the sliding-window `current_k` once
+    /// adaptive K has a full window of rounds, else the configured k.
     pub fn optimalK(self: *const SpecState) u32 {
-        // V2: use sliding-window adjusted k if it has converged (enough rounds)
-        if (self.adaptive_k_enabled and self.total_rounds >= 8) return self.current_k;
-        if (!self.adaptive_k_enabled or self.total_rounds < adaptive_k_min_rounds) return self.k;
-
-        var best_k: u32 = self.k;
-        var best_ev: f32 = 0;
-
-        for (0..@min(self.k, max_draft_tokens)) |ki| {
-            if (self.k_total_counts[ki] < adaptive_k_min_samples) continue;
-            // u64 product: k_total_counts * (ki + 1) wraps a u32 after ~134M
-            // rounds at the deepest k, and the wrapped denominator picks a
-            // garbage accept_rate that then drives best_k.
-            const total = @as(u64, self.k_total_counts[ki]) * (@as(u64, ki) + 1);
-            if (total == 0) continue;
-            const accept_rate = @as(f32, @floatFromInt(self.k_accept_counts[ki])) /
-                @as(f32, @floatFromInt(total));
-            const k_val: f32 = @floatFromInt(ki + 1);
-            const ev = k_val * accept_rate + 1.0;
-            if (ev > best_ev) {
-                best_ev = ev;
-                best_k = @intCast(ki + 1);
-            }
-        }
-        return best_k;
+        if (self.adaptive_k_enabled and self.total_rounds >= self.recent_accepted.len) return self.current_k;
+        return self.k;
     }
 };
 
@@ -234,15 +208,13 @@ pub fn dsparkTrimDraft(state: *SpecState) void {
     const n = state.n_draft;
     if (n <= 1) return;
 
-    // Estimate per-position survival prob from long-run acceptance history.
-    // c[k] ≈ accept_rate(k) / accept_rate(k-1) (conditional given prefix ok).
-    // Use k_accept_counts[k] / k_total_counts[k] as the marginal acceptance at depth k.
-    // Fall back to uniform 0.75 if insufficient history.
+    // c[k]: acceptance at depth k given every earlier depth was accepted,
+    // from long-run history. Fall back to uniform 0.75 if insufficient history.
     var survival: f32 = 1.0;
     for (0..n) |k| {
-        const total = state.k_total_counts[k];
+        const total = state.pos_total_counts[k];
         const c: f32 = if (total >= 5)
-            @as(f32, @floatFromInt(state.k_accept_counts[k])) / @as(f32, @floatFromInt(total))
+            @as(f32, @floatFromInt(state.pos_accept_counts[k])) / @as(f32, @floatFromInt(total))
         else
             0.75; // prior until we have data
         survival *= c;
@@ -1253,7 +1225,7 @@ test "optimalK returns configured k without sufficient data" {
 
     // After enough rounds, V2 adaptive uses current_k (sliding-window).
     // V2 activates at total_rounds >= 8; set current_k=3 to verify V2 path.
-    s.total_rounds = adaptive_k_min_rounds;
+    s.total_rounds = 10;
     s.current_k = 3; // simulate V2 having converged to k=3
     const optimal = s.optimalK();
     // V2 should return current_k = 3
@@ -1289,21 +1261,58 @@ test "SpecState recordRound with adaptive K profiling" {
 
     s.adaptive_k_enabled = true;
 
-    // Record rounds with different draft lengths
+    // Counters are per draft position: every drafted position is a trial,
+    // and positions before the first rejection are successes.
     s.n_draft = 3;
     s.recordRound(2);
-    try std.testing.expectEqual(@as(u32, 1), s.k_total_counts[2]); // index 2 = k=3
-    try std.testing.expectEqual(@as(u32, 2), s.k_accept_counts[2]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1, 0, 0 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 0, 0, 0 }, s.pos_accept_counts[0..5]);
 
     s.n_draft = 5;
     s.recordRound(4);
-    try std.testing.expectEqual(@as(u32, 1), s.k_total_counts[4]); // index 4 = k=5
-    try std.testing.expectEqual(@as(u32, 4), s.k_accept_counts[4]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 1, 1 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 1, 1, 0 }, s.pos_accept_counts[0..5]);
+
+    // Positions after the first rejection were never judged.
+    s.n_draft = 5;
+    s.recordRound(0);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 2, 1, 1 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 1, 1, 0 }, s.pos_accept_counts[0..5]);
 
     // Cumulative stats should be correct
     try std.testing.expectEqual(@as(u64, 6), s.total_accepted);
-    try std.testing.expectEqual(@as(u64, 8), s.total_drafted);
-    try std.testing.expectEqual(@as(u64, 2), s.total_rounds);
+    try std.testing.expectEqual(@as(u64, 13), s.total_drafted);
+    try std.testing.expectEqual(@as(u64, 3), s.total_rounds);
+}
+
+test "dsparkTrimDraft trims from recorded rounds that reject at depth 1" {
+    var s = try SpecState.init(std.testing.allocator, 4, 100);
+    defer s.deinit(std.testing.allocator);
+    s.adaptive_k_enabled = true;
+    for (0..10) |_| {
+        s.n_draft = 4;
+        s.recordRound(1);
+    }
+    s.n_draft = 4;
+    dsparkTrimDraft(&s);
+    try std.testing.expectEqual(@as(u32, 2), s.n_draft);
+}
+
+test "reserveSsmRewind leaves no freed buffer behind on OOM" {
+    const model_mod = @import("../models/model.zig");
+    var mock = RecurrentMock{ .ssm_state = 1.0, .kv_seq_len = 0 };
+    var logits = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    mock.logits_buf = &logits;
+    var model = model_mod.Model.from(RecurrentMock, &mock);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const fa = failing.allocator();
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    // A snapshot sized for another model, so the reserve must reallocate.
+    s.ssm_snapshot = try fa.alloc(u8, 1);
+    try std.testing.expectError(error.OutOfMemory, s.reserveSsmRewind(fa, &model));
+    try std.testing.expectEqual(@as(usize, 0), s.ssm_snapshot.len);
 }
 
 test "SpecState zero draft round" {
@@ -1429,12 +1438,8 @@ test "fuzz: all spec_decode functions" {
             );
 
             // -- SpecState.optimalK --
-            // Populate enough rounds for adaptive path
+            // Populate enough rounds for the adaptive path
             s.total_rounds = 20;
-            for (0..@min(@as(usize, k), max_draft_tokens)) |ki| {
-                s.k_total_counts[ki] = smith.valueWithHash(u8, @intCast(ki + 10)) / 2 + 1;
-                s.k_accept_counts[ki] = smith.valueWithHash(u8, @intCast(ki + 42)) % (s.k_total_counts[ki] * (@as(u32, @intCast(ki)) + 1) + 1);
-            }
             const ok = s.optimalK();
             try std.testing.expect(ok >= 1 and ok <= @as(u32, max_draft_tokens));
 
@@ -1548,7 +1553,7 @@ test "dsparkTrimDraft with no history uses default prior" {
     defer s.deinit(std.testing.allocator);
 
     s.n_draft = 8;
-    // No k_accept_counts/k_total_counts set, all zeros → uses 0.75 prior.
+    // No pos_accept_counts/pos_total_counts set, all zeros → uses 0.75 prior.
     // survival = 0.75^k: at k=1 → 0.75, k=2 → 0.5625, k=3 → 0.4219, k=4 → 0.3164,
     //                     k=5 → 0.2373, k=6 → 0.1780, k=7 → 0.1335 < 0.15 → trims at k=7
     dsparkTrimDraft(&s);
@@ -1564,8 +1569,8 @@ test "dsparkTrimDraft with high acceptance keeps all drafts" {
     s.n_draft = 4;
     // Set high acceptance at all depths (90%)
     for (0..4) |k| {
-        s.k_total_counts[k] = 10;
-        s.k_accept_counts[k] = 9; // 0.9 acceptance
+        s.pos_total_counts[k] = 10;
+        s.pos_accept_counts[k] = 9; // 0.9 acceptance
     }
     dsparkTrimDraft(&s);
     // 0.9^4 = 0.6561 >> 0.15 → should keep all 4
@@ -1578,12 +1583,12 @@ test "dsparkTrimDraft trims at low-acceptance depth" {
 
     s.n_draft = 5;
     // Depth 0: good (0.9), Depth 1: terrible (0.1)
-    s.k_total_counts[0] = 10;
-    s.k_accept_counts[0] = 9;
-    s.k_total_counts[1] = 10;
-    s.k_accept_counts[1] = 1; // 0.1
-    s.k_total_counts[2] = 10;
-    s.k_accept_counts[2] = 9;
+    s.pos_total_counts[0] = 10;
+    s.pos_accept_counts[0] = 9;
+    s.pos_total_counts[1] = 10;
+    s.pos_accept_counts[1] = 1; // 0.1
+    s.pos_total_counts[2] = 10;
+    s.pos_accept_counts[2] = 9;
     dsparkTrimDraft(&s);
     // survival after depth 1 = 0.9 * 0.1 = 0.09 < 0.15 → trim at k=2
     try std.testing.expectEqual(@as(u32, 2), s.n_draft);
