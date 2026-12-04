@@ -270,8 +270,13 @@ pub const DFlash2Model = struct {
         }
         _ = try self.tensor(&.{"candidate_selector.hidden_projection.weight"}, self.sel_rank * self.n_embd, "selector hidden_projection");
         const vocab_rank: usize = @as(usize, self.vocab_size) * self.sel_rank;
-        _ = try self.tensor(&.{"candidate_selector.predecessor_codebook"}, vocab_rank, "predecessor_codebook");
-        _ = try self.tensor(&.{"candidate_selector.successor_codebook"}, vocab_rank, "successor_codebook");
+        const pred_cb = try self.tensor(&.{"candidate_selector.predecessor_codebook"}, vocab_rank, "predecessor_codebook");
+        const succ_cb = try self.tensor(&.{"candidate_selector.successor_codebook"}, vocab_rank, "successor_codebook");
+        // codebookRow addresses single rows by byte offset; dtypes with
+        // companion tensors (MLX, GPTQ, AWQ, HQQ) have no fixed row size.
+        for ([_]TensorInfo{ pred_cb, succ_cb }) |cb| {
+            if (backend_mod.gemvRowBytes(cb.dtype, self.sel_rank) == 0) return error.UnsupportedTensorType;
+        }
 
         if (self.block_size == 0 or self.block_size > max_block_size) {
             std.log.err("dflash2: unsupported block_size {d} (max {d})", .{ self.block_size, max_block_size });
@@ -1348,4 +1353,14 @@ test "dflash2 proposeBlock does not depend on the previous proposal" {
     var again: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
     try t.propose(3, &again);
     for (first, again) |ra, rb| try std.testing.expectEqualSlices(f32, &ra, &rb);
+}
+
+test "dflash2 init rejects a selector codebook with no fixed row size" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    for (&t.tensors) |*nt| {
+        if (std.mem.eql(u8, nt.name, "candidate_selector.successor_codebook")) nt.info.dtype = .mlx_q;
+    }
+    try std.testing.expectError(error.UnsupportedTensorType, t.load(TestDFlash2.ctx));
 }
