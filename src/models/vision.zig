@@ -203,16 +203,20 @@ pub const VisionEncoder = struct {
 
     /// Header dimensions that must be sane before any of them is divided by.
     const Dims = struct {
+        variant: VisionVariant,
         patch_size: u32,
         image_size: u32,
         embd_dim: u32,
+        ffn_dim: u32,
+        n_blocks: u32,
         n_heads: u32,
         projection_dim: u32,
     };
 
-    /// Reject metadata that would divide by zero or silently truncate a
-    /// derived size. Every field is read from the model file header, so a
-    /// corrupt or hand-edited file reaches these checks.
+    /// Reject metadata that would divide by zero, silently truncate a
+    /// derived size, or overrun a working buffer. Every field is read from
+    /// the model file header, so a corrupt or hand-edited file reaches these
+    /// checks.
     ///
     /// `patch_size == 0` divides by zero in `patches_per_side` and in the
     /// per-patch element count; `image_size < patch_size` yields zero patches
@@ -220,13 +224,22 @@ pub const VisionEncoder = struct {
     /// `patches_per_side` and encodes only `patches_per_side * patch_size`
     /// pixels per side, silently dropping the rest of the image;
     /// `embd_dim % n_heads != 0` truncates `head_dim`; a zero
-    /// `projection_dim` produces a zero-width output.
+    /// `projection_dim` produces a zero-width output. `n_blocks` must fit the
+    /// norm cache (`max_blocks`). Qwen VL writes its fused QKV output
+    /// (`3 * embd_dim` per patch) into the `ffn_dim`-wide `ffn_up` buffer, and
+    /// its ViT RoPE splits each head into four equal quarters.
     fn validateDims(d: Dims) error{InvalidMetadata}!void {
         if (d.patch_size == 0) return error.InvalidMetadata;
         if (d.image_size < d.patch_size) return error.InvalidMetadata;
         if (d.image_size % d.patch_size != 0) return error.InvalidMetadata;
         if (d.embd_dim == 0 or d.embd_dim % d.n_heads != 0) return error.InvalidMetadata;
         if (d.projection_dim == 0) return error.InvalidMetadata;
+        if (d.n_blocks == 0 or d.n_blocks > max_blocks) return error.InvalidMetadata;
+        if (d.variant == .qwen_vl) {
+            if (d.ffn_dim < 3 * @as(u64, d.embd_dim)) return error.InvalidMetadata;
+            const head_dim = d.embd_dim / d.n_heads;
+            if (head_dim < 4 or head_dim % 4 != 0) return error.InvalidMetadata;
+        }
     }
 
     /// Initialize the vision encoder from mmproj format metadata.
@@ -264,9 +277,12 @@ pub const VisionEncoder = struct {
         const n_merge: u32 = if (variant == .gemma4_siglip2 and has_std_tensors) gemma4_merge_kernel else 0;
         const image_size: u32 = if (n_merge > 0) gemma4_effective_image_size else meta_image_size;
         try validateDims(.{
+            .variant = variant,
             .patch_size = patch_size,
             .image_size = image_size,
             .embd_dim = embd_dim,
+            .ffn_dim = ffn_dim,
+            .n_blocks = n_blocks,
             .n_heads = n_heads,
             .projection_dim = projection_dim,
         });
@@ -868,7 +884,7 @@ pub const VisionEncoder = struct {
         if (self.fused_qkv) {
             // Qwen: fused QKV, single batched GEMV producing [np, 3*embd_dim],
             // then scatter into separate Q/K/V buffers.
-            // ffn_up is [np * ffn_dim] which is >= [np * 3*ed] (ffn_dim > 3*embd_dim).
+            // ffn_up is [np * ffn_dim], and validateDims guarantees ffn_dim >= 3*embd_dim.
             std.debug.assert(self.ffn_dim >= 3 * self.embd_dim);
             const qkv_w = self.blockTensor(bi, "attn_qkv.weight") orelse return error.MissingTensor;
             const qkv_bias: ?[*]const f32 = if (self.has_bias)
@@ -1847,7 +1863,7 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
 /// `(i+n_freq, i+n_freq+half)`, with `half = head_dim/2` and `n_freq = half/2`.
 /// Token index `p` is merge-block-major; spatial (h, w) come from `qwenMergeCoords`.
 fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, merge: usize, theta: f32) void {
-    if (hd < 4 or hd % 4 != 0) @panic("vision: Qwen ViT head_dim must be divisible by 4");
+    std.debug.assert(hd >= 4 and hd % 4 == 0); // validateDims
     const half = hd / 2;
     const n_freq = half / 2;
     const rot_dim = half;
@@ -1893,9 +1909,12 @@ fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, 
 
 test "validateDims rejects degenerate header dimensions" {
     const good: VisionEncoder.Dims = .{
+        .variant = .gemma4_siglip2,
         .patch_size = default_patch_size,
         .image_size = default_image_size,
         .embd_dim = default_embd_dim,
+        .ffn_dim = default_ffn_dim,
+        .n_blocks = default_n_blocks,
         .n_heads = default_n_heads,
         .projection_dim = default_projection_dim,
     };
@@ -1927,6 +1946,12 @@ test "validateDims rejects degenerate header dimensions" {
 
     d = good;
     d.projection_dim = 0;
+    try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
+
+    d = good;
+    d.n_blocks = 0;
+    try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
+    d.n_blocks = max_blocks + 1;
     try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
 }
 
@@ -2192,6 +2217,174 @@ test "fuzz: all vision functions" {
             }
         }
     }.f, .{});
+}
+
+// ── Synthetic Qwen ViT tests ──────────────────────────────────────
+
+/// Tiny Qwen VL ViT under GGUF tensor names, run on the CPU backend: an 8×8
+/// image in 2×2 patches (a 4×4 grid), one block, f32 matrices, and f16 norms,
+/// biases, and position table so init has conversions to cache. Tests edit
+/// `meta` or `tensors` before calling `encoder`. Pinned: initialize in place.
+const TestQwenVit = struct {
+    const ps: u32 = 2;
+    const image: u32 = 8;
+    const embd: u32 = 8;
+    const heads: u32 = 2;
+    const ffn: u32 = 3 * embd;
+    const proj: u32 = 8;
+    const mlp_mid: usize = 8;
+    const patch_in: usize = ps * ps * n_channels;
+    const grid: usize = image / ps;
+    const merged: usize = embd * qwen_spatial_merge * qwen_spatial_merge;
+    const weight_seed: u64 = 0x5651;
+    /// Half-width of the uniform weight range.
+    const weight_scale: f32 = 0.25;
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, half: bool = false, norm: bool = false };
+    const specs = [_]Spec{
+        .{ .name = "v.patch_embd.weight", .rows = embd, .cols = patch_in },
+        .{ .name = "v.blk.0.attn_qkv.weight", .rows = 3 * embd, .cols = embd },
+        .{ .name = "v.blk.0.attn_out.weight", .rows = embd, .cols = embd },
+        .{ .name = "v.blk.0.ffn_up.weight", .rows = ffn, .cols = embd },
+        .{ .name = "v.blk.0.ffn_down.weight", .rows = embd, .cols = ffn },
+        .{ .name = "mm.0.weight", .rows = mlp_mid, .cols = merged },
+        .{ .name = "mm.2.weight", .rows = proj, .cols = mlp_mid },
+        .{ .name = "v.patch_embd.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.position_embd.weight", .rows = grid * grid, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ln1.weight", .rows = 1, .cols = embd, .half = true, .norm = true },
+        .{ .name = "v.blk.0.ln1.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ln2.weight", .rows = 1, .cols = embd, .half = true, .norm = true },
+        .{ .name = "v.blk.0.ln2.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.attn_qkv.bias", .rows = 1, .cols = 3 * embd, .half = true },
+        .{ .name = "v.blk.0.attn_out.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ffn_up.bias", .rows = 1, .cols = ffn, .half = true },
+        .{ .name = "v.blk.0.ffn_down.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "mm.0.bias", .rows = 1, .cols = mlp_mid, .half = true },
+        .{ .name = "mm.2.bias", .rows = 1, .cols = proj, .half = true },
+    };
+    const f32_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |s| n += if (s.half) 0 else s.rows * s.cols;
+        break :blk n;
+    };
+    const f16_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |s| n += if (s.half) s.rows * s.cols else 0;
+        break :blk n;
+    };
+
+    f32s: [f32_count]f32,
+    f16s: [f16_count]u16,
+    tensors: [specs.len]MockFormatT.NamedTensor,
+    meta: [8]MockFormatT.MetaU32,
+    mock: MockFormatT,
+    cpu_be: backend_mod.CpuBackend,
+
+    const MockFormatT = model_mod.MockFormat;
+
+    fn init(self: *TestQwenVit) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off32: usize = 0;
+        var off16: usize = 0;
+        for (specs, 0..) |s, i| {
+            const n = s.rows * s.cols;
+            const ptr: [*]const u8 = if (s.half) blk: {
+                for (self.f16s[off16..][0..n]) |*h| {
+                    const v: f32 = if (s.norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+                    h.* = @bitCast(@as(f16, @floatCast(v)));
+                }
+                defer off16 += n;
+                break :blk @ptrCast(&self.f16s[off16]);
+            } else blk: {
+                for (self.f32s[off32..][0..n]) |*w| w.* = (rand.float(f32) * 2 - 1) * weight_scale;
+                defer off32 += n;
+                break :blk @ptrCast(&self.f32s[off32]);
+            };
+            self.tensors[i] = .{ .name = s.name, .info = .{
+                .name = s.name,
+                .n_dims = if (s.rows == 1) 1 else 2,
+                .dims = if (s.rows == 1) .{ s.cols, 0, 0, 0 } else .{ s.rows, s.cols, 0, 0 },
+                .dtype = if (s.half) .f16 else .f32,
+                .data_ptr = ptr,
+            } };
+        }
+        self.meta = .{
+            .{ .key = "clip.vision.patch_size", .value = ps },
+            .{ .key = "clip.vision.image_size", .value = image },
+            .{ .key = "clip.vision.embedding_length", .value = embd },
+            .{ .key = "clip.vision.feed_forward_length", .value = ffn },
+            .{ .key = "clip.vision.block_count", .value = 1 },
+            .{ .key = "clip.vision.attention.head_count", .value = heads },
+            .{ .key = "clip.vision.projection_dim", .value = proj },
+            .{ .key = "clip.vision.temporal_patch_size", .value = 1 },
+        };
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = &self.meta };
+        self.cpu_be = .{};
+    }
+
+    fn setMeta(self: *TestQwenVit, key: []const u8, value: u32) void {
+        for (&self.meta) |*m| {
+            if (std.mem.eql(u8, m.key, key)) {
+                m.value = value;
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn tensor(self: *TestQwenVit, name: []const u8) *TensorInfo {
+        for (&self.tensors) |*t| {
+            if (std.mem.eql(u8, t.name, name)) return &t.info;
+        }
+        unreachable;
+    }
+
+    /// Hide a tensor from lookups by renaming its table entry.
+    fn drop(self: *TestQwenVit, name: []const u8) void {
+        for (&self.tensors) |*t| {
+            if (std.mem.eql(u8, t.name, name)) {
+                t.name = "dropped";
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn encoder(self: *TestQwenVit) !VisionEncoder {
+        return VisionEncoder.init(std.testing.allocator, self.mock.format(), .{ .cpu = &self.cpu_be }, null);
+    }
+};
+
+fn newTestQwenVit() !*TestQwenVit {
+    const tv = try std.testing.allocator.create(TestQwenVit);
+    tv.init();
+    return tv;
+}
+
+/// Init must fail with `expected`; a returned encoder is freed so the
+/// failure reads as the wrong result, not as a leak.
+fn expectInitError(expected: anyerror, tv: *TestQwenVit) !void {
+    if (tv.encoder()) |enc| {
+        var e = enc;
+        e.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(expected, err);
+}
+
+test "vision init rejects a fused QKV wider than the FFN buffer" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.setMeta("clip.vision.feed_forward_length", 3 * TestQwenVit.embd - 1);
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision init rejects a Qwen head_dim not divisible by 4" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // embd 8 over 4 heads is head_dim 2.
+    tv.setMeta("clip.vision.attention.head_count", 4);
+    try expectInitError(error.InvalidMetadata, tv);
 }
 
 test "attention_chunk_size guard" {
