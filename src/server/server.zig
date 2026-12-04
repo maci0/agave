@@ -1096,8 +1096,8 @@ fn readDecision(
 
 /// Serialize one answer in the System One shape for its question type.
 fn writeDecisionAnswer(w: *std.Io.Writer, q: systemone.Question, probs: []const f32) !void {
-    var key_buf: [systemone.max_name_len * 2]u8 = undefined;
-    const name = json.jsonEscapeInto(&key_buf, q.name) orelse q.name;
+    var key_buf: [systemone.max_name_len * json_escape_max_expansion]u8 = undefined;
+    const name = json.jsonEscapeInto(&key_buf, q.name) orelse return error.WriteFailed;
     try w.print("\"{s}\":{{\"type\":\"", .{name});
     switch (q.kind) {
         .noul => {
@@ -1107,13 +1107,13 @@ fn writeDecisionAnswer(w: *std.Io.Writer, q: systemone.Question, probs: []const 
         },
         .choice => {
             const top = systemone.peak(probs);
-            var val_buf: [systemone.max_option_len * 2]u8 = undefined;
-            const chosen = json.jsonEscapeInto(&val_buf, q.options[top.index].value) orelse q.options[top.index].value;
+            var val_buf: [systemone.max_option_len * json_escape_max_expansion]u8 = undefined;
+            const chosen = json.jsonEscapeInto(&val_buf, q.options[top.index].value) orelse return error.WriteFailed;
             try w.print("choice\",\"choice\":\"{s}\",\"confidence\":{d:.6},\"probabilities\":{{", .{ chosen, top.probability });
             for (q.options, probs, 0..) |opt, p, i| {
                 if (i > 0) try w.writeAll(",");
-                var opt_buf: [systemone.max_option_len * 2]u8 = undefined;
-                const label = json.jsonEscapeInto(&opt_buf, opt.value) orelse opt.value;
+                var opt_buf: [systemone.max_option_len * json_escape_max_expansion]u8 = undefined;
+                const label = json.jsonEscapeInto(&opt_buf, opt.value) orelse return error.WriteFailed;
                 try w.print("\"{s}\":{d:.6}", .{ label, p });
             }
             try w.writeAll("}}");
@@ -1123,8 +1123,8 @@ fn writeDecisionAnswer(w: *std.Io.Writer, q: systemone.Question, probs: []const 
             try w.print("score\",\"score\":{d:.6},\"confidence\":{d:.6},\"legend\":{{", .{ systemone.expectedScore(probs), top.probability });
             for (q.options, 0..) |opt, i| {
                 if (i > 0) try w.writeAll(",");
-                var opt_buf: [systemone.max_option_len * 2]u8 = undefined;
-                const label = json.jsonEscapeInto(&opt_buf, opt.value) orelse opt.value;
+                var opt_buf: [systemone.max_option_len * json_escape_max_expansion]u8 = undefined;
+                const label = json.jsonEscapeInto(&opt_buf, opt.value) orelse return error.WriteFailed;
                 try w.print("\"{d}\":\"{s}\"", .{ i, label });
             }
             try w.writeAll("},\"probabilities\":{");
@@ -3017,6 +3017,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         var w = std.Io.Writer.fixed(resp_buf);
         var input_tokens: usize = 0;
         var failure: ?ReadOutcome = null;
+        // A failed write leaves a truncated body in `w`; it must not go out as 200.
+        var too_large = false;
         {
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
@@ -3026,7 +3028,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // server had cached no longer describes it.
             defer g_server.clearCachedPromptIds();
 
-            w.writeAll("{\"answers\":{") catch {};
+            w.writeAll("{\"answers\":{") catch {
+                too_large = true;
+            };
             for (decision_req.questions, 0..) |q, qi| {
                 var probs: [systemone.max_choices]f32 = undefined;
                 switch (readDecision(decision_req.state, q, &probs, &input_tokens)) {
@@ -3036,8 +3040,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                         break;
                     },
                 }
-                if (qi > 0) w.writeAll(",") catch {};
-                writeDecisionAnswer(&w, q, probs[0..q.labelCount()]) catch {};
+                if (qi > 0) w.writeAll(",") catch {
+                    too_large = true;
+                };
+                writeDecisionAnswer(&w, q, probs[0..q.labelCount()]) catch {
+                    too_large = true;
+                };
             }
         }
         if (failure) |bad| {
@@ -3060,6 +3068,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     logRequestDone(method, path, 500, elapsedMs(request_start));
                 },
             }
+            return;
+        }
+        if (too_large) {
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
         // output_tokens is 0 by construction: a decision is read off the
