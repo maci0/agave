@@ -257,7 +257,9 @@ pub fn decodePpm(data: []const u8) ImageError!PpmImage {
     const h_str = readToken(data, &pos) orelse return error.InvalidImageFormat;
     const height = std.fmt.parseInt(u32, h_str, 10) catch return error.InvalidImageFormat;
     const max_str = readToken(data, &pos) orelse return error.InvalidImageFormat;
-    _ = std.fmt.parseInt(u32, max_str, 10) catch return error.InvalidImageFormat;
+    const maxval = std.fmt.parseInt(u32, max_str, 10) catch return error.InvalidImageFormat;
+    // Above 255 each sample is two bytes, which the one-byte read below would misparse.
+    if (maxval == 0 or maxval > std.math.maxInt(u8)) return error.InvalidImageFormat;
 
     if (width == 0 or height == 0) return error.InvalidImageFormat;
     if (width > max_image_dimension or height > max_image_dimension) return error.InvalidImageSize;
@@ -856,4 +858,13 @@ test "resize rejects zero dimensions" {
     try std.testing.expectError(error.InvalidImageSize, resize(allocator, &[_]u8{ 0, 0, 0 }, 1, 0, 1, 1));
     try std.testing.expectError(error.InvalidImageSize, resize(allocator, &[_]u8{ 0, 0, 0 }, 1, 1, 0, 1));
     try std.testing.expectError(error.InvalidImageSize, resize(allocator, &[_]u8{ 0, 0, 0 }, 1, 1, 1, 0));
+}
+
+test "decodePpm rejects maxval outside 1..255" {
+    // maxval > 255 means two bytes per sample, which this decoder does not read.
+    const two_byte = "P6\n1 1\n65535\n\x00\x00\x00\x00\x00\x00";
+    try std.testing.expectError(error.InvalidImageFormat, decodePpm(two_byte));
+    try std.testing.expectError(error.InvalidImageFormat, decodePpm("P6\n1 1\n0\n\x00\x00\x00"));
+    const ok = try decodePpm("P6\n1 1\n255\n\x01\x02\x03");
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, ok.pixels);
 }
