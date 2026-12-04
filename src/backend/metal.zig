@@ -2730,19 +2730,16 @@ pub const MetalBackend = struct {
 
         if (sl > sdpa_max_seq_len) @panic("Metal SDPA: sequence length exceeds GPU limit (" ++ std.fmt.comptimePrint("{d}", .{sdpa_max_seq_len}) ++ "), reduce --ctx-size");
 
-        // Route hd>256 turbo/q8_0 to the DS4 hd512 kernel instead of panicking.
-        // f16 above the standard head dim has no kernel: the hd512 path is
-        // DS4's and reads turbo or q8_0 blocks only. Route to the CPU, which
-        // reads f16 KV natively, rather than reach a kernel that refuses it.
-        if (hd > sdpa_max_head_dim and (kv_type_k == .f16 or kv_type_v == .f16)) {
-            if (self.active_cmd != null) self.sync();
-            cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
-            return;
-        }
-        if (hd > sdpa_max_head_dim and (is_turbo_k or is_turbo_v) and !is_f32_k and !is_f32_v) {
-            // The hd512 DS4 kernel reports no stats, so a caller that needs
-            // them takes the CPU instead of a silently zeroed denominator.
-            if (head_max != null) {
+        if (hd > sdpa_max_head_dim) @panic("Metal SDPA: head_dim exceeds sdpa_max_head_dim");
+
+        // sdpa_fa2_turbo sizes its threadgroup arrays for sdpa_fa2_max_head_dim.
+        // Above that, turbo/q8_0 on both sides runs the DS4 hd512 kernel. f16,
+        // mixed f32/quantized KV, and callers that need stats (the hd512
+        // kernel reports none) take the CPU, which panics past its own
+        // max_sdpa_seq_len instead of reading out of bounds.
+        if (hd > sdpa_fa2_max_head_dim and !(is_f32_k and is_f32_v)) {
+            const hd512_kv = !is_f32_k and !is_f32_v and kv_type_k != .f16 and kv_type_v != .f16;
+            if (!hd512_kv or head_max != null) {
                 if (self.active_cmd != null) self.sync();
                 cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
                 return;
@@ -2750,7 +2747,6 @@ pub const MetalBackend = struct {
             self.ds4SdpaTurboHd512(q, keys, values, k_new, v_new, output, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
-        if (hd > sdpa_max_head_dim) @panic("Metal SDPA: head_dim exceeds sdpa_max_head_dim");
 
         // ── KV append ──
         if (is_f32_k and is_f32_v) {
@@ -5054,4 +5050,70 @@ test "Metal gemm with f16 weights matches CPU gemv per token" {
     for (0..n_tok) |t| cpu.gemv(x[t * n_in ..].ptr, td, y_cpu[t * n_out ..].ptr, n_out, n_in);
 
     for (y_cpu, y_metal) |c, m| try std.testing.expectApproxEqAbs(c, m, 1e-3);
+}
+
+test "Metal sdpa with q8_0 KV at head_dim 512 past the CPU threshold matches a reference" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var metal = MetalBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.NoMetalDevice) return error.SkipZigTest;
+        return err;
+    };
+    defer metal.deinit();
+
+    // Above sdpa_fa2_max_head_dim and sdpa_gpu_threshold, so the GPU runs it.
+    // sdpa_fa2_turbo sizes its threadgroup arrays for head_dim 256.
+    const nh: usize = 2;
+    const nkv: usize = 1;
+    const hd: usize = 512;
+    const kvd = nkv * hd;
+    const seq_len: usize = MetalBackend.sdpa_gpu_threshold + 7;
+    const sl = seq_len + 1;
+    const kv: backend_mod.KvQuantType = .q8_0;
+    const allocator = std.testing.allocator;
+
+    const kv_bytes = kv_quant.kvSliceBytes(kv, sl * kvd);
+    const keys = try allocator.alloc(u8, kv_bytes);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(u8, kv_bytes);
+    defer allocator.free(values);
+    var row: [kvd]f32 = undefined;
+    for (0..seq_len) |t| {
+        for (0..kvd) |d| row[d] = @sin(@as(f32, @floatFromInt(t * 7 + d)) * 0.01);
+        kv_quant.kvStore(keys.ptr + kv_quant.kvByteOffset(kv, t * kvd), &row, kvd, kv);
+        for (0..kvd) |d| row[d] = @cos(@as(f32, @floatFromInt(t * 3 + d)) * 0.02);
+        kv_quant.kvStore(values.ptr + kv_quant.kvByteOffset(kv, t * kvd), &row, kvd, kv);
+    }
+    var q: [nh * hd]f32 = undefined;
+    for (&q, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.05);
+    var k_new: [kvd]f32 = undefined;
+    var v_new: [kvd]f32 = undefined;
+    for (0..kvd) |d| {
+        k_new[d] = @cos(@as(f32, @floatFromInt(d)) * 0.03);
+        v_new[d] = @sin(@as(f32, @floatFromInt(d)) * 0.04);
+    }
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    var got: [nh * hd]f32 = @splat(0);
+    metal.sdpa(&q, keys, values, &k_new, &v_new, &got, nh, nkv, hd, seq_len, scale, kv, kv);
+    metal.sync();
+
+    // Reference over the cache the backend appended k_new/v_new to.
+    const scores = try allocator.alloc(f32, sl);
+    defer allocator.free(scores);
+    for (0..nh) |h| {
+        const qh = q[h * hd ..][0..hd];
+        var max_s: f32 = -std.math.inf(f32);
+        for (0..sl) |t| {
+            scores[t] = kv_quant.kvDot(qh.ptr, keys.ptr + kv_quant.kvByteOffset(kv, t * kvd), hd, kv) * scale;
+            max_s = @max(max_s, scores[t]);
+        }
+        var sum: f32 = 0;
+        for (scores) |*s| {
+            s.* = @exp(s.* - max_s);
+            sum += s.*;
+        }
+        var want: [hd]f32 = @splat(0);
+        for (0..sl) |t| kv_quant.kvMulAccum(&want, scores[t] / sum, values.ptr + kv_quant.kvByteOffset(kv, t * kvd), hd, kv);
+        for (want, got[h * hd ..][0..hd]) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-3);
+    }
 }
