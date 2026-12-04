@@ -115,6 +115,9 @@ const NormCacheError = Allocator.Error || error{NormCacheFull};
 /// Vision encoder, loads from mmproj GGUF and produces visual token embeddings.
 /// Supports Gemma 4 SigLIP-2, Gemma 3 SigLIP, and Qwen VL architectures.
 pub const VisionEncoder = struct {
+    /// Qwen VL patches per LLM token: the 2×2 spatial merge window.
+    pub const qwen_merge_factor: u32 = qwen_spatial_merge * qwen_spatial_merge;
+
     // ── Configuration ────────────────────────────────────────────
     /// When true, dump intermediate f32 buffers to disk for debugging.
     /// Enabled by setting the environment variable AGAVE_VISION_DEBUG=1.
@@ -306,8 +309,7 @@ pub const VisionEncoder = struct {
 
         const patches_per_side = image_size / patch_size;
         const n_patches = patches_per_side * patches_per_side;
-        // 4 = qwen_spatial_merge²: the 2×2 spatial grid becomes one LLM token.
-        const qwen_merge_factor: u32 = if (variant == .qwen_vl) qwen_spatial_merge * qwen_spatial_merge else 1;
+        const merge_factor: u32 = if (variant == .qwen_vl) qwen_merge_factor else 1;
         // Both merges are exact grids: an uneven side would drop whole rows or
         // columns of patches without any error, so reject the header instead.
         const side_merge: u32 = if (n_merge > 0) n_merge else if (variant == .qwen_vl) qwen_spatial_merge else 1;
@@ -315,7 +317,7 @@ pub const VisionEncoder = struct {
         const n_output_patches: u32 = if (n_merge > 0) blk: {
             const out_side = patches_per_side / n_merge;
             break :blk out_side * out_side;
-        } else n_patches / qwen_merge_factor;
+        } else n_patches / merge_factor;
         const head_dim = embd_dim / n_heads;
 
         const has_bias = variant != .gemma4_siglip2;
@@ -1340,7 +1342,7 @@ pub const VisionEncoder = struct {
             },
             .qwen_vl => {
                 // hidden is [n_patches, embd] (pixel-shuffled). Merge 2×2 → n_patches/4 tokens.
-                const merge_factor: usize = qwen_spatial_merge * qwen_spatial_merge;
+                const merge_factor: usize = qwen_merge_factor;
                 const n_vit: usize = self.n_patches;
                 const np_merged = n_vit / merge_factor;
                 const merged_dim = ed * merge_factor;

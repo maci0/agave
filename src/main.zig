@@ -3176,10 +3176,14 @@ fn initAndRun(
     defer if (tiered_cache_storage) |*tc| tc.deinit();
 
     if (cli.kv_tiers) |tiers_str| {
-        // No architecture attends across tiered blocks yet: models read the
-        // first block only and fail with KVCacheFull past it
-        // (model.checkTieredKvSpan).
-        eprint("Warning: --kv-tiers holds one {d}-position KV block; prefill or generation past position {d} stops with KVCacheFull.\n", .{ tiered_kv_block_size, tiered_kv_block_size });
+        // Llama 4, Qwen3.5 (and Qwen4-Exp, which runs on it) and DiffusionGemma
+        // attend through the tiered block table. Gemma 4 keeps KV in its own
+        // per-layer buffers; Qwen 3.8 Flash-Next and DeepSeek V4 take no
+        // tiered cache.
+        switch (arch) {
+            .llama4, .qwen35, .qwen4_exp, .diffusion_gemma => {},
+            else => eprint("Warning: --kv-tiers has no effect on {s}: only Llama 4, Qwen3.5 and DiffusionGemma store KV in it\n", .{arch.displayName()}),
+        }
         // The RAM and VRAM tiers are a residency budget over one shared address
         // space, so a demoted block's slices still point at device memory on a
         // discrete GPU. Refuse rather than mislabel it.
@@ -3741,7 +3745,7 @@ fn initAndRun(
             // Update n_patches for the actual processing resolution (Qwen VL native resolution)
             if (ve.use_native_resolution) {
                 ve.n_patches = (target_size / ve.patch_size) * (target_size / ve.patch_size);
-                ve.n_output_patches = ve.n_patches / 4; // Qwen 4× merge
+                ve.n_output_patches = ve.n_patches / VisionEncoder.qwen_merge_factor;
                 ve.image_size = target_size;
             }
 
@@ -5808,6 +5812,7 @@ test {
     _ = @import("clispec.zig");
     _ = @import("display.zig");
     _ = @import("ops/split_attention.zig");
+    _ = @import("ops/paged_prefill.zig");
     _ = @import("ops/sparse_attn.zig");
     _ = @import("spec/pflash.zig");
     _ = @import("spec/dspark.zig");
