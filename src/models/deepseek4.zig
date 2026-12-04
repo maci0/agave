@@ -45,10 +45,13 @@ const hc_mix_dim: usize = (2 + n_hc) * n_hc; // = 24
 /// Must match GGUF deepseek4.hyper_connection.sinkhorn_iterations (default 20).
 const hc_sinkhorn_iters: usize = 20;
 const hc_eps: f32 = 1e-6;
-const max_norm_entries: usize = 512;
 
 /// Most layers init accepts: the length of `compress_ratios`.
 const max_layers: usize = 64;
+/// Norm and HC weights `warmNormCache` converts per layer, and globally.
+const norm_weights_per_layer: usize = 12;
+const norm_weights_global: usize = 4;
+const max_norm_entries: usize = max_layers * norm_weights_per_layer + norm_weights_global;
 /// Most routed experts: the router probability arrays in `ffnLayer`.
 const max_experts: usize = 256;
 /// Most routed experts active per token: `ffnLayer` top-k arrays.
@@ -60,6 +63,8 @@ const max_rope_pairs: usize = 32;
 /// Widest compressor projection (`2 * kv_lora_rank` on CSA layers): the
 /// `ape_f32` and `compressed` stack buffers in `attentionLayer`.
 const max_compressor_dim: usize = 2048;
+/// Largest weight `copyWeightsToHeap` copies; bigger ones stay on the mmap.
+const max_heap_copy_bytes: usize = 256 * 1024 * 1024;
 /// Cap on GGUF `context_length` when the caller passes no ctx_size.
 const max_metadata_ctx: u32 = 65536;
 /// MTP stack buffers are sized for DeepSeek V4 Flash dims.
@@ -358,8 +363,8 @@ pub const Ds4Model = struct {
     /// GGUF file descriptor for pread-based expert loading (SSD streaming).
     gguf_fd: i32 = -1,
     /// Tensor data override table: maps tensor name → heap-copied data pointer.
-    /// Non-expert weights are heap-copied at first access for Metal safety.
-    /// Expert weights use the pread pool instead.
+    /// Non-expert weights are heap-copied at init (`copyWeightsToHeap`) for
+    /// Metal safety. Expert weights use the pread pool instead.
     tensor_overrides: std.StringHashMap([]const u8) = undefined,
     tensor_overrides_inited: bool = false,
 
@@ -416,10 +421,10 @@ pub const Ds4Model = struct {
     lid_topk_ids: []u32 = &.{},
     lid_enabled: bool = false,
 
-    // Prefill buffers (page_allocator for GPU zero-copy, Metal's
-    // newBufferWithBytesNoCopy requires page-aligned pointers).
-    // Allocated at init but not yet used: batched prefill is deferred
-    // for this model due to hyper connection complexity (see prefill()).
+    // forwardTree buffers for up to `chunk_size` tokens, allocated at init
+    // (page_allocator for GPU zero-copy, Metal's newBufferWithBytesNoCopy
+    // requires page-aligned pointers). Batched prefill does not use them:
+    // it is deferred for this model (see prefill()).
     chunk_size: usize = 256,
     pf_hidden: []f32 = &.{},
     pf_hidden2: []f32 = &.{},
@@ -593,6 +598,7 @@ pub const Ds4Model = struct {
         // 21 slots (7 experts × 3 weights), each sized for max expert weight.
         // For GGUF: pread from file into pool. For SafeTensors: memcpy from mmap.
         // Total: ~92MB on MXFP4. Heap-allocated → Metal GPU can safely read.
+        errdefer allocator.free(self.expert_pool);
         {
             const ff_e_elems = std.math.mul(usize, ff, e) catch return error.OutOfMemory;
             const mxfp4_bytes = backend_mod.weightBytes(.mxfp4, 1, ff_e_elems);
@@ -600,12 +606,16 @@ pub const Ds4Model = struct {
             const n_pool_slots: u32 = (self.n_expert_used + self.n_expert_shared) * 3;
             const pool_size = std.math.mul(usize, n_pool_slots, max_expert_bytes) catch return error.OutOfMemory;
             self.expert_pool = try allocator.alloc(u8, pool_size);
-            errdefer allocator.free(self.expert_pool);
             self.expert_pool_slots = n_pool_slots;
             self.expert_pool_slot_size = max_expert_bytes;
         }
         self.tensor_overrides = std.StringHashMap([]const u8).init(allocator);
         self.tensor_overrides_inited = true;
+        errdefer {
+            var it = self.tensor_overrides.valueIterator();
+            while (it.next()) |heap_copy| allocator.free(heap_copy.*);
+            self.tensor_overrides.deinit();
+        }
         self.ff_up_scratch = try allocator.alloc(f32, ff_gate_elems);
         errdefer allocator.free(self.ff_up_scratch);
         self.router_logits = try allocator.alloc(f32, self.n_experts);
@@ -656,11 +666,16 @@ pub const Ds4Model = struct {
         self.csa_score_scratch = try allocator.alloc(f32, max_comp_dim);
         errdefer allocator.free(self.csa_score_scratch);
 
-        // Lightning Indexer: allocate when the indexer tensors are present.
+        // Lightning Indexer buffers, when the indexer tensors are present.
         // Indexer is only used on CSA layers (ratio=4) when compressed block count > index_topk.
         const ihd: usize = self.index_head_dim;
         const inh: usize = self.index_n_heads;
         const itk: usize = self.index_topk;
+        errdefer allocator.free(self.lid_comp_k);
+        errdefer allocator.free(self.lid_query);
+        errdefer allocator.free(self.lid_head_w);
+        errdefer allocator.free(self.lid_scores);
+        errdefer allocator.free(self.lid_topk_ids);
         if (self.lid_enabled) {
             self.lid_comp_k = try allocator.alloc(f32, nl * comp_slots * ihd);
             self.lid_query = try allocator.alloc(f32, inh * ihd);
@@ -668,19 +683,28 @@ pub const Ds4Model = struct {
             self.lid_scores = try allocator.alloc(f32, comp_slots);
             self.lid_topk_ids = try allocator.alloc(u32, itk);
         }
-        // Block-scoped errdefers above expire when the if-block ends normally.
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.lid_comp_k.len > 0) allocator.free(self.lid_comp_k);
-        errdefer if (self.lid_query.len > 0) allocator.free(self.lid_query);
-        errdefer if (self.lid_head_w.len > 0) allocator.free(self.lid_head_w);
-        errdefer if (self.lid_scores.len > 0) allocator.free(self.lid_scores);
-        errdefer if (self.lid_topk_ids.len > 0) allocator.free(self.lid_topk_ids);
 
-        // Prefill buffers: deferred, DS4 prefill is sequential (see prefill() doc comment).
-        // Fields stay as empty slices; allocate on first batched-prefill use (future).
-        // Saves ~64 MB page_allocator memory that was allocated but never touched.
+        // forwardTree buffers, one chunk. Untouched pages cost no RSS.
+        const pa = std.heap.page_allocator;
+        const cs = self.chunk_size;
+        self.pf_hidden = try pa.alloc(f32, cs * e);
+        errdefer pa.free(self.pf_hidden);
+        self.pf_hidden2 = try pa.alloc(f32, cs * e);
+        errdefer pa.free(self.pf_hidden2);
+        self.pf_q_a = try pa.alloc(f32, cs * ql);
+        errdefer pa.free(self.pf_q_a);
+        self.pf_q = try pa.alloc(f32, cs * nh * kd);
+        errdefer pa.free(self.pf_q);
+        self.pf_kv_proj = try pa.alloc(f32, cs * kd);
+        errdefer pa.free(self.pf_kv_proj);
+        self.pf_attn_out = try pa.alloc(f32, cs * nh * kd);
+        errdefer pa.free(self.pf_attn_out);
+        self.pf_positions = try pa.alloc(u32, cs);
+        errdefer pa.free(self.pf_positions);
 
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
+        try self.copyWeightsToHeap();
         return self;
     }
 
@@ -785,30 +809,95 @@ pub const Ds4Model = struct {
         };
     }
 
+    /// HC mixing weights `hcPreCpu` and `hcHead` read directly on the CPU;
+    /// other dtypes go through `doGemv`.
+    fn hcGemvDirect(dtype: DType) bool {
+        return switch (dtype) {
+            .q8_0, .f32, .bf16, .f16 => true,
+            else => false,
+        };
+    }
+
+    /// Weights decode reads through `doGemv`, per layer.
+    const gemv_layer_weights = [_][]const u8{
+        "attn_q_a.weight",           "attn_q_b.weight",             "attn_kv.weight",
+        "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_indexer_q_b.weight",
+        "attn_indexer_proj.weight",  "attn_output_b.weight",        "ffn_gate_inp.weight",
+        "ffn_gate_shexp.weight",     "ffn_up_shexp.weight",         "ffn_down_shexp.weight",
+    };
+
+    /// Copy the weights decode reads through `heapTensor` to the heap once,
+    /// so the first token does not allocate. MLX-Q weights go through
+    /// `model_mod.mlxGemv` on the mmap and are not copied.
+    fn copyWeightsToHeap(self: *Ds4Model) error{OutOfMemory}!void {
+        if (self.fmt.getTensor("token_embd.weight")) |t| try self.heapCopy(t);
+        if (self.fmt.getTensor("output.weight")) |t| try self.heapCopyGemv(t);
+        if (self.fmt.getTensor("output_hc_fn.weight")) |t| {
+            if (!hcGemvDirect(t.dtype)) try self.heapCopyGemv(t);
+        }
+        for (0..self.n_layers) |li| {
+            inline for (gemv_layer_weights) |name| {
+                if (self.layerTensor(li, name)) |t| try self.heapCopyGemv(t);
+            }
+            // hcPreCpu sends the HC fn weight through doGemv on CUDA.
+            inline for (.{ "hc_attn_fn.weight", "hc_ffn_fn.weight" }) |name| {
+                if (self.layerTensor(li, name)) |t| {
+                    if (self.be == .cuda or !hcGemvDirect(t.dtype)) try self.heapCopyGemv(t);
+                }
+            }
+        }
+    }
+
+    fn heapCopyGemv(self: *Ds4Model, t: TensorInfo) error{OutOfMemory}!void {
+        if (t.dtype == .mlx_q) return;
+        try self.heapCopy(t);
+    }
+
+    /// Heap copy of `t` into `tensor_overrides`, unless it is empty, over
+    /// `max_heap_copy_bytes`, or already copied.
+    fn heapCopy(self: *Ds4Model, t: TensorInfo) error{OutOfMemory}!void {
+        const size = t.dataByteLen();
+        if (size == 0 or size > max_heap_copy_bytes) return;
+        if (self.tensor_overrides.contains(t.name)) return;
+        try self.tensor_overrides.ensureUnusedCapacity(1);
+        const heap = try self.allocator.alloc(u8, size);
+        // Pre-fault: touch every page from CPU before memcpy.
+        // Ensures page faults are resolved before Metal accesses the copy.
+        const src = @as([*]const u8, t.data_ptr);
+        var off: usize = 0;
+        while (off < size) : (off += std.heap.page_size_min) {
+            const p: *const volatile u8 = @ptrCast(src + off);
+            _ = p.*;
+        }
+        @memcpy(heap, src[0..size]);
+        self.tensor_overrides.putAssumeCapacityNoClobber(t.name, heap);
+    }
+
     /// Pre-dequantize all norm + HC weights at init time to avoid per-token allocations.
     /// HC fn weights (hc_attn_fn, hc_ffn_fn, output_hc_fn) are dequantized to f32
     /// so the GPU HC mixing kernel can access them directly.
-    fn warmNormCache(self: *Ds4Model) void {
+    /// Converts at most `norm_weights_global` + `norm_weights_per_layer` per layer.
+    fn warmNormCache(self: *Ds4Model) error{OutOfMemory}!void {
         const e = self.n_embd;
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_norm.weight"), e);
+        try self.warmNorm(self.fmt.getTensor("output_norm.weight"), e);
         // Output HC head: fn[n_hc × flat_size], base[n_hc], scale[1]
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_fn.weight"), n_hc * n_hc * e);
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_base.weight"), n_hc);
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_scale.weight"), 1);
+        try self.warmNorm(self.fmt.getTensor("output_hc_fn.weight"), n_hc * n_hc * e);
+        try self.warmNorm(self.fmt.getTensor("output_hc_base.weight"), n_hc);
+        try self.warmNorm(self.fmt.getTensor("output_hc_scale.weight"), 1);
         for (0..self.n_layers) |li| {
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_norm.weight"), e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "ffn_norm.weight"), e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_q_a_norm.weight"), self.q_lora_rank);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_kv_a_norm.weight"), self.kv_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_norm.weight"), e);
+            try self.warmNorm(self.layerTensor(li, "ffn_norm.weight"), e);
+            try self.warmNorm(self.layerTensor(li, "attn_q_a_norm.weight"), self.q_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_kv_a_norm.weight"), self.kv_lora_rank);
             // HC weights: dequant fn to f32 for GPU kernel (24 × 4*n_embd = 393K elems)
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_fn.weight"), hc_mix_dim * n_hc * e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_base.weight"), hc_mix_dim);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_scale.weight"), 3);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_fn.weight"), hc_mix_dim * n_hc * e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_base.weight"), hc_mix_dim);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_scale.weight"), 3);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_compressor_norm.weight"), self.kv_lora_rank);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_sinks.weight"), self.n_head);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_fn.weight"), hc_mix_dim * n_hc * e);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_base.weight"), hc_mix_dim);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_scale.weight"), 3);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_fn.weight"), hc_mix_dim * n_hc * e);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_base.weight"), hc_mix_dim);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_scale.weight"), 3);
+            try self.warmNorm(self.layerTensor(li, "attn_compressor_norm.weight"), self.kv_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_sinks.weight"), self.n_head);
         }
     }
 
@@ -835,16 +924,15 @@ pub const Ds4Model = struct {
             while (it.next()) |heap_copy| a.free(heap_copy.*);
             self.tensor_overrides.deinit();
         }
-        // Prefill buffers (page_allocator), currently empty slices (allocation deferred).
-        // Guards remain for forward compatibility when batched prefill is implemented.
+        // forwardTree buffers (page_allocator).
         {
             const pa = std.heap.page_allocator;
             const pf_bufs = .{
                 &self.pf_hidden, &self.pf_hidden2, &self.pf_q_a,
                 &self.pf_q,      &self.pf_kv_proj, &self.pf_attn_out,
             };
-            inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
-            if (self.pf_positions.len > 0) pa.free(self.pf_positions);
+            inline for (pf_bufs) |buf| pa.free(buf.*);
+            pa.free(self.pf_positions);
         }
     }
 
@@ -890,23 +978,35 @@ pub const Ds4Model = struct {
 
     // ── Norm weight cache ─────────────────────────────────────────
 
-    fn normAsF32OrNull(self: *Ds4Model, t_opt: ?TensorInfo, n: usize) ?[*]const f32 {
-        const t = t_opt orelse return null;
-        return self.normAsF32(t, n);
+    /// Convert a non-f32 norm or HC weight of `n` elements to f32 in the
+    /// cache, once. Init only.
+    fn warmNorm(self: *Ds4Model, t_opt: ?TensorInfo, n: usize) error{OutOfMemory}!void {
+        const t = t_opt orelse return;
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        // validateDims bounds n_layers, so warmNormCache fits.
+        std.debug.assert(self.norm_cache_len < max_norm_entries);
+        const buf = try self.allocator.alloc(f32, n);
+        quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
+        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
+        self.norm_cache_len += 1;
     }
 
+    /// f32 view of a norm or HC weight of `n` elements. Non-f32 weights come
+    /// from the cache `warmNormCache` filled at init; this never allocates.
     fn normAsF32(self: *Ds4Model, t: TensorInfo, n: usize) [*]const f32 {
         if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
+            if (entry.key == key) {
+                std.debug.assert(entry.data.len >= n);
+                return entry.data.ptr;
+            }
         }
-        if (self.norm_cache_len >= max_norm_entries) @panic("ds4: norm cache overflow");
-        const buf = self.allocator.alloc(f32, n) catch @panic("ds4: norm alloc");
-        quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        @panic("ds4: norm weight was not converted at init");
     }
 
     // ── KV cache helpers ──────────────────────────────────────────
@@ -3265,19 +3365,6 @@ pub const Ds4Model = struct {
         const nope: usize = kd - rd;
         const nd = rd / 2;
 
-        // Lazy-allocate prefill buffers
-        if (self.pf_hidden.len == 0) {
-            const pa = std.heap.page_allocator;
-            const cs = self.chunk_size;
-            self.pf_hidden = try pa.alloc(f32, cs * e);
-            self.pf_hidden2 = try pa.alloc(f32, cs * e);
-            self.pf_q_a = try pa.alloc(f32, cs * ql);
-            self.pf_q = try pa.alloc(f32, cs * nh * kd);
-            self.pf_kv_proj = try pa.alloc(f32, cs * kd);
-            self.pf_attn_out = try pa.alloc(f32, cs * nh * kd);
-            self.pf_positions = try pa.alloc(u32, cs);
-        }
-
         // Embedding: lookup each token
         const emb_t = try self.getTensorReq("token_embd.weight");
         const emb_bytes = backend_mod.weightBytes(emb_t.dtype, 1, e);
@@ -3558,42 +3645,14 @@ pub const Ds4Model = struct {
         return result;
     }
 
-    /// Get tensor data with heap override (Metal-safe).
-    /// On first access: copies mmap data to heap. Returns heap pointer.
-    /// On subsequent access: returns cached heap pointer.
-    /// Expert weights use preadExpert instead (separate pool).
+    /// Data pointer for `t`: the heap copy `copyWeightsToHeap` made at init
+    /// (Metal-safe), or the mmap pointer for tensors it did not copy. Lookup
+    /// only, so the decode path never allocates or copies. Expert weights use
+    /// preadExpert instead (separate pool).
     fn heapTensorData(self: *Ds4Model, t: format_mod.TensorInfo) [*]const u8 {
         if (!self.tensor_overrides_inited) return t.data_ptr;
-
-        // Check override table
-        if (self.tensor_overrides.get(t.name)) |heap_copy| {
-            return heap_copy.ptr;
-        }
-
-        // First access: copy to heap
-        const size = t.dataByteLen();
-        if (size == 0 or size > 256 * 1024 * 1024) return t.data_ptr; // skip huge/empty
-
-        const heap = self.allocator.alloc(u8, size) catch return t.data_ptr;
-        // Pre-fault: touch every page from CPU before memcpy.
-        // Ensures page faults are resolved before Metal accesses the copy.
-        const src = @as([*]const u8, t.data_ptr);
-        {
-            const page_size: usize = 16384;
-            var off: usize = 0;
-            while (off < size) : (off += page_size) {
-                const p: *const volatile u8 = @ptrCast(src + off);
-                _ = p.*;
-            }
-        }
-        @memcpy(heap, src[0..size]);
-
-        self.tensor_overrides.put(t.name, heap) catch {
-            self.allocator.free(heap);
-            return t.data_ptr;
-        };
-
-        return heap.ptr;
+        if (self.tensor_overrides.get(t.name)) |heap_copy| return heap_copy.ptr;
+        return t.data_ptr;
     }
 
     /// Read expert weight data via pread into a pool buffer slot (GGUF only).
@@ -4392,6 +4451,18 @@ const TestDs4 = struct {
     }
 };
 
+fn initDeinitDs4(allocator: Allocator, t: *TestDs4) !void {
+    var m = try t.initModel(allocator);
+    m.deinit();
+}
+
+test "Ds4 init frees everything when an allocation fails" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitDs4, .{t});
+}
+
 test "Ds4 init rejects hash routing that names no expert" {
     const t = try std.testing.allocator.create(TestDs4);
     defer std.testing.allocator.destroy(t);
@@ -4428,4 +4499,16 @@ test "Ds4 init rejects metadata its fixed-size tables cannot hold" {
         t.setup(c);
         try std.testing.expectError(error.InvalidModelConfig, t.initModel(std.testing.allocator));
     }
+}
+
+test "Ds4 init makes the allocations decode and forwardTree would make" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    var m = try t.initModel(std.testing.allocator);
+    defer m.deinit();
+    try std.testing.expect(m.tensor_overrides.contains("token_embd.weight"));
+    try std.testing.expect(m.tensor_overrides.contains("output.weight"));
+    try std.testing.expectEqual(m.chunk_size * TestDs4.embd, m.pf_hidden.len);
+    try std.testing.expectEqual(m.chunk_size, m.pf_positions.len);
 }
