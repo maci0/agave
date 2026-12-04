@@ -13,8 +13,50 @@ const TieredKvCache = @import("tiered.zig").TieredKvCache;
 /// Shared helper: allocate a new SeqBlockTable with empty block tables for all layers.
 fn allocateSeqTableImpl(allocator: Allocator, n_layers: usize) !SeqBlockTable {
     const block_table = try allocator.alloc([]u32, n_layers);
-    for (0..n_layers) |i| block_table[i] = &[_]u32{};
+    @memset(block_table, &[_]u32{});
     return .{ .block_table = block_table, .seq_len = 0 };
+}
+
+/// Errors from appending a block to every layer of a sequence table.
+pub const AppendError = error{ OutOfBlocks, OutOfMemory };
+
+/// Shared helper: append one physical block from `cache` to every layer.
+/// Grows every layer table into new memory first and takes blocks only after,
+/// so a failure at any layer leaves `seq_table` untouched and every taken
+/// block back in the pool (a block freed but left in a table would be freed
+/// again by `freeSeqTable` and handed to two sequences).
+fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anytype) AppendError!void {
+    const new_tables = try allocator.alloc([]u32, seq_table.block_table.len);
+    defer allocator.free(new_tables);
+    var grown: usize = 0;
+    errdefer for (new_tables[0..grown]) |t| allocator.free(t);
+    for (seq_table.block_table, new_tables) |old, *t| {
+        t.* = try allocator.alloc(u32, old.len + 1);
+        @memcpy(t.*[0..old.len], old);
+        grown += 1;
+    }
+
+    var taken: usize = 0;
+    errdefer for (new_tables[0..taken]) |t| cache.freeBlock(t[t.len - 1]);
+    for (new_tables) |t| {
+        t[t.len - 1] = switch (@TypeOf(cache)) {
+            *PagedKvCache => cache.allocBlock() orelse return error.OutOfBlocks,
+            *TieredKvCache => cache.allocBlock() catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                // AppendError is fixed by model.ensureKvBlock; an SSD read or
+                // write failure surfaces as a block that could not be had.
+                else => error.OutOfBlocks,
+            },
+            else => @compileError("unsupported cache type"),
+        };
+        taken += 1;
+    }
+
+    for (seq_table.block_table, new_tables) |*layer_table, t| {
+        if (layer_table.len > 0) allocator.free(layer_table.*);
+        layer_table.* = t;
+    }
+    seq_table.seq_len += cache.block_size;
 }
 
 fn freeSeqTableImpl(allocator: Allocator, seq_table: *SeqBlockTable) void {
@@ -50,25 +92,10 @@ pub const BlockAllocator = struct {
     /// Append a new physical block to each layer of the sequence table.
     /// Each layer gets its own independent block so layers don't overwrite
     /// each other's KV cache data.
-    pub fn appendBlock(self: *BlockAllocator, seq_table: *SeqBlockTable) !void {
+    pub fn appendBlock(self: *BlockAllocator, seq_table: *SeqBlockTable) AppendError!void {
         // Check capacity first so we don't partially allocate on OOB.
         if (self.cache.freeCount() < seq_table.block_table.len) return error.OutOfBlocks;
-        var allocated: usize = 0;
-        errdefer {
-            for (seq_table.block_table[0..allocated]) |*layer_table| {
-                const bid = layer_table.*[layer_table.len - 1];
-                self.cache.freeBlock(bid);
-            }
-        }
-        for (seq_table.block_table) |*layer_table| {
-            const block_id = self.cache.allocBlock() orelse return error.OutOfBlocks;
-            errdefer self.cache.freeBlock(block_id);
-            const new_table = try self.allocator.realloc(layer_table.*, layer_table.len + 1);
-            new_table[new_table.len - 1] = block_id;
-            layer_table.* = new_table;
-            allocated += 1;
-        }
-        seq_table.seq_len += self.cache.block_size;
+        return appendBlockImpl(self.allocator, seq_table, self.cache);
     }
 
     /// Free all blocks and memory associated with a SeqBlockTable.
@@ -109,25 +136,10 @@ pub const TieredBlockAllocator = struct {
 
     /// Append a new physical block to each layer of the sequence table.
     /// Each layer gets its own independent block.
-    pub fn appendBlock(self: *TieredBlockAllocator, seq_table: *SeqBlockTable) !void {
+    pub fn appendBlock(self: *TieredBlockAllocator, seq_table: *SeqBlockTable) AppendError!void {
         const free_ct = self.cache.vram_free_list.items.len + self.cache.ram_free_list.items.len + self.cache.ssd_free_list.items.len;
         if (free_ct < seq_table.block_table.len) return error.OutOfBlocks;
-        var allocated: usize = 0;
-        errdefer {
-            for (seq_table.block_table[0..allocated]) |*layer_table| {
-                const bid = layer_table.*[layer_table.len - 1];
-                self.cache.freeBlock(bid);
-            }
-        }
-        for (seq_table.block_table) |*layer_table| {
-            const block_id = self.cache.allocBlock() catch return error.OutOfBlocks;
-            errdefer self.cache.freeBlock(block_id);
-            const new_table = try self.allocator.realloc(layer_table.*, layer_table.len + 1);
-            new_table[new_table.len - 1] = block_id;
-            layer_table.* = new_table;
-            allocated += 1;
-        }
-        seq_table.seq_len += self.cache.block_size;
+        return appendBlockImpl(self.allocator, seq_table, self.cache);
     }
 
     /// Free all blocks and memory associated with a SeqBlockTable.
@@ -264,6 +276,44 @@ test "appendBlock errdefer rollback frees partial allocations" {
     try std.testing.expectEqual(@as(usize, 1), seq_table.block_table[0].len);
     try std.testing.expectEqual(@as(usize, 1), seq_table.block_table[1].len);
     try std.testing.expectEqual(@as(usize, 1), seq_table.block_table[2].len);
+}
+
+test "appendBlock leaves no freed block in a table when a later table allocation fails" {
+    const allocator = std.testing.allocator;
+    var paged = try PagedKvCache.init(allocator, 3, 32, 8, 8);
+    defer paged.deinit();
+    var tiered = try TieredKvCache.init(allocator, 3, 32, 8, 0, 0, 8, null);
+    defer tiered.deinit();
+
+    // Every allocation index up to the last one an append makes.
+    for (0..6) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var setup = BlockAllocator.init(&paged, allocator);
+        var seq_table = try setup.allocateSeqTable(3);
+        defer setup.freeSeqTable(&seq_table);
+        var block_alloc = BlockAllocator.init(&paged, failing.allocator());
+        if (block_alloc.appendBlock(&seq_table)) |_| {
+            try std.testing.expectEqual(@as(usize, 5), paged.freeCount());
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            for (seq_table.block_table) |t| try std.testing.expectEqual(@as(usize, 0), t.len);
+            try std.testing.expectEqual(@as(usize, 8), paged.freeCount());
+        }
+    }
+    for (0..6) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var setup = TieredBlockAllocator.init(&tiered, allocator);
+        var seq_table = try setup.allocateSeqTable(3);
+        defer setup.freeSeqTable(&seq_table);
+        var block_alloc = TieredBlockAllocator.init(&tiered, failing.allocator());
+        if (block_alloc.appendBlock(&seq_table)) |_| {
+            try std.testing.expectEqual(@as(usize, 3), tiered.vram_used.load(.monotonic));
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            for (seq_table.block_table) |t| try std.testing.expectEqual(@as(usize, 0), t.len);
+            try std.testing.expectEqual(@as(usize, 0), tiered.vram_used.load(.monotonic));
+        }
+    }
 }
 
 test "freeSeqTable on empty table is a no-op" {
