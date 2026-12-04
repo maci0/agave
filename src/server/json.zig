@@ -841,6 +841,16 @@ fn findObjectStart(json: []const u8, pos: *usize) ?usize {
 /// Returns conversation messages (user/assistant) and an optional system message.
 /// Message content slices point into the original JSON body, valid for the request lifetime.
 pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessages {
+    // An allocation failure mid-message must not silently drop that turn and
+    // keep the rest: a partial conversation is worse than none, and the caller
+    // falls back to the last message only when nothing was extracted.
+    return extractMessagesOrError(json, allocator) catch |err| {
+        std.log.err("extractMessages: allocation failure decoding message content ({s}); discarding partial conversation", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn extractMessagesOrError(json: []const u8, allocator: Allocator) !?ExtractedMessages {
     const msgs_key = "\"messages\"";
     const msgs_pos = std.mem.find(u8, json, msgs_key) orelse return null;
     var i = msgs_pos + msgs_key.len;
@@ -853,6 +863,10 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
     var messages_buf: [max_api_messages]Message = undefined;
     var count: usize = 0;
     var system_msg: ?[]const u8 = null;
+    errdefer {
+        for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
+        if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
+    }
 
     while (i < json.len and count < max_api_messages) {
         // Skip whitespace and commas
@@ -893,32 +907,15 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
         // The array form is checked first: extractField retries past a key whose
         // value is not a string, so on `"content": [{...}]` it would return the
         // first nested string (a part's type, or a tool result's content).
-        const owned_content: []u8 = if (joinContentParts(allocator, obj_slice) catch |err| {
-            // OOM mid-message must not silently drop this turn and continue
-            // with the rest: a partial conversation is worse than none, and
-            // the caller falls back to the last message only when nothing was
-            // extracted. Log and abort the whole extraction so the fallback
-            // path runs instead of a silently truncated history.
-            std.log.err("extractMessages: allocation failure decoding message {d} content ({s}); discarding partial conversation", .{ count, @errorName(err) });
-            for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-            if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-            return null;
-        }) |joined| blk: {
+        const owned_content: []u8 = if (try joinContentParts(allocator, obj_slice)) |joined| blk: {
             tool_use_id = joined.tool_use_id;
             break :blk joined.text;
         } else if (extractField(obj_slice, "content")) |c|
-            (jsonUnescapeOwned(allocator, c) catch |err| {
-                std.log.err("extractMessages: allocation failure decoding message {d} content ({s}); discarding partial conversation", .{ count, @errorName(err) });
-                for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-                if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-                return null;
-            })
-        else if (is_assistant) (allocator.dupe(u8, "") catch |err| {
-            std.log.err("extractMessages: allocation failure for empty assistant message {d} ({s}); discarding partial conversation", .{ count, @errorName(err) });
-            for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-            if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-            return null;
-        }) else continue;
+            try jsonUnescapeOwned(allocator, c)
+        else if (is_assistant)
+            try allocator.dupe(u8, "")
+        else
+            continue;
 
         // OpenAI o1/o3 SDK sends "developer" role instead of "system", normalize.
         if (std.mem.eql(u8, role_str, "system") or std.mem.eql(u8, role_str, "developer")) {
@@ -947,11 +944,7 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
         return null;
     }
 
-    const messages = allocator.alloc(Message, count) catch {
-        for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-        if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-        return null;
-    };
+    const messages = try allocator.alloc(Message, count);
     @memcpy(messages, messages_buf[0..count]);
 
     return .{ .messages = messages, .system = system_msg };
