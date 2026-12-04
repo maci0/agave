@@ -102,8 +102,10 @@ pub const DFlash2Model = struct {
     norm_post: [][]f32 = &.{},
     norm_q: [][]f32 = &.{},
     norm_k: [][]f32 = &.{},
-    /// Convolution base kernels, dequantized: [layer][stage][K*E].
-    conv_base: [][]f32 = &.{},
+    /// Attention-sublayer convolution base kernels, dequantized: [layer][stage][K*E].
+    conv_base_attn: [][]f32 = &.{},
+    /// MLP-sublayer convolution base kernels, dequantized: [layer][stage][K*E].
+    conv_base_mlp: [][]f32 = &.{},
 
     // ── Block scratch buffers ([block_size][dim], allocated at init) ────
     blk_x: []f32 = &.{}, // residual stream [S*e]
@@ -114,8 +116,9 @@ pub const DFlash2Model = struct {
     blk_attn: []f32 = &.{}, // attention scores out / MLP output [S*max(qd,e)]
     cnv_a: []f32 = &.{}, // tap-0 conv output [S*e]
     cnv_b: []f32 = &.{}, // tap-1 conv output [S*e]
-    conv_dyn0: []f32 = &.{}, // tap-0 dynamic coefficients [S*K*groups]
-    conv_dyn1: []f32 = &.{}, // tap-1 dynamic coefficients [S*K*groups]
+    conv_dyn_rows: []f32 = &.{}, // kernel_projection output, both stages [S*2*K*groups]
+    conv_dyn0: []f32 = &.{}, // stage-0 dynamic coefficients [S*K*groups]
+    conv_dyn1: []f32 = &.{}, // stage-1 dynamic coefficients [S*K*groups]
     ff_gate: []f32 = &.{}, // MLP gate activations [S*ff]
     ff_up: []f32 = &.{}, // MLP up activations [S*ff]
     attn_scores: []f32 = &.{}, // SDPA row scratch [(cap+S) capped]
@@ -315,25 +318,25 @@ pub const DFlash2Model = struct {
         @memset(self.norm_q, &.{});
         self.norm_k = try a.alloc([]f32, nl);
         @memset(self.norm_k, &.{});
-        self.conv_base = try a.alloc([]f32, nl);
-        @memset(self.conv_base, &.{});
+        self.conv_base_attn = try a.alloc([]f32, nl);
+        @memset(self.conv_base_attn, &.{});
+        self.conv_base_mlp = try a.alloc([]f32, nl);
+        @memset(self.conv_base_mlp, &.{});
         for (0..nl) |li| {
             const lid: u32 = @intCast(li);
             self.norm_input[li] = try self.loadLayerNorm(lid, .input, e);
             self.norm_post[li] = try self.loadLayerNorm(lid, .post, e);
             self.norm_q[li] = try self.loadLayerNorm(lid, .q_norm, hd);
             self.norm_k[li] = try self.loadLayerNorm(lid, .k_norm, hd);
-            // Base kernels stacked as [stage][K*E]; dequantized to f32 (source
-            // may be bf16, raw pointer casts are not alignment-safe).
-            const cb_t = try self.layerTensor(lid, "conv_a_base");
-            const elems: usize = 2 * @as(usize, self.conv_kernel) * e;
-            if (cb_t.numElements() != elems) {
-                std.log.err("dflash2: conv base kernel has {d} elems, expected {d}", .{ cb_t.numElements(), elems });
-                return error.MissingTensor;
+            self.conv_base_attn[li] = try self.loadConvBase(lid, .attn);
+            self.conv_base_mlp[li] = try self.loadConvBase(lid, .mlp);
+            inline for (.{ ConvModule.attn, ConvModule.mlp }) |module| {
+                const proj = try self.convProj(lid, module);
+                if (proj.numElements() != 2 * k_groups * e) {
+                    std.log.err("dflash2: conv kernel projection has {d} elems, expected {d}", .{ proj.numElements(), 2 * k_groups * e });
+                    return error.MissingTensor;
+                }
             }
-            const cb = try a.alloc(f32, elems);
-            quant.dequantToF32(cb, cb_t.data_ptr, cb_t.dtype, elems);
-            self.conv_base[li] = cb;
         }
 
         // Context caches.
@@ -357,6 +360,7 @@ pub const DFlash2Model = struct {
         self.blk_attn = try a.alloc(f32, S * @max(qd, ff));
         self.cnv_a = try a.alloc(f32, S * e);
         self.cnv_b = try a.alloc(f32, S * e);
+        self.conv_dyn_rows = try a.alloc(f32, S * 2 * k_groups);
         self.conv_dyn0 = try a.alloc(f32, S * k_groups);
         self.conv_dyn1 = try a.alloc(f32, S * k_groups);
         self.ff_gate = try a.alloc(f32, S * ff);
@@ -394,8 +398,8 @@ pub const DFlash2Model = struct {
         if (self.norm_fc.len > 0) a.free(self.norm_fc);
         if (self.norm_final.len > 0) a.free(self.norm_final);
         inline for (.{
-            &self.norm_input, &self.norm_post, &self.norm_q, &self.norm_k,
-            &self.conv_base,  &self.ctx_k,     &self.ctx_v,
+            &self.norm_input,     &self.norm_post,     &self.norm_q, &self.norm_k,
+            &self.conv_base_attn, &self.conv_base_mlp, &self.ctx_k,  &self.ctx_v,
         }) |table| {
             for (table.*) |buf| {
                 if (buf.len > 0) a.free(buf);
@@ -403,12 +407,12 @@ pub const DFlash2Model = struct {
             if (table.len > 0) a.free(table.*);
         }
         inline for (.{
-            &self.blk_x,       &self.blk_h,      &self.blk_q,     &self.blk_k,
-            &self.blk_v,       &self.blk_attn,   &self.cnv_a,     &self.cnv_b,
-            &self.conv_dyn0,   &self.conv_dyn1,  &self.ff_gate,   &self.ff_up,
-            &self.attn_scores, &self.logits_buf, &self.sel_hid,   &self.sel_edge,
-            &self.sel_g,       &self.sel_b_row,  &self.sel_a_row, &self.ing_fused,
-            &self.ing_k,       &self.ing_v,
+            &self.blk_x,         &self.blk_h,       &self.blk_q,      &self.blk_k,
+            &self.blk_v,         &self.blk_attn,    &self.cnv_a,      &self.cnv_b,
+            &self.conv_dyn_rows, &self.conv_dyn0,   &self.conv_dyn1,  &self.ff_gate,
+            &self.ff_up,         &self.attn_scores, &self.logits_buf, &self.sel_hid,
+            &self.sel_edge,      &self.sel_g,       &self.sel_b_row,  &self.sel_a_row,
+            &self.ing_fused,     &self.ing_k,       &self.ing_v,
         }) |buf| {
             if (buf.len > 0) a.free(buf.*);
         }
@@ -545,6 +549,33 @@ pub const DFlash2Model = struct {
             return error.MissingTensor;
         };
         return self.dequantNorm(t, n);
+    }
+
+    /// Which sublayer a convolution wraps: `attention_conv` or `mlp_conv`.
+    const ConvModule = enum { attn, mlp };
+
+    fn convProj(self: *const DFlash2Model, li: u32, module: ConvModule) !TensorInfo {
+        return switch (module) {
+            .attn => self.layerTensor(li, "conv_a_proj"),
+            .mlp => self.layerTensor(li, "conv_b_proj"),
+        };
+    }
+
+    /// Dequantize one module's base kernel, stacked as [stage][K*E] (source
+    /// may be bf16; raw pointer casts are not alignment-safe).
+    fn loadConvBase(self: *DFlash2Model, li: u32, module: ConvModule) ![]f32 {
+        const t = switch (module) {
+            .attn => try self.layerTensor(li, "conv_a_base"),
+            .mlp => try self.layerTensor(li, "conv_b_base"),
+        };
+        const elems: usize = 2 * @as(usize, self.conv_kernel) * self.n_embd;
+        if (t.numElements() != elems) {
+            std.log.err("dflash2: conv base kernel has {d} elems, expected {d}", .{ t.numElements(), elems });
+            return error.MissingTensor;
+        }
+        const buf = try self.allocator.alloc(f32, elems);
+        quant.dequantToF32(buf, t.data_ptr, t.dtype, elems);
+        return buf;
     }
 
     /// Dequantize one RMSNorm weight. SafeTensors checkpoints store raw HF
@@ -716,22 +747,24 @@ pub const DFlash2Model = struct {
         // ── Backbone: conv-wrapped transformer layers ────────────
         // Attention sublayer: x = resid + conv1(attn(conv0(norm(resid))))
         // MLP sublayer:      x = resid + conv1(mlp(conv0(norm(resid))))
+        // Each sublayer has its own conv module; both stages' dynamic
+        // coefficients come from that module's projection of norm(resid).
         for (0..self.n_layers) |li| {
             if (self.cancelled.load(.monotonic)) return error.Cancelled;
             const lid: u32 = @intCast(li);
 
             self.be.rmsNormBatched(self.blk_x.ptr, self.norm_input[li].ptr, self.blk_h.ptr, slots, e, self.rms_eps);
-            try self.runConvProj(lid, 0, slots, k_groups);
-            self.cnvStage(0, slots, li, self.blk_h, self.cnv_a);
+            try self.runConvProj(lid, .attn, slots, k_groups);
+            self.cnvStage(.attn, 0, slots, li, self.blk_h, self.cnv_a);
             try self.attention(lid, slots, anchor_pos); // consumes cnv_a, writes blk_h
-            self.cnvStage(1, slots, li, self.blk_h, self.cnv_b);
+            self.cnvStage(.attn, 1, slots, li, self.blk_h, self.cnv_b);
             for (0..slots * e) |i| self.blk_x[i] += self.cnv_b[i];
 
             self.be.rmsNormBatched(self.blk_x.ptr, self.norm_post[li].ptr, self.blk_h.ptr, slots, e, self.rms_eps);
-            try self.runConvProj(lid, 1, slots, k_groups);
-            self.cnvStage(0, slots, li, self.blk_h, self.cnv_a);
+            try self.runConvProj(lid, .mlp, slots, k_groups);
+            self.cnvStage(.mlp, 0, slots, li, self.blk_h, self.cnv_a);
             try self.mlp(lid, slots); // consumes cnv_a, writes blk_attn[..S*e]
-            self.cnvStage(1, slots, li, self.blk_attn, self.cnv_b);
+            self.cnvStage(.mlp, 1, slots, li, self.blk_attn, self.cnv_b);
             for (0..slots * e) |i| self.blk_x[i] += self.cnv_b[i];
         }
 
@@ -833,14 +866,19 @@ pub const DFlash2Model = struct {
         return gamma;
     }
 
-    /// Apply one convolution stage: groupedDynamicConv over `src` rows using
-    /// this layer's dequantized base kernel and the staged dynamic coefficients.
-    fn cnvStage(self: *const DFlash2Model, stage: usize, slots: usize, li: usize, src: []const f32, dst: []f32) void {
+    /// Apply one stage of `module`'s convolution: groupedDynamicConv over `src`
+    /// rows using that module's dequantized base kernel for `stage` and the
+    /// dynamic coefficients runConvProj staged for the same module.
+    fn cnvStage(self: *const DFlash2Model, module: ConvModule, stage: usize, slots: usize, li: usize, src: []const f32, dst: []f32) void {
         const e: usize = self.n_embd;
         const k_groups: usize = @as(usize, self.conv_kernel) * (e / self.conv_group);
         const dyn = if (stage == 0) self.conv_dyn0 else self.conv_dyn1;
         const base_off = stage * @as(usize, self.conv_kernel) * e;
-        const base = self.conv_base[li][base_off..][0 .. @as(usize, self.conv_kernel) * e];
+        const bases = switch (module) {
+            .attn => self.conv_base_attn,
+            .mlp => self.conv_base_mlp,
+        };
+        const base = bases[li][base_off..][0 .. @as(usize, self.conv_kernel) * e];
         dflash2_alg.groupedDynamicConv(
             src[0 .. slots * e],
             dyn[0 .. slots * k_groups],
@@ -853,25 +891,23 @@ pub const DFlash2Model = struct {
         );
     }
 
-    /// kernel_projection for one conv stage: per-row GEMV producing [K*groups]
-    /// dynamic coefficients. Stage-1 weights are the upper row-block of the
-    /// projection matrix (reference packs [2 taps] along the output dim).
-    fn runConvProj(self: *DFlash2Model, lid: u32, stage: usize, slots: usize, k_groups: usize) !void {
-        const proj_full = switch (stage) {
-            0 => try self.layerTensor(lid, "conv_a_proj"),
-            else => try self.layerTensor(lid, "conv_b_proj"),
-        };
+    /// kernel_projection of `module` over blk_h: one full-matrix GEMV per row
+    /// producing [2][K*groups] coefficients, split into conv_dyn0 (stage 0,
+    /// lower row-block) and conv_dyn1 (stage 1, upper row-block). Running the
+    /// whole matrix keeps quantized companions (MLX scales) aligned with it.
+    fn runConvProj(self: *DFlash2Model, lid: u32, module: ConvModule, slots: usize, k_groups: usize) !void {
+        const proj = try self.convProj(lid, module);
         const e: usize = self.n_embd;
-        const out_dim: usize = k_groups;
-        const row_bytes = backend_mod.gemvRowBytes(proj_full.dtype, e);
-        if (row_bytes == 0) return error.MissingTensor;
-        var proj = proj_full;
-        proj.data_ptr += @as(usize, stage) * out_dim * row_bytes;
-        const dyn = if (stage == 0) &self.conv_dyn0 else &self.conv_dyn1;
+        const out_dim: usize = 2 * k_groups;
         for (0..slots) |s| {
-            self.dispatchGemv(self.blk_h[s * e ..].ptr, proj, dyn.*[s * k_groups ..].ptr, out_dim, e);
+            self.dispatchGemv(self.blk_h[s * e ..].ptr, proj, self.conv_dyn_rows[s * out_dim ..].ptr, out_dim, e);
         }
         self.be.sync();
+        for (0..slots) |s| {
+            const row = self.conv_dyn_rows[s * out_dim ..][0..out_dim];
+            @memcpy(self.conv_dyn0[s * k_groups ..][0..k_groups], row[0..k_groups]);
+            @memcpy(self.conv_dyn1[s * k_groups ..][0..k_groups], row[k_groups..]);
+        }
     }
 
     /// Non-causal block attention with sliding-window masked context.
@@ -1263,3 +1299,53 @@ test "dflash2 ingestContext keeps the positions written before KVCacheFull" {
     try std.testing.expectEqual(@as(usize, small_ctx), t.m.kv_seq_len);
 }
 
+fn expectLogitsDiffer(a: *const [TestDFlash2.gamma][TestDFlash2.vocab]f32, b: *const [TestDFlash2.gamma][TestDFlash2.vocab]f32) !void {
+    const min_diff: f32 = 1e-4;
+    for (a, b) |ra, rb| {
+        for (ra, rb) |x, y| if (@abs(x - y) > min_diff) return;
+    }
+    return error.TestExpectedLogitsToDiffer;
+}
+
+/// Logits must change when `name[first_row..first_row+n_rows]` changes.
+fn expectWeightsAffectLogits(name: []const u8, first_row: usize, n_rows: usize) !void {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    var base: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.freshLogits(&base);
+    const w = t.weightsOf(name)[first_row * TestDFlash2.embd ..][0 .. n_rows * TestDFlash2.embd];
+    for (w) |*x| x.* += 0.5;
+    var changed: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.freshLogits(&changed);
+    try expectLogitsDiffer(&base, &changed);
+}
+
+test "dflash2 attention post-conv uses the attention kernel projection stage-1 rows" {
+    try expectWeightsAffectLogits("blk.0.conv_attn.kernel_proj", TestDFlash2.k_groups, TestDFlash2.k_groups);
+}
+
+test "dflash2 mlp pre-conv uses the mlp kernel projection stage-0 rows" {
+    try expectWeightsAffectLogits("blk.0.conv_ffn.kernel_proj", 0, TestDFlash2.k_groups);
+}
+
+test "dflash2 mlp convs use the mlp base kernel" {
+    try expectWeightsAffectLogits("blk.0.conv_ffn.base", 0, 2 * TestDFlash2.conv_kernel);
+}
+
+test "dflash2 proposeBlock does not depend on the previous proposal" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    try t.load(TestDFlash2.ctx);
+    defer t.deinit();
+    const feat = TestDFlash2.features(3);
+    try t.m.ingestContext(&feat, 0, 3);
+    var first: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(3, &first);
+    var other: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(9, &other);
+    var again: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(3, &again);
+    for (first, again) |ra, rb| try std.testing.expectEqualSlices(f32, &ra, &rb);
+}
