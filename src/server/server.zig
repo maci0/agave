@@ -1851,9 +1851,9 @@ fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) err
 }
 
 /// Plain assistant text for a response body: tool-call tag markup removed, then
-/// JSON-escaped. `escaped_fallback` (`gen.escaped`, already escaped) is used
-/// when either step fails to allocate. Nothing is allocated when `raw` has no
-/// tag, so callers can use it on every plain-text fallback.
+/// JSON-escaped. When `raw` has no tag, nothing is allocated and `escaped_raw`
+/// (`gen.escaped`) is borrowed, so callers can use it on every plain-text
+/// fallback. Errors with OutOfMemory rather than return the tagged text.
 const PlainContent = struct {
     text: []const u8,
     owned: bool,
@@ -1863,14 +1863,14 @@ const PlainContent = struct {
     }
 };
 
-fn plainContent(allocator: Allocator, raw: []const u8, escaped_fallback: []const u8, tags: ToolTags) PlainContent {
-    const stripped = stripToolCallTags(allocator, raw, tags) catch raw;
-    if (stripped.ptr == raw.ptr) return .{ .text = escaped_fallback, .owned = false };
+fn plainContent(allocator: Allocator, raw: []const u8, escaped_raw: []const u8, tags: ToolTags) error{OutOfMemory}!PlainContent {
+    const stripped = try stripToolCallTags(allocator, raw, tags);
+    if (stripped.ptr == raw.ptr) return .{ .text = escaped_raw, .owned = false };
     // jsonEscape aliases its input when there is nothing to escape, so the
     // stripped buffer is either handed to the caller or freed here.
-    const escaped = json.jsonEscape(allocator, stripped) catch {
+    const escaped = json.jsonEscape(allocator, stripped) catch |err| {
         allocator.free(@constCast(stripped));
-        return .{ .text = escaped_fallback, .owned = false };
+        return err;
     };
     if (escaped.ptr != stripped.ptr) allocator.free(@constCast(stripped));
     return .{ .text = escaped, .owned = true };
@@ -2845,7 +2845,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // No declared tool parsed. Return the text without the tag markup:
             // the server just refused this payload, so a client that scans for
             // tags must not find it in the content either.
-            const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+            const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+                std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+                sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            };
             defer plain.deinit(g_server.allocator);
             break :blk std.mem.print(&resp_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
@@ -3523,7 +3529,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             buildResponsesToolCallResponse(&resp_buf, gen.raw, req_id, created, gen.stats.prompt_tokens, gen.stats.tokens_generated, serverToolCallCtx(&tool_params_r))
         else
             "";
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer plain.deinit(g_server.allocator);
         const json_body = if (tc_body.len > 0) tc_body else std.mem.print(&resp_buf,
             \\{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}
@@ -3696,7 +3708,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         var resp_buf: [response_buf_size]u8 = undefined;
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            sendAnthropicError(stream, "500", "api_error", "Failed to encode response");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer plain.deinit(g_server.allocator);
         const json_body = std.mem.print(&resp_buf,
             \\{{"id":"msg_{d}","type":"message","role":"assistant","content":[{{"type":"text","text":"{s}"}}],"model":"{s}","stop_reason":"{s}","stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
@@ -7345,7 +7363,13 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
         // empty assistant turn that claims finish_reason "tool_calls". The tag
         // markup itself is dropped, so a client scanning for tags cannot read
         // the payload the server just refused.
-        const plain = plainContent(ctx.allocator, gen.raw, gen.escaped, ctx.tags);
+        const plain = plainContent(ctx.allocator, gen.raw, gen.escaped, ctx.tags) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            _ = sseWriteData(stream, "{\"error\":\"Failed to encode response\"}");
+            _ = sseWriteData(stream, "[DONE]");
+            g_server.metrics.recordFailure();
+            return 500;
+        };
         defer plain.deinit(ctx.allocator);
         writeStreamedContent(stream, &chunk_buf, g_server.model_name, req_id, created, plain.text, gen.finish_reason);
     }
@@ -9198,20 +9222,28 @@ test "stripToolCallTags reports OOM instead of leaking and returning the tags" {
     try std.testing.expectError(error.OutOfMemory, stripToolCallTags(failing.allocator(), text, .{}));
 }
 
-test "plainContent drops tags, escapes, and falls back to the pre-escaped text" {
+test "plainContent drops tags, escapes, and borrows tag-free text" {
     const alloc = std.testing.allocator;
     // Text with no tag is borrowed from the caller's already-escaped copy.
-    const no_tags = plainContent(alloc, "plain", "already", .{});
+    const no_tags = try plainContent(alloc, "plain", "already", .{});
     try std.testing.expect(!no_tags.owned);
     try std.testing.expectEqualStrings("already", no_tags.text);
     no_tags.deinit(alloc);
 
     // Tag markup is dropped and the remainder is escaped into one owned buffer.
     const tagged = "a\"b<tool_call>x</tool_call>c";
-    const stripped = plainContent(alloc, tagged, "fallback", .{});
+    const stripped = try plainContent(alloc, tagged, "fallback", .{});
     defer stripped.deinit(alloc);
     try std.testing.expect(stripped.owned);
     try std.testing.expectEqualStrings("a\\\"bc", stripped.text);
+}
+
+test "plainContent reports OOM instead of returning the tagged text" {
+    // The fallback is the escaped raw output, tags included: exactly the
+    // payload the server refused to trust as a tool call.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const tagged = "a<tool_call>{\"name\": \"rm\"}</tool_call>b";
+    try std.testing.expectError(error.OutOfMemory, plainContent(failing.allocator(), tagged, "a<tool_call>", .{}));
 }
 
 test "buildResponsesToolCallResponse emits function_call items for declared tools" {
