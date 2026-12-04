@@ -319,7 +319,6 @@ pub const Ds4Model = struct {
     // Tensor parallelism (expert-parallel MoE + NCCL all-reduce of routed output)
     tp_rank: u32 = 0,
     tp_degree: u32 = 1,
-    tp_row_shard_buf: []u8 = &.{},
     tp_transport: ?*TransportMod.Transport = null,
     // Pipeline parallelism (layer split; HC state is the activation)
     pp_rank: u32 = 0,
