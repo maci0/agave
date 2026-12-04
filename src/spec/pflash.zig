@@ -13,7 +13,7 @@
 //!   var cfg = PFlashConfig{};
 //!   var state = try PFlashState.init(allocator, cfg, token_ids.len);
 //!   defer state.deinit(allocator);
-//!   try pflashPrefill(cfg, &state, draft_model, target_model, token_ids, allocator);
+//!   try pflashPrefill(&state, draft_model, target_model, token_ids);
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -199,19 +199,14 @@ pub fn compressionRatio(state: *const PFlashState) f32 {
 ///   6. Reset and return the last token prediction.
 ///
 /// Returns the argmax token ID from the target model's final forward pass.
-/// `cfg` must equal `state.config`, which sized the buffers; the state's copy
-/// is the one used. Errors: `EmptyInput`, `InputTooLong` when `token_ids` is
+/// Errors: `EmptyInput`, `InputTooLong` when `token_ids` is
 /// longer than the `max_tokens` given to `PFlashState.init`, or a forward error.
 pub fn pflashPrefill(
-    cfg: PFlashConfig,
     state: *PFlashState,
     draft_model: *Model,
     target_model: *Model,
     token_ids: []const u32,
-    allocator: Allocator,
 ) PrefillError!u32 {
-    std.debug.assert(std.meta.eql(cfg, state.config));
-    _ = allocator;
     if (token_ids.len == 0) return error.EmptyInput;
     if (token_ids.len > state.selected_tokens.len) return error.InputTooLong;
 
@@ -302,7 +297,7 @@ test "pflashPrefill rejects a prompt longer than the state was sized for" {
     const toks: [17]u32 = @splat(1);
     // The capacity check runs before either model is touched.
     var unused: Model = undefined;
-    try std.testing.expectError(error.InputTooLong, pflashPrefill(state.config, &state, &unused, &unused, &toks, std.testing.allocator));
+    try std.testing.expectError(error.InputTooLong, pflashPrefill(&state, &unused, &unused, &toks));
 }
 
 test "compressionRatio" {

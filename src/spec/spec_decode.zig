@@ -205,6 +205,9 @@ pub const SpecResult = struct {
     accepted: u32,
     /// The next token to emit (first rejected position's target-model prediction).
     next_token: u32,
+    /// The first verify forward failed: nothing was committed and `next_token`
+    /// is the round's input token, not a new one. Callers must not emit it.
+    failed: bool = false,
 };
 
 /// DSpark: Confidence-Scheduled Verification trim (§3.2, Cheng et al. 2026).
@@ -542,12 +545,6 @@ pub fn loadTokenMask(io: std.Io, allocator: std.mem.Allocator, token_map_path: [
     }
     std.log.info("FR-Spec: loaded {d} tokens from {s} (vocab={d})", .{ count, token_map_path, vocab_size });
     return mask;
-}
-
-/// `loadTokenMask` on the process-wide single-threaded Io. Transitional:
-/// delete once main.zig passes its own `Io` to `loadTokenMask`.
-pub fn buildTokenMask(allocator: std.mem.Allocator, token_map_path: []const u8, vocab_size: u32) TokenMapError![]bool {
-    return loadTokenMask(std.Io.Threaded.global_single_threaded.io(), allocator, token_map_path, vocab_size);
 }
 
 /// Generate draft tokens, saving per-depth log-prob distributions for rejection sampling.
@@ -928,7 +925,11 @@ fn commitTargetPrefix(
 /// and the next round feeds it in. With nothing committed there is no token to
 /// hand back, and the caller emits `last_accepted_token` again.
 fn abortRound(state: *SpecState, target_model: *Model, draft_model: *Model, committed: u32, pre_draft_pos: usize, last_accepted_token: u32) SpecResult {
-    if (committed == 0) return finishRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+    if (committed == 0) {
+        var result = finishRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+        result.failed = true;
+        return result;
+    }
     return finishRound(state, target_model, draft_model, committed - 1, pre_draft_pos, state.draft_tokens[committed - 1]);
 }
 
@@ -948,7 +949,8 @@ fn rewindTarget(state: *const SpecState, target_model: *Model, pre_draft_pos: us
 /// The drafter wrote `last_accepted_token` at `pre_draft_pos`, then draft j at
 /// `pre_draft_pos + j + 1` for j < n_draft - 1, so it keeps the target's
 /// `accepted + 1` tokens. On full acceptance it never forwarded the last draft
-/// and stays one token short of the target.
+/// and stays one token short of the target; main.zig forwards it for linear
+/// drafters.
 fn finishRound(state: *SpecState, target_model: *Model, draft_model: *Model, accepted: u32, pre_draft_pos: usize, next_token: u32) SpecResult {
     state.recordRound(accepted);
     if (target_model.ptr != draft_model.ptr)
@@ -1160,6 +1162,20 @@ test "verify forward failure does not emit the last accepted token twice" {
     try std.testing.expectEqual(@as(u32, 1), r.accepted);
     try std.testing.expectEqual(@as(u32, 7), r.next_token);
     try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+test "verify failure before any commit marks the round failed" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 0 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 2;
+    s.draft_tokens[0..2].* = .{ 7, 7 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expect(r.failed);
+    try std.testing.expectEqual(@as(u32, 0), r.accepted);
+    try std.testing.expectEqual(@as(usize, 10), model.kvSeqLen());
 }
 
 test "verify bonus failure reports the last draft as next, not accepted" {

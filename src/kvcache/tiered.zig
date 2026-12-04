@@ -215,22 +215,6 @@ pub const TieredKvCache = struct {
         self.tier_lock.store(0, .release);
     }
 
-    /// `initIo` with the process-wide single-threaded `Io`.
-    /// Transitional: remove once main.zig calls `initIo` with its own `io`.
-    pub fn init(
-        allocator: Allocator,
-        n_layers: usize,
-        kv_dim: usize,
-        vram_blocks: usize,
-        ram_blocks: usize,
-        ssd_blocks: usize,
-        block_size: u16,
-        ssd_path: ?[]const u8,
-    ) InitError!TieredKvCache {
-        const io: Io = if (comptime is_freestanding) {} else std.Io.Threaded.global_single_threaded.io();
-        return initIo(allocator, io, n_layers, kv_dim, vram_blocks, ram_blocks, ssd_blocks, block_size, ssd_path);
-    }
-
     /// Initialize tiered cache with VRAM, RAM, and SSD budgets.
     ///
     /// Parameters:

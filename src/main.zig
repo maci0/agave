@@ -195,6 +195,8 @@ const suffix_fallback_expert_budget: u32 = 3;
 const suffix_verify_expert_budget: u32 = 4;
 /// History tokens the global n-gram pool matches against.
 const ngram_pool_tail_len: usize = 10;
+/// History tokens lookahead decoding matches its branches against.
+const lookahead_context_len: usize = 8;
 /// Rounds between verbose speculative-acceptance log lines.
 const spec_log_interval_rounds: u32 = 10;
 /// Per-token KV footprint above which the model metadata is treated as
@@ -3229,8 +3231,9 @@ fn initAndRun(
         const ram_blocks: usize = if (has_ram and bytes_per_block > 0) (ram_gb * gib_bytes) / bytes_per_block else 0;
         const ssd_blocks: usize = if (has_ssd and bytes_per_block > 0) (ssd_gb * gib_bytes) / bytes_per_block else 0;
 
-        tiered_cache_storage = TieredKvCache.init(
+        tiered_cache_storage = TieredKvCache.initIo(
             allocator,
+            g_io,
             n_layers,
             kv_dim,
             vram_blocks,
@@ -4791,7 +4794,7 @@ fn generateSpeculative(
         defer pflash_state.deinit(allocator);
         // Use dedicated scorer if provided, else fall back to draft model
         const scoring_model = pflash_scorer orelse draft_model;
-        first_target = pflash.pflashPrefill(pflash_cfg, &pflash_state, scoring_model, target, prefill_toks, allocator) catch |e| {
+        first_target = pflash.pflashPrefill(&pflash_state, scoring_model, target, prefill_toks) catch |e| {
             eprint("Error: PFlash prefill failed: {}\n", .{e});
             return;
         };
@@ -4856,7 +4859,7 @@ fn generateSpeculative(
     var fr_spec_mask: ?[]bool = null;
     defer if (fr_spec_mask) |m| allocator.free(m);
     if (cli.spec_token_map) |map_path| {
-        fr_spec_mask = spec_decode.buildTokenMask(allocator, map_path, target.vocabSize()) catch |err| blk: {
+        fr_spec_mask = spec_decode.loadTokenMask(g_io, allocator, map_path, target.vocabSize()) catch |err| blk: {
             std.log.warn("spec-token-map: failed to load ({s}), FR-Spec disabled", .{@errorName(err)});
             break :blk null;
         };
@@ -5030,6 +5033,10 @@ fn generateSpeculative(
         // from the target itself. Every other mode guesses (n-gram copy, Jacobi
         // branch, MTP/EAGLE head) and must be verified, even with no draft model.
         const is_self_draft = (target.ptr == draft_model.ptr and !self_spec and !use_ngram and !use_lookahead and !use_mtp and !use_eagle and !use_eagle3 and !use_mlp and !use_dspark and !use_dflash2);
+        // Drafting through draft()/draftWithLogits() on a model other than the target.
+        const uses_linear_drafter = target.ptr != draft_model.ptr and !self_spec and !use_ddtree and
+            !use_suffix and !use_ngram and !use_lookahead and !use_mtp and !use_eagle and !use_eagle3 and
+            !use_mlp and !use_dflash2;
         const effective_k = spec_state.optimalK();
         const n_drafted: u32 = if (skip_draft_phase) blk: {
             break :blk spec_state.n_draft;
@@ -5062,7 +5069,7 @@ fn generateSpeculative(
             break :blk @as(u32, @intCast(n));
         } else if (use_lookahead) blk: {
             // Lookahead: advance branches then find n-gram match with current context
-            const tail_start = if (ngram_state.len >= 8) ngram_state.len - 8 else 0;
+            const tail_start = ngram_state.len -| lookahead_context_len;
             const n = spec_decode.draftLookahead(&spec_state, target, last, &la_state, ngram_state.history[tail_start..ngram_state.len]);
             break :blk n;
         } else if (use_eagle) blk: {
@@ -5184,6 +5191,22 @@ fn generateSpeculative(
         // Reset expert budget after verification.
         if (use_suffix) {
             target.setExpertBudget(0);
+        }
+
+        // The first verify forward failed: nothing was committed and
+        // next_token is the old `last`, so emitting it would repeat a token.
+        if (result.failed) {
+            eprint("Error: generation failed at token {d}\n", .{token_count + 1});
+            break :spec_loop;
+        }
+
+        // A separate linear drafter (draft()/draftWithLogits()) never forwards
+        // its last draft, so after full acceptance it is one token behind the
+        // target. Catch it up. A failure only costs acceptance next round.
+        if (uses_linear_drafter and result.accepted == spec_state.n_draft) {
+            _ = draft_model.forward(spec_state.draft_tokens[spec_state.n_draft - 1]) catch |err| {
+                std.log.warn("spec: drafter catch-up forward failed: {s}", .{@errorName(err)});
+            };
         }
 
         // Emit accepted draft tokens

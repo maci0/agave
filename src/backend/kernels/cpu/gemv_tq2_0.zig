@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const sparsity = @import("activation_sparsity.zig");
+const quant = @import("../../../ops/quant.zig");
 
 /// Number of quantized elements (ternary values) packed into one TQ2_0 block.
 pub const block_elems: usize = 256;
@@ -16,10 +17,6 @@ const qs_bytes: usize = 64; // 256 × 2 bits / 8
 
 const V8 = @Vector(8, f32);
 const v8zero: V8 = @splat(0.0);
-
-inline fn f16ToF32(bits: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(bits)));
-}
 
 /// TQ2_0 GEMV: y[row] = sum_k dequant(w[row,k]) * x[k]
 /// Row-major weight layout: each row is nb × 66 bytes.
@@ -44,7 +41,7 @@ pub fn gemvTQ2_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize)
             if (mask.isSparse(b)) continue;
 
             // f16 scale at bytes [0..2], qs at bytes [2..66]
-            const scale = f16ToF32(@as(*const u16, @ptrCast(@alignCast(rp + block_start))).*);
+            const scale = quant.f16ToF32(@as(*const u16, @ptrCast(@alignCast(rp + block_start))).*);
             const qs = rp + block_start + scale_bytes;
 
             // 4 values per byte, 2 bits each, ~4 SIMD iterations at 64 bytes
