@@ -284,8 +284,14 @@ const workgroup_size: u32 = 256;
 /// GEMV for Qwen3.8-27B vocab (248320) exceeds this; callers must chunk.
 const max_workgroups_per_dim: u32 = 65535;
 const act_pool_capacity: u32 = 32;
-/// Max params buffers to defer-destroy per sync cycle.
-const max_deferred_destroy: u32 = 256;
+/// Max storage buffers retired per sync cycle (recycled once the GPU is done with them).
+const max_retired_bufs: u32 = 256;
+/// Max idle storage buffers kept for reuse by createOutputBuf; beyond this, retired buffers are destroyed.
+const max_free_bufs: u32 = 256;
+/// Bytes per pooled uniform buffer. createUniformBuf checks every Params struct fits at comptime.
+const uniform_slot_bytes: usize = 64;
+/// Uniform buffers handed out per submit. Reaching it forces a submit, which recycles them.
+const max_uniform_slots: u32 = 1024;
 /// Max heads for deltaNet stack arrays (gate, beta, gate_beta).
 const delta_net_max_heads: usize = 256;
 /// Max Q+K elements for deltaNet combined buffer (num_k_heads * head_k_dim * 2).
@@ -328,6 +334,18 @@ const CachedBuf = struct {
     buffer: WGPUBuffer,
     size: usize,
     generation: u32 = 0,
+};
+
+/// Grow-only device buffer owned by the backend, freed in deinit.
+const DevBuf = struct {
+    buffer: WGPUBuffer = null,
+    capacity: usize = 0,
+};
+
+/// Device copy of one host KV cache. Bytes [0, valid_bytes) match the host.
+const KvMirror = struct {
+    dev: DevBuf = .{},
+    valid_bytes: usize = 0,
 };
 
 // ── WebGPU Backend ──────────────────────────────────────────────────
@@ -400,10 +418,23 @@ pub const WebGpuBackend = struct {
     act_pool: [act_pool_capacity]PoolEntry = @splat(.{}),
     act_pool_count: u32 = 0,
 
-    // Deferred buffer destruction: params buffers can't be destroyed until
-    // the command buffer that references them has been submitted + completed.
-    deferred_destroy: [max_deferred_destroy]WGPUBuffer = @splat(null),
-    deferred_count: u32 = 0,
+    // Storage buffers dropped by an op. Pending dispatches may still read
+    // them, so sync() moves them to free_bufs only after the GPU is idle.
+    retired_bufs: [max_retired_bufs]WGPUBuffer = @splat(null),
+    retired_count: u32 = 0,
+    free_bufs: [max_free_bufs]PoolEntry = @splat(.{}),
+    free_count: u32 = 0,
+
+    // Uniform buffers for op params, reused after every submit.
+    uniform_slots: [max_uniform_slots]WGPUBuffer = @splat(null),
+    uniform_used: u32 = 0,
+
+    // Device copies of f32 KV caches, keyed by host base address.
+    kv_mirrors: std.AutoHashMapUnmanaged(usize, KvMirror) = .empty,
+    // Device copies of the gathered paged KV and its block table.
+    paged_dev_k: DevBuf = .{},
+    paged_dev_v: DevBuf = .{},
+    paged_dev_bt: DevBuf = .{},
 
     // Staging buffer for readbacks
     staging_buf: WGPUBuffer = null,
@@ -448,6 +479,7 @@ pub const WebGpuBackend = struct {
     fn_buffer_unmap: *const fn (WGPUBuffer) callconv(.c) void = undefined,
     fn_buffer_destroy: *const fn (WGPUBuffer) callconv(.c) void = undefined,
     fn_buffer_release: *const fn (WGPUBuffer) callconv(.c) void = undefined,
+    fn_buffer_get_size: *const fn (WGPUBuffer) callconv(.c) u64 = undefined,
     fn_instance_release: *const fn (WGPUInstance) callconv(.c) void = undefined,
     fn_adapter_release: *const fn (WGPUAdapter) callconv(.c) void = undefined,
     fn_device_release: *const fn (WGPUDevice) callconv(.c) void = undefined,
@@ -460,10 +492,16 @@ pub const WebGpuBackend = struct {
 
     // ── Initialization ──────────────────────────────────────────
 
+    const PipelineError = error{ WebGpuShaderCompilationFailed, WebGpuPipelineCreationFailed };
+    /// Errors from `init`.
+    pub const InitError = PipelineError || error{WebGpuNotAvailable};
+
     /// Initialize the WebGPU backend: load the wgpu-native dynamic library,
     /// resolve function pointers, create the GPU instance/adapter/device, and
     /// compile all compute shader pipelines.
-    pub fn init(allocator: std.mem.Allocator) !WebGpuBackend {
+    /// Caller owns the result and must call `deinit`. On error everything
+    /// created so far is released.
+    pub fn init(allocator: std.mem.Allocator) InitError!WebGpuBackend {
         var self = WebGpuBackend{ .allocator = allocator, .lib = undefined };
         self.buf_cache = std.AutoHashMap(usize, CachedBuf).init(allocator);
 
@@ -503,12 +541,13 @@ pub const WebGpuBackend = struct {
         errdefer self.fn_device_release(self.device);
         self.queue = self.fn_device_get_queue(self.device);
 
+        errdefer self.releasePipelines();
         try self.createPipelines();
 
         return self;
     }
 
-    fn loadFunctions(self: *WebGpuBackend) !void {
+    fn loadFunctions(self: *WebGpuBackend) error{WebGpuNotAvailable}!void {
         self.fn_create_instance = self.lib.lookup(@TypeOf(self.fn_create_instance), "wgpuCreateInstance") orelse return error.WebGpuNotAvailable;
         self.fn_instance_request_adapter = self.lib.lookup(@TypeOf(self.fn_instance_request_adapter), "wgpuInstanceRequestAdapter") orelse return error.WebGpuNotAvailable;
         self.fn_adapter_request_device = self.lib.lookup(@TypeOf(self.fn_adapter_request_device), "wgpuAdapterRequestDevice") orelse return error.WebGpuNotAvailable;
@@ -535,6 +574,7 @@ pub const WebGpuBackend = struct {
         self.fn_buffer_unmap = self.lib.lookup(@TypeOf(self.fn_buffer_unmap), "wgpuBufferUnmap") orelse return error.WebGpuNotAvailable;
         self.fn_buffer_destroy = self.lib.lookup(@TypeOf(self.fn_buffer_destroy), "wgpuBufferDestroy") orelse return error.WebGpuNotAvailable;
         self.fn_buffer_release = self.lib.lookup(@TypeOf(self.fn_buffer_release), "wgpuBufferRelease") orelse return error.WebGpuNotAvailable;
+        self.fn_buffer_get_size = self.lib.lookup(@TypeOf(self.fn_buffer_get_size), "wgpuBufferGetSize") orelse return error.WebGpuNotAvailable;
         self.fn_instance_release = self.lib.lookup(@TypeOf(self.fn_instance_release), "wgpuInstanceRelease") orelse return error.WebGpuNotAvailable;
         self.fn_adapter_release = self.lib.lookup(@TypeOf(self.fn_adapter_release), "wgpuAdapterRelease") orelse return error.WebGpuNotAvailable;
         self.fn_device_release = self.lib.lookup(@TypeOf(self.fn_device_release), "wgpuDeviceRelease") orelse return error.WebGpuNotAvailable;
@@ -546,7 +586,7 @@ pub const WebGpuBackend = struct {
         self.fn_command_buffer_release = self.lib.lookup(@TypeOf(self.fn_command_buffer_release), "wgpuCommandBufferRelease") orelse return error.WebGpuNotAvailable;
     }
 
-    fn requestAdapter(self: *WebGpuBackend) !void {
+    fn requestAdapter(self: *WebGpuBackend) error{WebGpuNotAvailable}!void {
         const AdapterCtx = struct { adapter: WGPUAdapter = null, ready: bool = false };
         var ctx = AdapterCtx{};
         const opts = WGPURequestAdapterOptions{};
@@ -567,7 +607,7 @@ pub const WebGpuBackend = struct {
         self.adapter = ctx.adapter;
     }
 
-    fn requestDevice(self: *WebGpuBackend) !void {
+    fn requestDevice(self: *WebGpuBackend) error{WebGpuNotAvailable}!void {
         const DeviceCtx = struct { device: WGPUDevice = null, ready: bool = false };
         var ctx = DeviceCtx{};
         var limits = WGPULimits{
@@ -595,7 +635,7 @@ pub const WebGpuBackend = struct {
         self.device = ctx.device;
     }
 
-    fn createPipelines(self: *WebGpuBackend) !void {
+    fn createPipelines(self: *WebGpuBackend) PipelineError!void {
         self.pipe_silu = try self.createPipeline(wgsl_silu);
         self.pipe_gelu = try self.createPipeline(wgsl_gelu);
         self.pipe_add = try self.createPipeline(wgsl_add);
@@ -645,7 +685,7 @@ pub const WebGpuBackend = struct {
         self.pipe_sdpa_paged = try self.createPipeline(wgsl_sdpa_paged);
     }
 
-    fn createPipeline(self: *WebGpuBackend, wgsl_source: [:0]const u8) !PipelineInfo {
+    fn createPipeline(self: *WebGpuBackend, wgsl_source: [:0]const u8) PipelineError!PipelineInfo {
         var wgsl_src = WGPUShaderSourceWGSL{
             .chain = .{ .s_type = 2 }, // WGPUSType_ShaderSourceWGSL
             .code = .{ .data = wgsl_source.ptr, .length = wgsl_source.len },
@@ -667,25 +707,20 @@ pub const WebGpuBackend = struct {
 
     /// Release all GPU resources, pipelines, and cached buffers.
     pub fn deinit(self: *WebGpuBackend) void {
-        // Flush any pending command buffer so deferred buffers are safe to destroy.
+        // Flush any pending command buffer so retired buffers are safe to destroy.
         if (self.batch_encoder != null) self.submitPending();
 
-        // Destroy deferred buffers that haven't been flushed yet.
-        for (self.deferred_destroy[0..self.deferred_count]) |buf| {
+        for (self.retired_bufs[0..self.retired_count]) |buf| {
             if (buf != null) self.fn_buffer_destroy(buf);
         }
-        self.deferred_count = 0;
-
-        // Release all compute pipelines and their bind group layouts.
-        inline for (@typeInfo(WebGpuBackend).@"struct".field_names, @typeInfo(WebGpuBackend).@"struct".field_types) |field_name, field_type| {
-            if (comptime std.mem.startsWith(u8, field_name, "pipe_")) {
-                if (field_type == PipelineInfo) {
-                    const info = @field(self, field_name);
-                    if (info.pipeline != null) self.fn_pipeline_release(info.pipeline);
-                    if (info.bind_group_layout != null) self.fn_bind_group_layout_release(info.bind_group_layout);
-                }
-            }
+        self.retired_count = 0;
+        for (self.free_bufs[0..self.free_count]) |entry| self.fn_buffer_destroy(entry.buffer);
+        self.free_count = 0;
+        for (self.uniform_slots) |buf| {
+            if (buf != null) self.fn_buffer_destroy(buf);
         }
+
+        self.releasePipelines();
 
         // Release pool buffers
         for (&self.act_pool) |*entry| {
@@ -695,6 +730,12 @@ pub const WebGpuBackend = struct {
         var it = self.buf_cache.valueIterator();
         while (it.next()) |v| self.fn_buffer_destroy(v.buffer);
         self.buf_cache.deinit();
+        var kv_it = self.kv_mirrors.valueIterator();
+        while (kv_it.next()) |m| self.fn_buffer_destroy(m.dev.buffer);
+        self.kv_mirrors.deinit(self.allocator);
+        for ([_]DevBuf{ self.paged_dev_k, self.paged_dev_v, self.paged_dev_bt }) |d| {
+            if (d.buffer != null) self.fn_buffer_destroy(d.buffer);
+        }
 
         if (self.staging_buf != null) self.fn_buffer_destroy(self.staging_buf);
         if (self.sdpa_flat_keys) |buf| self.allocator.free(buf);
@@ -703,6 +744,17 @@ pub const WebGpuBackend = struct {
         if (self.adapter != null) self.fn_adapter_release(self.adapter);
         if (self.instance != null) self.fn_instance_release(self.instance);
         self.lib.close();
+    }
+
+    /// Release every compute pipeline and bind group layout created so far.
+    fn releasePipelines(self: *WebGpuBackend) void {
+        inline for (@typeInfo(WebGpuBackend).@"struct".field_names, @typeInfo(WebGpuBackend).@"struct".field_types) |field_name, field_type| {
+            if (comptime std.mem.startsWith(u8, field_name, "pipe_") and field_type == PipelineInfo) {
+                const info = @field(self, field_name);
+                if (info.pipeline != null) self.fn_pipeline_release(info.pipeline);
+                if (info.bind_group_layout != null) self.fn_bind_group_layout_release(info.bind_group_layout);
+            }
+        }
     }
 
     // ── Buffer Management ───────────────────────────────────────
@@ -744,7 +796,7 @@ pub const WebGpuBackend = struct {
             // Untracked buffer would leak on every subsequent call with this
             // key, queue it for destruction after the pending submit instead.
             std.log.warn("webgpu: buf_cache.put failed (key={d}): {s}", .{ key, @errorName(err) });
-            self.deferDestroy(buf);
+            self.retireBuf(buf);
         };
         return buf;
     }
@@ -779,7 +831,7 @@ pub const WebGpuBackend = struct {
         }
         // Sentinel index: untracked pool-full fallback. Queue destruction so
         // transient buffers cannot accumulate across calls.
-        self.deferDestroy(buf);
+        self.retireBuf(buf);
     }
 
     fn downloadF32(self: *WebGpuBackend, src: WGPUBuffer, dst: [*]f32, count: usize) void {
@@ -841,7 +893,7 @@ pub const WebGpuBackend = struct {
     fn cacheGpuResult(self: *WebGpuBackend, ptr: [*]f32, buf: WGPUBuffer, size: usize) void {
         const key = @intFromPtr(ptr);
         if (self.buf_cache.getPtr(key)) |cached| {
-            if (cached.buffer != buf) self.deferDestroy(cached.buffer);
+            if (cached.buffer != buf) self.retireBuf(cached.buffer);
             cached.buffer = buf;
             cached.size = size;
             cached.generation = self.upload_generation;
@@ -849,7 +901,7 @@ pub const WebGpuBackend = struct {
             self.buf_cache.put(key, .{ .buffer = buf, .size = size, .generation = self.upload_generation }) catch {
                 std.log.warn("WebGPU buffer cache insert failed (OOM), falling back to uncached path", .{});
                 self.downloadF32(buf, ptr, size / @sizeOf(f32));
-                self.deferDestroy(buf);
+                self.retireBuf(buf);
                 return;
             };
         }
@@ -861,9 +913,53 @@ pub const WebGpuBackend = struct {
         }
     }
 
-    /// Create a GPU buffer for output (not pooled, stays alive in cache).
+    /// GPU buffer for an op output. Takes an idle buffer of exactly `size`
+    /// bytes from free_bufs when one exists, else creates one. The caller
+    /// owns it until it hands it to cacheGpuResult or retireBuf.
     fn createOutputBuf(self: *WebGpuBackend, size: usize) WGPUBuffer {
+        for (self.free_bufs[0..self.free_count], 0..) |entry, i| {
+            if (entry.size != size) continue;
+            self.free_count -= 1;
+            self.free_bufs[i] = self.free_bufs[self.free_count];
+            return entry.buffer;
+        }
         return self.createBuffer(size, wgpu_buffer_usage_storage | wgpu_buffer_usage_copy_src | wgpu_buffer_usage_copy_dst);
+    }
+
+    /// Grow `dev` to hold `needed` bytes, doubling, capped at `limit`. Only call with no pending GPU
+    /// work (after sync()): the old buffer is destroyed at once and the
+    /// new one starts with undefined contents.
+    fn growDevBuf(self: *WebGpuBackend, dev: *DevBuf, needed: usize, limit: usize) void {
+        if (dev.capacity >= needed) return;
+        if (needed > limit) @panic("WebGPU: device buffer request exceeds its limit");
+        const size = @min(@max(needed, dev.capacity * 2), limit);
+        std.debug.assert(self.batch_encoder == null);
+        if (dev.buffer != null) self.fn_buffer_destroy(dev.buffer);
+        dev.buffer = self.createBuffer(size, wgpu_buffer_usage_storage | wgpu_buffer_usage_copy_dst);
+        if (dev.buffer == null) @panic("WebGPU: device buffer allocation failed");
+        dev.capacity = size;
+    }
+
+    /// Device copy of the f32 KV cache `host` after row bytes
+    /// [row_off, row_off + row_bytes) were written on the host. Uploads the
+    /// row, plus any rows below it the device copy has not seen; a regrowth
+    /// re-uploads everything up to the row. Rows the host rewrites below
+    /// `valid_bytes` without passing through here stay stale until
+    /// `invalidateDeviceKv`, the CUDA contract. Call only after sync().
+    fn kvMirror(self: *WebGpuBackend, host: []const u8, row_off: usize, row_bytes: usize) WGPUBuffer {
+        const end = row_off + row_bytes;
+        const gop = self.kv_mirrors.getOrPut(self.allocator, @intFromPtr(host.ptr)) catch
+            @panic("WebGPU sdpa: out of memory for the KV mirror table");
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const m = gop.value_ptr;
+        if (m.dev.capacity < end) {
+            self.growDevBuf(&m.dev, end, host.len);
+            m.valid_bytes = 0;
+        }
+        const from = @min(m.valid_bytes, row_off);
+        self.fn_queue_write_buffer(self.queue, m.dev.buffer, from, host[from..end].ptr, end - from);
+        m.valid_bytes = end;
+        return m.dev.buffer;
     }
 
     // ── Dispatch Helpers ────────────────────────────────────────
@@ -873,13 +969,23 @@ pub const WebGpuBackend = struct {
         return (size + 15) & ~@as(usize, 15);
     }
 
-    /// Create a uniform buffer, upload params data, return GPU buffer handle.
+    /// Upload op params into the next pooled uniform buffer and return it.
+    /// Each slot is used by at most one dispatch per submit: queue writes are
+    /// ordered before the next submit, so two dispatches sharing a slot in
+    /// one submit would both see the later params. The backend owns the
+    /// buffer; callers do not retire it.
     fn createUniformBuf(self: *WebGpuBackend, comptime T: type, params: T) WGPUBuffer {
-        const aligned_size = alignUniform(@sizeOf(T));
-        const buf = self.createBuffer(aligned_size, wgpu_buffer_usage_uniform | wgpu_buffer_usage_copy_dst);
+        comptime std.debug.assert(alignUniform(@sizeOf(T)) <= uniform_slot_bytes);
+        if (self.uniform_used == max_uniform_slots) self.submitPending();
+        const slot = &self.uniform_slots[self.uniform_used];
+        if (slot.* == null) {
+            slot.* = self.createBuffer(uniform_slot_bytes, wgpu_buffer_usage_uniform | wgpu_buffer_usage_copy_dst);
+            if (slot.* == null) @panic("WebGPU: uniform buffer allocation failed");
+        }
+        self.uniform_used += 1;
         const p = params;
-        self.fn_queue_write_buffer(self.queue, buf, 0, @ptrCast(&p), @sizeOf(T));
-        return buf;
+        self.fn_queue_write_buffer(self.queue, slot.*, 0, @ptrCast(&p), @sizeOf(T));
+        return slot.*;
     }
 
     /// Central dispatch: create bind group, encode compute pass into deferred encoder.
@@ -912,8 +1018,10 @@ pub const WebGpuBackend = struct {
         self.fn_bind_group_release(bind_group);
     }
 
-    /// Submit all pending compute dispatches.
+    /// Submit all pending compute dispatches. Uniform slots are free again
+    /// afterwards: later queue writes are ordered after this submit.
     fn submitPending(self: *WebGpuBackend) void {
+        self.uniform_used = 0;
         if (self.batch_encoder == null) return;
         const cmd = self.fn_command_encoder_finish(self.batch_encoder, null);
         self.fn_queue_submit(self.queue, 1, &cmd);
@@ -942,7 +1050,6 @@ pub const WebGpuBackend = struct {
 
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
         const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, in_buf, size),
@@ -961,7 +1068,6 @@ pub const WebGpuBackend = struct {
 
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
         const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, in_buf, size),
@@ -983,7 +1089,6 @@ pub const WebGpuBackend = struct {
 
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
         const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, buf_a, size),
@@ -1033,7 +1138,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
         const params = Params{ .n = @intCast(n), .eps = eps };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, in_buf, size),
@@ -1053,7 +1157,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
         const params = Params{ .n = @intCast(n) };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
@@ -1085,7 +1188,6 @@ pub const WebGpuBackend = struct {
             .theta = theta,
         };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const half_rope = n_heads * rope_dim / 2;
         const entries = [_]WGPUBindGroupEntry{
@@ -1174,7 +1276,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(@as(u32, @intCast(n)) - row_offset, max_workgroups_per_dim);
             const params = Params{ .n = @intCast(n), .k = @intCast(k), .row_offset = row_offset, ._pad = 0 };
             const params_buf = self.createUniformBuf(Params, params);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_size),
                 storageEntry(1, w_buf, w_size),
@@ -1202,7 +1303,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
         const params = Params{ .n = @intCast(n), .eps = eps };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
@@ -1224,7 +1324,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
         const params = Params{ .n = @intCast(n), .eps = eps };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
@@ -1248,7 +1347,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
         const p = Params{ .n = @intCast(n), .eps = eps };
         const params_buf = self.createUniformBuf(Params, p);
-        self.deferDestroy(params_buf);
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, a_buf, size),
             storageEntry(1, w_buf, size),
@@ -1267,7 +1365,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, scale: f32 };
         const params = Params{ .n = @intCast(n), .scale = scale };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, src_buf, size),
             storageEntry(1, dst_buf, size),
@@ -1287,7 +1384,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
         const params = Params{ .n = @intCast(n) };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
@@ -1308,7 +1404,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { stride: u32, n_pairs: u32, _pad: [8]u8 = @splat(0) };
         const params = Params{ .stride = @intCast(stride), .n_pairs = @intCast(n_pairs) };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const total_elems = n_pairs * stride;
         const entries = [_]WGPUBindGroupEntry{
@@ -1333,7 +1428,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { hd: u32, nh: u32, _pad: [8]u8 = @splat(0) };
         const params = Params{ .hd = @intCast(head_dim), .nh = @intCast(n_heads) };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, in_buf, in_size),
@@ -1357,7 +1451,6 @@ pub const WebGpuBackend = struct {
         const Params = extern struct { n_heads: u32, head_dim: u32, eps: f32, _pad: u32 = 0 };
         const params = Params{ .n_heads = @intCast(n_heads), .head_dim = @intCast(head_dim), .eps = eps };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
@@ -1421,15 +1514,10 @@ pub const WebGpuBackend = struct {
         const o_sz = q_sz;
 
         const q_buf = self.getOrUpload(@ptrCast(q), q_sz);
-        // KV cache was just memcpy'd on CPU, upload fresh each time.
-        // These are per-token staging copies: host pointers are reused while
-        // byte size grows with seq_len, so they must not enter buf_cache.
-        const k_buf = self.createOutputBuf(k_sz);
-        self.uploadToBuffer(k_buf, @ptrCast(f32_keys), k_sz);
-        self.deferDestroy(k_buf);
-        const v_buf = self.createOutputBuf(v_sz);
-        self.uploadToBuffer(v_buf, @ptrCast(f32_values), v_sz);
-        self.deferDestroy(v_buf);
+        // Persistent device KV: upload only the row just appended.
+        const row_bytes = kvd * @sizeOf(f32);
+        const k_buf = self.kvMirror(keys, seq_len * row_bytes, row_bytes);
+        const v_buf = self.kvMirror(values, seq_len * row_bytes, row_bytes);
         const o_buf = self.createOutputBuf(o_sz);
 
         const Params = extern struct { nh_v: u32, nkv_v: u32, hd_v: u32, sl_v: u32, scale_v: f32 };
@@ -1441,7 +1529,6 @@ pub const WebGpuBackend = struct {
             .scale_v = scale,
         };
         const params_buf = self.createUniformBuf(Params, p);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, q_buf, q_sz),
@@ -1520,19 +1607,18 @@ pub const WebGpuBackend = struct {
         const o_sz = q_sz;
 
         const q_buf = self.getOrUpload(@ptrCast(q), q_sz);
-        // Flat K/V and the block table are per-dispatch staging: CUDA/ROCm
-        // hipFree/cuMemFree them after launch; Vulkan returns them to the
-        // pool. Destroy after the batched encoder submits.
-        const k_buf = self.createOutputBuf(flat_bytes);
+        // Grow-only device staging, reused every token. sync() above left no
+        // pending work, so growDevBuf may replace the buffers. The block
+        // table can map any physical block, so the whole gather is uploaded.
+        inline for (.{ &self.paged_dev_k, &self.paged_dev_v }) |dev| self.growDevBuf(dev, flat_bytes, max_buffer_size);
+        self.growDevBuf(&self.paged_dev_bt, bt_sz, max_buffer_size);
+        const k_buf = self.paged_dev_k.buffer;
         self.uploadToBuffer(k_buf, @ptrCast(flat_keys.ptr), flat_bytes);
-        self.deferDestroy(k_buf);
-        const v_buf = self.createOutputBuf(flat_bytes);
+        const v_buf = self.paged_dev_v.buffer;
         self.uploadToBuffer(v_buf, @ptrCast(flat_vals.ptr), flat_bytes);
-        self.deferDestroy(v_buf);
         const o_buf = self.createOutputBuf(o_sz);
-        const bt_buf = self.createOutputBuf(bt_sz);
+        const bt_buf = self.paged_dev_bt.buffer;
         self.uploadToBuffer(bt_buf, @ptrCast(kv_view.block_table.ptr), bt_sz);
-        self.deferDestroy(bt_buf);
 
         const Params = extern struct { nh_v: u32, nkv_v: u32, hd_v: u32, sl_v: u32, scale_v: f32, paged_bs_v: u32 };
         const p = Params{
@@ -1544,7 +1630,6 @@ pub const WebGpuBackend = struct {
             .paged_bs_v = kv_view.block_size,
         };
         const params_buf = self.createUniformBuf(Params, p);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, q_buf, q_sz),
@@ -1584,7 +1669,6 @@ pub const WebGpuBackend = struct {
             const Params = extern struct { nh_v: u32, nkv_v: u32, hd_v: u32, prefix_len_v: u32, n_nodes_v: u32, scale_v: f32, _pad: [8]u8 = @splat(0) };
             const p = Params{ .nh_v = @intCast(nh), .nkv_v = @intCast(nkv), .hd_v = @intCast(hd), .prefix_len_v = @intCast(prefix_len), .n_nodes_v = n_nodes, .scale_v = scale };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
 
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, q_buf, q_sz),
@@ -1634,7 +1718,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const params = Params{ .out_dim_val = n_u, .in_dim_val = @intCast(in_dim), .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, params);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_size),
                 storageEntry(1, w_buf, w_size),
@@ -1664,7 +1747,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const p = Params{ .n = n_u, .k = @intCast(k), .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_sz),
                 storageEntry(1, w_buf, w_sz),
@@ -1704,7 +1786,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const p = Params{ .n = n_u, .k = @intCast(k), .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_pool.buf, x_sz),
                 storageEntry(1, w_buf, w_sz),
@@ -1774,7 +1855,6 @@ pub const WebGpuBackend = struct {
                 uniformEntry(4, params_buf, Params),
             };
             self.dispatchCompute(self.pipe_gemv_mxfp4_st, &entries, chunk);
-            self.deferDestroy(params_buf);
             row_offset += chunk;
         }
         self.downloadF32(y_buf, y, n);
@@ -1811,7 +1891,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_sz),
                 storageEntry(1, w_buf, w_sz),
@@ -1847,7 +1926,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_sz),
                 storageEntry(1, w_buf, w_sz),
@@ -1885,7 +1963,6 @@ pub const WebGpuBackend = struct {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
             const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
             const params_buf = self.createUniformBuf(Params, p);
-            self.deferDestroy(params_buf);
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_sz),
                 storageEntry(1, wq_buf, wq_sz),
@@ -1920,7 +1997,7 @@ pub const WebGpuBackend = struct {
         // after sync(); do not cache the GPU copy (stale vs host).
         const s_buf = self.createOutputBuf(state_sz);
         self.uploadToBuffer(s_buf, @ptrCast(state), state_sz);
-        self.deferDestroy(s_buf);
+        self.retireBuf(s_buf);
         const w_buf = self.getOrUpload(@ptrCast(conv_w), w_sz);
         const o_buf = self.createOutputBuf(ch_sz);
 
@@ -1934,7 +2011,6 @@ pub const WebGpuBackend = struct {
             ._pad = 0,
         };
         const params_buf = self.createUniformBuf(Params, p);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, x_buf, ch_sz),
@@ -2036,7 +2112,6 @@ pub const WebGpuBackend = struct {
             .rms_eps_v = p.rms_eps,
         };
         const params_buf = self.createUniformBuf(Params, params);
-        self.deferDestroy(params_buf);
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, qk_pool.buf, qk_sz),
@@ -2056,27 +2131,20 @@ pub const WebGpuBackend = struct {
 
     // ── Sync + Batch + Memory ───────────────────────────────────
 
-    /// Queue a buffer for destruction after the next sync() completes.
-    /// Params buffers can't be destroyed immediately because the command
-    /// buffer that references them hasn't been submitted yet.
-    fn deferDestroy(self: *WebGpuBackend, buf: WGPUBuffer) void {
-        if (self.deferred_count < max_deferred_destroy) {
-            self.deferred_destroy[self.deferred_count] = buf;
-            self.deferred_count += 1;
-        } else {
-            // Array is full, flush pending GPU work so all referenced buffers
-            // are consumed, then clear the deferred array and add this buffer.
-            // sync() calls submitPending() which sets batch_encoder = null,
-            // and then iterates deferred_destroy[0..deferred_count], it does
-            // not call deferDestroy, so there is no re-entrancy risk.
-            self.sync();
-            // sync() resets deferred_count to 0, so we can safely add now.
-            self.deferred_destroy[self.deferred_count] = buf;
-            self.deferred_count += 1;
-        }
+    /// Hand back a storage buffer (storage | copy_src | copy_dst usage, as
+    /// createBuffer makes for outputs and uploads) that the caller no longer
+    /// references. Pending dispatches may still read it, so the next sync()
+    /// moves it to free_bufs for createOutputBuf, or destroys it when
+    /// free_bufs is full.
+    fn retireBuf(self: *WebGpuBackend, buf: WGPUBuffer) void {
+        // A full list is drained by sync(), which never retires, so there is
+        // no re-entrancy.
+        if (self.retired_count == max_retired_bufs) self.sync();
+        self.retired_bufs[self.retired_count] = buf;
+        self.retired_count += 1;
     }
 
-    /// Submit pending GPU work, download dirty buffers to CPU, and destroy deferred params.
+    /// Submit pending GPU work, download dirty buffers to CPU, and recycle retired buffers.
     pub fn sync(self: *WebGpuBackend) void {
         self.submitPending();
         // Flush dirty buffers: download GPU results to CPU.
@@ -2099,11 +2167,17 @@ pub const WebGpuBackend = struct {
         }
         self.dirty_count = 0;
         _ = self.fn_device_poll(self.device, 1, null);
-        // Destroy deferred params buffers now that GPU has consumed them
-        for (self.deferred_destroy[0..self.deferred_count]) |buf| {
-            if (buf != null) self.fn_buffer_destroy(buf);
+        // The GPU is idle, so retired buffers can be reused.
+        for (self.retired_bufs[0..self.retired_count]) |buf| {
+            if (buf == null) continue;
+            if (self.free_count < max_free_bufs) {
+                self.free_bufs[self.free_count] = .{ .buffer = buf, .size = @intCast(self.fn_buffer_get_size(buf)) };
+                self.free_count += 1;
+            } else {
+                self.fn_buffer_destroy(buf);
+            }
         }
-        self.deferred_count = 0;
+        self.retired_count = 0;
         self.upload_generation +%= 1;
     }
 
@@ -2115,8 +2189,29 @@ pub const WebGpuBackend = struct {
         return allocator.alloc(u8, n);
     }
 
-    pub fn freeKvSlice(_: *WebGpuBackend, allocator: std.mem.Allocator, slice: []u8) void {
+    /// Free a KV slice. Device mirrors of any range inside it are dropped
+    /// (all of them, for simplicity), so a later slice at the same address
+    /// does not see this one's rows.
+    pub fn freeKvSlice(self: *WebGpuBackend, allocator: std.mem.Allocator, slice: []u8) void {
+        const base = @intFromPtr(slice.ptr);
+        var it = self.kv_mirrors.keyIterator();
+        while (it.next()) |addr| {
+            if (addr.* >= base and addr.* < base + slice.len) {
+                self.invalidateDeviceKv();
+                break;
+            }
+        }
         allocator.free(slice);
+    }
+
+    /// Drop every device KV mirror. The next sdpa re-uploads from the host.
+    /// Call after host writes that bypass sdpa, such as `importKvPrefix`.
+    pub fn invalidateDeviceKv(self: *WebGpuBackend) void {
+        if (self.kv_mirrors.count() == 0) return;
+        self.sync();
+        var it = self.kv_mirrors.valueIterator();
+        while (it.next()) |m| self.fn_buffer_destroy(m.dev.buffer);
+        self.kv_mirrors.clearRetainingCapacity();
     }
 
     /// WebGPU exposes no host-pointer registration: `writeBuffer` and mapped
@@ -2147,7 +2242,7 @@ test "WebGPU tuning constants are valid" {
     try testing.expect(act_pool_capacity > 0);
     try testing.expect(act_pool_capacity <= 256);
 
-    try testing.expect(max_deferred_destroy > 0);
+    try testing.expect(max_retired_bufs > 0);
     try testing.expect(max_bindings > 0);
     try testing.expect(max_bindings <= 16);
 
@@ -2302,22 +2397,22 @@ test "WebGPU WGPUStringView fromSlice" {
     try std.testing.expect(sv.data != null);
 }
 
-test "WebGPU deferred_destroy capacity matches max_deferred_destroy" {
+test "WebGPU retired_bufs capacity matches max_retired_bufs" {
     const testing = std.testing;
 
-    // max_deferred_destroy must be a positive power of 2 for efficient modular arithmetic
-    try testing.expect(max_deferred_destroy > 0);
-    try testing.expect(max_deferred_destroy & (max_deferred_destroy - 1) == 0);
-    // sdpa queues 2 staging buffers + params; sdpaPaged queues 3 + params.
-    // Capacity must absorb a layer's worth without forcing a mid-dispatch sync.
-    try testing.expect(max_deferred_destroy >= 8);
+    // max_retired_bufs must be a positive power of 2.
+    try testing.expect(max_retired_bufs > 0);
+    try testing.expect(max_retired_bufs & (max_retired_bufs - 1) == 0);
+    // Capacity must absorb a layer of retired outputs without forcing a
+    // mid-layer sync.
+    try testing.expect(max_retired_bufs >= 8);
     try testing.expect(@intFromPtr(&conv_missing_bias_zero) != 0);
 
-    // The deferred_destroy array in WebGpuBackend must have exactly max_deferred_destroy slots
-    try testing.expectEqual(max_deferred_destroy, @as(u32, @intCast(@typeInfo(@TypeOf(@as(WebGpuBackend, undefined).deferred_destroy)).array.len)));
+    // The retired_bufs array in WebGpuBackend must have exactly max_retired_bufs slots
+    try testing.expectEqual(max_retired_bufs, @as(u32, @intCast(@typeInfo(@TypeOf(@as(WebGpuBackend, undefined).retired_bufs)).array.len)));
 
-    // deferred_count is u32, so max_deferred_destroy must fit in u32
-    try testing.expect(max_deferred_destroy <= std.math.maxInt(u32));
+    // retired_count is u32, so max_retired_bufs must fit in u32
+    try testing.expect(max_retired_bufs <= std.math.maxInt(u32));
 
     // Verify the dirty_bufs array matches max_dirty_entries
     try testing.expectEqual(WebGpuBackend.max_dirty_entries, @typeInfo(@TypeOf(@as(WebGpuBackend, undefined).dirty_bufs)).array.len);
@@ -2421,4 +2516,75 @@ test "fuzz: all webgpu functions" {
 test "WGPURequestAdapterOptions has the webgpu.h size" {
     // nextInChain, four u32 enums/bools, compatibleSurface.
     try std.testing.expectEqual(@as(usize, 2 * @sizeOf(usize) + 4 * @sizeOf(u32)), @sizeOf(WGPURequestAdapterOptions));
+}
+
+fn testWebGpuBackend() !WebGpuBackend {
+    return WebGpuBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.WebGpuNotAvailable) return error.SkipZigTest;
+        return err;
+    };
+}
+
+test "WebGPU sdpa matches CPU across tokens, a rollback, and a KV invalidation" {
+    var gpu = try testWebGpuBackend();
+    defer gpu.deinit();
+    var cpu = CpuBackend{};
+
+    const nh = 2;
+    const nkv = 1;
+    const hd = 8;
+    const kvd = nkv * hd;
+    const max_tokens = 6;
+    var gpu_k: [max_tokens * kvd]f32 = @splat(0);
+    var gpu_v: [max_tokens * kvd]f32 = @splat(0);
+    var cpu_k: [max_tokens * kvd]f32 = @splat(0);
+    var cpu_v: [max_tokens * kvd]f32 = @splat(0);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, hd));
+
+    // Positions written in order, then position 2 rewritten (a rollback),
+    // then the host cache rewritten behind the backend's back.
+    const positions = [_]usize{ 0, 1, 2, 3, 4, 2, 3 };
+    for (positions, 0..) |pos, step| {
+        if (step == 6) {
+            for (&gpu_k, &cpu_k, 0..) |*g, *c, i| {
+                g.* = @cos(@as(f32, @floatFromInt(i)) * 0.3);
+                c.* = g.*;
+            }
+            gpu.invalidateDeviceKv();
+        }
+        var q: [nh * hd]f32 = undefined;
+        var k_new: [kvd]f32 = undefined;
+        var v_new: [kvd]f32 = undefined;
+        for (&q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(step * 31 + i)) * 0.2);
+        for (&k_new, &v_new, 0..) |*k, *v, i| {
+            k.* = @cos(@as(f32, @floatFromInt(step * 17 + i)) * 0.4);
+            v.* = @sin(@as(f32, @floatFromInt(step * 13 + i)) * 0.5);
+        }
+        var want: [nh * hd]f32 = undefined;
+        var got: [nh * hd]f32 = undefined;
+        cpu.sdpa(&q, std.mem.sliceAsBytes(&cpu_k), std.mem.sliceAsBytes(&cpu_v), &k_new, &v_new, &want, nh, nkv, hd, pos, scale, .f32, .f32);
+        gpu.sdpa(&q, std.mem.sliceAsBytes(&gpu_k), std.mem.sliceAsBytes(&gpu_v), &k_new, &v_new, &got, nh, nkv, hd, pos, scale, .f32, .f32);
+        gpu.sync();
+        for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-4);
+    }
+}
+
+test "WebGPU recycles output and uniform buffers across syncs" {
+    var gpu = try testWebGpuBackend();
+    defer gpu.deinit();
+
+    const n = 64;
+    var input: [n]f32 = undefined;
+    var output: [n]f32 = undefined;
+    for (0..4) |iter| {
+        for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i + iter)) * 0.1 - 2.0;
+        gpu.silu(&input, &output, n);
+        try std.testing.expectEqual(@as(u32, 1), gpu.uniform_used);
+        gpu.sync();
+        try std.testing.expectEqual(@as(u32, 0), gpu.uniform_used);
+        for (input, output) |x, y| try std.testing.expectApproxEqAbs(x / (1.0 + @exp(-x)), y, 1e-5);
+        // From the second op on, the output buffer replaced in buf_cache is
+        // retired and comes back as the next op's output.
+        if (iter > 0) try std.testing.expect(gpu.free_count <= 1);
+    }
 }
