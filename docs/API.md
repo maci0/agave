@@ -933,7 +933,7 @@ All responses include these headers:
 | `Permissions-Policy` | Disables geolocation, microphone, camera, accelerometer, gyroscope |
 | `Content-Security-Policy` | Restrictive CSP: `default-src 'none'`, inline scripts and styles, plus scripts from `cdn.jsdelivr.net` for the web UI's markdown and highlighting libraries |
 | `Cache-Control` | `no-store` on API, SSE, and error responses. `GET /` (chat UI) uses `private, no-cache` plus `ETag` / `Vary: Accept-Encoding`. |
-| `Connection` | `close` (non-streaming) or `keep-alive` (SSE streaming) |
+| `Connection` | `close` on every response, SSE included. Each connection serves one request; open a new one per request. |
 
 Rate-limited responses (429) and connection-capacity responses (503 with
 `code` `server_overloaded`) include `Retry-After` with seconds until the next
