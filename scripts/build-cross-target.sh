@@ -36,4 +36,4 @@ fi
 if [[ "$target" == *"-musl" ]]; then
     args+=(-Denable-metal=false -Denable-vulkan=false -Denable-cuda=false -Denable-rocm=false -Denable-webgpu=false)
 fi
-zig build "${step[@]}" "${args[@]}"
+zig build ${step[@]+"${step[@]}"} "${args[@]}"
