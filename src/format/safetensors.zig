@@ -457,18 +457,16 @@ pub const SafeTensorsDir = struct {
                 // AWQ/GPTQ: try .qweight instead of .weight
                 if (std.mem.endsWith(u8, hf_name, ".weight")) {
                     var awq_buf: [name_buf_size]u8 = undefined;
-                    const base_len = hf_name.len - ".weight".len;
-                    @memcpy(awq_buf[0..base_len], hf_name[0..base_len]);
-                    const awq_suffix = ".qweight";
-                    @memcpy(awq_buf[base_len..][0..awq_suffix.len], awq_suffix);
-                    if (self.lookupStable(awq_buf[0 .. base_len + awq_suffix.len])) |r|
-                        return self.entryToInfo(r.key, r.entry);
+                    const base = hf_name[0 .. hf_name.len - ".weight".len];
+                    // ".qweight" is one byte longer than ".weight", so a name
+                    // that filled `buf` does not fit and has no AWQ form.
+                    if (std.mem.print(&awq_buf, "{s}.qweight", .{base})) |awq_name| {
+                        if (self.lookupStable(awq_name)) |r| return self.entryToInfo(r.key, r.entry);
+                    } else |_| {}
                     // HQQ: try .W_q instead of .weight
                     if (self.is_hqq) {
-                        const hqq_suffix = ".W_q";
-                        @memcpy(awq_buf[base_len..][0..hqq_suffix.len], hqq_suffix);
-                        if (self.lookupStable(awq_buf[0 .. base_len + hqq_suffix.len])) |r|
-                            return self.entryToInfo(r.key, r.entry);
+                        const hqq_name = std.mem.print(&awq_buf, "{s}.W_q", .{base}) catch unreachable; // shorter than hf_name
+                        if (self.lookupStable(hqq_name)) |r| return self.entryToInfo(r.key, r.entry);
                     }
                 }
             }
@@ -2898,7 +2896,7 @@ fn parseDflashConfigObject(
                     while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
                     const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
                     if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
-                        vals.append(allocator, u) catch break;
+                        try vals.append(allocator, u);
                     } else |_| {}
                     i = skipWs(json, i);
                     if (i < json.len and json[i] == ',') i += 1;
@@ -3246,7 +3244,10 @@ fn parseMerges(
             if (i < json.len and json[i] == ']') i += 1;
             // Join "a" + " " + "b"
             const joined = try allocator.print("{s} {s}", .{ first.val, second.val });
-            try owned.append(allocator, joined);
+            {
+                errdefer allocator.free(joined);
+                try owned.append(allocator, joined);
+            }
             try list.append(allocator, joined);
         } else {
             return error.UnexpectedToken;
@@ -3296,7 +3297,8 @@ fn parseAddedTokens(
             if (std.mem.eql(u8, fk.val, "id")) {
                 const ns = i;
                 while (i < json.len and json[i] != ',' and json[i] != '}') : (i += 1) {}
-                token_id = std.math.cast(usize, parseU64Slice(json[ns..i]) catch 0);
+                // A non-integer id would otherwise become 0 and overwrite token 0.
+                token_id = if (parseU64Slice(json[ns..i])) |v| std.math.cast(usize, v) else |_| null;
             } else if (std.mem.eql(u8, fk.val, "content")) {
                 const cr = try parseString(json, i);
                 i = cr.next;
@@ -4854,4 +4856,63 @@ test "fuseOneProjection repacks non-contiguous experts and rejects a mis-sized o
     // A missing expert must not run as zero weights.
     _ = tensors.remove("layers.0.mlp.experts.1.gate_proj.weight_packed");
     try std.testing.expectError(error.InvalidSafeTensors, fuseOneProjection(allocator, &tensors, &fused, &repacked_f32, &repacked, &shard_data, &owned, "", 0, 2, "gate_proj", "ffn_gate_exps.weight", "ffn_gate_exps.scales", false));
+}
+
+test "getTensorImpl survives an HF name that fills the name buffer" {
+    const allocator = std.testing.allocator;
+    var st = SafeTensorsDir{
+        .allocator = allocator,
+        .tensors = .init(allocator),
+        .shard_data = &.{},
+        .is_hqq = true,
+        .config_meta = .init(allocator),
+        .vocab = null,
+        .merges = null,
+        .owned_strings = .empty,
+        .fused_tensors = .init(allocator),
+        .repacked_f32 = .empty,
+        .repacked_u8 = .empty,
+    };
+    defer {
+        st.tensors.deinit();
+        st.config_meta.deinit();
+        st.fused_tensors.deinit();
+    }
+    // "layers.{225 digits}.self_attn.q_proj.weight" is exactly name_buf_size
+    // bytes, so swapping ".weight" for ".qweight" needs one byte more.
+    const digits: [225]u8 = @splat('1');
+    const name = "blk." ++ digits ++ ".attn_q.weight";
+    try std.testing.expectEqual(name_buf_size, "layers.".len + digits.len + ".self_attn.q_proj.weight".len);
+    try std.testing.expectEqual(@as(?TensorInfo, null), SafeTensorsDir.getTensorImpl(&st, name));
+}
+
+fn testParseMergesOom(allocator: Allocator) !void {
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+    var merges: ?[][]u8 = null;
+    _ = try parseMerges(allocator, "[[\"a\",\"b\"],\"c d\",[\"e\",\"f\"]]", 0, &merges, &owned);
+    allocator.free(merges.?);
+}
+
+test "parseMerges frees every allocation on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testParseMergesOom, .{});
+}
+
+test "parseAddedTokens skips an entry whose id is not an integer" {
+    const allocator = std.testing.allocator;
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+    var vocab: ?[][]u8 = try allocator.alloc([]u8, 2);
+    defer allocator.free(vocab.?);
+    vocab.?[0] = @constCast("<unk>");
+    vocab.?[1] = @constCast("a");
+    _ = try parseAddedTokens(allocator, "[{\"id\":\"x\",\"content\":\"evil\"},{\"id\":1,\"content\":\"b\"}]", 0, &vocab, &owned);
+    try std.testing.expectEqualStrings("<unk>", vocab.?[0]);
+    try std.testing.expectEqualStrings("b", vocab.?[1]);
 }
