@@ -94,6 +94,9 @@ fn dtypeNeedsCpuGemv(dt: DType) bool {
 pub const Qwen4ExpModel = struct {
     const NormCacheEntry = model_mod.NormCacheEntry;
 
+    /// Errors `init` returns.
+    pub const InitError = Allocator.Error || error{ MissingTensor, InvalidModelConfig };
+
     fmt: Format,
     be: Backend,
     cpu: CpuBackend = .{},
@@ -220,6 +223,20 @@ pub const Qwen4ExpModel = struct {
         return if (self.isQsa(layer)) 4 else 0;
     }
 
+    const RatioRange = struct { min: u32, max: u32 };
+
+    /// Smallest and largest nonzero compress ratio over the QSA layers, or
+    /// null when no layer runs the indexer.
+    fn ratioRange(self: *const Qwen4ExpModel) ?RatioRange {
+        var r = RatioRange{ .min = std.math.maxInt(u32), .max = 0 };
+        for (self.compress_ratios, 0..) |c, i| {
+            if (c == 0 or !self.isQsa(@intCast(i))) continue;
+            r.min = @min(r.min, c);
+            r.max = @max(r.max, c);
+        }
+        return if (r.max == 0) null else r;
+    }
+
     fn hcDim(self: *const Qwen4ExpModel) usize {
         return @as(usize, self.n_hc) * self.n_embd;
     }
@@ -339,7 +356,9 @@ pub const Qwen4ExpModel = struct {
     }
 
     /// Initialize from GGUF metadata. `tiered_cache` is unused (linear QSA KV).
-    pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Qwen4ExpModel {
+    /// Fails with `MissingTensor` on an absent required weight and
+    /// `InvalidModelConfig` on metadata outside what the buffers support.
+    pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) InitError!Qwen4ExpModel {
         _ = tiered_cache;
         var self = Qwen4ExpModel{
             .fmt = f,
@@ -372,7 +391,8 @@ pub const Qwen4ExpModel = struct {
         self.n_experts_active = f.getArchU32(arch, "expert_used_count") orelse default_moe_active;
         self.expert_ff_dim = f.getArchU32(arch, "expert_feed_forward_length") orelse 640;
         self.shared_expert_ff_dim = f.getArchU32(arch, "expert_shared_feed_forward_length") orelse self.expert_ff_dim;
-        if (self.n_experts_active > max_active_experts) return error.MissingTensor;
+        if (self.n_experts_active == 0 or self.n_experts_active > max_active_experts or self.n_experts_active > self.n_experts)
+            return error.InvalidModelConfig;
 
         if (f.getArchU32(arch, "ssm.conv_kernel")) |v| self.ssm_d_conv = v;
         if (f.getArchU32(arch, "ssm.state_size")) |v| self.ssm_d_state = v;
@@ -383,6 +403,8 @@ pub const Qwen4ExpModel = struct {
             self.ssm_dt_rank = v;
         }
         self.ssm_d_inner = f.getArchU32(arch, "ssm.inner_size") orelse self.ssm_dt_rank * self.ssm_d_state;
+        // allocStates divides by dt_rank and sizes conv state as d_conv - 1.
+        if (self.ssm_dt_rank == 0 or self.ssm_d_conv == 0) return error.InvalidModelConfig;
 
         self.indexer_n_head = f.getArchU32(arch, "attention.indexer.head_count") orelse 4;
         self.indexer_head_size = f.getArchU32(arch, "attention.indexer.key_length") orelse 128;
@@ -394,14 +416,16 @@ pub const Qwen4ExpModel = struct {
         self.ple_eos = f.getArchU32(arch, "ple.eos_token_id") orelse self.eos_token_id;
         self.ple_image_token = f.getArchU32(arch, "ple.image_token_id") orelse 0;
         self.ple_head_dim = f.getArchU32(arch, "embedding_length_per_layer_input") orelse 160;
+        if (self.ple_ngram < 2 or self.ple_ngram > max_ple_ngram or self.ple_heads_per_ngram > max_ple_heads or self.ple_conv_kernel == 0)
+            return error.InvalidModelConfig;
         self.ple_n_heads = (self.ple_ngram - 1) * self.ple_heads_per_ngram;
-        if (self.ple_ngram < 2 or self.ple_n_heads > max_ple_heads) return error.MissingTensor;
+        if (self.ple_n_heads > max_ple_heads) return error.InvalidModelConfig;
 
         self.ple_multipliers = f.getArchU64Array(arch, "ple.layer_multipliers") orelse &.{};
         self.ple_offsets = f.getArchU64Array(arch, "ple.head_offsets") orelse &.{};
         self.ple_vocabs = f.getArchU64Array(arch, "ple.head_vocab_sizes") orelse &.{};
         if (self.ple_multipliers.len < self.ple_ngram or self.ple_offsets.len < self.ple_n_heads or self.ple_vocabs.len < self.ple_n_heads)
-            return error.MissingTensor;
+            return error.InvalidModelConfig;
 
         if (f.getArchU32Array(arch, "ple.layers")) |layers| {
             for (layers) |li| {
@@ -426,6 +450,13 @@ pub const Qwen4ExpModel = struct {
                 c.* = if (self.isQsa(@intCast(i))) 4 else 0;
             }
         }
+        if (self.ratioRange()) |r| {
+            // qsaSparse selects up to min(seq, top_k + ratio - 1) positions
+            // into a fixed stack buffer, and needs at least one.
+            const width_cap = @as(u64, self.indexer_top_k) + r.max - 1;
+            if (self.indexer_top_k == 0 or width_cap > std.math.maxInt(u32) or @min(self.max_seq_len, width_cap) > qsa_select_cap)
+                return error.InvalidModelConfig;
+        }
 
         try self.allocScratch(allocator);
         try self.allocStates(allocator);
@@ -445,13 +476,11 @@ pub const Qwen4ExpModel = struct {
         const ff = @max(self.expert_ff_dim, self.shared_expert_ff_dim);
         const qg = qd * 2;
         const scratch = @max(qg, @max(hc_dim, @max(d_inner, ff)));
-        const ratio = blk: {
-            var r: u32 = 4;
-            for (self.compress_ratios) |c| r = @max(r, c);
-            break :blk r;
-        };
-        const width = @min(self.max_seq_len, self.indexer_top_k + ratio -| 1);
-        const n_blocks = @divCeil(self.max_seq_len, ratio);
+        // The widest gather comes from the largest ratio, the most pooled
+        // blocks from the smallest.
+        const ratios = self.ratioRange() orelse RatioRange{ .min = 4, .max = 4 };
+        const width = @min(self.max_seq_len, self.indexer_top_k + ratios.max -| 1);
+        const n_blocks = @divCeil(self.max_seq_len, ratios.min);
         const idx_dim: usize = self.indexer_head_size;
         const idx_qh: usize = self.indexer_n_head;
 
@@ -518,6 +547,7 @@ pub const Qwen4ExpModel = struct {
         var n_qsa: u32 = 0;
         for (0..nl) |i| {
             if (self.isQsa(@intCast(i))) {
+                if (n_qsa >= 0xff) return error.InvalidModelConfig;
                 self.qsa_slot[i] = @intCast(n_qsa);
                 n_qsa += 1;
             } else {
@@ -1512,4 +1542,32 @@ test "Qwen4Exp init frees everything when an allocation fails" {
     defer std.testing.allocator.destroy(s);
     s.init(.{});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitQwen4Exp, .{s});
+}
+
+test "Qwen4Exp sparse QSA with compress ratio 1 stays in bounds" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{ .compress_ratio = 1 });
+    var m = try s.load(std.testing.allocator);
+    defer m.deinit();
+    for (0..s.ctx) |i| _ = try m.forward(@intCast(i % Q4Synth.vocab));
+    try std.testing.expectEqual(@as(usize, s.ctx), m.kv_seq_len);
+}
+
+test "Qwen4Exp init rejects an indexer width past the selection buffer" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{ .top_k = qsa_select_cap, .ctx = 2 * qsa_select_cap });
+    try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
+    s.init(.{ .top_k = 0 });
+    try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
+}
+
+test "Qwen4Exp init rejects out-of-range expert counts" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{ .experts_active = max_active_experts + 1 });
+    try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
+    s.init(.{ .experts_active = Q4Synth.n_exp + 1 });
+    try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
 }
