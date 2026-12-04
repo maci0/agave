@@ -46,6 +46,8 @@ const SeqBlockTable = kvcache.SeqBlockTable;
 
 /// Maximum number of transformer layers (compile-time array size).
 const max_layers: usize = 64;
+/// Layer count at or above which prefill runs sequentially (Gemma 4 12B).
+const sequential_prefill_min_layers: usize = 48;
 /// Maximum top-k experts for stack-allocated selection arrays.
 const max_active_experts: usize = 16;
 /// Load-time checks (`validateTensors`) cover these tensors; reaching one of
@@ -821,7 +823,7 @@ pub const Gemma4Model = struct {
         @memset(self.layer_values, &.{});
         errdefer {
             for (0..nl) |i| {
-                if (self.kv_source[i] == @as(u32, @intCast(i))) {
+                if (self.kv_source[i] == i) {
                     if (self.layer_keys[i].len > 0) allocator.free(self.layer_keys[i]);
                     if (self.layer_values[i].len > 0) allocator.free(self.layer_values[i]);
                 }
@@ -836,7 +838,7 @@ pub const Gemma4Model = struct {
             const lhd: usize = if (is_gl) gl_head_dim else sl_head_dim;
             self.layer_kvd[i] = lnkv * lhd;
 
-            if (kv_source[i] != @as(u32, @intCast(i))) {
+            if (kv_source[i] != i) {
                 // Shared layer, will be redirected to source in getLayerKvView
                 self.layer_keys[i] = &.{};
                 self.layer_values[i] = &.{};
@@ -988,7 +990,7 @@ pub const Gemma4Model = struct {
         }
         // Free per-layer KV cache
         for (0..self.n_layers) |i| {
-            if (self.kv_source[i] == @as(u32, @intCast(i))) {
+            if (self.kv_source[i] == i) {
                 if (self.layer_keys[i].len > 0) self.allocator.free(self.layer_keys[i]);
                 if (self.layer_values[i].len > 0) self.allocator.free(self.layer_values[i]);
             }
@@ -1170,10 +1172,10 @@ pub const Gemma4Model = struct {
         const cs: usize = if (has_gemm) @min(self.chunk_size, default_chunk_size) else 1;
 
         // Fall back to sequential for: MoE, PLE, no GEMM, or single token.
-        // NOTE: Gemma 4 12B (n_layers >= 48) uses sequential prefill, batched prefill
-        // was tested but produces the same convergence issue as sequential for this model.
+        // Gemma 4 12B (sequential_prefill_min_layers layers) prefills
+        // sequentially: batched prefill shows the same convergence issue.
         // Image-containing sequences use the interleaved chunked path below when has_gemm.
-        if (self.n_experts > 0 or self.ple_dim > 0 or cs <= 1 or token_ids.len == 1 or self.n_layers >= 48) {
+        if (self.n_experts > 0 or self.ple_dim > 0 or cs <= 1 or token_ids.len == 1 or self.n_layers >= sequential_prefill_min_layers) {
             var last: u32 = 0;
             var i: usize = 0;
             while (i < token_ids.len) {
@@ -2042,7 +2044,7 @@ pub const Gemma4Model = struct {
         for (0..nl) |i| {
             // A shared layer has no storage of its own in slot 0 either;
             // getLayerKvView redirects it to its source.
-            if (self.kv_source[i] != @as(u32, @intCast(i))) continue;
+            if (self.kv_source[i] != i) continue;
             const n = self.layer_kv_cap[i] * self.layer_kvd[i];
             keys[i] = try a.alloc(f32, n);
             values[i] = try a.alloc(f32, n);
