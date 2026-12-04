@@ -14,8 +14,47 @@ must still appear under **Changed** or **Breaking** below. See
 ### Changed
 - **Zig 0.17.1 is now required.** `.zigversion`, `build.zig.zon` `.minimum_zig_version` and the Dockerfile checksums move from 0.17.0; `zig build` refuses any other compiler. Committed PTX is byte-identical under 0.17.1. The source no longer uses std aliases that 0.17 deprecates and 0.18 removes (`std.fmt.bufPrint`, `std.fmt.allocPrint`, `std.mem.indexOf*`, `std.mem.copyForwards`, `std.fs.max_path_bytes`, `std.fs.path`, `@import("builtin").os`, `std.debug.runtime_safety`, `std.unicode.utf8Decode`, `std.heap.DebugAllocator`), and host-side ceil divisions use `@divCeil`.
 - `zig build` no longer reruns build.zig on every invocation: `python3` and `ld.lld` are found by `findProgramLazy` at make time instead of `findProgram`, which poisoned the configure cache. A missing interpreter now fails only the step that needs it, with "program not found" and the paths searched.
+- Streaming requests with `grammar`, `json_schema` or `response_format` json on `/v1/messages`, `/v1/responses` and `/v1/chat/completions` are now constrained. They were sent to a path that ignored the constraint. The constrained text arrives in one piece after generation finishes, not token by token. `/v1/completions` with `stream: true` and `json_object` returns 400 `unsupported_value`.
+- Every response carries `Connection: close`. The server always closed after one request; it no longer advertises keep-alive.
+- Under `--serve`, `/v1/kv_cache` export returns the most recently released sequence and may wait for a running request on a single-sequence model; import claims a free sequence and never touches a running request's cache. Scheduled requests re-prefill from position 0, so generation does not start from imported KV. See [docs/API.md](docs/API.md#cross-instance-kv-cache-sharing).
+- `--serve` with `--draft-model`, `--spec-mode` or `--pflash-scorer` warns once and loads no draft or scorer model. The server never ran speculative decoding; the draft model only held memory.
+- `--top-k` above 1024 and `--dry-length` outside 1..16 exit 2 at parse time. The server already clamped both.
+- Tiered KV allocation takes VRAM, then RAM, then SSD, and no longer demotes live VRAM blocks or spills them to SSD while RAM blocks are free. The VRAM-to-RAM demotion metric counts only promotion-driven demotions.
+- A safetensors shard that exists but cannot be opened fails the load instead of being skipped. `--spec-token-map` with an unparsable or out-of-range token id disables FR-Spec with a logged reason instead of skipping the bad lines.
+- An all-NaN logits run logs one warning instead of one per token.
+- Shapes a backend cannot handle stop with a named panic instead of producing wrong output: IQ1_S/IQ1_M on CPU, unsupported MLX bit widths or group sizes and DeltaNet head counts on the GPU backends, too many batched slots on CUDA, size overflow and failed buffer maps on WebGPU, CPU attention past head_dim 512 or the DDTree size limits, and `--backend auto` on a GPU shader compile error (it ran on CPU before).
+- An invalid `--grammar`, `--grammar-string` or `--json-schema` exits 2 before the model loads instead of generating unconstrained. A grammar that references an undefined rule is rejected.
+- `--kv-tiers` attends across tiered blocks on Llama 4, Qwen3.5 and DiffusionGemma; it read only the first 16-position block before. Other architectures warn that it has no effect. An SSD restore failure reports its own error (`SsdNotConfigured`, `SsdBlockNotSpilled`, `ReadError`, `Overflow`) instead of `OutOfBlocks`.
+- Llama 4 and Qwen3.5 prefill the whole prompt in batches instead of only the first 256 positions. Spans past the first KV block, or on a tiered cache, run prefill attention on the CPU through the block table; inside the first block the backend kernel still runs.
+- A `--kv-type` other than f32 on a model that never applied it logs a warning and the cache stays f32. The DeepSeek MLA KV type on any other architecture fails init with `KvTypeNeedsDeepSeekMla`.
+- CPU GEMV on a dtype it has no kernel for panics with the dtype name instead of returning zeros. A missing required tensor fails the load with `MissingTensor`.
+- `--serve` refuses to start when a Qwen built-in vision encoder uses a dtype the vision path cannot run; images were silently encoded as zeros.
 
 ### Fixed
+- Memory safety:
+  - GGUF and safetensors loading reject malformed headers instead of reading past the mapped file: overflowing dimension products (the element count wrapped to 0 and passed the size check), unknown metadata types, `data_offsets` that disagree with shape and dtype, out-of-range experts.
+  - Llama 4 prompts longer than 256 tokens wrote past KV block 0 during prefill, and local-layer attention read only block 0.
+  - `resetKvCache` left the model pointing at a freed sequence table when the new allocation failed.
+  - `persistConversations` copied messages shallowly and saved after releasing the lock, so a concurrent delete, `/clear` or `/reset` freed text mid-save.
+  - Tiered KV promotion freed its key buffer twice on allocation failure. A rolled-back KV block stayed in the layer table after returning to the pool, so two sequences could share it.
+  - The SPM tokenizer built its trie lazily without a lock, so two concurrent first requests could corrupt the heap.
+  - CPU attention with quantized or f16 KV wrote per-head softmax stats past two stack locals for every head after the first.
+  - Vulkan device discovery and the Vulkan backend declared `VkPhysicalDeviceProperties` 8 bytes short (816 of 824), so the driver wrote past a stack variable.
+  - Shared-memory tensor-parallel transport checked buffer sizes only with an assert, which ReleaseFast removes.
+  - PFlash prefill read past its buffers on a prompt longer than they were sized for; it returns `InputTooLong`. Radix prefix eviction freed KV blocks the model still owned.
+  - Metal quantized or f16 KV with head_dim 257 to 512 above 8192 tokens ran a kernel past its 32 KB threadgroup memory. WebGPU read past its adapter options struct at startup.
+- Content-Length with a sign, `_` or no digits is rejected with 400; `parseInt` accepted `+10` and `1_0`, a request-smuggling risk behind a proxy.
+- Wrong output:
+  - Incremental prefill restarted at position 0 on Qwen3.5, Gemma 4 and Llama 4. Gemma 4 global attention past position 256 and image KV on sliding-window caches are fixed. The Llama 4 chunked attention window is 8192 again; `setChunkSize` had set it to the prefill batch size.
+  - With the scheduler active, multi-turn chats lost their history from the second turn, scheduled requests got no BOS, and image embeddings from the first request were re-injected every step. `/clear`, `/reset` and conversation delete no longer reset other clients' in-flight KV, and constrained requests claim their own KV slot.
+  - Speculative decoding: lookahead left unmatched branch tokens in the target's cache, `commitTargetPrefix` read one past the draft buffer at full acceptance, a separate draft model fell one token behind every round, and a failed verify forward emitted a duplicate token.
+  - CUDA and ROCm DeltaNet dropped their output and recurrent state. Vulkan returned pooled K/V buffers before the dispatch that read them was submitted. Metal ran CPU attention without flushing the GPU, sent f16 weights to the bf16 GEMM kernel, and leaked a command buffer per flush. CUDA f16 subnormal scales decoded up to 2^9 too large in the K-quant, TQ and fused FFN kernels.
+  - Grammar character classes with several ranges (`[ \t\n\r]*`) repeated only the last range, so the built-in JSON grammar accepted at most one whitespace character. `--json-schema` with object properties produced a broken grammar.
+  - MLX embeddings in Qwen3.5, Gemma 4 and DeepSeek V4 assumed group size 64; group-size-32 checkpoints embedded wrongly. DeepSeek V4 batched Q4 GEMM overran 128-token accumulators on longer prefill chunks.
+  - FP8 E4M3 KV stores rounded every value from 248 up to 448. Mirostat could lock onto token 0. KV eviction could evict the highest-scoring positions. SPM models without byte tokens emitted id 3 instead of `<unk>`.
+  - Tensor parallel with the TCP fallback returned `NotConnected` after a successful all-reduce.
+  - Streamed tool and json_mode content split a JSON escape or UTF-8 character at the 16 KiB frame boundary. Anthropic tool calls with long arguments were dropped. Completed scheduler streams were logged as 499.
+- `agave pull` rejects split-GGUF names claiming more than 99999 shards and no longer reports success with a missing snapshot link. `agave update` no longer drops a long `GITHUB_TOKEN`. 16-bit PPM images are rejected instead of misdecoded. `--model-info` strips control characters from the model name.
 - Form-encoded request bodies with malformed UTF-8 after percent-decoding (bad continuation byte, overlong form) kept the bad bytes instead of replacing them with U+FFFD. `urlDecode` compared `utf8Decode`'s result against an error it never returns, so only lead-byte and truncation errors were repaired.
 - The line editor could garble text when the cursor jumped left (Home, word delete) further than the free space left in its buffer: the shift used `std.mem.copyForwards` on overlapping memory with the destination ahead of the source, which that function does not support. It now uses `@memmove`.
 
