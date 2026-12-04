@@ -20,6 +20,19 @@ const ngram_mod = @import("ngram.zig");
 
 pub const max_draft_tokens: usize = 32;
 const log_softmax_eps: f32 = 1e-10;
+/// Rounds in the adaptive-K sliding window; `optimalK` trusts `current_k` once
+/// a full window has been recorded.
+const adaptive_window: usize = 8;
+/// Window acceptance rate below which adaptive K shrinks `current_k` by one.
+const adaptive_shrink_rate: f32 = 0.30;
+/// Window acceptance rate above which adaptive K grows `current_k` by one.
+const adaptive_grow_rate: f32 = 0.80;
+/// Rounds a draft position needs before `dsparkTrimDraft` trusts its history.
+const dspark_min_samples: u32 = 5;
+/// Per-position acceptance `dsparkTrimDraft` assumes before it has history.
+const dspark_prior: f32 = 0.75;
+/// Prefix survival below which `dsparkTrimDraft` stops (single-request threshold).
+const dspark_min_survival: f32 = 0.15;
 
 /// Pre-allocated state for speculative decoding.
 pub const SpecState = struct {
@@ -46,15 +59,15 @@ pub const SpecState = struct {
     adaptive_k_enabled: bool = false,
     /// Adaptive V2: current per-request k (starts at configured k, adjusts within request).
     current_k: u32 = 5,
-    /// Sliding window (last 8 rounds) for per-request acceptance rate tracking.
-    recent_accepted: [8]u32 = @splat(0),
-    recent_drafted: [8]u32 = @splat(0),
+    /// Sliding window (last `adaptive_window` rounds) for per-request acceptance rate tracking.
+    recent_accepted: [adaptive_window]u32 = @splat(0),
+    recent_drafted: [adaptive_window]u32 = @splat(0),
 
     /// FR-Spec token mask: if non-null, a boolean array of vocab_size where mask[id]=true
     /// means the token is in the high-frequency set. Draft logits for mask[id]=false tokens
     /// are set to -inf before argmax, restricting proposals to frequent tokens only.
     /// Improves acceptance rate by biasing draft toward tokens the target model prefers.
-    /// Built from --spec-token-map <file> (one token ID per line) via buildTokenMask().
+    /// Built from --spec-token-map <file> (one token ID per line) via loadTokenMask().
     /// Caller-owned, must be freed separately (not freed by deinit).
     token_mask: ?[]bool = null,
 
@@ -78,7 +91,7 @@ pub const SpecState = struct {
     /// A success is owned whatever `k` is: the buffers are allocated from
     /// `vocab_size` alone, so `k == 0` still returns memory the caller must
     /// release. Track success with a flag, not with `state.k > 0`.
-    pub fn init(allocator: std.mem.Allocator, k: u32, vocab_size: u32) !SpecState {
+    pub fn init(allocator: std.mem.Allocator, k: u32, vocab_size: u32) std.mem.Allocator.Error!SpecState {
         const n_log_probs = std.math.mul(usize, max_draft_tokens, vocab_size) catch return error.OutOfMemory;
         const draft_log_probs = try allocator.alloc(f32, n_log_probs);
         errdefer allocator.free(draft_log_probs);
@@ -96,7 +109,7 @@ pub const SpecState = struct {
     /// No-op on attention-only models. Call once per state, before the first
     /// round; without it `beginRound` and the rewinds are inert and a hybrid
     /// model silently decodes from a drifted state.
-    pub fn reserveSsmRewind(self: *SpecState, allocator: std.mem.Allocator, model: *const Model) !void {
+    pub fn reserveSsmRewind(self: *SpecState, allocator: std.mem.Allocator, model: *const Model) std.mem.Allocator.Error!void {
         const bytes = model.ssmStateBytes();
         if (bytes == 0 or self.ssm_snapshot.len == bytes) return;
         if (self.ssm_snapshot.len > 0) allocator.free(self.ssm_snapshot);
@@ -150,27 +163,26 @@ pub const SpecState = struct {
             }
         }
 
-        // Adaptive V2: per-request sliding window (last 8 rounds).
+        // Adaptive V2: per-request sliding window (last `adaptive_window` rounds).
         // Shift window left, append new sample. When recent acceptance drops below
-        // 30% of k, reduce current_k by 1 (floor at 1). When acceptance is > 80%,
-        // increase current_k by 1 (ceiling at configured k).
+        // `adaptive_shrink_rate`, reduce current_k by 1 (floor at 1). Above
+        // `adaptive_grow_rate`, increase it by 1 (ceiling at configured k).
         if (self.adaptive_k_enabled) {
-            @memmove(self.recent_accepted[0..7], self.recent_accepted[1..8]);
-            @memmove(self.recent_drafted[0..7], self.recent_drafted[1..8]);
-            self.recent_accepted[7] = accepted;
-            self.recent_drafted[7] = self.n_draft;
-            if (self.total_rounds >= 8) {
+            const last = adaptive_window - 1;
+            @memmove(self.recent_accepted[0..last], self.recent_accepted[1..]);
+            @memmove(self.recent_drafted[0..last], self.recent_drafted[1..]);
+            self.recent_accepted[last] = accepted;
+            self.recent_drafted[last] = self.n_draft;
+            if (self.total_rounds >= adaptive_window) {
                 var w_accepted: u32 = 0;
                 var w_drafted: u32 = 0;
                 for (self.recent_accepted) |a| w_accepted += a;
                 for (self.recent_drafted) |d| w_drafted += d;
                 if (w_drafted > 0) {
                     const rate = @as(f32, @floatFromInt(w_accepted)) / @as(f32, @floatFromInt(w_drafted));
-                    const threshold_low: f32 = 0.30;
-                    const threshold_high: f32 = 0.80;
-                    if (rate < threshold_low and self.current_k > 1) {
+                    if (rate < adaptive_shrink_rate and self.current_k > 1) {
                         self.current_k -= 1;
-                    } else if (rate > threshold_high and self.current_k < self.k) {
+                    } else if (rate > adaptive_grow_rate and self.current_k < self.k) {
                         self.current_k += 1;
                     }
                 }
@@ -181,7 +193,7 @@ pub const SpecState = struct {
     /// Draft length for the next round: the sliding-window `current_k` once
     /// adaptive K has a full window of rounds, else the configured k.
     pub fn optimalK(self: *const SpecState) u32 {
-        if (self.adaptive_k_enabled and self.total_rounds >= self.recent_accepted.len) return self.current_k;
+        if (self.adaptive_k_enabled and self.total_rounds >= adaptive_window) return self.current_k;
         return self.k;
     }
 };
@@ -209,17 +221,16 @@ pub fn dsparkTrimDraft(state: *SpecState) void {
     if (n <= 1) return;
 
     // c[k]: acceptance at depth k given every earlier depth was accepted,
-    // from long-run history. Fall back to uniform 0.75 if insufficient history.
+    // from long-run history, or `dspark_prior` until there is enough of it.
     var survival: f32 = 1.0;
     for (0..n) |k| {
         const total = state.pos_total_counts[k];
-        const c: f32 = if (total >= 5)
+        const c: f32 = if (total >= dspark_min_samples)
             @as(f32, @floatFromInt(state.pos_accept_counts[k])) / @as(f32, @floatFromInt(total))
         else
-            0.75; // prior until we have data
+            dspark_prior;
         survival *= c;
-        // Stop if expected marginal gain < 0.15 (single-request threshold).
-        if (survival < 0.15) {
+        if (survival < dspark_min_survival) {
             state.n_draft = @intCast(k + 1);
             return;
         }
@@ -302,13 +313,13 @@ pub fn dflash2HybridNgram(
     pool: ?*ngram_mod.SharedNgramPool,
     k_budget: u32,
 ) void {
-    const budget = @min(@as(usize, @intCast(k_budget)), max_draft_tokens);
+    const budget = @min(k_budget, max_draft_tokens);
     if (budget == 0 or state.n_draft >= budget) return;
     var prop: [max_draft_tokens]u32 = undefined;
     var np = ngram_state.propose(budget, &prop);
     if (np == 0) {
         if (pool) |p| {
-            const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+            const tail_start = ngram_state.len -| ngram_mod.max_ngram;
             np = p.propose(ngram_state.history[tail_start..ngram_state.len], budget, &prop);
         }
     }
@@ -504,46 +515,39 @@ fn applyFrSpecMask(dst: []f32, token_mask: []const bool) void {
     for (dst[n..]) |*v| v.* = -std.math.inf(f32);
 }
 
-/// Build a boolean token mask from a whitespace/newline-separated list of token IDs.
-/// Returns an allocated []bool of size vocab_size (caller owns and must free).
-pub fn buildTokenMask(allocator: std.mem.Allocator, token_map_path: []const u8, vocab_size: u32) ![]bool {
-    const posix = std.posix;
+/// Largest `--spec-token-map` file `loadTokenMask` reads.
+const max_token_map_bytes: usize = 16 * 1024 * 1024;
+
+/// Errors from `loadTokenMask`.
+pub const TokenMapError = std.Io.Dir.ReadFileAllocError || error{InvalidTokenMap};
+
+/// Build a boolean token mask from a list of token IDs separated by
+/// whitespace or commas. Returns an allocated []bool of `vocab_size` entries
+/// (caller frees with `allocator`). An entry that is not a decimal u32, or
+/// is not below `vocab_size`, fails the whole load with `InvalidTokenMap`.
+pub fn loadTokenMask(io: std.Io, allocator: std.mem.Allocator, token_map_path: []const u8, vocab_size: u32) TokenMapError![]bool {
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, token_map_path, allocator, .limited(max_token_map_bytes));
+    defer allocator.free(content);
     const mask = try allocator.alloc(bool, vocab_size);
     errdefer allocator.free(mask);
     @memset(mask, false);
 
-    // Read file in 64KB chunks (no fstat, avoids platform ABI differences).
-    const fd = try posix.openat(posix.AT.FDCWD, token_map_path, .{}, 0);
-    defer _ = std.posix.system.close(fd);
-    var content_list = std.ArrayList(u8).empty;
-    defer content_list.deinit(allocator);
-    var read_buf: [65536]u8 = undefined;
-    var off: usize = 0;
-    const max_file_size: usize = 16 * 1024 * 1024;
-    while (true) {
-        if (off >= max_file_size) return error.FileTooLarge;
-        const remaining = max_file_size - off;
-        const to_read: usize = @min(read_buf.len, remaining);
-        const result = std.posix.system.pread(fd, read_buf[0..to_read].ptr, to_read, @intCast(off));
-        const n: isize = @bitCast(result);
-        if (n < 0) return error.ReadError; // I/O error, not EOF (matches preadAll in kvcache/tiered.zig)
-        if (n == 0) break; // true EOF
-        try content_list.appendSlice(allocator, read_buf[0..@intCast(n)]);
-        off = std.math.add(usize, off, @intCast(n)) catch return error.FileTooLarge;
-    }
-    const content = content_list.items;
-
-    var it = std.mem.tokenizeAny(u8, content[0..off], " \t\r\n,");
+    var it = std.mem.tokenizeAny(u8, content, " \t\r\n,");
     var count: usize = 0;
     while (it.next()) |tok| {
-        const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t\r\n"), 10) catch continue;
-        if (id < vocab_size) {
-            mask[id] = true;
-            count += 1;
-        }
+        const id = std.fmt.parseInt(u32, tok, 10) catch return error.InvalidTokenMap;
+        if (id >= vocab_size) return error.InvalidTokenMap;
+        mask[id] = true;
+        count += 1;
     }
     std.log.info("FR-Spec: loaded {d} tokens from {s} (vocab={d})", .{ count, token_map_path, vocab_size });
     return mask;
+}
+
+/// `loadTokenMask` on the process-wide single-threaded Io. Transitional:
+/// delete once main.zig passes its own `Io` to `loadTokenMask`.
+pub fn buildTokenMask(allocator: std.mem.Allocator, token_map_path: []const u8, vocab_size: u32) TokenMapError![]bool {
+    return loadTokenMask(std.Io.Threaded.global_single_threaded.io(), allocator, token_map_path, vocab_size);
 }
 
 /// Generate draft tokens, saving per-depth log-prob distributions for rejection sampling.
@@ -570,6 +574,7 @@ pub const Penalties = struct {
     dry_multiplier: f32 = 0.0,
     dry_length: u32 = 0,
 
+    /// True when a repeat or DRY penalty is configured and there is history to apply it to.
     pub fn active(self: Penalties) bool {
         return (self.repeat_penalty != 1.0 or self.dry_multiplier > 0) and self.history.len > 0;
     }
@@ -780,7 +785,7 @@ pub fn verifyDDTree(
             for (0..tree.n_nodes) |j| {
                 if (ddtree.CompiledTree.isAncestor(tree.ancestor_masks[i], j)) {
                     const shifted = j + 1;
-                    aug_masks[i + 1][shifted / 64] |= @as(u64, 1) << @intCast(@as(u6, @truncate(shifted)));
+                    aug_masks[i + 1][shifted / 64] |= @as(u64, 1) << @as(u6, @truncate(shifted));
                 }
             }
         }
@@ -1765,6 +1770,32 @@ test "applyFrSpecMask masks excess logits beyond mask length" {
     // Beyond mask length: also -inf
     try std.testing.expect(logits[3] == -std.math.inf(f32));
     try std.testing.expect(logits[4] == -std.math.inf(f32));
+}
+
+test "loadTokenMask rejects malformed and out-of-range ids" {
+    const io = std.testing.io;
+    const cases = [_]struct { body: []const u8, ok: bool }{
+        .{ .body = "1 3,\n2\r\n", .ok = true },
+        .{ .body = "1 x3 2\n", .ok = false },
+        .{ .body = "1 4\n", .ok = false },
+    };
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "test_token_map_{d}.txt", .{std.c.getpid()});
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    for (cases) |c| {
+        {
+            var f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+            defer f.close(io);
+            try f.writePositionalAll(io, c.body, 0);
+        }
+        if (c.ok) {
+            const mask = try loadTokenMask(io, std.testing.allocator, path, 4);
+            defer std.testing.allocator.free(mask);
+            try std.testing.expectEqualSlices(bool, &.{ false, true, true, true }, mask);
+        } else {
+            try std.testing.expectError(error.InvalidTokenMap, loadTokenMask(io, std.testing.allocator, path, 4));
+        }
+    }
 }
 
 test "adaptive K V2 sliding window adjusts current_k" {
