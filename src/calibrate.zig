@@ -32,6 +32,8 @@ const default_calibration_tokens: u32 = 1000;
 const fallback_output_filename: []const u8 = "calibration.cal";
 const cal_magic: [4]u8 = .{ 'A', 'C', 'A', 'L' };
 const cal_version: u32 = 1;
+/// f32 arrays after the header: q_center_norm, q_center_phase, q_expected_norm, concentration.
+const cal_array_count: u64 = 4;
 const calibration_seed: u64 = 0xCAFE_BABE_DEAD_BEEF;
 const Io = std.Io;
 
@@ -590,6 +592,13 @@ pub fn readCalFile(allocator: Allocator, io: Io, path: []const u8) ![]kv_evict.T
     // Read data arrays (header is 28 bytes: magic(4) + version(4) + fields(20))
     const data_offset: u64 = 28;
     const array_bytes = std.math.mul(usize, band_count, @sizeOf(f32)) catch return error.InvalidFormat;
+    // The four arrays follow the header exactly. Check the size before
+    // allocating band_count floats on the strength of untrusted header fields.
+    const expected_size = std.math.add(u64, data_offset, std.math.mul(u64, array_bytes, cal_array_count) catch
+        return error.InvalidFormat) catch return error.InvalidFormat;
+    const file_size = (try file.stat(io)).size;
+    if (file_size < expected_size) return error.TruncatedFile;
+    if (file_size > expected_size) return error.InvalidFormat;
 
     var q_center_norm = try allocator.alloc(f32, band_count);
     errdefer allocator.free(q_center_norm);
@@ -1031,4 +1040,25 @@ test "readCalFile rejects header with overflow-inducing dimensions" {
 
     // readCalFile should catch the multiplication overflow and return InvalidFormat
     try std.testing.expectError(error.InvalidFormat, readCalFile(allocator, std.testing.io, tmp_path));
+}
+
+test "readCalFile checks the file size before allocating the arrays" {
+    // A 28-byte file whose header claims 4M bands must fail on size, not
+    // after allocating 64 MiB on the strength of untrusted header fields.
+    var buf: [28]u8 = undefined;
+    @memcpy(buf[0..4], &cal_magic);
+    std.mem.writeInt(u32, buf[4..8], cal_version, .little);
+    std.mem.writeInt(u32, buf[8..12], 1024, .little); // n_layers
+    std.mem.writeInt(u32, buf[12..16], 64, .little); // n_q_heads
+    std.mem.writeInt(u32, buf[16..20], 128, .little); // head_dim
+    std.mem.writeInt(u32, buf[20..24], 64, .little); // n_bands
+    std.mem.writeInt(u32, buf[24..28], @bitCast(@as(f32, 10000.0)), .little); // rope_theta
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "test_cal_size_{d}.cal", .{std.c.getpid()});
+    const file = try Io.Dir.cwd().createFile(std.testing.io, path, .{});
+    defer Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+    try file.writePositionalAll(std.testing.io, &buf, 0);
+    file.close(std.testing.io);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.TruncatedFile, readCalFile(failing.allocator(), std.testing.io, path));
 }
