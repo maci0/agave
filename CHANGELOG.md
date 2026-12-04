@@ -1,7 +1,7 @@
 # Changelog
 
 All notable user-facing changes to Agave are recorded here.
-Product version is **0.15.0** (`agave --version`, `/health`, `system_fingerprint`).
+Product version is **0.16.0** (`agave --version`, `/health`, `system_fingerprint`).
 While on **0.x**, SemVer allows breaking changes without a major bump; such changes
 must still appear under **Changed** or **Breaking** below. See
 [Versioning & Releases](docs/CONTRIBUTING.md#versioning--releases).
@@ -11,7 +11,10 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-04
+
 ### Changed
+- The Docker image uses the 2026-11-23 Debian Bookworm snapshot.
 - **Zig 0.17.1 is now required.** `.zigversion`, `build.zig.zon` `.minimum_zig_version` and the Dockerfile checksums move from 0.17.0; `zig build` refuses any other compiler. Committed PTX is byte-identical under 0.17.1. The source no longer uses std aliases that 0.17 deprecates and 0.18 removes (`std.fmt.bufPrint`, `std.fmt.allocPrint`, `std.mem.indexOf*`, `std.mem.copyForwards`, `std.fs.max_path_bytes`, `std.fs.path`, `@import("builtin").os`, `std.debug.runtime_safety`, `std.unicode.utf8Decode`, `std.heap.DebugAllocator`), and host-side ceil divisions use `@divCeil`.
 - `zig build` no longer reruns build.zig on every invocation: `python3` and `ld.lld` are found by `findProgramLazy` at make time instead of `findProgram`, which poisoned the configure cache. A missing interpreter now fails only the step that needs it, with "program not found" and the paths searched.
 - Streaming requests with `grammar`, `json_schema` or `response_format` json on `/v1/messages`, `/v1/responses` and `/v1/chat/completions` are now constrained. They were sent to a path that ignored the constraint. The constrained text arrives in one piece after generation finishes, not token by token. `/v1/completions` with `stream: true` and `json_object` returns 400 `unsupported_value`.
@@ -1998,7 +2001,8 @@ Hardware-verified on dual NVIDIA GB10 over ConnectX RoCE RDMA:
 - 11 fuzz tests for parsers (JSON, GBNF, JSON schema) and samplers
 - Test compile fixes for device_id parameter + MockModel
 
-[unreleased]: https://github.com/maci0/agave/compare/v0.15.0...HEAD
+[unreleased]: https://github.com/maci0/agave/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/maci0/agave/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/maci0/agave/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/maci0/agave/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/maci0/agave/compare/v0.12.0...v0.13.0
