@@ -1435,87 +1435,33 @@ test "fuzz: all llama4 pub functions" {
 // A two-layer dense Llama 4 with f32 weights, small enough for the CPU
 // backend, run long enough to cross the 256-position KV block boundary.
 
-const test_embd: usize = 8;
-const test_n_head: usize = 2;
-const test_n_head_kv: usize = 1;
-const test_head_dim: usize = 4;
-const test_n_ff: usize = 8;
-const test_vocab: usize = 16;
-const test_n_layers: usize = 2;
+const Synth = model_mod.SyntheticDense;
 const test_ctx: u32 = 1024;
-const test_tensors_per_layer: usize = 9;
-const test_n_tensors: usize = 3 + test_tensors_per_layer * test_n_layers;
-
-const TestTensorSpec = struct { name: []const u8, rows: usize, cols: usize, is_norm: bool = false };
-
-const test_specs: [test_n_tensors]TestTensorSpec = blk: {
-    var s: [test_n_tensors]TestTensorSpec = undefined;
-    s[0] = .{ .name = "token_embd.weight", .rows = test_vocab, .cols = test_embd };
-    s[1] = .{ .name = "output_norm.weight", .rows = 1, .cols = test_embd, .is_norm = true };
-    s[2] = .{ .name = "output.weight", .rows = test_vocab, .cols = test_embd };
-    for (0..test_n_layers) |li| {
-        const b = 3 + li * test_tensors_per_layer;
-        const p = std.fmt.comptimePrint("blk.{d}.", .{li});
-        s[b + 0] = .{ .name = p ++ "attn_norm.weight", .rows = 1, .cols = test_embd, .is_norm = true };
-        s[b + 1] = .{ .name = p ++ "attn_q.weight", .rows = test_n_head * test_head_dim, .cols = test_embd };
-        s[b + 2] = .{ .name = p ++ "attn_k.weight", .rows = test_n_head_kv * test_head_dim, .cols = test_embd };
-        s[b + 3] = .{ .name = p ++ "attn_v.weight", .rows = test_n_head_kv * test_head_dim, .cols = test_embd };
-        s[b + 4] = .{ .name = p ++ "attn_output.weight", .rows = test_embd, .cols = test_n_head * test_head_dim };
-        s[b + 5] = .{ .name = p ++ "ffn_norm.weight", .rows = 1, .cols = test_embd, .is_norm = true };
-        s[b + 6] = .{ .name = p ++ "ffn_gate.weight", .rows = test_n_ff, .cols = test_embd };
-        s[b + 7] = .{ .name = p ++ "ffn_up.weight", .rows = test_n_ff, .cols = test_embd };
-        s[b + 8] = .{ .name = p ++ "ffn_down.weight", .rows = test_embd, .cols = test_n_ff };
-    }
-    break :blk s;
-};
-
-const test_weight_count: usize = blk: {
-    var n: usize = 0;
-    for (test_specs) |spec| n += spec.rows * spec.cols;
-    break :blk n;
-};
+const testTokens = Synth.tokens;
+const expectLogitsClose = Synth.expectLogitsClose;
 
 /// Synthetic model plus everything it points into. Pinned: initialize in place.
 const TestLlama4 = struct {
-    weights: [test_weight_count]f32,
-    tensors: [test_n_tensors]model_mod.MockFormat.NamedTensor,
-    vocab: [test_vocab][]const u8,
+    synth: Synth,
     meta_u32: [9]model_mod.MockFormat.MetaU32,
-    mock: model_mod.MockFormat,
     cpu_be: backend_mod.CpuBackend,
     m: Llama4Model,
 
     fn init(self: *TestLlama4, attn_chunk: u32, nope_interval: u32) !void {
-        var prng = std.Random.DefaultPrng.init(0x11a4);
-        const rand = prng.random();
-        var off: usize = 0;
-        for (test_specs, 0..) |spec, i| {
-            const w = self.weights[off..][0 .. spec.rows * spec.cols];
-            for (w) |*x| x.* = if (spec.is_norm) 1.0 else (rand.float(f32) - 0.5) * 0.5;
-            self.tensors[i] = .{ .name = spec.name, .info = .{
-                .name = spec.name,
-                .n_dims = 2,
-                .dims = .{ spec.cols, spec.rows, 0, 0 },
-                .dtype = .f32,
-                .data_ptr = @ptrCast(w.ptr),
-            } };
-            off += w.len;
-        }
-        for (&self.vocab) |*v| v.* = "t";
         self.meta_u32 = .{
-            .{ .key = "llama4.block_count", .value = test_n_layers },
-            .{ .key = "llama4.embedding_length", .value = test_embd },
-            .{ .key = "llama4.attention.head_count", .value = test_n_head },
-            .{ .key = "llama4.attention.head_count_kv", .value = test_n_head_kv },
-            .{ .key = "llama4.attention.key_length", .value = test_head_dim },
-            .{ .key = "llama4.feed_forward_length", .value = test_n_ff },
+            .{ .key = "llama4.block_count", .value = Synth.n_layers },
+            .{ .key = "llama4.embedding_length", .value = Synth.embd },
+            .{ .key = "llama4.attention.head_count", .value = Synth.n_head },
+            .{ .key = "llama4.attention.head_count_kv", .value = Synth.n_head_kv },
+            .{ .key = "llama4.attention.key_length", .value = Synth.head_dim },
+            .{ .key = "llama4.feed_forward_length", .value = Synth.n_ff },
             .{ .key = "llama4.context_length", .value = test_ctx },
             .{ .key = "llama4.attention.sliding_window", .value = attn_chunk },
             .{ .key = "llama4.attention.sliding_window_pattern", .value = nope_interval },
         };
-        self.mock = .{ .tensors = &self.tensors, .meta_u32 = &self.meta_u32, .vocab = &self.vocab };
+        self.synth.init(&self.meta_u32);
         self.cpu_be = .{};
-        self.m = try Llama4Model.init(std.testing.allocator, self.mock.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
+        self.m = try Llama4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
         self.m.block_allocator.setCachePtr(&self.m.paged_cache);
     }
 
@@ -1523,17 +1469,6 @@ const TestLlama4 = struct {
         self.m.deinit();
     }
 };
-
-fn testTokens(comptime n: usize) [n]u32 {
-    var out: [n]u32 = undefined;
-    for (&out, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % test_vocab);
-    return out;
-}
-
-fn expectLogitsClose(a: []const f32, b: []const f32) !void {
-    try std.testing.expectEqual(a.len, b.len);
-    for (a, b) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-3);
-}
 
 test "Llama4 prefill across KV blocks matches sequential forward" {
     const toks = testTokens(300);

@@ -1557,6 +1557,98 @@ pub const MockFormat = struct {
     }
 };
 
+/// Seeded f32 weights for a tiny dense transformer under GGUF tensor names,
+/// served through `MockFormat`. Model tests build a real model on the CPU
+/// backend from it. The caller supplies the architecture metadata, which
+/// must outlive the format. Pinned: initialize in place.
+pub const SyntheticDense = struct {
+    pub const embd: usize = 8;
+    pub const n_head: usize = 2;
+    pub const n_head_kv: usize = 1;
+    pub const head_dim: usize = 4;
+    pub const n_ff: usize = 8;
+    pub const vocab_size: usize = 16;
+    pub const n_layers: usize = 2;
+    const tensors_per_layer: usize = 9;
+    const n_tensors: usize = 3 + tensors_per_layer * n_layers;
+    const weight_seed: u64 = 0x11a4;
+    /// Half-width of the uniform weight range, small enough to keep
+    /// activations bounded across layers.
+    const weight_scale: f32 = 0.25;
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, is_norm: bool = false };
+
+    const specs: [n_tensors]Spec = blk: {
+        var s: [n_tensors]Spec = undefined;
+        s[0] = .{ .name = "token_embd.weight", .rows = vocab_size, .cols = embd };
+        s[1] = .{ .name = "output_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[2] = .{ .name = "output.weight", .rows = vocab_size, .cols = embd };
+        for (0..n_layers) |li| {
+            const b = 3 + li * tensors_per_layer;
+            const p = std.fmt.comptimePrint("blk.{d}.", .{li});
+            s[b + 0] = .{ .name = p ++ "attn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 1] = .{ .name = p ++ "attn_q.weight", .rows = n_head * head_dim, .cols = embd };
+            s[b + 2] = .{ .name = p ++ "attn_k.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 3] = .{ .name = p ++ "attn_v.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 4] = .{ .name = p ++ "attn_output.weight", .rows = embd, .cols = n_head * head_dim };
+            s[b + 5] = .{ .name = p ++ "ffn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 6] = .{ .name = p ++ "ffn_gate.weight", .rows = n_ff, .cols = embd };
+            s[b + 7] = .{ .name = p ++ "ffn_up.weight", .rows = n_ff, .cols = embd };
+            s[b + 8] = .{ .name = p ++ "ffn_down.weight", .rows = embd, .cols = n_ff };
+        }
+        break :blk s;
+    };
+
+    const weight_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |spec| n += spec.rows * spec.cols;
+        break :blk n;
+    };
+
+    weights: [weight_count]f32,
+    tensors: [n_tensors]MockFormat.NamedTensor,
+    vocab: [vocab_size][]const u8,
+    mock: MockFormat,
+
+    pub fn init(self: *SyntheticDense, meta_u32: []const MockFormat.MetaU32) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off: usize = 0;
+        for (specs, 0..) |spec, i| {
+            const w = self.weights[off..][0 .. spec.rows * spec.cols];
+            for (w) |*x| x.* = if (spec.is_norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+            self.tensors[i] = .{ .name = spec.name, .info = .{
+                .name = spec.name,
+                .n_dims = 2,
+                .dims = .{ spec.cols, spec.rows, 0, 0 },
+                .dtype = .f32,
+                .data_ptr = @ptrCast(w.ptr),
+            } };
+            off += w.len;
+        }
+        for (&self.vocab) |*v| v.* = "t";
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = meta_u32, .vocab = &self.vocab };
+    }
+
+    pub fn format(self: *SyntheticDense) format_mod.Format {
+        return self.mock.format();
+    }
+
+    /// Deterministic token ids below `vocab_size`.
+    pub fn tokens(comptime n: usize) [n]u32 {
+        var out: [n]u32 = undefined;
+        for (&out, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % vocab_size);
+        return out;
+    }
+
+    /// Element-wise logits comparison at the tolerance float reordering
+    /// between batched and sequential paths needs.
+    pub fn expectLogitsClose(expected: []const f32, actual: []const f32) !void {
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-3);
+    }
+};
+
 // ── MockModel for vtable dispatch tests ─────────────────────────
 
 /// Minimal mock model that satisfies the Model.from() comptime requirements.
