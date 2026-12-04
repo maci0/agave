@@ -244,6 +244,10 @@ pub fn runGoldenTest(
     };
     defer parsed.deinit();
 
+    if (parsed.value != .object) {
+        std.debug.print("FAIL: Agave output is JSON but not an object:\n{s}\n", .{stdout});
+        return error.TestFailed;
+    }
     const output_val = parsed.value.object.get("output") orelse {
         std.debug.print("FAIL: JSON missing 'output' field\n", .{});
         return error.TestFailed;
