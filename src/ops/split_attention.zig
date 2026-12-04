@@ -216,8 +216,8 @@ const CpuSdpaJob = struct {
                 job.scale,
                 job.kv_type_k,
                 job.kv_type_v,
-                job.head_max,
-                job.head_sum,
+                &job.head_max[h],
+                &job.head_sum[h],
             );
         }
     }
@@ -324,7 +324,7 @@ pub fn splitAttention(
                     p.parallelFor(nh, 1, @ptrCast(&ctx), CpuSdpaJob.work);
                 } else {
                     for (0..nh) |h| {
-                        sdpa_cpu.sdpaQuantHeadWithStats(q, kv_keys.ptr, kv_values.ptr, cpu_out, h, nh, nkv, hd, split, scale, kv_type_k, kv_type_v, &max_cpu, &sum_cpu);
+                        sdpa_cpu.sdpaQuantHeadWithStats(q, kv_keys.ptr, kv_values.ptr, cpu_out, h, nh, nkv, hd, split, scale, kv_type_k, kv_type_v, &max_cpu[h], &sum_cpu[h]);
                     }
                 }
 

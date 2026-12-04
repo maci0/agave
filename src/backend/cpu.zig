@@ -1245,7 +1245,7 @@ pub const CpuBackend = struct {
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const SdpaQuantWithStatsCtx = @ptrCast(@alignCast(ctx_ptr));
             for (start..end) |h| {
-                sdpa_kernel.sdpaQuantHeadWithStats(ctx.q, ctx.keys, ctx.values, ctx.output, h, ctx.nh, ctx.nkv, ctx.hd, ctx.sl, ctx.scale, ctx.kv_type_k, ctx.kv_type_v, ctx.head_max, ctx.head_sum);
+                sdpa_kernel.sdpaQuantHeadWithStats(ctx.q, ctx.keys, ctx.values, ctx.output, h, ctx.nh, ctx.nkv, ctx.hd, ctx.sl, ctx.scale, ctx.kv_type_k, ctx.kv_type_v, &ctx.head_max[h], &ctx.head_sum[h]);
             }
         }
     };
