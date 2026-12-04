@@ -128,7 +128,10 @@ pub fn scheduleVerification(
 
     std.sort.pdq(Candidate, scratch[0..n_cands], {}, struct {
         fn descendingSurvival(_: void, a: Candidate, b: Candidate) bool {
-            return a.survival > b.survival;
+            // pdq is unstable; tied survivals (c[j] == 1.0) must keep
+            // position order or the prefix check below drops the later one.
+            if (a.survival != b.survival) return a.survival > b.survival;
+            return a.pos < b.pos;
         }
     }.descendingSurvival);
 
@@ -439,6 +442,19 @@ test "scheduleVerification drops low-confidence tokens under load" {
     try std.testing.expectEqual(@as(u32, 1), result.lengths[0]);
     try std.testing.expectEqual(@as(u32, 2), result.batch_size);
     try std.testing.expectApproxEqAbs(@as(f32, 1.9), result.expected_accepts, 1e-5);
+}
+
+test "scheduleVerification admits every position when survivals tie" {
+    // c = 1.0 makes a[j] == a[j+1]; an unstable sort can put j+1 first and
+    // the prefix check then drops it for good.
+    const sps_data = [_]f32{1.0};
+    const profile = SpsProfile{ .sps = &sps_data };
+    const ones: [max_block]f32 = @splat(1.0);
+    var blocks: [8]ConfidenceBlock = @splat(.{ .c = &ones });
+    var result = SchedulerResult{};
+    var scratch: [8 * max_block]Candidate = undefined;
+    scheduleVerification(&blocks, profile, &result, &scratch);
+    for (result.lengths[0..blocks.len]) |len| try std.testing.expectEqual(@as(u32, max_block), len);
 }
 
 test "SpsProfile synthetic compute bound decreases with batch" {

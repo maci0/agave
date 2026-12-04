@@ -293,8 +293,8 @@ pub fn draftDFlash2(
 ///
 /// Proposes an n-gram continuation from history (with shared-pool fallback)
 /// and splices it into the drafted block: positions where the n-gram agrees
-/// with the drafter confirm its picks, and any exact-match tail extends the
-/// block up to the budget. Pure disagreement leaves the drafter untouched,
+/// with the drafter confirm its picks, and a block the n-gram matches in full
+/// extends up to the budget. Any disagreement leaves the drafter untouched,
 /// learned proposals are never clobbered by a blind history guess.
 pub fn dflash2HybridNgram(
     state: *SpecState,
@@ -315,7 +315,8 @@ pub fn dflash2HybridNgram(
     if (np == 0) return;
     var agree: usize = 0;
     while (agree < state.n_draft and agree < np and state.draft_tokens[agree] == prop[agree]) agree += 1;
-    if (agree == 0) return;
+    // The n-gram tail continues its own prefix, so only a fully agreeing block extends.
+    if (agree == 0 or agree < state.n_draft) return;
     while (state.n_draft < np and state.n_draft < budget) {
         state.draft_tokens[state.n_draft] = prop[state.n_draft];
         state.n_draft += 1;
@@ -1676,6 +1677,13 @@ test "dflash2HybridNgram extends agreeing blocks, keeps disagreeing ones" {
     dflash2HybridNgram(&s, &ng, null, 8);
     try std.testing.expectEqual(@as(u32, 2), s.n_draft);
     try std.testing.expectEqual(@as(u32, 99), s.draft_tokens[0]);
+
+    // Partial agreement: the n-gram tail continues a prefix the drafter left.
+    s.draft_tokens[0] = 13;
+    s.draft_tokens[1] = 98;
+    s.n_draft = 2;
+    dflash2HybridNgram(&s, &ng, null, 8);
+    try std.testing.expectEqual(@as(u32, 2), s.n_draft);
 }
 
 test "dsparkTrimDraft with no history uses default prior" {
