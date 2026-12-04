@@ -73,8 +73,8 @@ const ShardRange = struct { base: usize = 0, size: usize = 0 };
 /// Shared memory for block reductions (8 warps × 4 bytes).
 const reduction_smem: u32 = 32;
 
-/// DeltaNet V-head scratch for gate/beta (Qwen3.8-27B uses 48).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 
 /// Shared memory for sdpa_tree: 8 warp-reduce + 16 scores + 1 broadcast = 100 bytes.
 const tree_sdpa_smem: u32 = 100;

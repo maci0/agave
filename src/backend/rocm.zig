@@ -66,8 +66,8 @@ const tree_sdpa_smem: u32 = 100;
 /// LDS bytes per workgroup on AMD GPUs; caps the SDPA score buffer.
 const max_lds_bytes: u32 = 65536;
 
-/// Upper bound on DeltaNet value heads (stack arrays for gate/beta).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 
 /// Bytes of one packed `LayerOffsets` record read by the megakernel (20 u64 fields).
 const mega_layer_offsets_bytes: usize = 160;

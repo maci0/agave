@@ -91,8 +91,8 @@ fn fillListedDevice(entry: *backend_mod.MetalDeviceListEntry, mtl_dev: objc.id) 
 const threadgroup_size: usize = 256;
 /// Softmax inputs smaller than this threshold run on CPU (GPU dispatch overhead dominates).
 const softmax_cpu_threshold: usize = 128;
-/// Upper bound on DeltaNet value heads (sizes the gate/beta scratch).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 /// rmsNorm inputs at or below this many elements run on the CPU (deliberate
 /// CPU route, see `MetalBackend.rmsNorm`).
 const rms_norm_cpu_max_elems: usize = 8192;

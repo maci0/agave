@@ -680,8 +680,8 @@ const sdpa_max_seq_len: usize = 4096;
 /// Maximum per-head dimension for the fused SDPA kernel.
 const sdpa_max_head_dim: usize = 256;
 
-/// Upper bound on DeltaNet value heads (stack arrays for gate/beta).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 
 /// Bias bound by causalConv1dSilu when the layer has none. Module-level so the
 /// address `getOrUpload` caches stays valid for the process lifetime.
