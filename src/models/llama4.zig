@@ -550,12 +550,21 @@ pub const Llama4Model = struct {
             }
         }
 
-        // SDPA: causal prefill attention through the KV block table, chunked
-        // on local layers.
-        self.be.sync();
+        // SDPA. A span inside the first paged block runs the backend's fused
+        // kernel (init requires the chunk window to be a multiple of the block
+        // size, so it cannot bind inside one block). Past it, or on a tiered
+        // cache, attention routes to the CPU through the block table: no
+        // backend has a paged prefill kernel.
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const mask: paged_prefill.Mask = if (!is_nope and self.attn_chunk_size > 0) .{ .chunked = self.attn_chunk_size } else .causal;
-        paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, 0, self.pf_positions[0]), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, attn_scale, mask);
+        const prev_len: usize = self.pf_positions[0];
+        if (self.tiered_cache == null and prev_len + n_tok <= model_mod.kvBlockSize(self)) {
+            const kv_view = self.getLayerKvView(li);
+            self.be.sdpaPrefill(self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, std.mem.sliceAsBytes(kv_view.keys), std.mem.sliceAsBytes(kv_view.values), self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, attn_scale, .f32, .f32);
+        } else {
+            self.be.sync();
+            const mask: paged_prefill.Mask = if (!is_nope and self.attn_chunk_size > 0) .{ .chunked = self.attn_chunk_size } else .causal;
+            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, 0, prev_len), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, attn_scale, mask);
+        }
 
         // Output projection (batched GEMM)
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;

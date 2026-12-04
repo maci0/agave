@@ -2209,10 +2209,19 @@ pub const Qwen35Model = struct {
             self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, self.rope_dim, self.rope_theta);
         }
 
-        // Causal attention through the KV block table.
-        self.be.sync();
+        // Causal attention. A span inside the first paged block runs the
+        // backend's fused kernel. Past it, or on a tiered cache, attention
+        // routes to the CPU through the block table: no backend has a paged
+        // prefill kernel.
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, self.pf_positions[0]), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
+        const prev_len: usize = self.pf_positions[0];
+        if (self.tiered_cache == null and prev_len + n_tok <= model_mod.kvBlockSize(self)) {
+            const kv_view = self.getLayerKvView(li);
+            self.be.sdpaPrefill(q_ptr, self.pf_k.ptr, self.pf_v.ptr, kv_view.keys, kv_view.values, self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, scale, .f32, .f32);
+        } else {
+            self.be.sync();
+            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, prev_len), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
+        }
 
         // Gate: attn_out *= act(gate), Qwen3.5 Q-projection gate (sigmoid or SiLU)
         if (self.has_gate) {
