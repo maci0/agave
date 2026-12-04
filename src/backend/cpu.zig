@@ -437,8 +437,7 @@ const softmax_width: comptime_int = 8; // SIMD width for softmax: 4, 8, or 16
 const parallel_min_rows: usize = 32;
 /// Row granularity for work-stealing (aligned to 4-row batch size).
 const parallel_grain: usize = 16;
-/// Maximum number of SSM v-heads for DeltaNet stack buffers.
-const max_deltanet_v_heads: usize = 128;
+const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
 /// Minimum v-heads to parallelize DeltaNet recurrence across the thread pool.
 const deltanet_parallel_min_heads: usize = 4;
 
@@ -1277,6 +1276,7 @@ pub const CpuBackend = struct {
         const num_v_heads: usize = p.num_v_heads;
         const num_k_heads: usize = p.num_k_heads;
         const head_k_dim: usize = p.head_k_dim;
+        if (num_v_heads > max_deltanet_v_heads) @panic("CPU deltaNet: num_v_heads exceeds max_deltanet_v_heads");
 
         // 1. Gate & beta computation
         var gate_vals: [max_deltanet_v_heads]f32 = undefined;
@@ -2284,4 +2284,75 @@ test "CpuBackend, gemvMulti over three ops matches three separate gemv calls" {
     try std.testing.expectEqualSlices(f32, &single0, &batched0);
     try std.testing.expectEqualSlices(f32, &single1, &batched1);
     try std.testing.expectEqualSlices(f32, &single2, &batched2);
+}
+
+test "CpuBackend, deltaNet honors kqv_order" {
+    // Two tokens through the full pipeline (gate, conv1d, L2 norm, recurrence).
+    // The same channels fed in K,Q,V order with kqv_order=true must give the
+    // Q,K,V result. Two tokens, because with a zero state the first output is
+    // symmetric in Q and K and cannot tell the orders apart.
+    const DeltaNetParams = backend_mod.DeltaNetParams;
+    const num_heads: u32 = 1;
+    const head_k: u32 = 8;
+    const head_v: u32 = 8;
+    const d_conv: u32 = 4;
+    const n_qk = num_heads * head_k;
+    const conv_ch = 2 * n_qk + num_heads * head_v;
+
+    const Run = struct {
+        fn run(kqv_order: bool, swap_qk: bool) [2][head_v]f32 {
+            const p = DeltaNetParams{
+                .conv_ch = conv_ch,
+                .d_conv = d_conv,
+                .d_inner = num_heads * head_v,
+                .num_k_heads = num_heads,
+                .head_k_dim = head_k,
+                .num_v_heads = num_heads,
+                .head_v_dim = head_v,
+                .q_scale = 1.0,
+                .rms_eps = 1e-6,
+                .kqv_order = kqv_order,
+            };
+            var be = CpuBackend{};
+            var conv_out: [conv_ch]f32 = undefined;
+            var z_buf: [num_heads * head_v]f32 = @splat(1.0);
+            var alpha_buf: [num_heads]f32 = @splat(0.0);
+            var beta_buf: [num_heads]f32 = @splat(0.0);
+            var conv_state: [conv_ch * (d_conv - 1)]f32 = @splat(0.0);
+            var ssm_state: [num_heads * head_v * head_k]f32 = @splat(0.0);
+            var ssm_a: [num_heads]f32 = @splat(-1.0);
+            var dt_bias: [num_heads]f32 = @splat(0.0);
+            var conv_w: [conv_ch * d_conv]f32 = @splat(0.25);
+            var ssm_norm_w: [head_v]f32 = @splat(1.0);
+            var outs: [2][head_v]f32 = undefined;
+            for (0..2) |t| {
+                var conv_in: [conv_ch]f32 = undefined;
+                for (0..n_qk) |i| {
+                    const fi: f32 = @floatFromInt(i + t * 3);
+                    const q = @sin(fi + 1.0);
+                    const k = @cos(2.0 * fi + 0.5);
+                    conv_in[i] = if (swap_qk) k else q;
+                    conv_in[n_qk + i] = if (swap_qk) q else k;
+                }
+                for (0..head_v) |i| conv_in[2 * n_qk + i] = @floatFromInt(@as(i32, @intCast(i + t)) - 3);
+                be.deltaNet(&conv_in, &conv_out, &z_buf, &alpha_buf, &beta_buf, &outs[t], &conv_state, &ssm_state, &ssm_a, &dt_bias, &conv_w, &ssm_norm_w, p);
+            }
+            return outs;
+        }
+    };
+
+    const qkv = Run.run(false, false);
+    const kqv = Run.run(true, true);
+    const misread = Run.run(true, false);
+    for (0..2) |t| {
+        for (0..head_v) |i| {
+            try std.testing.expect(std.math.isFinite(qkv[t][i]));
+            try std.testing.expectApproxEqAbs(qkv[t][i], kqv[t][i], 1e-5);
+        }
+    }
+    // Reading Q,K,V data as K,Q,V must change the second token's output, or
+    // the comparison above proves nothing.
+    var max_diff: f32 = 0;
+    for (0..head_v) |i| max_diff = @max(max_diff, @abs(qkv[1][i] - misread[1][i]));
+    try std.testing.expect(max_diff > 1e-3);
 }
