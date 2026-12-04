@@ -59,7 +59,7 @@ pub const BlockMask = struct {
 
 /// Build a block mask for the given pattern and sequence length.
 /// Pattern: global blocks + sliding window.
-pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_len: usize) !BlockMask {
+pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_len: usize) std.mem.Allocator.Error!BlockMask {
     const bs = @as(usize, pattern.block_size);
     const n_blocks: u32 = @intCast(@divCeil(seq_len, bs));
     const n_bits = @as(u64, n_blocks) * n_blocks;
@@ -269,8 +269,8 @@ test "sdpaHeadSparse matches dense for small seq" {
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
     const q: [(nh * hd)]f32 = @splat(1.0);
-    var keys: [(sl * nkv * hd)]f32 = @splat(0.5);
-    var values: [(sl * nkv * hd)]f32 = @splat(0.25);
+    const keys: [(sl * nkv * hd)]f32 = @splat(0.5);
+    const values: [(sl * nkv * hd)]f32 = @splat(0.25);
     var out_sparse: [(nh * hd)]f32 = @splat(0.0);
     var out_dense: [(nh * hd)]f32 = @splat(0.0);
 
@@ -302,9 +302,9 @@ test "sdpaHeadSparse skips masked blocks" {
     const sl: usize = 8; // exactly 1 block
     const scale: f32 = 0.5;
 
-    var q: [hd]f32 = @splat(1.0);
-    var keys: [(sl * nkv * hd)]f32 = @splat(0.1);
-    var values: [(sl * nkv * hd)]f32 = @splat(1.0);
+    const q: [hd]f32 = @splat(1.0);
+    const keys: [(sl * nkv * hd)]f32 = @splat(0.1);
+    const values: [(sl * nkv * hd)]f32 = @splat(1.0);
     var out: [hd]f32 = @splat(0.0);
 
     const allocator = std.testing.allocator;

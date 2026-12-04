@@ -55,46 +55,30 @@ fn conv1dImpl(
     std.debug.assert(d >= 2);
     std.debug.assert(conv_ch > 0);
     const hist = d - 1;
+    // Every index below is under conv_ch * d (weights) or hist * conv_ch
+    // (state), so one check here covers the plain arithmetic in the loops.
+    _ = std.math.mul(usize, conv_ch, d) catch @panic("conv1d size overflow");
     for (0..conv_ch) |ch| {
         var sum: f32 = if (conv_b) |b| b[ch] else 0.0;
-        if (D) |_| {
-            inline for (0..D.? - 1) |k| {
-                const s_idx = std.math.add(usize, std.math.mul(usize, k, conv_ch) catch @panic("conv_state idx overflow"), ch) catch @panic("conv_state idx overflow");
-                const w_idx = std.math.add(usize, std.math.mul(usize, ch, d) catch @panic("conv_w idx overflow"), k) catch @panic("conv_w idx overflow");
-                sum += conv_state[s_idx] * conv_w[w_idx];
-            }
+        const w_row = ch * d;
+        if (D) |dd| {
+            inline for (0..dd - 1) |k| sum += conv_state[k * conv_ch + ch] * conv_w[w_row + k];
         } else {
-            for (0..hist) |k| {
-                const s_idx = std.math.add(usize, std.math.mul(usize, k, conv_ch) catch @panic("conv_state idx overflow"), ch) catch @panic("conv_state idx overflow");
-                const w_idx = std.math.add(usize, std.math.mul(usize, ch, d) catch @panic("conv_w idx overflow"), k) catch @panic("conv_w idx overflow");
-                sum += conv_state[s_idx] * conv_w[w_idx];
-            }
+            for (0..hist) |k| sum += conv_state[k * conv_ch + ch] * conv_w[w_row + k];
         }
-        const w_tail = std.math.add(usize, std.math.mul(usize, ch, d) catch @panic("conv_w idx overflow"), hist) catch @panic("conv_w idx overflow");
-        sum += conv_in[ch] * conv_w[w_tail];
+        sum += conv_in[ch] * conv_w[w_row + hist];
         conv_out[ch] = silu(sum);
     }
-    if (D) |_| {
-        if (D.? - 1 > 1) {
-            inline for (0..D.? - 2) |p| {
-                const dst_off = std.math.mul(usize, p, conv_ch) catch @panic("conv_state shift overflow");
-                const src_off = std.math.mul(usize, p + 1, conv_ch) catch @panic("conv_state shift overflow");
-                @memcpy(conv_state[dst_off..][0..conv_ch], conv_state[src_off..][0..conv_ch]);
-            }
+    if (D) |dd| {
+        inline for (0..dd - 2) |p| {
+            @memcpy(conv_state[p * conv_ch ..][0..conv_ch], conv_state[(p + 1) * conv_ch ..][0..conv_ch]);
         }
     } else {
-        if (hist > 1) {
-            for (0..hist - 1) |p| {
-                const dst_off = std.math.mul(usize, p, conv_ch) catch @panic("conv_state shift overflow");
-                const src_off = std.math.mul(usize, p + 1, conv_ch) catch @panic("conv_state shift overflow");
-                @memcpy(conv_state[dst_off..][0..conv_ch], conv_state[src_off..][0..conv_ch]);
-            }
+        for (0..hist - 1) |p| {
+            @memcpy(conv_state[p * conv_ch ..][0..conv_ch], conv_state[(p + 1) * conv_ch ..][0..conv_ch]);
         }
     }
-    if (hist > 0) {
-        const tail_off = std.math.mul(usize, hist - 1, conv_ch) catch @panic("conv_state tail overflow");
-        @memcpy(conv_state[tail_off..][0..conv_ch], conv_in[0..conv_ch]);
-    }
+    @memcpy(conv_state[(hist - 1) * conv_ch ..][0..conv_ch], conv_in[0..conv_ch]);
 }
 
 /// Mamba-2 autoregressive recurrence for one SSM layer.
@@ -211,10 +195,9 @@ pub fn groupRmsNormSiluGate(
     const elem_per_group: usize = d_inner / n_groups;
     for (0..n_groups) |g| {
         const off = std.math.mul(usize, g, elem_per_group) catch @panic("group offset overflow");
-        const w_off = std.math.mul(usize, g, elem_per_group) catch @panic("group offset overflow");
         const y_g = y + off;
         const z_g = z + off;
-        const w_g = norm_w + w_off;
+        const w_g = norm_w + off;
 
         // 1. Apply SiLU gate in-place: y = y * silu(z), SIMD vectorized.
         // The sum of squares is accumulated from the gated value while it is
@@ -464,12 +447,8 @@ test "mamba2Recurrence exercises SIMD path" {
     var y = [_]f32{0};
     var state: [(head_dim * d_state)]f32 = @splat(0);
     const x = [_]f32{1.0};
-    var B: [d_state]f32 = undefined;
-    var C: [d_state]f32 = undefined;
-    for (0..d_state) |i| {
-        B[i] = 1.0;
-        C[i] = 1.0;
-    }
+    const B: [d_state]f32 = @splat(1.0);
+    const C: [d_state]f32 = @splat(1.0);
     const dt_raw = [_]f32{0.0};
     const dt_bias = [_]f32{0.0};
     const ssm_a = [_]f32{-1.0};

@@ -23,10 +23,41 @@ const sparse_v_threshold: f32 = 1e-6;
 /// expensive sync before the CPU can read the results. Since the entire
 /// windowed path (dot products, V accumulation) runs on CPU, softmax
 /// must also run on CPU to avoid GPU→CPU sync per head per layer.
-/// Uses the SIMD-optimized kernel (8-wide vectors) instead of scalar loops.
+/// Uses the SIMD-optimized kernel (`simd_width`-wide vectors) instead of scalar loops.
 fn cpuSoftmax(data: [*]f32, n: usize) void {
     if (n == 0) return;
-    softmax_kernel.softmaxSimd(8, data, n);
+    softmax_kernel.softmaxSimd(simd_width, data, n);
+}
+
+/// Sliding window over cached positions [start, start + len).
+pub const Window = struct { start: usize, len: usize };
+
+/// `scaledDotProductAttentionWindowed` with the old `score_offset` slot.
+/// No caller ever prepended sink logits, and the softmax normalized them in
+/// place so heads after the first saw head 0's probabilities, so the slot is
+/// gone: `score_offset` must be 0. Kept until the model call sites move to
+/// `scaledDotProductAttentionWindowed`.
+pub fn scaledDotProductAttention(
+    q: [*]const f32,
+    kv_keys: []u8,
+    kv_values: []u8,
+    k_buf: []const f32,
+    v_buf: []const f32,
+    attn_out: [*]f32,
+    scores: [*]f32,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    seq_len: usize,
+    scale: f32,
+    be: Backend,
+    window: ?Window,
+    score_offset: usize,
+    kv_type_k: KvQuantType,
+    kv_type_v: KvQuantType,
+) void {
+    std.debug.assert(score_offset == 0);
+    scaledDotProductAttentionWindowed(q, kv_keys, kv_values, k_buf, v_buf, attn_out, scores, nh, nkv, hd, seq_len, scale, be, window, kv_type_k, kv_type_v);
 }
 
 /// Append current K/V vectors to the per-layer KV cache, then compute
@@ -47,10 +78,9 @@ fn cpuSoftmax(data: [*]f32, n: usize) void {
 ///   - scale: Attention scale factor (typically 1/sqrt(hd), or pre-baked).
 ///   - be: Backend for SDPA dispatch (fast path) or softmax + sync (windowed fallback).
 ///   - window: If non-null, sliding window config: .start and .len.
-///   - score_offset: Starting index in scores buffer (for prepended sink logits).
 ///   - kv_type_k: KV cache quantization format for keys.
 ///   - kv_type_v: KV cache quantization format for values.
-pub fn scaledDotProductAttention(
+pub fn scaledDotProductAttentionWindowed(
     q: [*]const f32,
     kv_keys: []u8,
     kv_values: []u8,
@@ -64,8 +94,7 @@ pub fn scaledDotProductAttention(
     seq_len: usize,
     scale: f32,
     be: Backend,
-    window: ?struct { start: usize, len: usize },
-    score_offset: usize,
+    window: ?Window,
     kv_type_k: KvQuantType,
     kv_type_v: KvQuantType,
 ) void {
@@ -75,9 +104,9 @@ pub fn scaledDotProductAttention(
     const kvd = std.math.mul(usize, nkv, hd) catch @panic("kvd overflow");
     const qkv_dim = std.math.mul(usize, nh, hd) catch @panic("attn dim overflow");
 
-    // Fast path: no window, no score offset → delegate KV append + attention to backend.
+    // Fast path: no window → delegate KV append + attention to backend.
     // All backends handle KV append + attention in one call (GPU: fused kernel, CPU: inline).
-    if (window == null and score_offset == 0) {
+    if (window == null) {
         be.sdpa(q, kv_keys, kv_values, k_buf.ptr, v_buf.ptr, attn_out, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
         return;
     }
@@ -99,8 +128,8 @@ pub fn scaledDotProductAttention(
     if (window) |w| {
         const ends_at_current = w.len > 0 and
             (std.math.add(usize, w.start, w.len) catch 0) == seq_len + 1;
-        const start_elems = std.math.mul(usize, w.start, kvd) catch std.math.maxInt(usize);
-        if (score_offset == 0 and ends_at_current and
+        const start_elems = w.start *| kvd;
+        if (ends_at_current and
             kv_quant.kvSliceable(kv_type_k, start_elems) and
             kv_quant.kvSliceable(kv_type_v, start_elems))
         {
@@ -127,7 +156,7 @@ pub fn scaledDotProductAttention(
         }
     }
 
-    // Windowed / offset fallback, explicit KV append + CPU-side SDPA loop.
+    // Windowed fallback, explicit KV append + CPU-side SDPA loop.
     // Sync first to flush any pending GPU ops (no-op on CPU backend).
     be.sync();
 
@@ -169,14 +198,13 @@ pub fn scaledDotProductAttention(
                 }
                 var dot = @reduce(.Add, acc);
                 while (d < hd) : (d += 1) dot = @mulAdd(f32, q[q_base + d], f32_keys[k_base + d], dot);
-                scores[score_offset + wi] = dot * scale;
+                scores[wi] = dot * scale;
             }
 
-            const n_scores = std.math.add(usize, score_offset, win_len) catch @panic("score offset overflow");
-            cpuSoftmax(scores, n_scores);
+            cpuSoftmax(scores, win_len);
 
             for (0..win_len) |wi| {
-                const score = scores[score_offset + wi];
+                const score = scores[wi];
                 if (score < sparse_v_threshold) continue;
                 const t = win_start + wi;
                 const v_base = std.math.add(usize, std.math.mul(usize, t, kvd) catch @panic("v_base overflow"), kvh_hd) catch @panic("v_base overflow");
@@ -208,15 +236,14 @@ pub fn scaledDotProductAttention(
             const t = win_start + wi;
             const elem_off = t * kvd + kvh_hd;
             const k_off = kv_quant.kvByteOffset(kv_type_k, elem_off);
-            scores[score_offset + wi] = kv_quant.kvDot(q + q_base, kv_keys[k_off..].ptr, hd, kv_type_k) * scale;
+            scores[wi] = kv_quant.kvDot(q + q_base, kv_keys[k_off..].ptr, hd, kv_type_k) * scale;
         }
 
-        const n_scores = std.math.add(usize, score_offset, win_len) catch @panic("score offset overflow");
-        cpuSoftmax(scores, n_scores);
+        cpuSoftmax(scores, win_len);
 
         // V accumulation (value type) with sparse V skip
         for (0..win_len) |wi| {
-            const score = scores[score_offset + wi];
+            const score = scores[wi];
             if (score < sparse_v_threshold) continue;
             const t = win_start + wi;
             const elem_off = std.math.add(usize, std.math.mul(usize, t, kvd) catch @panic("elem_off overflow"), kvh_hd) catch @panic("elem_off overflow");
@@ -247,15 +274,15 @@ pub const TieredSdpaInfo = struct {
 /// Scaled dot-product attention with tiered KV cache support.
 ///
 /// When `tiered_info.partition` has CPU-resident blocks, runs split-attention:
-/// GPU SDPA with stats (deferred) + CPU SDPA on thread pool (concurrent),
-/// merged via online softmax correction. Otherwise, falls through to the
-/// regular backend SDPA path.
+/// CPU SDPA over the host prefix on the thread pool, then GPU SDPA with stats
+/// over the resident suffix, merged via online softmax correction. Otherwise,
+/// falls through to the regular backend SDPA path.
 ///
 /// This is a separate function to avoid changing the signature of
-/// `scaledDotProductAttention()` and all its existing call sites.
+/// `scaledDotProductAttentionWindowed()` and all its existing call sites.
 ///
-/// Parameters: Subset of scaledDotProductAttention (no scores, window, or
-/// score_offset, these are handled internally by split-attention), plus tiered_info.
+/// Parameters: Subset of scaledDotProductAttentionWindowed (no scores or
+/// window, these are handled internally by split-attention), plus tiered_info.
 pub fn scaledDotProductAttentionTiered(
     q: [*]const f32,
     kv_keys: []u8,
@@ -290,7 +317,7 @@ pub fn scaledDotProductAttentionTiered(
         be,
         kv_type_k,
         kv_type_v,
-        &tiered_info.partition.*,
+        tiered_info.partition,
         tiered_info.pool,
     );
 }
@@ -312,7 +339,6 @@ const CacheBlock = @import("../kvcache/view.zig").CacheBlock;
 ///   - nh, nkv, hd: Head configuration.
 ///   - seq_len: Current sequence position (before appending).
 ///   - scale: Attention scale factor.
-///   - be: Backend, reserved for future GPU paged attention, currently unused.
 ///   - block_size: Positions per cache block.
 pub fn pagedAttention(
     q: [*]const f32,
@@ -327,7 +353,6 @@ pub fn pagedAttention(
     hd: usize,
     seq_len: usize,
     scale: f32,
-    _: Backend,
     block_size: usize,
 ) void {
     std.debug.assert(nkv > 0);
@@ -438,7 +463,7 @@ test "sdpa single head single token" {
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
 
-    scaledDotProductAttention(
+    scaledDotProductAttentionWindowed(
         &q,
         kv_keys,
         kv_values,
@@ -453,7 +478,6 @@ test "sdpa single head single token" {
         1.0,
         be,
         null,
-        0,
         .f32,
         .f32,
     );
@@ -486,13 +510,13 @@ test "sdpa multi-token with GQA" {
     var k0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
     var v0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
     var q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
-    scaledDotProductAttention(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, 2, 1, 4, 0, 1.0, be, null, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, 2, 1, 4, 0, 1.0, be, null, .f32, .f32);
 
     // Token 1: k=[0,0,0,1], v=[0,1,0,0], q=[0,0,0,1,...] aligns with k1
     var k1 = [_]f32{ 0.0, 0.0, 0.0, 1.0 };
     var v1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
     var q1 = [_]f32{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
-    scaledDotProductAttention(&q1, kv_keys, kv_values, &k1, &v1, &attn_out, &scores, 2, 1, 4, 1, 1.0, be, null, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q1, kv_keys, kv_values, &k1, &v1, &attn_out, &scores, 2, 1, 4, 1, 1.0, be, null, .f32, .f32);
 
     // softmax([0, 1]) = [1/(1+e), e/(1+e)]
     const e = @exp(@as(f32, 1.0));
@@ -524,14 +548,6 @@ test "paged attention single head single token" {
     var attn_out: [4]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    var bs = BackendState{};
-    bs.init(std.testing.allocator, .cpu, threaded.io(), 0);
-    defer if (bs.pool) |*p| p.deinit();
-    const be = bs.be;
-
     pagedAttention(
         &q,
         paged.blocks,
@@ -545,7 +561,6 @@ test "paged attention single head single token" {
         4, // hd
         0, // seq_len
         1.0,
-        be,
         16, // block_size
     );
 
@@ -583,7 +598,7 @@ test "sdpa asymmetric kv types" {
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
 
-    scaledDotProductAttention(
+    scaledDotProductAttentionWindowed(
         &q,
         &kv_keys_buf,
         &kv_values_buf,
@@ -598,7 +613,6 @@ test "sdpa asymmetric kv types" {
         1.0,
         be,
         null,
-        0,
         .f32, // keys stored as f32
         .q8_0, // values stored as q8_0
     );
@@ -638,7 +652,7 @@ test "sdpa nvfp4_ds_mla 512-d generate path" {
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
 
-    scaledDotProductAttention(
+    scaledDotProductAttentionWindowed(
         &q,
         kv_keys_buf[0..],
         kv_values_buf[0..],
@@ -653,7 +667,6 @@ test "sdpa nvfp4_ds_mla 512-d generate path" {
         1.0,
         be,
         null,
-        0,
         .nvfp4_ds_mla,
         .nvfp4_ds_mla,
     );
@@ -704,7 +717,7 @@ test "sdpa exercises SIMD path with hd=16" {
         for (0..hd) |d| q0[h * hd + d] = k0[d];
     }
 
-    scaledDotProductAttention(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, nh, nkv, hd, 0, 1.0, be, null, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, nh, nkv, hd, 0, 1.0, be, null, .f32, .f32);
 
     // Single token: output = V
     for (0..nh) |h| {
@@ -742,13 +755,13 @@ test "sdpa windowed attention excludes tokens outside window" {
     var k0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
     var v0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
     var q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
-    scaledDotProductAttention(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, nh, nkv, hd, 0, 1.0, be, null, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q0, kv_keys, kv_values, &k0, &v0, &attn_out, &scores, nh, nkv, hd, 0, 1.0, be, null, .f32, .f32);
 
     // Token 1: v=[0,1,0,0]. Window excludes token 0 → output must be v1.
     var k1 = [_]f32{ 0.0, 0.0, 0.0, 1.0 };
     var v1 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
     var q1 = [_]f32{ 0.0, 0.0, 0.0, 1.0 };
-    scaledDotProductAttention(&q1, kv_keys, kv_values, &k1, &v1, &attn_out, &scores, nh, nkv, hd, 1, 1.0, be, .{ .start = 1, .len = 1 }, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q1, kv_keys, kv_values, &k1, &v1, &attn_out, &scores, nh, nkv, hd, 1, 1.0, be, .{ .start = 1, .len = 1 }, .f32, .f32);
 
     // Window limits to token 1 only → softmax([score]) = [1.0] → output = v1
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), attn_out[0], 1e-5);
@@ -954,7 +967,7 @@ test "fuzz: all attention functions" {
                 bs.init(std.testing.allocator, .cpu, threaded.io(), 0);
                 defer if (bs.pool) |*p| p.deinit();
 
-                scaledDotProductAttention(
+                scaledDotProductAttentionWindowed(
                     &q_buf,
                     kv_keys,
                     kv_values,
@@ -969,7 +982,6 @@ test "fuzz: all attention functions" {
                     scale,
                     bs.be,
                     null,
-                    0,
                     .f32,
                     .f32,
                 );
@@ -1037,12 +1049,6 @@ test "fuzz: all attention functions" {
                 var attn_out: [(nh * hd)]f32 = @splat(0);
                 var scores: [(max_sl + 4)]f32 = @splat(0);
 
-                var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-                defer threaded.deinit();
-                var bs = BackendState{};
-                bs.init(std.testing.allocator, .cpu, threaded.io(), 0);
-                defer if (bs.pool) |*p| p.deinit();
-
                 pagedAttention(
                     &q_buf,
                     paged.blocks,
@@ -1056,7 +1062,6 @@ test "fuzz: all attention functions" {
                     hd,
                     0,
                     scale,
-                    bs.be,
                     block_size,
                 );
                 for (attn_out[0 .. nh * hd]) |v| {
@@ -1105,7 +1110,7 @@ test "windowed sdpa attends to the window, not the whole sequence" {
 
     // Window covers absolute positions 2..5 inclusive of the new token at 5,
     // so start + len == seq_len + 1 and the slice path applies.
-    scaledDotProductAttention(
+    scaledDotProductAttentionWindowed(
         &q,
         kv_keys,
         kv_values,
@@ -1120,7 +1125,6 @@ test "windowed sdpa attends to the window, not the whole sequence" {
         1.0,
         bs.be,
         .{ .start = 2, .len = 4 },
-        0,
         .f32,
         .f32,
     );
@@ -1166,11 +1170,11 @@ test "windowed sdpa matches the unwindowed result when the window covers everyth
 
     var kb = k_buf;
     var vb = v_buf;
-    scaledDotProductAttention(&q, std.mem.sliceAsBytes(&keys_a), std.mem.sliceAsBytes(&vals_a), &kb, &vb, &out_windowed, &scores, 1, 1, hd, seq_len, 1.0, bs.be, .{ .start = 0, .len = seq_len + 1 }, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q, std.mem.sliceAsBytes(&keys_a), std.mem.sliceAsBytes(&vals_a), &kb, &vb, &out_windowed, &scores, 1, 1, hd, seq_len, 1.0, bs.be, .{ .start = 0, .len = seq_len + 1 }, .f32, .f32);
 
     var kb2 = k_buf;
     var vb2 = v_buf;
-    scaledDotProductAttention(&q, std.mem.sliceAsBytes(&keys_b), std.mem.sliceAsBytes(&vals_b), &kb2, &vb2, &out_plain, &scores, 1, 1, hd, seq_len, 1.0, bs.be, null, 0, .f32, .f32);
+    scaledDotProductAttentionWindowed(&q, std.mem.sliceAsBytes(&keys_b), std.mem.sliceAsBytes(&vals_b), &kb2, &vb2, &out_plain, &scores, 1, 1, hd, seq_len, 1.0, bs.be, null, .f32, .f32);
 
     for (0..hd) |i| {
         try std.testing.expectApproxEqAbs(out_plain[i], out_windowed[i], 1e-5);

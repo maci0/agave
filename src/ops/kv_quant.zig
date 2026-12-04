@@ -71,6 +71,10 @@ const fp8_e4m3_max: f32 = 448.0;
 const fp8_e4m3_max_finite: u8 = 0x7E;
 /// FP8 E4M3 max biased exponent (4 exponent bits, bias=7; 2^4 - 1 = 15).
 const fp8_e4m3_max_biased_exp: u8 = 15;
+/// Sign bit position in an FP8 byte.
+const fp8_sign_shift: u3 = 7;
+/// IEEE 754 f32 exponent field mask, after shifting out the mantissa.
+const f32_exp_field_mask: u32 = 0xFF;
 
 // ── TurboQuant constants ─────────────────────────────────────────
 
@@ -138,13 +142,17 @@ inline fn wht32(buf: *[32]f32) void {
 
 // ── PlanarQuant: Givens 2D rotation ─────────────────────────────
 
+/// Per-pair Givens angle step (π/16) and offset (≈ π/8) for `planar_angles`.
+const planar_angle_step: f32 = 0.19634954;
+const planar_angle_offset: f32 = 0.3927;
+
 /// Fixed Givens rotation angles for 16 pairs in a 32-element block.
 /// Deterministic (not random), same angles for all blocks.
 /// Chosen to decorrelate adjacent coordinate pairs.
 const planar_angles: [16]f32 = blk: {
     var a: [16]f32 = undefined;
     for (0..16) |i| {
-        a[i] = @as(f32, @floatFromInt(i)) * 0.19634954 + 0.3927; // spread across [0.39, 3.53]
+        a[i] = @as(f32, @floatFromInt(i)) * planar_angle_step + planar_angle_offset; // spread across [0.39, 3.53]
     }
     break :blk a;
 };
@@ -176,12 +184,16 @@ inline fn givensRotateInverse(buf: *[32]f32) void {
 
 // ── IsoQuant: Quaternion 4D rotation ────────────────────────────
 
+/// Per-quartet rotation angle step (≈ π/8) and offset for `iso_quaternions`.
+const iso_angle_step: f32 = 0.3927;
+const iso_angle_offset: f32 = 0.5;
+
 /// Fixed quaternion parameters for 8 quartets in a 32-element block.
 /// Each quaternion (w, x, y, z) is unit-normalized.
 const iso_quaternions: [8][4]f32 = blk: {
     var q: [8][4]f32 = undefined;
     for (0..8) |i| {
-        const angle: f32 = @as(f32, @floatFromInt(i)) * 0.3927 + 0.5;
+        const angle: f32 = @as(f32, @floatFromInt(i)) * iso_angle_step + iso_angle_offset;
         const half = angle * 0.5;
         const c = @cos(half);
         const s = @sin(half);
@@ -348,7 +360,7 @@ fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]con
         const count = @min(turbo_block_size, n - base);
         var buf: [turbo_block_size]f32 = undefined;
         @memcpy(buf[0..count], src[base..][0..count]);
-        for (count..turbo_block_size) |i| buf[i] = 0;
+        @memset(buf[count..], 0);
 
         var norm_acc: V8 = @splat(@as(f32, 0.0));
         inline for (0..4) |qi| {
@@ -395,8 +407,8 @@ fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_d
 
         var q_buf: [turbo_block_size]f32 = undefined;
         const count = @min(turbo_block_size, n - base);
-        for (0..count) |i| q_buf[i] = q_vec[base + i];
-        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        @memcpy(q_buf[0..count], q_vec[base..][0..count]);
+        @memset(q_buf[count..], 0);
         rot.forward(&q_buf);
 
         var indices: [turbo_block_size]u8 = undefined;
@@ -612,33 +624,33 @@ pub const KvQuantType = enum {
 /// Compute byte storage needed for `n` logical f32 elements.
 pub fn kvSliceBytes(kv_type: KvQuantType, n: usize) usize {
     return switch (kv_type) {
-        .f32 => std.math.mul(usize, n, 4) catch std.math.maxInt(usize),
-        .f16 => std.math.mul(usize, n, 2) catch std.math.maxInt(usize),
+        .f32 => n *| 4,
+        .f16 => n *| 2,
         .q8_0 => blk: {
-            const nb = (std.math.add(usize, n, block_size - 1) catch std.math.maxInt(usize)) / block_size;
-            break :blk std.math.mul(usize, nb, q8_0_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (block_size - 1)) / block_size;
+            break :blk nb *| q8_0_block_bytes;
         },
         .int8 => blk: {
-            const nb = (std.math.add(usize, n, block_size - 1) catch std.math.maxInt(usize)) / block_size;
-            break :blk std.math.mul(usize, nb, int8_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (block_size - 1)) / block_size;
+            break :blk nb *| int8_block_bytes;
         },
         .fp8_e4m3 => n,
         .nvfp4 => blk: {
-            const nb = (std.math.add(usize, n, nvfp4_block - 1) catch std.math.maxInt(usize)) / nvfp4_block;
-            break :blk std.math.mul(usize, nb, nvfp4_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (nvfp4_block - 1)) / nvfp4_block;
+            break :blk nb *| nvfp4_block_bytes;
         },
         .nvfp4_ds_mla => nvfp4DsMlaSliceBytes(n),
         .turbo2, .planar2, .iso2, .rotor2 => blk: {
-            const nb = (std.math.add(usize, n, turbo_block_size - 1) catch std.math.maxInt(usize)) / turbo_block_size;
-            break :blk std.math.mul(usize, nb, turbo2_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (turbo_block_size - 1)) / turbo_block_size;
+            break :blk nb *| turbo2_block_bytes;
         },
         .turbo3, .planar3, .iso3, .rotor3 => blk: {
-            const nb = (std.math.add(usize, n, turbo_block_size - 1) catch std.math.maxInt(usize)) / turbo_block_size;
-            break :blk std.math.mul(usize, nb, turbo3_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (turbo_block_size - 1)) / turbo_block_size;
+            break :blk nb *| turbo3_block_bytes;
         },
         .turbo4, .planar4, .iso4, .rotor4 => blk: {
-            const nb = (std.math.add(usize, n, turbo_block_size - 1) catch std.math.maxInt(usize)) / turbo_block_size;
-            break :blk std.math.mul(usize, nb, turbo4_block_bytes) catch std.math.maxInt(usize);
+            const nb = (n +| (turbo_block_size - 1)) / turbo_block_size;
+            break :blk nb *| turbo4_block_bytes;
         },
     };
 }
@@ -646,20 +658,19 @@ pub fn kvSliceBytes(kv_type: KvQuantType, n: usize) usize {
 /// Byte offset for element index `i` (start of the block containing element `i`).
 /// For element-wise formats (f32, f16, fp8), this is the exact byte offset.
 /// For block formats, this is the start of the containing block.
-/// Compute byte offset for the i-th logical f32 element in a KV cache buffer.
-/// Not forced inline, the 10-arm switch is large; let the compiler decide.
+/// Not forced inline: the switch is large, so the compiler decides.
 pub fn kvByteOffset(kv_type: KvQuantType, i: usize) usize {
     return switch (kv_type) {
-        .f32 => std.math.mul(usize, i, 4) catch std.math.maxInt(usize),
-        .f16 => std.math.mul(usize, i, 2) catch std.math.maxInt(usize),
-        .q8_0 => std.math.mul(usize, i / block_size, q8_0_block_bytes) catch std.math.maxInt(usize),
-        .int8 => std.math.mul(usize, i / block_size, int8_block_bytes) catch std.math.maxInt(usize),
+        .f32 => i *| 4,
+        .f16 => i *| 2,
+        .q8_0 => i / block_size *| q8_0_block_bytes,
+        .int8 => i / block_size *| int8_block_bytes,
         .fp8_e4m3 => i,
-        .nvfp4 => std.math.mul(usize, i / nvfp4_block, nvfp4_block_bytes) catch std.math.maxInt(usize),
+        .nvfp4 => i / nvfp4_block *| nvfp4_block_bytes,
         .nvfp4_ds_mla => nvfp4DsMlaByteOffset(i),
-        .turbo2, .planar2, .iso2, .rotor2 => std.math.mul(usize, i / turbo_block_size, turbo2_block_bytes) catch std.math.maxInt(usize),
-        .turbo3, .planar3, .iso3, .rotor3 => std.math.mul(usize, i / turbo_block_size, turbo3_block_bytes) catch std.math.maxInt(usize),
-        .turbo4, .planar4, .iso4, .rotor4 => std.math.mul(usize, i / turbo_block_size, turbo4_block_bytes) catch std.math.maxInt(usize),
+        .turbo2, .planar2, .iso2, .rotor2 => i / turbo_block_size *| turbo2_block_bytes,
+        .turbo3, .planar3, .iso3, .rotor3 => i / turbo_block_size *| turbo3_block_bytes,
+        .turbo4, .planar4, .iso4, .rotor4 => i / turbo_block_size *| turbo4_block_bytes,
     };
 }
 
@@ -686,12 +697,12 @@ pub fn kvSliceable(kv_type: KvQuantType, i: usize) bool {
 }
 
 fn nvfp4SliceBytes(n: usize) usize {
-    const nb = (std.math.add(usize, n, nvfp4_block - 1) catch std.math.maxInt(usize)) / nvfp4_block;
-    return std.math.mul(usize, nb, nvfp4_block_bytes) catch std.math.maxInt(usize);
+    const nb = (n +| (nvfp4_block - 1)) / nvfp4_block;
+    return nb *| nvfp4_block_bytes;
 }
 
 fn nvfp4DsMlaRecordBytes() usize {
-    return std.math.add(usize, nvfp4SliceBytes(ds_mla_nope_dim), std.math.mul(usize, ds_mla_rope_dim, f16_elem_bytes) catch std.math.maxInt(usize)) catch std.math.maxInt(usize);
+    return nvfp4SliceBytes(ds_mla_nope_dim) +| ds_mla_rope_dim *| f16_elem_bytes;
 }
 
 fn nvfp4DsMlaBitsPerElement() f32 {
@@ -701,32 +712,32 @@ fn nvfp4DsMlaBitsPerElement() f32 {
 /// Packed size of `rem` leading elements of a 512-d MLA record.
 fn nvfp4DsMlaPrefixBytes(rem: usize) usize {
     if (rem <= ds_mla_nope_dim) return nvfp4SliceBytes(rem);
-    const tail = std.math.mul(usize, rem - ds_mla_nope_dim, f16_elem_bytes) catch std.math.maxInt(usize);
-    return std.math.add(usize, nvfp4SliceBytes(ds_mla_nope_dim), tail) catch std.math.maxInt(usize);
+    const tail = (rem - ds_mla_nope_dim) *| f16_elem_bytes;
+    return nvfp4SliceBytes(ds_mla_nope_dim) +| tail;
 }
 
 fn nvfp4DsMlaSliceBytes(n: usize) usize {
     const full = n / ds_mla_latent_dim;
     const rem = n % ds_mla_latent_dim;
     const rec_bytes = nvfp4DsMlaRecordBytes();
-    const head = std.math.mul(usize, full, rec_bytes) catch std.math.maxInt(usize);
+    const head = full *| rec_bytes;
     const tail = nvfp4DsMlaPrefixBytes(rem);
-    return std.math.add(usize, head, tail) catch std.math.maxInt(usize);
+    return head +| tail;
 }
 
 fn nvfp4DsMlaByteOffset(i: usize) usize {
     const full = i / ds_mla_latent_dim;
     const rem = i % ds_mla_latent_dim;
     const rec = nvfp4DsMlaRecordBytes();
-    const head = std.math.mul(usize, full, rec) catch std.math.maxInt(usize);
+    const head = full *| rec;
     if (rem < ds_mla_nope_dim) {
-        const off = std.math.mul(usize, rem / nvfp4_block, nvfp4_block_bytes) catch std.math.maxInt(usize);
-        return std.math.add(usize, head, off) catch std.math.maxInt(usize);
+        const off = rem / nvfp4_block *| nvfp4_block_bytes;
+        return head +| off;
     }
     const nope_bytes = nvfp4SliceBytes(ds_mla_nope_dim);
-    const tail = std.math.mul(usize, rem - ds_mla_nope_dim, f16_elem_bytes) catch std.math.maxInt(usize);
-    const without_tail = std.math.add(usize, head, nope_bytes) catch std.math.maxInt(usize);
-    return std.math.add(usize, without_tail, tail) catch std.math.maxInt(usize);
+    const tail = (rem - ds_mla_nope_dim) *| f16_elem_bytes;
+    const without_tail = head +| nope_bytes;
+    return without_tail +| tail;
 }
 
 // ── Store (quantize f32 → format) ────────────────────────────────
@@ -788,15 +799,15 @@ fn storeQ8_0(dst: [*]u8, src: [*]const f32, n: usize) void {
         while (i + 8 <= count) : (i += 8) {
             inline for (0..8) |j| {
                 const v = src[base + i + j] * inv_scale;
-                bp[q8_0_scale_bytes + i + j] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+                bp[q8_0_scale_bytes + i + j] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v), int8_min, int8_max))));
             }
         }
         while (i < count) : (i += 1) {
             const v = src[base + i] * inv_scale;
-            bp[q8_0_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+            bp[q8_0_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v), int8_min, int8_max))));
         }
         // Zero-pad remainder
-        for (count..block_size) |j| bp[q8_0_scale_bytes + j] = 0;
+        @memset(bp[q8_0_scale_bytes + count ..][0 .. block_size - count], 0);
     }
 }
 
@@ -816,14 +827,14 @@ fn storeInt8(dst: [*]u8, src: [*]const f32, n: usize) void {
         while (i + 8 <= count) : (i += 8) {
             inline for (0..8) |j| {
                 const v = src[base + i + j] * inv_scale;
-                bp[int8_scale_bytes + i + j] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+                bp[int8_scale_bytes + i + j] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v), int8_min, int8_max))));
             }
         }
         while (i < count) : (i += 1) {
             const v = src[base + i] * inv_scale;
-            bp[int8_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(std.math.round(v), int8_min, int8_max))));
+            bp[int8_scale_bytes + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(v), int8_min, int8_max))));
         }
-        for (count..block_size) |j| bp[int8_scale_bytes + j] = 0;
+        @memset(bp[int8_scale_bytes + count ..][0 .. block_size - count], 0);
     }
 }
 
@@ -1067,7 +1078,6 @@ fn dotNvfp4DsMla(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 
 // ── Weighted accumulation (acc += weight * dequant(kv)) ──────────
 
-/// Accumulate: acc[0..n] += weight * dequant(kv_data[0..n]).
 /// Dequantize kv_data and write weight * dequant(v) directly to out (no read of out).
 /// Used as a first-slot optimization to avoid memset + mulAccum for the first V position.
 pub fn kvScaledCopy(out: [*]f32, weight: f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) void {
@@ -1102,6 +1112,7 @@ fn scaledCopyQ8_0(out: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void
     }
 }
 
+/// Accumulate: acc[0..n] += weight * dequant(kv_data[0..n]).
 pub fn kvMulAccum(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) void {
     switch (kv_type) {
         .f32 => mulAccF32(acc, weight, kv_data, n),
@@ -1285,7 +1296,7 @@ fn turboStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
         var buf: [turbo_block_size]f32 = undefined;
         @memcpy(buf[0..count], src[base..][0..count]);
         // Zero-pad remainder
-        for (count..turbo_block_size) |i| buf[i] = 0;
+        @memset(buf[count..], 0);
         // SIMD L2 norm (buf is always 32 elements = 4 SIMD iterations)
         var norm_acc: V8 = @splat(@as(f32, 0.0));
         inline for (0..4) |qi| {
@@ -1452,8 +1463,8 @@ fn turboDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usi
         // Copy and WHT the query block
         var q_buf: [turbo_block_size]f32 = undefined;
         const count = @min(turbo_block_size, n - base);
-        for (0..count) |i| q_buf[i] = q_vec[base + i];
-        for (count..turbo_block_size) |i| q_buf[i] = 0;
+        @memcpy(q_buf[0..count], q_vec[base..][0..count]);
+        @memset(q_buf[count..], 0);
         wht32(&q_buf);
 
         // Unpack indices
@@ -1533,7 +1544,7 @@ fn turboMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const 
 
 /// Log-once flag for NaN inputs to f32ToFp8E4M3. Avoids hot-path spam while
 /// still surfacing KV cache corruption on the first occurrence.
-var fp8_nan_warned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var fp8_nan_warned: std.atomic.Value(bool) = .init(false);
 
 /// Convert f32 to FP8 E4M3 (clamp to representable range, round to nearest).
 /// E4M3: 1 sign + 4 exponent (bias=7) + 3 mantissa. Max value = 448.0.
@@ -1543,50 +1554,54 @@ fn f32ToFp8E4M3(val: f32) u8 {
     const sign: u8 = @truncate(bits >> 31);
     const abs_val = @abs(val);
 
-    if (abs_val == 0) return sign << 7;
+    if (abs_val == 0) return sign << fp8_sign_shift;
     if (!std.math.isFinite(abs_val)) {
-        if (std.math.isNan(val) and !fp8_nan_warned.load(.monotonic)) {
-            fp8_nan_warned.store(true, .monotonic);
+        // swap, not load-then-store: concurrent stores must not all warn.
+        if (std.math.isNan(val) and !fp8_nan_warned.swap(true, .monotonic)) {
             std.log.warn("f32ToFp8E4M3: NaN input clamped to max finite, possible KV cache corruption", .{});
         }
-        return (sign << 7) | fp8_e4m3_max_finite;
+        return (sign << fp8_sign_shift) | fp8_e4m3_max_finite;
     }
 
     const clamped = @min(abs_val, fp8_e4m3_max);
 
-    // Convert via float manipulation
-    // E4M3 bias = 7, f32 bias = 127, so e4m3_exp = f32_exp - 127 + 7 = f32_exp - 120
-    const f32_bits: u32 = @bitCast(clamped);
-    const f32_exp: i32 = @as(i32, @intCast((f32_bits >> 23) & 0xFF)) - 127;
-    const f32_mant: u32 = f32_bits & 0x7FFFFF;
+    // Convert via float manipulation: rebias the exponent, round the
+    // mantissa from f32_mant_bits down to fp8_e4m3_mant_bits.
+    const mant_bits = quant.f32_mant_bits;
+    const drop: u5 = mant_bits - quant.fp8_e4m3_mant_bits;
+    const round_half: u32 = @as(u32, 1) << (drop - 1);
+    const implicit_one: u32 = @as(u32, 1) << mant_bits;
+    const mant_overflow: u8 = @as(u8, 1) << quant.fp8_e4m3_mant_bits;
 
-    const e4m3_exp = f32_exp + 7;
+    const f32_bits: u32 = @bitCast(clamped);
+    const f32_exp: i32 = @as(i32, @intCast((f32_bits >> mant_bits) & f32_exp_field_mask)) - quant.f32_exp_bias;
+    const f32_mant: u32 = f32_bits & (implicit_one - 1);
+
+    const e4m3_exp = f32_exp + quant.fp8_e4m3_exp_bias;
 
     if (e4m3_exp <= 0) {
         // Denormal in E4M3 (exp = 0, implied 0.mantissa)
         // value = 2^(-6) * mantissa / 8
-        const shift: u5 = @intCast(@min(24, 1 - e4m3_exp));
-        const mant_with_implicit = (1 << 23) | f32_mant;
-        const shifted = mant_with_implicit >> shift;
-        const mant3: u8 = @truncate((shifted + (1 << 19)) >> 20); // round
+        const shift: u5 = @intCast(@min(mant_bits + 1, 1 - e4m3_exp));
+        const shifted = (implicit_one | f32_mant) >> shift;
+        const mant3: u8 = @truncate((shifted + round_half) >> drop);
         // mant3 == 8 carries into the exponent field: 0x08 is the smallest normal.
-        return (sign << 7) | mant3;
+        return (sign << fp8_sign_shift) | mant3;
     }
 
     // `clamped <= 448` keeps the exponent at or below 15, and the top binade
     // (256..448) is normal: only its all-ones mantissa, 0x7F, is NaN.
     std.debug.assert(e4m3_exp <= fp8_e4m3_max_biased_exp);
 
-    // Normal: round mantissa from 23 bits to 3 bits
-    const mant3: u8 = @truncate((f32_mant + (1 << 19)) >> 20);
-    if (mant3 >= 8) {
+    const mant3: u8 = @truncate((f32_mant + round_half) >> drop);
+    if (mant3 >= mant_overflow) {
         // Mantissa overflow → increment exponent
         const new_exp: u8 = @intCast(e4m3_exp + 1);
-        if (new_exp > fp8_e4m3_max_biased_exp) return (sign << 7) | fp8_e4m3_max_finite;
-        return (sign << 7) | (new_exp << 3);
+        if (new_exp > fp8_e4m3_max_biased_exp) return (sign << fp8_sign_shift) | fp8_e4m3_max_finite;
+        return (sign << fp8_sign_shift) | (new_exp << quant.fp8_e4m3_mant_bits);
     }
-    const code = (@as(u8, @intCast(e4m3_exp)) << 3) | mant3;
-    return (sign << 7) | @min(code, fp8_e4m3_max_finite);
+    const code = (@as(u8, @intCast(e4m3_exp)) << quant.fp8_e4m3_mant_bits) | mant3;
+    return (sign << fp8_sign_shift) | @min(code, fp8_e4m3_max_finite);
 }
 
 // ── E2M1 f32→nibble conversion ───────────────────────────────────

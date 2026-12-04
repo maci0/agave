@@ -20,9 +20,9 @@ const awq_sparse_skip_threshold: f32 = 0.005;
 /// GEMM interleaved order: nibble at shift position i*4 maps to output column order_map[i].
 const gemm_order: [8]u3 = .{ 0, 2, 4, 6, 1, 3, 5, 7 };
 
-inline fn f16ToF32(v: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(v)));
-}
+const f16ToF32 = @import("quant.zig").f16ToF32;
+/// Width of one packed INT4 value.
+const bits_per_nibble: usize = 4;
 
 /// AWQ INT4 GEMV: y[n] = dequant(W_awq[k,n]) @ x[k]
 /// Column-major packed: each u32 word contains 8 output channels at same input pos.
@@ -76,13 +76,13 @@ pub fn awqGemvRows(
             const word = qweight[ki * words_per_row + wi];
             const z_word = qzeros[g * words_per_row + wi];
 
-            inline for (0..8) |ni| {
-                const nibble: u4 = @truncate(word >> @as(u5, @intCast(ni * 4)));
-                const zero: u4 = @truncate(z_word >> @as(u5, @intCast(ni * 4)));
+            inline for (0..nibbles_per_u32) |ni| {
+                const nibble: u4 = @truncate(word >> @as(u5, @intCast(ni * bits_per_nibble)));
+                const zero: u4 = @truncate(z_word >> @as(u5, @intCast(ni * bits_per_nibble)));
                 // GEMM order: nibble at shift ni maps to output column gemm_order[ni]
                 const out_idx = out_base + gemm_order[ni];
                 const scale = f16ToF32(scales[g * n + out_idx]);
-                const dequant = (@as(f32, @floatFromInt(@as(i8, nibble))) - @as(f32, @floatFromInt(@as(i8, zero)))) * scale;
+                const dequant = (@as(f32, @floatFromInt(nibble)) - @as(f32, @floatFromInt(zero))) * scale;
                 y[out_idx] += dequant * xv;
             }
         }
@@ -100,13 +100,13 @@ test "awqGemv GEMM order" {
     // GEMM order maps these to output columns [0,2,4,6,1,3,5,7]
     // so: out[0]=nib@0=7, out[2]=nib@1=6, out[4]=nib@2=3, out[6]=nib@3=5
     //     out[1]=nib@4=8, out[3]=nib@5=5, out[5]=nib@6=7, out[7]=nib@7=9
-    var qweight = [_]u32{0x97585367};
-    var qzeros = [_]u32{0xb6674377};
+    const qweight = [_]u32{0x97585367};
+    const qzeros = [_]u32{0xb6674377};
     // zeros nibbles: 7,7,3,4,7,6,6,11
     // GEMM: z[0]=7, z[2]=7, z[4]=3, z[6]=4, z[1]=7, z[3]=6, z[5]=6, z[7]=11
-    var scales = [_]u16{ 6794, 7247, 8252, 7744, 11327, 8329, 8451, 8314 };
+    const scales = [_]u16{ 6794, 7247, 8252, 7744, 11327, 8329, 8451, 8314 };
 
-    var x = [_]f32{1.0};
+    const x = [_]f32{1.0};
     var y: [8]f32 = @splat(0);
 
     awqGemvRows(&x, &qweight, &scales, &qzeros, &y, 0, n, n, k, gs);
@@ -138,10 +138,10 @@ test "awqGemvRows with non-zero start_col" {
     const k: usize = 1;
     const gs: u32 = 128;
 
-    var qweight = [_]u32{0x97585367};
-    var qzeros = [_]u32{0xb6674377};
-    var scales = [_]u16{ 6794, 7247, 8252, 7744, 11327, 8329, 8451, 8314 };
-    var x = [_]f32{1.0};
+    const qweight = [_]u32{0x97585367};
+    const qzeros = [_]u32{0xb6674377};
+    const scales = [_]u16{ 6794, 7247, 8252, 7744, 11327, 8329, 8451, 8314 };
+    const x = [_]f32{1.0};
 
     var y_direct: [8]f32 = undefined;
     var y_rows: [8]f32 = undefined;
@@ -163,13 +163,13 @@ test "awqGemvRows chunk uses full-n strides" {
     const gs: u32 = 128;
 
     // Word0 for cols 0-7, word1 for cols 8-15. Only word1 is non-zero.
-    var qweight = [_]u32{ 0, 0x97585367 };
-    var qzeros = [_]u32{ 0, 0xb6674377 };
-    var scales = [_]u16{
+    const qweight = [_]u32{ 0, 0x97585367 };
+    const qzeros = [_]u32{ 0, 0xb6674377 };
+    const scales = [_]u16{
         0,    0,    0,    0,    0,     0,    0,    0,
         6794, 7247, 8252, 7744, 11327, 8329, 8451, 8314,
     };
-    var x = [_]f32{1.0};
+    const x = [_]f32{1.0};
     var y: [16]f32 = @splat(0);
 
     awqGemvRows(&x, &qweight, &scales, &qzeros, &y, 8, 8, n, k, gs);
@@ -192,12 +192,12 @@ test "fuzz: all awq functions" {
             const n: usize = 8;
             const group_size: u32 = 8;
 
-            var qweight = [_]u32{smith.valueWithHash(u32, 0)};
+            const qweight = [_]u32{smith.valueWithHash(u32, 0)};
             var scale_bits = smith.valueWithHash(u16, 1);
             const exp = (scale_bits >> 10) & 0x1F;
             if (exp == 0x1F) scale_bits &= 0x83FF;
             var scales_arr: [n]u16 = @splat(scale_bits);
-            var qzeros = [_]u32{smith.valueWithHash(u32, 2)};
+            const qzeros = [_]u32{smith.valueWithHash(u32, 2)};
 
             var x: [k]f32 = undefined;
             for (0..k) |i| {
