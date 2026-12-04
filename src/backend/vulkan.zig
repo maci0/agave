@@ -965,8 +965,13 @@ pub const VulkanBackend = struct {
 
     // ── Init ─────────────────────────────────────────────────────
 
+    /// Errors from `init`.
+    pub const InitError = std.mem.Allocator.Error || error{ VulkanNotAvailable, VulkanInitFailed, NoVulkanDevice, ShaderCompileFailed };
+
     /// Initialize the Vulkan backend: load library, create instance/device, compile SPIR-V pipelines.
-    pub fn init(allocator: std.mem.Allocator, device_id: u32) !VulkanBackend {
+    /// Caller owns the result and must call `deinit`. On error everything
+    /// created so far is released.
+    pub fn init(allocator: std.mem.Allocator, device_id: u32) InitError!VulkanBackend {
         var self = VulkanBackend{};
         self.allocator = allocator;
         self.budget_allocator = allocator;
@@ -1054,8 +1059,12 @@ pub const VulkanBackend = struct {
             .ppEnabledExtensionNames = null,
         };
         const inst_result = vkCreateInstance(&inst_info, null, &self.instance);
-        if (inst_result != VK_SUCCESS)
+        if (inst_result != VK_SUCCESS) {
+            // A failed create leaves the handle undefined.
+            self.instance = null;
             return error.VulkanInitFailed;
+        }
+        errdefer self.destroyDeviceObjects();
 
         // Pick first physical device
         var dev_count: u32 = 0;
@@ -1146,8 +1155,10 @@ pub const VulkanBackend = struct {
                 .ppEnabledExtensionNames = null,
                 .pEnabledFeatures = null,
             };
-            if (self.vkCreateDevice(self.phys_device, &dev_ci_fallback, null, &self.device) != VK_SUCCESS)
+            if (self.vkCreateDevice(self.phys_device, &dev_ci_fallback, null, &self.device) != VK_SUCCESS) {
+                self.device = null;
                 return error.VulkanInitFailed;
+            }
         }
 
         self.vkGetDeviceQueue(self.device, self.queue_family, 0, &self.queue);
@@ -1164,8 +1175,10 @@ pub const VulkanBackend = struct {
             .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
             .queueFamilyIndex = self.queue_family,
         };
-        if (self.vkCreateCommandPool(self.device, &pool_ci, null, &self.cmd_pool) != VK_SUCCESS)
+        if (self.vkCreateCommandPool(self.device, &pool_ci, null, &self.cmd_pool) != VK_SUCCESS) {
+            self.cmd_pool = null;
             return error.VulkanInitFailed;
+        }
 
         const alloc_ci = VkCommandBufferAllocateInfo{
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1183,8 +1196,10 @@ pub const VulkanBackend = struct {
             .pNext = null,
             .flags = 0,
         };
-        if (self.vkCreateFence(self.device, &fence_ci, null, &self.fence) != VK_SUCCESS)
+        if (self.vkCreateFence(self.device, &fence_ci, null, &self.fence) != VK_SUCCESS) {
+            self.fence = null;
             return error.VulkanInitFailed;
+        }
 
         // Descriptor pool (increased for more shader pipelines)
         const pool_sizes = [_]VkDescriptorPoolSize{
@@ -1198,8 +1213,10 @@ pub const VulkanBackend = struct {
             .poolSizeCount = 1,
             .pPoolSizes = &pool_sizes,
         };
-        if (self.vkCreateDescriptorPool(self.device, &dp_ci, null, &self.desc_pool) != VK_SUCCESS)
+        if (self.vkCreateDescriptorPool(self.device, &dp_ci, null, &self.desc_pool) != VK_SUCCESS) {
+            self.desc_pool = null;
             return error.VulkanInitFailed;
+        }
 
         // Find best memory type: prefer DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT (ReBAR/SAM)
         // for VRAM-speed access with direct mapping. Fall back to HOST_VISIBLE + HOST_COHERENT.
@@ -1229,7 +1246,7 @@ pub const VulkanBackend = struct {
                 .initialDataSize = if (initial_data) |d| d.len else 0,
                 .pInitialData = if (initial_data) |d| d.ptr else null,
             };
-            _ = createCache(self.device, &ci, null, &self.pipeline_cache);
+            if (createCache(self.device, &ci, null, &self.pipeline_cache) != VK_SUCCESS) self.pipeline_cache = null;
             if (initial_data != null) std.log.info("Vulkan: loaded pipeline cache", .{});
         }
 
@@ -1561,59 +1578,38 @@ pub const VulkanBackend = struct {
             bp.deinit(self.budget_allocator);
         }
 
-        const pipelines = [_]*PipelineInfo{
-            // Elementwise
-            &self.pipe_silu,          &self.pipe_gelu,
-            &self.pipe_add,           &self.pipe_mul,
-            &self.pipe_silu_mul,      &self.pipe_gelu_mul,
-            &self.pipe_sigmoid_mul,   &self.pipe_deinterleave,
-            &self.pipe_split_qgate,   &self.pipe_add_scaled,
-            &self.pipe_add_rms_norm,  &self.pipe_rms_norm_add,
-            // Normalization
-            &self.pipe_rms_norm,      &self.pipe_rms_norm_multi,
-            &self.pipe_softmax,       &self.pipe_l2_norm,
-            // Position
-            &self.pipe_rope,
-                // GEMV
-                     &self.pipe_gemv_f32,
-            &self.pipe_gemv_q8_0,     &self.pipe_gemv_q4_0,
-            &self.pipe_gemv_q4_1,     &self.pipe_gemv_q5_0,
-            &self.pipe_gemv_q2_k,     &self.pipe_gemv_q3_k,
-            &self.pipe_gemv_iq4_nl,   &self.pipe_gemv_iq4_xs,
-            &self.pipe_gemv_bf16,     &self.pipe_gemv_f16,
-            &self.pipe_gemv_q4_k,     &self.pipe_gemv_q5_k,
-            &self.pipe_gemv_q6_k,     &self.pipe_gemv_fp8_e4m3,
-            &self.pipe_gemv_fp8_e5m2, &self.pipe_gemv_t_q8_0,
-            &self.pipe_gemv_nvfp4_st, &self.pipe_gemv_mlx_q4,
-            &self.pipe_gemv_mxfp4_st, &self.pipe_gemv_gptq,
-            &self.pipe_gemv_awq,      &self.pipe_gemv_hqq,
-            &self.pipe_gemv_tq1_0,    &self.pipe_gemv_tq2_0,
-            // Attention
-            &self.pipe_sdpa,          &self.pipe_sdpa_turbo,
-            &self.pipe_sdpa_paged,    &self.pipe_sdpa_tree,
-            // Embedding
-            &self.pipe_embedding,
-                // SSM
-                &self.pipe_conv1d,
-            &self.pipe_deltanet,
-        };
-        for (pipelines) |p| {
-            if (p.pipeline != null) self.vkDestroyPipeline(self.device, p.pipeline, null);
-            if (p.layout != null) self.vkDestroyPipelineLayout(self.device, p.layout, null);
-            if (p.desc_layout != null) self.vkDestroyDescriptorSetLayout(self.device, p.desc_layout, null);
-        }
-        if (self.desc_pool != null) self.vkDestroyDescriptorPool(self.device, self.desc_pool, null);
-        if (self.fence != null) self.vkDestroyFence(self.device, self.fence, null);
-        if (self.cmd_pool != null) self.vkDestroyCommandPool(self.device, self.cmd_pool, null);
-        if (self.pipeline_cache != null) {
-            if (self.vkDestroyPipelineCache) |destroyCache| destroyCache(self.device, self.pipeline_cache, null);
-        }
-        self.vkDestroyDevice(self.device, null);
-        if (self.instance != null) self.vkDestroyInstance(self.instance, null);
+        self.destroyDeviceObjects();
         self.lib.close();
     }
 
-    fn createPipeline(self: *VulkanBackend, spv: []const u8, n_bindings: u32, push_size: u32) !PipelineInfo {
+    /// Destroy pipelines, pools, the fence, the pipeline cache, the device
+    /// and the instance, skipping any not created yet. Shared by deinit and
+    /// the init error path.
+    fn destroyDeviceObjects(self: *VulkanBackend) void {
+        if (self.device != null) {
+            inline for (@typeInfo(VulkanBackend).@"struct".field_names, @typeInfo(VulkanBackend).@"struct".field_types) |name, T| {
+                if (comptime T == PipelineInfo and std.mem.startsWith(u8, name, "pipe_")) {
+                    const p = &@field(self, name);
+                    if (p.pipeline != null) self.vkDestroyPipeline(self.device, p.pipeline, null);
+                    if (p.layout != null) self.vkDestroyPipelineLayout(self.device, p.layout, null);
+                    if (p.desc_layout != null) self.vkDestroyDescriptorSetLayout(self.device, p.desc_layout, null);
+                    p.* = .{};
+                }
+            }
+            if (self.desc_pool != null) self.vkDestroyDescriptorPool(self.device, self.desc_pool, null);
+            if (self.fence != null) self.vkDestroyFence(self.device, self.fence, null);
+            if (self.cmd_pool != null) self.vkDestroyCommandPool(self.device, self.cmd_pool, null);
+            if (self.pipeline_cache != null) {
+                if (self.vkDestroyPipelineCache) |destroyCache| destroyCache(self.device, self.pipeline_cache, null);
+            }
+            self.vkDestroyDevice(self.device, null);
+            self.device = null;
+        }
+        if (self.instance != null) self.vkDestroyInstance(self.instance, null);
+        self.instance = null;
+    }
+
+    fn createPipeline(self: *VulkanBackend, spv: []const u8, n_bindings: u32, push_size: u32) (std.mem.Allocator.Error || error{ ShaderCompileFailed, VulkanInitFailed })!PipelineInfo {
         // @embedFile blobs are 1-byte aligned but pCode needs `*const u32`
         // (align 4): copy into an aligned buffer before handing to Vulkan.
         const aligned_code = try self.allocator.alignedAlloc(u8, .@"4", spv.len);
