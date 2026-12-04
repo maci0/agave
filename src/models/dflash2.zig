@@ -102,8 +102,10 @@ pub const DFlash2Model = struct {
     norm_post: [][]f32 = &.{},
     norm_q: [][]f32 = &.{},
     norm_k: [][]f32 = &.{},
-    /// Convolution base kernels, dequantized: [layer][stage][K*E].
-    conv_base: [][]f32 = &.{},
+    /// Attention-sublayer convolution base kernels, dequantized: [layer][stage][K*E].
+    conv_base_attn: [][]f32 = &.{},
+    /// MLP-sublayer convolution base kernels, dequantized: [layer][stage][K*E].
+    conv_base_mlp: [][]f32 = &.{},
 
     // ── Block scratch buffers ([block_size][dim], allocated at init) ────
     blk_x: []f32 = &.{}, // residual stream [S*e]
@@ -114,8 +116,9 @@ pub const DFlash2Model = struct {
     blk_attn: []f32 = &.{}, // attention scores out / MLP output [S*max(qd,e)]
     cnv_a: []f32 = &.{}, // tap-0 conv output [S*e]
     cnv_b: []f32 = &.{}, // tap-1 conv output [S*e]
-    conv_dyn0: []f32 = &.{}, // tap-0 dynamic coefficients [S*K*groups]
-    conv_dyn1: []f32 = &.{}, // tap-1 dynamic coefficients [S*K*groups]
+    conv_dyn_rows: []f32 = &.{}, // kernel_projection output, both stages [S*2*K*groups]
+    conv_dyn0: []f32 = &.{}, // stage-0 dynamic coefficients [S*K*groups]
+    conv_dyn1: []f32 = &.{}, // stage-1 dynamic coefficients [S*K*groups]
     ff_gate: []f32 = &.{}, // MLP gate activations [S*ff]
     ff_up: []f32 = &.{}, // MLP up activations [S*ff]
     attn_scores: []f32 = &.{}, // SDPA row scratch [(cap+S) capped]
@@ -229,7 +232,7 @@ pub const DFlash2Model = struct {
             var it = std.mem.tokenizeScalar(u8, ids_str, ',');
             while (it.next()) |tok| {
                 const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch continue;
-                ids.append(allocator, id) catch break;
+                try ids.append(allocator, id);
             }
             if (ids.items.len != self.n_layers) {
                 std.log.err("dflash2: target_layer_ids has {d} entries, expected {d}", .{ ids.items.len, self.n_layers });
@@ -249,7 +252,7 @@ pub const DFlash2Model = struct {
         }
 
         // Validate geometry against actual tensors before allocating.
-        const concat_dim: usize = @as(usize, self.target_layer_ids.len) * self.n_embd;
+        const concat_dim: usize = self.target_layer_ids.len * self.n_embd;
         _ = try self.tensor(&.{ "fc.weight", "dflash.fc.weight" }, concat_dim * self.n_embd, "fusion fc");
         for (0..self.n_layers) |li| {
             const lid: u32 = @intCast(li);
@@ -267,13 +270,20 @@ pub const DFlash2Model = struct {
         }
         _ = try self.tensor(&.{"candidate_selector.hidden_projection.weight"}, self.sel_rank * self.n_embd, "selector hidden_projection");
         const vocab_rank: usize = @as(usize, self.vocab_size) * self.sel_rank;
-        _ = try self.tensor(&.{"candidate_selector.predecessor_codebook"}, vocab_rank, "predecessor_codebook");
-        _ = try self.tensor(&.{"candidate_selector.successor_codebook"}, vocab_rank, "successor_codebook");
+        const pred_cb = try self.tensor(&.{"candidate_selector.predecessor_codebook"}, vocab_rank, "predecessor_codebook");
+        const succ_cb = try self.tensor(&.{"candidate_selector.successor_codebook"}, vocab_rank, "successor_codebook");
+        // codebookRow addresses single rows by byte offset; dtypes with
+        // companion tensors (MLX, GPTQ, AWQ, HQQ) have no fixed row size.
+        for ([_]TensorInfo{ pred_cb, succ_cb }) |cb| {
+            if (backend_mod.gemvRowBytes(cb.dtype, self.sel_rank) == 0) return error.UnsupportedTensorType;
+        }
 
         if (self.block_size == 0 or self.block_size > max_block_size) {
             std.log.err("dflash2: unsupported block_size {d} (max {d})", .{ self.block_size, max_block_size });
             return error.MissingTensor;
         }
+        // proposeBlock looks the mask token up in the target embedding table.
+        if (self.mask_token_id >= self.vocab_size) return error.InvalidModelConfig;
         if (self.conv_group == 0 or self.n_embd % self.conv_group != 0) {
             std.log.err("dflash2: conv_group_size {d} must divide hidden_size {d}", .{ self.conv_group, self.n_embd });
             return error.MissingTensor;
@@ -308,32 +318,39 @@ pub const DFlash2Model = struct {
         self.norm_fc = try self.loadNormAny(&.{ "hidden_norm.weight", "fc_norm.weight" }, e);
         self.norm_final = try self.loadNormAny(&.{ "norm.weight", "output_norm.weight" }, e);
         self.norm_input = try a.alloc([]f32, nl);
+        @memset(self.norm_input, &.{});
         self.norm_post = try a.alloc([]f32, nl);
+        @memset(self.norm_post, &.{});
         self.norm_q = try a.alloc([]f32, nl);
+        @memset(self.norm_q, &.{});
         self.norm_k = try a.alloc([]f32, nl);
-        self.conv_base = try a.alloc([]f32, nl);
+        @memset(self.norm_k, &.{});
+        self.conv_base_attn = try a.alloc([]f32, nl);
+        @memset(self.conv_base_attn, &.{});
+        self.conv_base_mlp = try a.alloc([]f32, nl);
+        @memset(self.conv_base_mlp, &.{});
         for (0..nl) |li| {
             const lid: u32 = @intCast(li);
             self.norm_input[li] = try self.loadLayerNorm(lid, .input, e);
             self.norm_post[li] = try self.loadLayerNorm(lid, .post, e);
             self.norm_q[li] = try self.loadLayerNorm(lid, .q_norm, hd);
             self.norm_k[li] = try self.loadLayerNorm(lid, .k_norm, hd);
-            // Base kernels stacked as [stage][K*E]; dequantized to f32 (source
-            // may be bf16, raw pointer casts are not alignment-safe).
-            const cb_t = try self.layerTensor(lid, "conv_a_base");
-            const elems: usize = 2 * @as(usize, self.conv_kernel) * e;
-            if (cb_t.numElements() != elems) {
-                std.log.err("dflash2: conv base kernel has {d} elems, expected {d}", .{ cb_t.numElements(), elems });
-                return error.MissingTensor;
+            self.conv_base_attn[li] = try self.loadConvBase(lid, .attn);
+            self.conv_base_mlp[li] = try self.loadConvBase(lid, .mlp);
+            inline for (.{ ConvModule.attn, ConvModule.mlp }) |module| {
+                const proj = try self.convProj(lid, module);
+                if (proj.numElements() != 2 * k_groups * e) {
+                    std.log.err("dflash2: conv kernel projection has {d} elems, expected {d}", .{ proj.numElements(), 2 * k_groups * e });
+                    return error.MissingTensor;
+                }
             }
-            const cb = try a.alloc(f32, elems);
-            quant.dequantToF32(cb, cb_t.data_ptr, cb_t.dtype, elems);
-            self.conv_base[li] = cb;
         }
 
         // Context caches.
         self.ctx_k = try a.alloc([]f32, nl);
+        @memset(self.ctx_k, &.{});
         self.ctx_v = try a.alloc([]f32, nl);
+        @memset(self.ctx_v, &.{});
         for (0..nl) |li| {
             self.ctx_k[li] = try a.alloc(f32, self.cap * kvd);
             @memset(self.ctx_k[li], 0);
@@ -350,6 +367,7 @@ pub const DFlash2Model = struct {
         self.blk_attn = try a.alloc(f32, S * @max(qd, ff));
         self.cnv_a = try a.alloc(f32, S * e);
         self.cnv_b = try a.alloc(f32, S * e);
+        self.conv_dyn_rows = try a.alloc(f32, S * 2 * k_groups);
         self.conv_dyn0 = try a.alloc(f32, S * k_groups);
         self.conv_dyn1 = try a.alloc(f32, S * k_groups);
         self.ff_gate = try a.alloc(f32, S * ff);
@@ -378,37 +396,30 @@ pub const DFlash2Model = struct {
         return self;
     }
 
+    /// Free every buffer init allocated, after a backend sync. Safe on a
+    /// partially initialized model (init's error path calls it).
     pub fn deinit(self: *DFlash2Model) void {
         self.be.sync();
         const a = self.allocator;
         if (self.target_layer_ids.len > 0) a.free(self.target_layer_ids);
         if (self.norm_fc.len > 0) a.free(self.norm_fc);
         if (self.norm_final.len > 0) a.free(self.norm_final);
-        for (0..self.norm_input.len) |i| {
-            if (self.norm_input[i].len > 0) a.free(self.norm_input[i]);
-            if (self.norm_post[i].len > 0) a.free(self.norm_post[i]);
-            if (self.norm_q[i].len > 0) a.free(self.norm_q[i]);
-            if (self.norm_k[i].len > 0) a.free(self.norm_k[i]);
-            if (self.conv_base[i].len > 0) a.free(self.conv_base[i]);
-        }
-        if (self.norm_input.len > 0) a.free(self.norm_input);
-        if (self.norm_post.len > 0) a.free(self.norm_post);
-        if (self.norm_q.len > 0) a.free(self.norm_q);
-        if (self.norm_k.len > 0) a.free(self.norm_k);
-        if (self.conv_base.len > 0) a.free(self.conv_base);
-        for (0..self.ctx_k.len) |i| {
-            if (self.ctx_k[i].len > 0) a.free(self.ctx_k[i]);
-            if (self.ctx_v[i].len > 0) a.free(self.ctx_v[i]);
-        }
-        if (self.ctx_k.len > 0) a.free(self.ctx_k);
-        if (self.ctx_v.len > 0) a.free(self.ctx_v);
         inline for (.{
-            &self.blk_x,       &self.blk_h,      &self.blk_q,     &self.blk_k,
-            &self.blk_v,       &self.blk_attn,   &self.cnv_a,     &self.cnv_b,
-            &self.conv_dyn0,   &self.conv_dyn1,  &self.ff_gate,   &self.ff_up,
-            &self.attn_scores, &self.logits_buf, &self.sel_hid,   &self.sel_edge,
-            &self.sel_g,       &self.sel_b_row,  &self.sel_a_row, &self.ing_fused,
-            &self.ing_k,       &self.ing_v,
+            &self.norm_input,     &self.norm_post,     &self.norm_q, &self.norm_k,
+            &self.conv_base_attn, &self.conv_base_mlp, &self.ctx_k,  &self.ctx_v,
+        }) |table| {
+            for (table.*) |buf| {
+                if (buf.len > 0) a.free(buf);
+            }
+            if (table.len > 0) a.free(table.*);
+        }
+        inline for (.{
+            &self.blk_x,         &self.blk_h,       &self.blk_q,      &self.blk_k,
+            &self.blk_v,         &self.blk_attn,    &self.cnv_a,      &self.cnv_b,
+            &self.conv_dyn_rows, &self.conv_dyn0,   &self.conv_dyn1,  &self.ff_gate,
+            &self.ff_up,         &self.attn_scores, &self.logits_buf, &self.sel_hid,
+            &self.sel_edge,      &self.sel_g,       &self.sel_b_row,  &self.sel_a_row,
+            &self.ing_fused,     &self.ing_k,       &self.ing_v,
         }) |buf| {
             if (buf.len > 0) a.free(buf.*);
         }
@@ -547,6 +558,33 @@ pub const DFlash2Model = struct {
         return self.dequantNorm(t, n);
     }
 
+    /// Which sublayer a convolution wraps: `attention_conv` or `mlp_conv`.
+    const ConvModule = enum { attn, mlp };
+
+    fn convProj(self: *const DFlash2Model, li: u32, module: ConvModule) !TensorInfo {
+        return switch (module) {
+            .attn => self.layerTensor(li, "conv_a_proj"),
+            .mlp => self.layerTensor(li, "conv_b_proj"),
+        };
+    }
+
+    /// Dequantize one module's base kernel, stacked as [stage][K*E] (source
+    /// may be bf16; raw pointer casts are not alignment-safe).
+    fn loadConvBase(self: *DFlash2Model, li: u32, module: ConvModule) ![]f32 {
+        const t = switch (module) {
+            .attn => try self.layerTensor(li, "conv_a_base"),
+            .mlp => try self.layerTensor(li, "conv_b_base"),
+        };
+        const elems: usize = 2 * @as(usize, self.conv_kernel) * self.n_embd;
+        if (t.numElements() != elems) {
+            std.log.err("dflash2: conv base kernel has {d} elems, expected {d}", .{ t.numElements(), elems });
+            return error.MissingTensor;
+        }
+        const buf = try self.allocator.alloc(f32, elems);
+        quant.dequantToF32(buf, t.data_ptr, t.dtype, elems);
+        return buf;
+    }
+
     /// Dequantize one RMSNorm weight. SafeTensors checkpoints store raw HF
     /// RMSNorm weights (out = x/rms * (1+w)); bake the +1 here. GGUF converters
     /// and MLX sanitizers pre-bake it.
@@ -628,7 +666,7 @@ pub const DFlash2Model = struct {
         }
         const e: usize = self.n_embd;
         const kvd: usize = @as(usize, self.n_head_kv) * self.head_dim;
-        const concat_dim: usize = @as(usize, self.target_layer_ids.len) * e;
+        const concat_dim: usize = self.target_layer_ids.len * e;
         const fc = try self.tensor(&.{ "fc.weight", "dflash.fc.weight" }, concat_dim * e, "fusion fc");
 
         for (0..n_pos) |pi| {
@@ -660,9 +698,11 @@ pub const DFlash2Model = struct {
                 @memcpy(self.ctx_k[li][slot * kvd ..][0..kvd], self.ing_k[0..kvd]);
                 @memcpy(self.ctx_v[li][slot * kvd ..][0..kvd], self.ing_v[0..kvd]);
             }
+            // Per position, so an error on a later one leaves the ring and
+            // the counter in agreement.
+            self.ctx_count = abs_pos + 1;
+            self.kv_seq_len = self.ctx_count;
         }
-        self.ctx_count = start + n_pos;
-        self.kv_seq_len = self.ctx_count;
     }
 
     /// Draft one block: `gamma` proposal tokens following `anchor`.
@@ -714,22 +754,24 @@ pub const DFlash2Model = struct {
         // ── Backbone: conv-wrapped transformer layers ────────────
         // Attention sublayer: x = resid + conv1(attn(conv0(norm(resid))))
         // MLP sublayer:      x = resid + conv1(mlp(conv0(norm(resid))))
+        // Each sublayer has its own conv module; both stages' dynamic
+        // coefficients come from that module's projection of norm(resid).
         for (0..self.n_layers) |li| {
             if (self.cancelled.load(.monotonic)) return error.Cancelled;
             const lid: u32 = @intCast(li);
 
             self.be.rmsNormBatched(self.blk_x.ptr, self.norm_input[li].ptr, self.blk_h.ptr, slots, e, self.rms_eps);
-            try self.runConvProj(lid, 0, slots, k_groups);
-            self.cnvStage(0, slots, li, self.blk_h, self.cnv_a);
+            try self.runConvProj(lid, .attn, slots, k_groups);
+            self.cnvStage(.attn, 0, slots, li, self.blk_h, self.cnv_a);
             try self.attention(lid, slots, anchor_pos); // consumes cnv_a, writes blk_h
-            self.cnvStage(1, slots, li, self.blk_h, self.cnv_b);
+            self.cnvStage(.attn, 1, slots, li, self.blk_h, self.cnv_b);
             for (0..slots * e) |i| self.blk_x[i] += self.cnv_b[i];
 
             self.be.rmsNormBatched(self.blk_x.ptr, self.norm_post[li].ptr, self.blk_h.ptr, slots, e, self.rms_eps);
-            try self.runConvProj(lid, 1, slots, k_groups);
-            self.cnvStage(0, slots, li, self.blk_h, self.cnv_a);
+            try self.runConvProj(lid, .mlp, slots, k_groups);
+            self.cnvStage(.mlp, 0, slots, li, self.blk_h, self.cnv_a);
             try self.mlp(lid, slots); // consumes cnv_a, writes blk_attn[..S*e]
-            self.cnvStage(1, slots, li, self.blk_attn, self.cnv_b);
+            self.cnvStage(.mlp, 1, slots, li, self.blk_attn, self.cnv_b);
             for (0..slots * e) |i| self.blk_x[i] += self.cnv_b[i];
         }
 
@@ -831,14 +873,19 @@ pub const DFlash2Model = struct {
         return gamma;
     }
 
-    /// Apply one convolution stage: groupedDynamicConv over `src` rows using
-    /// this layer's dequantized base kernel and the staged dynamic coefficients.
-    fn cnvStage(self: *const DFlash2Model, stage: usize, slots: usize, li: usize, src: []const f32, dst: []f32) void {
+    /// Apply one stage of `module`'s convolution: groupedDynamicConv over `src`
+    /// rows using that module's dequantized base kernel for `stage` and the
+    /// dynamic coefficients runConvProj staged for the same module.
+    fn cnvStage(self: *const DFlash2Model, module: ConvModule, stage: usize, slots: usize, li: usize, src: []const f32, dst: []f32) void {
         const e: usize = self.n_embd;
         const k_groups: usize = @as(usize, self.conv_kernel) * (e / self.conv_group);
         const dyn = if (stage == 0) self.conv_dyn0 else self.conv_dyn1;
         const base_off = stage * @as(usize, self.conv_kernel) * e;
-        const base = self.conv_base[li][base_off..][0 .. @as(usize, self.conv_kernel) * e];
+        const bases = switch (module) {
+            .attn => self.conv_base_attn,
+            .mlp => self.conv_base_mlp,
+        };
+        const base = bases[li][base_off..][0 .. @as(usize, self.conv_kernel) * e];
         dflash2_alg.groupedDynamicConv(
             src[0 .. slots * e],
             dyn[0 .. slots * k_groups],
@@ -851,25 +898,23 @@ pub const DFlash2Model = struct {
         );
     }
 
-    /// kernel_projection for one conv stage: per-row GEMV producing [K*groups]
-    /// dynamic coefficients. Stage-1 weights are the upper row-block of the
-    /// projection matrix (reference packs [2 taps] along the output dim).
-    fn runConvProj(self: *DFlash2Model, lid: u32, stage: usize, slots: usize, k_groups: usize) !void {
-        const proj_full = switch (stage) {
-            0 => try self.layerTensor(lid, "conv_a_proj"),
-            else => try self.layerTensor(lid, "conv_b_proj"),
-        };
+    /// kernel_projection of `module` over blk_h: one full-matrix GEMV per row
+    /// producing [2][K*groups] coefficients, split into conv_dyn0 (stage 0,
+    /// lower row-block) and conv_dyn1 (stage 1, upper row-block). Running the
+    /// whole matrix keeps quantized companions (MLX scales) aligned with it.
+    fn runConvProj(self: *DFlash2Model, lid: u32, module: ConvModule, slots: usize, k_groups: usize) !void {
+        const proj = try self.convProj(lid, module);
         const e: usize = self.n_embd;
-        const out_dim: usize = k_groups;
-        const row_bytes = backend_mod.gemvRowBytes(proj_full.dtype, e);
-        if (row_bytes == 0) return error.MissingTensor;
-        var proj = proj_full;
-        proj.data_ptr += @as(usize, stage) * out_dim * row_bytes;
-        const dyn = if (stage == 0) &self.conv_dyn0 else &self.conv_dyn1;
+        const out_dim: usize = 2 * k_groups;
         for (0..slots) |s| {
-            self.dispatchGemv(self.blk_h[s * e ..].ptr, proj, dyn.*[s * k_groups ..].ptr, out_dim, e);
+            self.dispatchGemv(self.blk_h[s * e ..].ptr, proj, self.conv_dyn_rows[s * out_dim ..].ptr, out_dim, e);
         }
         self.be.sync();
+        for (0..slots) |s| {
+            const row = self.conv_dyn_rows[s * out_dim ..][0..out_dim];
+            @memcpy(self.conv_dyn0[s * k_groups ..][0..k_groups], row[0..k_groups]);
+            @memcpy(self.conv_dyn1[s * k_groups ..][0..k_groups], row[k_groups..]);
+        }
     }
 
     /// Non-causal block attention with sliding-window masked context.
@@ -1066,4 +1111,270 @@ test "dflash2 geometry defaults match Qwen3.8-27B-DFlash2 config" {
     try std.testing.expectEqual(@as(u32, 16), m.conv_group);
     try std.testing.expectEqual(@as(u32, 256), m.sel_rank);
     try std.testing.expectEqual(@as(u32, 16), m.sel_top_k);
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A two-layer drafter with seeded f32 weights under GGUF tensor names, on the
+// CPU backend. The target embedding and LM head live in the same mock format.
+
+const MockFormat = model_mod.MockFormat;
+
+/// Synthetic checkpoint plus the model built from it. Pinned: initialize in place.
+const TestDFlash2 = struct {
+    const embd: usize = 8;
+    const n_head: usize = 2;
+    const n_head_kv: usize = 1;
+    const head_dim: usize = 4;
+    const n_ff: usize = 8;
+    const vocab: usize = 16;
+    const n_layers: usize = 2;
+    const block: usize = 4;
+    const conv_kernel: usize = 2;
+    const conv_group: usize = 4;
+    const rank: usize = 4;
+    const top_k: usize = 2;
+    const window: usize = 8;
+    const ctx: u32 = 64;
+    const k_groups: usize = conv_kernel * (embd / conv_group);
+    const concat_dim: usize = n_layers * embd;
+    const gamma: u32 = block - 1;
+    const weight_seed: u64 = 0xdf2;
+    const weight_scale: f32 = 0.25;
+
+    const meta_u32 = [_]MockFormat.MetaU32{
+        .{ .key = "dflash.num_layers", .value = n_layers },
+        .{ .key = "dflash.hidden_size", .value = embd },
+        .{ .key = "dflash.num_attention_heads", .value = n_head },
+        .{ .key = "dflash.num_key_value_heads", .value = n_head_kv },
+        .{ .key = "dflash.head_dim", .value = head_dim },
+        .{ .key = "dflash.intermediate_size", .value = n_ff },
+        .{ .key = "dflash.vocab_size", .value = vocab },
+        .{ .key = "sliding_window", .value = window },
+        .{ .key = "dflash.block_size", .value = block },
+        .{ .key = "dflash.mask_token_id", .value = vocab - 1 },
+        .{ .key = "dflash.conv_kernel_size", .value = conv_kernel },
+        .{ .key = "dflash.conv_group_size", .value = conv_group },
+        .{ .key = "dflash.selector_rank", .value = rank },
+        .{ .key = "dflash.selector_top_k", .value = top_k },
+    };
+    const meta_str = [_]MockFormat.MetaStr{.{ .key = "dflash.target_layer_ids", .value = "1,2" }};
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, is_norm: bool = false };
+    const n_global: usize = 8;
+    const per_layer: usize = 15;
+    const n_tensors: usize = n_global + per_layer * n_layers;
+    const emb_name = "token_embd.weight";
+    const head_name = "output.weight";
+
+    const specs: [n_tensors]Spec = blk: {
+        var s: [n_tensors]Spec = undefined;
+        s[0] = .{ .name = "fc.weight", .rows = embd, .cols = concat_dim };
+        s[1] = .{ .name = "hidden_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[2] = .{ .name = "norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[3] = .{ .name = "candidate_selector.hidden_projection.weight", .rows = rank, .cols = embd };
+        s[4] = .{ .name = "candidate_selector.predecessor_codebook", .rows = vocab, .cols = rank };
+        s[5] = .{ .name = "candidate_selector.successor_codebook", .rows = vocab, .cols = rank };
+        s[6] = .{ .name = emb_name, .rows = vocab, .cols = embd };
+        s[7] = .{ .name = head_name, .rows = vocab, .cols = embd };
+        for (0..n_layers) |li| {
+            const b = n_global + li * per_layer;
+            const p = std.fmt.comptimePrint("blk.{d}.", .{li});
+            s[b + 0] = .{ .name = p ++ "attn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 1] = .{ .name = p ++ "post_attention_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 2] = .{ .name = p ++ "attn_q_norm.weight", .rows = 1, .cols = head_dim, .is_norm = true };
+            s[b + 3] = .{ .name = p ++ "attn_k_norm.weight", .rows = 1, .cols = head_dim, .is_norm = true };
+            s[b + 4] = .{ .name = p ++ "attn_q.weight", .rows = n_head * head_dim, .cols = embd };
+            s[b + 5] = .{ .name = p ++ "attn_k.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 6] = .{ .name = p ++ "attn_v.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 7] = .{ .name = p ++ "attn_output.weight", .rows = embd, .cols = n_head * head_dim };
+            s[b + 8] = .{ .name = p ++ "conv_attn.base", .rows = 2 * conv_kernel, .cols = embd };
+            s[b + 9] = .{ .name = p ++ "conv_attn.kernel_proj", .rows = 2 * k_groups, .cols = embd };
+            s[b + 10] = .{ .name = p ++ "conv_ffn.base", .rows = 2 * conv_kernel, .cols = embd };
+            s[b + 11] = .{ .name = p ++ "conv_ffn.kernel_proj", .rows = 2 * k_groups, .cols = embd };
+            s[b + 12] = .{ .name = p ++ "ffn_gate.weight", .rows = n_ff, .cols = embd };
+            s[b + 13] = .{ .name = p ++ "ffn_up.weight", .rows = n_ff, .cols = embd };
+            s[b + 14] = .{ .name = p ++ "ffn_down.weight", .rows = embd, .cols = n_ff };
+        }
+        break :blk s;
+    };
+
+    const weight_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |spec| n += spec.rows * spec.cols;
+        break :blk n;
+    };
+
+    weights: [weight_count]f32,
+    tensors: [n_tensors]MockFormat.NamedTensor,
+    mock: MockFormat,
+    cpu_be: backend_mod.CpuBackend,
+    m: DFlash2Model,
+
+    /// Seed the weights and tensor table. Does not build the model.
+    fn initWeights(self: *TestDFlash2) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off: usize = 0;
+        for (specs, 0..) |spec, i| {
+            const w = self.weights[off..][0 .. spec.rows * spec.cols];
+            for (w) |*x| x.* = if (spec.is_norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+            self.tensors[i] = .{ .name = spec.name, .info = .{
+                .name = spec.name,
+                .n_dims = 2,
+                .dims = .{ spec.cols, spec.rows, 0, 0 },
+                .dtype = .f32,
+                .data_ptr = @ptrCast(w.ptr),
+            } };
+            off += w.len;
+        }
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = &meta_u32, .meta_str = &meta_str };
+        self.cpu_be = .{};
+    }
+
+    /// Build the model over the current weights and bind the target tensors.
+    fn load(self: *TestDFlash2, ctx_size: u32) !void {
+        const f = self.mock.format();
+        self.m = try DFlash2Model.init(std.testing.allocator, f, .{ .cpu = &self.cpu_be }, ctx_size, .f32, .f32, null);
+        self.m.bindTarget(f.getTensor(emb_name).?, f.getTensor(head_name).?, f);
+    }
+
+    fn deinit(self: *TestDFlash2) void {
+        self.m.deinit();
+    }
+
+    /// Mutable weights of the named tensor.
+    fn weightsOf(self: *TestDFlash2, name: []const u8) []f32 {
+        var off: usize = 0;
+        for (specs) |spec| {
+            const n = spec.rows * spec.cols;
+            if (std.mem.eql(u8, spec.name, name)) return self.weights[off..][0..n];
+            off += n;
+        }
+        unreachable;
+    }
+
+    /// Deterministic context features for `n` positions.
+    fn features(comptime n: usize) [n * concat_dim]f32 {
+        var out: [n * concat_dim]f32 = undefined;
+        for (&out, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 5 + 1) % 11)) / 11.0 - 0.5;
+        return out;
+    }
+
+    /// Greedy proposal logits for `anchor` at the current context length.
+    fn propose(self: *TestDFlash2, anchor: u32, rows: *[gamma][vocab]f32) !void {
+        var prng = std.Random.DefaultPrng.init(0);
+        var toks: [gamma]u32 = undefined;
+        var row_slices: [gamma][]f32 = undefined;
+        for (&row_slices, rows) |*s, *r| s.* = r;
+        const n = try self.m.proposeBlock(anchor, self.m.contextLen(), gamma, 0, prng.random(), &toks, &row_slices);
+        try std.testing.expectEqual(gamma, n);
+    }
+
+    /// Fresh model over the current weights: ingest 3 positions, then propose.
+    fn freshLogits(self: *TestDFlash2, rows: *[gamma][vocab]f32) !void {
+        try self.load(ctx);
+        defer self.deinit();
+        const feat = features(3);
+        try self.m.ingestContext(&feat, 0, 3);
+        try self.propose(3, rows);
+    }
+};
+
+fn initDeinitDFlash2(allocator: Allocator, mock: *MockFormat, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try DFlash2Model.init(allocator, mock.format(), .{ .cpu = cpu_be }, TestDFlash2.ctx, .f32, .f32, null);
+    m.deinit();
+}
+
+test "dflash2 init frees everything when an allocation fails" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitDFlash2, .{ &t.mock, &t.cpu_be });
+}
+
+test "dflash2 ingestContext keeps the positions written before KVCacheFull" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    const small_ctx: u32 = 3;
+    try t.load(small_ctx);
+    defer t.deinit();
+    const feat = TestDFlash2.features(5);
+    try std.testing.expectError(error.KVCacheFull, t.m.ingestContext(&feat, 0, 5));
+    try std.testing.expectEqual(@as(usize, small_ctx), t.m.contextLen());
+    try std.testing.expectEqual(@as(usize, small_ctx), t.m.kv_seq_len);
+}
+
+fn expectLogitsDiffer(a: *const [TestDFlash2.gamma][TestDFlash2.vocab]f32, b: *const [TestDFlash2.gamma][TestDFlash2.vocab]f32) !void {
+    const min_diff: f32 = 1e-4;
+    for (a, b) |ra, rb| {
+        for (ra, rb) |x, y| if (@abs(x - y) > min_diff) return;
+    }
+    return error.TestExpectedLogitsToDiffer;
+}
+
+/// Logits must change when `name[first_row..first_row+n_rows]` changes.
+fn expectWeightsAffectLogits(name: []const u8, first_row: usize, n_rows: usize) !void {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    var base: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.freshLogits(&base);
+    const w = t.weightsOf(name)[first_row * TestDFlash2.embd ..][0 .. n_rows * TestDFlash2.embd];
+    for (w) |*x| x.* += 0.5;
+    var changed: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.freshLogits(&changed);
+    try expectLogitsDiffer(&base, &changed);
+}
+
+test "dflash2 attention post-conv uses the attention kernel projection stage-1 rows" {
+    try expectWeightsAffectLogits("blk.0.conv_attn.kernel_proj", TestDFlash2.k_groups, TestDFlash2.k_groups);
+}
+
+test "dflash2 mlp pre-conv uses the mlp kernel projection stage-0 rows" {
+    try expectWeightsAffectLogits("blk.0.conv_ffn.kernel_proj", 0, TestDFlash2.k_groups);
+}
+
+test "dflash2 mlp convs use the mlp base kernel" {
+    try expectWeightsAffectLogits("blk.0.conv_ffn.base", 0, 2 * TestDFlash2.conv_kernel);
+}
+
+test "dflash2 proposeBlock does not depend on the previous proposal" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    try t.load(TestDFlash2.ctx);
+    defer t.deinit();
+    const feat = TestDFlash2.features(3);
+    try t.m.ingestContext(&feat, 0, 3);
+    var first: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(3, &first);
+    var other: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(9, &other);
+    var again: [TestDFlash2.gamma][TestDFlash2.vocab]f32 = undefined;
+    try t.propose(3, &again);
+    for (first, again) |ra, rb| try std.testing.expectEqualSlices(f32, &ra, &rb);
+}
+
+test "dflash2 init rejects a selector codebook with no fixed row size" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    for (&t.tensors) |*nt| {
+        if (std.mem.eql(u8, nt.name, "candidate_selector.successor_codebook")) nt.info.dtype = .mlx_q;
+    }
+    try std.testing.expectError(error.UnsupportedTensorType, t.load(TestDFlash2.ctx));
+}
+
+test "dflash2 init rejects a mask token outside the vocabulary" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    var meta = TestDFlash2.meta_u32;
+    for (&meta) |*m| {
+        if (std.mem.eql(u8, m.key, "dflash.mask_token_id")) m.value = TestDFlash2.vocab;
+    }
+    t.mock.meta_u32 = &meta;
+    try std.testing.expectError(error.InvalidModelConfig, t.load(TestDFlash2.ctx));
 }
