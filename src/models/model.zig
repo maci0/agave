@@ -888,6 +888,15 @@ pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
     }
 }
 
+/// Warn at init when `--kv-type` asks for anything but f32 from a model whose
+/// KV is f32 paged blocks: the CPU `sdpaPaged` reads and writes f32 whatever
+/// type it is passed, so block 0 must be f32 too or the first paged step
+/// reads it in the wrong layout.
+pub fn warnKvTypesIgnored(comptime model_name: []const u8, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
+    if (kv_type_k == .f32 and kv_type_v == .f32) return;
+    std.log.warn(model_name ++ ": KV cache stays f32, requested K {s} / V {s} is not supported", .{ kv_type_k.name(), kv_type_v.name() });
+}
+
 /// True when the next position falls outside paged KV block 0, so attention
 /// must read through the paged block table instead of block 0 alone.
 /// Always false under a tiered cache: `checkTieredKvSpan` stops it first.
@@ -991,9 +1000,10 @@ pub const ModelStorage = union(enum) {
     /// Returns a ModelStorage union holding the initialized concrete model.
     pub fn initFromArch(arch: Arch, allocator: std.mem.Allocator, fmt: format_mod.Format, be: backend_mod.Backend, ctx_size: u32, kv_type_k: KvQuantType, kv_type_v: KvQuantType, kv_boundary_v: u32, kv_eviction_budget: u32, tiered_cache: ?*TieredKvCache, tp_rank: u32, tp_degree: u32) !ModelStorage {
         // nvfp4_ds_mla packs 512-d MLA records (448 NoPE NVFP4 + 64 RoPE f16).
-        // GQA heads would treat the last 64 elems of a concatenated vector as RoPE.
+        // GQA heads would treat the last 64 elems of a concatenated vector as RoPE,
+        // so other architectures refuse it at load (use --kv-type q8_0 or f16).
         if ((kv_type_k.cpuSdpaOnly() or kv_type_v.cpuSdpaOnly()) and arch != .deepseek4)
-            @panic("nvfp4_ds_mla is DeepSeek MLA only, use --kv-type q8_0 or f16");
+            return error.KvTypeNeedsDeepSeekMla;
         switch (arch) {
             inline .gemma4, .diffusion_gemma, .qwen35, .qwen4exp, .qwen4_exp, .deepseek4, .llama4, .dflash2 => |a| {
                 if (comptime !a.isEnabled()) unreachable;
@@ -2441,6 +2451,12 @@ test "resetKvCache frees old blocks and resets sequence state" {
     try std.testing.expectEqual(free_before_reset - 2, paged.freeCount());
 
     block_allocator.freeSeqTable(&mock.seq_table);
+}
+
+test "initFromArch refuses the DeepSeek MLA KV type for other architectures" {
+    var mock = MockFormat{ .tensors = &.{} };
+    var cpu = backend_mod.CpuBackend{};
+    try std.testing.expectError(error.KvTypeNeedsDeepSeekMla, ModelStorage.initFromArch(.llama4, std.testing.allocator, mock.format(), .{ .cpu = &cpu }, 0, .nvfp4_ds_mla, .f32, 0, 0, null, 0, 1));
 }
 
 test "resetKvCache keeps a valid table when the new table allocation fails" {

@@ -160,10 +160,6 @@ pub const Llama4Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType,
-    kv_type_v: kv_quant.KvQuantType,
-    /// Number of boundary layers (first/last N) that use f16 V.
-    kv_boundary_v: u32 = 0,
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
@@ -178,6 +174,7 @@ pub const Llama4Model = struct {
     /// When `tiered_cache` is provided, the model uses tiered block allocation
     /// instead of creating its own PagedKvCache (the tiered cache is owned externally).
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Llama4Model {
+        model_mod.warnKvTypesIgnored("llama4", kv_type_k, kv_type_v);
         const arch = f.getMetaStr("general.architecture") orelse "llama4";
         const n_layers = f.getArchU32(arch, "block_count") orelse default_n_layers;
         const n_embd = f.getArchU32(arch, "embedding_length") orelse default_n_embd;
@@ -228,8 +225,6 @@ pub const Llama4Model = struct {
             .fmt = f,
             .be = be,
             .allocator = allocator,
-            .kv_type_k = kv_type_k,
-            .kv_type_v = kv_type_v,
             .tiered_cache = tiered_cache,
         };
 
@@ -1059,15 +1054,6 @@ pub const Llama4Model = struct {
 
     // ── Helpers ──────────────────────────────────────────────────
 
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v.
-    inline fn layerVType(self: *const Llama4Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
-    }
-
     /// Get flat f32 view of KV cache for a layer from paged/tiered blocks.
     fn getLayerKvView(self: *Llama4Model, layer: usize) kvcache.KvF32View {
         const num_blocks = self.seq_table.block_table[layer].len;
@@ -1194,27 +1180,6 @@ test "Llama4 isNopeLayer with interval 0, no NoPE layers" {
     try std.testing.expect(!m.isNopeLayer(47));
 }
 
-test "Llama4 layerVType boundary protection" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-
-    // No boundary
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(47));
-
-    // Boundary = 4: first/last 4 layers use f16
-    m.kv_boundary_v = 4;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(3));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(4));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(24));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(43));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(44));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(47));
-}
-
 test "Llama4 NoPE temperature scaling formula" {
     // temp = log(floor((pos+1) / floor_scale) + 1) * attn_temp_scale + 1.0
     const floor_scale: f32 = 8192.0;
@@ -1281,28 +1246,6 @@ test "Llama4 isNopeLayer with interval 2, alternating" {
     try std.testing.expect(m.isNopeLayer(1)); // 2 % 2 = 0
     try std.testing.expect(!m.isNopeLayer(2)); // 3 % 2 = 1
     try std.testing.expect(m.isNopeLayer(3)); // 4 % 2 = 0
-}
-
-test "Llama4 layerVType boundary covers all layers" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-    // Boundary = 24: half the layers on each side -> all layers get f16
-    m.kv_boundary_v = 24;
-    for (0..48) |i| {
-        try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(@intCast(i)));
-    }
-}
-
-test "Llama4 layerVType boundary = 1, only first and last layer" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-    m.kv_boundary_v = 1;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(46));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(47));
 }
 
 test "Llama4 default constants are consistent" {
@@ -1400,23 +1343,6 @@ test "fuzz: all llama4 pub functions" {
             // isNopeLayer invariant: result matches modular arithmetic
             const expected_nope = ((fuzz_layer +% 1) % fuzz_interval) == 0;
             try std.testing.expectEqual(expected_nope, m.isNopeLayer(fuzz_layer));
-
-            // layerVType invariant: boundary=0 always returns kv_type_v
-            m.n_layers = @as(u32, raw[2]) +| 2;
-            m.kv_type_v = .turbo3;
-            m.kv_boundary_v = 0;
-            const layer_idx: u32 = raw[3] % m.n_layers;
-            try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(layer_idx));
-
-            // layerVType with boundary: first/last b layers get f16
-            const b = raw[4] % (m.n_layers / 2 + 1);
-            m.kv_boundary_v = b;
-            const vt = m.layerVType(layer_idx);
-            if (b > 0 and (layer_idx < b or layer_idx >= m.n_layers - b)) {
-                try std.testing.expectEqual(kv_quant.KvQuantType.f16, vt);
-            } else if (b == 0) {
-                try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, vt);
-            }
 
             // cancel: sets the atomic flag
             try std.testing.expect(!m.cancelled.load(.monotonic));

@@ -168,10 +168,6 @@ pub const Qwen35Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType = .f32,
-    kv_type_v: kv_quant.KvQuantType = .f32,
-    /// Number of boundary layers (first/last N) that use f16 V to protect attention quality.
-    kv_boundary_v: u32 = 0,
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
@@ -259,6 +255,7 @@ pub const Qwen35Model = struct {
     /// Initialize a Qwen3.5 model from format metadata and weights.
     /// When `tiered_cache` is provided, uses tiered block allocation instead of PagedKvCache.
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Qwen35Model {
+        model_mod.warnKvTypesIgnored("qwen35", kv_type_k, kv_type_v);
         var self = Qwen35Model{
             .fmt = f,
             .be = be,
@@ -266,8 +263,6 @@ pub const Qwen35Model = struct {
             .is_safetensors = f.is_safetensors,
             .rms_plus_one_baked = f.is_safetensors and f.qwen35MlxNormsShifted(),
         };
-        self.kv_type_k = kv_type_k;
-        self.kv_type_v = kv_type_v;
         const arch = f.getMetaStr("general.architecture") orelse "qwen35";
         if (f.getArchU32(arch, "block_count")) |v| self.n_layers = v;
         if (f.getArchU32(arch, "embedding_length")) |v| self.n_embd = v;
@@ -850,15 +845,6 @@ pub const Qwen35Model = struct {
     fn isFullAttn(self: *const Qwen35Model, layer: u32) bool {
         if (self.full_attn_interval == 0) return true;
         return ((layer + 1) % self.full_attn_interval) == 0;
-    }
-
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v (which may be turbo4/turbo3/etc).
-    inline fn layerVType(self: *const Qwen35Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
     }
 
     /// Flush GPU work for accurate profiling timestamps.
@@ -2537,28 +2523,6 @@ test "isFullAttn with interval 0, all layers are full attention" {
     try std.testing.expect(m.isFullAttn(31));
 }
 
-test "layerVType boundary protection" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 32;
-    m.kv_type_v = .turbo4;
-
-    // No boundary, all layers use configured type
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(15));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(31));
-
-    // Boundary = 2: first 2 and last 2 layers use f16
-    m.kv_boundary_v = 2;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(2));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(15));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(29));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(30));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(31));
-}
-
 test "ssmConvChannels default config" {
     var m: Qwen35Model = undefined;
     m.ssm_d_inner = 2048;
@@ -2644,30 +2608,6 @@ test "rmsNormPlusOne correctness" {
     try std.testing.expectApproxEqAbs(2.0 * inv_rms, output[1], 1e-5);
     try std.testing.expectApproxEqAbs(3.0 * inv_rms, output[2], 1e-5);
     try std.testing.expectApproxEqAbs(4.0 * inv_rms, output[3], 1e-5);
-}
-
-test "layerVType boundary = 1 single-layer protection" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 8;
-    m.kv_type_v = .turbo3;
-    m.kv_boundary_v = 1;
-    // Only first and last layer use f16
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(3));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(6));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(7));
-}
-
-test "layerVType boundary covers all layers" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 8;
-    m.kv_type_v = .turbo4;
-    // boundary = 4, n_layers = 8: first 4 + last 4 = all 8 layers use f16
-    m.kv_boundary_v = 4;
-    for (0..8) |i| {
-        try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(@intCast(i)));
-    }
 }
 
 test "isFullAttn with interval 2, alternating" {
@@ -2800,17 +2740,6 @@ test "fuzz: all qwen35 functions" {
                 if (interval == 0) {
                     try std.testing.expect(result);
                 }
-            }
-
-            // ── 2. layerVType: boundary layer protection ──
-            {
-                var m: Qwen35Model = undefined;
-                m.n_layers = 32;
-                m.kv_type_v = .turbo4;
-                m.kv_boundary_v = smith.valueWithHash(u32, 2) % 17;
-                const li = smith.valueWithHash(u32, 3) % 32;
-                const vt = m.layerVType(li);
-                _ = vt;
             }
 
             // ── 3. ssmConvChannels: arithmetic helper ──

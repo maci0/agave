@@ -165,8 +165,6 @@ pub const DiffusionGemmaModel = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType = .f32,
-    kv_type_v: kv_quant.KvQuantType = .f32,
     kv_seq_len: usize = 0,
     max_seq_len: usize = 4096,
 
@@ -193,9 +191,8 @@ pub const DiffusionGemmaModel = struct {
         kv_type_v: kv_quant.KvQuantType,
         tiered_cache: ?*TieredKvCache,
     ) !DiffusionGemmaModel {
+        model_mod.warnKvTypesIgnored("diffusion_gemma", kv_type_k, kv_type_v);
         var self = DiffusionGemmaModel{ .fmt = f, .be = be, .allocator = allocator };
-        self.kv_type_k = kv_type_k;
-        self.kv_type_v = kv_type_v;
 
         // Load architecture from SafeTensors config (JSON metadata).
         self.n_layers = f.getMetaU32("num_hidden_layers") orelse default_n_layers;
@@ -630,8 +627,8 @@ pub const DiffusionGemmaModel = struct {
                 nkv,
                 hd,
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                self.kv_type_k,
-                self.kv_type_v,
+                .f32,
+                .f32,
             );
         } else {
             const sliding: usize = if (!is_global) self.sliding_window else 0;
@@ -654,8 +651,8 @@ pub const DiffusionGemmaModel = struct {
                 self.be,
                 null,
                 0,
-                self.kv_type_k,
-                self.kv_type_v,
+                .f32,
+                .f32,
             );
             _ = sliding; // sliding window enforcement not needed for short prompts
         }
@@ -872,8 +869,8 @@ pub const DiffusionGemmaModel = struct {
                 cl,
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
                 self.be,
-                self.kv_type_k,
-                self.kv_type_v,
+                .f32,
+                .f32,
             );
 
             // Output projection.

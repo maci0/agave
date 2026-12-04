@@ -298,10 +298,6 @@ pub const Gemma4Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType = .f32,
-    kv_type_v: kv_quant.KvQuantType = .f32,
-    /// Boundary V protection: first N + last N layers use f16 for V cache.
-    kv_boundary_v: u32 = 0,
     /// KV eviction budget: max positions to keep. 0 = disabled (no eviction).
     kv_eviction_budget: u32 = 0,
     /// Dynamic budget: tracks eviction count for adaptive budget adjustment.
@@ -355,6 +351,7 @@ pub const Gemma4Model = struct {
 
     /// Initialize the Gemma 4 model from format metadata and allocate all buffers.
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Gemma4Model {
+        model_mod.warnKvTypesIgnored("gemma4", kv_type_k, kv_type_v);
         const arch = f.getMetaStr("general.architecture") orelse "gemma4";
 
         // Some QAT/text-only 12B GUF files use "gemma4_text" as the architecture key
@@ -772,8 +769,6 @@ pub const Gemma4Model = struct {
             .n_head = sl_n_head,
             .n_head_kv = sl_n_kv_head,
             .max_seq_len = max_sl,
-            .kv_type_k = kv_type_k,
-            .kv_type_v = kv_type_v,
             .tiered_cache = tiered_cache,
             .mlx_bits = f.getMetaU32("bits") orelse default_mlx_bits,
             // Gemma4 always uses norm_add_one=false: both GGUF and SafeTensors store
@@ -1800,16 +1795,6 @@ pub const Gemma4Model = struct {
     }
 
     // ── Layer implementations ─────────────────────────────────────
-
-    /// Get the effective V cache type for a layer, applying boundary protection.
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v (which may be turbo4/turbo3/etc).
-    inline fn layerVType(self: *const Gemma4Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
-    }
 
     /// Evict low-value positions from the KV cache when it is full.
     ///
@@ -3213,26 +3198,6 @@ test "Gemma4 softmaxInPlace" {
     try std.testing.expect(y[1] > y[0]);
 }
 
-test "Gemma4 layerVType boundary protection" {
-    var m: Gemma4Model = undefined;
-    m.n_layers = 30;
-    m.kv_type_v = .turbo4;
-
-    // No boundary
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(29));
-
-    // Boundary = 2
-    m.kv_boundary_v = 2;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(2));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(27));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(28));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(29));
-}
-
 test "Gemma4 ple_combination_scale" {
     // 1/sqrt(2) ~ 0.7071
     try std.testing.expectApproxEqAbs(@as(f32, 0.7071), ple_combination_scale, 0.001);
@@ -3491,28 +3456,6 @@ test "fuzz: all gemma4 functions" {
                 for (logits) |v| {
                     try std.testing.expect(math.isFinite(v));
                     try std.testing.expect(v >= -cap and v <= cap);
-                }
-            }
-
-            // -- layerVType: fuzz boundary protection logic --
-            {
-                var raw: [3]u8 = undefined;
-                smith.bytesWithHash(&raw, 2);
-                var m: Gemma4Model = undefined;
-                m.n_layers = @as(u32, raw[0] % 60) + 4;
-                m.kv_type_v = .turbo4;
-                m.kv_boundary_v = raw[1] % (m.n_layers / 2);
-                const li = raw[2] % @as(u8, @intCast(m.n_layers));
-                const result = m.layerVType(li);
-                if (m.kv_boundary_v == 0) {
-                    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, result);
-                } else {
-                    const b = m.kv_boundary_v;
-                    if (li < b or li >= m.n_layers - b) {
-                        try std.testing.expectEqual(kv_quant.KvQuantType.f16, result);
-                    } else {
-                        try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, result);
-                    }
                 }
             }
 
