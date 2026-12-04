@@ -4954,10 +4954,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         if (use_grammar) {
             if (grammar_storage) |*g| {
                 if (grammar_state_storage) |*gs| {
-                    g.maskLogits(gs, first_logits, vocab_texts) catch {
-                        std.log.warn("req={d} grammar mask OOM", .{log_request_id});
-                        return .{ .data = g_server.allocator.dupe(u8, "[grammar OOM]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
-                    };
+                    g.maskLogits(gs, first_logits, vocab_texts) catch |e| switch (e) {};
                 }
             }
         }
@@ -5078,11 +5075,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         if (use_grammar) {
             if (grammar_storage) |*g| {
                 if (grammar_state_storage) |*gs| {
-                    g.maskLogits(gs, logits, vocab_texts) catch {
-                        std.log.warn("req={d} grammar mask OOM", .{log_request_id});
-                        forward_failed = true;
-                        break;
-                    };
+                    g.maskLogits(gs, logits, vocab_texts) catch |e| switch (e) {};
                     next = math_ops.argmax(logits);
                 }
             }
@@ -7224,13 +7217,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         if (s_grammar) |*g| {
             if (s_grammar_state) |*gs| {
                 const s_first_logits = model.getLogits();
-                g.maskLogits(gs, s_first_logits, s_vocab_texts) catch {
-                    std.log.warn("req={d} stream grammar mask OOM", .{log_request_id});
-                    g_server.metrics.recordFailure();
-                    _ = sseWriteData(stream, "{\"error\":\"grammar OOM\"}");
-                    _ = sseWriteData(stream, "[DONE]");
-                    return 500;
-                };
+                g.maskLogits(gs, s_first_logits, s_vocab_texts) catch |e| switch (e) {};
                 first_gen_token = math_ops.argmax(s_first_logits);
             }
         }
@@ -7367,12 +7354,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         if (use_grammar_s) {
             if (s_grammar) |*g| {
                 if (s_grammar_state) |*gs| {
-                    g.maskLogits(gs, s_logits, s_vocab_texts) catch {
-                        std.log.warn("req={d} stream grammar mask OOM", .{log_request_id});
-                        stream_forward_failed = true;
-                        _ = sseWriteData(stream, "{\"error\":\"grammar OOM\"}");
-                        break;
-                    };
+                    g.maskLogits(gs, s_logits, s_vocab_texts) catch |e| switch (e) {};
                     next = math_ops.argmax(s_logits);
                 }
             }
