@@ -119,28 +119,26 @@ fn elapsedUs(t0_ns: i96, t1_ns: i96) i64 {
 /// Read all piped stdin into an allocated buffer.
 fn readStdinAll(allocator: std.mem.Allocator, max_size: usize) ?[]const u8 {
     var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator); // empty after toOwnedSlice
     var read_buf: [4096]u8 = undefined;
     while (true) {
-        const n = std.posix.read(stdin_file.handle, &read_buf) catch break;
+        const n = std.posix.read(stdin_file.handle, &read_buf) catch |err| {
+            eprint("Error: reading piped input failed after {d} bytes: {s}\n", .{ buf.items.len, @errorName(err) });
+            failureExit();
+        };
         if (n == 0) break;
         if (buf.items.len + n > max_size) {
             eprint("Error: piped input exceeds {d} MB limit\n", .{max_size / (1024 * 1024)});
-            buf.deinit(allocator);
             failureExit();
         }
         buf.appendSlice(allocator, read_buf[0..n]) catch {
             eprint("Error: out of memory reading piped input ({d} bytes read)\n", .{buf.items.len});
-            buf.deinit(allocator);
             failureExit();
         };
     }
-    if (buf.items.len == 0) {
-        buf.deinit(allocator);
-        return null;
-    }
+    if (buf.items.len == 0) return null;
     return buf.toOwnedSlice(allocator) catch {
         eprint("Error: out of memory finalizing piped input ({d} bytes)\n", .{buf.items.len});
-        buf.deinit(allocator);
         failureExit();
     };
 }
@@ -182,6 +180,23 @@ const default_ctx_size: u32 = 4096;
 /// Percent of the usable-memory budget that `--ctx-size auto` may spend on the
 /// KV cache. The remainder covers the resident weights and runtime overhead.
 const auto_ctx_kv_percent: usize = 80;
+/// Auto ctx-size ceiling for a model that reports no native context length.
+const auto_ctx_max_without_native: usize = 131072;
+/// System memory above which --ssd-streaming mlocks the shared-expert and
+/// router weights: at or below it, mlock costs more page cache than it saves.
+const auto_pin_min_system_mem: usize = 64 * gib_bytes;
+/// Experts per layer admitted to the LRU cache from --expert-profile-in.
+const prepin_experts_per_layer: u32 = 8;
+/// Experts per layer whose weights are mlocked from --expert-profile-in.
+const mlock_experts_per_layer: u32 = 6;
+/// Expert budget for a suffix-decoding fallback forward with no draft.
+const suffix_fallback_expert_budget: u32 = 3;
+/// Expert budget during suffix-decoding verification (MoE-Spec, arXiv 2602.16052).
+const suffix_verify_expert_budget: u32 = 4;
+/// History tokens the global n-gram pool matches against.
+const ngram_pool_tail_len: usize = 10;
+/// Rounds between verbose speculative-acceptance log lines.
+const spec_log_interval_rounds: u32 = 10;
 /// Per-token KV footprint above which the model metadata is treated as
 /// degenerate rather than large, and the auto-fit falls back to the default
 /// context. No real model comes close: this is 1 MiB of KV per token.
@@ -328,6 +343,11 @@ fn tieredMetaMissing(comptime key: []const u8) bool {
     eprint("Error: --kv-tiers needs " ++ key ++ " in the model metadata\n", .{});
     return false;
 }
+
+/// Lowest token id diffusion noise samples: ids below are special tokens.
+const diffusion_noise_min_token: u32 = 4;
+/// Exclusive upper bound on diffusion noise token ids.
+const diffusion_noise_max_token: u32 = 32000;
 
 /// RAM held back from the expert page-cache estimate for the OS, KV, and scratch.
 const ssd_cache_ram_overhead: usize = 8 * gib_bytes;
@@ -1673,8 +1693,8 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             // to the nearest byte (half-up, matching the display rounding).
             const whole_gib = @floor(gib);
             const frac_gib = gib - whole_gib;
-            const whole_bytes: usize = @as(usize, @intFromFloat(whole_gib)) * (1024 * 1024 * 1024);
-            const frac_bytes: usize = @as(usize, @intFromFloat(@floor(frac_gib * 1073741824.0 + 0.5)));
+            const whole_bytes: usize = @as(usize, @intFromFloat(whole_gib)) * gib_bytes;
+            const frac_bytes: usize = @as(usize, @intFromFloat(@floor(frac_gib * @as(f64, @floatFromInt(gib_bytes)) + 0.5)));
             break :blk whole_bytes + frac_bytes;
         },
         .ssd_cache_slots = blk: {
@@ -1798,10 +1818,6 @@ fn parseU32(s: ?[]const u8, comptime flag: []const u8) ?u32 {
 }
 fn parseU64(s: ?[]const u8, comptime flag: []const u8) ?u64 {
     return parseUint(u64, s, flag);
-}
-
-fn parseU16(s: ?[]const u8, comptime flag: []const u8) ?u16 {
-    return parseUint(u16, s, flag);
 }
 
 /// Install the `sim_clock` override from `--sim-clock-ms`, or leave the real
@@ -2762,10 +2778,10 @@ pub fn main(init: std.process.Init) !void {
             const kv_budget = std.math.mul(usize, usable, auto_ctx_kv_percent) catch std.math.maxInt(usize);
             const kv_cost = std.math.mul(usize, per_token_bytes, 100) catch std.math.maxInt(usize);
             const fit_ctx = if (per_token_bytes > 0 and per_token_bytes < max_kv_bytes_per_token)
-                std.math.divTrunc(usize, kv_budget, kv_cost) catch std.math.maxInt(usize)
+                kv_budget / kv_cost
             else
                 default_ctx_size;
-            const max_ctx = if (model_native_ctx > 0) @as(usize, model_native_ctx) else 131072;
+            const max_ctx = if (model_native_ctx > 0) @as(usize, model_native_ctx) else auto_ctx_max_without_native;
             cli.ctx_size = @intCast(@max(128, @min(fit_ctx, max_ctx)));
             std.log.info("ctx-size: auto → {d} ({d} MB available, {d} B/token KV)", .{
                 cli.ctx_size,
@@ -3301,7 +3317,7 @@ fn initAndRun(
         }
 
         // Distributed TP: connect to peers. A failed transport (e.g. peer not
-        // up yet) is fatal — running without it would allReduce over garbage.
+        // up yet) is fatal: running without it would allReduce over garbage.
         if (cli.pp_degree <= 1) if (cli.tp_peers) |peers_str| {
             const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.tp_degree, cli.transport, tp_discovery_port, be) orelse {
                 std.log.err("TP transport setup failed (rank {d}): peer unreachable, exiting", .{cli.tp_rank});
@@ -3455,11 +3471,10 @@ fn initAndRun(
                 if (p.n_experts != n_exp) {
                     eprint("Warning: expert profile '{s}' has {d} experts, model has {d}; ignored\n", .{ prof_path, p.n_experts, n_exp });
                 } else {
-                    // Pre-pin top-8 experts per layer into the LRU cache.
-                    var top_ids: [8]u32 = undefined;
+                    // Pre-pin the top experts per layer into the LRU cache.
+                    var top_ids: [prepin_experts_per_layer]u32 = undefined;
                     for (0..@min(n_lay, p.n_layers)) |li| {
-                        const k = ec.admit_prepin(@intCast(li), &top_ids, p.topExperts(@intCast(li), 8, &top_ids));
-                        _ = k;
+                        _ = ec.admitPrepin(@intCast(li), &top_ids, p.topExperts(@intCast(li), prepin_experts_per_layer, &top_ids));
                     }
                     eprint("ssd-streaming: pre-pinned hot experts from '{s}'\n", .{prof_path});
 
@@ -3469,7 +3484,7 @@ fn initAndRun(
                         var dma_count: u32 = 0;
                         var pin_buf: [128]u8 = undefined;
                         for (0..@min(n_lay, p.n_layers)) |li| {
-                            const k_pinned = p.topExperts(@intCast(li), 6, &top_ids);
+                            const k_pinned = p.topExperts(@intCast(li), mlock_experts_per_layer, &top_ids);
                             for (0..k_pinned) |j| {
                                 const eid = top_ids[j];
                                 for ([_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |suffix| {
@@ -3508,7 +3523,7 @@ fn initAndRun(
     // memory-constrained systems (≤64GB), benchmarks show mlock reduces
     // available page cache space and hurts overall throughput when model >> RAM.
     const total_mem = @import("backend/backend.zig").detectSystemMem();
-    if (cli.expert_profile_in == null and cli.ssd_streaming and expert_cache_opt != null and total_mem > 64 * 1024 * 1024 * 1024) {
+    if (cli.expert_profile_in == null and cli.ssd_streaming and expert_cache_opt != null and total_mem > auto_pin_min_system_mem) {
         var ec = &expert_cache_opt.?;
         var auto_pin: u32 = 0;
         for (0..n_lay) |li| {
@@ -4203,7 +4218,7 @@ fn initAndRun(
                     0;
                 std.log.info("KV cache received ({d} positions, first_gen={d}). Generating...", .{ kv_len, next });
                 var gen_count: u32 = 0;
-                const max_gen: u32 = @intCast(cli.max_tokens);
+                const max_gen = cli.max_tokens;
                 while (gen_count < max_gen and !isEogToken(next, eog)) {
                     var tok_slice = [1]u32{next};
                     const text = tok.tokenizer().decode(&tok_slice) catch |err| {
@@ -4525,34 +4540,42 @@ fn generateDiffusion(
     var block_count: u32 = 0;
     const max_blocks = @divCeil(cli.max_tokens, canvas_len);
 
+    const vocab_sz = model.vocabSize();
+    const noise_hi = @min(vocab_sz - 1, diffusion_noise_max_token);
+    if (noise_hi <= diffusion_noise_min_token) {
+        eprint("Error: vocabulary of {d} tokens is too small for diffusion noise\n", .{vocab_sz});
+        return;
+    }
+    const logits_len = std.math.mul(usize, canvas_len, vocab_sz) catch {
+        eprint("Error: canvas of {d} x {d} logits overflows\n", .{ canvas_len, vocab_sz });
+        return;
+    };
+    // One canvas, its logits and its lock mask serve every block.
+    const canvas = allocator.alloc(u32, canvas_len) catch {
+        eprint("Error: canvas allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(canvas);
+    const canvas_logits = allocator.alloc(f32, logits_len) catch {
+        eprint("Error: canvas logits allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(canvas_logits);
+    const locked = allocator.alloc(bool, canvas_len) catch {
+        eprint("Error: allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(locked);
+
     // Track timing.
     const gen_start_ms = milliTimestamp();
 
     while (block_count < max_blocks) : (block_count += 1) {
-        // Initialize canvas with random tokens (uniform state diffusion).
-        var canvas = allocator.alloc(u32, canvas_len) catch {
-            eprint("Error: canvas allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(canvas);
-        var canvas_logits = allocator.alloc(f32, canvas_len * model.vocabSize()) catch {
-            eprint("Error: canvas logits allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(canvas_logits);
-
         // Start with random tokens (uniform state diffusion uses random noise).
         // Mix CLI seed with block index so --seed fully determines the canvas.
-        var rng = std.Random.DefaultPrng.init(cli.seed +% @as(u64, @intCast(block_count)) +% 1);
+        var rng = std.Random.DefaultPrng.init(cli.seed +% block_count +% 1);
         noteSeed(cli);
-        const vocab_sz = model.vocabSize();
-        for (canvas) |*t| t.* = rng.random().intRangeLessThan(u32, 4, @min(vocab_sz - 1, 32000));
-
-        var locked = allocator.alloc(bool, canvas_len) catch {
-            eprint("Error: allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(locked);
+        for (canvas) |*t| t.* = rng.random().intRangeLessThan(u32, diffusion_noise_min_token, noise_hi);
         @memset(locked, false);
 
         var n_locked: u32 = 0;
@@ -4572,14 +4595,11 @@ fn generateDiffusion(
                 const logits = canvas_logits[i * vocab_sz ..][0..vocab_sz];
                 const best_tok = math_ops.argmax(logits);
                 const best_score = blk: {
-                    // Softmax probability of best token.
-                    var mx: f32 = -std.math.inf(f32);
-                    for (logits) |v| if (v > mx) {
-                        mx = v;
-                    };
+                    // Softmax probability of the best token, whose logit is the max.
+                    const mx = logits[best_tok];
                     var s: f32 = 0;
                     for (logits) |v| s += @exp(v - mx);
-                    break :blk @exp(logits[best_tok] - mx) / s;
+                    break :blk 1.0 / s;
                 };
                 if (best_score >= confidence_threshold) {
                     canvas[i] = best_tok;
@@ -4587,7 +4607,7 @@ fn generateDiffusion(
                     newly_locked += 1;
                 } else {
                     // Re-noise with a fresh random token.
-                    canvas[i] = rng.random().intRangeLessThan(u32, 4, @min(vocab_sz - 1, 32000));
+                    canvas[i] = rng.random().intRangeLessThan(u32, diffusion_noise_min_token, noise_hi);
                 }
             }
             n_locked += newly_locked;
@@ -4598,14 +4618,7 @@ fn generateDiffusion(
         }
 
         // Truncate canvas at first EOS token before output.
-        const eos_id = model.eosId();
-        var eos_pos: usize = canvas_len;
-        for (canvas, 0..) |t, i| {
-            if (t == eos_id) {
-                eos_pos = i;
-                break;
-            }
-        }
+        const eos_pos = std.mem.findScalar(u32, canvas, model.eosId()) orelse canvas_len;
         const output_canvas = canvas[0..eos_pos];
 
         // Output the (possibly truncated) canvas tokens.
@@ -4769,7 +4782,6 @@ fn generateSpeculative(
         const pflash_cfg = pflash.PFlashConfig{
             .alpha = cli.pflash_alpha,
             .block_size = cli.pflash_block_size,
-            .max_kept_ratio = 0.20,
         };
         var pflash_state = pflash.PFlashState.init(allocator, pflash_cfg, prefill_toks.len) catch |e| {
             eprint("Error: PFlash state init failed: {}\n", .{e});
@@ -4973,7 +4985,7 @@ fn generateSpeculative(
                 var np: usize = ngram_state.propose(budget, &prop);
                 if (np == 0) {
                     if (ngram_mod.global_pool) |*pl| {
-                        const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                        const tail_start = ngram_state.len -| ngram_pool_tail_len;
                         np = pl.propose(ngram_state.history[tail_start..ngram_state.len], budget, &prop);
                     }
                 }
@@ -4985,7 +4997,7 @@ fn generateSpeculative(
                 }
             }
             if (!cooldown_ng_drafted) {
-                if (use_suffix) target.setExpertBudget(3);
+                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
                 last = target.forward(last) catch |err| {
                     eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
                     break;
@@ -5030,7 +5042,7 @@ fn generateSpeculative(
             // Fallback to shared ngram pool if suffix cache has no match (server mode)
             if (n == 0) {
                 if (ngram_mod.global_pool) |*pool| {
-                    const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                    const tail_start = ngram_state.len -| ngram_pool_tail_len;
                     n = pool.propose(ngram_state.history[tail_start..ngram_state.len], effective_k, &spec_state.draft_tokens);
                 }
             }
@@ -5041,7 +5053,7 @@ fn generateSpeculative(
             // Try shared pool if local history found nothing (server mode)
             if (n == 0) {
                 if (ngram_mod.global_pool) |*pool| {
-                    const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                    const tail_start = ngram_state.len -| ngram_pool_tail_len;
                     n = pool.propose(ngram_state.history[tail_start..ngram_state.len], effective_k, &spec_state.draft_tokens);
                 }
             }
@@ -5112,7 +5124,7 @@ fn generateSpeculative(
             // N-gram / Suffix / Lookahead / DFlash2: no draft, single-token decode
             if (use_ngram or use_suffix or use_lookahead or use_dflash2) {
                 // Use reduced expert budget for fallback forward (50% less I/O)
-                if (use_suffix) target.setExpertBudget(3);
+                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
                 last = target.forward(last) catch |err| {
                     eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
                     break;
@@ -5146,7 +5158,7 @@ fn generateSpeculative(
         if (n_drafted > 0 and use_suffix) {
             target.prefetchAllLayers();
             // MoE-Spec (arXiv 2602.16052): reduce expert count during verification.
-            target.setExpertBudget(4);
+            target.setExpertBudget(suffix_verify_expert_budget);
         }
 
         // Suffix without --draft-model is is_self_draft: accept all drafts and
@@ -5207,7 +5219,7 @@ fn generateSpeculative(
                 draft_cooldown = adaptive_window;
             }
             // Log rolling acceptance rate every adaptive_window rounds when verbose
-            if (g_verbose and spec_state.total_rounds % 10 == 0 and spec_state.total_drafted > 0) {
+            if (g_verbose and spec_state.total_rounds % spec_log_interval_rounds == 0 and spec_state.total_drafted > 0) {
                 std.log.debug("spec: {d}/{d} ({d:.1}%) accepted this window, {d:.1}% overall", .{
                     recent_accepted, recent_drafted,
                     rate * 100.0,    spec_state.acceptanceRate() * 100.0,
@@ -5270,14 +5282,14 @@ fn generateSpeculative(
 
         // Stream
         if (emit and token_count - batch_start >= batch_size) {
-            flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+            flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
             batch_start = token_count;
         }
     }
 
     // Flush remaining
     if (emit and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
     }
     if (emit and !g_tty and started_output) {
         _ = std.posix.system.write(stdout_file.handle, "\n", 1);
@@ -5663,14 +5675,14 @@ fn generateAndPrintInner(
         // Stream batches, small batches for TTY (responsive), larger for pipes (efficient)
         if (emitGeneratedTokens(cli) and token_count - batch_start >= batch_size) {
             if (display.mode != .json) {
-                flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+                flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
                 batch_start = token_count;
             }
         }
     }
     // Flush remaining tokens
     if (emitGeneratedTokens(cli) and display.mode != .json and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
     }
     // Ensure a trailing newline for piped output (not TTY, not JSON)
     if (emitGeneratedTokens(cli) and !g_tty and display.mode != .json and started_output) {
@@ -5720,20 +5732,48 @@ fn generateAndPrintInner(
     return response_text;
 }
 
+/// Stack buffer for one decoded token; longer token text takes the allocating decode.
+const token_piece_buf_size: usize = 512;
+/// Stack buffer a token batch's text is gathered in before one stdout write.
+const token_batch_out_size: usize = 4096;
+
 /// Decode a batch of token IDs to text and write to stdout.
 /// Skips a single leading newline on the first batch (common model artifact).
-fn flushTokenBatch(tok: *BpeTokenizer, tok_kind: TokenizerKind, allocator: std.mem.Allocator, batch: []const u32, started: *bool) void {
-    const decoded = switch (tok_kind) {
-        .spm, .spm_no_dummy => tok.decodeSpm(batch) catch return,
-        .bpe => tok.decode(batch) catch return,
-    };
-    defer allocator.free(decoded);
-    var text: []const u8 = decoded;
-    if (!started.* and text.len > 0 and text[0] == '\n') {
-        text = text[1..];
+/// Decodes token by token into stack buffers, so the decode loop allocates
+/// only for token text longer than `token_piece_buf_size`.
+fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []const u32, started: *bool) void {
+    var piece_buf: [token_piece_buf_size]u8 = undefined;
+    var out_buf: [token_batch_out_size]u8 = undefined;
+    var out_len: usize = 0;
+    // Only the first byte of the batch's text is a candidate for the skip.
+    var skip_newline = !started.*;
+    for (batch) |id| {
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| allocator.free(o);
+        var text: []const u8 = tok.decodeOne(id, &piece_buf) orelse blk: {
+            owned = tok.tokenizer().decode(&.{id}) catch |err| {
+                eprint("\nError: decoding token {d} failed: {s}\n", .{ id, @errorName(err) });
+                continue;
+            };
+            break :blk owned.?;
+        };
+        if (text.len == 0) continue;
+        if (skip_newline and text[0] == '\n') text = text[1..];
+        skip_newline = false;
+        if (text.len == 0) continue;
+        started.* = true;
+        if (out_len + text.len > out_buf.len) {
+            _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
+            out_len = 0;
+        }
+        if (text.len > out_buf.len) {
+            _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
+            continue;
+        }
+        @memcpy(out_buf[out_len..][0..text.len], text);
+        out_len += text.len;
     }
-    if (text.len > 0) started.* = true;
-    _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
+    if (out_len > 0) _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
 }
 
 test {
@@ -5800,7 +5840,6 @@ test {
     _ = @import("models/diffusion_gemma.zig");
     _ = @import("models/qwen35.zig");
     _ = @import("models/qwen4exp.zig");
-    _ = @import("ngram_cache.zig");
     _ = @import("models/deepseek4.zig");
     _ = @import("models/llama4.zig");
     _ = @import("models/vision.zig");
@@ -6231,7 +6270,6 @@ test "fuzz: main.zig pure functions" {
                 _ = &setupTransport;
                 _ = &parseU32;
                 _ = &parseU64;
-                _ = &parseU16;
                 _ = &parseUintLabel;
                 _ = &preferredSecret;
                 _ = &nonemptyPrompt;
@@ -6305,7 +6343,7 @@ test "fuzz: main.zig pure functions" {
 const kernel_src_max_bytes = 128 * 1024;
 
 // The CPU kernels are the bottom of the compute stack. Importing
-// `backend/backend.zig` from one of them — even for a block-layout constant —
+// `backend/backend.zig` from one of them (even for a block-layout constant)
 // pulls every GPU backend into that file and closes a 19-module import cycle
 // (dispatcher -> cpu.zig -> kernels -> dispatcher), which is how the graph
 // regressed once already. The constants they need now live in the

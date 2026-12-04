@@ -5,7 +5,7 @@
 //! - agave_generate(ctx, prompt_ptr, prompt_len, max_tokens) → token count
 //! - agave_get_output(ctx, buf_ptr, buf_len) → bytes written
 //! - agave_last_error(ctx) → WasmError as i32 (0 = ok)
-//! - agave_free(ctx) — also frees the model buffer passed to agave_init
+//! - agave_free(ctx): also frees the model buffer passed to agave_init
 //!
 //! Model data is passed as a byte buffer from JS (no file I/O). The context
 //! takes ownership of that buffer and releases it in `agave_free`.

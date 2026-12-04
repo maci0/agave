@@ -2,7 +2,7 @@
 //! Mirrors src/expert_cache.zig but for the PLE ngram table.
 //! 20M ngrams × 2560 hidden ≈ 51B, 128 shards (~400MB each). Demand-paged
 //! the same way as ExpertCache, with madvise(WILLNEED) prefetch. Keep this
-//! module standalone so it doesn't pollute ExpertCache's MoE semantics — the
+//! module standalone so it doesn't pollute ExpertCache's MoE semantics: the
 //! ngram working set is tiny (a few shards per sequence) vs MoE's per-layer
 //! routing.
 //!
