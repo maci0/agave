@@ -895,26 +895,32 @@ pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
 ///
 /// The model struct must have fields: tiered_block_allocator, block_allocator,
 /// seq_table, n_layers, kv_seq_len, cancelled.
+///
+/// The fresh table is allocated before the old one is freed: if that
+/// allocation fails, the old table stays in place (its blocks are reused from
+/// position 0), so `seq_table` never points at freed memory.
 pub fn resetKvCache(self: anytype) void {
     if (self.tiered_block_allocator) |*ta| {
-        ta.freeSeqTable(&self.seq_table);
-        self.seq_table = ta.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.err("KV cache reset failed (tiered allocateSeqTable): {s}", .{@errorName(err)});
+        const fresh = ta.allocateSeqTable(self.n_layers) catch |err| {
+            std.log.warn("KV cache reset kept the previous block table (tiered allocateSeqTable: {s})", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
+        ta.freeSeqTable(&self.seq_table);
+        self.seq_table = fresh;
         ta.appendBlock(&self.seq_table) catch |err| {
             std.log.err("KV cache reset failed (tiered appendBlock): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
     } else {
-        self.block_allocator.freeSeqTable(&self.seq_table);
-        self.seq_table = self.block_allocator.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.err("KV cache reset failed (allocateSeqTable): {s}", .{@errorName(err)});
+        const fresh = self.block_allocator.allocateSeqTable(self.n_layers) catch |err| {
+            std.log.warn("KV cache reset kept the previous block table (allocateSeqTable: {s})", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
+        self.block_allocator.freeSeqTable(&self.seq_table);
+        self.seq_table = fresh;
         self.block_allocator.appendBlock(&self.seq_table) catch |err| {
             std.log.err("KV cache reset failed (appendBlock): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
@@ -2285,6 +2291,32 @@ test "resetKvCache frees old blocks and resets sequence state" {
     try std.testing.expectEqual(free_before_reset + 2, paged.freeCount());
 
     block_allocator.freeSeqTable(&mock.seq_table);
+}
+
+test "resetKvCache keeps a valid table when the new table allocation fails" {
+    var paged = try PagedKvCache.init(std.testing.allocator, 2, 4, 16, 4);
+    defer paged.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var block_allocator = BlockAllocator.init(&paged, failing.allocator());
+    var mock = KvMockModel{
+        .paged_cache = paged,
+        .seq_table = try block_allocator.allocateSeqTable(2),
+        .block_allocator = block_allocator,
+        .kv_seq_len = 3,
+    };
+    try ensureKvBlock(&mock);
+
+    // The next allocation (the fresh outer table) fails.
+    failing.fail_index = failing.alloc_index;
+    resetKvCache(&mock);
+    try std.testing.expectEqual(@as(usize, 0), mock.kv_seq_len);
+
+    // The table must still be live: reading and appending must not touch freed memory.
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
+    try ensureKvBlock(&mock);
+    mock.block_allocator.freeSeqTable(&mock.seq_table);
 }
 
 test "dispatchGemv HQQ path, CPU" {
