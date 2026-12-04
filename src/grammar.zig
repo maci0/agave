@@ -420,10 +420,11 @@ pub const GrammarState = struct {
                 const saved_completed = self.completed;
                 self.stack.append(self.grammar.allocator, .{ .rule_id = elem.lo, .elem_idx = 0 }) catch return false;
                 if (self.acceptCharInner(c, depth + 1)) return true;
-                // Subrule didn't match, restore and advance past
+                // Subrule didn't match, restore and advance past. Index the
+                // entry again: the append may have reallocated the stack.
                 self.stack.shrinkRetainingCapacity(saved_len);
                 self.completed = saved_completed;
-                top.elem_idx += 1;
+                self.stack.items[saved_len - 1].elem_idx += 1;
                 self.advancePastEnd();
                 return self.acceptCharInner(c, depth + 1);
             },
@@ -664,12 +665,9 @@ const Parser = struct {
             self.pos += 3;
         } else return;
 
-        // Reserve a slot for this rule (pre-registered name points here).
-        // Synthetic rules from (...) groups may be inserted during body parsing,
-        // so we need to fix up the ID after parsing.
-        const pre_id: u32 = @intCast(self.rules.items.len);
-        try self.rule_names.put(name, pre_id);
-
+        // The name keeps its pass-1 placeholder while the body is parsed: the
+        // body may append synthetic rules, so this rule's ID is known only
+        // afterwards, and a self-reference resolves with the forward refs.
         const elem_start = self.elements.items.len;
         try self.parseAlternatives();
         try self.elements.append(self.allocator, .{ .type = .end });
@@ -677,11 +675,8 @@ const Parser = struct {
         const elems = try self.allocator.dupe(Element, self.elements.items[elem_start..]);
         self.elements.shrinkRetainingCapacity(elem_start);
 
-        // Actual rule ID may differ if synthetic rules were inserted
-        const actual_id: u32 = @intCast(self.rules.items.len);
-        if (actual_id != pre_id) {
-            try self.rule_names.put(name, actual_id);
-        }
+        errdefer self.allocator.free(elems);
+        try self.rule_names.put(name, @intCast(self.rules.items.len));
         try self.rules.append(self.allocator, .{ .name = name, .elements = elems });
     }
 
@@ -728,27 +723,7 @@ const Parser = struct {
             const group_start = self.elements.items.len;
             try self.parseAlternatives();
             if (self.pos < self.input.len and self.input[self.pos] == ')') self.pos += 1;
-            const group_end = self.elements.items.len;
-
-            // Extract group elements into a synthetic rule
-            const group_elems_src = self.elements.items[group_start..group_end];
-            const n_group = group_elems_src.len + 1; // +1 for end marker
-            const group_elems = try self.allocator.alloc(Element, n_group);
-            @memcpy(group_elems[0..group_elems_src.len], group_elems_src);
-            group_elems[n_group - 1] = .{ .type = .end };
-
-            // Remove group elements from inline position
-            self.elements.shrinkRetainingCapacity(group_start);
-
-            if (self.rules.items.len >= max_rules) {
-                self.allocator.free(group_elems);
-                return error.TooManyRules;
-            }
-            const synth_id: u32 = @intCast(self.rules.items.len);
-            try self.rules.append(self.allocator, .{ .name = "_group", .elements = group_elems });
-
-            // Emit rule_ref to the synthetic rule
-            try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = synth_id });
+            try self.replaceWithSyntheticRule(group_start);
         } else if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
             try self.parseRuleRef();
         } else {
@@ -809,6 +784,23 @@ const Parser = struct {
                 }
             }
         }
+    }
+
+    /// Move `elements[start..]` into a new synthetic rule and emit one
+    /// `rule_ref` to it in their place, so a following `*`/`+`/`?` and the
+    /// rule's `.alt` sentinels apply to the whole construct.
+    fn replaceWithSyntheticRule(self: *Parser, start: usize) ParseError!void {
+        if (self.rules.items.len >= max_rules) return error.TooManyRules;
+        const body = self.elements.items[start..];
+        const rule_elems = try self.allocator.alloc(Element, body.len + 1);
+        errdefer self.allocator.free(rule_elems);
+        @memcpy(rule_elems[0..body.len], body);
+        rule_elems[body.len] = .{ .type = .end };
+        self.elements.shrinkRetainingCapacity(start);
+
+        const synth_id: u32 = @intCast(self.rules.items.len);
+        try self.rules.append(self.allocator, .{ .name = "_group", .elements = rule_elems });
+        try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = synth_id });
     }
 
     fn parseString(self: *Parser) !void {
@@ -893,12 +885,15 @@ const Parser = struct {
             }
             return;
         }
-        // Multi-range non-negated class: emit alternatives so the matcher
-        // accepts any single character from the union of ranges.
+        // Multi-range non-negated class: a synthetic rule of one-range
+        // alternatives, so the matcher accepts any single character from the
+        // union. Inline `.alt` sentinels would split the enclosing rule.
+        const class_start = self.elements.items.len;
         for (ranges[0..n_ranges], 0..) |r, i| {
-            if (i > 0) try self.elements.append(self.allocator, .{ .type = .alt, .lo = 0 });
+            if (i > 0) try self.elements.append(self.allocator, .{ .type = .alt });
             try self.elements.append(self.allocator, .{ .type = .char_range, .lo = r.lo, .hi = r.hi });
         }
+        try self.replaceWithSyntheticRule(class_start);
     }
 
     fn parseRuleRef(self: *Parser) !void {
@@ -1799,4 +1794,51 @@ test "Grammar.fromJsonSchema basic object" {
     };
     defer g.deinit();
     try std.testing.expect(g.rules.len >= 1);
+}
+
+fn expectAccepts(g: *const Grammar, text: []const u8) !void {
+    var state = try g.initState();
+    defer state.deinit();
+    for (text) |ch| try std.testing.expect(state.acceptChar(ch));
+    try std.testing.expect(state.isComplete());
+}
+
+test "multi-range char class stays one element of its sequence" {
+    // `[ \t]*` must repeat the whole class: an inline alt would split the
+    // rule into `"a" " " | "\t"* "b"`.
+    var g = try Grammar.parse(std.testing.allocator, "root ::= \"a\" [ \\t]* \"b\"");
+    defer g.deinit();
+    try expectAccepts(&g, "ab");
+    try expectAccepts(&g, "a \t \tb");
+    var state = try g.initState();
+    defer state.deinit();
+    try std.testing.expect(state.acceptChar('a'));
+    try std.testing.expect(!state.acceptChar('x'));
+}
+
+test "multi-range char class with plus and optional" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= [a-c0-9]+ \"-\" [xy]? \".\"");
+    defer g.deinit();
+    try expectAccepts(&g, "a1b2-.");
+    try expectAccepts(&g, "9-y.");
+    var state = try g.initState();
+    defer state.deinit();
+    try std.testing.expect(!state.acceptChar('-'));
+}
+
+test "built-in JSON grammar accepts whitespace runs and escaped strings" {
+    // String values only: the matcher does not fall back to a later
+    // alternative after a rule reference rejects, so `value` reaches
+    // `number` and `root` reaches `array` only through `string` and `object`.
+    var g = try Grammar.parse(std.testing.allocator, Grammar.json_grammar);
+    defer g.deinit();
+    try expectAccepts(&g, "{ \"a\" :\n\t\"x\\ny\", \"b\":\"c\" \r\n}");
+}
+
+test "self-recursive rule with a multi-range class resolves to itself" {
+    // The class adds a synthetic rule before `list` is appended, so a
+    // self-reference must not be bound to the ID the rule had before parsing.
+    var g = try Grammar.parse(std.testing.allocator, "root ::= list \".\"\nlist ::= [ab] list?");
+    defer g.deinit();
+    try expectAccepts(&g, "abba.");
 }
