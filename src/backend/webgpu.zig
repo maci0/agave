@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const backend_mod = @import("backend.zig");
+const mlx_ops = @import("../ops/mlx.zig");
 
 const TensorData = backend_mod.TensorData;
 const KvQuantType = backend_mod.KvQuantType;
@@ -97,6 +98,8 @@ const WGPURequestDeviceStatus = u32;
 const WGPUBufferMapAsyncStatus = u32;
 const WGPUCallbackMode = u32;
 const wgpu_callback_mode_allow_process_events: WGPUCallbackMode = 2;
+/// webgpu.h `WGPUMapAsyncStatus_Success`.
+const wgpu_map_async_status_success: WGPUBufferMapAsyncStatus = 1;
 
 const WGPUStringView = extern struct {
     data: ?[*]const u8 = null,
@@ -280,7 +283,6 @@ const max_workgroups_per_dim: u32 = 65535;
 const act_pool_capacity: u32 = 32;
 /// Max params buffers to defer-destroy per sync cycle.
 const max_deferred_destroy: u32 = 256;
-/// Max vocab rows uploaded to GPU for f32 embedding lookup.
 /// Max heads for deltaNet stack arrays (gate, beta, gate_beta).
 const delta_net_max_heads: usize = 256;
 /// Max Q+K elements for deltaNet combined buffer (num_k_heads * head_k_dim * 2).
@@ -288,6 +290,10 @@ const delta_net_max_qk_elems: usize = 32768;
 const max_bindings: u32 = 8;
 /// Maximum device poll iterations for buffer map completion.
 const max_map_poll_iterations: u32 = 10000;
+/// Device limits requested at init: largest buffer and largest storage binding.
+const max_buffer_size: usize = 1024 * 1024 * 1024;
+/// Device limit requested at init: storage buffers bound per shader stage.
+const max_storage_buffers_per_stage: u32 = 10;
 /// Minimum MXFP4 group size (8 nibbles = one u32 word).
 const mxfp4_min_group_size: u32 = 8;
 /// scale_fmt uniform: NVIDIA/GGUF FP8 E4M3.
@@ -562,9 +568,9 @@ pub const WebGpuBackend = struct {
         const DeviceCtx = struct { device: WGPUDevice = null, ready: bool = false };
         var ctx = DeviceCtx{};
         var limits = WGPULimits{
-            .maxBufferSize = 1024 * 1024 * 1024, // 1GB
-            .maxStorageBufferBindingSize = 1024 * 1024 * 1024,
-            .maxStorageBuffersPerShaderStage = 10,
+            .maxBufferSize = max_buffer_size,
+            .maxStorageBufferBindingSize = max_buffer_size,
+            .maxStorageBuffersPerShaderStage = max_storage_buffers_per_stage,
         };
         var desc = WGPUDeviceDescriptor{
             .required_limits = @ptrCast(&limits),
@@ -710,8 +716,6 @@ pub const WebGpuBackend = struct {
         self.fn_queue_write_buffer(self.queue, buf, 0, data, size);
     }
 
-    const max_buffer_size: usize = 1024 * 1024 * 1024; // 1GB, requested via device limits
-
     fn getOrUpload(self: *WebGpuBackend, ptr: *const anyopaque, size: usize) WGPUBuffer {
         const key = @intFromPtr(ptr);
         if (self.buf_cache.getPtr(key)) |cached| {
@@ -792,29 +796,35 @@ pub const WebGpuBackend = struct {
         self.fn_command_encoder_release(encoder);
 
         // Map staging → CPU
-        var mapped = false;
+        const MapResult = struct { done: bool = false, status: WGPUBufferMapAsyncStatus = 0 };
+        var map_result = MapResult{};
         const map_cb_info = WGPUBufferMapCallbackInfo{
             .mode = wgpu_callback_mode_allow_process_events,
             .callback = struct {
-                fn cb(_: WGPUBufferMapAsyncStatus, _: WGPUStringView, userdata1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-                    const m: *bool = @ptrCast(@alignCast(userdata1));
-                    m.* = true;
+                fn cb(status: WGPUBufferMapAsyncStatus, _: WGPUStringView, userdata1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                    const r: *MapResult = @ptrCast(@alignCast(userdata1));
+                    r.status = status;
+                    r.done = true;
                 }
             }.cb,
-            .userdata1 = @ptrCast(&mapped),
+            .userdata1 = @ptrCast(&map_result),
         };
         _ = self.fn_buffer_map_async(self.staging_buf, wgpu_map_mode_read, 0, size, map_cb_info);
         // Poll device until map completes
         var polls: u32 = 0;
-        while (!mapped and polls < max_map_poll_iterations) : (polls += 1) {
+        while (!map_result.done and polls < max_map_poll_iterations) : (polls += 1) {
             _ = self.fn_device_poll(self.device, 1, null);
             self.fn_instance_process_events(self.instance);
         }
-        const mapped_ptr = self.fn_buffer_get_mapped_range(self.staging_buf, 0, size);
-        if (mapped_ptr) |p| {
-            const src_slice: [*]const f32 = @ptrCast(@alignCast(p));
-            @memcpy(dst[0..count], src_slice[0..count]);
-        }
+        // A timed-out or failed map leaves `dst` unwritten; the caller would
+        // go on with stale data, so fail closed.
+        if (!map_result.done) @panic("WebGPU downloadF32: buffer map did not complete");
+        if (map_result.status != wgpu_map_async_status_success)
+            std.debug.panic("WebGPU downloadF32: buffer map failed (status {d})", .{map_result.status});
+        const mapped_ptr = self.fn_buffer_get_mapped_range(self.staging_buf, 0, size) orelse
+            @panic("WebGPU downloadF32: mapped range is null");
+        const src_slice: [*]const f32 = @ptrCast(@alignCast(mapped_ptr));
+        @memcpy(dst[0..count], src_slice[0..count]);
         self.fn_buffer_unmap(self.staging_buf);
         // Do not bump upload_generation here. A GPU→CPU read must not invalidate
         // other cached activations. deltaNet downloads SSM state after
@@ -1122,8 +1132,8 @@ pub const WebGpuBackend = struct {
 
     /// General matrix-vector multiply: y[n] = W[n,k] @ x[k]. Dispatches by quant type.
     pub fn gemv(self: *WebGpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
-        const x_size = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const y_size = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const x_size = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemv: size overflows usize");
+        const y_size = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("WebGPU gemv: size overflows usize");
         const x_buf = self.getOrUpload(@ptrCast(x), x_size);
         const out_buf = self.createOutputBuf(y_size);
 
@@ -1152,31 +1162,8 @@ pub const WebGpuBackend = struct {
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("WebGPU gemv: IQ2/IQ3/IQ1 kernels not implemented"),
             else => std.debug.panic("WebGPU gemv: unsupported weight dtype {s}", .{@tagName(w.dtype)}),
         };
-        const nb32 = (std.math.add(usize, k, 31) catch return) / 32;
-        const nb256 = (std.math.add(usize, k, 255) catch return) / 256;
-        const w_size = switch (w.dtype) {
-            .f32 => std.math.mul(usize, std.math.mul(usize, n, k) catch return, @sizeOf(f32)) catch return,
-            .bf16 => std.math.mul(usize, std.math.mul(usize, n, k) catch return, 2) catch return,
-            .f16 => std.math.mul(usize, std.math.mul(usize, n, k) catch return, 2) catch return,
-            .fp8_e4m3 => std.math.mul(usize, n, k) catch return,
-            .fp8_e5m2 => std.math.mul(usize, n, k) catch return,
-            .q8_0 => std.math.mul(usize, std.math.mul(usize, n, nb32) catch return, 34) catch return,
-            .q4_0 => std.math.mul(usize, std.math.mul(usize, n, nb32) catch return, 18) catch return,
-            .q4_1 => std.math.mul(usize, std.math.mul(usize, n, nb32) catch return, 20) catch return,
-            .q5_0 => std.math.mul(usize, std.math.mul(usize, n, nb32) catch return, 22) catch return,
-            .iq4_nl => std.math.mul(usize, std.math.mul(usize, n, nb32) catch return, 18) catch return,
-            .q2_k => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 84) catch return,
-            .q3_k => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 110) catch return,
-            .q4_k => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 144) catch return,
-            .q5_k => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 176) catch return,
-            .q6_k => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 210) catch return,
-            .iq4_xs => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 136) catch return,
-            .tq1_0 => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 54) catch return,
-            .tq2_0 => std.math.mul(usize, std.math.mul(usize, n, nb256) catch return, 66) catch return,
-            // Match the pipe switch above: fail closed instead of UB if reached.
-            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("WebGPU gemv: IQ2/IQ3/IQ1 kernels not implemented"),
-            else => std.debug.panic("WebGPU gemv: unsupported weight dtype {s}", .{@tagName(w.dtype)}),
-        };
+        const w_size = backend_mod.weightBytes(w.dtype, n, k);
+        if (w_size == std.math.maxInt(usize)) @panic("WebGPU gemv: weight size overflows usize");
         const w_buf = self.getOrUpload(w.data, w_size);
 
         var row_offset: u32 = 0;
@@ -1491,13 +1478,13 @@ pub const WebGpuBackend = struct {
         @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
 
         // Gather scattered blocks into flat contiguous buffers.
-        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch return) / @as(usize, kv_view.block_size);
+        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch @panic("WebGPU sdpaPaged: size overflows usize")) / @as(usize, kv_view.block_size);
         var max_phys: u32 = 0;
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch return;
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch return;
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch return;
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch return;
+        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("WebGPU sdpaPaged: size overflows usize");
+        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("WebGPU sdpaPaged: size overflows usize");
+        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("WebGPU sdpaPaged: size overflows usize");
+        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("WebGPU sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
         if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
@@ -1627,8 +1614,8 @@ pub const WebGpuBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
-        const blocks_per_row = (out_dim + 31) / 32;
-        const row_bytes = blocks_per_row * 34; // 34 bytes per Q8_0 block
+        const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
+        const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         const x_size = in_dim * @sizeOf(f32);
         const w_size = in_dim * row_bytes;
         const y_size = out_dim * @sizeOf(f32);
@@ -1658,11 +1645,11 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvNvfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const nk = std.math.mul(usize, n, k) catch return;
+        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
+        const nk = std.math.mul(usize, n, k) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
         const w_sz = nk / 2;
         const s_sz = nk / 16;
-        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
         const x_buf = self.getOrUpload(@ptrCast(x), x_sz);
         const w_buf = self.getOrUpload(@ptrCast(w_packed), w_sz);
         const s_buf = self.getOrUpload(@ptrCast(w_scales), s_sz);
@@ -1688,11 +1675,13 @@ pub const WebGpuBackend = struct {
         self.cacheGpuResult(y, y_buf, y_sz);
     }
 
-    pub fn gemvMlxQ(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, _: u32) void {
-        std.debug.assert(bits == 4);
+    /// MLX affine GEMV. Only the 4-bit, group-size-64 shader exists; other shapes panic.
+    pub fn gemvMlxQ(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (bits != 4 or gs != mlx_ops.mlx_group_size)
+            std.debug.panic("WebGPU gemvMlxQ: unsupported bits={d} group_size={d}", .{ bits, gs });
         const x_sz = k * @sizeOf(f32);
-        const gpr = (k + 63) / 64;
-        const wpr = gpr * 8;
+        const gpr = @divCeil(k, mlx_ops.mlx_group_size);
+        const wpr = gpr * mlx_ops.mlx_group_size * bits / @bitSizeOf(u32);
         const w_sz = n * wpr * @sizeOf(u32);
         const s_sz = n * gpr * @sizeOf(u16);
         const b_sz = s_sz;
@@ -1733,14 +1722,14 @@ pub const WebGpuBackend = struct {
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
     }
 
-    pub fn gemvMxfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         const group_size: u32 = @intCast(@max(gs, mxfp4_min_group_size));
-        const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch return) / @as(usize, group_size);
+        const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch @panic("WebGPU gemvMxfp4St: size overflows usize")) / @as(usize, group_size);
         const wpg = @as(usize, group_size) / 8;
-        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const w_sz = std.math.mul(usize, std.math.mul(usize, n, gpr) catch return, wpg * @sizeOf(u32)) catch return;
-        const s_sz = @max(std.math.mul(usize, n, gpr) catch return, 4);
-        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemvMxfp4St: size overflows usize");
+        const w_sz = std.math.mul(usize, std.math.mul(usize, n, gpr) catch @panic("WebGPU gemvMxfp4St: size overflows usize"), wpg * @sizeOf(u32)) catch @panic("WebGPU gemvMxfp4St: size overflows usize");
+        const s_sz = @max(std.math.mul(usize, n, gpr) catch @panic("WebGPU gemvMxfp4St: size overflows usize"), 4);
+        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("WebGPU gemvMxfp4St: size overflows usize");
         const storage_usage = wgpu_buffer_usage_storage | wgpu_buffer_usage_copy_src | wgpu_buffer_usage_copy_dst;
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool.buf, x_pool.idx);
@@ -1793,7 +1782,7 @@ pub const WebGpuBackend = struct {
         self.fn_buffer_destroy(y_buf);
         self.fn_buffer_release(y_buf);
     }
-    pub fn gemvMxfp4StGpu(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4StGpu(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
@@ -1975,7 +1964,7 @@ pub const WebGpuBackend = struct {
 
         // 1. Gate & beta computation (small, on CPU)
         self.sync();
-        std.debug.assert(num_v_heads <= delta_net_max_heads); // num_v_heads exceeds delta_net_max_heads
+        if (num_v_heads > delta_net_max_heads) @panic("WebGPU deltaNet: num_v_heads exceeds delta_net_max_heads");
         var gate_arr: [delta_net_max_heads]f32 = undefined;
         var beta_arr: [delta_net_max_heads]f32 = undefined;
         for (0..num_v_heads) |h| {
@@ -2009,7 +1998,7 @@ pub const WebGpuBackend = struct {
         const z_sz = v_sz;
 
         // Combine Q+K into one buffer to stay within 8 storage buffer limit
-        std.debug.assert(num_k_heads * head_k_dim * 2 <= delta_net_max_qk_elems); // Q+K exceeds delta_net_max_qk_elems
+        if (num_k_heads * head_k_dim * 2 > delta_net_max_qk_elems) @panic("WebGPU deltaNet: Q+K exceeds delta_net_max_qk_elems");
         var qk_combined: [delta_net_max_qk_elems]f32 = undefined;
         const qk_elems = num_k_heads * head_k_dim;
         @memcpy(qk_combined[0..qk_elems], q_ptr[0..qk_elems]);
@@ -2242,7 +2231,7 @@ test "WebGPU DirtyEntry and PoolEntry struct sizes" {
 }
 
 test "WebGPU max_buffer_size is 1GB" {
-    try std.testing.expectEqual(@as(usize, 1024 * 1024 * 1024), WebGpuBackend.max_buffer_size);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024 * 1024), max_buffer_size);
 }
 
 test "WebGPU backend public function signatures compile" {
