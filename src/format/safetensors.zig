@@ -194,13 +194,10 @@ pub const SafeTensorsDir = struct {
                 if (shard_name_list.items.len > 0) {
                     const check_path = try std.Io.Dir.path.join(allocator, &.{ dir_path, shard_name_list.items[0] });
                     defer allocator.free(check_path);
-                    const check_z = try allocator.dupeSentinel(u8, check_path, 0);
-                    defer allocator.free(check_z);
-                    const check_fd = std.posix.system.open(check_z.ptr, .{}, @as(std.posix.mode_t, 0));
-                    if (check_fd >= 0) {
+                    if (std.posix.openat(std.posix.AT.FDCWD, check_path, .{}, 0)) |check_fd| {
                         closeFd(check_fd);
                         index_valid = true;
-                    }
+                    } else |_| {}
                 }
             } else |_| {}
 
@@ -236,14 +233,12 @@ pub const SafeTensorsDir = struct {
             defer allocator.free(shard_path);
 
             std.log.debug("[st] opening shard {d}: '{s}'", .{ si, shard_path });
-            const shard_z = try allocator.dupeSentinel(u8, shard_path, 0);
-            defer allocator.free(shard_z);
-            const fd = std.posix.system.open(shard_z.ptr, .{}, @as(std.posix.mode_t, 0));
-            if (fd < 0) {
-                // Skip missing optional shards (visual, MTP), only text weights needed
-                shard_data[si] = .{ .data = &.{}, .tensor_base = 0 };
-                continue;
-            }
+            const fd = std.posix.openat(std.posix.AT.FDCWD, shard_path, .{}, 0) catch |err| switch (err) {
+                // Skip missing optional shards (visual, MTP), only text weights needed.
+                // `shard_data[si]` keeps its pre-initialized empty entry.
+                error.FileNotFound => continue,
+                else => return err,
+            };
             defer closeFd(fd);
 
             const file_size: usize = fileSizeFd(fd) orelse return error.FileNotFound;
@@ -262,20 +257,14 @@ pub const SafeTensorsDir = struct {
             // pull in entire 3.5GB shards (measured: 156GB read vs 66GB local
             // working set on the DS4 2-node TP, stalling decode for ~1h).
             std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch {};
+            // Owned by shard_data from here, so the errdefer above unmaps it.
+            shard_data[si] = .{ .data = mapped, .tensor_base = 0 };
             const json_len = std.mem.readInt(u64, mapped[0..8], .little);
-            const total_header_size = std.math.add(u64, 8, json_len) catch {
-                std.posix.munmap(mapped);
-                return error.InvalidSafeTensors;
-            };
+            const total_header_size = std.math.add(u64, 8, json_len) catch return error.InvalidSafeTensors;
             if (total_header_size > max_header_json_size or total_header_size > file_size) {
-                std.posix.munmap(mapped);
                 return error.InvalidSafeTensors;
             }
-
-            shard_data[si] = .{
-                .data = mapped,
-                .tensor_base = 8 + @as(usize, @intCast(json_len)),
-            };
+            shard_data[si].tensor_base = @intCast(total_header_size);
 
             const json_bytes = mapped[8 .. 8 + json_len];
             try parseShardHeader(allocator, json_bytes, si, &tensors, &owned_strings);
@@ -324,7 +313,7 @@ pub const SafeTensorsDir = struct {
         // E8M0 scales; attention + shared experts are F8_E4M3 with E8M0
         // per-128×128-block scales. Repack experts into the u32-packed MXFP4
         // layout and dequantize the small fp8 tensors to bf16.
-        fuseDs4Flash0731(allocator, &tensors, &fused_tensors, &repacked_f32, &repacked_u8, shard_data, &config_meta, &owned_strings) catch |err| {
+        fuseDs4Flash0731(allocator, &tensors, &fused_tensors, &repacked_u8, shard_data, &config_meta, &owned_strings) catch |err| {
             std.log.warn("DS4 Flash 0731 fusion failed: {}", .{err});
         };
         if (fused_tensors.count() > 0)
@@ -354,7 +343,7 @@ pub const SafeTensorsDir = struct {
 
     /// Returns the number of tensors across all shards.
     pub fn tensorCount(self: *const SafeTensorsDir) u64 {
-        return @intCast(self.tensors.count());
+        return self.tensors.count();
     }
 
     /// Returns the total number of parameters (sum of all tensor element counts).
@@ -505,12 +494,7 @@ pub const SafeTensorsDir = struct {
             return TensorInfo{
                 .name = name,
                 .n_dims = entry.n_dims,
-                .dims = .{
-                    @intCast(entry.dims[0]),
-                    @intCast(entry.dims[1]),
-                    @intCast(entry.dims[2]),
-                    @intCast(entry.dims[3]),
-                },
+                .dims = entry.dims,
                 .dtype = entry.dtype,
                 .data_ptr = data_ptr,
             };
@@ -572,7 +556,7 @@ pub const SafeTensorsDir = struct {
         return switch (v) {
             .uint => |u| if (u <= std.math.maxInt(u32)) @intCast(u) else null,
             .float => |f| metaFloatAsU32(f),
-            .bool_val => |b| @as(u32, if (b) 1 else 0),
+            .bool_val => |b| @intFromBool(b),
             else => null,
         };
     }
@@ -987,15 +971,10 @@ const qwen38_mtp_nextn_map = [_]struct { []const u8, []const u8 }{
 };
 
 fn parseDecimalPrefix(s: []const u8) ?struct { val: u32, rest: []const u8 } {
-    if (s.len == 0 or s[0] < '0' or s[0] > '9') return null;
-    var v: u32 = 0;
-    var i: usize = 0;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-        const d: u32 = s[i] - '0';
-        v = std.math.mul(u32, v, 10) catch return null;
-        v = std.math.add(u32, v, d) catch return null;
-    }
-    return .{ .val = v, .rest = s[i..] };
+    const end = std.mem.findNone(u8, s, "0123456789") orelse s.len;
+    if (end == 0) return null;
+    const v = std.fmt.parseUnsigned(u32, s[0..end], 10) catch return null;
+    return .{ .val = v, .rest = s[end..] };
 }
 
 /// Map Agave GGUF-style names onto HuggingFace Qwen3.8 tensor names.
@@ -1057,10 +1036,7 @@ fn qwen38MtpAliasAt(name: []const u8, n_layers: u32, idx: usize, buf: *[name_buf
         if (idx != 0) return null;
         const nextn_rest = suffix["nextn.".len..];
         for (qwen38_mtp_nextn_map) |m| {
-            if (std.mem.eql(u8, nextn_rest, m[0])) {
-                const copied = std.mem.print(buf, "{s}", .{m[1]}) catch return null;
-                return copied;
-            }
+            if (std.mem.eql(u8, nextn_rest, m[0])) return m[1];
         }
         return null;
     }
@@ -1204,6 +1180,16 @@ const max_nvfp4_experts: usize = 1024;
 /// Buffer size for composing per-expert tensor names during fusion scan.
 const fusion_name_buf_size: usize = 256;
 
+/// DS4 Flash 0731 fusion sanity bounds on config values and tensor dims.
+const max_ds4_experts: u32 = 8192;
+const max_ds4_layers: u32 = 512;
+/// Largest routed-expert weight dimension accepted for repacking.
+const max_ds4_expert_dim: u64 = 1 << 20;
+/// Largest fp8 attention/shared-expert dimension accepted for dequant.
+const max_ds4_fp8_dim: u64 = 1 << 22;
+/// DS4 fp8 scale block edge: one E8M0 scale per 128x128 weight block.
+const ds4_fp8_block_size: usize = 128;
+
 /// Compressed-tensors projection types to scan for per-expert NVFP4 tensors.
 const ct_projections = [_]struct { hf: []const u8, gguf_weight: []const u8, gguf_scales: []const u8 }{
     .{ .hf = "gate_proj", .gguf_weight = "ffn_gate_exps.weight", .gguf_scales = "ffn_gate_exps.scales" },
@@ -1299,7 +1285,7 @@ fn fuseNvfp4Experts(
                 try fuseOneProjection(allocator, tensors, fused, repacked_f32, repacked_u8, shard_data, owned, prefix, @intCast(li), n_experts, proj.hf, proj.gguf_weight, proj.gguf_scales, true);
             }
             for (ct_shared_projections) |proj| {
-                try fuseSharedExpertProjection(allocator, tensors, fused, repacked_f32, shard_data, owned, prefix, @intCast(li), proj.hf, proj.gguf_weight, proj.gguf_scales);
+                try fuseSharedExpertProjection(allocator, tensors, fused, owned, prefix, @intCast(li), proj.hf, proj.gguf_weight, proj.gguf_scales);
             }
         }
 
@@ -1443,12 +1429,12 @@ fn fuseOneProjection(
     // weight_packed: [out, in/2] U8 bytes → total = out * in/2
     const w_rows = if (e0_w.n_dims >= 1) e0_w.dims[0] else return;
     const w_cols = if (e0_w.n_dims >= 2) e0_w.dims[1] else return;
-    const w_bytes: usize = std.math.mul(usize, @as(usize, @intCast(w_rows)), @as(usize, @intCast(w_cols))) catch return;
+    const w_bytes: usize = std.math.mul(usize, @intCast(w_rows), @intCast(w_cols)) catch return;
 
     // weight_scale: [out, in/16] FP8 bytes → total = out * in/16
     const s_rows = if (e0_s.n_dims >= 1) e0_s.dims[0] else return;
     const s_cols = if (e0_s.n_dims >= 2) e0_s.dims[1] else return;
-    const s_bytes: usize = std.math.mul(usize, @as(usize, @intCast(s_rows)), @as(usize, @intCast(s_cols))) catch return;
+    const s_bytes: usize = std.math.mul(usize, @intCast(s_rows), @intCast(s_cols)) catch return;
 
     // Verify all experts are contiguous in memory (same shard, sequential offsets).
     var contiguous = true;
@@ -1513,16 +1499,16 @@ fn fuseOneProjection(
         // Use page_allocator for GPU compatibility (Metal newBufferWithBytesNoCopy
         // requires page-aligned pointers).
         const pa = std.heap.page_allocator;
-        const repacked_w = try pa.alloc(u8, total_w);
-        repacked_u8_list.append(allocator, @alignCast(repacked_w)) catch {
-            pa.free(repacked_w);
-            return error.OutOfMemory;
-        };
-        const repacked_s = try pa.alloc(u8, total_s);
-        repacked_u8_list.append(allocator, @alignCast(repacked_s)) catch {
-            pa.free(repacked_s);
-            return error.OutOfMemory;
-        };
+        const repacked_w = try pa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), total_w);
+        {
+            errdefer pa.free(repacked_w);
+            try repacked_u8_list.append(allocator, repacked_w);
+        }
+        const repacked_s = try pa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), total_s);
+        {
+            errdefer pa.free(repacked_s);
+            try repacked_u8_list.append(allocator, repacked_s);
+        }
 
         // Every expert must be present, sized like expert 0, and inside its
         // shard: a gap would run as zero weights, a smaller expert would pull
@@ -1763,8 +1749,6 @@ fn fuseSharedExpertProjection(
     allocator: Allocator,
     tensors: *std.StringHashMap(TensorEntry),
     fused: *std.StringHashMap(TensorEntry),
-    repacked_f32: *std.ArrayList([]f32),
-    shard_data: []ShardInfo,
     owned: *std.ArrayList([]u8),
     prefix: []const u8,
     layer: u32,
@@ -1772,9 +1756,6 @@ fn fuseSharedExpertProjection(
     gguf_weight_name: []const u8,
     gguf_scales_name: []const u8,
 ) !void {
-    _ = shard_data;
-    _ = repacked_f32;
-
     var name_buf: [fusion_name_buf_size]u8 = undefined;
 
     // Try both "shared_expert" (singular, compressed-tensors) and "shared_experts" (plural, HF default)
@@ -1851,20 +1832,13 @@ fn fuseDs4Flash0731(
     allocator: Allocator,
     tensors: *std.StringHashMap(TensorEntry),
     fused: *std.StringHashMap(TensorEntry),
-    repacked_f32: *std.ArrayList([]f32),
     repacked_u8_list: *std.ArrayList([]align(std.heap.page_size_min) u8),
     shard_data: []ShardInfo,
     config_meta: *std.StringHashMap(MetaValue),
     owned: *std.ArrayList([]u8),
 ) !void {
-    _ = repacked_f32;
-
     // Probe: official DS4 Flash layout has ffn.experts.0.w1.weight.
-    {
-        var probe_buf: [fusion_name_buf_size]u8 = undefined;
-        const probe = std.mem.print(&probe_buf, "layers.0.ffn.experts.0.w1.weight", .{}) catch return;
-        if (!tensors.contains(probe)) return;
-    }
+    if (!tensors.contains("layers.0.ffn.experts.0.w1.weight")) return;
     if (config_meta.get("model_type")) |mt| {
         switch (mt) {
             .string => |s| if (!std.mem.eql(u8, s, "deepseek_v4")) return,
@@ -1892,8 +1866,8 @@ fn fuseDs4Flash0731(
         }
         return;
     };
-    if (n_experts == 0 or n_experts > 8192) return;
-    if (n_layers == 0 or n_layers > 512) return;
+    if (n_experts == 0 or n_experts > max_ds4_experts) return;
+    if (n_layers == 0 or n_layers > max_ds4_layers) return;
 
     std.log.info("[st] detected official DeepSeek-V4-Flash-0731 format (fp4 experts, fp8 attention), fusing", .{});
 
@@ -1998,22 +1972,22 @@ fn fuseDs4RoutedExperts(
     if (e0.n_dims < 2) return;
     const w_rows: u64 = e0.dims[0];
     const w_cols: u64 = e0.dims[1];
-    if (w_rows == 0 or w_cols == 0 or w_rows > 1 << 20 or w_cols > 1 << 20) return;
+    if (w_rows == 0 or w_cols == 0 or w_rows > max_ds4_expert_dim or w_cols > max_ds4_expert_dim) return;
 
     const pa = std.heap.page_allocator;
 
     // Weight pointer table: [n_experts] u64 mmap addresses.
     const w_tbl = try paAllocZeroed(pa, @as(usize, n_experts) * @sizeOf(u64));
-    repacked_u8_list.append(allocator, w_tbl) catch {
-        pa.free(w_tbl);
-        return error.OutOfMemory;
-    };
+    {
+        errdefer pa.free(w_tbl);
+        try repacked_u8_list.append(allocator, w_tbl);
+    }
     // Scale pointer table.
     const s_tbl = try paAllocZeroed(pa, @as(usize, n_experts) * @sizeOf(u64));
-    repacked_u8_list.append(allocator, s_tbl) catch {
-        pa.free(s_tbl);
-        return error.OutOfMemory;
-    };
+    {
+        errdefer pa.free(s_tbl);
+        try repacked_u8_list.append(allocator, s_tbl);
+    }
     const w_ptrs: [*]u64 = @ptrCast(@alignCast(w_tbl.ptr));
     const s_ptrs: [*]u64 = @ptrCast(@alignCast(s_tbl.ptr));
 
@@ -2099,7 +2073,7 @@ fn fuseDs4Fp8ToBf16(
     if (sh.data.len == 0) return;
     const w_rows: u64 = if (w.n_dims >= 1) w.dims[0] else return;
     const w_cols: u64 = if (w.n_dims >= 2) w.dims[1] else return;
-    if (w_rows == 0 or w_cols == 0 or w_rows > 1 << 22 or w_cols > 1 << 22) return;
+    if (w_rows == 0 or w_cols == 0 or w_rows > max_ds4_fp8_dim or w_cols > max_ds4_fp8_dim) return;
     const out_dim: usize = @intCast(w_rows);
     const in_dim: usize = @intCast(w_cols);
     const w_bytes = std.math.mul(usize, out_dim, in_dim) catch return;
@@ -2122,7 +2096,7 @@ fn fuseDs4Fp8ToBf16(
     const s_rows: u64 = if (s.n_dims >= 1) s.dims[0] else return;
     const s_cols: u64 = if (s.n_dims >= 2) s.dims[1] else return;
     if (s_rows == 0 or s_cols == 0) return;
-    const s_bytes = std.math.mul(usize, @as(usize, @intCast(s_rows)), @as(usize, @intCast(s_cols))) catch return;
+    const s_bytes = std.math.mul(usize, @intCast(s_rows), @intCast(s_cols)) catch return;
     const s_src_start = std.math.add(usize, ssh.tensor_base, s.data_start) catch return;
     const s_src_end = std.math.add(usize, s_src_start, s_bytes) catch return;
     if (s_src_end > ssh.data.len) return;
@@ -2132,12 +2106,12 @@ fn fuseDs4Fp8ToBf16(
     const pa = std.heap.page_allocator;
     const bf16_bytes = std.math.mul(usize, w_bytes, 2) catch return;
     const out_buf = try paAllocZeroed(pa, bf16_bytes);
-    repacked_u8_list.append(allocator, out_buf) catch {
-        pa.free(out_buf);
-        return error.OutOfMemory;
-    };
+    {
+        errdefer pa.free(out_buf);
+        try repacked_u8_list.append(allocator, out_buf);
+    }
     const out16: [*]u16 = @ptrCast(@alignCast(out_buf.ptr));
-    const block: usize = 128;
+    const block = ds4_fp8_block_size;
     const ob = s_rows;
     const ib = s_cols;
     var i: usize = 0;
@@ -2188,15 +2162,14 @@ fn ds4Fp8E4m3ToF32(val: u8) f32 {
 /// E8M0 scale → f32: 2^(e-127) (OCP Microscaling); e=0 → 0.0.
 fn ds4E8m0ToF32(e: u8) f32 {
     if (e == 0) return 0.0;
-    return @bitCast(@as(u32, @intCast(e)) << 23);
+    return @bitCast(@as(u32, e) << 23);
 }
 
 /// Page-aligned zeroed allocation (GPU-safe like the other repack buffers).
-/// page_allocator returns page-aligned memory; alignCast documents it.
 fn paAllocZeroed(pa: std.mem.Allocator, n: usize) ![]align(std.heap.page_size_min) u8 {
-    const buf = try pa.alloc(u8, n);
+    const buf = try pa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), n);
     @memset(buf, 0);
-    return @alignCast(buf);
+    return buf;
 }
 
 /// Round f32 to bf16 (round-to-nearest-even, matching torch's conversion).
@@ -2267,13 +2240,10 @@ fn discoverShards(
     }
 }
 
-/// Cross-platform close: std.c.close on macOS, posix.system.close on Linux.
+/// Close a descriptor. `posix.system` is std.c under libc and the raw
+/// syscall without it; a close failure leaves nothing to recover.
 fn closeFd(fd: std.posix.fd_t) void {
-    if (comptime @import("builtin").os.tag == .linux) {
-        _ = std.posix.system.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    }
+    _ = std.posix.system.close(fd);
 }
 
 /// Cross-platform fstat: uses std.c.fstat on macOS, statx on Linux aarch64.
@@ -2292,11 +2262,8 @@ fn fileSizeFd(fd: std.posix.fd_t) ?usize {
 
 /// Read an entire file into a heap-allocated slice (caller must free).
 fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const fd = std.posix.system.open(path_z.ptr, .{}, @as(std.posix.mode_t, 0));
-    if (fd < 0) return error.FileNotFound;
-    defer _ = closeFd(fd);
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{}, 0);
+    defer closeFd(fd);
     const size: usize = fileSizeFd(fd) orelse return error.FileNotFound;
     if (size > max_json_file_size) return error.FileTooLarge;
     const buf = try allocator.alloc(u8, size);
@@ -2875,9 +2842,11 @@ fn parseDflashConfigObject(
         i = skipWs(json, i);
         if (i >= json.len) break;
 
-        const dflash_key = try allocator.print("dflash.{s}", .{key_res.val});
-        defer allocator.free(dflash_key);
-        const owned_key = try dupeString(allocator, owned, dflash_key);
+        const owned_key = try allocator.print("dflash.{s}", .{key_res.val});
+        {
+            errdefer allocator.free(owned_key);
+            try owned.append(allocator, owned_key);
+        }
 
         switch (json[i]) {
             '[' => {
@@ -2911,9 +2880,11 @@ fn parseDflashConfigObject(
                 }
                 const owned_val = try dupeString(allocator, owned, joined.items);
                 try meta.put(owned_key, .{ .string = owned_val });
-                const len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
-                defer allocator.free(len_key);
-                const owned_len_key = try dupeString(allocator, owned, len_key);
+                const owned_len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
+                {
+                    errdefer allocator.free(owned_len_key);
+                    try owned.append(allocator, owned_len_key);
+                }
                 try meta.put(owned_len_key, .{ .uint = vals.items.len });
             },
             '"' => {
@@ -4032,12 +4003,13 @@ test "parseIndexJson deduplicates shards" {
     try std.testing.expectEqualStrings("shard2.safetensors", shard_list.items[1]);
 }
 
-test "gguf_hf_layer_map and hf_gguf_layer_map bidirectional consistency" {
-    // Verify that every entry in gguf_hf_layer_map has a corresponding reverse
-    // entry in the HF→GGUF map in gguf.zig (via ggufToHfName/hfNameToGguf round-trip).
+test "ggufToHfName maps the core layer tensors" {
+    // GGUF to HF only. The reverse direction for the same pairs is pinned in
+    // gguf.zig tests "hfNameToGguf standard attention and FFN" and
+    // "hfNameToGguf MoE expert mappings".
     var buf: [name_buf_size]u8 = undefined;
 
-    // Test a representative subset of round-trips: GGUF → HF → GGUF
+    // A representative subset of the map.
     const round_trips = [_]struct { gguf: []const u8, hf: []const u8 }{
         .{ .gguf = "attn_q", .hf = "self_attn.q_proj" },
         .{ .gguf = "attn_k", .hf = "self_attn.k_proj" },
