@@ -47,6 +47,7 @@ const shm_O_RDWR: c_int = 0o2;
 const shm_PROT_RW: c_int = 0x1 | 0x2;
 const shm_MAP_SHARED: c_int = 0x01;
 
+/// Kind of tensor-parallel link between ranks.
 pub const TransportKind = enum { tcp, shm, nccl, rccl };
 
 /// SIMD-accelerated element-wise add: dst[i] += src[i] for n floats.

@@ -15,6 +15,7 @@ const posix = std.posix;
 pub const Silencer = struct {
     saved: c_int,
 
+    /// Points fd 1 at /dev/null and saves the original. Errors when /dev/null cannot be opened or the dup fails.
     pub fn init() !Silencer {
         const devnull = try posix.openatZ(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
         defer _ = std.c.close(devnull);

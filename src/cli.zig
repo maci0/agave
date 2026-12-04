@@ -64,12 +64,15 @@ pub const ParseResult = struct {
         return std.fmt.parseInt(T, s, 10) catch null;
     }
 
+    /// `optionInt` for u16.
     pub fn optionU16(self: *const ParseResult, name: []const u8) ?u16 {
         return self.optionInt(u16, name);
     }
+    /// `optionInt` for u32.
     pub fn optionU32(self: *const ParseResult, name: []const u8) ?u32 {
         return self.optionInt(u32, name);
     }
+    /// `optionInt` for u64.
     pub fn optionU64(self: *const ParseResult, name: []const u8) ?u64 {
         return self.optionInt(u64, name);
     }

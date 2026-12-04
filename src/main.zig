@@ -2542,6 +2542,7 @@ fn isEogToken(token: u32, eog: anytype) bool {
 
 // ── Main ─────────────────────────────────────────────────────────
 
+/// Process entry: dispatches subcommands, otherwise loads the model and runs generation, the REPL or the server.
 pub fn main(init: std.process.Init) !void {
     g_io = init.io;
     init_args = init.minimal.args;
