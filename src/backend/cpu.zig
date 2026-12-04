@@ -149,37 +149,30 @@ fn parseSysfsCacheSize(path: []const u8) usize {
     const raw = readSmallFile(path, &buf);
     if (raw.len == 0) return 0;
     const data = std.mem.trimEnd(u8, raw, "\n ");
-    if (data.len == 0) return 0;
-    var val: usize = 0;
-    var i: usize = 0;
-    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        const d = data[i] - '0';
-        const scaled = std.math.mul(usize, val, 10) catch return 0;
-        val = std.math.add(usize, scaled, d) catch return 0;
-    }
-    if (i < data.len) {
-        if (data[i] == 'K') return std.math.mul(usize, val, kb_to_bytes) catch 0;
-        if (data[i] == 'M') return std.math.mul(usize, val, mb_to_bytes) catch 0;
+    const digits = digitPrefix(data);
+    const val = std.fmt.parseInt(usize, digits, 10) catch return 0;
+    if (digits.len < data.len) {
+        if (data[digits.len] == 'K') return std.math.mul(usize, val, kb_to_bytes) catch 0;
+        if (data[digits.len] == 'M') return std.math.mul(usize, val, mb_to_bytes) catch 0;
     }
     return val;
 }
 
-/// Detect total system physical memory in bytes.
+/// The leading run of ASCII decimal digits in `data`, possibly empty.
+fn digitPrefix(data: []const u8) []const u8 {
+    return data[0 .. std.mem.findNone(u8, data, "0123456789") orelse data.len];
+}
+
 /// Read a kB-denominated `/proc/meminfo` line ("MemTotal:  16342156 kB") and
 /// return it in bytes. Returns 0 when the line is absent or malformed.
 fn parseMeminfoKb(data: []const u8, needle: []const u8) usize {
     const pos = std.mem.find(u8, data, needle) orelse return 0;
-    var i = pos + needle.len;
-    while (i < data.len and data[i] == ' ') i += 1;
-    var val: usize = 0;
-    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        const d = data[i] - '0';
-        const scaled = std.math.mul(usize, val, 10) catch return 0;
-        val = std.math.add(usize, scaled, d) catch return 0;
-    }
+    const rest = std.mem.trimStart(u8, data[pos + needle.len ..], " ");
+    const val = std.fmt.parseInt(usize, digitPrefix(rest), 10) catch return 0;
     return std.math.mul(usize, val, kb_to_bytes) catch 0;
 }
 
+/// Detect total system physical memory in bytes.
 pub fn detectSystemMem() usize {
     if (comptime builtin.target.os.tag == .macos) {
         return sysctlU64("hw.memsize");
@@ -299,17 +292,15 @@ fn markSiblingList(data: []const u8, out: *CpuBitSet) void {
     while (i < data.len) {
         while (i < data.len and (data[i] < '0' or data[i] > '9')) : (i += 1) {}
         if (i >= data.len) return;
-        var lo: usize = 0;
-        while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-            lo = std.math.add(usize, std.math.mul(usize, lo, 10) catch return, data[i] - '0') catch return;
-        }
+        const lo_digits = digitPrefix(data[i..]);
+        const lo = std.fmt.parseInt(usize, lo_digits, 10) catch return;
+        i += lo_digits.len;
         var hi = lo;
         if (i < data.len and data[i] == '-') {
             i += 1;
-            hi = 0;
-            while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-                hi = std.math.add(usize, std.math.mul(usize, hi, 10) catch return, data[i] - '0') catch return;
-            }
+            const hi_digits = digitPrefix(data[i..]);
+            hi = std.fmt.parseInt(usize, hi_digits, 10) catch return;
+            i += hi_digits.len;
         }
         if (hi < lo) return;
         var cpu = lo;
@@ -570,10 +561,8 @@ pub const CpuBackend = struct {
                 const count = @min(block_elems, out_dim - out_base);
                 var k: usize = 0;
                 while (k + 8 <= count) : (k += 8) {
-                    var qv: V8 = undefined;
-                    inline for (0..8) |idx| {
-                        qv[idx] = @floatFromInt(@as(i8, @bitCast(q[k + idx])));
-                    }
+                    const raw: @Vector(8, u8) = q[k..][0..8].*;
+                    const qv: V8 = @floatFromInt(@as(@Vector(8, i16), @intCast(@as(@Vector(8, i8), @bitCast(raw)))));
                     const cur: V8 = y[out_base + k ..][0..8].*;
                     y[out_base + k ..][0..8].* = @mulAdd(V8, qv, sv, cur);
                 }
@@ -974,13 +963,12 @@ pub const CpuBackend = struct {
     /// Appends all KV data in bulk, then computes attention per token
     /// with parallel head dispatch via the thread pool.
     pub fn sdpaPrefill(self: *CpuBackend, q: [*]const f32, k: [*]const f32, v: [*]const f32, kv_keys: []u8, kv_values: []u8, output: [*]f32, nh: usize, nkv: usize, hd: usize, prev_len: usize, n_tok: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
-        const kvd = std.math.mul(usize, nkv, hd) catch return;
+        const kvd = nkv * hd;
 
         // Bulk KV append: store all n_tok key/value vectors into the cache
         for (0..n_tok) |t| {
-            const src_off = std.math.mul(usize, t, kvd) catch continue;
-            const prev_off = std.math.add(usize, prev_len, t) catch continue;
-            const dst_elem = std.math.mul(usize, prev_off, kvd) catch continue;
+            const src_off = t * kvd;
+            const dst_elem = (prev_len + t) * kvd;
             const dst_byte_k = kv_quant.kvByteOffset(kv_type_k, dst_elem);
             const dst_byte_v = kv_quant.kvByteOffset(kv_type_v, dst_elem);
             kv_quant.kvStore(kv_keys.ptr + dst_byte_k, k + src_off, kvd, kv_type_k);
@@ -992,9 +980,9 @@ pub const CpuBackend = struct {
             const f32_keys: [*]const f32 = @ptrCast(@alignCast(kv_keys.ptr));
             const f32_values: [*]const f32 = @ptrCast(@alignCast(kv_values.ptr));
             for (0..n_tok) |t| {
-                const sl = (std.math.add(usize, prev_len, t) catch continue) + 1;
-                const n_h_hd = std.math.mul(usize, nh, hd) catch continue;
-                const q_off = std.math.mul(usize, t, n_h_hd) catch continue;
+                const sl = prev_len + t + 1;
+                const n_h_hd = nh * hd;
+                const q_off = t * n_h_hd;
                 const out_off = q_off;
                 if (self.pool) |pool| {
                     if (nh >= sdpa_parallel_min_heads) {
@@ -1017,9 +1005,9 @@ pub const CpuBackend = struct {
             }
         } else {
             for (0..n_tok) |t| {
-                const sl = (std.math.add(usize, prev_len, t) catch continue) + 1;
-                const n_h_hd2 = std.math.mul(usize, nh, hd) catch continue;
-                const q_off = std.math.mul(usize, t, n_h_hd2) catch continue;
+                const sl = prev_len + t + 1;
+                const n_h_hd2 = nh * hd;
+                const q_off = t * n_h_hd2;
                 const out_off = q_off;
                 if (self.pool) |pool| {
                     if (nh >= sdpa_parallel_min_heads) {
@@ -1056,10 +1044,10 @@ pub const CpuBackend = struct {
     /// Supports quantized KV cache: quantizes k_new/v_new on append,
     /// dequantizes during QK dot products and V accumulation.
     pub fn sdpa(self: *CpuBackend, q: [*]const f32, keys: []u8, values: []u8, k_new: [*]const f32, v_new: [*]const f32, output: [*]f32, nh: usize, nkv: usize, hd: usize, seq_len: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
-        const kvd = std.math.mul(usize, nkv, hd) catch return;
+        const kvd = nkv * hd;
 
         // KV append: quantize k_new/v_new into cache at position seq_len
-        const k_elem_off = std.math.mul(usize, seq_len, kvd) catch return;
+        const k_elem_off = seq_len * kvd;
         const v_elem_off = k_elem_off;
         const k_byte_off = kv_quant.kvByteOffset(kv_type_k, k_elem_off);
         const v_byte_off = kv_quant.kvByteOffset(kv_type_v, v_elem_off);
