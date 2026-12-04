@@ -91,8 +91,8 @@ fn fillListedDevice(entry: *backend_mod.MetalDeviceListEntry, mtl_dev: objc.id) 
 const threadgroup_size: usize = 256;
 /// Softmax inputs smaller than this threshold run on CPU (GPU dispatch overhead dominates).
 const softmax_cpu_threshold: usize = 128;
-/// Upper bound on DeltaNet value heads (sizes the gate/beta scratch).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 /// rmsNorm inputs at or below this many elements run on the CPU (deliberate
 /// CPU route, see `MetalBackend.rmsNorm`).
 const rms_norm_cpu_max_elems: usize = 8192;
@@ -347,8 +347,25 @@ pub const MetalBackend = struct {
 
     // ── Init / deinit ─────────────────────────────────────────
 
+    /// Errors from `init`.
+    pub const InitError = std.mem.Allocator.Error || error{ NoMetalDevice, CommandQueueFailed, NoFoundation, StringFailed, ShaderCompileFailed, KernelNotFound, PipelineFailed };
+
+    /// Pipelines created by init, in creation order, so a failed init can release them.
+    const BuiltPipelines = struct {
+        pipes: [n_pipelines]objc.id = undefined,
+        n: usize = 0,
+
+        fn add(b: *BuiltPipelines, p: objc.id) objc.id {
+            b.pipes[b.n] = p;
+            b.n += 1;
+            return p;
+        }
+    };
+
     /// Initialize the Metal backend: get device, compile shaders, create pipelines.
-    pub fn init(allocator: std.mem.Allocator) !MetalBackend {
+    /// Caller owns the result and must call `deinit`. On error everything
+    /// created so far is released.
+    pub fn init(allocator: std.mem.Allocator) InitError!MetalBackend {
         const device = objc.MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
         errdefer release(device);
 
@@ -510,123 +527,129 @@ pub const MetalBackend = struct {
         // Pre-allocate capacity so hot-path buf_cache.put() calls won't need to grow.
         try self.buf_cache.ensureTotalCapacity(backend_mod.buf_cache_initial_capacity);
         errdefer self.buf_cache.deinit();
+        // Pipelines built so far, released if a later one fails.
+        var built: BuiltPipelines = .{};
+        errdefer for (built.pipes[0..built.n]) |p| release(p);
 
-        self.pipe_silu = try self.makePipeline("silu_f32");
-        self.pipe_add = try self.makePipeline("add_f32");
-        self.pipe_mul = try self.makePipeline("mul_f32");
-        self.pipe_rms_ss = try self.makePipeline("rms_norm_ss");
-        self.pipe_rms_apply = try self.makePipeline("rms_norm_apply");
-        self.pipe_softmax_max = try self.makePipeline("softmax_max");
-        self.pipe_softmax_exp_sum = try self.makePipeline("softmax_exp_sum");
-        self.pipe_softmax_div = try self.makePipeline("softmax_div");
-        self.pipe_rope = try self.makePipeline("rope_f32");
-        self.pipe_l2_apply = try self.makePipeline("l2_norm_apply");
-        self.pipe_gemv_f32 = try self.makePipeline("gemv_f32");
-        self.pipe_gemv_q8_0 = try self.makePipeline("gemv_q8_0");
-        self.pipe_gemv_q4_0 = try self.makePipeline("gemv_q4_0");
-        self.pipe_gemv_q4_1 = try self.makePipeline("gemv_q4_1");
-        self.pipe_gemv_bf16 = try self.makePipeline("gemv_bf16");
-        self.pipe_gemv_f16 = try self.makePipeline("gemv_f16");
-        self.pipe_gemv_mlx_q2 = try self.makePipeline("gemv_mlx_q2");
-        self.pipe_gemv_mlx_q4 = try self.makePipeline("gemv_mlx_q4");
-        self.pipe_gemv_mlx_q4_exact = try self.makePipeline("gemv_mlx_q4_exact");
-        self.pipe_gemv_mlx_q6 = try self.makePipeline("gemv_mlx_q6");
-        self.pipe_gemv_mlx_q8 = try self.makePipeline("gemv_mlx_q8");
-        self.pipe_gemv_mxfp4 = try self.makePipeline("gemv_mxfp4");
-        self.pipe_gemv_mxfp4_st = try self.makePipeline("gemv_mxfp4_st");
-        self.pipe_gemv_mxfp4_st_exact = try self.makePipeline("gemv_mxfp4_st_exact");
-        self.pipe_gemv_nvfp4_st = try self.makePipeline("gemv_nvfp4_st");
-        self.pipe_split_qgate = try self.makePipeline("split_qgate");
-        self.pipe_gemv_q4_k = try self.makePipeline("gemv_q4_k");
-        self.pipe_gemv_tiled_q4_k = try self.makePipeline("gemv_tiled_q4_k");
-        self.pipe_gemv_tiled_q8_0 = try self.makePipeline("gemv_tiled_q8_0");
-        self.pipe_gemv_q6_k = try self.makePipeline("gemv_q6_k");
-        self.pipe_gemv_q2_k = try self.makePipeline("gemv_q2_k");
-        self.pipe_gemv_q3_k = try self.makePipeline("gemv_q3_k");
-        self.pipe_gemv_q5_0 = try self.makePipeline("gemv_q5_0");
-        self.pipe_gemv_iq4_nl = try self.makePipeline("gemv_iq4_nl");
-        self.pipe_gemv_iq4_xs = try self.makePipeline("gemv_iq4_xs");
-        self.pipe_gemv_q5_k = try self.makePipeline("gemv_q5_k");
-        self.pipe_gemv_fp8_e4m3 = try self.makePipeline("gemv_fp8_e4m3");
-        self.pipe_gemv_fp8_e5m2 = try self.makePipeline("gemv_fp8_e5m2");
-        self.pipe_gemv_gptq = try self.makePipeline("gemv_gptq");
-        self.pipe_gemv_awq = try self.makePipeline("gemv_awq");
-        self.pipe_gemv_hqq = try self.makePipeline("gemv_hqq");
-        self.pipe_gemv_tq1_0 = try self.makePipeline("gemv_tq1_0");
-        self.pipe_gemv_tq2_0 = try self.makePipeline("gemv_tq2_0");
-        self.pipe_gemv_iq2_xxs = try self.makePipeline("gemv_iq2_xxs");
-        self.pipe_gemm_f32 = try self.makePipeline("gemm_f32");
-        self.pipe_gemm_bf16 = try self.makePipeline("gemm_bf16");
-        self.pipe_gemm_q8_0 = try self.makePipeline("gemm_q8_0");
-        self.pipe_gemm_q4_0 = try self.makePipeline("gemm_q4_0");
-        self.pipe_gemm_q4_k = try self.makePipeline("gemm_q4_k");
-        self.pipe_gemm_q6_k = try self.makePipeline("gemm_q6_k");
-        self.pipe_gemm_q5_k = try self.makePipeline("gemm_q5_k");
-        self.pipe_rope_batched = try self.makePipeline("rope_batched_f32");
-        self.pipe_sdpa_prefill = try self.makePipeline("sdpa_prefill_fa2");
-        self.pipe_copy_f32 = try self.makePipeline("copy_f32");
-        self.pipe_gelu = try self.makePipeline("gelu_f32");
-        self.pipe_sigmoid_mul = try self.makePipeline("sigmoid_mul_f32");
-        self.pipe_add_scaled = try self.makePipeline("add_scaled_f32");
-        self.pipe_gemv_t_q8_0 = try self.makePipeline("gemv_t_q8_0");
-        self.pipe_deinterleave = try self.makePipeline("deinterleave_f32");
-        self.pipe_silu_mul = try self.makePipeline("silu_mul_f32");
-        self.pipe_clamped_silu_mul = try self.makePipeline("clamped_silu_mul_f32");
-        self.pipe_gelu_mul = try self.makePipeline("gelu_mul_f32");
-        self.pipe_rms_norm_fused = try self.makePipeline("rms_norm_fused_f32");
-        self.pipe_add_rms_norm_fused = try self.makePipeline("add_rms_norm_fused_f32");
-        self.pipe_rms_norm_add = try self.makePipeline("rms_norm_add_f32");
-        self.pipe_kv_append = try self.makePipeline("kv_append");
-        self.pipe_sdpa = try self.makePipeline("sdpa_fa2");
-        self.pipe_sdpa_tree = try self.makePipeline("sdpa_tree_fa2");
-        self.pipe_sdpa_tree_turbo = try self.makePipeline("sdpa_tree_fa2_turbo");
-        self.pipe_sdpa_turbo = try self.makePipeline("sdpa_fa2_turbo");
-        self.pipe_sdpa_hd512 = try self.makePipeline("sdpa_fa2_hd512");
-        self.pipe_sdpa_paged = try self.makePipeline("sdpa_fa2_paged");
-        self.pipe_dn_gate_beta = try self.makePipeline("deltanet_gate_beta");
-        self.pipe_dn_conv1d = try self.makePipeline("deltanet_conv1d");
-        self.pipe_dn_l2_norm = try self.makePipeline("deltanet_l2_norm");
-        self.pipe_dn_recurrence = try self.makePipeline("deltanet_recurrence");
-        self.pipe_fused_ffn_q8 = try self.makePipeline("fused_ffn_gate_up_silu_q8");
-        self.pipe_fused_ffn_q4_k = try self.makePipeline("fused_ffn_gate_up_silu_q4_k");
-        self.pipe_fused_ffn_q4_0 = try self.makePipeline("fused_ffn_gate_up_silu_q4_0");
-        self.pipe_mega_qwen35_q8 = try self.makePipeline("megakernel_qwen35_q8");
-        self.pipe_mega_gemma_q4k = try self.makePipeline("megakernel_gemma_q4k");
-        self.pipe_mega_gemma_q8 = try self.makePipeline("megakernel_gemma_q8");
-        self.pipe_mega_qwen35_q4k = try self.makePipeline("megakernel_qwen35_q4k");
-        self.pipe_fused_ffn_silu_mlx_q4 = try self.makePipeline("fused_ffn_gate_up_silu_mlx_q4");
-        self.pipe_fused_ffn_gelu_q8 = try self.makePipeline("fused_ffn_gate_up_gelu_q8");
-        self.pipe_fused_ffn_gelu_q4_k = try self.makePipeline("fused_ffn_gate_up_gelu_q4_k");
-        self.pipe_fused_ffn_gelu_q4_0 = try self.makePipeline("fused_ffn_gate_up_gelu_q4_0");
-        self.pipe_fused_ffn_q6_k = try self.makePipeline("fused_ffn_gate_up_silu_q6_k");
-        self.pipe_fused_ffn_gelu_q6_k = try self.makePipeline("fused_ffn_gate_up_gelu_q6_k");
-        self.pipe_fused_ffn_q5_k = try self.makePipeline("fused_ffn_gate_up_silu_q5_k");
-        self.pipe_fused_ffn_gelu_q5_k = try self.makePipeline("fused_ffn_gate_up_gelu_q5_k");
-        self.pipe_fused_ffn_clamped_silu_q2_k = try self.makePipeline("fused_ffn_gate_up_clamped_silu_q2_k");
-        self.pipe_fused_ffn_clamped_silu_mxfp4 = try self.makePipeline("fused_ffn_gate_up_clamped_silu_mxfp4");
-        self.pipe_ds4_hc_weights = try self.makePipeline("ds4_hc_weights");
-        self.pipe_ds4_hc_pre_mix = try self.makePipeline("ds4_hc_pre_mix");
-        self.pipe_ds4_hc_post = try self.makePipeline("ds4_hc_post");
-        self.pipe_ds4_emb_broadcast = try self.makePipeline("ds4_emb_broadcast");
-        self.pipe_ds4_rope_table = try self.makePipeline("ds4_rope_table");
-        self.pipe_ds4_inv_rope_table = try self.makePipeline("ds4_inv_rope_table");
-        self.pipe_ds4_weighted_accum = try self.makePipeline("ds4_weighted_accum");
-        self.pipe_ds4_sdpa_turbo_hd512 = try self.makePipeline("sdpa_fa2_turbo_hd512");
-        self.pipe_ds4_hc_head_weights = try self.makePipeline("ds4_hc_head_weights");
-        self.pipe_ds4_fused_attn_proj = try self.makePipeline("ds4_fused_attn_proj");
+        self.pipe_silu = built.add(try self.makePipeline("silu_f32"));
+        self.pipe_add = built.add(try self.makePipeline("add_f32"));
+        self.pipe_mul = built.add(try self.makePipeline("mul_f32"));
+        self.pipe_rms_ss = built.add(try self.makePipeline("rms_norm_ss"));
+        self.pipe_rms_apply = built.add(try self.makePipeline("rms_norm_apply"));
+        self.pipe_softmax_max = built.add(try self.makePipeline("softmax_max"));
+        self.pipe_softmax_exp_sum = built.add(try self.makePipeline("softmax_exp_sum"));
+        self.pipe_softmax_div = built.add(try self.makePipeline("softmax_div"));
+        self.pipe_rope = built.add(try self.makePipeline("rope_f32"));
+        self.pipe_l2_apply = built.add(try self.makePipeline("l2_norm_apply"));
+        self.pipe_gemv_f32 = built.add(try self.makePipeline("gemv_f32"));
+        self.pipe_gemv_q8_0 = built.add(try self.makePipeline("gemv_q8_0"));
+        self.pipe_gemv_q4_0 = built.add(try self.makePipeline("gemv_q4_0"));
+        self.pipe_gemv_q4_1 = built.add(try self.makePipeline("gemv_q4_1"));
+        self.pipe_gemv_bf16 = built.add(try self.makePipeline("gemv_bf16"));
+        self.pipe_gemv_f16 = built.add(try self.makePipeline("gemv_f16"));
+        self.pipe_gemv_mlx_q2 = built.add(try self.makePipeline("gemv_mlx_q2"));
+        self.pipe_gemv_mlx_q4 = built.add(try self.makePipeline("gemv_mlx_q4"));
+        self.pipe_gemv_mlx_q4_exact = built.add(try self.makePipeline("gemv_mlx_q4_exact"));
+        self.pipe_gemv_mlx_q6 = built.add(try self.makePipeline("gemv_mlx_q6"));
+        self.pipe_gemv_mlx_q8 = built.add(try self.makePipeline("gemv_mlx_q8"));
+        self.pipe_gemv_mxfp4 = built.add(try self.makePipeline("gemv_mxfp4"));
+        self.pipe_gemv_mxfp4_st = built.add(try self.makePipeline("gemv_mxfp4_st"));
+        self.pipe_gemv_mxfp4_st_exact = built.add(try self.makePipeline("gemv_mxfp4_st_exact"));
+        self.pipe_gemv_nvfp4_st = built.add(try self.makePipeline("gemv_nvfp4_st"));
+        self.pipe_split_qgate = built.add(try self.makePipeline("split_qgate"));
+        self.pipe_gemv_q4_k = built.add(try self.makePipeline("gemv_q4_k"));
+        self.pipe_gemv_tiled_q4_k = built.add(try self.makePipeline("gemv_tiled_q4_k"));
+        self.pipe_gemv_tiled_q8_0 = built.add(try self.makePipeline("gemv_tiled_q8_0"));
+        self.pipe_gemv_q6_k = built.add(try self.makePipeline("gemv_q6_k"));
+        self.pipe_gemv_q2_k = built.add(try self.makePipeline("gemv_q2_k"));
+        self.pipe_gemv_q3_k = built.add(try self.makePipeline("gemv_q3_k"));
+        self.pipe_gemv_q5_0 = built.add(try self.makePipeline("gemv_q5_0"));
+        self.pipe_gemv_iq4_nl = built.add(try self.makePipeline("gemv_iq4_nl"));
+        self.pipe_gemv_iq4_xs = built.add(try self.makePipeline("gemv_iq4_xs"));
+        self.pipe_gemv_q5_k = built.add(try self.makePipeline("gemv_q5_k"));
+        self.pipe_gemv_fp8_e4m3 = built.add(try self.makePipeline("gemv_fp8_e4m3"));
+        self.pipe_gemv_fp8_e5m2 = built.add(try self.makePipeline("gemv_fp8_e5m2"));
+        self.pipe_gemv_gptq = built.add(try self.makePipeline("gemv_gptq"));
+        self.pipe_gemv_awq = built.add(try self.makePipeline("gemv_awq"));
+        self.pipe_gemv_hqq = built.add(try self.makePipeline("gemv_hqq"));
+        self.pipe_gemv_tq1_0 = built.add(try self.makePipeline("gemv_tq1_0"));
+        self.pipe_gemv_tq2_0 = built.add(try self.makePipeline("gemv_tq2_0"));
+        self.pipe_gemv_iq2_xxs = built.add(try self.makePipeline("gemv_iq2_xxs"));
+        self.pipe_gemm_f32 = built.add(try self.makePipeline("gemm_f32"));
+        self.pipe_gemm_bf16 = built.add(try self.makePipeline("gemm_bf16"));
+        self.pipe_gemm_q8_0 = built.add(try self.makePipeline("gemm_q8_0"));
+        self.pipe_gemm_q4_0 = built.add(try self.makePipeline("gemm_q4_0"));
+        self.pipe_gemm_q4_k = built.add(try self.makePipeline("gemm_q4_k"));
+        self.pipe_gemm_q6_k = built.add(try self.makePipeline("gemm_q6_k"));
+        self.pipe_gemm_q5_k = built.add(try self.makePipeline("gemm_q5_k"));
+        self.pipe_rope_batched = built.add(try self.makePipeline("rope_batched_f32"));
+        self.pipe_sdpa_prefill = built.add(try self.makePipeline("sdpa_prefill_fa2"));
+        self.pipe_copy_f32 = built.add(try self.makePipeline("copy_f32"));
+        self.pipe_gelu = built.add(try self.makePipeline("gelu_f32"));
+        self.pipe_sigmoid_mul = built.add(try self.makePipeline("sigmoid_mul_f32"));
+        self.pipe_add_scaled = built.add(try self.makePipeline("add_scaled_f32"));
+        self.pipe_gemv_t_q8_0 = built.add(try self.makePipeline("gemv_t_q8_0"));
+        self.pipe_deinterleave = built.add(try self.makePipeline("deinterleave_f32"));
+        self.pipe_silu_mul = built.add(try self.makePipeline("silu_mul_f32"));
+        self.pipe_clamped_silu_mul = built.add(try self.makePipeline("clamped_silu_mul_f32"));
+        self.pipe_gelu_mul = built.add(try self.makePipeline("gelu_mul_f32"));
+        self.pipe_rms_norm_fused = built.add(try self.makePipeline("rms_norm_fused_f32"));
+        self.pipe_add_rms_norm_fused = built.add(try self.makePipeline("add_rms_norm_fused_f32"));
+        self.pipe_rms_norm_add = built.add(try self.makePipeline("rms_norm_add_f32"));
+        self.pipe_kv_append = built.add(try self.makePipeline("kv_append"));
+        self.pipe_sdpa = built.add(try self.makePipeline("sdpa_fa2"));
+        self.pipe_sdpa_tree = built.add(try self.makePipeline("sdpa_tree_fa2"));
+        self.pipe_sdpa_tree_turbo = built.add(try self.makePipeline("sdpa_tree_fa2_turbo"));
+        self.pipe_sdpa_turbo = built.add(try self.makePipeline("sdpa_fa2_turbo"));
+        self.pipe_sdpa_hd512 = built.add(try self.makePipeline("sdpa_fa2_hd512"));
+        self.pipe_sdpa_paged = built.add(try self.makePipeline("sdpa_fa2_paged"));
+        self.pipe_dn_gate_beta = built.add(try self.makePipeline("deltanet_gate_beta"));
+        self.pipe_dn_conv1d = built.add(try self.makePipeline("deltanet_conv1d"));
+        self.pipe_dn_l2_norm = built.add(try self.makePipeline("deltanet_l2_norm"));
+        self.pipe_dn_recurrence = built.add(try self.makePipeline("deltanet_recurrence"));
+        self.pipe_fused_ffn_q8 = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q8"));
+        self.pipe_fused_ffn_q4_k = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q4_k"));
+        self.pipe_fused_ffn_q4_0 = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q4_0"));
+        self.pipe_mega_qwen35_q8 = built.add(try self.makePipeline("megakernel_qwen35_q8"));
+        self.pipe_mega_gemma_q4k = built.add(try self.makePipeline("megakernel_gemma_q4k"));
+        self.pipe_mega_gemma_q8 = built.add(try self.makePipeline("megakernel_gemma_q8"));
+        self.pipe_mega_qwen35_q4k = built.add(try self.makePipeline("megakernel_qwen35_q4k"));
+        self.pipe_fused_ffn_silu_mlx_q4 = built.add(try self.makePipeline("fused_ffn_gate_up_silu_mlx_q4"));
+        self.pipe_fused_ffn_gelu_q8 = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q8"));
+        self.pipe_fused_ffn_gelu_q4_k = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q4_k"));
+        self.pipe_fused_ffn_gelu_q4_0 = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q4_0"));
+        self.pipe_fused_ffn_q6_k = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q6_k"));
+        self.pipe_fused_ffn_gelu_q6_k = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q6_k"));
+        self.pipe_fused_ffn_q5_k = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q5_k"));
+        self.pipe_fused_ffn_gelu_q5_k = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q5_k"));
+        self.pipe_fused_ffn_clamped_silu_q2_k = built.add(try self.makePipeline("fused_ffn_gate_up_clamped_silu_q2_k"));
+        self.pipe_fused_ffn_clamped_silu_mxfp4 = built.add(try self.makePipeline("fused_ffn_gate_up_clamped_silu_mxfp4"));
+        self.pipe_ds4_hc_weights = built.add(try self.makePipeline("ds4_hc_weights"));
+        self.pipe_ds4_hc_pre_mix = built.add(try self.makePipeline("ds4_hc_pre_mix"));
+        self.pipe_ds4_hc_post = built.add(try self.makePipeline("ds4_hc_post"));
+        self.pipe_ds4_emb_broadcast = built.add(try self.makePipeline("ds4_emb_broadcast"));
+        self.pipe_ds4_rope_table = built.add(try self.makePipeline("ds4_rope_table"));
+        self.pipe_ds4_inv_rope_table = built.add(try self.makePipeline("ds4_inv_rope_table"));
+        self.pipe_ds4_weighted_accum = built.add(try self.makePipeline("ds4_weighted_accum"));
+        self.pipe_ds4_sdpa_turbo_hd512 = built.add(try self.makePipeline("sdpa_fa2_turbo_hd512"));
+        self.pipe_ds4_hc_head_weights = built.add(try self.makePipeline("ds4_hc_head_weights"));
+        self.pipe_ds4_fused_attn_proj = built.add(try self.makePipeline("ds4_fused_attn_proj"));
 
         return self;
     }
 
     /// Number of MSL compute pipelines compiled at init: one per non-optional
-    /// `pipe_` field (`pipe_mega_auto` is built later, on demand).
-    pub const n_pipelines: u32 = blk: {
+    /// `pipe_` field (`pipe_mega_auto` is built later, on demand). A literal so
+    /// scripts/check-docs.py can compare it with docs/KERNELS.md; the comptime
+    /// block below keeps it equal to the field count.
+    pub const n_pipelines: u32 = 103;
+    comptime {
         var count: u32 = 0;
         for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |name, T| {
             if (T == objc.id and std.mem.startsWith(u8, name, "pipe_")) count += 1;
         }
-        break :blk count;
-    };
+        std.debug.assert(count == n_pipelines);
+    }
 
     /// Returns the Metal device name (e.g., "Apple M4 Pro").
     pub fn deviceName(self: *const MetalBackend) []const u8 {
@@ -673,7 +696,7 @@ pub const MetalBackend = struct {
     }
 
     /// Compile a named MSL kernel into a compute pipeline state.
-    fn makePipeline(self: *MetalBackend, name: [*:0]const u8) !objc.id {
+    fn makePipeline(self: *MetalBackend, name: [*:0]const u8) error{ StringFailed, KernelNotFound, PipelineFailed }!objc.id {
         const NSString = objc.getClass("NSString").?;
         const ns_name = objc.msgSend(
             ?objc.id,
@@ -2730,19 +2753,16 @@ pub const MetalBackend = struct {
 
         if (sl > sdpa_max_seq_len) @panic("Metal SDPA: sequence length exceeds GPU limit (" ++ std.fmt.comptimePrint("{d}", .{sdpa_max_seq_len}) ++ "), reduce --ctx-size");
 
-        // Route hd>256 turbo/q8_0 to the DS4 hd512 kernel instead of panicking.
-        // f16 above the standard head dim has no kernel: the hd512 path is
-        // DS4's and reads turbo or q8_0 blocks only. Route to the CPU, which
-        // reads f16 KV natively, rather than reach a kernel that refuses it.
-        if (hd > sdpa_max_head_dim and (kv_type_k == .f16 or kv_type_v == .f16)) {
-            if (self.active_cmd != null) self.sync();
-            cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
-            return;
-        }
-        if (hd > sdpa_max_head_dim and (is_turbo_k or is_turbo_v) and !is_f32_k and !is_f32_v) {
-            // The hd512 DS4 kernel reports no stats, so a caller that needs
-            // them takes the CPU instead of a silently zeroed denominator.
-            if (head_max != null) {
+        if (hd > sdpa_max_head_dim) @panic("Metal SDPA: head_dim exceeds sdpa_max_head_dim");
+
+        // sdpa_fa2_turbo sizes its threadgroup arrays for sdpa_fa2_max_head_dim.
+        // Above that, turbo/q8_0 on both sides runs the DS4 hd512 kernel. f16,
+        // mixed f32/quantized KV, and callers that need stats (the hd512
+        // kernel reports none) take the CPU, which panics past its own
+        // max_sdpa_seq_len instead of reading out of bounds.
+        if (hd > sdpa_fa2_max_head_dim and !(is_f32_k and is_f32_v)) {
+            const hd512_kv = !is_f32_k and !is_f32_v and kv_type_k != .f16 and kv_type_v != .f16;
+            if (!hd512_kv or head_max != null) {
                 if (self.active_cmd != null) self.sync();
                 cpuSdpaCarryingStats(self.pool, q, keys, values, k_new, v_new, output, head_max, head_sum, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
                 return;
@@ -2750,7 +2770,6 @@ pub const MetalBackend = struct {
             self.ds4SdpaTurboHd512(q, keys, values, k_new, v_new, output, nh, nkv, hd, seq_len, scale, kv_type_k, kv_type_v);
             return;
         }
-        if (hd > sdpa_max_head_dim) @panic("Metal SDPA: head_dim exceeds sdpa_max_head_dim");
 
         // ── KV append ──
         if (is_f32_k and is_f32_v) {
@@ -5054,4 +5073,70 @@ test "Metal gemm with f16 weights matches CPU gemv per token" {
     for (0..n_tok) |t| cpu.gemv(x[t * n_in ..].ptr, td, y_cpu[t * n_out ..].ptr, n_out, n_in);
 
     for (y_cpu, y_metal) |c, m| try std.testing.expectApproxEqAbs(c, m, 1e-3);
+}
+
+test "Metal sdpa with q8_0 KV at head_dim 512 past the CPU threshold matches a reference" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var metal = MetalBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.NoMetalDevice) return error.SkipZigTest;
+        return err;
+    };
+    defer metal.deinit();
+
+    // Above sdpa_fa2_max_head_dim and sdpa_gpu_threshold, so the GPU runs it.
+    // sdpa_fa2_turbo sizes its threadgroup arrays for head_dim 256.
+    const nh: usize = 2;
+    const nkv: usize = 1;
+    const hd: usize = 512;
+    const kvd = nkv * hd;
+    const seq_len: usize = MetalBackend.sdpa_gpu_threshold + 7;
+    const sl = seq_len + 1;
+    const kv: backend_mod.KvQuantType = .q8_0;
+    const allocator = std.testing.allocator;
+
+    const kv_bytes = kv_quant.kvSliceBytes(kv, sl * kvd);
+    const keys = try allocator.alloc(u8, kv_bytes);
+    defer allocator.free(keys);
+    const values = try allocator.alloc(u8, kv_bytes);
+    defer allocator.free(values);
+    var row: [kvd]f32 = undefined;
+    for (0..seq_len) |t| {
+        for (0..kvd) |d| row[d] = @sin(@as(f32, @floatFromInt(t * 7 + d)) * 0.01);
+        kv_quant.kvStore(keys.ptr + kv_quant.kvByteOffset(kv, t * kvd), &row, kvd, kv);
+        for (0..kvd) |d| row[d] = @cos(@as(f32, @floatFromInt(t * 3 + d)) * 0.02);
+        kv_quant.kvStore(values.ptr + kv_quant.kvByteOffset(kv, t * kvd), &row, kvd, kv);
+    }
+    var q: [nh * hd]f32 = undefined;
+    for (&q, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.05);
+    var k_new: [kvd]f32 = undefined;
+    var v_new: [kvd]f32 = undefined;
+    for (0..kvd) |d| {
+        k_new[d] = @cos(@as(f32, @floatFromInt(d)) * 0.03);
+        v_new[d] = @sin(@as(f32, @floatFromInt(d)) * 0.04);
+    }
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    var got: [nh * hd]f32 = @splat(0);
+    metal.sdpa(&q, keys, values, &k_new, &v_new, &got, nh, nkv, hd, seq_len, scale, kv, kv);
+    metal.sync();
+
+    // Reference over the cache the backend appended k_new/v_new to.
+    const scores = try allocator.alloc(f32, sl);
+    defer allocator.free(scores);
+    for (0..nh) |h| {
+        const qh = q[h * hd ..][0..hd];
+        var max_s: f32 = -std.math.inf(f32);
+        for (0..sl) |t| {
+            scores[t] = kv_quant.kvDot(qh.ptr, keys.ptr + kv_quant.kvByteOffset(kv, t * kvd), hd, kv) * scale;
+            max_s = @max(max_s, scores[t]);
+        }
+        var sum: f32 = 0;
+        for (scores) |*s| {
+            s.* = @exp(s.* - max_s);
+            sum += s.*;
+        }
+        var want: [hd]f32 = @splat(0);
+        for (0..sl) |t| kv_quant.kvMulAccum(&want, scores[t] / sum, values.ptr + kv_quant.kvByteOffset(kv, t * kvd), hd, kv);
+        for (want, got[h * hd ..][0..hd]) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-3);
+    }
 }

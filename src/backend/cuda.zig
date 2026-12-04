@@ -73,8 +73,8 @@ const ShardRange = struct { base: usize = 0, size: usize = 0 };
 /// Shared memory for block reductions (8 warps × 4 bytes).
 const reduction_smem: u32 = 32;
 
-/// DeltaNet V-head scratch for gate/beta (Qwen3.8-27B uses 48).
-const max_deltanet_v_heads: usize = 128;
+/// Upper bound on DeltaNet value heads, shared with the CPU kernel.
+const max_deltanet_v_heads = @import("kernels/cpu/deltanet.zig").max_deltanet_v_heads;
 
 /// Shared memory for sdpa_tree: 8 warp-reduce + 16 scores + 1 broadcast = 100 bytes.
 const tree_sdpa_smem: u32 = 100;
@@ -396,14 +396,17 @@ pub const CudaBackend = struct {
         size: usize = 0,
     };
 
-    /// Number of PTX kernels looked up by name at init: one per `fn_` field.
-    pub const n_kernels: u32 = blk: {
+    /// Number of PTX kernels looked up by name at init: one per `fn_` field. A
+    /// literal so scripts/check-docs.py can compare it with docs/KERNELS.md;
+    /// the comptime block below keeps it equal to the field count.
+    pub const n_kernels: u32 = 63;
+    comptime {
         var count: u32 = 0;
         for (@typeInfo(CudaBackend).@"struct".field_names) |name| {
             if (std.mem.startsWith(u8, name, "fn_")) count += 1;
         }
-        break :blk count;
-    };
+        std.debug.assert(count == n_kernels);
+    }
 
     /// Library name loaded via dlopen at init.
     pub const lib_name = cuda_lib_name;
