@@ -255,6 +255,13 @@ pub const Qwen4ExpModel = struct {
         return self.fmt.layerTensor(li, name) orelse self.missing(li, name);
     }
 
+    fn globalT(self: *const Qwen4ExpModel, name: []const u8) error{MissingTensor}!TensorInfo {
+        return self.fmt.getTensor(name) orelse {
+            std.log.err("qwen4exp: missing {s}", .{name});
+            return error.MissingTensor;
+        };
+    }
+
     fn gemvW(self: *Qwen4ExpModel, x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
         if (dtypeNeedsCpuGemv(t.dtype)) {
             self.be.sync();
@@ -324,19 +331,89 @@ pub const Qwen4ExpModel = struct {
         self.be.gemv(x, .{ .data = data, .dtype = t.dtype }, y, n, k);
     }
 
-    fn normAsF32(self: *Qwen4ExpModel, t: TensorInfo, n: usize) [*]const f32 {
+    /// f32 view of a norm weight: the tensor itself when it is f32, else the
+    /// copy `warmNormCache` converted at init. Never allocates.
+    fn normAsF32(self: *const Qwen4ExpModel, t: TensorInfo) [*]const f32 {
+        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
             if (entry.key == key) return entry.data.ptr;
         }
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("qwen4exp: norm cache overflow");
-        const buf = self.allocator.alloc(f32, n) catch @panic("qwen4exp: norm cache OOM");
+        @panic("qwen4exp: norm weight missing from the init-time cache");
+    }
+
+    fn cacheNorm(self: *Qwen4ExpModel, t: TensorInfo, n: usize) InitError!void {
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
+        const buf = try self.allocator.alloc(f32, n);
         quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
         self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
         self.norm_cache_len += 1;
-        return buf.ptr;
+    }
+
+    /// Convert every non-f32 norm weight `step` reads, so token generation
+    /// never allocates. Must cover each `normAsF32` call site.
+    fn warmNormCache(self: *Qwen4ExpModel) InitError!void {
+        const hc_dim = self.hcDim();
+        const hd: usize = self.head_dim;
+        const idx_dim: usize = self.indexer_head_size;
+        try self.cacheNorm(try self.globalT("output_hc_norm.weight"), hc_dim);
+        for (0..self.n_layers) |i| {
+            const li: u32 = @intCast(i);
+            try self.cacheNorm(try self.layerT(li, "hc_attn_norm.weight"), hc_dim);
+            try self.cacheNorm(try self.layerT(li, "hc_ffn_norm.weight"), hc_dim);
+            if (self.isQsa(li)) {
+                try self.cacheNorm(try self.layerT(li, "attn_q_norm.weight"), hd);
+                try self.cacheNorm(try self.layerT(li, "attn_k_norm.weight"), hd);
+                if (self.compressRatio(li) > 0) {
+                    try self.cacheNorm(try self.layerT(li, "indexer.k_norm.weight"), idx_dim);
+                    try self.cacheNorm(try self.layerT(li, "indexer.q_norm.weight"), idx_dim);
+                }
+            }
+            if (self.isPle(li)) {
+                try self.cacheNorm(try self.layerT(li, "ple_norm_key.weight"), hc_dim);
+                try self.cacheNorm(try self.layerT(li, "ple_norm_query.weight"), hc_dim);
+                try self.cacheNorm(try self.layerT(li, "ple_norm_conv.weight"), hc_dim);
+            }
+        }
+    }
+
+    /// Fail at load on any weight `step` needs, so generation never stops on
+    /// a missing tensor. The norms are checked by `warmNormCache` and the
+    /// gated-DeltaNet constants by `allocStates`.
+    fn requireTensors(self: *const Qwen4ExpModel) error{MissingTensor}!void {
+        const every_layer = [_][]const u8{
+            "hc_attn_down.weight",   "hc_attn_up.weight",     "hc_attn_inject.weight",
+            "hc_ffn_down.weight",    "hc_ffn_up.weight",      "hc_ffn_inject.weight",
+            "ffn_gate_inp.weight",   "ffn_gate_exps.weight",  "ffn_up_exps.weight",
+            "ffn_down_exps.weight",  "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+            "ffn_down_shexp.weight",
+        };
+        const qsa = [_][]const u8{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" };
+        const indexer = [_][]const u8{ "indexer.k_proj.weight", "indexer.q_proj.weight" };
+        const gdn = [_][]const u8{ "attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_out.weight" };
+        const ple = [_][]const u8{ "ple_key.weight", "ple_value.weight" };
+        for ([_][]const u8{ "token_embd.weight", "output_hc_down.weight", "output_hc_up.weight" }) |name| _ = try self.globalT(name);
+        if (self.ple_layer_mask != 0) _ = try self.globalT("per_layer_token_embd.weight");
+        for (0..self.n_layers) |i| {
+            const li: u32 = @intCast(i);
+            for (every_layer) |name| _ = try self.layerT(li, name);
+            if (self.isQsa(li)) {
+                for (qsa) |name| _ = try self.layerT(li, name);
+                if (self.compressRatio(li) > 0) for (indexer) |name| {
+                    _ = try self.layerT(li, name);
+                };
+            } else {
+                for (gdn) |name| _ = try self.layerT(li, name);
+            }
+            if (self.isPle(li)) for (ple) |name| {
+                _ = try self.layerT(li, name);
+            };
+        }
     }
 
     fn groupedRms(self: *const Qwen4ExpModel, x: []const f32, w: [*]const f32, out: []f32) void {
@@ -397,6 +474,7 @@ pub const Qwen4ExpModel = struct {
         if (f.getArchU32(arch, "ssm.conv_kernel")) |v| self.ssm_d_conv = v;
         if (f.getArchU32(arch, "ssm.state_size")) |v| self.ssm_d_state = v;
         if (f.getArchU32(arch, "ssm.group_count")) |v| self.ssm_n_group = v;
+        // Probe only: dt_rank comes from layer 0's ssm_a when that layer is GDN.
         if (f.layerTensor(0, "ssm_a")) |a_t| {
             if (a_t.n_dims >= 1 and a_t.dims[0] > 0) self.ssm_dt_rank = @intCast(a_t.dims[0]);
         } else if (f.getArchU32(arch, "ssm.time_step_rank")) |v| {
@@ -458,8 +536,10 @@ pub const Qwen4ExpModel = struct {
                 return error.InvalidModelConfig;
         }
 
+        try self.requireTensors();
         try self.allocScratch(allocator);
         try self.allocStates(allocator);
+        try self.warmNormCache();
         return self;
     }
 
@@ -598,10 +678,10 @@ pub const Qwen4ExpModel = struct {
         }
 
         if (self.ple_layer_mask != 0) {
+            // Every PLE layer runs the first PLE layer's conv weights.
             const li: u32 = @ctz(self.ple_layer_mask);
-            if (self.fmt.layerTensor(li, "ple_conv1d.weight")) |cw| {
-                quant.dequantToF32(self.ple_conv_w, cw.data_ptr, cw.dtype, self.ple_conv_kernel * self.hcDim());
-            }
+            const cw = try self.layerT(li, "ple_conv1d.weight");
+            quant.dequantToF32(self.ple_conv_w, cw.data_ptr, cw.dtype, self.ple_conv_kernel * self.hcDim());
         }
     }
 
@@ -730,7 +810,7 @@ pub const Qwen4ExpModel = struct {
         const nw = try self.layerT(li, kind ++ "_norm.weight");
         const dw = try self.layerT(li, kind ++ "_down.weight");
         const uw = try self.layerT(li, kind ++ "_up.weight");
-        self.groupedRms(self.res_hc, self.normAsF32(nw, hc_dim), self.hc_gate);
+        self.groupedRms(self.res_hc, self.normAsF32(nw), self.hc_gate);
         // Inject is W @ xn, not the gated stream (llama.cpp build_hc_mix).
         if (inject_out) |inj| {
             const iw = try self.layerT(li, kind ++ "_inject.weight");
@@ -766,7 +846,7 @@ pub const Qwen4ExpModel = struct {
         const nw = self.fmt.getTensor("output_hc_norm.weight") orelse return error.MissingTensor;
         const dw = self.fmt.getTensor("output_hc_down.weight") orelse return error.MissingTensor;
         const uw = self.fmt.getTensor("output_hc_up.weight") orelse return error.MissingTensor;
-        self.groupedRms(self.res_hc, self.normAsF32(nw, hc_dim), self.hc_gate);
+        self.groupedRms(self.res_hc, self.normAsF32(nw), self.hc_gate);
         self.gemvW(self.hc_gate.ptr, dw, self.hc_lo.ptr, lr, hc_dim);
         self.be.sync();
         const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
@@ -838,8 +918,8 @@ pub const Qwen4ExpModel = struct {
         const kn = try self.layerT(li, "ple_norm_key.weight");
         const qn = try self.layerT(li, "ple_norm_query.weight");
         const cn = try self.layerT(li, "ple_norm_conv.weight");
-        self.groupedRms(self.ple_key, self.normAsF32(kn, hc_dim), self.ple_key);
-        self.groupedRms(self.res_hc, self.normAsF32(qn, hc_dim), self.ple_query);
+        self.groupedRms(self.ple_key, self.normAsF32(kn), self.ple_key);
+        self.groupedRms(self.res_hc, self.normAsF32(qn), self.ple_query);
         const inv_sqrt = 1.0 / @sqrt(@as(f32, @floatFromInt(e)));
         const hc: usize = self.n_hc;
         var s: usize = 0;
@@ -852,7 +932,7 @@ pub const Qwen4ExpModel = struct {
             var i: usize = 0;
             while (i < e) : (i += 1) self.ple_gated[off + i] = self.ple_value[i] * g;
         }
-        self.groupedRms(self.ple_gated, self.normAsF32(cn, hc_dim), self.ple_conv_in);
+        self.groupedRms(self.ple_gated, self.normAsF32(cn), self.ple_conv_in);
         const kern: usize = self.ple_conv_kernel;
         const dil: usize = self.ple_ngram;
         const hist = (kern - 1) * dil;
@@ -972,8 +1052,8 @@ pub const Qwen4ExpModel = struct {
         const q_ptr: [*]f32 = self.ff_buf2.ptr;
         const qnw = try self.layerT(li, "attn_q_norm.weight");
         const knw = try self.layerT(li, "attn_k_norm.weight");
-        self.be.rmsNormMulti(q_ptr, self.normAsF32(qnw, hd), nh, hd, self.rms_eps);
-        self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(knw, hd), nkv, hd, self.rms_eps);
+        self.be.rmsNormMulti(q_ptr, self.normAsF32(qnw), nh, hd, self.rms_eps);
+        self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(knw), nkv, hd, self.rms_eps);
         self.be.rope(q_ptr, self.kv_seq_len, nh, hd, self.rope_dim, self.rope_theta);
         self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, self.rope_dim, self.rope_theta);
 
@@ -1034,7 +1114,7 @@ pub const Qwen4ExpModel = struct {
         kv_quant.kvStore(self.qsa_v[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.v_buf.ptr, kvd, .f32);
 
         const n_blocks = @divCeil(n_after, ratio);
-        const knw = self.normAsF32(kn, idx_dim);
+        const knw = self.normAsF32(kn);
         var b: usize = 0;
         while (b < n_blocks) : (b += 1) {
             const start = b * ratio;
@@ -1055,7 +1135,7 @@ pub const Qwen4ExpModel = struct {
         }
         self.gemvW(self.hidden2.ptr, qq, self.idx_q_buf.ptr, n_idx_h * idx_dim, self.n_embd);
         self.be.sync();
-        self.be.rmsNormMulti(self.idx_q_buf.ptr, self.normAsF32(qn, idx_dim), n_idx_h, idx_dim, self.rms_eps);
+        self.be.rmsNormMulti(self.idx_q_buf.ptr, self.normAsF32(qn), n_idx_h, idx_dim, self.rms_eps);
         self.be.rope(self.idx_q_buf.ptr, pos, n_idx_h, idx_dim, self.rope_dim, self.rope_theta);
 
         b = 0;
@@ -1184,6 +1264,7 @@ pub const Qwen4ExpModel = struct {
         self.be.siluMul(self.ff_buf1.ptr, self.ff_buf2.ptr, self.ff_buf1.ptr, shared_ff);
         self.gemvW(self.ff_buf1.ptr, sd, self.attn_out.ptr, e, shared_ff);
         self.be.sync();
+        // Optional: without a shared-expert gate the shared expert adds ungated.
         var gate_val: f32 = 1.0;
         if (self.fmt.layerTensor(li, "ffn_gate_inp_shexp.weight")) |gw| {
             if (gw.dtype == .f32) {
@@ -1224,6 +1305,7 @@ pub const Qwen4ExpModel = struct {
         self.kv_seq_len += 1;
         if (!want_logits) return 0;
         try self.hcMixHead();
+        // A GGUF with tied embeddings has no output.weight.
         const ow = self.fmt.getTensor("output.weight") orelse self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
         self.gemvW(self.hidden.ptr, ow, self.logits_buf.ptr, self.vocab_size, self.n_embd);
         self.be.sync();
@@ -1570,4 +1652,16 @@ test "Qwen4Exp init rejects out-of-range expert counts" {
     try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
     s.init(.{ .experts_active = Q4Synth.n_exp + 1 });
     try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
+}
+
+test "Qwen4Exp decode allocates nothing after init" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{});
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var m = try s.load(failing.allocator());
+    defer m.deinit();
+    const after_init = failing.allocations;
+    for (0..8) |i| _ = try m.forward(@intCast(i));
+    try std.testing.expectEqual(after_init, failing.allocations);
 }
