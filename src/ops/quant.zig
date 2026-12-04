@@ -7,13 +7,13 @@ const std = @import("std");
 const DType = @import("../format/dtype.zig").DType;
 
 /// IEEE 754 f32 exponent bias.
-const f32_exp_bias: u32 = 127;
+pub const f32_exp_bias: u32 = 127;
 /// IEEE 754 f32 mantissa bit count.
-const f32_mant_bits: u5 = 23;
+pub const f32_mant_bits: u5 = 23;
 /// FP8 E4M3 exponent bias.
-const fp8_e4m3_exp_bias: u32 = 7;
+pub const fp8_e4m3_exp_bias: u32 = 7;
 /// FP8 E4M3 mantissa bit count.
-const fp8_e4m3_mant_bits: u5 = 3;
+pub const fp8_e4m3_mant_bits: u5 = 3;
 /// FP8 E5M2 exponent bias.
 const fp8_e5m2_exp_bias: u32 = 15;
 /// FP8 E5M2 mantissa bit count.
@@ -101,35 +101,35 @@ pub const f16_elem_bytes: usize = 2;
 /// Row stride in bytes for a given dtype and column count.
 /// Used by parallel GEMV and TP sharding to compute per-row offsets.
 pub fn gemvRowBytes(dtype: DType, k: usize) usize {
-    const nb = (std.math.add(usize, k, quant_block_elems - 1) catch std.math.maxInt(usize)) / quant_block_elems;
-    const nsb = (std.math.add(usize, k, quant_super_block_elems - 1) catch std.math.maxInt(usize)) / quant_super_block_elems;
-    const nvb = (std.math.add(usize, k, nvfp4_block_elems - 1) catch std.math.maxInt(usize)) / nvfp4_block_elems;
+    const nb = (k +| (quant_block_elems - 1)) / quant_block_elems;
+    const nsb = (k +| (quant_super_block_elems - 1)) / quant_super_block_elems;
+    const nvb = (k +| (nvfp4_block_elems - 1)) / nvfp4_block_elems;
     return switch (dtype) {
-        .q4_0 => std.math.mul(usize, nb, q4_0_block_bytes) catch std.math.maxInt(usize),
-        .q4_1 => std.math.mul(usize, nb, q4_1_block_bytes) catch std.math.maxInt(usize),
-        .q5_0 => std.math.mul(usize, nb, q5_0_block_bytes) catch std.math.maxInt(usize),
-        .q8_0 => std.math.mul(usize, nb, q8_0_block_bytes) catch std.math.maxInt(usize),
-        .q2_k => std.math.mul(usize, nsb, q2_k_block_bytes) catch std.math.maxInt(usize),
-        .q3_k => std.math.mul(usize, nsb, q3_k_block_bytes) catch std.math.maxInt(usize),
-        .q4_k => std.math.mul(usize, nsb, q4_k_block_bytes) catch std.math.maxInt(usize),
-        .q5_k => std.math.mul(usize, nsb, q5_k_block_bytes) catch std.math.maxInt(usize),
-        .q6_k => std.math.mul(usize, nsb, q6_k_block_bytes) catch std.math.maxInt(usize),
-        .iq4_nl => std.math.mul(usize, nb, iq4_nl_block_bytes) catch std.math.maxInt(usize),
-        .iq4_xs => std.math.mul(usize, nsb, iq4_xs_block_bytes) catch std.math.maxInt(usize),
-        .iq3_xxs => std.math.mul(usize, nsb, iq3_xxs_block_bytes) catch std.math.maxInt(usize),
-        .iq3_s => std.math.mul(usize, nsb, iq3_s_block_bytes) catch std.math.maxInt(usize),
-        .iq2_xxs => std.math.mul(usize, nsb, iq2_xxs_block_bytes) catch std.math.maxInt(usize),
-        .iq2_xs => std.math.mul(usize, nsb, iq2_xs_block_bytes) catch std.math.maxInt(usize),
-        .iq2_s => std.math.mul(usize, nsb, iq2_s_block_bytes) catch std.math.maxInt(usize),
-        .iq1_s => std.math.mul(usize, nsb, iq1_s_block_bytes) catch std.math.maxInt(usize),
-        .iq1_m => std.math.mul(usize, nsb, iq1_m_block_bytes) catch std.math.maxInt(usize),
-        .mxfp4 => std.math.mul(usize, nb, mxfp4_block_bytes) catch std.math.maxInt(usize),
-        .nvfp4 => std.math.mul(usize, nvb, nvfp4_block_bytes) catch std.math.maxInt(usize),
-        .f16, .bf16 => std.math.mul(usize, k, f16_elem_bytes) catch std.math.maxInt(usize),
-        .f32 => std.math.mul(usize, k, f32_elem_bytes) catch std.math.maxInt(usize),
+        .q4_0 => nb *| q4_0_block_bytes,
+        .q4_1 => nb *| q4_1_block_bytes,
+        .q5_0 => nb *| q5_0_block_bytes,
+        .q8_0 => nb *| q8_0_block_bytes,
+        .q2_k => nsb *| q2_k_block_bytes,
+        .q3_k => nsb *| q3_k_block_bytes,
+        .q4_k => nsb *| q4_k_block_bytes,
+        .q5_k => nsb *| q5_k_block_bytes,
+        .q6_k => nsb *| q6_k_block_bytes,
+        .iq4_nl => nb *| iq4_nl_block_bytes,
+        .iq4_xs => nsb *| iq4_xs_block_bytes,
+        .iq3_xxs => nsb *| iq3_xxs_block_bytes,
+        .iq3_s => nsb *| iq3_s_block_bytes,
+        .iq2_xxs => nsb *| iq2_xxs_block_bytes,
+        .iq2_xs => nsb *| iq2_xs_block_bytes,
+        .iq2_s => nsb *| iq2_s_block_bytes,
+        .iq1_s => nsb *| iq1_s_block_bytes,
+        .iq1_m => nsb *| iq1_m_block_bytes,
+        .mxfp4 => nb *| mxfp4_block_bytes,
+        .nvfp4 => nvb *| nvfp4_block_bytes,
+        .f16, .bf16 => k *| f16_elem_bytes,
+        .f32 => k *| f32_elem_bytes,
         .fp8_e4m3, .fp8_e5m2 => k,
-        .tq1_0 => std.math.mul(usize, nsb, tq1_0_block_bytes) catch std.math.maxInt(usize),
-        .tq2_0 => std.math.mul(usize, nsb, tq2_0_block_bytes) catch std.math.maxInt(usize),
+        .tq1_0 => nsb *| tq1_0_block_bytes,
+        .tq2_0 => nsb *| tq2_0_block_bytes,
         .mlx_q, .gptq, .awq, .hqq, .unknown => 0,
     };
 }
@@ -138,6 +138,11 @@ pub fn gemvRowBytes(dtype: DType, k: usize) usize {
 /// BF16 shares f32's exponent range; conversion is a 16-bit left shift.
 pub inline fn bf16ToF32(val: u16) f32 {
     return @bitCast(@as(u32, val) << 16);
+}
+
+/// Convert an IEEE f16 value (stored as u16) to f32.
+pub inline fn f16ToF32(val: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(val)));
 }
 
 /// E2M1 FP4 lookup table (OCP Microscaling Spec).
@@ -309,10 +314,7 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
                 const q = blk[2..];
                 var i: usize = 0;
                 while (i + 8 <= count) : (i += 8) {
-                    var qv: V8 = undefined;
-                    inline for (0..8) |j| {
-                        qv[j] = @floatFromInt(@as(i8, @bitCast(q[i + j])));
-                    }
+                    const qv: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast(q[i..][0..8].*)));
                     output[base + i ..][0..8].* = qv * sv;
                 }
                 while (i < count) : (i += 1) {
@@ -415,9 +417,11 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
 ///   - n: Number of output rows.
 ///   - k: Number of input columns (must be divisible by 16).
 pub fn gemvNvfp4St(x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    if (k % 16 != 0) @panic("NVFP4 GEMV: k must be aligned to 16");
+    const blk = nvfp4_block_elems;
+    const blk_bytes = blk / 2; // two e2m1 nibbles per byte
+    if (k % blk != 0) @panic("NVFP4 GEMV: k must be aligned to 16");
     const bytes_per_row = k / 2;
-    const scales_per_row = k / 16;
+    const scales_per_row = k / blk;
     const V8 = @Vector(8, f32);
 
     for (0..n) |row| {
@@ -426,12 +430,12 @@ pub fn gemvNvfp4St(x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: 
         const s_row = scale + row * scales_per_row;
         for (0..scales_per_row) |g| {
             const sv: V8 = @splat(fp8e4m3ToF32(s_row[g]));
-            const base = g * 16;
+            const base = g * blk;
 
             // Unpack 8 bytes → 16 f32 values via LUT, then SIMD multiply-accumulate
-            var vals: [16]f32 = undefined;
-            inline for (0..8) |j| {
-                const byte = w_row[g * 8 + j];
+            var vals: [blk]f32 = undefined;
+            inline for (0..blk_bytes) |j| {
+                const byte = w_row[g * blk_bytes + j];
                 vals[2 * j] = mxfp4Lookup(byte & 0x0F);
                 vals[2 * j + 1] = mxfp4Lookup(byte >> 4);
             }
@@ -440,7 +444,7 @@ pub fn gemvNvfp4St(x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: 
             const x0: V8 = x[base..][0..8].*;
             acc = @mulAdd(V8, sv * v0, x0, acc);
 
-            const v1: V8 = vals[8..16].*;
+            const v1: V8 = vals[8..blk].*;
             const x1: V8 = x[base + 8 ..][0..8].*;
             acc = @mulAdd(V8, sv * v1, x1, acc);
         }
