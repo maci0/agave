@@ -396,14 +396,17 @@ pub const CudaBackend = struct {
         size: usize = 0,
     };
 
-    /// Number of PTX kernels looked up by name at init: one per `fn_` field.
-    pub const n_kernels: u32 = blk: {
+    /// Number of PTX kernels looked up by name at init: one per `fn_` field. A
+    /// literal so scripts/check-docs.py can compare it with docs/KERNELS.md;
+    /// the comptime block below keeps it equal to the field count.
+    pub const n_kernels: u32 = 63;
+    comptime {
         var count: u32 = 0;
         for (@typeInfo(CudaBackend).@"struct".field_names) |name| {
             if (std.mem.startsWith(u8, name, "fn_")) count += 1;
         }
-        break :blk count;
-    };
+        std.debug.assert(count == n_kernels);
+    }
 
     /// Library name loaded via dlopen at init.
     pub const lib_name = cuda_lib_name;

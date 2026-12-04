@@ -619,14 +619,17 @@ pub const MetalBackend = struct {
     }
 
     /// Number of MSL compute pipelines compiled at init: one per non-optional
-    /// `pipe_` field (`pipe_mega_auto` is built later, on demand).
-    pub const n_pipelines: u32 = blk: {
+    /// `pipe_` field (`pipe_mega_auto` is built later, on demand). A literal so
+    /// scripts/check-docs.py can compare it with docs/KERNELS.md; the comptime
+    /// block below keeps it equal to the field count.
+    pub const n_pipelines: u32 = 103;
+    comptime {
         var count: u32 = 0;
         for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |name, T| {
             if (T == objc.id and std.mem.startsWith(u8, name, "pipe_")) count += 1;
         }
-        break :blk count;
-    };
+        std.debug.assert(count == n_pipelines);
+    }
 
     /// Returns the Metal device name (e.g., "Apple M4 Pro").
     pub fn deviceName(self: *const MetalBackend) []const u8 {
