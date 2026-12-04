@@ -77,11 +77,9 @@ pub const default_canvas_length: u32 = 256;
 const max_layers: usize = 64;
 /// Buffer size for constructing tensor names.
 const name_buf_size: usize = 256;
-/// Norm weight cache entries: ~6 norms/layer × 30 layers + final ≈ 181; leave headroom.
-const max_norm_entries: usize = 256;
-
-/// GPU SDPA threshold: head dims above this fall back to CPU-side SDPA.
-const gpu_sdpa_max_head_dim: usize = 256;
+/// Norm weights `warmNormCache` converts per layer, plus the final norm.
+const norms_per_layer: usize = 6;
+const max_norm_entries: usize = max_layers * norms_per_layer + 1;
 
 /// DiffusionGemma model state.
 pub const DiffusionGemmaModel = struct {
@@ -196,6 +194,7 @@ pub const DiffusionGemmaModel = struct {
 
         // Load architecture from SafeTensors config (JSON metadata).
         self.n_layers = f.getMetaU32("num_hidden_layers") orelse default_n_layers;
+        if (self.n_layers == 0 or self.n_layers > max_layers) return error.InvalidModelConfig;
         self.n_embd = f.getMetaU32("hidden_size") orelse default_n_embd;
         self.rms_eps = f.getMetaF32("rms_norm_eps") orelse default_rms_eps;
         self.vocab_size = f.getMetaU32("vocab_size") orelse default_vocab_size;
@@ -213,6 +212,7 @@ pub const DiffusionGemmaModel = struct {
             f.getMetaF32("rope_theta") orelse default_sl_rope_theta;
         self.sliding_window = f.getMetaU32("text_config.sliding_window") orelse
             f.getMetaU32("sliding_window") orelse default_sliding_window;
+        if (self.sliding_window == 0) return error.InvalidModelConfig;
         self.sl_rope_dim = self.sl_head_dim;
 
         // Global attention.
@@ -230,7 +230,7 @@ pub const DiffusionGemmaModel = struct {
             0.0,
             1.0,
         );
-        self.gl_rope_dim = @as(u32, @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary)));
+        self.gl_rope_dim = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
 
         // MoE.
         self.n_experts = f.getMetaU32("text_config.num_local_experts") orelse
@@ -241,6 +241,13 @@ pub const DiffusionGemmaModel = struct {
             f.getMetaU32("moe_intermediate_size") orelse default_moe_ff;
         if (self.top_k_experts == 0 or self.top_k_experts > max_top_k_experts or self.top_k_experts > self.n_experts)
             return error.InvalidModelConfig;
+        // Experts are addressed by row (`weightRow`), which needs a fixed row size.
+        for (0..self.n_layers) |li| {
+            for ([_][]const u8{ "experts.gate_up_proj", "experts.down_proj" }) |s| {
+                const t = self.lt(@intCast(li), s) orelse continue;
+                if (backend_mod.gemvRowBytes(t.dtype, self.n_embd) == 0) return error.UnsupportedTensorType;
+            }
+        }
 
         // Canvas.
         self.canvas_length = f.getMetaU32("canvas_length") orelse default_canvas_length;
@@ -340,7 +347,8 @@ pub const DiffusionGemmaModel = struct {
         self.canvas_v_buf = try allocator.alloc(f32, cl * max_kv_dim);
         errdefer allocator.free(self.canvas_v_buf);
 
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
         return self;
     }
 
@@ -381,6 +389,9 @@ pub const DiffusionGemmaModel = struct {
     pub fn forward(self: *DiffusionGemmaModel, token_id: u32) !u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         try model_mod.checkTieredKvSpan(self);
+        // Sliding layers attend without a window (no windowed paged SDPA), which
+        // matches the model only while the whole prefix fits in one window.
+        if (self.kv_seq_len >= self.sliding_window) return error.KVCacheFull;
         try model_mod.ensureKvBlock(self);
 
         const emb = self.fmt.getTensor("model.decoder.embed_tokens.weight") orelse return error.MissingTensor;
@@ -402,7 +413,7 @@ pub const DiffusionGemmaModel = struct {
 
         self.be.sync();
         @memcpy(self.hidden_pre_norm, self.hidden);
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, self.n_embd), self.hidden.ptr, self.n_embd, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw), self.hidden.ptr, self.n_embd, self.rms_eps);
         self.be.gemv(self.hidden.ptr, .{ .data = ow.data_ptr, .dtype = ow.dtype }, self.logits_buf.ptr, self.vocab_size, self.n_embd);
         self.be.sync();
         return math_ops.argmax(self.logits_buf);
@@ -430,6 +441,8 @@ pub const DiffusionGemmaModel = struct {
         // canvasLayer attends over the prompt KV through the contiguous first
         // block (getLayerKvView); there is no paged canvas SDPA.
         if (self.kv_seq_len > model_mod.kvBlockSize(self)) return error.KVCacheFull;
+        // Same window limit as forward: prompt plus canvas must fit in it.
+        if (self.kv_seq_len + cl > self.sliding_window) return error.KVCacheFull;
 
         // Embed each canvas token into pf_hidden[0..cl*e] with Gemma scaling.
         const canvas_clamped = canvas[0..cl];
@@ -450,7 +463,7 @@ pub const DiffusionGemmaModel = struct {
         // Final norm + LM head for each canvas position.
         const nw = self.fmt.getTensor("model.decoder.norm.weight") orelse return error.MissingTensor;
         const ow = emb_t; // tied weights
-        const nw_f32 = self.normAsF32(nw, e);
+        const nw_f32 = self.normAsF32(nw);
 
         for (0..cl) |i| {
             const h = self.pf_hidden[i * e ..][0..e];
@@ -501,40 +514,59 @@ pub const DiffusionGemmaModel = struct {
         return self.fmt.getTensor(name);
     }
 
-    /// Convert norm weights to a stable f32 pointer. Caches BF16→f32 conversions
-    /// so GPU backends never bind a reused scratch buffer.
-    fn normAsF32(self: *DiffusionGemmaModel, t: TensorInfo, n: usize) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
+    /// Scale `attn` by layer `li`'s optional `layer_scalar` (f32 or bf16).
+    fn applyLayerScalar(self: *DiffusionGemmaModel, li: u32, attn: []f32) void {
+        const ls = self.lt(li, "layer_scalar") orelse return; // optional: absent means 1
+        const s: f32 = if (ls.dtype == .f32)
+            @as(*const f32, @ptrCast(@alignCast(ls.data_ptr))).*
+        else
+            quant.bf16ToF32(@as(*const u16, @ptrCast(@alignCast(ls.data_ptr))).*);
+        if (s == 1.0) return;
+        self.be.sync();
+        for (attn) |*v| v.* *= s;
+    }
 
+    /// Stable f32 pointer to a norm weight: the tensor itself when f32, else
+    /// its conversion from `warmNormCache`, so GPU backends never bind a
+    /// reused scratch buffer and the forward pass never allocates.
+    fn normAsF32(self: *DiffusionGemmaModel, t: TensorInfo) [*]const f32 {
+        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
             if (entry.key == key) return entry.data.ptr;
         }
+        @panic("diffusion_gemma: norm weight was not converted at init (warmNormCache)");
+    }
 
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
+    /// Convert one non-f32 norm weight into the cache. Init only.
+    fn cacheNorm(self: *DiffusionGemmaModel, t: TensorInfo, n: usize) error{ OutOfMemory, InvalidModelConfig }!void {
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
+        const buf = try self.allocator.alloc(f32, n);
         quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
         self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
         self.norm_cache_len += 1;
-        return buf.ptr;
     }
 
-    /// Pre-convert BF16 norms at init so inference never allocates.
-    fn warmNormCache(self: *DiffusionGemmaModel) void {
+    /// Convert every non-f32 norm weight the forward pass reads.
+    fn warmNormCache(self: *DiffusionGemmaModel) error{ OutOfMemory, InvalidModelConfig }!void {
         const e: usize = self.n_embd;
         const sl_hd: usize = self.sl_head_dim;
         const gl_hd: usize = self.gl_head_dim;
-        if (self.fmt.getTensor("model.decoder.norm.weight")) |t| _ = self.normAsF32(t, e);
+        if (self.fmt.getTensor("model.decoder.norm.weight")) |t| try self.cacheNorm(t, e);
         for (0..self.n_layers) |li| {
             const l: u32 = @intCast(li);
             const hd: usize = if (isGlobalLayer(l)) gl_hd else sl_hd;
-            if (self.lt(l, "input_layernorm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.lt(l, "self_attn.q_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.lt(l, "self_attn.k_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.lt(l, "post_attention_layernorm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.lt(l, "pre_feedforward_layernorm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.lt(l, "post_feedforward_layernorm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.lt(l, "input_layernorm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.lt(l, "self_attn.q_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.lt(l, "self_attn.k_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.lt(l, "post_attention_layernorm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.lt(l, "pre_feedforward_layernorm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.lt(l, "post_feedforward_layernorm.weight")) |t| try self.cacheNorm(t, e);
         }
     }
 
@@ -588,7 +620,7 @@ pub const DiffusionGemmaModel = struct {
 
         // 1. Pre-attention norm.
         const nw_in = self.lt(li, "input_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw_in, e), self.hidden2.ptr, e, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw_in), self.hidden2.ptr, e, self.rms_eps);
 
         // 2. Q/K/V projections.
         const qw = self.lt(li, "self_attn.q_proj.weight") orelse return error.MissingTensor;
@@ -602,10 +634,10 @@ pub const DiffusionGemmaModel = struct {
 
         // QK norms (Gemma 4 style).
         if (self.lt(li, "self_attn.q_norm.weight")) |qnw| {
-            self.be.rmsNormBatched(self.q_buf.ptr, self.normAsF32(qnw, hd), self.q_buf.ptr, nh, hd, self.rms_eps);
+            self.be.rmsNormBatched(self.q_buf.ptr, self.normAsF32(qnw), self.q_buf.ptr, nh, hd, self.rms_eps);
         }
         if (self.lt(li, "self_attn.k_norm.weight")) |knw| {
-            self.be.rmsNormBatched(self.k_buf.ptr, self.normAsF32(knw, hd), self.k_buf.ptr, nkv, hd, self.rms_eps);
+            self.be.rmsNormBatched(self.k_buf.ptr, self.normAsF32(knw), self.k_buf.ptr, nkv, hd, self.rms_eps);
         }
 
         // 3. RoPE.
@@ -631,10 +663,8 @@ pub const DiffusionGemmaModel = struct {
                 .f32,
             );
         } else {
-            const sliding: usize = if (!is_global) self.sliding_window else 0;
-            // Full attention (no sliding window), simpler for v1 DiffusionGemma.
-            // DiffusionGemma uses sliding window 1024 for sliding layers, but we use full
-            // attention here since the encoder is short (prompt only).
+            // No window: forward stops at sliding_window positions, so full
+            // attention over the prefix equals the sliding-window result.
             attn_ops.scaledDotProductAttention(
                 self.q_buf.ptr,
                 kv_view.keys,
@@ -654,30 +684,17 @@ pub const DiffusionGemmaModel = struct {
                 .f32,
                 .f32,
             );
-            _ = sliding; // sliding window enforcement not needed for short prompts
         }
 
         // 5. Optional layer scalar on attention output.
-        if (self.lt(li, "layer_scalar")) |ls| {
-            self.be.sync();
-            const scalar_f32: f32 = if (ls.dtype == .f32)
-                @as(*const f32, @ptrCast(@alignCast(ls.data_ptr))).*
-            else blk: {
-                // BF16 scalar, convert.
-                const bits = @as(*const u16, @ptrCast(@alignCast(ls.data_ptr))).*;
-                break :blk @bitCast(@as(u32, bits) << 16);
-            };
-            if (scalar_f32 != 1.0) {
-                for (self.attn_out[0..qd]) |*v| v.* *= scalar_f32;
-            }
-        }
+        self.applyLayerScalar(li, self.attn_out[0..qd]);
 
         // 6. Output projection + post-attn norm.
         const ow = self.lt(li, "self_attn.o_proj.weight") orelse return error.MissingTensor;
         self.be.gemv(self.attn_out.ptr, .{ .data = ow.data_ptr, .dtype = ow.dtype }, self.hidden2.ptr, e, qd);
 
         if (self.lt(li, "post_attention_layernorm.weight")) |pan| {
-            self.be.rmsNorm(self.hidden2.ptr, self.normAsF32(pan, e), self.hidden2.ptr, e, self.rms_eps);
+            self.be.rmsNorm(self.hidden2.ptr, self.normAsF32(pan), self.hidden2.ptr, e, self.rms_eps);
         }
 
         // 7. Residual: hidden += hidden2.
@@ -685,7 +702,7 @@ pub const DiffusionGemmaModel = struct {
 
         // 8. Pre-FFN norm.
         const nw_pre_ffn = self.lt(li, "pre_feedforward_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw_pre_ffn, e), self.hidden2.ptr, e, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw_pre_ffn), self.hidden2.ptr, e, self.rms_eps);
 
         // 9. MoE forward (if this is an expert layer).
         if (self.n_experts > 0 and self.lt(li, "router.proj.weight") != null) {
@@ -696,7 +713,7 @@ pub const DiffusionGemmaModel = struct {
 
         // 10. Post-FFN norm + residual.
         if (self.lt(li, "post_feedforward_layernorm.weight")) |pffn| {
-            self.be.rmsNorm(self.hidden2.ptr, self.normAsF32(pffn, e), self.hidden2.ptr, e, self.rms_eps);
+            self.be.rmsNorm(self.hidden2.ptr, self.normAsF32(pffn), self.hidden2.ptr, e, self.rms_eps);
         }
         self.be.add(self.hidden.ptr, self.hidden2.ptr, self.hidden.ptr, e);
     }
@@ -738,14 +755,11 @@ pub const DiffusionGemmaModel = struct {
         // Expert ei occupies rows [ei * 2*ff, (ei+1) * 2*ff).
         const gu = self.lt(li, "experts.gate_up_proj") orelse return error.MissingTensor;
         const dw = self.lt(li, "experts.down_proj") orelse return error.MissingTensor;
-        const expert_gate_up_stride: usize = 2 * ff * e; // bytes per expert in gate_up (for u8 indexing)
-        const expert_down_stride: usize = e * ff;
 
         for (top_ids[0..n_sel], top_weights[0..n_sel]) |ei, weight| {
             // Gate rows: [ei*2*ff + 0, ei*2*ff + ff) × hidden.
-            const gu_base: [*]const u8 = @ptrCast(gu.data_ptr);
-            const gate_ptr: [*]const u8 = gu_base + ei * expert_gate_up_stride * @sizeOf(u16);
-            const up_ptr: [*]const u8 = gu_base + (ei * 2 * ff + ff) * e * @sizeOf(u16);
+            const gate_ptr: [*]const u8 = weightRow(gu, ei * 2 * ff, e);
+            const up_ptr: [*]const u8 = weightRow(gu, ei * 2 * ff + ff, e);
 
             self.be.gemv(self.hidden2.ptr, .{ .data = gate_ptr, .dtype = gu.dtype }, self.gate_buf.ptr, ff, e);
             self.be.gemv(self.hidden2.ptr, .{ .data = up_ptr, .dtype = gu.dtype }, self.up_buf.ptr, ff, e);
@@ -755,8 +769,7 @@ pub const DiffusionGemmaModel = struct {
             self.be.sync();
 
             // Down projection.
-            const dw_base: [*]const u8 = @ptrCast(dw.data_ptr);
-            const down_ptr: [*]const u8 = dw_base + ei * expert_down_stride * @sizeOf(u16);
+            const down_ptr: [*]const u8 = weightRow(dw, ei * e, ff);
             self.be.gemv(self.gate_buf.ptr, .{ .data = down_ptr, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
             self.be.sync();
 
@@ -805,7 +818,7 @@ pub const DiffusionGemmaModel = struct {
 
         // 1. Pre-attention norm for all canvas tokens (batched: cl vectors of length e).
         const nw_in = self.lt(li, "input_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(nw_in, e), self.pf_scratch.ptr, cl, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(nw_in), self.pf_scratch.ptr, cl, e, self.rms_eps);
 
         // 2. QKV projection for all canvas tokens via batched GEMM (cl tokens at once).
         const qw = self.lt(li, "self_attn.q_proj.weight") orelse return error.MissingTensor;
@@ -826,10 +839,10 @@ pub const DiffusionGemmaModel = struct {
 
         // QK norms (batched: process cl*nh heads, each of size hd).
         if (self.lt(li, "self_attn.q_norm.weight")) |qnw| {
-            self.be.rmsNormBatched(self.q_buf.ptr, self.normAsF32(qnw, hd), self.q_buf.ptr, cl * nh, hd, self.rms_eps);
+            self.be.rmsNormBatched(self.q_buf.ptr, self.normAsF32(qnw), self.q_buf.ptr, cl * nh, hd, self.rms_eps);
         }
         if (self.lt(li, "self_attn.k_norm.weight")) |knw| {
-            self.be.rmsNormBatched(canvas_k.ptr, self.normAsF32(knw, hd), canvas_k.ptr, cl * nkv, hd, self.rms_eps);
+            self.be.rmsNormBatched(canvas_k.ptr, self.normAsF32(knw), canvas_k.ptr, cl * nkv, hd, self.rms_eps);
         }
 
         // 3. RoPE, canvas tokens start at kv_seq_len in position space.
@@ -873,6 +886,10 @@ pub const DiffusionGemmaModel = struct {
                 .f32,
             );
 
+            // Same layer scalar as encoderLayer, so prefill and denoising
+            // run the same attention math.
+            self.applyLayerScalar(li, self.attn_out[0..qd]);
+
             // Output projection.
             const attn_out_dim = qd;
             self.be.gemv(self.attn_out.ptr, .{ .data = ow.data_ptr, .dtype = ow.dtype }, self.pf_scratch[i * e ..].ptr, e, attn_out_dim);
@@ -880,7 +897,7 @@ pub const DiffusionGemmaModel = struct {
 
         // Post-attn norm (batched) + residual add (batched).
         if (self.lt(li, "post_attention_layernorm.weight")) |pan| {
-            self.be.rmsNormBatched(self.pf_scratch.ptr, self.normAsF32(pan, e), self.pf_scratch.ptr, cl, e, self.rms_eps);
+            self.be.rmsNormBatched(self.pf_scratch.ptr, self.normAsF32(pan), self.pf_scratch.ptr, cl, e, self.rms_eps);
         }
         // Element-wise add: pf_hidden += pf_scratch (cl * e elements).
         self.be.sync();
@@ -888,7 +905,7 @@ pub const DiffusionGemmaModel = struct {
 
         // Pre-FFN norm (batched) for all canvas tokens.
         const nw_pre_ffn = self.lt(li, "pre_feedforward_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(nw_pre_ffn, e), self.pf_scratch.ptr, cl, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(nw_pre_ffn), self.pf_scratch.ptr, cl, e, self.rms_eps);
 
         // MoE / dense FFN for each canvas token.
         for (0..cl) |i| {
@@ -902,7 +919,7 @@ pub const DiffusionGemmaModel = struct {
         // Post-FFN norm (batched) + residual add.
         if (self.lt(li, "post_feedforward_layernorm.weight")) |pffn| {
             self.be.sync();
-            self.be.rmsNormBatched(self.pf_scratch.ptr, self.normAsF32(pffn, e), self.pf_scratch.ptr, cl, e, self.rms_eps);
+            self.be.rmsNormBatched(self.pf_scratch.ptr, self.normAsF32(pffn), self.pf_scratch.ptr, cl, e, self.rms_eps);
             self.be.sync();
             for (0..cl * e) |i| self.pf_hidden[i] += self.pf_scratch[i];
         }
@@ -941,13 +958,10 @@ pub const DiffusionGemmaModel = struct {
 
         const gu = self.lt(li, "experts.gate_up_proj") orelse return error.MissingTensor;
         const dw = self.lt(li, "experts.down_proj") orelse return error.MissingTensor;
-        const expert_gate_up_stride: usize = 2 * ff * e;
-        const expert_down_stride: usize = e * ff;
 
         for (top_ids[0..n_sel], top_weights[0..n_sel]) |ei, weight| {
-            const gu_base: [*]const u8 = @ptrCast(gu.data_ptr);
-            const gate_ptr2: [*]const u8 = gu_base + ei * expert_gate_up_stride * @sizeOf(u16);
-            const up_ptr2: [*]const u8 = gu_base + (ei * 2 * ff + ff) * e * @sizeOf(u16);
+            const gate_ptr2: [*]const u8 = weightRow(gu, ei * 2 * ff, e);
+            const up_ptr2: [*]const u8 = weightRow(gu, ei * 2 * ff + ff, e);
 
             self.be.gemv(inp, .{ .data = gate_ptr2, .dtype = gu.dtype }, self.gate_buf.ptr, ff, e);
             self.be.gemv(inp, .{ .data = up_ptr2, .dtype = gu.dtype }, self.up_buf.ptr, ff, e);
@@ -955,8 +969,7 @@ pub const DiffusionGemmaModel = struct {
             self.be.siluMul(self.gate_buf.ptr, self.up_buf.ptr, self.gate_buf.ptr, ff);
             self.be.sync();
 
-            const dw_base: [*]const u8 = @ptrCast(dw.data_ptr);
-            const down_ptr2: [*]const u8 = dw_base + ei * expert_down_stride * @sizeOf(u16);
+            const down_ptr2: [*]const u8 = weightRow(dw, ei * e, ff);
             self.be.gemv(self.gate_buf.ptr, .{ .data = down_ptr2, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
             self.be.sync();
 
@@ -986,7 +999,23 @@ pub const DiffusionGemmaModel = struct {
     }
 };
 
+/// Start of row `row` in a row-major weight with `k` columns. Init rejects
+/// dtypes without a fixed row size, so the row is always addressable.
+fn weightRow(t: TensorInfo, row: usize, k: usize) [*]const u8 {
+    return t.data_ptr + row * backend_mod.gemvRowBytes(t.dtype, k);
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
+
+test "weightRow steps by the row size of the weight dtype" {
+    var data: [64]u8 = undefined;
+    const base: [*]const u8 = &data;
+    const bf16_t = TensorInfo{ .name = "w", .n_dims = 2, .dims = .{ 4, 8, 0, 0 }, .dtype = .bf16, .data_ptr = base };
+    const f32_t = TensorInfo{ .name = "w", .n_dims = 2, .dims = .{ 4, 8, 0, 0 }, .dtype = .f32, .data_ptr = base };
+    // The old addressing assumed 2-byte elements for every dtype.
+    try std.testing.expectEqual(@intFromPtr(base) + 3 * 4 * 2, @intFromPtr(weightRow(bf16_t, 3, 4)));
+    try std.testing.expectEqual(@intFromPtr(base) + 3 * 4 * 4, @intFromPtr(weightRow(f32_t, 3, 4)));
+}
 
 test "isGlobalLayer pattern: every 6th layer" {
     // global_attn_stride = 6, so global layers are at (li+1) % 6 == 0.
