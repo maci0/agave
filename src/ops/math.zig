@@ -309,9 +309,9 @@ pub fn applyLogitBias(logits: []f32, ids: []const u32, biases: []const f32, coun
 /// would create an n-gram that already appeared in the recent output.
 /// `multiplier` scales the penalty; `allowed_length` sets minimum repeat length.
 pub fn applyDry(logits: []f32, recent_ids: []const u32, multiplier: f32, allowed_length: u32) void {
-    if (multiplier <= 0 or allowed_length == 0 or recent_ids.len < allowed_length + 1) return;
-    const n = recent_ids.len;
     const al: usize = allowed_length;
+    if (multiplier <= 0 or al == 0 or recent_ids.len <= al) return;
+    const n = recent_ids.len;
 
     // Scan recent_ids to find which token would continue an existing n-gram.
     // For each position where the last `al` tokens appear, extend the match
@@ -403,7 +403,8 @@ pub fn tokenLogProb(logits: []const f32, token_id: u32) f32 {
 /// Compute top-N tokens by logit value and their log probabilities.
 /// Writes to provided output slices. Returns actual count written (<= n).
 pub fn topLogProbs(logits: []const f32, n: u32, out_ids: []u32, out_logprobs: []f32) u32 {
-    const limit = @min(n, @min(@as(u32, max_top_logprobs), @as(u32, @intCast(out_ids.len))));
+    const out_len: u32 = @intCast(@min(out_ids.len, out_logprobs.len, max_top_logprobs));
+    const limit = @min(n, out_len);
     if (limit == 0) return 0;
     const len = logits.len;
 
@@ -549,7 +550,9 @@ pub fn sampleMirostat(logits: []f32, tau: f32, eta: f32, mu: *f32, temperature: 
     var new_sum: f32 = 0;
     if (sum_exp > 0) {
         const inv_sum = 1.0 / sum_exp;
-        const min_unnorm = min_prob * sum_exp;
+        // The argmax holds exp(0) = 1.0 here, so capping the threshold at 1.0
+        // always keeps it. Without the cap a low `mu` zeroes every token.
+        const min_unnorm = @min(min_prob * sum_exp, 1.0);
         const min_v: V8 = @splat(min_unnorm);
         const zero_v: V8 = @splat(@as(f32, 0.0));
         const inv_v: V8 = @splat(inv_sum);
@@ -575,14 +578,15 @@ pub fn sampleMirostat(logits: []f32, tau: f32, eta: f32, mu: *f32, temperature: 
 
     // Sample from filtered distribution, scale threshold by sum
     // instead of renormalizing the entire array (saves one SIMD pass over vocab).
+    // Only survivors are candidates: r == 0 or float rounding must not land
+    // on a zeroed token.
     var r = rng.float(f32) * new_sum;
     var chosen: u32 = 0;
     for (0..n) |i| {
+        if (logits[i] <= 0) continue;
+        chosen = @intCast(i);
         r -= logits[i];
-        if (r <= 0) {
-            chosen = @intCast(i);
-            break;
-        }
+        if (r <= 0) break;
     }
 
     // Update mu: normalize only the chosen token's probability
@@ -1532,6 +1536,32 @@ test "applyDry zero allowed_length is a no-op" {
     const history = [_]u32{ 0, 1, 2, 3 };
     applyDry(&logits, &history, 1.0, 0);
     for (logits) |v| try std.testing.expectEqual(@as(f32, 5.0), v);
+}
+
+test "applyDry maximal allowed_length is a no-op" {
+    // `--dry-length` reaches here unclamped from the CLI.
+    var logits = [_]f32{ 5.0, 5.0, 5.0, 5.0 };
+    const history = [_]u32{ 0, 1, 0, 1 };
+    applyDry(&logits, &history, 1.0, std.math.maxInt(u32));
+    for (logits) |v| try std.testing.expectEqual(@as(f32, 5.0), v);
+}
+
+test "sampleMirostat keeps the most likely token when mu drops below its surprise" {
+    // At mu = 0.001 the threshold exp(-mu) exceeds every probability, so
+    // nothing passes it; the argmax must survive instead of token 0.
+    var prng = std.Random.DefaultPrng.init(1);
+    for (0..16) |_| {
+        var logits = [_]f32{ 0, 5, 1, 1, 0, 0, 0, 0, 0 };
+        var mu: f32 = 0.001;
+        try std.testing.expectEqual(@as(u32, 1), sampleMirostat(&logits, 3.0, 0.1, &mu, 1.0, prng.random()));
+    }
+}
+
+test "topLogProbs bounds writes by the shorter output slice" {
+    const logits = [_]f32{ 1, 2, 3, 4 };
+    var ids: [4]u32 = undefined;
+    var lps: [2]f32 = undefined;
+    try std.testing.expectEqual(@as(u32, 2), topLogProbs(&logits, 4, &ids, &lps));
 }
 
 test "fuzz: all math functions" {
