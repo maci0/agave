@@ -9,12 +9,19 @@
 //! References:
 //!   DSpark paper: https://github.com/deepseek-ai/DeepSpec/blob/main/DSpark_paper.pdf
 //!   Algorithm 1: Hardware-Aware Prefix Scheduler
+//!
+//! No production caller yet: only the test import in main.zig reaches this
+//! file. `--spec-mode dspark` runs `spec_decode.dsparkTrimDraft`, the
+//! single-request case of Algorithm 1; the batched scheduler here is for a
+//! server batch path that does not exist.
 
 const std = @import("std");
 const math = std.math;
 
 /// Maximum draft block size (positions).
 pub const max_block: usize = 32;
+/// Requests one `scheduleVerification` call schedules; later ones get length 0.
+pub const max_requests: usize = 256;
 /// Maximum RNN rank that fits in stack buffers for gate/candidate/output vectors.
 const max_rnn_rank: usize = 4096;
 
@@ -36,7 +43,7 @@ pub const SpsProfile = struct {
 
     /// Build a synthetic profile assuming throughput ∝ 1/B (compute-bound).
     /// baseline_sps: steps/sec at batch size 1.
-    pub fn syntheticComputeBound(allocator: std.mem.Allocator, max_batch: usize, baseline_sps: f32) !SpsProfile {
+    pub fn syntheticComputeBound(allocator: std.mem.Allocator, max_batch: usize, baseline_sps: f32) std.mem.Allocator.Error!SpsProfile {
         const sps = try allocator.alloc(f32, max_batch);
         for (sps, 0..) |*s, i| {
             // throughput degrades sub-linearly: model as baseline / sqrt(B+1)
@@ -69,16 +76,19 @@ pub const ConfidenceBlock = struct {
 };
 
 /// A (request_index, position) candidate token for the scheduler.
-const Candidate = struct {
+pub const Candidate = struct {
+    /// Index of the request in the `blocks` slice.
     req: u32,
-    pos: u32, // 0-based position within draft block
-    survival: f32, // cumulative a_{r,j}
+    /// 0-based position within the draft block.
+    pos: u32,
+    /// Cumulative survival a_{r,j}.
+    survival: f32,
 };
 
 /// Output of the hardware-aware prefix scheduler.
 pub const SchedulerResult = struct {
     /// Selected verification length per request (0 = skip this request's drafts).
-    lengths: [256]u32 = @splat(0),
+    lengths: [max_requests]u32 = @splat(0),
     /// Total token batch size sent to target for verification.
     batch_size: u32 = 0,
     /// Expected accepted tokens (sum of survival probabilities of admitted tokens).
@@ -106,8 +116,8 @@ pub fn scheduleVerification(
 ) void {
     const R = blocks.len;
     if (R == 0) return;
-    // result.lengths / cur_len are [256]u32, clamp to prevent OOB.
-    const R_clamped = @min(R, 256);
+    // result.lengths / cur_len hold max_requests entries; clamp to prevent OOB.
+    const R_clamped = @min(R, max_requests);
     std.debug.assert(scratch.len >= R_clamped * max_block);
 
     for (blocks) |*b| b.computeSurvival();
@@ -137,7 +147,7 @@ pub fn scheduleVerification(
 
     @memset(result.lengths[0..R_clamped], 0);
 
-    var cur_len: [256]u32 = @splat(0);
+    var cur_len: [max_requests]u32 = @splat(0);
     // Starting point: baseline batch = R_clamped (one anchor token per request, no drafts).
     var batch_size: u32 = @intCast(R_clamped);
     // Expected accepts at baseline = R_clamped (each request gets its target bonus token).

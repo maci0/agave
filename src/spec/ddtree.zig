@@ -66,7 +66,7 @@ pub const CompiledTree = struct {
 
     /// Test whether bit j is set in an ancestor mask.
     pub inline fn isAncestor(mask: [8]u64, j: usize) bool {
-        return mask[j / 64] & (@as(u64, 1) << @intCast(@as(u6, @truncate(j)))) != 0;
+        return mask[j / 64] & (@as(u64, 1) << @as(u6, @truncate(j))) != 0;
     }
 };
 
@@ -218,11 +218,11 @@ pub const DDTreeBuilder = struct {
 
             // Build ancestor mask: walk parent chain
             @memset(&result.ancestor_masks[i], 0);
-            result.ancestor_masks[i][i / 64] |= @as(u64, 1) << @intCast(@as(u6, @truncate(i)));
+            result.ancestor_masks[i][i / 64] |= @as(u64, 1) << @as(u6, @truncate(i));
             var p = node.parent;
             while (p >= 0) {
                 const pi: usize = @intCast(p);
-                result.ancestor_masks[i][pi / 64] |= @as(u64, 1) << @intCast(@as(u6, @truncate(pi)));
+                result.ancestor_masks[i][pi / 64] |= @as(u64, 1) << @as(u6, @truncate(pi));
                 p = self.nodes[pi].parent;
             }
 
@@ -275,16 +275,19 @@ fn partialTopK(src: []const f32, out_vals: []f32, out_ids: []u32) u32 {
         }
     }
 
-    // Sort descending via insertion sort (K is small, typically ≤ 512)
-    var i: usize = 1;
-    while (i < k) : (i += 1) {
-        var j = i;
-        while (j > 0 and out_vals[j] > out_vals[j - 1]) {
-            std.mem.swap(f32, &out_vals[j], &out_vals[j - 1]);
-            std.mem.swap(u32, &out_ids[j], &out_ids[j - 1]);
-            j -= 1;
+    // Sort descending, moving both arrays together. sortContext is a stable
+    // insertion sort, so ties keep their heap order.
+    std.mem.sortContext(0, k, struct {
+        vals: []f32,
+        ids: []u32,
+        pub fn lessThan(c: @This(), a: usize, b: usize) bool {
+            return c.vals[a] > c.vals[b];
         }
-    }
+        pub fn swap(c: @This(), a: usize, b: usize) void {
+            std.mem.swap(f32, &c.vals[a], &c.vals[b]);
+            std.mem.swap(u32, &c.ids[a], &c.ids[b]);
+        }
+    }{ .vals = out_vals[0..k], .ids = out_ids[0..k] });
 
     return @intCast(k);
 }
