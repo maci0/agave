@@ -19,6 +19,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Model = @import("../models/model.zig").Model;
 
+/// Selected blocks `selectBlocks` sorts in a stack array; past this it falls
+/// back to a repeated-minimum scan.
+const max_sorted_pairs: usize = 4096;
+
+/// Errors from `pflashPrefill`.
+pub const PrefillError = error{ EmptyInput, InputTooLong } || @import("../models/model.zig").ForwardError;
+
 /// PFlash configuration, tunable at the CLI level.
 pub const PFlashConfig = struct {
     /// Alpha threshold: keep block if score > alpha × mean_score.
@@ -46,7 +53,7 @@ pub const PFlashState = struct {
     /// Allocate scoring and selection buffers sized for up to `max_tokens` tokens.
     /// The number of blocks is derived from `cfg.block_size`. On partial allocation
     /// failure, previously allocated buffers are freed via `errdefer`.
-    pub fn init(allocator: Allocator, cfg: PFlashConfig, max_tokens: usize) !PFlashState {
+    pub fn init(allocator: Allocator, cfg: PFlashConfig, max_tokens: usize) error{ InvalidArgument, OutOfMemory }!PFlashState {
         if (cfg.block_size == 0) return error.InvalidArgument;
         const bs = @as(usize, cfg.block_size);
         const n_blocks = @divCeil(max_tokens, bs);
@@ -83,7 +90,7 @@ pub const PFlashState = struct {
 /// Select blocks above alpha × mean_score, respecting max_kept_ratio.
 pub fn selectBlocks(state: *PFlashState) void {
     const cfg = state.config;
-    const n_blocks = (state.orig_len + @as(usize, cfg.block_size) - 1) / @as(usize, cfg.block_size);
+    const n_blocks = @divCeil(state.orig_len, @as(usize, cfg.block_size));
     if (n_blocks == 0) return;
 
     // Compute mean score
@@ -109,10 +116,10 @@ pub fn selectBlocks(state: *PFlashState) void {
         // `max_blocks` by sorting the pair list O(sel log sel) instead of
         // rescanning the whole block range once per excess block O(sel * n).
         const Pair = struct { score: f32, idx: usize };
-        var pairs: [4096]Pair = undefined;
+        var pairs: [max_sorted_pairs]Pair = undefined;
         // Common case: fits on stack. Larger prompts fall back to the
         // repeated-minimum scan below (still correct, just slower).
-        if (n_selected <= 4096) {
+        if (n_selected <= max_sorted_pairs) {
             var pn: usize = 0;
             for (0..n_blocks) |bi| {
                 if (state.selected[bi]) {
@@ -172,12 +179,8 @@ pub fn buildCompressedPrompt(state: *PFlashState, token_ids: []const u32) []cons
 
 /// Count how many blocks are currently selected.
 pub fn countSelected(state: *const PFlashState) usize {
-    const n_blocks = (state.orig_len + @as(usize, state.config.block_size) - 1) / @as(usize, state.config.block_size);
-    var count: usize = 0;
-    for (state.selected[0..n_blocks]) |s| if (s) {
-        count += 1;
-    };
-    return count;
+    const n_blocks = @divCeil(state.orig_len, @as(usize, state.config.block_size));
+    return std.mem.count(bool, state.selected[0..n_blocks], &.{true});
 }
 
 /// Compression ratio: selected tokens / total tokens.
@@ -196,6 +199,9 @@ pub fn compressionRatio(state: *const PFlashState) f32 {
 ///   6. Reset and return the last token prediction.
 ///
 /// Returns the argmax token ID from the target model's final forward pass.
+/// `cfg` must equal `state.config`, which sized the buffers; the state's copy
+/// is the one used. Errors: `EmptyInput`, `InputTooLong` when `token_ids` is
+/// longer than the `max_tokens` given to `PFlashState.init`, or a forward error.
 pub fn pflashPrefill(
     cfg: PFlashConfig,
     state: *PFlashState,
@@ -203,18 +209,20 @@ pub fn pflashPrefill(
     target_model: *Model,
     token_ids: []const u32,
     allocator: Allocator,
-) !u32 {
+) PrefillError!u32 {
+    std.debug.assert(std.meta.eql(cfg, state.config));
+    _ = allocator;
     if (token_ids.len == 0) return error.EmptyInput;
+    if (token_ids.len > state.selected_tokens.len) return error.InputTooLong;
 
     state.reset();
     state.orig_len = token_ids.len;
-    _ = allocator;
 
     _ = try draft_model.prefill(token_ids);
 
     // Score blocks by recency heuristic (approximates attention-weight importance;
     // replace with KV-based scoring once attention weight extraction is integrated).
-    const bs = @as(usize, cfg.block_size);
+    const bs = @as(usize, state.config.block_size);
     const n_blocks = @divCeil(token_ids.len, bs);
     for (0..n_blocks) |bi| {
         const recency = @as(f32, @floatFromInt(bi + 1)) / @as(f32, @floatFromInt(n_blocks));
@@ -227,7 +235,7 @@ pub fn pflashPrefill(
     // Log compression stats (debug)
     const ratio = compressionRatio(state);
     std.log.debug("PFlash: {d} → {d} tokens ({d:.1}% kept, alpha={d:.2})", .{
-        token_ids.len, compressed.len, ratio * 100, cfg.alpha,
+        token_ids.len, compressed.len, ratio * 100, state.config.alpha,
     });
 
     target_model.resetCache();
@@ -286,6 +294,15 @@ test "buildCompressedPrompt always includes last block" {
     // alpha=100 selects no block, so a regression that force-selects only
     // the first block (or duplicates the last) must fail, not pass a >= bound.
     try std.testing.expectEqualSlices(u32, &[_]u32{ 13, 14, 15, 16 }, compressed);
+}
+
+test "pflashPrefill rejects a prompt longer than the state was sized for" {
+    var state = try PFlashState.init(std.testing.allocator, .{ .block_size = 8 }, 16);
+    defer state.deinit(std.testing.allocator);
+    const toks: [17]u32 = @splat(1);
+    // The capacity check runs before either model is touched.
+    var unused: Model = undefined;
+    try std.testing.expectError(error.InputTooLong, pflashPrefill(state.config, &state, &unused, &unused, &toks, std.testing.allocator));
 }
 
 test "compressionRatio" {
