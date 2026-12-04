@@ -12,6 +12,10 @@
 
 const std = @import("std");
 
+/// Floor on the chosen candidate probability before its log, so a
+/// zero-probability pick yields a large finite negative log-q, not -inf.
+const min_chosen_prob: f32 = 1e-30;
+
 /// Grouped dynamic depthwise convolution over row-major [L][E] buffers.
 ///
 /// For row t, channel c (group g = c / group_size):
@@ -97,6 +101,7 @@ pub fn topK(
     return n;
 }
 
+/// Outcome of `selectPath`: the number of slots it chose a token for.
 pub const SelectResult = struct {
     /// Number of proposal slots resolved.
     slots: usize,
@@ -184,7 +189,7 @@ pub fn selectPath(
             pred = cand_ids[t * k + chosen];
             path_out[t] = pred;
             if (chosen_logq) |lq| {
-                lq[t] = @log(@max(edge_scratch[chosen] * inv_sum, 1e-30));
+                lq[t] = @log(@max(edge_scratch[chosen] * inv_sum, min_chosen_prob));
             }
         }
     }

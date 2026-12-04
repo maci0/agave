@@ -531,11 +531,11 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "max-tokens", .short = 'n', .kind = .option, .help = "Maximum tokens to generate [default: 512]." },
     .{ .long = "temperature", .short = 't', .kind = .option, .help = "Sampling temperature, 0 = greedy [default: 0]." },
     .{ .long = "top-p", .kind = .option, .help = "Nucleus sampling threshold [default: 1.0]." },
-    .{ .long = "top-k", .kind = .option, .help = "Top-k sampling, 0 = disabled [default: 0]." },
+    .{ .long = "top-k", .kind = .option, .help = "Top-k sampling, 0 = disabled, max 1024 [default: 0]." },
     .{ .long = "min-p", .kind = .option, .help = "Min-p sampling threshold [default: 0]." },
     .{ .long = "repeat-penalty", .kind = .option, .help = "Repetition penalty [default: 1.0]." },
     .{ .long = "dry-multiplier", .kind = .option, .help = "DRY n-gram repetition penalty multiplier [default: 0]." },
-    .{ .long = "dry-length", .kind = .option, .help = "DRY minimum n-gram length to penalize [default: 2]." },
+    .{ .long = "dry-length", .kind = .option, .help = "DRY minimum n-gram length to penalize, 1..16 [default: 2]." },
     .{ .long = "xtc-probability", .kind = .option, .help = "XTC exclude-top-choices probability [default: 0]." },
     .{ .long = "xtc-threshold", .kind = .option, .help = "XTC probability threshold for exclusion [default: 0.1]." },
     .{ .long = "mirostat-mode", .kind = .option, .help = "Mirostat mode: 0=disabled, 2=Mirostat 2.0 [default: 0]." },
@@ -1150,8 +1150,14 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     // Validate DRY minimum n-gram length (0 would match everything)
     if (parseU32(res.option("dry-length"), "dry-length")) |dl| {
-        if (dl == 0) {
-            eprint("Error: --dry-length must be >= 1\n", .{});
+        if (dl == 0 or dl > math_ops.max_dry_length) {
+            eprint("Error: --dry-length must be 1..{d}\n", .{math_ops.max_dry_length});
+            usageExit();
+        }
+    }
+    if (parseU32(res.option("top-k"), "top-k")) |k| {
+        if (k > math_ops.max_top_k) {
+            eprint("Error: --top-k must be 0..{d}\n", .{math_ops.max_top_k});
             usageExit();
         }
     }
@@ -1505,7 +1511,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         break :blk null;
     };
 
-    const parsed_cli: CliArgs = .{
+    var parsed_cli: CliArgs = .{
         .model_path = res.positional(0).?,
         .prompt = res.positional(1),
         .serve = res.flag("serve"),
@@ -1743,6 +1749,16 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             eprint("  {s}\n", .{spec_caps.howToProvide(p)});
             usageExit();
         }
+    }
+    // --serve has no speculative decoding (every request runs on the
+    // continuous-batching scheduler), so load no draft or scorer model.
+    if (parsed_cli.serve and (parsed_cli.spec_mode != .none or
+        parsed_cli.draft_model_path != null or parsed_cli.pflash_scorer_path != null))
+    {
+        eprint("Warning: --draft-model, --spec-mode and --pflash-scorer have no effect with --serve\n", .{});
+        parsed_cli.spec_mode = .none;
+        parsed_cli.draft_model_path = null;
+        parsed_cli.pflash_scorer_path = null;
     }
     return parsed_cli;
 }
@@ -4058,22 +4074,6 @@ fn initAndRun(
             eprint("Warning: DiffusionGemma in server mode uses autoregressive generation only\n", .{});
             eprint("         (block diffusion via --serve not yet implemented)\n", .{});
         }
-        // DFlash2 requires per-request capture/ingest plumbing the server
-        // scheduler does not provide yet; serve autoregressively instead.
-        if (cli.spec_mode == .dflash2) {
-            eprint("Warning: DFlash2 speculative decoding is CLI-only right now; server starts without speculation\n", .{});
-        }
-        // The server scheduler has no DDTree verify path, so it falls back to
-        // linear draft + verify. --tree-budget only feeds the CLI DDTree path.
-        if (cli.spec_mode == .ddtree) {
-            eprint("Warning: DDTree speculation is CLI-only right now; server uses linear draft + verify instead\n", .{});
-            eprint("         (--tree-budget has no effect in --serve mode)\n", .{});
-        }
-        // Initialize shared n-gram pool for cross-request history sharing.
-        // Server slots use this as a fallback when their own history has no match.
-        if (cli.spec_mode == .ngram) {
-            ngram_mod.global_pool = ngram_mod.SharedNgramPool{};
-        }
         var tok_if = tok.tokenizer();
         const ve_ptr: ?*VisionEncoder = if (vision_enc != null) &vision_enc.? else null;
         const srv_pad_id: u32 = if (img_tokens) |it| it.pad else 0;
@@ -4099,9 +4099,6 @@ fn initAndRun(
             .image_start_token_id = srv_start_id,
             .image_end_token_id = srv_end_id,
             .io = g_io,
-            .draft_model = if (cli.spec_mode == .dflash2) null else draft_ptr,
-            .spec_tokens = cli.spec_tokens,
-            .tree_budget = cli.tree_budget,
             .sleep_after_s = cli.sleep_after_s,
             .max_batch_size = cli.max_batch_size,
             .rate_limit_rpm = cli.rate_limit_rpm,

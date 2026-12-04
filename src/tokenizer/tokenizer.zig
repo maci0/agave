@@ -16,6 +16,8 @@ pub const Tokenizer = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    /// Implementation callbacks. `encode` and `decode` return slices the caller
+    /// owns and frees with the allocator the implementation was created with.
     pub const VTable = struct {
         encode: *const fn (self: *anyopaque, text: []const u8) TokenizerError![]u32,
         decode: *const fn (self: *anyopaque, tokens: []const u32) TokenizerError![]u8,

@@ -159,6 +159,10 @@ const gpt2_latin1_mid: u8 = 172; // '¬'
 /// Start of second Latin-1 Supplement passthrough sub-range (after soft hyphen).
 const gpt2_latin1_resume: u8 = 174; // '®'
 
+/// Errors from `BpeTokenizer.loadFromGGUF` and `loadFromGGUFSpm`: more than
+/// `maxInt(u32)` vocab entries or merges, an empty SPM vocab, or allocation.
+pub const LoadError = Allocator.Error || error{ VocabTooLarge, EmptyVocab };
+
 /// Byte-level BPE tokenizer supporting both BPE (with merges) and SPM (greedy longest-match) modes.
 pub const BpeTokenizer = struct {
     token_to_id: std.StringHashMap(u32),
@@ -449,16 +453,7 @@ pub const BpeTokenizer = struct {
         try result.ensureTotalCapacity(self.allocator, text.len);
         var i: usize = 0;
         while (i < text.len) {
-            var char_len: usize = 1;
-            if ((text[i] & 0x80) == 0) {
-                char_len = 1;
-            } else if ((text[i] & 0xE0) == 0xC0) {
-                char_len = 2;
-            } else if ((text[i] & 0xF0) == 0xE0) {
-                char_len = 3;
-            } else if ((text[i] & 0xF8) == 0xF0) {
-                char_len = 4;
-            }
+            var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (i + char_len > text.len) char_len = 1;
             const uc = text[i .. i + char_len];
             if (self.unicode_to_byte.get(uc)) |byte| {
@@ -635,7 +630,7 @@ pub const BpeTokenizer = struct {
 
     /// Encode text to token IDs using byte-level BPE with merge rules.
     /// Word-level cache: segments seen before skip bytesToUnicode + applyBpe entirely.
-    pub fn encode(self: *BpeTokenizer, text: []const u8) ![]u32 {
+    pub fn encode(self: *BpeTokenizer, text: []const u8) Allocator.Error![]u32 {
         if (text.len == 0) return try self.allocator.alloc(u32, 0);
         var result: std.ArrayList(u32) = .empty;
         errdefer result.deinit(self.allocator);
@@ -724,12 +719,9 @@ pub const BpeTokenizer = struct {
                     defer chars.deinit(self.allocator);
                     var bpe_tokens = try self.applyBpe(chars.items);
                     defer {
+                        const lo = @intFromPtr(unicode_text.ptr);
                         for (bpe_tokens.items) |s| {
-                            if (@intFromPtr(s.ptr) < @intFromPtr(unicode_text.ptr) or
-                                @intFromPtr(s.ptr) >= @intFromPtr(unicode_text.ptr) + unicode_text.len)
-                            {
-                                self.allocator.free(s);
-                            }
+                            if (!pieceIsOrig(s, lo, lo + unicode_text.len)) self.allocator.free(s);
                         }
                         bpe_tokens.deinit(self.allocator);
                     }
@@ -772,7 +764,7 @@ pub const BpeTokenizer = struct {
     }
 
     /// Decode token IDs back to text using byte-level BPE mappings.
-    pub fn decode(self: *const BpeTokenizer, tokens: []const u32) ![]u8 {
+    pub fn decode(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
         var unicode_result = std.ArrayList(u8).empty;
         var total: usize = 0;
         for (tokens) |id| {
@@ -810,16 +802,7 @@ pub const BpeTokenizer = struct {
         var n: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
-            var char_len: usize = 1;
-            if ((text[i] & 0x80) != 0) {
-                if ((text[i] & 0xE0) == 0xC0) {
-                    char_len = 2;
-                } else if ((text[i] & 0xF0) == 0xE0) {
-                    char_len = 3;
-                } else if ((text[i] & 0xF8) == 0xF0) {
-                    char_len = 4;
-                }
-            }
+            var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (i + char_len > text.len) char_len = 1;
             const uc = text[i .. i + char_len];
             const byte: u8 = if (self.unicode_to_byte.get(uc)) |b|
@@ -869,7 +852,7 @@ pub const BpeTokenizer = struct {
     }
 
     /// Load vocabulary and merge rules from GGUF-embedded tokenizer data.
-    pub fn loadFromGGUF(self: *BpeTokenizer, vocab: []const []const u8, merges: []const []const u8, eos_id: u32) !void {
+    pub fn loadFromGGUF(self: *BpeTokenizer, vocab: []const []const u8, merges: []const []const u8, eos_id: u32) LoadError!void {
         self.eos_token_id = eos_id;
         // Reject vocab/merge counts that overflow u32 (token IDs are u32).
         const vocab_len: u32 = std.math.cast(u32, vocab.len) orelse return error.VocabTooLarge;
@@ -923,7 +906,7 @@ pub const BpeTokenizer = struct {
     /// Uses greedy longest-match encoding instead of BPE merges. Builds the
     /// longest-match trie here so concurrent encodes only read it.
     /// Errors: `EmptyVocab`, `VocabTooLarge`, `OutOfMemory`.
-    pub fn loadFromGGUFSpm(self: *BpeTokenizer, vocab: []const []const u8, eos_id: u32) !void {
+    pub fn loadFromGGUFSpm(self: *BpeTokenizer, vocab: []const []const u8, eos_id: u32) LoadError!void {
         self.eos_token_id = eos_id;
         // An empty vocab leaves no in-range id for the unknown-byte fallback.
         if (vocab.len == 0) return error.EmptyVocab;
@@ -960,13 +943,13 @@ pub const BpeTokenizer = struct {
     /// A dummy ▁ prefix is prepended to the input (add_dummy_prefix=true).
     /// Longest match is answered by a byte trie over the vocab, so each token
     /// costs O(match length) instead of one hash per length tried.
-    pub fn encodeSpm(self: *BpeTokenizer, text: []const u8) ![]u32 {
+    pub fn encodeSpm(self: *BpeTokenizer, text: []const u8) Allocator.Error![]u32 {
         return self.encodeSpmInner(text, true);
     }
 
     /// Like encodeSpm but without add_dummy_prefix, used by tokenizers
     /// (like Gemma) where ▁ prefix only appears for actual spaces.
-    pub fn encodeSpmNoDummy(self: *BpeTokenizer, text: []const u8) ![]u32 {
+    pub fn encodeSpmNoDummy(self: *BpeTokenizer, text: []const u8) Allocator.Error![]u32 {
         return self.encodeSpmInner(text, false);
     }
 
@@ -1089,7 +1072,7 @@ pub const BpeTokenizer = struct {
     }
 
     /// Decode for SPM tokenizer, tokens are raw UTF-8, ▁ maps to space
-    pub fn decodeSpm(self: *const BpeTokenizer, tokens: []const u32) ![]u8 {
+    pub fn decodeSpm(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
         var result = std.ArrayList(u8).empty;
         var total: usize = 0;
         for (tokens) |id| {
@@ -1343,12 +1326,9 @@ test "BPE heap merge order matches naive findBestMerge" {
     defer chars.deinit(allocator);
     var naive: std.ArrayList([]const u8) = .empty;
     defer {
+        const lo = @intFromPtr(unicode.ptr);
         for (naive.items) |s| {
-            if (@intFromPtr(s.ptr) < @intFromPtr(unicode.ptr) or
-                @intFromPtr(s.ptr) >= @intFromPtr(unicode.ptr) + unicode.len)
-            {
-                allocator.free(s);
-            }
+            if (!BpeTokenizer.pieceIsOrig(s, lo, lo + unicode.len)) allocator.free(s);
         }
         naive.deinit(allocator);
     }
