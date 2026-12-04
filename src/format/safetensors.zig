@@ -186,6 +186,9 @@ pub const SafeTensorsDir = struct {
                     &owned_strings,
                 ) catch |err| {
                     std.log.warn("index.json parse failed (will discover shards): {}", .{err});
+                    // Drop the shards parsed before the failure: a partial
+                    // list would load with tensors silently missing.
+                    shard_name_list.clearRetainingCapacity();
                 };
                 // Verify the first shard actually exists on disk.
                 if (shard_name_list.items.len > 0) {
@@ -201,7 +204,7 @@ pub const SafeTensorsDir = struct {
                 }
             } else |_| {}
 
-            // Fallback: scan directory for model-*.safetensors files.
+            // Fallback: scan the directory for *.safetensors files.
             if (!index_valid) {
                 std.log.debug("[st] index invalid, discovering shards in '{s}'", .{dir_path});
                 shard_name_list.clearRetainingCapacity();
@@ -2225,7 +2228,9 @@ fn isSafeShardName(name: []const u8) bool {
     return true;
 }
 
-/// Scan a directory for `model-*.safetensors` files (or a single `model.safetensors`).
+/// Scan a directory for every `*.safetensors` file (matching what `agave pull`
+/// downloads), so a stray adapter or `consolidated.safetensors` beside the
+/// shards is merged too and can shadow same-named tensors.
 /// Populates shard list in sorted order. Used as fallback when the index JSON
 /// is missing or references non-existent shards (e.g. after MLX re-quantization).
 fn discoverShards(
@@ -4697,4 +4702,40 @@ test "parseShardHeader rejects a shape whose element count overflows" {
     try std.testing.expectError(error.InvalidSafeTensors, testParseShardHeader(
         \\{"w":{"dtype":"I64","shape":[4294967296,4294967296],"data_offsets":[0,0]}}
     ));
+}
+
+/// Write a one-tensor shard (`name`, F32, shape [1]) into `dir`.
+fn testWriteShard(io: std.Io, dir: std.Io.Dir, file: []const u8, name: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    const json = try std.mem.print(buf[8..], "{{\"{s}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}}}", .{name});
+    // Pad the header with spaces so the tensor data is 4-byte aligned.
+    const json_len = std.mem.alignForward(usize, 8 + json.len, 4) - 8;
+    @memset(buf[8 + json.len .. 8 + json_len], ' ');
+    std.mem.writeInt(u64, buf[0..8], json_len, .little);
+    @memset(buf[8 + json_len ..][0..4], 0);
+    try dir.writeFile(io, .{ .sub_path = file, .data = buf[0 .. 8 + json_len + 4] });
+}
+
+test "SafeTensorsDir.open falls back to discovery when the index fails partway" {
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testWriteShard(io, tmp.dir, "model-00001-of-00002.safetensors", "a");
+    try testWriteShard(io, tmp.dir, "model-00002-of-00002.safetensors", "b");
+    // The first shard name is valid and present; the second is rejected, so
+    // the index is unusable and both shards must come from discovery.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"../model-00002-of-00002.safetensors"}}
+    });
+
+    var path_buf: [64]u8 = undefined;
+    const dir_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var st = try SafeTensorsDir.open(allocator, dir_path);
+    defer st.deinit();
+    try std.testing.expect(st.tensors.contains("a"));
+    try std.testing.expect(st.tensors.contains("b"));
 }
