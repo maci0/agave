@@ -762,6 +762,19 @@ pub fn findMlxCompanion(fmt: format_mod.Format, t: format_mod.TensorInfo, k: usi
     return .{ .scales = st.data_ptr, .biases = bt.data_ptr, .bits = bits, .group_size = group_size };
 }
 
+/// `error.MissingTensor` when `t` is an MLX weight whose companions are
+/// missing: `.scales` always, `.biases` unless the scales are MXFP4 (dtype
+/// `.unknown`). For load-time checks, so the GEMV paths never meet a weight
+/// they cannot dequantize.
+pub fn requireMlxCompanions(fmt: format_mod.Format, t: format_mod.TensorInfo) error{MissingTensor}!void {
+    if (t.dtype != .mlx_q) return;
+    const prefix = if (std.mem.endsWith(u8, t.name, ".weight")) t.name[0 .. t.name.len - ".weight".len] else t.name;
+    var buf: [tensor_name_buf_size]u8 = undefined;
+    const st = fmt.getTensor(std.mem.print(&buf, "{s}.scales", .{prefix}) catch return error.MissingTensor) orelse return error.MissingTensor;
+    if (st.dtype == .unknown) return;
+    _ = fmt.getTensor(std.mem.print(&buf, "{s}.biases", .{prefix}) catch return error.MissingTensor) orelse return error.MissingTensor;
+}
+
 /// Dispatch GEMV, tries MLX path first, falls back to standard backend gemv.
 /// Use this in models that support both GGUF and SafeTensors MLX weights.
 pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const f32, t: format_mod.TensorInfo, y: [*]f32, n: usize, k: usize) void {

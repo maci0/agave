@@ -313,7 +313,7 @@ pub const Gemma4Model = struct {
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     max_seq_len: usize = 4096,
     perf: perf.PerfCounters = .{},
     /// Enable fused megakernel for single-dispatch forward pass.
