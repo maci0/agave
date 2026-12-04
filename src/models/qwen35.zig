@@ -512,19 +512,29 @@ pub const Qwen35Model = struct {
         self.ssm_beta_buf = try allocator.alloc(f32, self.ssm_dt_rank);
         errdefer allocator.free(self.ssm_beta_buf);
 
+        // The optional buffers below default to empty slices, so each group's
+        // errdefers are registered before its allocations, guarded on length.
+
         // MoE-specific buffers
+        errdefer if (self.router_logits.len > 0) allocator.free(self.router_logits);
+        errdefer if (self.moe_out.len > 0) allocator.free(self.moe_out);
         if (self.is_moe) {
             self.router_logits = try allocator.alloc(f32, self.n_experts);
             self.moe_out = try allocator.alloc(f32, self.n_embd);
         }
-        // Block-scoped errdefers above expire when the if-block ends normally.
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.router_logits.len > 0) allocator.free(self.router_logits);
-        errdefer if (self.moe_out.len > 0) allocator.free(self.moe_out);
 
         // Prefill buffers (page_allocator for GPU zero-copy, Metal's
         // newBufferWithBytesNoCopy requires page-aligned pointers).
         // Only allocated for dense non-MLX models that benefit from batched prefill.
+        errdefer if (self.pf_hidden.len > 0) std.heap.page_allocator.free(self.pf_hidden);
+        errdefer if (self.pf_hidden2.len > 0) std.heap.page_allocator.free(self.pf_hidden2);
+        errdefer if (self.pf_q.len > 0) std.heap.page_allocator.free(self.pf_q);
+        errdefer if (self.pf_k.len > 0) std.heap.page_allocator.free(self.pf_k);
+        errdefer if (self.pf_v.len > 0) std.heap.page_allocator.free(self.pf_v);
+        errdefer if (self.pf_attn_out.len > 0) std.heap.page_allocator.free(self.pf_attn_out);
+        errdefer if (self.pf_ff_gate.len > 0) std.heap.page_allocator.free(self.pf_ff_gate);
+        errdefer if (self.pf_ff_up.len > 0) std.heap.page_allocator.free(self.pf_ff_up);
+        errdefer if (self.pf_positions.len > 0) std.heap.page_allocator.free(self.pf_positions);
         if (!self.is_moe and !self.is_mlx) {
             const pa = std.heap.page_allocator;
             const cs = self.chunk_size;
@@ -539,18 +549,13 @@ pub const Qwen35Model = struct {
             self.pf_ff_up = try pa.alloc(f32, cs * self.n_ff);
             self.pf_positions = try pa.alloc(u32, cs);
         }
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.pf_hidden.len > 0) std.heap.page_allocator.free(self.pf_hidden);
-        errdefer if (self.pf_hidden2.len > 0) std.heap.page_allocator.free(self.pf_hidden2);
-        errdefer if (self.pf_q.len > 0) std.heap.page_allocator.free(self.pf_q);
-        errdefer if (self.pf_k.len > 0) std.heap.page_allocator.free(self.pf_k);
-        errdefer if (self.pf_v.len > 0) std.heap.page_allocator.free(self.pf_v);
-        errdefer if (self.pf_attn_out.len > 0) std.heap.page_allocator.free(self.pf_attn_out);
-        errdefer if (self.pf_ff_gate.len > 0) std.heap.page_allocator.free(self.pf_ff_gate);
-        errdefer if (self.pf_ff_up.len > 0) std.heap.page_allocator.free(self.pf_ff_up);
-        errdefer if (self.pf_positions.len > 0) std.heap.page_allocator.free(self.pf_positions);
 
         // MTP buffers: flat KV cache for single transformer layer
+        errdefer if (self.mtp_hidden_pre_norm.len > 0) allocator.free(self.mtp_hidden_pre_norm);
+        errdefer if (self.mtp_concat_buf.len > 0) allocator.free(self.mtp_concat_buf);
+        errdefer if (self.mtp_logits_buf.len > 0) allocator.free(self.mtp_logits_buf);
+        errdefer if (self.mtp_kv_keys.len > 0) allocator.free(self.mtp_kv_keys);
+        errdefer if (self.mtp_kv_values.len > 0) allocator.free(self.mtp_kv_values);
         if (self.n_mtp_layers > 0) {
             self.mtp_hidden_pre_norm = try allocator.alloc(f32, self.n_embd);
             self.mtp_concat_buf = try allocator.alloc(f32, self.n_embd * 2);
@@ -558,15 +563,8 @@ pub const Qwen35Model = struct {
             const kvd_bytes = std.math.mul(usize, @as(usize, self.n_head_kv) * @as(usize, self.head_dim), @sizeOf(f32)) catch return error.OutOfMemory;
             const kv_alloc = std.math.mul(usize, self.max_seq_len, kvd_bytes) catch return error.OutOfMemory;
             self.mtp_kv_keys = try allocator.alloc(u8, kv_alloc);
-            errdefer allocator.free(self.mtp_kv_keys);
             self.mtp_kv_values = try allocator.alloc(u8, kv_alloc);
         }
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.mtp_hidden_pre_norm.len > 0) allocator.free(self.mtp_hidden_pre_norm);
-        errdefer if (self.mtp_concat_buf.len > 0) allocator.free(self.mtp_concat_buf);
-        errdefer if (self.mtp_logits_buf.len > 0) allocator.free(self.mtp_logits_buf);
-        errdefer if (self.mtp_kv_keys.len > 0) allocator.free(self.mtp_kv_keys);
-        errdefer if (self.mtp_kv_values.len > 0) allocator.free(self.mtp_kv_values);
 
         const nl: usize = self.n_layers;
         const num_v_heads: usize = self.ssm_dt_rank;
@@ -597,6 +595,13 @@ pub const Qwen35Model = struct {
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
             try self.block_allocator.appendBlock(&self.seq_table);
         }
+        // The errdefers inside the branches above end with their blocks.
+        errdefer if (self.tiered_block_allocator) |*ta| {
+            ta.freeSeqTable(&self.seq_table);
+        } else {
+            self.block_allocator.freeSeqTable(&self.seq_table);
+            self.paged_cache.deinit();
+        };
 
         self.conv_states = try allocator.alloc([]f32, nl);
         errdefer allocator.free(self.conv_states);
@@ -3038,4 +3043,18 @@ test "Qwen35 prefill across KV blocks matches sequential forward" {
 
 test "Qwen35 prefill continues from the current KV length" {
     try expectQwen35PrefillMatchesForward(&.{ 100, 150 }, 256);
+}
+
+fn initDeinitQwen35(allocator: Allocator, synth: *Synth, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try Qwen35Model.init(allocator, synth.format(), .{ .cpu = cpu_be }, test_ctx, .f32, .f32, null);
+    m.block_allocator.setCachePtr(&m.paged_cache);
+    m.deinit();
+}
+
+test "Qwen35 init frees everything when an allocation fails" {
+    const tm = try std.testing.allocator.create(TestQwen35);
+    defer std.testing.allocator.destroy(tm);
+    try tm.init();
+    defer tm.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitQwen35, .{ &tm.synth, &tm.cpu_be });
 }
