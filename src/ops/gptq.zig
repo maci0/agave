@@ -59,7 +59,7 @@ pub fn gptqGemvRows(
             const z_word_idx = g * zeros_row_words + row / gptq_nibbles_per_u32;
             const z_nibble = row % gptq_nibbles_per_u32;
             const z_word = qzeros[z_word_idx];
-            const zero: f32 = @floatFromInt(@as(i32, @intCast((z_word >> @as(u5, @intCast(z_nibble * 4))) & 0xF)));
+            const zero: f32 = @floatFromInt((z_word >> @as(u5, @intCast(z_nibble * 4))) & 0xF);
 
             const base = g * gs;
             const elems = @min(gs, k - base);
@@ -76,7 +76,7 @@ pub fn gptqGemvRows(
                 var vals: V8 = undefined;
                 inline for (0..8) |ni| {
                     const nibble: u4 = @truncate(word >> @as(u5, ni * 4));
-                    vals[ni] = @floatFromInt(@as(i32, nibble));
+                    vals[ni] = @floatFromInt(nibble);
                 }
                 const xv: V8 = x[base + wi * gptq_nibbles_per_u32 ..][0..8].*;
                 group_acc += (vals - zero_v) * scale_v * xv;
@@ -87,10 +87,7 @@ pub fn gptqGemvRows(
     }
 }
 
-/// Convert f16 stored as u16 to f32.
-inline fn f16ToF32(val: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(val)));
-}
+const f16ToF32 = @import("quant.zig").f16ToF32;
 
 // ── Tests ───────────────────────────────────────────────────────
 
@@ -136,8 +133,8 @@ test "gptqGemvRows chunk uses full-n qzeros stride" {
     const n: usize = 16;
     const k: usize = 8;
     const group_size: u32 = 8;
-    var qweight: [n]u32 = @splat(0x03210321);
-    var scales: [n]u16 = @splat(@bitCast(@as(f16, 1.0)));
+    const qweight: [n]u32 = @splat(0x03210321);
+    const scales: [n]u16 = @splat(@bitCast(@as(f16, 1.0)));
     // Two zero-words: first for rows 0-7 (zero=1), second for rows 8-15 (zero=0).
     const qzeros = [_]u32{ 0x11111111, 0x00000000 };
     const x: [k]f32 = @splat(1.0);
@@ -158,16 +155,16 @@ test "fuzz: all gptq functions" {
             const group_size: u32 = 8;
 
             // Random packed INT4 weights (8 nibbles in one u32)
-            var qweight = [_]u32{smith.valueWithHash(u32, 0)};
+            const qweight = [_]u32{smith.valueWithHash(u32, 0)};
             // Random scale as f16 bits, clamp to finite f16 range
             var scale_bits = smith.valueWithHash(u16, 1);
             // Mask exponent to avoid inf/nan: exponent field [14:10], max 0x7C00 = inf
             // Keep exponent <= 0x1E (30) to stay finite
             const exp = (scale_bits >> 10) & 0x1F;
             if (exp == 0x1F) scale_bits &= 0x83FF; // zero out exponent -> subnormal (finite)
-            var scales_arr = [_]u16{scale_bits};
+            const scales_arr = [_]u16{scale_bits};
             // Random packed zero-points
-            var qzeros = [_]u32{smith.valueWithHash(u32, 2)};
+            const qzeros = [_]u32{smith.valueWithHash(u32, 2)};
 
             // Random input vector
             var x: [k]f32 = undefined;
