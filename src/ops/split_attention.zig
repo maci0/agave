@@ -430,6 +430,11 @@ pub fn splitSdpaMerge(
     }
 }
 
+test {
+    // Not in main.zig's discovery list yet; reached through this file.
+    _ = @import("paged_prefill.zig");
+}
+
 test "splitSdpaMerge correctness" {
     // Two splits of a 4-position sequence, 1 head, hd=4
     // Split A: positions 0-1, Split B: positions 2-3
