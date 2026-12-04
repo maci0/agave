@@ -1482,7 +1482,7 @@ pub fn jsonUnescape(allocator: Allocator, input: []const u8) ![]u8 {
         return @constCast(input);
     }
 
-    return allocator.realloc(buf, decoded.len) catch buf[0..decoded.len];
+    return try allocator.realloc(buf, decoded.len);
 }
 
 /// Unescape a JSON string and return an owned copy (always allocated).
@@ -2771,4 +2771,19 @@ test "ArrayIterator yields elements in order" {
 
     var empty = ArrayIterator.init("[]");
     try std.testing.expect(empty.next() == null);
+}
+
+test "jsonUnescape reports OOM when the shrink cannot be done in place" {
+    // A shrinking realloc that cannot remap allocates a new buffer, and that
+    // can fail. Handing back a prefix of the old buffer instead makes the
+    // caller free it with the wrong length.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 1,
+        .resize_fail_index = 0,
+    });
+    const allocator = failing.allocator();
+    if (jsonUnescape(allocator, "a\\nb")) |out| {
+        allocator.free(out);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
 }
