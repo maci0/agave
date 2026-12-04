@@ -7238,10 +7238,30 @@ fn formatContentDeltaChunk(buf: []u8, model_name: []const u8, req_id: u64, creat
 /// Emit `escaped_content` as one or more assistant content delta chunks,
 /// splitting at `stream_content_delta_max` so oversized outputs stream fully
 /// instead of being silently dropped when a single chunk overflows the buffer.
+/// End of the longest piece of `escaped[start..]` of at most `max` bytes that
+/// splits neither a JSON escape (`\n`, `\u00XX`) nor a UTF-8 sequence. A unit
+/// longer than `max` is taken whole so the caller's walk always advances.
+fn escapedPieceEnd(escaped: []const u8, start: usize, max: usize) usize {
+    if (escaped.len - start <= max) return escaped.len;
+    var i = start;
+    while (i < escaped.len) {
+        const unit: usize = if (escaped[i] == '\\')
+            (if (i + 1 < escaped.len and escaped[i + 1] == 'u') json_escape_max_expansion else 2)
+        else
+            std.unicode.utf8ByteSequenceLength(escaped[i]) catch 1;
+        if (i + unit - start > max) {
+            if (i == start) i += unit;
+            break;
+        }
+        i += unit;
+    }
+    return @min(i, escaped.len);
+}
+
 fn writeStreamedContent(stream: anytype, chunk_buf: []u8, model_name: []const u8, req_id: u64, created: i64, escaped_content: []const u8, finish_reason: []const u8) void {
     var pos: usize = 0;
     while (true) {
-        const end = @min(pos + stream_content_delta_max, escaped_content.len);
+        const end = escapedPieceEnd(escaped_content, pos, stream_content_delta_max);
         const piece = escaped_content[pos..end];
         const final = end == escaped_content.len;
         var fr_buf: [finish_reason_json_buf_size]u8 = undefined;
@@ -8666,6 +8686,35 @@ test "writeStreamedContent splits oversized output across deltas" {
         try reassembled.appendSlice(allocator, f[s..e]);
     }
     try std.testing.expectEqualStrings(content, reassembled.items);
+}
+
+test "writeStreamedContent never splits an escape or a UTF-8 sequence" {
+    // A cut inside `\n` leaves a frame whose string ends in a lone backslash,
+    // which escapes the closing quote; a cut inside `é` leaves invalid UTF-8.
+    const allocator = std.testing.allocator;
+    const max = stream_content_delta_max;
+    const tails = [_][]const u8{ "\\nzz", "\\u0001zz", "\xc3\xa9zz" };
+    for (tails) |tail| {
+        const content = try allocator.alloc(u8, max - 1 + tail.len);
+        defer allocator.free(content);
+        @memset(content[0 .. max - 1], 'y');
+        @memcpy(content[max - 1 ..], tail);
+
+        var collected = std.ArrayList(u8).empty;
+        defer collected.deinit(allocator);
+        var fake = CollectingStream{ .list = &collected, .allocator = allocator };
+        var chunk_buf: [response_buf_size]u8 = undefined;
+        writeStreamedContent(&fake, &chunk_buf, "test-model", 1, 2, content, "stop");
+        var frames = try collectSseFrames(allocator, collected.items);
+        defer frames.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), frames.items.len);
+
+        const key = "\"content\":\"";
+        const f = frames.items[0];
+        const s = std.mem.find(u8, f, key).? + key.len;
+        const e = std.mem.findLast(u8, f[0..std.mem.find(u8, f, ",\"finish_reason\"").?], "\"").?;
+        try std.testing.expectEqual(max - 1, e - s);
+    }
 }
 
 test "writeStreamedContent emits empty delta with finish reason" {
