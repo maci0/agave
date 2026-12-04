@@ -742,6 +742,67 @@ const Server = struct {
         self.clearCachedPromptIds();
     }
 
+    /// Outcome of exportKvState. `.ok` owns `buf`; the blob is `buf[0..len]`.
+    const KvExport = union(enum) {
+        ok: struct { buf: []u8, len: usize },
+        oom,
+        unsupported,
+        too_many,
+    };
+
+    /// Copy the first `n_tokens` positions of KV out (GET /v1/kv_cache).
+    /// Without a scheduler that is the server's one cache. With one, it is the
+    /// most recently released sequence (a finished request, a direct
+    /// generation or an import), claimed for the copy so no request runs on
+    /// it meanwhile; the claim waits while a running request holds it.
+    /// Caller holds no lock and frees `.ok.buf`.
+    fn exportKvState(self: *Server, n_tokens: usize) KvExport {
+        const kv = DirectKv.claim(self, .last_released);
+        defer kv.release();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.request_manager) |rm| rm.model_mutex.lockUncancelable(self.io);
+        defer if (self.request_manager) |rm| rm.model_mutex.unlock(self.io);
+        if (!kv.select()) return .oom;
+        if (n_tokens > self.model.kvSeqLen()) return .too_many;
+        var buf_len = estimateKvExportBytes(self.model.*, n_tokens);
+        var buf = self.allocator.alloc(u8, buf_len) catch return .oom;
+        var n_written = self.model.exportKvPrefix(buf, n_tokens);
+        // Retry at cap if estimate undershot (per-layer kvd larger than average).
+        if (n_written == 0 and buf_len < kv_export_max_bytes) {
+            self.allocator.free(buf);
+            buf_len = kv_export_max_bytes;
+            buf = self.allocator.alloc(u8, buf_len) catch return .oom;
+            n_written = self.model.exportKvPrefix(buf, n_tokens);
+        }
+        if (n_written == 0) {
+            self.allocator.free(buf);
+            return .unsupported;
+        }
+        return .{ .ok = .{ .buf = buf, .len = n_written } };
+    }
+
+    /// Restore `n_tokens` positions of KV from `blob` (POST /v1/kv_cache).
+    /// Without a scheduler this overwrites the server's one cache and marks
+    /// it valid for chat continuation. With one, it restores into a free
+    /// sequence, never one a running request owns, and releasing that
+    /// sequence makes it the one exportKvState reads until a request reuses
+    /// it. The blob carries no token IDs, so the prefix memo is dropped.
+    /// False when the model rejects the blob or cannot select a sequence.
+    fn importKvState(self: *Server, blob: []const u8, n_tokens: usize) bool {
+        const kv = DirectKv.claim(self, .lowest_free);
+        defer kv.release();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.request_manager) |rm| rm.model_mutex.lockUncancelable(self.io);
+        defer if (self.request_manager) |rm| rm.model_mutex.unlock(self.io);
+        if (!kv.select()) return false;
+        if (!self.model.importKvPrefix(blob, n_tokens)) return false;
+        self.clearCachedPromptIds();
+        self.kv_valid = true;
+        return true;
+    }
+
     /// Create a new conversation. Caller must hold self.mutex.
     /// The caller persists with `persistConversations` once the lock is free.
     fn createConv(self: *Server) ?*Conversation {
@@ -1054,22 +1115,23 @@ fn unlockModelWithScheduler() void {
 /// a request to finish) and selects it once it holds the model. Without a
 /// scheduler there is a single owner and nothing to claim.
 const DirectKv = struct {
+    server: *Server,
     slot: ?u32,
 
-    fn claim() DirectKv {
-        const rm = g_server.request_manager orelse return .{ .slot = null };
-        return .{ .slot = rm.claimDirectSlot(g_server.model.kvSlotCount()) };
+    fn claim(server: *Server, pick: scheduler.RequestManager.SlotPick) DirectKv {
+        const rm = server.request_manager orelse return .{ .server = server, .slot = null };
+        return .{ .server = server, .slot = rm.claimDirectSlot(server.model.kvSlotCount(), pick) };
     }
 
     /// Point the model at the claimed sequence. Call holding the model
     /// (lockModelWithScheduler). False when its buffers cannot be allocated.
     fn select(self: DirectKv) bool {
         const slot = self.slot orelse return true;
-        return g_server.model.selectKvSlot(slot);
+        return self.server.model.selectKvSlot(slot);
     }
 
     fn release(self: DirectKv) void {
-        if (self.slot) |slot| g_server.request_manager.?.releaseDirectSlot(slot);
+        if (self.slot) |slot| self.server.request_manager.?.releaseDirectSlot(slot);
     }
 };
 
@@ -3047,7 +3109,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // A failed write leaves a truncated body in `w`; it must not go out as 200.
         var too_large = false;
         reads: {
-            const direct_kv = DirectKv.claim();
+            const direct_kv = DirectKv.claim(g_server, .lowest_free);
             defer direct_kv.release();
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
@@ -3315,16 +3377,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/kv_cache")) {
         logRequest(method, path);
         g_server.metrics.recordRequest();
-        // With a scheduler each request owns a KV sequence for its own run and
-        // prefills from position 0, so there is no conversation cache here:
-        // an export would hand out whichever request's sequence was active
-        // last, and an import would overwrite one mid-generation.
-        if (g_server.request_manager != null) {
-            sendJsonErrorEx(stream, "501 Not Implemented", "not_implemented", "KV prefix export and import are unavailable while the continuous-batching scheduler owns the KV cache", null, "not_implemented");
-            g_server.metrics.recordClientError();
-            logRequestDone(method, path, 501, elapsedMs(request_start));
-            return;
-        }
         // Parse n_tokens from query string: ?n_tokens=<N>
         const n_tokens: usize = switch (parsePositiveQueryParam(req.query, "n_tokens")) {
             .missing => {
@@ -3342,34 +3394,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             .value => |n| n,
         };
         if (is_get) {
-            // Export under inference mutex (not stdout_mutex): KV must not race generate.
-            // Copy under lock, then release before network I/O so slow clients do not stall inference.
-            const ExportOutcome = enum { ok, oom, unsupported, too_many };
-            var export_buf: []u8 = &.{};
-            var export_n: usize = 0;
-            const outcome: ExportOutcome = blk: {
-                g_server.mutex.lockUncancelable(g_server.io);
-                defer g_server.mutex.unlock(g_server.io);
-                if (n_tokens > g_server.model.kvSeqLen()) break :blk .too_many;
-                var buf_len = estimateKvExportBytes(g_server.model.*, n_tokens);
-                var buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
-                var n_written = g_server.model.exportKvPrefix(buf, n_tokens);
-                // Retry at cap if estimate undershot (per-layer kvd larger than average).
-                if (n_written == 0 and buf_len < kv_export_max_bytes) {
-                    g_server.allocator.free(buf);
-                    buf_len = kv_export_max_bytes;
-                    buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
-                    n_written = g_server.model.exportKvPrefix(buf, n_tokens);
-                }
-                if (n_written == 0) {
-                    g_server.allocator.free(buf);
-                    break :blk .unsupported;
-                }
-                export_buf = buf;
-                export_n = n_written;
-                break :blk .ok;
-            };
-            switch (outcome) {
+            // Copy under lock, then send unlocked so a slow client does not stall inference.
+            switch (g_server.exportKvState(n_tokens)) {
                 .oom => {
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "OOM");
                     g_server.metrics.recordFailure();
@@ -3388,31 +3414,21 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     logRequestDone(method, path, 501, elapsedMs(request_start));
                     return;
                 },
-                .ok => {
-                    defer g_server.allocator.free(export_buf);
-                    sendResponse(stream, "200 OK", "application/octet-stream", export_buf[0..export_n]);
+                .ok => |blob| {
+                    defer g_server.allocator.free(blob.buf);
+                    sendResponse(stream, "200 OK", "application/octet-stream", blob.buf[0..blob.len]);
                     g_server.metrics.recordCompletion();
                     logRequestDone(method, path, 200, elapsedMs(request_start));
                 },
             }
         } else {
-            // Import under inference mutex: concurrent generate must not read torn KV.
-            // Clear prefix-cache IDs: blob has no token IDs, so bookkeeping would lie.
-            // `importKvPrefix` overwrites the live KV state, so an orchestrator
-            // retry after a lost response would clobber whatever generation
-            // advanced the cache since the first import. Run it through the
-            // replay ledger so a retried POST (same `X-Request-Id`) is refused
-            // while in flight and replays the recorded response after it.
+            // An import overwrites KV state, so an orchestrator retry after a
+            // lost response would clobber whatever advanced it since the first
+            // import. Run it through the replay ledger so a retried POST (same
+            // `X-Request-Id`) is refused while in flight and replays the
+            // recorded response after it.
             if (resolveIdempotency(stream, method, path, request_start)) return;
-            const ok = blk: {
-                g_server.mutex.lockUncancelable(g_server.io);
-                defer g_server.mutex.unlock(g_server.io);
-                if (!g_server.model.importKvPrefix(req.body, n_tokens)) break :blk false;
-                g_server.clearCachedPromptIds();
-                g_server.kv_valid = true;
-                break :blk true;
-            };
-            if (!ok) {
+            if (!g_server.importKvState(req.body, n_tokens)) {
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "KV import failed (size mismatch or unsupported)", "n_tokens", "kv_import_failed");
                 g_server.metrics.recordClientError();
                 g_server.releaseIdempotencyKey();
@@ -4017,7 +4033,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 g_server.completeIdempotencyKey("200 OK", "text/event-stream", "");
                 return;
             }
-            const regen_result = chatStreamGeneratePre(stream, regen_formatted, true, regen_max_tokens, regen_sampling, regen_prompt_ids_owned);
+            const regen_result = chatStreamGeneratePre(stream, regen_formatted, regen_max_tokens, regen_sampling, regen_prompt_ids_owned);
             defer wipeFree(g_server.allocator, regen_result.data);
             storeConversationResponse(regen_result.data, regen_result.stats);
             // Streamed bytes are not buffered for replay, but the key still
@@ -4272,7 +4288,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 g_server.completeIdempotencyKey("200 OK", "text/event-stream", "");
                 return;
             }
-            const result = chatStreamGeneratePre(stream, formatted, need_reset, chat_max_tokens, chat_sampling, chat_prompt_ids_owned);
+            const result = chatStreamGeneratePre(stream, formatted, chat_max_tokens, chat_sampling, chat_prompt_ids_owned);
             defer wipeFree(g_server.allocator, result.data);
             storeConversationResponse(result.data, result.stats);
             // Streamed bytes are not buffered for replay, but the key still
@@ -4822,7 +4838,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     }
 
     // Direct forward path: no scheduler, or a constrained request it cannot run.
-    const direct_kv = DirectKv.claim();
+    const direct_kv = DirectKv.claim(g_server, .lowest_free);
     defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
@@ -5332,11 +5348,11 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
 /// Streams each decoded token as `data: {"t":"..."}` events.
 /// Sends final stats as `data: {"done":true,...}` followed by `data: [DONE]`.
 /// Returns GenResult with accumulated decoded text for conversation storage.
-/// When the scheduler is active, routes through RequestManager.enqueue().
+/// Runs on the scheduler, which `--serve` always starts.
 ///
 /// `pre_ids` is the caller's already-tokenized prompt; non-null reuses it
 /// and skips the BPE encode.
-fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, reset: bool, max_tokens: usize, sampling: SamplingParams, pre_ids: ?[]const u32) GenResult {
+fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, pre_ids: ?[]const u32) GenResult {
     const tok = g_server.tokenizer;
     const zero_stats = Stats.zero;
     var owned_ids_cs: ?[]u32 = null;
@@ -5378,268 +5394,119 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, reset: b
     const token_ids: []const u32 = if (injected_ids_cs) |ids| ids else raw_token_ids;
     const prompt_token_count: u32 = @intCast(token_ids.len);
 
-    // Neither path below enforces grammar, json_schema or json_mode. The web-UI
+    // The scheduler does not enforce grammar, json_schema or json_mode. The web-UI
     // form carries none of them (parseFormSampling), so none arrive here.
     std.debug.assert(!needsConstrainedDecoding(sampling));
-    if (g_server.request_manager != null) {
-        const rm = g_server.request_manager.?;
-        const gen_start = milliTimestamp();
-        const req = rm.enqueue(token_ids, log_request_id) catch |err| {
-            std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
-            g_server.metrics.recordFailure();
-            _ = sseWriteData(stream, "[DONE]");
-            return .{ .data = g_server.allocator.dupe(u8, "") catch &.{}, .finish_reason = "error", .stats = zero_stats };
-        };
-        configureSchedulerSampling(req, sampling);
-        defer {
-            while (!req.scheduler_done.load(.acquire))
-                sleepNs(scheduler_poll_interval_ns);
-            req.deinit();
-            g_server.allocator.destroy(req);
-        }
-
-        var streamed_count: usize = 0;
-        var client_connected = true;
-        var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
-        var stop_len: usize = 0;
-        var checked_len: usize = 0;
-        var hit_stop = false;
-        var chat_hb = Utf8Holdback{};
-        while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
-            if (pollSchedulerStop(req, tok, sampling, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
-                hit_stop = true;
-                break;
-            }
-            // Stream only tokens already stop-checked (checked_len == visible when no stop).
-            const stream_limit = if (sampling.hasStop()) checked_len else req.visible_len.load(.acquire);
-            while (streamed_count < stream_limit) {
-                if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) {
-                    client_connected = false;
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-                streamed_count += 1;
-                if (streamed_count >= max_tokens) {
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-            }
-            if (!client_connected or streamed_count >= max_tokens) break;
-            sleepNs(scheduler_poll_interval_ns);
-        }
-        // Wait for scheduler to finish before draining/decoding (same race as generateN).
+    const rm = g_server.request_manager.?;
+    const gen_start = milliTimestamp();
+    const req = rm.enqueue(token_ids, log_request_id) catch |err| {
+        std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
+        g_server.metrics.recordFailure();
+        _ = sseWriteData(stream, "[DONE]");
+        return .{ .data = g_server.allocator.dupe(u8, "") catch &.{}, .finish_reason = "error", .stats = zero_stats };
+    };
+    configureSchedulerSampling(req, sampling);
+    defer {
         while (!req.scheduler_done.load(.acquire))
             sleepNs(scheduler_poll_interval_ns);
-        // Drain remaining tokens up to stop / max_tokens
-        const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
-        while (client_connected and streamed_count < final_len and streamed_count < max_tokens) {
-            if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) break;
-            streamed_count += 1;
-        }
-        if (client_connected) _ = flushStreamHoldback(stream, &chat_hb, emitChatStreamEvent);
-
-        const gen_end = milliTimestamp();
-        const time_ms = elapsedBetween(gen_start, gen_end);
-        const token_count: u32 = if (hit_stop) @intCast(checked_len) else req.visible_len.load(.acquire);
-        const tps: f32 = tokensPerSec(token_count, time_ms);
-
-        var stats_buf: [stats_buf_size]u8 = undefined;
-        const stats_json = std.mem.print(&stats_buf,
-            \\{{"done":true,"n":{d},"ms":{d},"tps":{d:.2},"pn":{d},"pms":0,"ptps":0.0}}
-        , .{ token_count, time_ms, tps, prompt_token_count }) catch "";
-        if (stats_json.len > 0) _ = sseWriteData(stream, stats_json);
-        _ = sseWriteData(stream, "[DONE]");
-
-        g_server.metrics.recordLatency(time_ms);
-        g_server.metrics.recordTokens(token_count);
-        // Record TTFT from scheduler's per-request prefill timestamp
-        var sched_prefill_ms: u64 = 0;
-        if (req.prefill_done_at > 0) {
-            sched_prefill_ms = elapsedBetween(req.enqueued_at, req.prefill_done_at);
-            g_server.metrics.recordTTFT(sched_prefill_ms, prompt_token_count);
-        }
-        g_server.metrics.recordThroughput(token_count, time_ms);
-        // Decode-only span: see the non-streaming scheduler path above.
-        g_server.metrics.recordTPOT(token_count, time_ms -| sched_prefill_ms);
-        g_server.metrics.recordPromptTokens(prompt_token_count);
-        g_server.metrics.recordGenerationTokens(token_count);
-        // Match other stream paths: max_tokens is successful completion, not failure.
-        // Timeouts are already counted by recordTimeout(); do not poison requests_failed.
-        if (!client_connected) {
-            std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
-            g_server.metrics.recordCancellation();
-        } else if (req.is_finished.load(.acquire) or streamed_count >= max_tokens)
-            g_server.metrics.recordCompletion()
-        else if (req.is_timed_out.load(.acquire))
-            std.log.warn("req={d} chat stream timed out (tokens={d})", .{ log_request_id, token_count })
-        else {
-            std.log.warn("req={d} chat stream incomplete (tokens={d}, cancelled={})", .{
-                log_request_id,
-                token_count,
-                req.is_cancelled.load(.acquire),
-            });
-            g_server.metrics.recordFailure();
-        }
-
-        const sched_prefill_tps: f32 = tokensPerSec(prompt_token_count, sched_prefill_ms);
-        // Bound by visible_len only, items.len is not synchronized with the
-        // scheduler writer; visible_len's acquire load is the publication fence.
-        const safe_cs_tokens = req.tokens.items[0..token_count];
-        const decoded = tok.decode(safe_cs_tokens) catch |err| d: {
-            std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, safe_cs_tokens.len, err });
-            break :d g_server.allocator.dupe(u8, "") catch @as([]u8, &.{});
-        };
-        return .{
-            .data = decoded,
-            .stats = .{ .tokens_generated = token_count, .prompt_tokens = prompt_token_count, .time_ms = time_ms, .tokens_per_sec = tps, .prefill_ms = sched_prefill_ms, .prefill_tps = sched_prefill_tps },
-        };
+        req.deinit();
+        g_server.allocator.destroy(req);
     }
 
-    // Direct forward path (fallback when scheduler is not active)
-    g_server.mutex.lockUncancelable(g_server.io);
-    defer g_server.mutex.unlock(g_server.io);
-    lockModelWithScheduler();
-    defer unlockModelWithScheduler();
-    const model = g_server.model;
-    applyPendingVisionEmbeddings();
-    // Re-check kv_valid under mutex, caller's `reset` may be stale if another
-    // thread invalidated the cache between the caller's unlock and this lock.
-    const actual_reset = reset or !g_server.kv_valid;
-    if (actual_reset) {
-        model.resetCache();
-        g_server.clearCachedPromptIds();
-    }
-
-    if (actual_reset and g_server.bos_token_id > 0) {
-        _ = model.forward(g_server.bos_token_id) catch |err| {
-            std.log.warn("req={d} BOS forward failed: {}", .{ log_request_id, err });
-            invalidateKvBookkeeping();
-            g_server.metrics.recordFailure();
-            _ = sseWriteData(stream, "[DONE]");
-            return .{ .data = g_server.allocator.dupe(u8, "") catch &.{}, .finish_reason = "error", .stats = zero_stats };
-        };
-    }
-
-    // Prefill
-    const prefill_start = milliTimestamp();
-    var first_gen_token: u32 = 0;
-    for (token_ids) |tid| {
-        first_gen_token = model.forward(tid) catch |err| {
-            if (err == error.Cancelled) {
-                std.log.info("req={d} chat stream prefill cancelled", .{log_request_id});
-                invalidateKvBookkeeping();
-                g_server.metrics.recordCancellation();
-                _ = sseWriteData(stream, "[DONE]");
-                return .{ .data = g_server.allocator.dupe(u8, "") catch &.{}, .finish_reason = "stop", .stats = zero_stats };
-            }
-            std.log.warn("req={d} prefill forward failed: {}", .{ log_request_id, err });
-            invalidateKvBookkeeping();
-            g_server.metrics.recordFailure();
-            _ = sseWriteData(stream, "{\"t\":\"[prefill error]\",\"done\":true}");
-            _ = sseWriteData(stream, "[DONE]");
-            return .{ .data = g_server.allocator.dupe(u8, "[prefill error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
-        };
-    }
-    const prefill_ms: u64 = elapsedMs(prefill_start);
-    const prefill_tps: f32 = tokensPerSec(prompt_token_count, prefill_ms);
-    g_server.metrics.recordTTFT(prefill_ms, prompt_token_count);
-
-    // Apply sampling to first generated token (from prefill's last forward call)
-    const use_sampling = sampling.temperature > 0;
-    const prng_seed_cs = prngSeedFromSampling(sampling);
-    noteAutoSeed(sampling, prng_seed_cs);
-    var prng_cs = std.Random.Xoshiro256.init(prng_seed_cs);
-    if (use_sampling and token_ids.len > 0) {
-        const cs_logits = model.getLogits();
-        if (sampling.min_p > 0) math_ops.applyMinP(cs_logits, sampling.min_p);
-        if (sampling.xtc_probability > 0) math_ops.applyXtc(cs_logits, sampling.xtc_probability, sampling.xtc_threshold, prng_cs.random());
-        first_gen_token = math_ops.sampleToken(cs_logits, sampling.temperature, sampling.top_k, sampling.top_p, prng_cs.random());
-    }
-
-    // Generate and stream tokens
-    const gen_start = milliTimestamp();
-    var gen_tokens: [gen_ids_buf_size]u32 = undefined;
-    defer @memset(std.mem.sliceAsBytes(&gen_tokens), 0);
-    var last: u32 = first_gen_token;
-    var token_count: u32 = 0;
-
-    const first_is_eog = token_ids.len > 0 and g_server.isEog(first_gen_token);
-    var client_disconnected = false;
+    var streamed_count: usize = 0;
+    var client_connected = true;
+    var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
+    var stop_len: usize = 0;
+    var checked_len: usize = 0;
+    var hit_stop = false;
     var chat_hb = Utf8Holdback{};
-    if (!first_is_eog and token_ids.len > 0) {
-        gen_tokens[0] = first_gen_token;
-        token_count = 1;
-        // Stream first token
-        client_disconnected = !streamToken(stream, tok, first_gen_token, &chat_hb);
-    }
-
-    var forward_failed = false;
-    const effective_max = @min(max_tokens, gen_ids_buf_size);
-    for (0..effective_max -| 1) |_| {
-        if (client_disconnected or first_is_eog or token_ids.len == 0) break;
-        var next = model.forward(last) catch |err| {
-            if (err != error.Cancelled) {
-                std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
-                forward_failed = true;
+    while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
+        if (pollSchedulerStop(req, tok, sampling, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
+            hit_stop = true;
+            break;
+        }
+        // Stream only tokens already stop-checked (checked_len == visible when no stop).
+        const stream_limit = if (sampling.hasStop()) checked_len else req.visible_len.load(.acquire);
+        while (streamed_count < stream_limit) {
+            if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) {
+                client_connected = false;
+                req.is_cancelled.store(true, .release);
+                break;
             }
-            break;
-        };
-        if (use_sampling) {
-            const cs_next_logits = model.getLogits();
-            if (sampling.min_p > 0) math_ops.applyMinP(cs_next_logits, sampling.min_p);
-            if (sampling.xtc_probability > 0) math_ops.applyXtc(cs_next_logits, sampling.xtc_probability, sampling.xtc_threshold, prng_cs.random());
-            next = math_ops.sampleToken(cs_next_logits, sampling.temperature, sampling.top_k, sampling.top_p, prng_cs.random());
+            streamed_count += 1;
+            if (streamed_count >= max_tokens) {
+                req.is_cancelled.store(true, .release);
+                break;
+            }
         }
-        if (g_server.isEog(next)) break;
-        gen_tokens[token_count] = next;
-        last = next;
-        token_count += 1;
-        if (!streamToken(stream, tok, next, &chat_hb)) {
-            client_disconnected = true;
-            break;
-        }
+        if (!client_connected or streamed_count >= max_tokens) break;
+        sleepNs(scheduler_poll_interval_ns);
     }
+    // Wait for scheduler to finish before draining/decoding (same race as generateN).
+    while (!req.scheduler_done.load(.acquire))
+        sleepNs(scheduler_poll_interval_ns);
+    // Drain remaining tokens up to stop / max_tokens
+    const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
+    while (client_connected and streamed_count < final_len and streamed_count < max_tokens) {
+        if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) break;
+        streamed_count += 1;
+    }
+    if (client_connected) _ = flushStreamHoldback(stream, &chat_hb, emitChatStreamEvent);
 
     const gen_end = milliTimestamp();
     const time_ms = elapsedBetween(gen_start, gen_end);
+    const token_count: u32 = if (hit_stop) @intCast(checked_len) else req.visible_len.load(.acquire);
     const tps: f32 = tokensPerSec(token_count, time_ms);
-    g_server.metrics.recordThroughput(token_count, time_ms);
-    g_server.metrics.recordTPOT(token_count, time_ms);
-    g_server.metrics.recordPromptTokens(prompt_token_count);
-    g_server.metrics.recordGenerationTokens(token_count);
 
-    // Send final stats event
-    if (!client_disconnected) _ = flushStreamHoldback(stream, &chat_hb, emitChatStreamEvent);
     var stats_buf: [stats_buf_size]u8 = undefined;
     const stats_json = std.mem.print(&stats_buf,
-        \\{{"done":true,"n":{d},"ms":{d},"tps":{d:.2},"pn":{d},"pms":{d},"ptps":{d:.1}}}
-    , .{ token_count, time_ms, tps, prompt_token_count, prefill_ms, prefill_tps }) catch "";
+        \\{{"done":true,"n":{d},"ms":{d},"tps":{d:.2},"pn":{d},"pms":0,"ptps":0.0}}
+    , .{ token_count, time_ms, tps, prompt_token_count }) catch "";
     if (stats_json.len > 0) _ = sseWriteData(stream, stats_json);
     _ = sseWriteData(stream, "[DONE]");
 
     g_server.metrics.recordLatency(time_ms);
     g_server.metrics.recordTokens(token_count);
-    if (client_disconnected) {
+    // Record TTFT from scheduler's per-request prefill timestamp
+    var sched_prefill_ms: u64 = 0;
+    if (req.prefill_done_at > 0) {
+        sched_prefill_ms = elapsedBetween(req.enqueued_at, req.prefill_done_at);
+        g_server.metrics.recordTTFT(sched_prefill_ms, prompt_token_count);
+    }
+    g_server.metrics.recordThroughput(token_count, time_ms);
+    // Decode-only span: see the non-streaming scheduler path above.
+    g_server.metrics.recordTPOT(token_count, time_ms -| sched_prefill_ms);
+    g_server.metrics.recordPromptTokens(prompt_token_count);
+    g_server.metrics.recordGenerationTokens(token_count);
+    // Match other stream paths: max_tokens is successful completion, not failure.
+    // Timeouts are already counted by recordTimeout(); do not poison requests_failed.
+    if (!client_connected) {
         std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
         g_server.metrics.recordCancellation();
-    } else if (forward_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
+    } else if (req.is_finished.load(.acquire) or streamed_count >= max_tokens)
+        g_server.metrics.recordCompletion()
+    else if (req.is_timed_out.load(.acquire))
+        std.log.warn("req={d} chat stream timed out (tokens={d})", .{ log_request_id, token_count })
+    else {
+        std.log.warn("req={d} chat stream incomplete (tokens={d}, cancelled={})", .{
+            log_request_id,
+            token_count,
+            req.is_cancelled.load(.acquire),
+        });
+        g_server.metrics.recordFailure();
+    }
 
-    // Decode accumulated text for conversation storage
-    const decoded = tok.decode(gen_tokens[0..token_count]) catch |err| d: {
-        std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, token_count, err });
+    const sched_prefill_tps: f32 = tokensPerSec(prompt_token_count, sched_prefill_ms);
+    // Bound by visible_len only, items.len is not synchronized with the
+    // scheduler writer; visible_len's acquire load is the publication fence.
+    const safe_cs_tokens = req.tokens.items[0..token_count];
+    const decoded = tok.decode(safe_cs_tokens) catch |err| d: {
+        std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, safe_cs_tokens.len, err });
         break :d g_server.allocator.dupe(u8, "") catch @as([]u8, &.{});
     };
-
     return .{
         .data = decoded,
-        .stats = .{
-            .tokens_generated = token_count,
-            .prompt_tokens = prompt_token_count,
-            .time_ms = time_ms,
-            .tokens_per_sec = tps,
-            .prefill_ms = prefill_ms,
-            .prefill_tps = prefill_tps,
-        },
+        .stats = .{ .tokens_generated = token_count, .prompt_tokens = prompt_token_count, .time_ms = time_ms, .tokens_per_sec = tps, .prefill_ms = sched_prefill_ms, .prefill_tps = sched_prefill_tps },
     };
 }
 
@@ -6262,9 +6129,7 @@ fn sendAnthropicMessageEnd(stream: http.TcpStream, stop_reason: []const u8, toke
 /// Run generation and stream tokens as Anthropic-format SSE events.
 /// Event sequence: message_start → content_block_start → content_block_delta* →
 /// content_block_stop → message_delta → message_stop.
-/// When the scheduler is active, routes through RequestManager.enqueue()
-/// and polls for generated tokens. Falls back to direct model.forward()
-/// when no scheduler is running.
+/// Runs on the scheduler, which `--serve` always starts.
 fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, input_tokens: u32, sampling_a: SamplingParams) u16 {
     const tok = g_server.tokenizer;
     const req_id = currentRequestId();
@@ -6289,292 +6154,70 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
         \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
     )) return stream_status_client_gone;
 
-    // Neither path below enforces grammar, json_schema or json_mode;
+    // The scheduler does not enforce grammar, json_schema or json_mode;
     // startAnthropicStream sends those requests to bufferedAnthropicStream.
     std.debug.assert(!needsConstrainedDecoding(sampling_a));
-    if (g_server.request_manager != null) {
-        const rm = g_server.request_manager.?;
-        const req = rm.enqueue(token_ids, log_request_id) catch |err| {
-            std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
-            g_server.metrics.recordFailure();
-            sendAnthropicFinalEvents(stream, "end_turn", 0);
-            return 500;
-        };
-        configureSchedulerSampling(req, sampling_a);
-        defer {
-            while (!req.scheduler_done.load(.acquire))
-                sleepNs(scheduler_poll_interval_ns);
-            req.deinit();
-            g_server.allocator.destroy(req);
-        }
-
-        const gen_start = milliTimestamp();
-        var streamed_count: usize = 0;
-        var token_count: u32 = 0;
-
-        var anth_client_connected = true;
-        var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
-        var stop_len: usize = 0;
-        var checked_len: usize = 0;
-        var hit_stop = false;
-        var anth_hb = Utf8Holdback{};
-        while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
-            if (pollSchedulerStop(req, tok, sampling_a, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
-                hit_stop = true;
-                break;
-            }
-            const stream_limit = if (sampling_a.hasStop()) checked_len else req.visible_len.load(.acquire);
-            while (streamed_count < stream_limit) {
-                if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) {
-                    anth_client_connected = false;
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-                streamed_count += 1;
-                token_count += 1;
-                if (token_count >= max_tokens) {
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-            }
-            if (!anth_client_connected or token_count >= max_tokens) break;
-            sleepNs(scheduler_poll_interval_ns);
-        }
-
+    const rm = g_server.request_manager.?;
+    const req = rm.enqueue(token_ids, log_request_id) catch |err| {
+        std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
+        g_server.metrics.recordFailure();
+        sendAnthropicFinalEvents(stream, "end_turn", 0);
+        return 500;
+    };
+    configureSchedulerSampling(req, sampling_a);
+    defer {
         while (!req.scheduler_done.load(.acquire))
             sleepNs(scheduler_poll_interval_ns);
-
-        // Drain remaining tokens
-        const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
-        while (anth_client_connected and streamed_count < final_len and token_count < max_tokens) {
-            if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) break;
-            streamed_count += 1;
-            token_count += 1;
-        }
-        if (hit_stop) token_count = @intCast(checked_len);
-
-        if (anth_client_connected) {
-            _ = flushStreamHoldback(stream, &anth_hb, emitAnthropicDeltaPiece);
-            const stop_reason: []const u8 = if (token_count >= max_tokens) "max_tokens" else "end_turn";
-            sendAnthropicFinalEvents(stream, stop_reason, token_count);
-        }
-
-        const gen_end = milliTimestamp();
-        const time_ms = elapsedBetween(gen_start, gen_end);
-        const tps: f32 = tokensPerSec(token_count, time_ms);
-        logGeneration(token_count, time_ms, tps);
-        g_server.metrics.recordLatency(time_ms);
-        g_server.metrics.recordTokens(token_count);
-        // Record TTFT from scheduler's per-request prefill timestamp
-        if (req.prefill_done_at > 0) {
-            const anth_ttft = elapsedBetween(req.enqueued_at, req.prefill_done_at);
-            g_server.metrics.recordTTFT(anth_ttft, input_tokens);
-        }
-        g_server.metrics.recordThroughput(token_count, time_ms);
-        g_server.metrics.recordTPOT(token_count, time_ms);
-        g_server.metrics.recordPromptTokens(input_tokens);
-        g_server.metrics.recordGenerationTokens(token_count);
-        if (!anth_client_connected) {
-            std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
-            g_server.metrics.recordCancellation();
-        } else if (req.is_finished.load(.acquire) or token_count >= max_tokens) g_server.metrics.recordCompletion() else if (req.is_timed_out.load(.acquire)) {
-            std.log.warn("req={d} anthropic stream timed out (tokens={d})", .{ log_request_id, token_count });
-        } else {
-            std.log.warn("req={d} anthropic stream incomplete (tokens={d}, cancelled={})", .{
-                log_request_id,
-                token_count,
-                req.is_cancelled.load(.acquire),
-            });
-            g_server.metrics.recordFailure();
-        }
-        return streamFinishStatus(anth_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
+        req.deinit();
+        g_server.allocator.destroy(req);
     }
 
-    // Direct forward path (fallback when scheduler is not active)
-    g_server.mutex.lockUncancelable(g_server.io);
-    defer g_server.mutex.unlock(g_server.io);
-    lockModelWithScheduler();
-    defer unlockModelWithScheduler();
-    const model = g_server.model;
-    applyPendingVisionEmbeddings();
-    model.resetCache();
-    g_server.clearCachedPromptIds();
-
-    if (g_server.bos_token_id > 0) {
-        _ = model.forward(g_server.bos_token_id) catch |err| {
-            std.log.warn("req={d} BOS forward failed: {}", .{ log_request_id, err });
-            g_server.metrics.recordFailure();
-            sendAnthropicFinalEvents(stream, "end_turn", 0);
-            return 500;
-        };
-    }
-
-    // Prefill
-    const use_sampling_a = sampling_a.temperature > 0;
-    const prng_seed_a = prngSeedFromSampling(sampling_a);
-    noteAutoSeed(sampling_a, prng_seed_a);
-    var prng_a = std.Random.Xoshiro256.init(prng_seed_a);
-    const anth_prefill_start = milliTimestamp();
-    var first_gen_token: u32 = 0;
-    for (token_ids) |tid| {
-        first_gen_token = model.forward(tid) catch |err| {
-            if (err == error.Cancelled) {
-                std.log.info("req={d} anthropic stream prefill cancelled", .{log_request_id});
-                g_server.metrics.recordCancellation();
-                sendAnthropicFinalEvents(stream, "end_turn", 0);
-                return stream_status_client_gone;
-            }
-            std.log.warn("req={d} prefill forward failed: {}", .{ log_request_id, err });
-            g_server.metrics.recordFailure();
-            sendAnthropicFinalEvents(stream, "end_turn", 0);
-            return 500;
-        };
-    }
-    const anth_prefill_ms: u64 = @intCast(@max(milliTimestamp() - anth_prefill_start, 0));
-    g_server.metrics.recordTTFT(anth_prefill_ms, @intCast(token_ids.len));
-    if (use_sampling_a and token_ids.len > 0) {
-        const a_logits = model.getLogits();
-        if (sampling_a.min_p > 0) math_ops.applyMinP(a_logits, sampling_a.min_p);
-        if (sampling_a.xtc_probability > 0) math_ops.applyXtc(a_logits, sampling_a.xtc_probability, sampling_a.xtc_threshold, prng_a.random());
-        first_gen_token = math_ops.sampleToken(a_logits, sampling_a.temperature, sampling_a.top_k, sampling_a.top_p, prng_a.random());
-    }
-
-    // Generate and stream deltas
     const gen_start = milliTimestamp();
-    var last: u32 = first_gen_token;
+    var streamed_count: usize = 0;
     var token_count: u32 = 0;
 
-    // Stream first generated token
-    var anth_disconnected = false;
+    var anth_client_connected = true;
+    var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
+    var stop_len: usize = 0;
+    var checked_len: usize = 0;
+    var hit_stop = false;
     var anth_hb = Utf8Holdback{};
-    if (token_ids.len > 0 and !g_server.isEog(first_gen_token)) {
-        anth_disconnected = !streamAnthropicDelta(stream, tok, first_gen_token, &anth_hb);
-        last = first_gen_token;
-        token_count = 1;
-    }
-
-    var anth_forward_failed = false;
-
-    const a_has_draft = g_server.draft_model != null and token_ids.len > 0 and !(token_count == 0 and g_server.isEog(first_gen_token));
-    var a_spec_storage: spec_decode.SpecState = undefined;
-    var a_spec_valid = false;
-    if (a_has_draft) {
-        if (spec_decode.SpecState.init(g_server.allocator, g_server.spec_tokens, model.vocabSize())) |ok| {
-            a_spec_storage = ok;
-            a_spec_valid = true;
-            a_spec_storage.reserveSsmRewind(g_server.allocator, model) catch {
-                a_spec_storage.deinit(g_server.allocator);
-                a_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-                a_spec_valid = false;
-            };
-        } else |_| {
-            a_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
+    while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
+        if (pollSchedulerStop(req, tok, sampling_a, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
+            hit_stop = true;
+            break;
         }
-    }
-    defer if (a_spec_valid) a_spec_storage.deinit(g_server.allocator);
-
-    if (a_spec_valid) {
-        var a_draft = g_server.draft_model.?;
-        if (a_draft.ptr != model.ptr) {
-            _ = a_draft.prefill(token_ids) catch |err| {
-                std.log.warn("req={d} draft model prefill failed: {s}", .{ log_request_id, @errorName(err) });
-            };
-        }
-        const a_spec = &a_spec_storage;
-        // Token history for penalty tracking, mirroring the non-spec path below.
-        var a_spec_tokens: [gen_ids_buf_size]u32 = undefined;
-        defer @memset(std.mem.sliceAsBytes(&a_spec_tokens), 0);
-        var a_spec_count: u32 = 0;
-        if (token_count > 0) {
-            a_spec_tokens[0] = first_gen_token;
-            a_spec_count = 1;
-        }
-        while (token_count < max_tokens and !anth_disconnected) {
-            if (token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
-            const pre = model.kvSeqLen();
-            a_spec.beginRound(model);
-            const is_self = (model.ptr == a_draft.ptr);
-            const pen_a: spec_decode.Penalties = .{
-                .history = a_spec_tokens[0..a_spec_count],
-                .repeat_penalty = sampling_a.repetition_penalty,
-                .dry_multiplier = sampling_a.dry_multiplier,
-                .dry_length = sampling_a.dry_allowed_length,
-            };
-            const nd = if (is_self and !use_sampling_a)
-                spec_decode.draft(a_spec, a_draft, last)
-            else
-                spec_decode.draftWithLogits(a_spec, a_draft, last);
-            if (nd == 0) break;
-            const res = if (is_self)
-                spec_decode.SpecResult{ .accepted = a_spec.n_draft, .next_token = blk: {
-                    a_spec.recordRound(a_spec.n_draft);
-                    const ld = a_spec.draft_tokens[a_spec.n_draft - 1];
-                    break :blk model.forward(ld) catch ld;
-                } }
-            else if (use_sampling_a)
-                spec_decode.verifySampling(a_spec, model, a_draft, last, pre, specSampling(sampling_a), pen_a, prng_a.random())
-            else
-                spec_decode.verifySequential(a_spec, model, a_draft, last, pre, pen_a);
-
-            for (0..res.accepted) |i| {
-                const at = a_spec.draft_tokens[i];
-                if (g_server.isEog(at)) break;
-                if (token_count >= max_tokens) break;
-                if (!streamAnthropicDelta(stream, tok, at, &anth_hb)) {
-                    anth_disconnected = true;
-                    break;
-                }
-                if (a_spec_count < a_spec_tokens.len) {
-                    a_spec_tokens[a_spec_count] = at;
-                    a_spec_count += 1;
-                }
-                token_count += 1;
-            }
-            if (!anth_disconnected and !g_server.isEog(res.next_token)) {
-                if (token_count < max_tokens) {
-                    if (!streamAnthropicDelta(stream, tok, res.next_token, &anth_hb)) {
-                        anth_disconnected = true;
-                    }
-                    if (a_spec_count < a_spec_tokens.len) {
-                        a_spec_tokens[a_spec_count] = res.next_token;
-                        a_spec_count += 1;
-                    }
-                    token_count += 1;
-                }
-            }
-            last = res.next_token;
-            if (g_server.isEog(res.next_token)) break;
-        }
-    } else {
-        var itl = ItlTracker.init();
-        for (0..max_tokens -| 1) |_| {
-            if (anth_disconnected or token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
-            var next = model.forward(last) catch |err| {
-                if (err != error.Cancelled) {
-                    std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
-                    anth_forward_failed = true;
-                }
-                break;
-            };
-            if (use_sampling_a) {
-                const a_next_logits = model.getLogits();
-                if (sampling_a.min_p > 0) math_ops.applyMinP(a_next_logits, sampling_a.min_p);
-                if (sampling_a.xtc_probability > 0) math_ops.applyXtc(a_next_logits, sampling_a.xtc_probability, sampling_a.xtc_threshold, prng_a.random());
-                next = math_ops.sampleToken(a_next_logits, sampling_a.temperature, sampling_a.top_k, sampling_a.top_p, prng_a.random());
-            }
-            if (g_server.isEog(next)) break;
-
-            if (!streamAnthropicDelta(stream, tok, next, &anth_hb)) {
-                anth_disconnected = true;
+        const stream_limit = if (sampling_a.hasStop()) checked_len else req.visible_len.load(.acquire);
+        while (streamed_count < stream_limit) {
+            if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) {
+                anth_client_connected = false;
+                req.is_cancelled.store(true, .release);
                 break;
             }
-            itl.sample();
-            last = next;
+            streamed_count += 1;
             token_count += 1;
+            if (token_count >= max_tokens) {
+                req.is_cancelled.store(true, .release);
+                break;
+            }
         }
+        if (!anth_client_connected or token_count >= max_tokens) break;
+        sleepNs(scheduler_poll_interval_ns);
     }
 
-    if (!anth_disconnected) {
+    while (!req.scheduler_done.load(.acquire))
+        sleepNs(scheduler_poll_interval_ns);
+
+    // Drain remaining tokens
+    const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
+    while (anth_client_connected and streamed_count < final_len and token_count < max_tokens) {
+        if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) break;
+        streamed_count += 1;
+        token_count += 1;
+    }
+    if (hit_stop) token_count = @intCast(checked_len);
+
+    if (anth_client_connected) {
         _ = flushStreamHoldback(stream, &anth_hb, emitAnthropicDeltaPiece);
         const stop_reason: []const u8 = if (token_count >= max_tokens) "max_tokens" else "end_turn";
         sendAnthropicFinalEvents(stream, stop_reason, token_count);
@@ -6584,18 +6227,31 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
     const time_ms = elapsedBetween(gen_start, gen_end);
     const tps: f32 = tokensPerSec(token_count, time_ms);
     logGeneration(token_count, time_ms, tps);
-    g_server.metrics.recordThroughput(token_count, time_ms);
-    g_server.metrics.recordTPOT(token_count, time_ms);
-    g_server.metrics.recordPromptTokens(@intCast(token_ids.len));
-    g_server.metrics.recordGenerationTokens(token_count);
     g_server.metrics.recordLatency(time_ms);
     g_server.metrics.recordTokens(token_count);
-    if (anth_disconnected) {
+    // Record TTFT from scheduler's per-request prefill timestamp
+    if (req.prefill_done_at > 0) {
+        const anth_ttft = elapsedBetween(req.enqueued_at, req.prefill_done_at);
+        g_server.metrics.recordTTFT(anth_ttft, input_tokens);
+    }
+    g_server.metrics.recordThroughput(token_count, time_ms);
+    g_server.metrics.recordTPOT(token_count, time_ms);
+    g_server.metrics.recordPromptTokens(input_tokens);
+    g_server.metrics.recordGenerationTokens(token_count);
+    if (!anth_client_connected) {
         std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
         g_server.metrics.recordCancellation();
-    } else if (anth_forward_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
-
-    return streamFinishStatus(!anth_disconnected, anth_forward_failed, false);
+    } else if (req.is_finished.load(.acquire) or token_count >= max_tokens) g_server.metrics.recordCompletion() else if (req.is_timed_out.load(.acquire)) {
+        std.log.warn("req={d} anthropic stream timed out (tokens={d})", .{ log_request_id, token_count });
+    } else {
+        std.log.warn("req={d} anthropic stream incomplete (tokens={d}, cancelled={})", .{
+            log_request_id,
+            token_count,
+            req.is_cancelled.load(.acquire),
+        });
+        g_server.metrics.recordFailure();
+    }
+    return streamFinishStatus(anth_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
 }
 
 /// Send the Anthropic SSE final events: content_block_stop, message_delta, message_stop.
@@ -6846,9 +6502,7 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
 /// response.content_part.added → response.output_text.delta* →
 /// response.output_text.done → response.content_part.done →
 /// response.output_item.done → response.completed.
-/// When the scheduler is active, routes through RequestManager.enqueue()
-/// and polls for generated tokens. Falls back to direct model.forward()
-/// when no scheduler is running.
+/// Runs on the scheduler, which `--serve` always starts.
 fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling_r: SamplingParams) u16 {
     const tok = g_server.tokenizer;
     const req_id = currentRequestId();
@@ -6867,300 +6521,77 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
     // Send setup events
     sendResponsesStartEvents(stream, req_id, created);
 
-    // Neither path below enforces grammar, json_schema or json_mode;
+    // The scheduler does not enforce grammar, json_schema or json_mode;
     // startResponsesStream sends those requests to bufferedResponsesStream.
     std.debug.assert(!needsConstrainedDecoding(sampling_r));
-    if (g_server.request_manager != null) {
-        const rm = g_server.request_manager.?;
-        const req = rm.enqueue(token_ids, log_request_id) catch |err| {
-            std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
-            g_server.metrics.recordFailure();
-            sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
-            return 500;
-        };
-        configureSchedulerSampling(req, sampling_r);
-        defer {
-            while (!req.scheduler_done.load(.acquire))
-                sleepNs(scheduler_poll_interval_ns);
-            req.deinit();
-            g_server.allocator.destroy(req);
-        }
-
-        const gen_start = milliTimestamp();
-        var streamed_count: usize = 0;
-        var token_count: u32 = 0;
-
-        var resp_client_connected = true;
-        var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
-        var stop_len: usize = 0;
-        var checked_len: usize = 0;
-        var hit_stop = false;
-        var resp_hb = Utf8Holdback{};
-        while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
-            if (pollSchedulerStop(req, tok, sampling_r, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
-                hit_stop = true;
-                break;
-            }
-            const stream_limit = if (sampling_r.hasStop()) checked_len else req.visible_len.load(.acquire);
-            while (streamed_count < stream_limit) {
-                if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) {
-                    resp_client_connected = false;
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-                streamed_count += 1;
-                token_count += 1;
-                if (token_count >= max_tokens) {
-                    req.is_cancelled.store(true, .release);
-                    break;
-                }
-            }
-            if (!resp_client_connected or token_count >= max_tokens) break;
-            sleepNs(scheduler_poll_interval_ns);
-        }
-
+    const rm = g_server.request_manager.?;
+    const req = rm.enqueue(token_ids, log_request_id) catch |err| {
+        std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
+        g_server.metrics.recordFailure();
+        sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
+        return 500;
+    };
+    configureSchedulerSampling(req, sampling_r);
+    defer {
         while (!req.scheduler_done.load(.acquire))
             sleepNs(scheduler_poll_interval_ns);
+        req.deinit();
+        g_server.allocator.destroy(req);
+    }
 
-        // Drain remaining tokens
-        const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
-        while (resp_client_connected and streamed_count < final_len and token_count < max_tokens) {
-            if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) break;
+    const gen_start = milliTimestamp();
+    var streamed_count: usize = 0;
+    var token_count: u32 = 0;
+
+    var resp_client_connected = true;
+    var stop_buf: [scheduler_stop_buf_size]u8 = undefined;
+    var stop_len: usize = 0;
+    var checked_len: usize = 0;
+    var hit_stop = false;
+    var resp_hb = Utf8Holdback{};
+    while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
+        if (pollSchedulerStop(req, tok, sampling_r, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
+            hit_stop = true;
+            break;
+        }
+        const stream_limit = if (sampling_r.hasStop()) checked_len else req.visible_len.load(.acquire);
+        while (streamed_count < stream_limit) {
+            if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) {
+                resp_client_connected = false;
+                req.is_cancelled.store(true, .release);
+                break;
+            }
             streamed_count += 1;
             token_count += 1;
-        }
-        if (hit_stop) token_count = @intCast(checked_len);
-
-        // Send final events, skip if client already disconnected
-        if (resp_client_connected) {
-            _ = flushStreamHoldback(stream, &resp_hb, emitResponsesDeltaPiece);
-            const safe_resp_count: usize = token_count;
-            // Bound by visible_len only (see chatStreamGenerate scheduler path).
-            const safe_resp_tokens = req.tokens.items[0..safe_resp_count];
-            const decoded = tok.decode(safe_resp_tokens) catch |err| d: {
-                std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, safe_resp_tokens.len, err });
-                break :d g_server.allocator.dupe(u8, "") catch @as([]u8, &.{});
-            };
-            defer g_server.allocator.free(decoded);
-            const escaped = json.jsonEscape(g_server.allocator, decoded) catch |err| blk: {
-                std.log.err("req={d} JSON escape OOM in responses stream ({d} bytes): {}", .{ log_request_id, decoded.len, err });
-                break :blk decoded[0..0];
-            };
-            defer if (escaped.ptr != decoded.ptr) g_server.allocator.free(escaped);
-
-            const stop_reason: []const u8 = if (token_count >= max_tokens) "max_tokens" else "stop";
-            sendResponsesFinalEvents(stream, req_id, created, stop_reason, escaped, input_tokens, token_count);
-        }
-
-        const gen_end = milliTimestamp();
-        const time_ms = elapsedBetween(gen_start, gen_end);
-        const tps: f32 = tokensPerSec(token_count, time_ms);
-        logGeneration(token_count, time_ms, tps);
-        g_server.metrics.recordLatency(time_ms);
-        g_server.metrics.recordTokens(token_count);
-        // Record TTFT from scheduler's per-request prefill timestamp
-        if (req.prefill_done_at > 0) {
-            const resp_ttft = elapsedBetween(req.enqueued_at, req.prefill_done_at);
-            g_server.metrics.recordTTFT(resp_ttft, input_tokens);
-        }
-        g_server.metrics.recordThroughput(token_count, time_ms);
-        g_server.metrics.recordTPOT(token_count, time_ms);
-        g_server.metrics.recordPromptTokens(input_tokens);
-        g_server.metrics.recordGenerationTokens(token_count);
-        if (!resp_client_connected) {
-            std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
-            g_server.metrics.recordCancellation();
-        } else if (req.is_finished.load(.acquire) or token_count >= max_tokens) g_server.metrics.recordCompletion() else if (req.is_timed_out.load(.acquire)) {
-            std.log.warn("req={d} responses stream timed out (tokens={d})", .{ log_request_id, token_count });
-        } else {
-            std.log.warn("req={d} responses stream incomplete (tokens={d}, cancelled={})", .{
-                log_request_id,
-                token_count,
-                req.is_cancelled.load(.acquire),
-            });
-            g_server.metrics.recordFailure();
-        }
-        return streamFinishStatus(resp_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
-    }
-
-    // Direct forward path (fallback when scheduler is not active)
-    g_server.mutex.lockUncancelable(g_server.io);
-    defer g_server.mutex.unlock(g_server.io);
-    lockModelWithScheduler();
-    defer unlockModelWithScheduler();
-    const model = g_server.model;
-    applyPendingVisionEmbeddings();
-    model.resetCache();
-    g_server.clearCachedPromptIds();
-
-    if (g_server.bos_token_id > 0) {
-        _ = model.forward(g_server.bos_token_id) catch |err| {
-            std.log.warn("req={d} BOS forward failed: {}", .{ log_request_id, err });
-            g_server.metrics.recordFailure();
-            sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
-            return 500;
-        };
-    }
-
-    // Prefill
-    const use_sampling_r = sampling_r.temperature > 0;
-    const prng_seed_r = prngSeedFromSampling(sampling_r);
-    noteAutoSeed(sampling_r, prng_seed_r);
-    var prng_r = std.Random.Xoshiro256.init(prng_seed_r);
-    const resp_prefill_start = milliTimestamp();
-    var first_gen_token: u32 = 0;
-    for (token_ids) |tid| {
-        first_gen_token = model.forward(tid) catch |err| {
-            if (err == error.Cancelled) {
-                std.log.info("req={d} responses stream prefill cancelled", .{log_request_id});
-                g_server.metrics.recordCancellation();
-                sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
-                return stream_status_client_gone;
-            }
-            std.log.warn("req={d} prefill forward failed: {}", .{ log_request_id, err });
-            g_server.metrics.recordFailure();
-            sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
-            return 500;
-        };
-    }
-    const resp_prefill_ms: u64 = @intCast(@max(milliTimestamp() - resp_prefill_start, 0));
-    g_server.metrics.recordTTFT(resp_prefill_ms, input_tokens);
-    if (use_sampling_r and token_ids.len > 0) {
-        const r_logits = model.getLogits();
-        if (sampling_r.min_p > 0) math_ops.applyMinP(r_logits, sampling_r.min_p);
-        if (sampling_r.xtc_probability > 0) math_ops.applyXtc(r_logits, sampling_r.xtc_probability, sampling_r.xtc_threshold, prng_r.random());
-        first_gen_token = math_ops.sampleToken(r_logits, sampling_r.temperature, sampling_r.top_k, sampling_r.top_p, prng_r.random());
-    }
-
-    // Generate and stream deltas
-    const gen_start = milliTimestamp();
-    var last: u32 = first_gen_token;
-    var token_count: u32 = 0;
-    var gen_tokens: [gen_ids_buf_size]u32 = undefined;
-    defer @memset(std.mem.sliceAsBytes(&gen_tokens), 0);
-
-    var resp_disconnected = false;
-    var resp_hb = Utf8Holdback{};
-    if (token_ids.len > 0 and !g_server.isEog(first_gen_token)) {
-        resp_disconnected = !streamResponsesDelta(stream, tok, first_gen_token, &resp_hb);
-        gen_tokens[0] = first_gen_token;
-        last = first_gen_token;
-        token_count = 1;
-    }
-
-    var resp_forward_failed = false;
-
-    const r_has_draft = g_server.draft_model != null and token_ids.len > 0 and !(token_count == 0 and g_server.isEog(first_gen_token));
-    var r_spec_storage: spec_decode.SpecState = undefined;
-    var r_spec_valid = false;
-    if (r_has_draft) {
-        if (spec_decode.SpecState.init(g_server.allocator, g_server.spec_tokens, model.vocabSize())) |ok| {
-            r_spec_storage = ok;
-            r_spec_valid = true;
-            r_spec_storage.reserveSsmRewind(g_server.allocator, model) catch {
-                r_spec_storage.deinit(g_server.allocator);
-                r_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-                r_spec_valid = false;
-            };
-        } else |_| {
-            r_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-        }
-    }
-    defer if (r_spec_valid) r_spec_storage.deinit(g_server.allocator);
-
-    if (r_spec_valid) {
-        var r_draft = g_server.draft_model.?;
-        if (r_draft.ptr != model.ptr) {
-            _ = r_draft.prefill(token_ids) catch |err| {
-                std.log.warn("req={d} draft model prefill failed: {s}", .{ log_request_id, @errorName(err) });
-            };
-        }
-        const r_spec = &r_spec_storage;
-        while (token_count < max_tokens and !resp_disconnected) {
-            if (token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
-            const pre = model.kvSeqLen();
-            r_spec.beginRound(model);
-            const is_self = (model.ptr == r_draft.ptr);
-            const pen_r: spec_decode.Penalties = .{
-                .history = gen_tokens[0..token_count],
-                .repeat_penalty = sampling_r.repetition_penalty,
-                .dry_multiplier = sampling_r.dry_multiplier,
-                .dry_length = sampling_r.dry_allowed_length,
-            };
-            const nd = if (is_self and !use_sampling_r)
-                spec_decode.draft(r_spec, r_draft, last)
-            else
-                spec_decode.draftWithLogits(r_spec, r_draft, last);
-            if (nd == 0) break;
-            const res = if (is_self)
-                spec_decode.SpecResult{ .accepted = r_spec.n_draft, .next_token = blk: {
-                    r_spec.recordRound(r_spec.n_draft);
-                    const ld = r_spec.draft_tokens[r_spec.n_draft - 1];
-                    break :blk model.forward(ld) catch ld;
-                } }
-            else if (use_sampling_r)
-                spec_decode.verifySampling(r_spec, model, r_draft, last, pre, specSampling(sampling_r), pen_r, prng_r.random())
-            else
-                spec_decode.verifySequential(r_spec, model, r_draft, last, pre, pen_r);
-
-            for (0..res.accepted) |i| {
-                const at = r_spec.draft_tokens[i];
-                if (g_server.isEog(at)) break;
-                if (token_count >= max_tokens) break;
-                if (!streamResponsesDelta(stream, tok, at, &resp_hb)) {
-                    resp_disconnected = true;
-                    break;
-                }
-                if (token_count < gen_ids_buf_size) gen_tokens[token_count] = at;
-                token_count += 1;
-            }
-            if (!resp_disconnected and !g_server.isEog(res.next_token)) {
-                if (token_count < max_tokens) {
-                    if (!streamResponsesDelta(stream, tok, res.next_token, &resp_hb)) {
-                        resp_disconnected = true;
-                    }
-                    if (token_count < gen_ids_buf_size) gen_tokens[token_count] = res.next_token;
-                    token_count += 1;
-                }
-            }
-            last = res.next_token;
-            if (g_server.isEog(res.next_token)) break;
-        }
-    } else {
-        var itl = ItlTracker.init();
-        for (0..max_tokens -| 1) |_| {
-            if (resp_disconnected or token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
-            var next = model.forward(last) catch |err| {
-                if (err != error.Cancelled) {
-                    std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
-                    resp_forward_failed = true;
-                }
-                break;
-            };
-            if (use_sampling_r) {
-                const r_next_logits = model.getLogits();
-                if (sampling_r.min_p > 0) math_ops.applyMinP(r_next_logits, sampling_r.min_p);
-                if (sampling_r.xtc_probability > 0) math_ops.applyXtc(r_next_logits, sampling_r.xtc_probability, sampling_r.xtc_threshold, prng_r.random());
-                next = math_ops.sampleToken(r_next_logits, sampling_r.temperature, sampling_r.top_k, sampling_r.top_p, prng_r.random());
-            }
-            if (g_server.isEog(next)) break;
-
-            if (!streamResponsesDelta(stream, tok, next, &resp_hb)) {
-                resp_disconnected = true;
+            if (token_count >= max_tokens) {
+                req.is_cancelled.store(true, .release);
                 break;
             }
-            itl.sample();
-            gen_tokens[token_count] = next;
-            last = next;
-            token_count += 1;
         }
+        if (!resp_client_connected or token_count >= max_tokens) break;
+        sleepNs(scheduler_poll_interval_ns);
     }
+
+    while (!req.scheduler_done.load(.acquire))
+        sleepNs(scheduler_poll_interval_ns);
+
+    // Drain remaining tokens
+    const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
+    while (resp_client_connected and streamed_count < final_len and token_count < max_tokens) {
+        if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) break;
+        streamed_count += 1;
+        token_count += 1;
+    }
+    if (hit_stop) token_count = @intCast(checked_len);
 
     // Send final events, skip if client already disconnected
-    if (!resp_disconnected) {
+    if (resp_client_connected) {
         _ = flushStreamHoldback(stream, &resp_hb, emitResponsesDeltaPiece);
-        const decoded = tok.decode(gen_tokens[0..@min(token_count, gen_ids_buf_size)]) catch |err| d: {
-            std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, token_count, err });
+        const safe_resp_count: usize = token_count;
+        // Bound by visible_len only (see chatStreamGenerate scheduler path).
+        const safe_resp_tokens = req.tokens.items[0..safe_resp_count];
+        const decoded = tok.decode(safe_resp_tokens) catch |err| d: {
+            std.log.warn("req={d} batch decode failed ({d} tokens): {}", .{ log_request_id, safe_resp_tokens.len, err });
             break :d g_server.allocator.dupe(u8, "") catch @as([]u8, &.{});
         };
         defer g_server.allocator.free(decoded);
@@ -7178,18 +6609,31 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
     const time_ms = elapsedBetween(gen_start, gen_end);
     const tps: f32 = tokensPerSec(token_count, time_ms);
     logGeneration(token_count, time_ms, tps);
+    g_server.metrics.recordLatency(time_ms);
+    g_server.metrics.recordTokens(token_count);
+    // Record TTFT from scheduler's per-request prefill timestamp
+    if (req.prefill_done_at > 0) {
+        const resp_ttft = elapsedBetween(req.enqueued_at, req.prefill_done_at);
+        g_server.metrics.recordTTFT(resp_ttft, input_tokens);
+    }
     g_server.metrics.recordThroughput(token_count, time_ms);
     g_server.metrics.recordTPOT(token_count, time_ms);
     g_server.metrics.recordPromptTokens(input_tokens);
     g_server.metrics.recordGenerationTokens(token_count);
-    g_server.metrics.recordLatency(time_ms);
-    g_server.metrics.recordTokens(token_count);
-    if (resp_disconnected) {
+    if (!resp_client_connected) {
         std.log.warn("req={d} client disconnected during streaming ({d} tokens sent)", .{ log_request_id, token_count });
         g_server.metrics.recordCancellation();
-    } else if (resp_forward_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
-
-    return streamFinishStatus(!resp_disconnected, resp_forward_failed, false);
+    } else if (req.is_finished.load(.acquire) or token_count >= max_tokens) g_server.metrics.recordCompletion() else if (req.is_timed_out.load(.acquire)) {
+        std.log.warn("req={d} responses stream timed out (tokens={d})", .{ log_request_id, token_count });
+    } else {
+        std.log.warn("req={d} responses stream incomplete (tokens={d}, cancelled={})", .{
+            log_request_id,
+            token_count,
+            req.is_cancelled.load(.acquire),
+        });
+        g_server.metrics.recordFailure();
+    }
+    return streamFinishStatus(resp_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
 }
 
 // ── SSE Streaming ──────────────────────────────────────────────
@@ -7760,7 +7204,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     }
 
     // Direct forward path: no scheduler, or a grammar request it cannot run.
-    const direct_kv = DirectKv.claim();
+    const direct_kv = DirectKv.claim(g_server, .lowest_free);
     defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
@@ -8460,6 +7904,13 @@ pub fn run(config: ServerConfig) !void {
     };
     defer if (server.html_gzip.len != 0) allocator.free(server.html_gzip);
     defer server.idem.deinit();
+
+    // Speculative decoding lives only on the direct generation paths, which
+    // --serve reaches for grammar, json_schema and json_mode requests, and
+    // those exclude it because the draft loop does not apply the constraint.
+    if (config.draft_model != null) {
+        std.log.warn("speculative decoding is not used by --serve: every request runs on the continuous-batching scheduler, which has none. The draft model stays loaded but idle.", .{});
+    }
 
     // Initialize continuous batching scheduler and background thread.
     // The scheduler owns the model forward loop; HTTP handlers enqueue
@@ -10969,6 +10420,129 @@ test "resetConversationKv wipes the KV only when no scheduler owns it" {
     server.resetConversationKv();
     try std.testing.expectEqual(@as(u32, 1), mock.resets);
     try std.testing.expect(!server.kv_valid);
+}
+
+test "kv_cache export and import run beside a scheduled request without touching its sequence" {
+    // Two KV sequences. Each remembers its length and one fill byte, so an
+    // import that landed in the running request's sequence, or an export that
+    // read it, shows up as the wrong byte.
+    const SlotKvModel = struct {
+        const slot_count = 2;
+        const scheduled_fill = 's';
+        eos_token_id: u32 = 0,
+        vocab_size: u32 = 1000,
+        n_layers: u32 = 1,
+        n_embd: u32 = 1,
+        n_head: u32 = 1,
+        n_head_kv: u32 = 1,
+        kv_seq_len: usize = 0,
+        logits_buf: []f32 = &.{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        be: struct {
+            pub fn setThreadContext(_: *@This()) void {}
+        } = .{},
+        active: u32 = 0,
+        saved_len: [slot_count]usize = @splat(0),
+        fill: [slot_count]u8 = @splat(0),
+
+        pub fn kvSlotCount(_: *const @This()) u32 {
+            return slot_count;
+        }
+        pub fn selectKvSlot(self: *@This(), slot: u32) bool {
+            if (slot >= slot_count) return false;
+            self.saved_len[self.active] = self.kv_seq_len;
+            self.active = slot;
+            self.kv_seq_len = self.saved_len[slot];
+            return true;
+        }
+        pub fn forward(self: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
+            self.kv_seq_len += 1;
+            self.fill[self.active] = scheduled_fill;
+            return 7;
+        }
+        pub fn prefill(self: *@This(), ids: []const u32) @import("../models/model.zig").ForwardError!u32 {
+            var last: u32 = 0;
+            for (ids) |id| last = try self.forward(id);
+            return last;
+        }
+        pub fn resetCache(self: *@This()) void {
+            self.kv_seq_len = 0;
+        }
+        pub fn cancel(_: *@This()) void {}
+        pub fn getBlockTable(_: *@This()) []const u32 {
+            return &.{};
+        }
+        pub fn exportKvPrefix(self: *@This(), dst: []u8, n_tokens: usize) usize {
+            if (n_tokens > self.kv_seq_len or dst.len < n_tokens) return 0;
+            @memset(dst[0..n_tokens], self.fill[self.active]);
+            return n_tokens;
+        }
+        pub fn importKvPrefix(self: *@This(), src: []const u8, n_tokens: usize) bool {
+            if (src.len != n_tokens or n_tokens == 0) return false;
+            self.fill[self.active] = src[0];
+            self.kv_seq_len = n_tokens;
+            return true;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var mock: SlotKvModel = .{};
+    var model = Model.from(SlotKvModel, &mock);
+    var server = Server{
+        .model = &model,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = std.testing.io,
+        .idem = Idempotency.Ledger.init(allocator),
+    };
+    defer server.idem.deinit();
+    var rm = try scheduler.RequestManager.init(allocator, &server.metrics, 2, 30, null, std.testing.io);
+    defer rm.deinit();
+    server.request_manager = &rm;
+
+    const prompt = [_]u32{ 11, 12, 13, 14 };
+    const req = try rm.enqueue(&prompt, 1);
+    req.sampling_ready.store(true, .release);
+    try rm.step(&model, &.{});
+    try std.testing.expectEqual(@as(usize, 1), rm.running.items.len);
+    const busy = req.kv_slot;
+    const busy_len = if (mock.active == busy) mock.kv_seq_len else mock.saved_len[busy];
+    try std.testing.expect(busy_len > 0);
+
+    // Import lands in the free sequence.
+    const blob = "iii";
+    try std.testing.expect(server.importKvState(blob, blob.len));
+    const free_slot: u32 = 1 - busy;
+    try std.testing.expectEqual(@as(u8, 'i'), mock.fill[free_slot]);
+    try std.testing.expectEqual(SlotKvModel.scheduled_fill, mock.fill[busy]);
+    try std.testing.expectEqual(@as(?u32, free_slot), rm.last_released_slot);
+
+    // Export reads the imported sequence back, not the running request's.
+    switch (server.exportKvState(blob.len)) {
+        .ok => |out| {
+            defer allocator.free(out.buf);
+            try std.testing.expectEqualStrings(blob, out.buf[0..out.len]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (server.exportKvState(blob.len + 1)) {
+        .too_many => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // The scheduled request keeps its sequence and resumes on it.
+    try rm.step(&model, &.{});
+    try std.testing.expectEqual(@as(usize, 1), rm.running.items.len);
+    try std.testing.expectEqual(busy, req.kv_slot);
+    try std.testing.expectEqual(busy, mock.active);
+    try std.testing.expect(mock.kv_seq_len > busy_len);
+    try std.testing.expectEqual(@as(u8, 'i'), mock.fill[free_slot]);
+    try std.testing.expectEqual(blob.len, mock.saved_len[free_slot]);
 }
 
 test "every response header says Connection: close" {

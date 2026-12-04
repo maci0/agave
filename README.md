@@ -147,7 +147,7 @@ zig build
 ./zig-out/bin/agave model.gguf --list-devices                      # Show available GPUs
 ./zig-out/bin/agave model.gguf --backend vulkan --device 1          # Use second GPU
 
-# Speculative decoding
+# Speculative decoding (CLI generation only; --serve ignores it)
 ./zig-out/bin/agave target.gguf --draft-model draft.gguf "prompt"   # Separate draft model
 ./zig-out/bin/agave model.gguf --spec-mode self --draft-layers 9    # Self-speculative
 ./zig-out/bin/agave model.gguf --spec-mode ddtree "prompt"          # DDTree self-draft
