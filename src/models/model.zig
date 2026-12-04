@@ -865,6 +865,23 @@ pub inline fn signalCancel(cancelled: *std.atomic.Value(bool)) void {
     cancelled.store(true, .release);
 }
 
+/// Positions per KV block in the model's tiered or paged cache.
+/// The model struct must have fields: tiered_cache, paged_cache.
+pub fn kvBlockSize(self: anytype) usize {
+    return if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
+}
+
+/// Fail with `KVCacheFull` when the next position would leave the first
+/// tiered KV block. Tiered blocks have no paged SDPA view, so a model that
+/// attends over its first block (`getLayerKvView`) holds one tiered block of
+/// context; past it, SDPA would read beyond that block.
+/// The model struct must have fields: tiered_cache, kv_seq_len.
+pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
+    if (self.tiered_cache) |tc| {
+        if (self.kv_seq_len >= tc.block_size) return error.KVCacheFull;
+    }
+}
+
 /// Ensure a KV cache block is allocated for the next token position.
 /// Called at the start of each forward() pass. If the current sequence
 /// length would cross into a new block boundary, allocates one more block
@@ -877,7 +894,7 @@ pub inline fn signalCancel(cancelled: *std.atomic.Value(bool)) void {
 /// set gets the global one, which every model's forward() then inherits and
 /// the vtable cannot narrow back to ForwardError.
 pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
-    const bs: usize = if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
+    const bs = kvBlockSize(self);
     const current_blocks = self.seq_table.block_table[0].len;
     const needed_blocks = (self.kv_seq_len + 1 + bs - 1) / bs;
     if (needed_blocks > current_blocks) {
@@ -1473,8 +1490,13 @@ test "signalCancel is idempotent" {
 pub const MockFormat = struct {
     tensors: []const NamedTensor,
     meta_bits: ?u32 = null,
+    meta_u32: []const MetaU32 = &.{},
+    meta_str: []const MetaStr = &.{},
+    vocab: ?[]const []const u8 = null,
 
-    const NamedTensor = struct { name: []const u8, info: format_mod.TensorInfo };
+    pub const NamedTensor = struct { name: []const u8, info: format_mod.TensorInfo };
+    pub const MetaU32 = struct { key: []const u8, value: u32 };
+    pub const MetaStr = struct { key: []const u8, value: []const u8 };
 
     fn getTensorFn(self_ptr: *anyopaque, name: []const u8) ?format_mod.TensorInfo {
         const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
@@ -1487,10 +1509,17 @@ pub const MockFormat = struct {
     fn getMetaU32Fn(self_ptr: *anyopaque, key: []const u8) ?u32 {
         const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
         if (std.mem.eql(u8, key, "bits")) return self.meta_bits;
+        for (self.meta_u32) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry.value;
+        }
         return null;
     }
 
-    fn nullStrFn(_: *anyopaque, _: []const u8) ?[]const u8 {
+    fn getMetaStrFn(self_ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
+        for (self.meta_str) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry.value;
+        }
         return null;
     }
     fn nullF32Fn(_: *anyopaque, _: []const u8) ?f32 {
@@ -1499,8 +1528,9 @@ pub const MockFormat = struct {
     fn nullU32ArrayFn(_: *anyopaque, _: []const u8) ?[]const u32 {
         return null;
     }
-    fn nullVocabFn(_: *anyopaque) ?[]const []const u8 {
-        return null;
+    fn getVocabFn(self_ptr: *anyopaque) ?[]const []const u8 {
+        const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
+        return self.vocab;
     }
     fn nullMergesFn(_: *anyopaque) ?[]const []const u8 {
         return null;
@@ -1508,11 +1538,11 @@ pub const MockFormat = struct {
 
     const vtable = format_mod.Format.VTable{
         .get_tensor = @ptrCast(&getTensorFn),
-        .get_meta_str = @ptrCast(&nullStrFn),
+        .get_meta_str = @ptrCast(&getMetaStrFn),
         .get_meta_u32 = @ptrCast(&getMetaU32Fn),
         .get_meta_f32 = @ptrCast(&nullF32Fn),
         .get_meta_u32_array = @ptrCast(&nullU32ArrayFn),
-        .get_vocab = @ptrCast(&nullVocabFn),
+        .get_vocab = @ptrCast(&getVocabFn),
         .get_merges = @ptrCast(&nullMergesFn),
         .release_repacked = @ptrCast(&struct {
             fn f(_: *anyopaque) void {}
