@@ -167,18 +167,19 @@ pub const ExpertProfile = struct {
             const t = std.mem.trim(u8, line, " \t\r,");
             if (std.mem.startsWith(u8, t, "\"n_layers\"")) {
                 const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
-                n_layers = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
+                n_layers = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch return error.InvalidProfileJson;
             } else if (std.mem.startsWith(u8, t, "\"n_experts\"")) {
                 const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
-                n_experts = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
+                n_experts = std.fmt.parseInt(u32, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch return error.InvalidProfileJson;
             } else if (std.mem.startsWith(u8, t, "\"total_tokens\"")) {
                 const col = std.mem.findScalarLast(u8, t, ':') orelse continue;
-                total_tokens = std.fmt.parseInt(u64, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch continue;
+                total_tokens = std.fmt.parseInt(u64, std.mem.trim(u8, t[col + 1 ..], " ,:"), 10) catch return error.InvalidProfileJson;
             }
         }
         if (n_layers == 0 or n_experts == 0) return error.InvalidProfileJson;
 
         var profile = try ExpertProfile.init(allocator, n_layers, n_experts);
+        errdefer profile.deinit(allocator);
         profile.total_tokens = total_tokens;
 
         // Parse layers array: each line inside "layers": [ [...], ... ]
@@ -202,7 +203,7 @@ pub const ExpertProfile = struct {
             var ei: usize = 0;
             while (nums.next()) |ns| {
                 if (ei >= n_experts) break;
-                const v = std.fmt.parseInt(u64, std.mem.trim(u8, ns, " "), 10) catch continue;
+                const v = std.fmt.parseInt(u64, std.mem.trim(u8, ns, " "), 10) catch return error.InvalidProfileJson;
                 profile.counts[layer_idx * n_experts + ei] = v;
                 ei += 1;
             }
@@ -287,4 +288,16 @@ test "fuzz: record + topExperts bounds" {
             _ = profile.getCount(layer, smith.valueWithHash(u8, 5));
         }
     }.f, .{});
+}
+
+test "ExpertProfile.loadJson rejects an unparsable count instead of shifting the rest" {
+    const io = std.testing.io;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "test_expert_profile_{d}.json", .{std.c.getpid()});
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    // "x" used to be skipped without advancing the expert index, so 3 landed on expert 1.
+    try file.writePositionalAll(io, "{\n  \"n_layers\": 1,\n  \"n_experts\": 3,\n  \"total_tokens\": 5,\n  \"layers\": [\n    [1,x,3]\n  ]\n}\n", 0);
+    file.close(io);
+    try std.testing.expectError(error.InvalidProfileJson, ExpertProfile.loadJson(std.testing.allocator, path));
 }
