@@ -1045,6 +1045,31 @@ fn unlockModelWithScheduler() void {
     if (g_server.request_manager) |rm| rm.model_mutex.unlock(g_server.io);
 }
 
+/// A KV sequence held by a direct-path generator for its whole run. With a
+/// scheduler every sequence may belong to a running request, so the generator
+/// claims one of its own before taking `server.mutex` (the claim can wait for
+/// a request to finish) and selects it once it holds the model. Without a
+/// scheduler there is a single owner and nothing to claim.
+const DirectKv = struct {
+    slot: ?u32,
+
+    fn claim() DirectKv {
+        const rm = g_server.request_manager orelse return .{ .slot = null };
+        return .{ .slot = rm.claimDirectSlot(g_server.model.kvSlotCount()) };
+    }
+
+    /// Point the model at the claimed sequence. Call holding the model
+    /// (lockModelWithScheduler). False when its buffers cannot be allocated.
+    fn select(self: DirectKv) bool {
+        const slot = self.slot orelse return true;
+        return g_server.model.selectKvSlot(slot);
+    }
+
+    fn release(self: DirectKv) void {
+        if (self.slot) |slot| g_server.request_manager.?.releaseDirectSlot(slot);
+    }
+};
+
 /// Outcome of reading one decision question's label probabilities.
 const ReadOutcome = union(enum) {
     ok,
@@ -1053,13 +1078,15 @@ const ReadOutcome = union(enum) {
     multi_token_label: []const u8,
     prompt_too_long,
     forward_failed,
+    /// No KV sequence could be selected for the reads (allocation failure).
+    kv_slot_unavailable,
 };
 
 /// Read one question: prefill its prompt and softmax the label logits.
 ///
 /// Writes `q.labelCount()` probabilities into `probs`. The caller holds
-/// `g_server.mutex` and the scheduler's model mutex, because this resets and
-/// refills the shared KV cache.
+/// `g_server.mutex`, the scheduler's model mutex and a selected DirectKv
+/// sequence, because this resets and refills the active KV cache.
 fn readDecision(
     state: []const u8,
     q: systemone.Question,
@@ -3014,13 +3041,19 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         var failure: ?ReadOutcome = null;
         // A failed write leaves a truncated body in `w`; it must not go out as 200.
         var too_large = false;
-        {
+        reads: {
+            const direct_kv = DirectKv.claim();
+            defer direct_kv.release();
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
             lockModelWithScheduler();
             defer unlockModelWithScheduler();
-            // The reads rewrite the shared KV cache, so whatever prefix the
-            // server had cached no longer describes it.
+            if (!direct_kv.select()) {
+                failure = .kv_slot_unavailable;
+                break :reads;
+            }
+            // The reads rewrite the KV cache, so whatever prefix the server
+            // had cached no longer describes it.
             defer g_server.clearCachedPromptIds();
 
             w.writeAll("{\"answers\":{") catch {
@@ -4781,11 +4814,17 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         };
     }
 
-    // Direct forward path (fallback when scheduler is not active)
+    // Direct forward path: no scheduler, or a constrained request it cannot run.
+    const direct_kv = DirectKv.claim();
+    defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
     lockModelWithScheduler();
     defer unlockModelWithScheduler();
+    if (!direct_kv.select()) {
+        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
+        return .{ .data = g_server.allocator.dupe(u8, "[kv slot error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
+    }
     const model = g_server.model;
     const n_visual = pending_visual_tokens;
     applyPendingVisionEmbeddings();
@@ -7648,11 +7687,19 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         return streamFinishStatus(chunk_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
     }
 
-    // Direct forward path (fallback when scheduler is not active)
+    // Direct forward path: no scheduler, or a grammar request it cannot run.
+    const direct_kv = DirectKv.claim();
+    defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
     lockModelWithScheduler();
     defer unlockModelWithScheduler();
+    if (!direct_kv.select()) {
+        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
+        g_server.metrics.recordFailure();
+        _ = sseWriteData(stream, "[DONE]");
+        return 500;
+    }
     const model = g_server.model;
     const n_visual = pending_visual_tokens;
     applyPendingVisionEmbeddings();
