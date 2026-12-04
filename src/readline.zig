@@ -24,7 +24,8 @@ fn milliTimestamp() i64 {
     return sim_clock.monoMilli();
 }
 const cursor_buf_size = 32;
-const simple_read_buf_size = 4096;
+/// Longest line readSimple accepts from a pipe or file.
+const max_simple_line_bytes = 1024 * 1024;
 /// ASCII control character boundaries for ANSI escape sequence parsing.
 const ascii_printable_start: u8 = 0x20; // Space, first printable character
 const ascii_intermediate_end: u8 = 0x40; // '@', start of ANSI final byte range
@@ -337,18 +338,35 @@ pub const LineEditor = struct {
 
     // ── Terminal ────────────────────────────────────────────────
 
+    /// Read one line from a non-terminal fd (a pipe or file). A line longer
+    /// than `max_simple_line_bytes` is drained, reported and skipped, never
+    /// split into several prompts. Returns null on EOF, a read error or OOM.
     fn readSimple(self: *LineEditor) ?[]const u8 {
-        var buf: [simple_read_buf_size]u8 = undefined;
-        var len: usize = 0;
-        while (len < buf.len) {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.allocator); // empty after toOwnedSlice
+        var too_long = false;
+        while (true) {
             var b: [1]u8 = undefined;
             const nr = posix.read(self.fd, &b) catch return null;
-            if (nr == 0) return if (len > 0) self.allocator.dupe(u8, buf[0..len]) catch null else null;
-            if (b[0] == '\n') return self.allocator.dupe(u8, buf[0..len]) catch null;
-            buf[len] = b[0];
-            len += 1;
+            const at_eof = nr == 0;
+            if (at_eof or b[0] == '\n') {
+                if (too_long) {
+                    std.log.err("input line longer than {d} bytes skipped", .{max_simple_line_bytes});
+                    if (at_eof) return null;
+                    too_long = false;
+                    line.clearRetainingCapacity();
+                    continue;
+                }
+                if (at_eof and line.items.len == 0) return null;
+                return line.toOwnedSlice(self.allocator) catch null;
+            }
+            if (too_long) continue;
+            if (line.items.len == max_simple_line_bytes) {
+                too_long = true;
+                continue;
+            }
+            line.append(self.allocator, b[0]) catch return null;
         }
-        return self.allocator.dupe(u8, buf[0..len]) catch null;
     }
 
     /// Check if the fd refers to a terminal. Uses tcgetattr (posix, no libc).
@@ -419,6 +437,29 @@ pub const LineEditor = struct {
 };
 
 // ── Tests ────────────────────────────────────────────────────
+
+test "readSimple returns a piped line longer than one read buffer whole" {
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    const long_len = 5000;
+    const long: [long_len]u8 = @splat('a');
+    {
+        defer _ = std.c.close(fds[1]);
+        try std.testing.expectEqual(@as(isize, long_len), std.c.write(fds[1], &long, long_len));
+        try std.testing.expectEqual(@as(isize, 4), std.c.write(fds[1], "\nok\n", 4));
+    }
+    var ed = LineEditor.init(std.testing.allocator);
+    defer ed.deinit();
+    ed.fd = fds[0];
+    const first = ed.readSimple() orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(first);
+    try std.testing.expectEqualStrings(&long, first);
+    const second = ed.readSimple() orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(second);
+    try std.testing.expectEqualStrings("ok", second);
+    try std.testing.expect(ed.readSimple() == null);
+}
 
 test "init and deinit empty" {
     var editor = LineEditor.init(std.testing.allocator);

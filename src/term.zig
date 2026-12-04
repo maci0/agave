@@ -311,6 +311,7 @@ pub fn nextCluster(s: []const u8, i: usize) Cluster {
             end = joined.end;
             continue;
         }
+        if (d.cp < cp_c0_end or (d.cp >= cp_del and d.cp < cp_c1_end)) break;
         if (codepointWidth(d.cp) != 0) break;
         end = d.end;
     }
@@ -354,6 +355,11 @@ pub fn utf8BytePrefix(s: []const u8, max_bytes: usize) []const u8 {
 
 /// Zero-width joiner: glues the characters around it into one cluster.
 const cp_zwj: u21 = 0x200D;
+/// C0 controls end below this; DEL and the C1 controls span `cp_del..cp_c1_end`.
+/// None of them is a combining mark, so none joins a cluster.
+const cp_c0_end: u21 = 0x20;
+const cp_del: u21 = 0x7F;
+const cp_c1_end: u21 = 0xA0;
 /// Regional indicators: a pair of them is one flag glyph.
 const cp_ri_lo: u21 = 0x1F1E6;
 const cp_ri_hi: u21 = 0x1F1FF;
@@ -758,6 +764,12 @@ test "displayWidth middot" {
 test "displayWidth CJK" {
     // Two CJK characters = 4 columns
     try std.testing.expectEqual(@as(usize, 4), displayWidth("\xe4\xb8\xad\xe6\x96\x87"));
+}
+
+test "nextCluster never folds a control character into the previous letter" {
+    // ESC is zero-width, but it starts an escape sequence, not a combining mark.
+    try std.testing.expectEqual(@as(usize, 1), nextCluster("i\x1b[m", 0).end);
+    try std.testing.expectEqual(@as(usize, 1), nextCluster("a\x7f", 0).end);
 }
 
 test "displayWidth combining" {
