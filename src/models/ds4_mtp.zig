@@ -59,14 +59,16 @@ pub const MtpWeights = struct {
     /// Number of MTP depths detected (0, 1, 2, or 3)
     n_depths: u32 = 0,
 
+    /// Empty weight set with no file mapped. Pass the same `allocator` to
+    /// `load` and `deinit`.
     pub fn init(allocator: Allocator) MtpWeights {
         return .{ .tensors = std.StringHashMap(MtpTensor).init(allocator) };
     }
 
-    /// Load MTP weights from a safetensors file path.
-    pub fn load(self: *MtpWeights, allocator: Allocator, path: anytype) !void {
-        // Open file
-        const fd = posix.openat(posix.AT.FDCWD, path, .{}, 0) catch return error.FileNotFound;
+    /// Load MTP weights from a safetensors file path. Open errors propagate
+    /// unchanged.
+    pub fn load(self: *MtpWeights, allocator: Allocator, path: []const u8) !void {
+        const fd = try posix.openat(posix.AT.FDCWD, path, .{}, 0);
         defer {
             if (comptime @import("builtin").os.tag == .linux)
                 _ = posix.system.close(fd)
@@ -218,10 +220,7 @@ pub const MtpWeights = struct {
         var kit = self.tensors.keyIterator();
         while (kit.next()) |k| allocator.free(k.*);
         self.tensors.deinit();
-        if (self.mmap_ptr) |ptr| {
-            const slice = @as([*]align(std.heap.page_size_min) const u8, @alignCast(ptr))[0..self.mmap_len];
-            posix.munmap(slice);
-        }
+        if (self.mmap_ptr) |ptr| posix.munmap(ptr[0..self.mmap_len]);
     }
 
     fn parseDtype(s: []const u8) DType {
@@ -315,6 +314,15 @@ test "mtp: an allocation failure while indexing leaks nothing" {
     const img = try imageFor(alloc, header, "01234567");
     defer alloc.free(img);
     try std.testing.checkAllAllocationFailures(alloc, parseImageOnce, .{img});
+}
+
+test "mtp: load reports the real open error, not FileNotFound" {
+    const alloc = std.testing.allocator;
+    // One path component past NAME_MAX (255 on Linux and macOS).
+    const long_name: [300]u8 = @splat('a');
+    var w = MtpWeights.init(alloc);
+    defer w.deinit(alloc);
+    try std.testing.expectError(error.NameTooLong, w.load(alloc, &long_name));
 }
 
 test "mtp: a header length past the end of the file is refused" {

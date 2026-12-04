@@ -31,6 +31,7 @@ const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
 const ExpertCache = @import("../expert_cache.zig").ExpertCache;
 const ExpertProfile = @import("../expert_profile.zig").ExpertProfile;
 const MtpWeights = @import("ds4_mtp.zig").MtpWeights;
+const MtpTensor = @import("ds4_mtp.zig").MtpTensor;
 const Format = format_mod.Format;
 const TensorInfo = format_mod.TensorInfo;
 const DType = format_mod.DType;
@@ -44,7 +45,41 @@ const hc_mix_dim: usize = (2 + n_hc) * n_hc; // = 24
 /// Must match GGUF deepseek4.hyper_connection.sinkhorn_iterations (default 20).
 const hc_sinkhorn_iters: usize = 20;
 const hc_eps: f32 = 1e-6;
-const max_norm_entries: usize = 512;
+
+/// Most layers init accepts: the length of `compress_ratios`.
+const max_layers: usize = 64;
+/// Norm and HC weights `warmNormCache` converts per layer, and globally.
+const norm_weights_per_layer: usize = 12;
+const norm_weights_global: usize = 4;
+const max_norm_entries: usize = max_layers * norm_weights_per_layer + norm_weights_global;
+/// Most routed experts: the router probability arrays in `ffnLayer`.
+const max_experts: usize = 256;
+/// Most routed experts active per token: `ffnLayer` top-k arrays.
+const max_active_experts: usize = 8;
+/// Expert slots per token: the shared expert plus the routed ones.
+const max_expert_slots: usize = max_active_experts + 1;
+/// Most RoPE frequency pairs (`rope_dim / 2`): `rope_freqs` and the cos/sin tables.
+const max_rope_pairs: usize = 32;
+/// Widest compressor projection (`2 * kv_lora_rank` on CSA layers): the
+/// `ape_f32` and `compressed` stack buffers in `attentionLayer`.
+const max_compressor_dim: usize = 2048;
+/// Tokens one weight-stationary MLX Q4 GEMM accumulates: the per-token
+/// accumulator arrays in `BatchedGemmQ4Ctx` and `mlx_ops.mlxGemmQ4`.
+const max_batched_q4_tokens: usize = 128;
+/// Largest weight `copyWeightsToHeap` copies; bigger ones stay on the mmap.
+const max_heap_copy_bytes: usize = 256 * 1024 * 1024;
+/// Most-recently-used experts per layer prefetched ahead of use.
+const lookahead_prefetch_experts: usize = 6;
+/// Cap on GGUF `context_length` when the caller passes no ctx_size.
+const max_metadata_ctx: u32 = 65536;
+/// MTP stack buffers are sized for DeepSeek V4 Flash dims.
+const mtp_max_embd: usize = 4096;
+const mtp_max_kv_lora_rank: usize = 512;
+const mtp_max_q_lora_rank: usize = 1024;
+/// MTP attention skips V rows whose softmax weight is below this.
+const mtp_sparse_v_threshold: f32 = 1e-7;
+/// Added to the MTP softmax denominator so an all-underflow row stays finite.
+const mtp_softmax_eps: f32 = 1e-10;
 
 const NormCacheEntry = struct { key: usize, data: []f32 };
 
@@ -73,11 +108,14 @@ fn rawAttnStart(pos: usize) usize {
 /// Layers 0–1: SWA only. Even layers from 2: CSA (4). Odd from 3: HCA (128).
 fn defaultCompressRatio(layer_i: usize) u32 {
     if (layer_i < 2) return 0;
-    return if (layer_i % 2 == 0) 4 else 128;
+    return if (layer_i % 2 == 0) csa_compress_ratio else hca_compress_ratio;
 }
 
 /// CSA compress_ratio. Overlap (coff=2) is enabled only at this ratio.
 const csa_compress_ratio: usize = 4;
+/// HCA compress_ratio, also the per-layer compressor ring length: one HCA
+/// group fills the ring and CSA groups divide it.
+const hca_compress_ratio: usize = 128;
 
 /// L1-normalize expert weights, then multiply by `routed_scaling_factor`.
 /// Matches HuggingFace `DeepseekV4TopKRouter` / `norm_topk_prob=true`:
@@ -182,10 +220,10 @@ fn csaOverlapPool(
     }
 }
 
-/// Max compressed groups per layer. Uses ratio=4 (smallest) to size the shared stride,
+/// Max compressed groups per layer. Uses the CSA ratio (smallest) to size the shared stride,
 /// since CSA and HCA layers share the same `csa_k` buffer with per-layer offsets.
 fn compSlotsPerLayer(max_seq_len: usize) usize {
-    return max_seq_len / 4 + 1;
+    return max_seq_len / csa_compress_ratio + 1;
 }
 
 /// Pipeline stage `[start, end)` for this rank. Last rank takes the remainder
@@ -258,7 +296,7 @@ pub const Ds4Model = struct {
     max_seq_len: u32 = 512,
     eos_token_id: u32 = arch_mod.deepseek4_fallback_eos,
     /// Per-layer compression ratios: 0=none, 4=CSA, 128=HCA. Drives rope freq selection.
-    compress_ratios: [64]u32 = @splat(0),
+    compress_ratios: [max_layers]u32 = @splat(0),
 
     // Vtable compatibility
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -281,7 +319,6 @@ pub const Ds4Model = struct {
     // Tensor parallelism (expert-parallel MoE + NCCL all-reduce of routed output)
     tp_rank: u32 = 0,
     tp_degree: u32 = 1,
-    tp_row_shard_buf: []u8 = &.{},
     tp_transport: ?*TransportMod.Transport = null,
     // Pipeline parallelism (layer split; HC state is the activation)
     pp_rank: u32 = 0,
@@ -334,8 +371,8 @@ pub const Ds4Model = struct {
     /// GGUF file descriptor for pread-based expert loading (SSD streaming).
     gguf_fd: i32 = -1,
     /// Tensor data override table: maps tensor name → heap-copied data pointer.
-    /// Non-expert weights are heap-copied at first access for Metal safety.
-    /// Expert weights use the pread pool instead.
+    /// Non-expert weights are heap-copied at init (`copyWeightsToHeap`) for
+    /// Metal safety. Expert weights use the pread pool instead.
     tensor_overrides: std.StringHashMap([]const u8) = undefined,
     tensor_overrides_inited: bool = false,
 
@@ -355,8 +392,8 @@ pub const Ds4Model = struct {
     n_mtp_layers: u32 = 0,
 
     // Pre-computed RoPE frequency bases [rope_dim/2]. Eliminates pow() per token.
-    rope_freqs: [32]f32 = undefined, // freq_base = rope_freq (layers with ratio=0)
-    compress_rope_freqs: [32]f32 = undefined, // freq_base = compress_rope_freq (ratio≠0 layers)
+    rope_freqs: [max_rope_pairs]f32 = undefined, // freq_base = rope_freq (layers with ratio=0)
+    compress_rope_freqs: [max_rope_pairs]f32 = undefined, // freq_base = compress_rope_freq (ratio≠0 layers)
 
     // GPU-visible rope cos/sin buffers for Metal dispatch.
     rope_cos_buf: []f32 = &.{}, // [rope_dim/2]
@@ -392,10 +429,10 @@ pub const Ds4Model = struct {
     lid_topk_ids: []u32 = &.{},
     lid_enabled: bool = false,
 
-    // Prefill buffers (page_allocator for GPU zero-copy, Metal's
-    // newBufferWithBytesNoCopy requires page-aligned pointers).
-    // Allocated at init but not yet used: batched prefill is deferred
-    // for this model due to hyper connection complexity (see prefill()).
+    // forwardTree buffers for up to `chunk_size` tokens, allocated at init
+    // (page_allocator for GPU zero-copy, Metal's newBufferWithBytesNoCopy
+    // requires page-aligned pointers). Batched prefill does not use them:
+    // it is deferred for this model (see prefill()).
     chunk_size: usize = 256,
     pf_hidden: []f32 = &.{},
     pf_hidden2: []f32 = &.{},
@@ -459,6 +496,10 @@ pub const Ds4Model = struct {
         if (f.getArchU32(arch, "attention.index_head_dim")) |v| self.index_head_dim = v;
         if (f.getArchU32(arch, "attention.index_n_heads")) |v| self.index_n_heads = v;
         if (f.getArchU32(arch, "attention.index_topk")) |v| self.index_topk = v;
+        if (f.getMetaF32("deepseek4.expert_weights_scale")) |v| self.expert_weights_scale = v;
+        if (f.getArchU32(arch, "context_length")) |v| self.max_seq_len = @min(v, max_metadata_ctx);
+        if (ctx_size > 0) self.max_seq_len = ctx_size;
+        try self.validateDims();
 
         // DS4 Flash 43-layer pattern: [0,0,4,128,4,128,...,4] (layers 2+ alternate).
         // Prefer a metadata array when present (GGUF); SafeTensors currently
@@ -472,9 +513,14 @@ pub const Ds4Model = struct {
             const n = @min(arr.len, @as(usize, self.n_layers));
             for (0..n) |i| self.compress_ratios[i] = arr[i];
         }
-        if (f.getMetaF32("deepseek4.expert_weights_scale")) |v| self.expert_weights_scale = v;
-        if (f.getArchU32(arch, "context_length")) |v| self.max_seq_len = @min(v, 65536);
-        if (ctx_size > 0) self.max_seq_len = ctx_size;
+        // The compressor ring holds one HCA group and the attention paths
+        // know only these two ratios.
+        for (self.compress_ratios[0..self.n_layers]) |r| {
+            if (r != 0 and r != csa_compress_ratio and r != hca_compress_ratio) return error.InvalidModelConfig;
+        }
+        // Indexer tensors are probed on the first CSA layer.
+        self.lid_enabled = f.getTensor("blk.2.attn_indexer_q_b.weight") != null;
+        try self.validateTensors();
 
         if (f.getTensor("token_embd.weight")) |t| {
             // Vocab size is the larger dimension (GGUF dim ordering varies by converter).
@@ -547,12 +593,12 @@ pub const Ds4Model = struct {
         errdefer allocator.free(self.ff_down);
         self.expert_accum = try allocator.alloc(f32, e);
         errdefer allocator.free(self.expert_accum);
-        // Scratch for batched expert down GEMVs (max_experts = n_expert_used + n_expert_shared)
-        const max_experts: usize = @as(usize, self.n_expert_used) + @as(usize, self.n_expert_shared);
-        const expert_scratch_elems = std.math.mul(usize, max_experts, e) catch return error.OutOfMemory;
+        // Scratch for batched expert down GEMVs (expert_slots = n_expert_used + n_expert_shared)
+        const expert_slots: usize = @as(usize, self.n_expert_used) + @as(usize, self.n_expert_shared);
+        const expert_scratch_elems = std.math.mul(usize, expert_slots, e) catch return error.OutOfMemory;
         self.expert_scratch = try allocator.alloc(f32, expert_scratch_elems);
         errdefer allocator.free(self.expert_scratch);
-        const ff_gate_elems = std.math.mul(usize, max_experts, ff) catch return error.OutOfMemory;
+        const ff_gate_elems = std.math.mul(usize, expert_slots, ff) catch return error.OutOfMemory;
         self.ff_gate_scratch = try allocator.alloc(f32, ff_gate_elems);
         errdefer allocator.free(self.ff_gate_scratch);
 
@@ -560,6 +606,7 @@ pub const Ds4Model = struct {
         // 21 slots (7 experts × 3 weights), each sized for max expert weight.
         // For GGUF: pread from file into pool. For SafeTensors: memcpy from mmap.
         // Total: ~92MB on MXFP4. Heap-allocated → Metal GPU can safely read.
+        errdefer allocator.free(self.expert_pool);
         {
             const ff_e_elems = std.math.mul(usize, ff, e) catch return error.OutOfMemory;
             const mxfp4_bytes = backend_mod.weightBytes(.mxfp4, 1, ff_e_elems);
@@ -567,12 +614,16 @@ pub const Ds4Model = struct {
             const n_pool_slots: u32 = (self.n_expert_used + self.n_expert_shared) * 3;
             const pool_size = std.math.mul(usize, n_pool_slots, max_expert_bytes) catch return error.OutOfMemory;
             self.expert_pool = try allocator.alloc(u8, pool_size);
-            errdefer allocator.free(self.expert_pool);
             self.expert_pool_slots = n_pool_slots;
             self.expert_pool_slot_size = max_expert_bytes;
         }
         self.tensor_overrides = std.StringHashMap([]const u8).init(allocator);
         self.tensor_overrides_inited = true;
+        errdefer {
+            var it = self.tensor_overrides.valueIterator();
+            while (it.next()) |heap_copy| allocator.free(heap_copy.*);
+            self.tensor_overrides.deinit();
+        }
         self.ff_up_scratch = try allocator.alloc(f32, ff_gate_elems);
         errdefer allocator.free(self.ff_up_scratch);
         self.router_logits = try allocator.alloc(f32, self.n_experts);
@@ -595,11 +646,11 @@ pub const Ds4Model = struct {
         errdefer allocator.free(self.rope_cos_buf);
         self.rope_sin_buf = try allocator.alloc(f32, self.rope_dim / 2);
         errdefer allocator.free(self.rope_sin_buf);
-        self.gpu_slot_weights = try allocator.alloc(f32, max_experts + 1);
+        self.gpu_slot_weights = try allocator.alloc(f32, expert_slots + 1);
         errdefer allocator.free(self.gpu_slot_weights);
-        self.gpu_top_ids = try allocator.alloc(u32, max_experts);
+        self.gpu_top_ids = try allocator.alloc(u32, expert_slots);
         errdefer allocator.free(self.gpu_top_ids);
-        self.gpu_top_weights = try allocator.alloc(f32, max_experts);
+        self.gpu_top_weights = try allocator.alloc(f32, expert_slots);
         errdefer allocator.free(self.gpu_top_weights);
 
         // KV cache bytes: K=V shared buffer (MLA single compressed head, halves KV memory).
@@ -608,75 +659,253 @@ pub const Ds4Model = struct {
         errdefer allocator.free(self.kv_k_bytes);
 
         // Compressor buffers: per-token projections for the current compression group only.
-        // CSA groups have ratio=4, HCA groups have ratio=128. We use max_ratio=128 as a
+        // CSA groups have ratio=4, HCA groups have ratio=128. We use the HCA ratio as a
         // circular buffer per layer, completed groups are compressed into csa_k and the
-        // per-token slots are reused. This is O(layers × max_ratio) instead of O(layers × ctx),
+        // per-token slots are reused. This is O(layers × ratio) instead of O(layers × ctx),
         // reducing memory from ~92GB to ~44MB at 256K context.
         const max_comp_dim: usize = 2 * kd;
         const comp_slots = compSlotsPerLayer(ctx);
-        const max_ratio: usize = 128; // HCA max group size
-        self.csa_comp_kv = try allocator.alloc(f32, nl * max_ratio * max_comp_dim);
+        self.csa_comp_kv = try allocator.alloc(f32, nl * hca_compress_ratio * max_comp_dim);
         errdefer allocator.free(self.csa_comp_kv);
-        self.csa_comp_score = try allocator.alloc(f32, nl * max_ratio * max_comp_dim);
+        self.csa_comp_score = try allocator.alloc(f32, nl * hca_compress_ratio * max_comp_dim);
         errdefer allocator.free(self.csa_comp_score);
         self.csa_k = try allocator.alloc(f32, nl * comp_slots * kd);
         errdefer allocator.free(self.csa_k);
         self.csa_score_scratch = try allocator.alloc(f32, max_comp_dim);
         errdefer allocator.free(self.csa_score_scratch);
 
-        // Lightning Indexer: probe for tensors to detect availability.
+        // Lightning Indexer buffers, when the indexer tensors are present.
         // Indexer is only used on CSA layers (ratio=4) when compressed block count > index_topk.
         const ihd: usize = self.index_head_dim;
         const inh: usize = self.index_n_heads;
         const itk: usize = self.index_topk;
-        if (f.getTensor("blk.2.attn_indexer_q_b.weight") != null) {
+        errdefer allocator.free(self.lid_comp_k);
+        errdefer allocator.free(self.lid_query);
+        errdefer allocator.free(self.lid_head_w);
+        errdefer allocator.free(self.lid_scores);
+        errdefer allocator.free(self.lid_topk_ids);
+        if (self.lid_enabled) {
             self.lid_comp_k = try allocator.alloc(f32, nl * comp_slots * ihd);
             self.lid_query = try allocator.alloc(f32, inh * ihd);
             self.lid_head_w = try allocator.alloc(f32, inh);
             self.lid_scores = try allocator.alloc(f32, comp_slots);
             self.lid_topk_ids = try allocator.alloc(u32, itk);
-            self.lid_enabled = true;
         }
-        // Block-scoped errdefers above expire when the if-block ends normally.
-        // Re-register at function scope so later allocation failures still free these.
-        errdefer if (self.lid_comp_k.len > 0) allocator.free(self.lid_comp_k);
-        errdefer if (self.lid_query.len > 0) allocator.free(self.lid_query);
-        errdefer if (self.lid_head_w.len > 0) allocator.free(self.lid_head_w);
-        errdefer if (self.lid_scores.len > 0) allocator.free(self.lid_scores);
-        errdefer if (self.lid_topk_ids.len > 0) allocator.free(self.lid_topk_ids);
 
-        // Prefill buffers: deferred, DS4 prefill is sequential (see prefill() doc comment).
-        // Fields stay as empty slices; allocate on first batched-prefill use (future).
-        // Saves ~64 MB page_allocator memory that was allocated but never touched.
+        // forwardTree buffers, one chunk. Untouched pages cost no RSS.
+        const pa = std.heap.page_allocator;
+        const cs = self.chunk_size;
+        self.pf_hidden = try pa.alloc(f32, cs * e);
+        errdefer pa.free(self.pf_hidden);
+        self.pf_hidden2 = try pa.alloc(f32, cs * e);
+        errdefer pa.free(self.pf_hidden2);
+        self.pf_q_a = try pa.alloc(f32, cs * ql);
+        errdefer pa.free(self.pf_q_a);
+        self.pf_q = try pa.alloc(f32, cs * nh * kd);
+        errdefer pa.free(self.pf_q);
+        self.pf_kv_proj = try pa.alloc(f32, cs * kd);
+        errdefer pa.free(self.pf_kv_proj);
+        self.pf_attn_out = try pa.alloc(f32, cs * nh * kd);
+        errdefer pa.free(self.pf_attn_out);
+        self.pf_positions = try pa.alloc(u32, cs);
+        errdefer pa.free(self.pf_positions);
 
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
+        try self.copyWeightsToHeap();
         return self;
+    }
+
+    /// Reject metadata the fixed-size tables and buffer strides cannot hold.
+    /// Runs before any buffer is sized from these fields.
+    fn validateDims(self: *const Ds4Model) error{InvalidModelConfig}!void {
+        const kd: usize = self.kv_lora_rank;
+        if (self.n_layers == 0 or self.n_layers > max_layers) return error.InvalidModelConfig;
+        if (self.n_embd == 0 or self.n_head == 0 or self.q_lora_rank == 0 or self.o_lora_rank == 0) return error.InvalidModelConfig;
+        // A CSA compressor projects 2 * kv_lora_rank.
+        if (kd == 0 or 2 * kd > max_compressor_dim) return error.InvalidModelConfig;
+        // RoPE covers the tail of each kv_lora_rank head.
+        if (self.rope_dim / 2 > max_rope_pairs or self.rope_dim > kd) return error.InvalidModelConfig;
+        if (self.n_experts == 0 or self.n_experts > max_experts) return error.InvalidModelConfig;
+        if (self.n_expert_used == 0 or self.n_expert_used > max_active_experts or self.n_expert_used > self.n_experts)
+            return error.InvalidModelConfig;
+        // The output LoRA splits n_head * kv_lora_rank evenly across groups.
+        if (self.o_groups == 0 or (@as(usize, self.n_head) * kd) % self.o_groups != 0) return error.InvalidModelConfig;
+    }
+
+    /// Projection width of a compressor weight: its smaller dim, since GGUF
+    /// dim order varies by converter and the width is below n_embd.
+    fn compressorDim(wkv: TensorInfo) usize {
+        return @min(@as(usize, @intCast(wkv.dims[0])), @as(usize, @intCast(wkv.dims[1])));
+    }
+
+    /// Check at load the tensors decode would otherwise index unchecked or
+    /// skip without an error. Tensors decode fetches with `layerTensorReq`
+    /// already fail with `MissingTensor` there.
+    fn validateTensors(self: *Ds4Model) error{ MissingTensor, InvalidModelConfig }!void {
+        const kd: usize = self.kv_lora_rank;
+        if (self.fmt.getTensor("token_embd.weight")) |emb| {
+            if (emb.dtype == .mlx_q and model_mod.findMlxCompanion(self.fmt, emb, self.n_embd) == null) {
+                std.log.err("ds4: token_embd.weight has no MLX scales/biases", .{});
+                return error.MissingTensor;
+            }
+        }
+        // treeLogits has no error path.
+        _ = try self.getTensorReq("output.weight");
+        for (0..self.n_layers) |li| {
+            const ratio = self.compress_ratios[li];
+            if (ratio != 0) {
+                const wkv = try self.layerTensorReq(li, "attn_compressor_kv.weight");
+                _ = try self.layerTensorReq(li, "attn_compressor_gate.weight");
+                // CSA pools two kv_lora_rank halves; HCA pools at least one
+                // head. Both write into a 2 * kv_lora_rank ring stride.
+                const comp_dim = compressorDim(wkv);
+                const fits = if (ratio == csa_compress_ratio) comp_dim == 2 * kd else comp_dim >= kd and comp_dim <= 2 * kd;
+                if (!fits) return error.InvalidModelConfig;
+                if (self.lid_enabled and ratio == csa_compress_ratio) _ = try self.layerTensorReq(li, "attn_indexer_q_b.weight");
+            }
+            if (self.layerTensor(li, "attn_output_a.weight")) |wo_a| try self.requireMlxCompanions(wo_a);
+            if (self.n_expert_shared > 0) {
+                inline for (.{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" }) |name| {
+                    _ = try self.layerTensorReq(li, name);
+                }
+            }
+            inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |name| {
+                try self.requireMlxCompanions(try self.layerTensorReq(li, name));
+            }
+            if (li < self.hash_layer_count) try self.validateHashRouting(li);
+        }
+    }
+
+    /// Hash routing reads `n_expert_used` expert ids per vocab row straight
+    /// from the tensor and indexes expert weights with them.
+    fn validateHashRouting(self: *Ds4Model, li: usize) error{ MissingTensor, InvalidModelConfig }!void {
+        const t2e = try self.layerTensorReq(li, "ffn_gate_tid2eid.weight");
+        // GGUF raw dims [n_expert_used, n_vocab]; after reversal: [n_vocab, n_expert_used].
+        if (t2e.n_dims < 2) return error.InvalidModelConfig;
+        const vocab: usize = @intCast(t2e.dims[0]);
+        const n_slots: usize = @intCast(t2e.dims[1]);
+        const nk: usize = self.n_expert_used;
+        if (vocab == 0 or n_slots < nk) return error.InvalidModelConfig;
+        const ids: [*]const i32 = @ptrCast(@alignCast(t2e.data_ptr));
+        for (0..vocab) |row| {
+            for (ids[row * n_slots ..][0..nk]) |id| {
+                if (id < 0 or id >= self.n_experts) return error.InvalidModelConfig;
+            }
+        }
+    }
+
+    /// `{prefix}.{suffix}` for an MLX weight named `{prefix}.weight`, in `buf`.
+    fn mlxCompanionName(buf: []u8, weight_name: []const u8, comptime suffix: []const u8) ?[]const u8 {
+        const wi = std.mem.findLast(u8, weight_name, ".weight") orelse return null;
+        return std.mem.print(buf, "{s}." ++ suffix, .{weight_name[0..wi]}) catch null;
+    }
+
+    /// An MLX-Q weight `doGemvExpert` reads needs `.scales`, plus `.biases`
+    /// unless the scales are MXFP4/NVFP4 (`.unknown`/`.nvfp4`).
+    fn requireMlxCompanions(self: *Ds4Model, t: TensorInfo) error{MissingTensor}!void {
+        if (t.dtype != .mlx_q) return;
+        var buf: [name_buf_size]u8 = undefined;
+        const st = self.fmt.getTensor(mlxCompanionName(&buf, t.name, "scales") orelse "") orelse {
+            std.log.err("ds4: {s} has no MLX scales", .{t.name});
+            return error.MissingTensor;
+        };
+        if (st.dtype == .unknown or st.dtype == .nvfp4) return;
+        _ = self.fmt.getTensor(mlxCompanionName(&buf, t.name, "biases") orelse "") orelse {
+            std.log.err("ds4: {s} has no MLX biases", .{t.name});
+            return error.MissingTensor;
+        };
+    }
+
+    /// HC mixing weights `hcPreCpu` and `hcHead` read directly on the CPU;
+    /// other dtypes go through `doGemv`.
+    fn hcGemvDirect(dtype: DType) bool {
+        return switch (dtype) {
+            .q8_0, .f32, .bf16, .f16 => true,
+            else => false,
+        };
+    }
+
+    /// Weights decode reads through `doGemv`, per layer.
+    const gemv_layer_weights = [_][]const u8{
+        "attn_q_a.weight",           "attn_q_b.weight",             "attn_kv.weight",
+        "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_indexer_q_b.weight",
+        "attn_indexer_proj.weight",  "attn_output_b.weight",        "ffn_gate_inp.weight",
+        "ffn_gate_shexp.weight",     "ffn_up_shexp.weight",         "ffn_down_shexp.weight",
+    };
+
+    /// Copy the weights decode reads through `heapTensor` to the heap once,
+    /// so the first token does not allocate. MLX-Q weights go through
+    /// `model_mod.mlxGemv` on the mmap and are not copied.
+    fn copyWeightsToHeap(self: *Ds4Model) error{OutOfMemory}!void {
+        if (self.fmt.getTensor("token_embd.weight")) |t| try self.heapCopy(t);
+        if (self.fmt.getTensor("output.weight")) |t| try self.heapCopyGemv(t);
+        if (self.fmt.getTensor("output_hc_fn.weight")) |t| {
+            if (!hcGemvDirect(t.dtype)) try self.heapCopyGemv(t);
+        }
+        for (0..self.n_layers) |li| {
+            inline for (gemv_layer_weights) |name| {
+                if (self.layerTensor(li, name)) |t| try self.heapCopyGemv(t);
+            }
+            // hcPreCpu sends the HC fn weight through doGemv on CUDA.
+            inline for (.{ "hc_attn_fn.weight", "hc_ffn_fn.weight" }) |name| {
+                if (self.layerTensor(li, name)) |t| {
+                    if (self.be == .cuda or !hcGemvDirect(t.dtype)) try self.heapCopyGemv(t);
+                }
+            }
+        }
+    }
+
+    fn heapCopyGemv(self: *Ds4Model, t: TensorInfo) error{OutOfMemory}!void {
+        if (t.dtype == .mlx_q) return;
+        try self.heapCopy(t);
+    }
+
+    /// Heap copy of `t` into `tensor_overrides`, unless it is empty, over
+    /// `max_heap_copy_bytes`, or already copied.
+    fn heapCopy(self: *Ds4Model, t: TensorInfo) error{OutOfMemory}!void {
+        const size = t.dataByteLen();
+        if (size == 0 or size > max_heap_copy_bytes) return;
+        if (self.tensor_overrides.contains(t.name)) return;
+        try self.tensor_overrides.ensureUnusedCapacity(1);
+        const heap = try self.allocator.alloc(u8, size);
+        // Pre-fault: touch every page from CPU before memcpy.
+        // Ensures page faults are resolved before Metal accesses the copy.
+        const src = @as([*]const u8, t.data_ptr);
+        var off: usize = 0;
+        while (off < size) : (off += std.heap.page_size_min) {
+            const p: *const volatile u8 = @ptrCast(src + off);
+            _ = p.*;
+        }
+        @memcpy(heap, src[0..size]);
+        self.tensor_overrides.putAssumeCapacityNoClobber(t.name, heap);
     }
 
     /// Pre-dequantize all norm + HC weights at init time to avoid per-token allocations.
     /// HC fn weights (hc_attn_fn, hc_ffn_fn, output_hc_fn) are dequantized to f32
     /// so the GPU HC mixing kernel can access them directly.
-    fn warmNormCache(self: *Ds4Model) void {
+    /// Converts at most `norm_weights_global` + `norm_weights_per_layer` per layer.
+    fn warmNormCache(self: *Ds4Model) error{OutOfMemory}!void {
         const e = self.n_embd;
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_norm.weight"), e);
+        try self.warmNorm(self.fmt.getTensor("output_norm.weight"), e);
         // Output HC head: fn[n_hc × flat_size], base[n_hc], scale[1]
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_fn.weight"), n_hc * n_hc * e);
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_base.weight"), n_hc);
-        _ = self.normAsF32OrNull(self.fmt.getTensor("output_hc_scale.weight"), 1);
+        try self.warmNorm(self.fmt.getTensor("output_hc_fn.weight"), n_hc * n_hc * e);
+        try self.warmNorm(self.fmt.getTensor("output_hc_base.weight"), n_hc);
+        try self.warmNorm(self.fmt.getTensor("output_hc_scale.weight"), 1);
         for (0..self.n_layers) |li| {
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_norm.weight"), e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "ffn_norm.weight"), e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_q_a_norm.weight"), self.q_lora_rank);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_kv_a_norm.weight"), self.kv_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_norm.weight"), e);
+            try self.warmNorm(self.layerTensor(li, "ffn_norm.weight"), e);
+            try self.warmNorm(self.layerTensor(li, "attn_q_a_norm.weight"), self.q_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_kv_a_norm.weight"), self.kv_lora_rank);
             // HC weights: dequant fn to f32 for GPU kernel (24 × 4*n_embd = 393K elems)
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_fn.weight"), hc_mix_dim * n_hc * e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_base.weight"), hc_mix_dim);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_attn_scale.weight"), 3);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_fn.weight"), hc_mix_dim * n_hc * e);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_base.weight"), hc_mix_dim);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "hc_ffn_scale.weight"), 3);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_compressor_norm.weight"), self.kv_lora_rank);
-            _ = self.normAsF32OrNull(self.layerTensor(li, "attn_sinks.weight"), self.n_head);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_fn.weight"), hc_mix_dim * n_hc * e);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_base.weight"), hc_mix_dim);
+            try self.warmNorm(self.layerTensor(li, "hc_attn_scale.weight"), 3);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_fn.weight"), hc_mix_dim * n_hc * e);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_base.weight"), hc_mix_dim);
+            try self.warmNorm(self.layerTensor(li, "hc_ffn_scale.weight"), 3);
+            try self.warmNorm(self.layerTensor(li, "attn_compressor_norm.weight"), self.kv_lora_rank);
+            try self.warmNorm(self.layerTensor(li, "attn_sinks.weight"), self.n_head);
         }
     }
 
@@ -703,16 +932,15 @@ pub const Ds4Model = struct {
             while (it.next()) |heap_copy| a.free(heap_copy.*);
             self.tensor_overrides.deinit();
         }
-        // Prefill buffers (page_allocator), currently empty slices (allocation deferred).
-        // Guards remain for forward compatibility when batched prefill is implemented.
+        // forwardTree buffers (page_allocator).
         {
             const pa = std.heap.page_allocator;
             const pf_bufs = .{
                 &self.pf_hidden, &self.pf_hidden2, &self.pf_q_a,
                 &self.pf_q,      &self.pf_kv_proj, &self.pf_attn_out,
             };
-            inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
-            if (self.pf_positions.len > 0) pa.free(self.pf_positions);
+            inline for (pf_bufs) |buf| pa.free(buf.*);
+            pa.free(self.pf_positions);
         }
     }
 
@@ -758,23 +986,35 @@ pub const Ds4Model = struct {
 
     // ── Norm weight cache ─────────────────────────────────────────
 
-    fn normAsF32OrNull(self: *Ds4Model, t_opt: ?TensorInfo, n: usize) ?[*]const f32 {
-        const t = t_opt orelse return null;
-        return self.normAsF32(t, n);
+    /// Convert a non-f32 norm or HC weight of `n` elements to f32 in the
+    /// cache, once. Init only.
+    fn warmNorm(self: *Ds4Model, t_opt: ?TensorInfo, n: usize) error{OutOfMemory}!void {
+        const t = t_opt orelse return;
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        // validateDims bounds n_layers, so warmNormCache fits.
+        std.debug.assert(self.norm_cache_len < max_norm_entries);
+        const buf = try self.allocator.alloc(f32, n);
+        quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
+        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
+        self.norm_cache_len += 1;
     }
 
+    /// f32 view of a norm or HC weight of `n` elements. Non-f32 weights come
+    /// from the cache `warmNormCache` filled at init; this never allocates.
     fn normAsF32(self: *Ds4Model, t: TensorInfo, n: usize) [*]const f32 {
         if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
+            if (entry.key == key) {
+                std.debug.assert(entry.data.len >= n);
+                return entry.data.ptr;
+            }
         }
-        if (self.norm_cache_len >= max_norm_entries) @panic("ds4: norm cache overflow");
-        const buf = self.allocator.alloc(f32, n) catch @panic("ds4: norm alloc");
-        quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        @panic("ds4: norm weight was not converted at init");
     }
 
     // ── KV cache helpers ──────────────────────────────────────────
@@ -977,23 +1217,22 @@ pub const Ds4Model = struct {
 
         // Compressor projections for all compressed layers (CSA ratio=4, HCA ratio=128).
         // Both batched with Q+KV in same GPU command buffer, single sync covers all.
-        // Circular buffer: per-token projections indexed by pos % comp_buf_ratio (128).
-        const comp_buf_ratio: usize = 128; // circular buffer stride per layer
-        const comp_layer_stride = comp_buf_ratio * max_comp_dim;
+        // Circular buffer: per-token projections indexed by pos % hca_compress_ratio.
+        const comp_layer_stride = hca_compress_ratio * max_comp_dim;
         var comp_kv_pos: []f32 = &.{};
         var comp_score_pos: []f32 = &.{};
         var actual_comp_dim: usize = 0;
         const ratio = self.compress_ratios[li];
         if (ratio != 0) {
-            if (self.layerTensor(li, "attn_compressor_kv.weight")) |wkv| {
-                const kwgate = self.layerTensor(li, "attn_compressor_gate.weight") orelse return error.MissingTensor;
-                actual_comp_dim = @min(@as(usize, @intCast(wkv.dims[0])), @as(usize, @intCast(wkv.dims[1])));
-                const circ_pos = pos % comp_buf_ratio;
-                comp_kv_pos = self.csa_comp_kv[li * comp_layer_stride + circ_pos * max_comp_dim ..][0..actual_comp_dim];
-                comp_score_pos = self.csa_comp_score[li * comp_layer_stride + circ_pos * max_comp_dim ..][0..actual_comp_dim];
-                self.doGemv(self.hidden2.ptr, wkv, comp_kv_pos.ptr, actual_comp_dim, e);
-                self.doGemv(self.hidden2.ptr, kwgate, comp_score_pos.ptr, actual_comp_dim, e);
-            }
+            // Required on compressed layers: attention reads the groups they write.
+            const wkv = try self.layerTensorReq(li, "attn_compressor_kv.weight");
+            const kwgate = try self.layerTensorReq(li, "attn_compressor_gate.weight");
+            actual_comp_dim = compressorDim(wkv);
+            const circ_pos = pos % hca_compress_ratio;
+            comp_kv_pos = self.csa_comp_kv[li * comp_layer_stride + circ_pos * max_comp_dim ..][0..actual_comp_dim];
+            comp_score_pos = self.csa_comp_score[li * comp_layer_stride + circ_pos * max_comp_dim ..][0..actual_comp_dim];
+            self.doGemv(self.hidden2.ptr, wkv, comp_kv_pos.ptr, actual_comp_dim, e);
+            self.doGemv(self.hidden2.ptr, kwgate, comp_score_pos.ptr, actual_comp_dim, e);
         }
 
         // Pre-dispatch LID GEMVs into same GPU command buffer, eliminates 1 sync per CSA layer.
@@ -1024,8 +1263,8 @@ pub const Ds4Model = struct {
         // Q and KV RoPE. Non-compressed layers use the standard rope_freq (10000).
         // This matches llama.cpp's use_compress_rope logic.
         const freqs = if (self.compress_ratios[li] != 0) &self.compress_rope_freqs else &self.rope_freqs;
-        var rope_cos: [32]f32 = undefined;
-        var rope_sin: [32]f32 = undefined;
+        var rope_cos: [max_rope_pairs]f32 = undefined;
+        var rope_sin: [max_rope_pairs]f32 = undefined;
         {
             const V8f = @Vector(8, f32);
             const pos_v: V8f = @splat(@floatFromInt(pos));
@@ -1054,13 +1293,15 @@ pub const Ds4Model = struct {
             {
                 const ape = self.layerTensor(li, "attn_compressor_ape.weight");
 
-                // Add APE (absolute position encoding) for position within group
+                // Add APE (absolute position encoding) for position within group.
+                // Optional: without it the group scores carry no position term,
+                // and nothing reads uninitialized memory.
                 if (ape) |a| {
                     // ape dims=[actual_comp_dim, ratio]; column pos%ratio is the encoding
                     const group_pos = pos % ratio;
                     // APE stored column-major: ape[:, group_pos]
                     const ape_col: [*]const u8 = a.data_ptr + group_pos * backend_mod.weightBytes(a.dtype, 1, actual_comp_dim);
-                    var ape_f32: [2048]f32 = undefined;
+                    var ape_f32: [max_compressor_dim]f32 = undefined;
                     std.debug.assert(actual_comp_dim <= ape_f32.len); // model comp_dim exceeds buffer
                     quant_ops.dequantToF32(&ape_f32, ape_col, a.dtype, actual_comp_dim);
                     for (comp_score_pos, ape_f32[0..actual_comp_dim]) |*s, av| s.* += av;
@@ -1074,12 +1315,12 @@ pub const Ds4Model = struct {
 
                     // Softmax-weighted compression into compressed[0..kd].
                     // CSA (ratio=4): overlap pool, 8 candidates. HCA (ratio=128): per-dim softmax.
-                    var compressed: [2048]f32 = undefined;
+                    var compressed: [max_compressor_dim]f32 = undefined;
                     std.debug.assert(actual_comp_dim <= compressed.len);
-                    // Circular buffer: group_start % comp_buf_ratio gives the start slot.
+                    // Circular buffer: group_start % hca_compress_ratio gives the start slot.
                     // Groups are ratio-aligned, so slots within a group are consecutive
-                    // modulo comp_buf_ratio (which is >= max(ratio)=128).
-                    const circ_base = li * comp_layer_stride + (group_start % comp_buf_ratio) * max_comp_dim;
+                    // modulo hca_compress_ratio (one HCA group).
+                    const circ_base = li * comp_layer_stride + (group_start % hca_compress_ratio) * max_comp_dim;
                     if (ratio == @as(u32, csa_compress_ratio)) {
                         std.debug.assert(actual_comp_dim >= kd * 2);
                         // Overlap pool: previous low-half + current high-half → kd outputs.
@@ -1087,7 +1328,7 @@ pub const Ds4Model = struct {
                         var prev_score: ?[*]const f32 = null;
                         if (group_start >= csa_compress_ratio) {
                             const prev_start = group_start - csa_compress_ratio;
-                            const prev_circ = li * comp_layer_stride + (prev_start % comp_buf_ratio) * max_comp_dim;
+                            const prev_circ = li * comp_layer_stride + (prev_start % hca_compress_ratio) * max_comp_dim;
                             prev_kv = self.csa_comp_kv[prev_circ..].ptr;
                             prev_score = self.csa_comp_score[prev_circ..].ptr;
                         }
@@ -1144,10 +1385,11 @@ pub const Ds4Model = struct {
                         }
                     }
 
-                    // Apply RMS norm + scale to first [0..kd=512] of compressed vector
+                    // Apply RMS norm + scale to first [0..kd=512] of compressed vector.
+                    // Optional: the pooled vector is used unnormalized without it.
                     if (self.layerTensor(li, "attn_compressor_norm.weight")) |cn| {
                         const norm_w = self.normAsF32(cn, kd);
-                        var comp_first = compressed[0..kd];
+                        const comp_first = compressed[0..kd];
                         plainRmsNorm(comp_first, self.rms_eps);
                         for (0..kd) |i| comp_first[i] *= norm_w[i];
                     }
@@ -1159,8 +1401,8 @@ pub const Ds4Model = struct {
                     if (comp_pos == pos) {
                         applyRopeTable(comp_rope[0..rd], rope_cos[0..nd], rope_sin[0..nd]);
                     } else {
-                        var cg_cos: [32]f32 = undefined;
-                        var cg_sin: [32]f32 = undefined;
+                        var cg_cos: [max_rope_pairs]f32 = undefined;
+                        var cg_sin: [max_rope_pairs]f32 = undefined;
                         const V8f = @Vector(8, f32);
                         const cp_v: V8f = @splat(@floatFromInt(comp_pos));
                         var ci: usize = 0;
@@ -1212,7 +1454,7 @@ pub const Ds4Model = struct {
             const use_lid = self.lid_enabled and ratio == @as(u32, csa_compress_ratio) and n_comp_groups > itk;
             var n_attend_comp: usize = n_comp_groups;
             if (use_lid) {
-                self.lidScoreAndSelect(li, n_comp_groups, comp_slots, lid_pre_dispatched);
+                try self.lidScoreAndSelect(li, n_comp_groups, comp_slots, lid_pre_dispatched);
                 n_attend_comp = @min(itk, n_comp_groups);
             }
 
@@ -1491,7 +1733,7 @@ pub const Ds4Model = struct {
         n_groups: usize,
         comp_slots: usize,
         skip_gpu: bool,
-    ) void {
+    ) error{MissingTensor}!void {
         const ihd: usize = self.index_head_dim;
         const inh: usize = self.index_n_heads;
         const itk: usize = self.index_topk;
@@ -1499,13 +1741,10 @@ pub const Ds4Model = struct {
         if (!skip_gpu) {
             const ql: usize = self.q_lora_rank;
             // Step 1: Project q_compressed → indexer queries [inh * ihd] via W^IUQ
-            if (self.layerTensor(li, "attn_indexer_q_b.weight")) |wiq| {
-                self.doGemv(self.q_compressed.ptr, wiq, self.lid_query.ptr, inh * ihd, ql);
-            } else {
-                @memset(self.lid_topk_ids[0..@min(itk, n_groups)], 0);
-                return;
-            }
-            // Step 2: Project hidden → per-head weights [inh] via W^w
+            const wiq = try self.layerTensorReq(li, "attn_indexer_q_b.weight");
+            self.doGemv(self.q_compressed.ptr, wiq, self.lid_query.ptr, inh * ihd, ql);
+            // Step 2: Project hidden → per-head weights [inh] via W^w.
+            // Optional: heads weigh equally without it.
             if (self.layerTensor(li, "attn_indexer_proj.weight")) |ww| {
                 self.doGemv(self.hidden.ptr, ww, self.lid_head_w.ptr, inh, self.n_embd);
             } else {
@@ -1542,11 +1781,17 @@ pub const Ds4Model = struct {
 
     // ── FFN layer (MoE) ──────────────────────────────────────────
 
+    /// Routed experts per token. MoE-Spec verification sets `expert_budget`
+    /// to read fewer experts from SSD; it never raises the count past
+    /// `n_expert_used`, which init bounds for the routing arrays.
+    fn activeExperts(self: *const Ds4Model) usize {
+        return if (self.expert_budget > 0) @min(self.expert_budget, self.n_expert_used) else self.n_expert_used;
+    }
+
     fn ffnLayer(self: *Ds4Model, li: usize, token_id: u32) !void {
         const e = self.n_embd;
         const ff: usize = self.ff_exp;
-        // MoE-Spec: use reduced expert budget during verification for fewer SSD reads.
-        const nk: usize = if (self.expert_budget > 0) self.expert_budget else self.n_expert_used;
+        const nk = self.activeExperts();
         const ne: usize = self.n_experts;
 
         // Pre-norm: GPU only (no sync, expert GEMVs and routing GEMV also GPU)
@@ -1554,10 +1799,10 @@ pub const Ds4Model = struct {
         self.cpu.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
 
         // Route
-        var top_ids: [8]usize = undefined;
-        var top_scores: [8]f32 = undefined;
+        var top_ids: [max_active_experts]usize = undefined;
+        var top_scores: [max_active_experts]f32 = undefined;
         var n_active: usize = 0;
-        var top_weights: [8]f32 = undefined;
+        var top_weights: [max_active_experts]f32 = undefined;
 
         if (li < self.hash_layer_count) {
             // Hash routing: expert selection is by hash lookup (CPU, no GPU sync needed).
@@ -1568,6 +1813,7 @@ pub const Ds4Model = struct {
 
             // Hash lookup: determines which experts are selected (CPU-only, no GPU data needed)
             // GGUF raw dims [n_expert_used, n_vocab]; after reversal: [n_vocab, n_expert_used].
+            // validateHashRouting checked the shape and every id at init.
             const t2e = try self.layerTensorReq(li, "ffn_gate_tid2eid.weight");
             const n_slots: usize = @intCast(t2e.dims[1]); // n_expert_used (inner dim after reversal)
             const vocab: usize = @intCast(t2e.dims[0]); // n_vocab (outer dim after reversal)
@@ -1585,7 +1831,7 @@ pub const Ds4Model = struct {
             self.be.sync(); // CPU reads router_logits
 
             // Compute probs = sqrt_softplus(logits), SIMD vectorized (3 transcendentals × 256)
-            var probs: [256]f32 = undefined;
+            var probs: [max_experts]f32 = undefined;
             {
                 const V8f = @Vector(8, f32);
                 const ones: V8f = @splat(1.0);
@@ -1600,7 +1846,8 @@ pub const Ds4Model = struct {
 
             // Selection uses biased probs (exp_probs_b added AFTER sqrt_softplus)
             // Weights use UNBIASED probs (per DeepSeek V3/V4 spec)
-            var selection: [256]f32 = probs;
+            var selection: [max_experts]f32 = probs;
+            // Optional: selection is unbiased without it.
             if (self.layerTensor(li, "exp_probs_b.bias")) |bias_t| {
                 const bias = @as([*]const f32, @ptrCast(@alignCast(bias_t.data_ptr)));
                 const V8f = @Vector(8, f32);
@@ -1627,7 +1874,7 @@ pub const Ds4Model = struct {
         // Try fused kernel (gate+up+clampedSiluMul in 1 dispatch per expert)
         // when Q2_K weights on Metal. Falls back to 3-phase unfused path.
         var n_scratch: usize = 0;
-        var slot_weights: [9]f32 = @splat(0.0);
+        var slot_weights: [max_expert_slots]f32 = @splat(0.0);
 
         // Detect fused-capable backend at comptime, avoids runtime dispatch overhead.
         // Fused gate+up+clampedSiluMul: disabled for MXFP4 (Metal compiler issue).
@@ -1642,51 +1889,50 @@ pub const Ds4Model = struct {
 
         // Phase 1: gate+up+activation per expert
         if (self.n_expert_shared > 0) {
-            if (self.layerTensor(li, "ffn_gate_shexp.weight")) |gt| {
-                const ut = self.layerTensor(li, "ffn_up_shexp.weight") orelse return error.MissingTensor;
-                if (use_fused and (gt.dtype == .q2_k or gt.dtype == .mxfp4)) {
-                    // Fused: gate GEMV + up GEMV + clampedSiluMul in 1 dispatch
-                    switch (self.be) {
-                        inline else => |be| {
-                            if (gt.dtype == .mxfp4) {
-                                if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpClampedSiluMxfp4"))
-                                    be.fusedFfnGateUpClampedSiluMxfp4(self.hidden2.ptr, gt.data_ptr, ut.data_ptr, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
-                            } else if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpClampedSiluQ2K")) {
-                                be.fusedFfnGateUpClampedSiluQ2K(self.hidden2.ptr, gt.data_ptr, ut.data_ptr, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
-                            }
-                        },
-                    }
-                } else {
-                    self.doGemv(self.hidden2.ptr, gt, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
-                    self.doGemv(self.hidden2.ptr, ut, self.ff_up_scratch.ptr + n_scratch * ff, ff, e);
+            const gt = try self.layerTensorReq(li, "ffn_gate_shexp.weight");
+            const ut = try self.layerTensorReq(li, "ffn_up_shexp.weight");
+            if (use_fused and (gt.dtype == .q2_k or gt.dtype == .mxfp4)) {
+                // Fused: gate GEMV + up GEMV + clampedSiluMul in 1 dispatch
+                switch (self.be) {
+                    inline else => |be| {
+                        if (gt.dtype == .mxfp4) {
+                            if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpClampedSiluMxfp4"))
+                                be.fusedFfnGateUpClampedSiluMxfp4(self.hidden2.ptr, gt.data_ptr, ut.data_ptr, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
+                        } else if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpClampedSiluQ2K")) {
+                            be.fusedFfnGateUpClampedSiluQ2K(self.hidden2.ptr, gt.data_ptr, ut.data_ptr, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
+                        }
+                    },
                 }
-                slot_weights[n_scratch] = 1.0;
-                n_scratch += 1;
+            } else {
+                self.doGemv(self.hidden2.ptr, gt, self.ff_gate_scratch.ptr + n_scratch * ff, ff, e);
+                self.doGemv(self.hidden2.ptr, ut, self.ff_up_scratch.ptr + n_scratch * ff, ff, e);
             }
+            slot_weights[n_scratch] = 1.0;
+            n_scratch += 1;
         }
         const shexp_slots = n_scratch;
         var fused_experts = use_fused; // track if experts used fused path
 
-        var de_ptrs: [9][*]const u8 = undefined;
-        var de_dtype: DType = .f32;
-        var de_exp_tensor: ?TensorInfo = null;
-        var de_exp_stride: usize = 0;
-        var de_slot_eids: [9]usize = @splat(0);
-        if (self.layerTensor(li, "ffn_gate_exps.weight")) |ge| {
-            const ue = self.layerTensor(li, "ffn_up_exps.weight") orelse return error.MissingTensor;
-            const de = self.layerTensor(li, "ffn_down_exps.weight") orelse return error.MissingTensor;
-            de_dtype = de.dtype;
-            de_exp_tensor = de;
+        var de_ptrs: [max_expert_slots][*]const u8 = undefined;
+        var de_slot_eids: [max_expert_slots]usize = @splat(0);
+        const ge = try self.layerTensorReq(li, "ffn_gate_exps.weight");
+        const ue = try self.layerTensorReq(li, "ffn_up_exps.weight");
+        const de = try self.layerTensorReq(li, "ffn_down_exps.weight");
+        const ds = ds4ExpertStride(de, ne);
+        {
             const gs = ds4ExpertStride(ge, ne);
             const us = ds4ExpertStride(ue, ne);
-            const ds = ds4ExpertStride(de, ne);
-            de_exp_stride = ds;
             // SSD streaming: cache-aware expert prefetch.
             // With expert cache: track residency via LRU, only madvise on misses.
             // Without cache: unconditional madvise (original behavior).
             // Skipped entirely when the experts are already device-resident
             // (prefaultLocalExperts), the host pages were DONTNEED'd, so a
             // WILLNEED here would re-read the working set from disk per token.
+            // Deliberate exception to the no-syscall decode rule: the routed
+            // experts (most of the model) are demand-paged from the mmap, and
+            // without this hint each token stalls on synchronous page faults
+            // for the experts it picked. madvise is advisory, so its failure
+            // loses no data (prefetchRange).
             if (!self.experts_resident and (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux)) {
                 if (self.expert_cache) |ec| {
                     // Record activations for profiling
@@ -1798,6 +2044,9 @@ pub const Ds4Model = struct {
                         } else if (self.expert_cache != null) {
                             // SSD streaming: pread expert data into heap pool buffer.
                             // Heap buffers are Metal-safe (no mmap page fault risk).
+                            // Deliberate exception to the no-syscall decode rule, only
+                            // with an expert cache: experts that do not fit in RAM are
+                            // read from the model file per token (preadExpert).
                             const gate_data = self.preadExpert(ge.data_ptr + eid * gs, gs, @intCast(n_scratch * 3));
                             const up_data = self.preadExpert(ue.data_ptr + eid * us, us, @intCast(n_scratch * 3 + 1));
                             // MLX mxfp4 mode: override dtype for correct GEMV kernel
@@ -1827,12 +2076,11 @@ pub const Ds4Model = struct {
         // Phase 3: all down GEMVs into expert_scratch, batch for no barriers.
         self.gemvBackend().beginBatch();
         if (shexp_slots > 0) {
-            if (self.layerTensor(li, "ffn_down_shexp.weight")) |dt| {
-                self.doGemv(self.ff_gate_scratch.ptr, dt, self.expert_scratch.ptr, e, ff);
-            }
+            const dt = try self.layerTensorReq(li, "ffn_down_shexp.weight");
+            self.doGemv(self.ff_gate_scratch.ptr, dt, self.expert_scratch.ptr, e, ff);
         }
-        if (de_exp_tensor) |de_t| {
-            if (false and de_t.dtype == .mlx_q and self.be == .cuda and n_scratch > shexp_slots) {
+        {
+            if (false and de.dtype == .mlx_q and self.be == .cuda and n_scratch > shexp_slots) {
                 // Batched down: one launch for all active experts' down
                 // projections (sustained memory traffic — see phase 1).
                 var bx: [16]u64 = undefined;
@@ -1845,7 +2093,7 @@ pub const Ds4Model = struct {
                     const eid = de_slot_eids[slot];
                     var wd: u64 = 0;
                     var sd: u64 = 0;
-                    if (!self.expertDevicePair(de_t, eid, e, ff, &wd, &sd)) continue;
+                    if (!self.expertDevicePair(de, eid, e, ff, &wd, &sd)) continue;
                     if (n_b >= 16) break;
                     bx[n_b] = self.be.getInputDevicePtr(self.ff_gate_scratch.ptr + slot * ff, ff * @sizeOf(f32));
                     bw[n_b] = wd;
@@ -1856,20 +2104,16 @@ pub const Ds4Model = struct {
                 if (n_b > 0) self.gemvBackend().gemvMxfp4StBatched(bx[0..n_b], bw[0..n_b], bss[0..n_b], by[0..n_b], e, ff, ds4_flash_fp4_group_size, sf);
             } else {
                 for (shexp_slots..n_scratch) |slot| {
-                    if (de_t.dtype == .mlx_q) {
-                        self.doGemvExpert(self.ff_gate_scratch.ptr + slot * ff, de_t, de_slot_eids[slot], de_exp_stride, self.expert_scratch.ptr + slot * e, e, ff);
+                    if (de.dtype == .mlx_q) {
+                        self.doGemvExpert(self.ff_gate_scratch.ptr + slot * ff, de, de_slot_eids[slot], ds, self.expert_scratch.ptr + slot * e, e, ff);
                     } else if (self.expert_cache != null) {
-                        const down_data = self.preadExpert(de_ptrs[slot], @intCast(de_exp_stride), @intCast(slot * 3 + 2));
-                        const down_dt: DType = if (de_exp_tensor) |det| (if (self.mlxExpertIsMxfp4(det)) .mxfp4 else de_dtype) else de_dtype;
+                        const down_data = self.preadExpert(de_ptrs[slot], ds, @intCast(slot * 3 + 2));
+                        const down_dt: DType = if (self.mlxExpertIsMxfp4(de)) .mxfp4 else de.dtype;
                         self.computeBackend().gemv(self.ff_gate_scratch.ptr + slot * ff, .{ .data = down_data, .dtype = down_dt }, self.expert_scratch.ptr + slot * e, e, ff);
                     } else {
-                        self.computeBackend().gemv(self.ff_gate_scratch.ptr + slot * ff, .{ .data = de_ptrs[slot], .dtype = de_dtype }, self.expert_scratch.ptr + slot * e, e, ff);
+                        self.computeBackend().gemv(self.ff_gate_scratch.ptr + slot * ff, .{ .data = de_ptrs[slot], .dtype = de.dtype }, self.expert_scratch.ptr + slot * e, e, ff);
                     }
                 }
-            }
-        } else {
-            for (shexp_slots..n_scratch) |slot| {
-                self.computeBackend().gemv(self.ff_gate_scratch.ptr + slot * ff, .{ .data = de_ptrs[slot], .dtype = de_dtype }, self.expert_scratch.ptr + slot * e, e, ff);
             }
         }
 
@@ -1886,7 +2130,7 @@ pub const Ds4Model = struct {
                 inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                     if (self.layerTensor(li + 1, tensor_name)) |t| {
                         const stride = ds4ExpertStride(t, self.n_experts);
-                        ec.prefetchTopResidents(@intCast(li + 1), t.data_ptr, stride, 6);
+                        ec.prefetchTopResidents(@intCast(li + 1), t.data_ptr, stride, lookahead_prefetch_experts);
                     }
                 }
             }
@@ -1956,7 +2200,7 @@ pub const Ds4Model = struct {
     /// hyper-connection pre/post mixing, MLA attention, and MoE FFN, then apply
     /// the output HC head, final RMS norm, and LM head projection.
     /// Returns the argmax next-token ID. Advances `kv_seq_len` by one.
-    pub fn forward(self: *Ds4Model, token_id: u32) !u32 {
+    pub fn forward(self: *Ds4Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.cancelled.load(.monotonic)) return error.Cancelled;
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         // Ensure dedicated CPU backend has the current thread pool.
@@ -1975,12 +2219,9 @@ pub const Ds4Model = struct {
             // embLookup is CPU (single-row read, faster than GPU dispatch).
             const emb = try self.getTensorReq("token_embd.weight");
             if (emb.dtype == .mlx_q) {
-                const companion = model_mod.findMlxCompanion(self.fmt, emb, e);
-                if (companion) |c| {
-                    mlx_ops.mlxEmbLookup(self.hc_state[0..e].ptr, @ptrCast(@alignCast(self.heapTensorData(emb))), @ptrCast(@alignCast(c.scales)), @ptrCast(@alignCast(c.biases)), token_id, e, c.bits);
-                } else {
-                    @memset(self.hc_state[0..e], 0);
-                }
+                // validateTensors requires the companion at init.
+                const c = model_mod.findMlxCompanion(self.fmt, emb, e) orelse return error.MissingTensor;
+                mlx_ops.mlxEmbLookup(self.hc_state[0..e].ptr, @ptrCast(@alignCast(self.heapTensorData(emb))), @ptrCast(@alignCast(c.scales)), @ptrCast(@alignCast(c.biases)), token_id, e, c.bits);
             } else {
                 const row_bytes = backend_mod.weightBytes(emb.dtype, 1, e);
                 quant_ops.dequantToF32(self.hc_state[0..e], self.heapTensorData(emb) + token_id * row_bytes, emb.dtype, e);
@@ -2058,37 +2299,33 @@ pub const Ds4Model = struct {
         // so the MTP attention can see the full conversation context.
         if (self.mtp_weights) |mtp| {
             if (mtp.n_depths > 0 and self.mtp_kv_len < self.max_seq_len) {
+                try self.checkMtpDims();
                 const kd: usize = self.kv_lora_rank;
                 // Use depth 0's wkv weights (shared across depths for KV cache)
-                if (mtp.get("mtp.0.attn.wkv.weight")) |kv_w| {
-                    if (mtp.get("mtp.0.attn.wkv.scale")) |kv_s| {
-                        const gemv_fn = gemvMXFP8;
-                        // hidden → kv_proj (using MTP weights, not target weights)
-                        gemv_fn(
-                            self.hidden.ptr,
-                            kv_w.data_ptr,
-                            kv_s.data_ptr,
-                            self.kv_proj.ptr,
-                            kd,
-                            e,
-                            @intCast(kv_s.shape[1]),
-                        );
-                        // kv_a_norm
-                        if (mtp.get("mtp.0.attn.kv_norm.weight")) |kvn_t| {
-                            var kvn_f32: [512]f32 = undefined;
-                            for (0..kd) |ni| {
-                                const raw = std.mem.readInt(u16, @as(*const [2]u8, @ptrCast(kvn_t.data_ptr + ni * 2)), .little);
-                                kvn_f32[ni] = @bitCast(@as(u32, raw) << 16);
-                            }
-                            self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
-                            self.be.sync();
-                        }
-                        // Append to MTP KV cache
-                        const pos = self.mtp_kv_len;
-                        @memcpy(self.mtp_kv_cache[pos * kd ..][0..kd], self.kv_proj[0..kd]);
-                        self.mtp_kv_len = pos + 1;
-                    }
+                const kv_w = mtp.get("mtp.0.attn.wkv.weight") orelse return error.MissingTensor;
+                const kv_s = mtp.get("mtp.0.attn.wkv.scale") orelse return error.MissingTensor;
+                const gemv_fn = gemvMXFP8;
+                // hidden → kv_proj (using MTP weights, not target weights)
+                gemv_fn(
+                    self.hidden.ptr,
+                    kv_w.data_ptr,
+                    kv_s.data_ptr,
+                    self.kv_proj.ptr,
+                    kd,
+                    e,
+                    @intCast(kv_s.shape[1]),
+                );
+                // kv_a_norm. Optional: kv_proj stays unnormalized without it.
+                if (mtp.get("mtp.0.attn.kv_norm.weight")) |kvn_t| {
+                    var kvn_f32: [mtp_max_kv_lora_rank]f32 = undefined;
+                    self.dequantBf16(&kvn_f32, kvn_t.data_ptr, kd);
+                    self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
+                    self.be.sync();
                 }
+                // Append to MTP KV cache
+                const pos = self.mtp_kv_len;
+                @memcpy(self.mtp_kv_cache[pos * kd ..][0..kd], self.kv_proj[0..kd]);
+                self.mtp_kv_len = pos + 1;
             }
         }
 
@@ -2102,7 +2339,7 @@ pub const Ds4Model = struct {
         }
         if (self.pp_degree > 1 and self.pp_rank + 1 == self.pp_degree) {
             if (self.pp_transport) |transport| {
-                var tok_f32 = [1]f32{@floatFromInt(result)};
+                const tok_f32 = [1]f32{@floatFromInt(result)};
                 try transport.sendBuf(&tok_f32, 1);
             }
         }
@@ -2126,9 +2363,12 @@ pub const Ds4Model = struct {
     /// Shares the main model's embedding table and LM head; attention/FFN weights are MTP's.
     /// Requires a completed `forward()` so `hidden` and `hc_state` are current.
     /// `depth` is the draft position for chaining; hidden-state chaining uses `mtp_hidden_buf`.
-    pub fn mtpForward(self: *Ds4Model, token_id: u32, depth: u32) !u32 {
+    /// Errors: `MissingTensor` without MTP weights or a required MTP tensor,
+    /// `InvalidFormat` when the model dims exceed the MTP stack buffers.
+    pub fn mtpForward(self: *Ds4Model, token_id: u32, depth: u32) model_mod.ForwardError!u32 {
         const mtp = self.mtp_weights orelse return error.MissingTensor;
         _ = depth;
+        try self.checkMtpDims();
         const e = self.n_embd;
         const kd: usize = self.kv_lora_rank; // 512
         const gemv_mxfp8_fn = gemvMXFP8;
@@ -2138,30 +2378,31 @@ pub const Ds4Model = struct {
         const emb_ptr = emb_t.data_ptr + token_id * emb_bytes;
 
         // Build 12288-dim MTP input: [target_hidden | prev_mtp_hidden | embedding]
-        var mtp_input: [12288]f32 = undefined;
+        var mtp_input: [3 * mtp_max_embd]f32 = undefined;
         @memcpy(mtp_input[0..e], self.hidden[0..e]);
         @memcpy(mtp_input[e .. 2 * e], self.mtp_hidden_buf[0..e]);
         quant_ops.dequantToF32(mtp_input[2 * e .. 3 * e], emb_ptr, emb_t.dtype, e);
 
         @memcpy(self.mtp_hc_state[0 .. n_hc * e], self.hc_state[0 .. n_hc * e]);
 
+        // Optional projection: without it the target hidden state is the input.
         if (mtp.get("mtp.0.main_proj.weight")) |proj_w| {
-            if (mtp.get("mtp.0.main_proj.scale")) |proj_s| {
-                gemv_mxfp8_fn(
-                    @as([*]const f32, &mtp_input),
-                    proj_w.data_ptr,
-                    proj_s.data_ptr,
-                    self.hidden2.ptr,
-                    e,
-                    3 * e,
-                    @intCast(proj_s.shape[1]),
-                );
-            }
+            const proj_s = mtp.get("mtp.0.main_proj.scale") orelse return error.MissingTensor;
+            gemv_mxfp8_fn(
+                @as([*]const f32, &mtp_input),
+                proj_w.data_ptr,
+                proj_s.data_ptr,
+                self.hidden2.ptr,
+                e,
+                3 * e,
+                @intCast(proj_s.shape[1]),
+            );
         } else {
             @memcpy(self.hidden2[0..e], mtp_input[0..e]);
         }
+        // Optional norm: hidden2 stays unnormalized without it.
         if (mtp.get("mtp.0.main_norm.weight")) |mn_t| {
-            var mn_f32: [4096]f32 = undefined;
+            var mn_f32: [mtp_max_embd]f32 = undefined;
             self.dequantBf16(&mn_f32, mn_t.data_ptr, e);
             self.computeBackend().rmsNorm(self.hidden2.ptr, &mn_f32, self.hidden2.ptr, e, self.rms_eps);
             self.be.sync();
@@ -2169,17 +2410,18 @@ pub const Ds4Model = struct {
 
         // Run MTP layers 0, 1, 2 with HC mixing (hidden2 carries the state)
         for (0..3) |layer| {
-            self.mtpHcPre(mtp, layer, e, "attn");
-            self.mtpAttentionLayer(mtp, layer, e, kd);
+            try self.mtpHcPre(mtp, layer, e, "attn");
+            try self.mtpAttentionLayer(mtp, layer, e, kd);
             self.mtpHcPost(e);
-            self.mtpHcPre(mtp, layer, e, "ffn");
-            self.mtpFfnLayer(mtp, layer, e);
+            try self.mtpHcPre(mtp, layer, e, "ffn");
+            try self.mtpFfnLayer(mtp, layer, e);
             self.mtpHcPost(e);
         }
 
-        // Output head: mtp.2.norm → shared lm_head → argmax
+        // Output head: mtp.2.norm → shared lm_head → argmax.
+        // Without mtp.2.norm the target's output_norm applies.
         if (mtp.get("mtp.2.norm.weight")) |on_t| {
-            var on_f32: [4096]f32 = undefined;
+            var on_f32: [mtp_max_embd]f32 = undefined;
             self.dequantBf16(&on_f32, on_t.data_ptr, e);
             self.computeBackend().rmsNorm(self.hidden2.ptr, &on_f32, self.mtp_hidden_buf.ptr, e, self.rms_eps);
         } else {
@@ -2205,31 +2447,36 @@ pub const Ds4Model = struct {
         }
     }
 
+    /// The MTP path's stack buffers are sized for DeepSeek V4 Flash dims.
+    fn checkMtpDims(self: *const Ds4Model) error{InvalidFormat}!void {
+        if (self.n_embd > mtp_max_embd or self.kv_lora_rank > mtp_max_kv_lora_rank or self.q_lora_rank > mtp_max_q_lora_rank)
+            return error.InvalidFormat;
+    }
+
+    /// `mtp.{layer}.{suffix}`, or null when absent.
+    fn mtpLayerTensor(mtp: *const MtpWeights, layer: usize, comptime suffix: []const u8) ?MtpTensor {
+        var buf: [name_buf_size]u8 = undefined;
+        return mtp.get(std.mem.print(&buf, "mtp.{d}." ++ suffix, .{layer}) catch return null);
+    }
+
     /// MTP attention layer: attn_norm → Q projection → KV cache → per-head attention → wo_a/wo_b.
-    fn mtpAttentionLayer(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize, kd: usize) void {
+    fn mtpAttentionLayer(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize, kd: usize) error{MissingTensor}!void {
         const gemv_mxfp8_fn = gemvMXFP8;
-        var buf: [64]u8 = undefined;
 
         // attn_norm
-        const atn_name = std.mem.print(&buf, "mtp.{d}.attn_norm.weight", .{layer}) catch return;
-        if (mtp.get(atn_name)) |atn_t| {
-            var atn_f32: [4096]f32 = undefined;
-            self.dequantBf16(&atn_f32, atn_t.data_ptr, e);
-            self.computeBackend().rmsNorm(self.hidden2.ptr, &atn_f32, self.expert_scratch.ptr, e, self.rms_eps);
-            self.be.sync();
-        } else return;
+        const atn_t = mtpLayerTensor(mtp, layer, "attn_norm.weight") orelse return error.MissingTensor;
+        var atn_f32: [mtp_max_embd]f32 = undefined;
+        self.dequantBf16(&atn_f32, atn_t.data_ptr, e);
+        self.computeBackend().rmsNorm(self.hidden2.ptr, &atn_f32, self.expert_scratch.ptr, e, self.rms_eps);
+        self.be.sync();
 
         // KV projection
-        var b1: [64]u8 = undefined;
-        var b2: [64]u8 = undefined;
-        const kv_w = mtp.get(std.mem.print(&b1, "mtp.{d}.attn.wkv.weight", .{layer}) catch return);
-        const kv_s = mtp.get(std.mem.print(&b2, "mtp.{d}.attn.wkv.scale", .{layer}) catch return);
-        if (kv_w == null or kv_s == null) return;
-        gemv_mxfp8_fn(self.expert_scratch.ptr, kv_w.?.data_ptr, kv_s.?.data_ptr, self.kv_proj.ptr, kd, e, @intCast(kv_s.?.shape[1]));
-        // kv_norm
-        var b3: [64]u8 = undefined;
-        if (mtp.get(std.mem.print(&b3, "mtp.{d}.attn.kv_norm.weight", .{layer}) catch return)) |kvn_t| {
-            var kvn_f32: [512]f32 = undefined;
+        const kv_w = mtpLayerTensor(mtp, layer, "attn.wkv.weight") orelse return error.MissingTensor;
+        const kv_s = mtpLayerTensor(mtp, layer, "attn.wkv.scale") orelse return error.MissingTensor;
+        gemv_mxfp8_fn(self.expert_scratch.ptr, kv_w.data_ptr, kv_s.data_ptr, self.kv_proj.ptr, kd, e, @intCast(kv_s.shape[1]));
+        // kv_norm. Optional: kv_proj stays unnormalized without it.
+        if (mtpLayerTensor(mtp, layer, "attn.kv_norm.weight")) |kvn_t| {
+            var kvn_f32: [mtp_max_kv_lora_rank]f32 = undefined;
             self.dequantBf16(&kvn_f32, kvn_t.data_ptr, kd);
             self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
             self.be.sync();
@@ -2241,8 +2488,8 @@ pub const Ds4Model = struct {
         const mtp_pos = self.mtp_kv_len;
         const nope: usize = kd - rd; // 448
         {
-            var rope_cos: [32]f32 = undefined;
-            var rope_sin: [32]f32 = undefined;
+            var rope_cos: [max_rope_pairs]f32 = undefined;
+            var rope_sin: [max_rope_pairs]f32 = undefined;
             for (0..nd) |ri| {
                 const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
                 rope_cos[ri] = @cos(theta);
@@ -2259,32 +2506,26 @@ pub const Ds4Model = struct {
         }
 
         // Q projection: wq_a → q_norm → wq_b
-        var b4: [64]u8 = undefined;
-        var b5: [64]u8 = undefined;
-        const qa_w = mtp.get(std.mem.print(&b4, "mtp.{d}.attn.wq_a.weight", .{layer}) catch return);
-        const qa_s = mtp.get(std.mem.print(&b5, "mtp.{d}.attn.wq_a.scale", .{layer}) catch return);
-        if (qa_w == null or qa_s == null) return;
+        const qa_w = mtpLayerTensor(mtp, layer, "attn.wq_a.weight") orelse return error.MissingTensor;
+        const qa_s = mtpLayerTensor(mtp, layer, "attn.wq_a.scale") orelse return error.MissingTensor;
         const ql: usize = self.q_lora_rank;
-        gemv_mxfp8_fn(self.expert_scratch.ptr, qa_w.?.data_ptr, qa_s.?.data_ptr, self.q_compressed.ptr, ql, e, @intCast(qa_s.?.shape[1]));
-        var b6: [64]u8 = undefined;
-        if (mtp.get(std.mem.print(&b6, "mtp.{d}.attn.q_norm.weight", .{layer}) catch return)) |qn_t| {
-            var qn_f32: [1024]f32 = undefined;
+        gemv_mxfp8_fn(self.expert_scratch.ptr, qa_w.data_ptr, qa_s.data_ptr, self.q_compressed.ptr, ql, e, @intCast(qa_s.shape[1]));
+        // Optional: q_compressed stays unnormalized without it.
+        if (mtpLayerTensor(mtp, layer, "attn.q_norm.weight")) |qn_t| {
+            var qn_f32: [mtp_max_q_lora_rank]f32 = undefined;
             self.dequantBf16(&qn_f32, qn_t.data_ptr, ql);
             self.computeBackend().rmsNorm(self.q_compressed.ptr, &qn_f32, self.q_compressed.ptr, ql, self.rms_eps);
             self.be.sync();
         }
-        var b7: [64]u8 = undefined;
-        var b8: [64]u8 = undefined;
-        const qb_w = mtp.get(std.mem.print(&b7, "mtp.{d}.attn.wq_b.weight", .{layer}) catch return);
-        const qb_s = mtp.get(std.mem.print(&b8, "mtp.{d}.attn.wq_b.scale", .{layer}) catch return);
-        if (qb_w == null or qb_s == null) return;
+        const qb_w = mtpLayerTensor(mtp, layer, "attn.wq_b.weight") orelse return error.MissingTensor;
+        const qb_s = mtpLayerTensor(mtp, layer, "attn.wq_b.scale") orelse return error.MissingTensor;
         const nh = self.n_head;
-        gemv_mxfp8_fn(self.q_compressed.ptr, qb_w.?.data_ptr, qb_s.?.data_ptr, self.q_full.ptr, nh * kd, ql, @intCast(qb_s.?.shape[1]));
+        gemv_mxfp8_fn(self.q_compressed.ptr, qb_w.data_ptr, qb_s.data_ptr, self.q_full.ptr, nh * kd, ql, @intCast(qb_s.shape[1]));
 
         // Per-head Q RMS norm + RoPE
         {
-            var rope_cos: [32]f32 = undefined;
-            var rope_sin: [32]f32 = undefined;
+            var rope_cos: [max_rope_pairs]f32 = undefined;
+            var rope_sin: [max_rope_pairs]f32 = undefined;
             for (0..nd) |ri| {
                 const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
                 rope_cos[ri] = @cos(theta);
@@ -2321,11 +2562,11 @@ pub const Ds4Model = struct {
                 self.scores_buf[t] = @exp(self.scores_buf[t] - max_score);
                 sum_exp += self.scores_buf[t];
             }
-            const inv_sum: f32 = 1.0 / (sum_exp + 1e-10);
+            const inv_sum: f32 = 1.0 / (sum_exp + mtp_softmax_eps);
             @memset(ao_h, 0.0);
             for (0..self.mtp_kv_len) |t| {
                 const w = self.scores_buf[t] * inv_sum;
-                if (w < 1e-7) continue;
+                if (w < mtp_sparse_v_threshold) continue;
                 const kv_t = self.mtp_kv_cache[t * kd ..][0..kd];
                 const wv: V8 = @splat(w);
                 var vi: usize = 0;
@@ -2339,8 +2580,8 @@ pub const Ds4Model = struct {
 
         // Inverse RoPE on attention output
         {
-            var rope_cos: [32]f32 = undefined;
-            var rope_sin: [32]f32 = undefined;
+            var rope_cos: [max_rope_pairs]f32 = undefined;
+            var rope_sin: [max_rope_pairs]f32 = undefined;
             for (0..nd) |ri| {
                 const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
                 rope_cos[ri] = @cos(theta);
@@ -2352,22 +2593,17 @@ pub const Ds4Model = struct {
         }
 
         // wo_a → wo_b → residual add
-        var b9: [64]u8 = undefined;
-        var b10: [64]u8 = undefined;
-        var b11: [64]u8 = undefined;
-        var b12: [64]u8 = undefined;
-        const woa_w = mtp.get(std.mem.print(&b9, "mtp.{d}.attn.wo_a.weight", .{layer}) catch return);
-        const woa_s = mtp.get(std.mem.print(&b10, "mtp.{d}.attn.wo_a.scale", .{layer}) catch return);
-        const wob_w = mtp.get(std.mem.print(&b11, "mtp.{d}.attn.wo_b.weight", .{layer}) catch return);
-        const wob_s = mtp.get(std.mem.print(&b12, "mtp.{d}.attn.wo_b.scale", .{layer}) catch return);
-        if (woa_w == null or woa_s == null or wob_w == null or wob_s == null) return;
+        const woa_w = mtpLayerTensor(mtp, layer, "attn.wo_a.weight") orelse return error.MissingTensor;
+        const woa_s = mtpLayerTensor(mtp, layer, "attn.wo_a.scale") orelse return error.MissingTensor;
+        const wob_w = mtpLayerTensor(mtp, layer, "attn.wo_b.weight") orelse return error.MissingTensor;
+        const wob_s = mtpLayerTensor(mtp, layer, "attn.wo_b.scale") orelse return error.MissingTensor;
         const og: usize = self.o_groups; // 8
         const olr: usize = self.o_lora_rank; // 1024
         const group_in: usize = nh * kd / og; // 64*512/8 = 4096
         // wo_a is [8192, 4096] = 8 groups × [1024, 4096]. Per-group GEMV:
         // Each group reads 4096 elements from attn_out and outputs 1024.
-        const woa_row_bytes: usize = @intCast(woa_w.?.shape[1]); // 4096 (FP8 = 1 byte/elem)
-        const woa_scale_row: usize = @intCast(woa_s.?.shape[1]); // scale cols per row
+        const woa_row_bytes: usize = @intCast(woa_w.shape[1]); // 4096 (FP8 = 1 byte/elem)
+        const woa_scale_row: usize = @intCast(woa_s.shape[1]); // scale cols per row
         for (0..og) |g| {
             const x_off = g * group_in;
             const y_off = g * olr;
@@ -2375,8 +2611,8 @@ pub const Ds4Model = struct {
             const s_off = g * olr / 128 * woa_scale_row; // scale rows = olr/128 per group
             gemv_mxfp8_fn(
                 self.attn_out.ptr + x_off,
-                woa_w.?.data_ptr + w_off,
-                woa_s.?.data_ptr + s_off,
+                woa_w.data_ptr + w_off,
+                woa_s.data_ptr + s_off,
                 self.lora_out.ptr + y_off,
                 olr,
                 group_in,
@@ -2384,43 +2620,34 @@ pub const Ds4Model = struct {
             );
         }
         // wo_b: [4096, 8192] is NOT grouped, full GEMV
-        gemv_mxfp8_fn(self.lora_out.ptr, wob_w.?.data_ptr, wob_s.?.data_ptr, self.expert_scratch.ptr, e, og * olr, @intCast(wob_s.?.shape[1]));
+        gemv_mxfp8_fn(self.lora_out.ptr, wob_w.data_ptr, wob_s.data_ptr, self.expert_scratch.ptr, e, og * olr, @intCast(wob_s.shape[1]));
         for (0..e) |i| self.hidden2[i] += self.expert_scratch[i];
     }
 
     /// MTP FFN layer: ffn_norm → shared expert (gate + up → silu → down) → residual add.
-    fn mtpFfnLayer(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize) void {
+    fn mtpFfnLayer(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize) error{ MissingTensor, InvalidFormat }!void {
         const gemv_mxfp8_fn = gemvMXFP8;
-        var buf: [64]u8 = undefined;
 
         // ffn_norm
-        const fn_name = std.mem.print(&buf, "mtp.{d}.ffn_norm.weight", .{layer}) catch return;
-        if (mtp.get(fn_name)) |fn_t| {
-            var fn_f32: [4096]f32 = undefined;
-            self.dequantBf16(&fn_f32, fn_t.data_ptr, e);
-            self.computeBackend().rmsNorm(self.hidden2.ptr, &fn_f32, self.mtp_hidden_buf.ptr, e, self.rms_eps);
-            self.be.sync();
-        } else return;
+        const fn_t = mtpLayerTensor(mtp, layer, "ffn_norm.weight") orelse return error.MissingTensor;
+        var fn_f32: [mtp_max_embd]f32 = undefined;
+        self.dequantBf16(&fn_f32, fn_t.data_ptr, e);
+        self.computeBackend().rmsNorm(self.hidden2.ptr, &fn_f32, self.mtp_hidden_buf.ptr, e, self.rms_eps);
+        self.be.sync();
 
         // Shared expert: gate + up → silu_mul → down
-        var b1: [64]u8 = undefined;
-        var b2: [64]u8 = undefined;
-        var b3: [64]u8 = undefined;
-        var b4: [64]u8 = undefined;
-        var b5: [64]u8 = undefined;
-        var b6: [64]u8 = undefined;
-        const gw = mtp.get(std.mem.print(&b1, "mtp.{d}.ffn.shared_experts.w1.weight", .{layer}) catch return);
-        const gs = mtp.get(std.mem.print(&b2, "mtp.{d}.ffn.shared_experts.w1.scale", .{layer}) catch return);
-        const uw = mtp.get(std.mem.print(&b3, "mtp.{d}.ffn.shared_experts.w3.weight", .{layer}) catch return);
-        const us = mtp.get(std.mem.print(&b4, "mtp.{d}.ffn.shared_experts.w3.scale", .{layer}) catch return);
-        const dw = mtp.get(std.mem.print(&b5, "mtp.{d}.ffn.shared_experts.w2.weight", .{layer}) catch return);
-        const ds2 = mtp.get(std.mem.print(&b6, "mtp.{d}.ffn.shared_experts.w2.scale", .{layer}) catch return);
-        if (gw == null or gs == null or uw == null or us == null or dw == null or ds2 == null) return;
-        const ff: usize = @intCast(gw.?.shape[0]); // 2048
-        gemv_mxfp8_fn(self.mtp_hidden_buf.ptr, gw.?.data_ptr, gs.?.data_ptr, self.ff_gate_scratch.ptr, ff, e, @intCast(gs.?.shape[1]));
-        gemv_mxfp8_fn(self.mtp_hidden_buf.ptr, uw.?.data_ptr, us.?.data_ptr, self.ff_up_scratch.ptr, ff, e, @intCast(us.?.shape[1]));
+        const gw = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w1.weight") orelse return error.MissingTensor;
+        const gs = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w1.scale") orelse return error.MissingTensor;
+        const uw = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w3.weight") orelse return error.MissingTensor;
+        const us = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w3.scale") orelse return error.MissingTensor;
+        const dw = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w2.weight") orelse return error.MissingTensor;
+        const ds2 = mtpLayerTensor(mtp, layer, "ffn.shared_experts.w2.scale") orelse return error.MissingTensor;
+        const ff: usize = @intCast(gw.shape[0]); // 2048
+        if (ff > self.ff_gate_scratch.len) return error.InvalidFormat;
+        gemv_mxfp8_fn(self.mtp_hidden_buf.ptr, gw.data_ptr, gs.data_ptr, self.ff_gate_scratch.ptr, ff, e, @intCast(gs.shape[1]));
+        gemv_mxfp8_fn(self.mtp_hidden_buf.ptr, uw.data_ptr, us.data_ptr, self.ff_up_scratch.ptr, ff, e, @intCast(us.shape[1]));
         self.computeBackend().clampedSiluMul(self.ff_gate_scratch.ptr, self.ff_up_scratch.ptr, self.ff_gate_scratch.ptr, ff);
-        gemv_mxfp8_fn(self.ff_gate_scratch.ptr, dw.?.data_ptr, ds2.?.data_ptr, self.expert_scratch.ptr, e, ff, @intCast(ds2.?.shape[1]));
+        gemv_mxfp8_fn(self.ff_gate_scratch.ptr, dw.data_ptr, ds2.data_ptr, self.expert_scratch.ptr, e, ff, @intCast(ds2.shape[1]));
         for (0..e) |i| self.hidden2[i] += self.expert_scratch[i];
     }
 
@@ -2447,10 +2674,10 @@ pub const Ds4Model = struct {
     /// 4. **Grouped output LoRA:** 8-group × 1024-rank attention output projection
     ///    is non-standard and would need its own batched path.
     ///
-    /// The pf_* buffers are allocated for forward compatibility, a future
-    /// implementation can batch the MLA attention within each layer (as GLM-4 does)
-    /// while keeping HC, MoE, and compressor passes per-token.
-    pub fn prefill(self: *Ds4Model, token_ids: []const u32) !u32 {
+    /// A future implementation can batch the MLA attention within each layer
+    /// (as GLM-4 does) in the forwardTree pf_* buffers, while keeping HC, MoE,
+    /// and compressor passes per-token.
+    pub fn prefill(self: *Ds4Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         var last: u32 = 0;
         for (token_ids) |tid| last = try self.forward(tid);
         return last;
@@ -2709,11 +2936,9 @@ pub const Ds4Model = struct {
             self.computeBackend().gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
             return;
         }
-        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse return;
+        // Every caller passes a weight requireMlxCompanions checked at init.
         var sbuf: [name_buf_size]u8 = undefined;
-        const prefix = exp_t.name[0..wi];
-        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return;
-        const st = self.fmt.getTensor(s_name) orelse return;
+        const st = self.fmt.getTensor(mlxCompanionName(&sbuf, exp_t.name, "scales").?).?;
         if (st.dtype == .unknown or st.dtype == .nvfp4) {
             const s_is_tbl = (st.n_dims == 2 and st.dims[1] == 1);
             const s_stride = if (st.n_dims >= 3)
@@ -2756,8 +2981,7 @@ pub const Ds4Model = struct {
             }
         } else {
             var bbuf: [name_buf_size]u8 = undefined;
-            const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return;
-            const bt = self.fmt.getTensor(b_name) orelse return;
+            const bt = self.fmt.getTensor(mlxCompanionName(&bbuf, exp_t.name, "biases").?).?;
             const s_stride = if (st.n_dims >= 3)
                 @as(usize, @intCast(st.dims[1])) * @as(usize, @intCast(st.dims[2])) * 2
             else
@@ -2811,16 +3035,10 @@ pub const Ds4Model = struct {
         return &.{};
     }
     /// Weighted sum of MTP HC streams into `hidden2` using `hc_{stem}_*` weights.
-    fn mtpHcPre(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize, comptime stem: []const u8) void {
-        var b1: [64]u8 = undefined;
-        var b2: [64]u8 = undefined;
-        var b3: [64]u8 = undefined;
-        const fn_name = std.mem.print(&b1, "mtp.{d}.hc_" ++ stem ++ "_fn", .{layer}) catch return;
-        const base_name = std.mem.print(&b2, "mtp.{d}.hc_" ++ stem ++ "_base", .{layer}) catch return;
-        const scale_name = std.mem.print(&b3, "mtp.{d}.hc_" ++ stem ++ "_scale", .{layer}) catch return;
-        const fn_t = mtp.get(fn_name) orelse return;
-        const base_t = mtp.get(base_name) orelse return;
-        const scale_t = mtp.get(scale_name) orelse return;
+    fn mtpHcPre(self: *Ds4Model, mtp: *const MtpWeights, layer: usize, e: usize, comptime stem: []const u8) error{MissingTensor}!void {
+        const fn_t = mtpLayerTensor(mtp, layer, "hc_" ++ stem ++ "_fn") orelse return error.MissingTensor;
+        const base_t = mtpLayerTensor(mtp, layer, "hc_" ++ stem ++ "_base") orelse return error.MissingTensor;
+        const scale_t = mtpLayerTensor(mtp, layer, "hc_" ++ stem ++ "_scale") orelse return error.MissingTensor;
 
         const flat_size = n_hc * e;
         const V8 = @Vector(8, f32);
@@ -2895,10 +3113,6 @@ pub const Ds4Model = struct {
         @memcpy(self.mtp_hc_state, self.new_hc[0 .. n_hc * e]);
     }
 
-    /// Batched forward for speculative verification.
-    /// Processes n_nodes tokens through all layers simultaneously.
-    /// Uses GEMM (matrix-matrix) instead of GEMV for weight projections.
-    /// Simplified: shared expert only, no HC mixing, no compressors.
     /// Maximum f32 temp buffer for dequant+SGEMM path (32MB = 8M floats).
     const max_dequant_f32_elems: usize = 8 * 1024 * 1024;
 
@@ -3068,7 +3282,7 @@ pub const Ds4Model = struct {
         @memset(ao_h, 0.0);
         for (0..n_score) |pi| {
             const w = scores[pi] * inv;
-            if (w < 1e-6) continue;
+            if (w < sparse_v_threshold) continue;
             kv_quant.kvMulAccum(ao_h.ptr, w, kv_k_layer + (start_p + pi) * kv_elem_bytes, kd, self.kv_type);
         }
     }
@@ -3095,13 +3309,11 @@ pub const Ds4Model = struct {
                 const sr = ctx.sc + row * ctx.gpr;
                 const br = ctx.bi + row * ctx.gpr;
 
-                // Per-token accumulators
-                var q_dots: [128]f32 = undefined;
-                var x_sums: [128]f32 = undefined;
-                for (0..ctx.n_tok) |t_idx| {
-                    q_dots[t_idx] = 0;
-                    x_sums[t_idx] = 0;
-                }
+                std.debug.assert(ctx.n_tok <= max_batched_q4_tokens);
+                var q_dots: [max_batched_q4_tokens]f32 = undefined;
+                var x_sums: [max_batched_q4_tokens]f32 = undefined;
+                @memset(q_dots[0..ctx.n_tok], 0);
+                @memset(x_sums[0..ctx.n_tok], 0);
 
                 const V = 8; // nibbles_per_u32
                 for (0..ctx.gpr) |g| {
@@ -3144,16 +3356,26 @@ pub const Ds4Model = struct {
         }
     };
 
+    /// Batched forward for speculative verification: runs `n_nodes` tokens
+    /// through every layer at once with GEMM in place of GEMV. Simplified:
+    /// shared expert only, no HC mixing, no compressors. Uses the `pf_*`
+    /// buffers allocated at init; leaves normed hidden states in `pf_hidden2`
+    /// for `treeLogits`. Errors: `BufferTooLarge` when `n_nodes` exceeds
+    /// `chunk_size`, `KVCacheFull` when the nodes do not fit in the context,
+    /// `Cancelled`, `MissingTensor`.
     pub fn forwardTree(
         self: *Ds4Model,
         token_ids: []const u32,
         position_ids: []const u32,
         _: [*]const [8]u64, // ancestor_masks (unused, we use standard causal attention)
         n_nodes: u32,
-    ) !void {
+    ) model_mod.ForwardError!void {
         if (n_nodes == 0) return;
-        self.cpu.pool = self.pool;
         const n: usize = n_nodes;
+        if (n > self.chunk_size) return error.BufferTooLarge;
+        if (self.kv_seq_len + n > self.max_seq_len) return error.KVCacheFull;
+        std.debug.assert(token_ids.len >= n and position_ids.len >= n);
+        self.cpu.pool = self.pool;
         const e = self.n_embd;
         const kd: usize = self.kv_lora_rank;
         const ql: usize = self.q_lora_rank;
@@ -3162,19 +3384,6 @@ pub const Ds4Model = struct {
         const rd: usize = self.rope_dim;
         const nope: usize = kd - rd;
         const nd = rd / 2;
-
-        // Lazy-allocate prefill buffers
-        if (self.pf_hidden.len == 0) {
-            const pa = std.heap.page_allocator;
-            const cs = self.chunk_size;
-            self.pf_hidden = try pa.alloc(f32, cs * e);
-            self.pf_hidden2 = try pa.alloc(f32, cs * e);
-            self.pf_q_a = try pa.alloc(f32, cs * ql);
-            self.pf_q = try pa.alloc(f32, cs * nh * kd);
-            self.pf_kv_proj = try pa.alloc(f32, cs * kd);
-            self.pf_attn_out = try pa.alloc(f32, cs * nh * kd);
-            self.pf_positions = try pa.alloc(u32, cs);
-        }
 
         // Embedding: lookup each token
         const emb_t = try self.getTensorReq("token_embd.weight");
@@ -3208,8 +3417,8 @@ pub const Ds4Model = struct {
                 self.be.sync();
                 const freqs2 = if (self.compress_ratios[li] != 0) &self.compress_rope_freqs else &self.rope_freqs;
                 for (0..n) |t| {
-                    var rc: [32]f32 = undefined;
-                    var rs: [32]f32 = undefined;
+                    var rc: [max_rope_pairs]f32 = undefined;
+                    var rs: [max_rope_pairs]f32 = undefined;
                     for (0..nd) |i| {
                         const theta = @as(f32, @floatFromInt(position_ids[t])) * freqs2[i];
                         rc[i] = @cos(theta);
@@ -3233,7 +3442,7 @@ pub const Ds4Model = struct {
             const q_b = try self.layerTensorReq(li, "attn_q_b.weight");
             // Batched Q_b: use weight-stationary mlxGemmQ4 with thread pool
             // to read the [32768×1024] weight matrix ONCE for all N tokens.
-            if (n > 1 and q_b.dtype == .mlx_q) blk: {
+            if (n > 1 and n <= max_batched_q4_tokens and q_b.dtype == .mlx_q) blk: {
                 const comp = model_mod.findMlxCompanion(self.fmt, q_b, ql) orelse break :blk;
                 if (comp.bits != 4) break :blk;
                 @memset(self.pf_q[0 .. n * nh * kd], 0);
@@ -3267,8 +3476,8 @@ pub const Ds4Model = struct {
             const freqs = if (self.compress_ratios[li] != 0) &self.compress_rope_freqs else &self.rope_freqs;
             for (0..n) |t| {
                 const pos = position_ids[t];
-                var rope_cos: [32]f32 = undefined;
-                var rope_sin: [32]f32 = undefined;
+                var rope_cos: [max_rope_pairs]f32 = undefined;
+                var rope_sin: [max_rope_pairs]f32 = undefined;
                 for (0..nd) |i| {
                     const theta = @as(f32, @floatFromInt(pos)) * freqs[i];
                     rope_cos[i] = @cos(theta);
@@ -3301,8 +3510,8 @@ pub const Ds4Model = struct {
                 }
                 // Inverse RoPE
                 const pos_u = self.kv_seq_len + t;
-                var rope_cos2: [32]f32 = undefined;
-                var rope_sin2: [32]f32 = undefined;
+                var rope_cos2: [max_rope_pairs]f32 = undefined;
+                var rope_sin2: [max_rope_pairs]f32 = undefined;
                 for (0..nd) |i| {
                     const theta = @as(f32, @floatFromInt(pos_u)) * freqs[i];
                     rope_cos2[i] = @cos(theta);
@@ -3347,14 +3556,15 @@ pub const Ds4Model = struct {
             const fnw = try self.layerTensorReq(li, "ffn_norm.weight");
             self.computeBackend().rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(fnw, e), self.pf_hidden2.ptr, n, e, self.rms_eps);
 
-            if (self.layerTensor(li, "ffn_gate_shexp.weight")) |gt| {
-                const ut = self.layerTensor(li, "ffn_up_shexp.weight") orelse continue;
-                const dt = self.layerTensor(li, "ffn_down_shexp.weight") orelse continue;
+            if (self.n_expert_shared > 0) {
+                const gt = try self.layerTensorReq(li, "ffn_gate_shexp.weight");
+                const ut = try self.layerTensorReq(li, "ffn_up_shexp.weight");
+                const dt = try self.layerTensorReq(li, "ffn_down_shexp.weight");
                 // Batched FFN: gate+up GEMM for all tokens at once, then per-token silu+down.
                 // gate GEMM: [n, e] × [e, ff] → pf_q_a[0..n*ff] (reuse prefill buffer)
                 // up GEMM: [n, e] × [e, ff] → pf_kv_proj[0..n*ff] (reuse prefill buffer)
                 // This reads gate/up weights ONCE instead of N times.
-                if (n > 1 and n <= 128 and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
+                if (n > 1 and n <= max_batched_q4_tokens and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
                     // Weight-stationary batched MLX-Q4 GEMM: read weights ONCE for all N tokens.
                     // Requires companion scale/bias tensors (MLX affine format).
                     const g_comp = model_mod.findMlxCompanion(self.fmt, gt, e);
@@ -3437,7 +3647,7 @@ pub const Ds4Model = struct {
     /// Return argmax token for tree node i (after forwardTree).
     pub fn treeLogits(self: *Ds4Model, node_i: u32) u32 {
         const e = self.n_embd;
-        const lm = self.fmt.getTensor("output.weight") orelse return 0;
+        const lm = self.fmt.getTensor("output.weight") orelse unreachable; // required at init (validateTensors)
         self.doGemv(self.pf_hidden2.ptr + @as(usize, node_i) * e, lm, self.logits_buf.ptr, self.vocab_size, e);
         self.be.sync();
         return math_ops.argmax(self.logits_buf);
@@ -3455,49 +3665,28 @@ pub const Ds4Model = struct {
         return result;
     }
 
-    /// Get tensor data with heap override (Metal-safe).
-    /// On first access: copies mmap data to heap. Returns heap pointer.
-    /// On subsequent access: returns cached heap pointer.
-    /// Expert weights use preadExpert instead (separate pool).
+    /// Data pointer for `t`: the heap copy `copyWeightsToHeap` made at init
+    /// (Metal-safe), or the mmap pointer for tensors it did not copy. Lookup
+    /// only, so the decode path never allocates or copies. Expert weights use
+    /// preadExpert instead (separate pool).
     fn heapTensorData(self: *Ds4Model, t: format_mod.TensorInfo) [*]const u8 {
         if (!self.tensor_overrides_inited) return t.data_ptr;
-
-        // Check override table
-        if (self.tensor_overrides.get(t.name)) |heap_copy| {
-            return heap_copy.ptr;
-        }
-
-        // First access: copy to heap
-        const size = t.dataByteLen();
-        if (size == 0 or size > 256 * 1024 * 1024) return t.data_ptr; // skip huge/empty
-
-        const heap = self.allocator.alloc(u8, size) catch return t.data_ptr;
-        // Pre-fault: touch every page from CPU before memcpy.
-        // Ensures page faults are resolved before Metal accesses the copy.
-        const src = @as([*]const u8, t.data_ptr);
-        {
-            const page_size: usize = 16384;
-            var off: usize = 0;
-            while (off < size) : (off += page_size) {
-                const p: *const volatile u8 = @ptrCast(src + off);
-                _ = p.*;
-            }
-        }
-        @memcpy(heap, src[0..size]);
-
-        self.tensor_overrides.put(t.name, heap) catch {
-            self.allocator.free(heap);
-            return t.data_ptr;
-        };
-
-        return heap.ptr;
+        if (self.tensor_overrides.get(t.name)) |heap_copy| return heap_copy.ptr;
+        return t.data_ptr;
     }
 
     /// Read expert weight data via pread into a pool buffer slot (GGUF only).
+    /// The per-token pread is a deliberate exception to the no-syscall decode
+    /// rule: on SSD-streamed models it beats faulting the mmap. It loses no
+    /// data on failure: a short or failed read, or an expert larger than a
+    /// slot, returns the mmap pointer to the same bytes.
     fn preadExpert(self: *Ds4Model, data_ptr: [*]const u8, size: usize, slot: u32) [*]const u8 {
         if (self.gguf_fd < 0 or self.expert_pool.len == 0 or self.gguf_mmap_base == null)
             return data_ptr;
         if (slot >= self.expert_pool_slots) return data_ptr;
+        // A truncated copy would hand the GEMV a pool pointer whose tail is
+        // another expert's stale bytes.
+        if (size > self.expert_pool_slot_size) return data_ptr;
 
         // Compute file offset from mmap pointer
         const mmap_base = self.gguf_mmap_base.?;
@@ -3505,20 +3694,19 @@ pub const Ds4Model = struct {
         const pool_ptr = self.expert_pool.ptr + @as(usize, slot) * self.expert_pool_slot_size;
 
         // pread: read directly from file into heap buffer
-        const actual_size = @min(size, self.expert_pool_slot_size);
         var total_read: usize = 0;
-        while (total_read < actual_size) {
+        while (total_read < size) {
             const n = std.posix.system.pread(
                 self.gguf_fd,
                 pool_ptr + total_read,
-                actual_size - total_read,
+                size - total_read,
                 @intCast(offset + total_read),
             );
             if (n <= 0) break;
             total_read += @intCast(n);
         }
 
-        if (total_read == actual_size) return pool_ptr;
+        if (total_read == size) return pool_ptr;
         return data_ptr; // fallback to mmap if pread failed
     }
 
@@ -3534,7 +3722,7 @@ pub const Ds4Model = struct {
             inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                 if (self.layerTensor(li, tensor_name)) |t| {
                     const stride = ds4ExpertStride(t, self.n_experts);
-                    ec.prefetchTopResidents(@intCast(li), t.data_ptr, stride, 6);
+                    ec.prefetchTopResidents(@intCast(li), t.data_ptr, stride, lookahead_prefetch_experts);
                 }
             }
         }
@@ -3555,7 +3743,7 @@ pub const Ds4Model = struct {
                             const stride = ds4ExpertStride(t, ctx.model.n_experts);
                             // Touch first byte of each of the top-6 MRU experts
                             if (ctx.model.expert_cache) |ec2| {
-                                var top_ids: [6]u32 = undefined;
+                                var top_ids: [lookahead_prefetch_experts]u32 = undefined;
                                 const n_top = ec2.getTopResidents(@intCast(li), &top_ids);
                                 for (0..n_top) |i| {
                                     if (!isLocalExpert(top_ids[i], ctx.model.tp_rank, ctx.model.epDegree())) continue;
@@ -3858,6 +4046,9 @@ fn cpuGemvQ8_0(w_ptr: [*]const u8, x: []const f32, y: []f32, n_in: usize) void {
 
 /// Hint the OS to start paging in a memory range from the mmap'd model file.
 /// Non-blocking, the kernel reads pages in the background while we continue.
+/// Called per token on the decode path: a deliberate exception to the
+/// no-syscall rule for SSD-streamed experts. Advisory only, so a failed
+/// madvise loses nothing and is ignored.
 fn prefetchRange(ptr: [*]const u8, len: usize) void {
     const page_size: usize = std.heap.page_size_min;
     const addr = @intFromPtr(ptr);
@@ -4182,4 +4373,210 @@ test "pf_attn_head softmaxes the scores of its window past the first window" {
     m.kv_type = .f32;
     m.pf_attn_head(0, 0, pos, @ptrCast(&keys), kd, 1, 1.0, kv_quant.kvByteOffset(.f32, kd), scores.len);
     try std.testing.expectApproxEqAbs(@as(f32, 20.0), out[0], 0.01);
+}
+
+test "Ds4 expert budget never exceeds the routed experts per token" {
+    var m: Ds4Model = undefined;
+    m.n_expert_used = 2;
+    m.expert_budget = 0;
+    try std.testing.expectEqual(@as(usize, 2), m.activeExperts());
+    m.expert_budget = 1;
+    try std.testing.expectEqual(@as(usize, 1), m.activeExperts());
+    m.expert_budget = 4;
+    try std.testing.expectEqual(@as(usize, 2), m.activeExperts());
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A three-layer DS4 with tiny dims and the tensors init reads, on the CPU
+// backend. Every layer is hash-routed (default hash_layer_count 3), layer 2
+// is CSA (default compress ratio pattern), and the blk.2 indexer tensor
+// turns the Lightning Indexer on.
+
+const MockFormat = model_mod.MockFormat;
+
+/// Pinned: initialize in place.
+const TestDs4 = struct {
+    const n_layers: u32 = 3;
+    const embd: u32 = 64;
+    const kv_rank: u32 = 16;
+    const n_experts: u32 = 4;
+    const n_used: u32 = 2;
+    const ff: u32 = 16;
+    const vocab: u32 = 32;
+    const ctx: u32 = 512;
+    const max_overrides: usize = 2;
+    const csa_layer: usize = 2;
+
+    const default_meta = [_]MockFormat.MetaU32{
+        .{ .key = "deepseek4.block_count", .value = n_layers },
+        .{ .key = "deepseek4.embedding_length", .value = embd },
+        .{ .key = "deepseek4.attention.head_count", .value = 2 },
+        .{ .key = "deepseek4.attention.key_length", .value = kv_rank },
+        .{ .key = "deepseek4.rope.dimension_count", .value = 8 },
+        .{ .key = "deepseek4.expert_count", .value = n_experts },
+        .{ .key = "deepseek4.expert_used_count", .value = n_used },
+        .{ .key = "deepseek4.expert_shared_count", .value = 0 },
+        .{ .key = "deepseek4.expert_feed_forward_length", .value = ff },
+        .{ .key = "deepseek4.attention.q_lora_rank", .value = 8 },
+        .{ .key = "deepseek4.attention.output_group_count", .value = 2 },
+        .{ .key = "deepseek4.attention.output_lora_rank", .value = 8 },
+        .{ .key = "deepseek4.attention.index_head_dim", .value = 8 },
+        .{ .key = "deepseek4.attention.index_n_heads", .value = 2 },
+        .{ .key = "deepseek4.attention.index_topk", .value = 4 },
+    };
+
+    const layer_suffixes = [_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_tid2eid.weight" };
+    const layer_names: [n_layers * layer_suffixes.len][]const u8 = blk: {
+        var names: [n_layers * layer_suffixes.len][]const u8 = undefined;
+        for (0..n_layers) |li| {
+            for (layer_suffixes, 0..) |s, si| names[li * layer_suffixes.len + si] = std.fmt.comptimePrint("blk.{d}.{s}", .{ li, s });
+        }
+        break :blk names;
+    };
+    const n_global: usize = 6;
+    /// Index of layer 0's `ffn_gate_tid2eid` in `tensors`.
+    const first_tid2eid: usize = n_global + layer_suffixes.len - 1;
+
+    meta_buf: [max_overrides + default_meta.len]MockFormat.MetaU32,
+    weights: [n_experts * ff * embd]f32,
+    norm: [embd]u16,
+    tid2eid: [vocab * n_used]i32,
+    tensors: [n_global + layer_names.len]MockFormat.NamedTensor,
+    mock: MockFormat,
+    cpu_be: backend_mod.CpuBackend,
+
+    fn tensor(name: []const u8, n_dims: u32, dims: [4]u64, dtype: DType, data: [*]const u8) MockFormat.NamedTensor {
+        return .{ .name = name, .info = .{ .name = name, .n_dims = n_dims, .dims = dims, .dtype = dtype, .data_ptr = data } };
+    }
+
+    /// `overrides` replace default metadata: MockFormat returns the first key match.
+    fn setup(self: *TestDs4, overrides: []const MockFormat.MetaU32) void {
+        std.debug.assert(overrides.len <= max_overrides);
+        const n_meta = overrides.len + default_meta.len;
+        @memcpy(self.meta_buf[0..overrides.len], overrides);
+        @memcpy(self.meta_buf[overrides.len..n_meta], &default_meta);
+        @memset(&self.weights, 0);
+        @memset(&self.norm, 0x3f80); // bf16 1.0
+        for (&self.tid2eid, 0..) |*id, i| id.* = @intCast(i % n_experts);
+        const w: [*]const u8 = @ptrCast(&self.weights);
+        self.tensors[0] = tensor("token_embd.weight", 2, .{ embd, vocab, 0, 0 }, .f32, w);
+        self.tensors[1] = tensor("output.weight", 2, .{ embd, vocab, 0, 0 }, .f32, w);
+        self.tensors[2] = tensor("output_norm.weight", 1, .{ embd, 0, 0, 0 }, .bf16, @ptrCast(&self.norm));
+        self.tensors[3] = tensor("blk.2.attn_indexer_q_b.weight", 2, .{ 8, 16, 0, 0 }, .f32, w);
+        self.tensors[4] = tensor("blk.2.attn_compressor_kv.weight", 2, .{ embd, 2 * kv_rank, 0, 0 }, .f32, w);
+        self.tensors[5] = tensor("blk.2.attn_compressor_gate.weight", 2, .{ embd, 2 * kv_rank, 0, 0 }, .f32, w);
+        for (0..n_layers) |li| {
+            const b = li * layer_suffixes.len;
+            for (0..3) |k| self.tensors[n_global + b + k] = tensor(layer_names[b + k], 3, .{ n_experts, ff, embd, 0 }, .f32, w);
+            self.tensors[n_global + b + 3] = tensor(layer_names[b + 3], 2, .{ vocab, n_used, 0, 0 }, .f32, @ptrCast(&self.tid2eid));
+        }
+        self.cpu_be = .{};
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = self.meta_buf[0..n_meta] };
+    }
+
+    fn initModel(self: *TestDs4, allocator: Allocator) !Ds4Model {
+        return Ds4Model.init(allocator, self.mock.format(), .{ .cpu = &self.cpu_be }, ctx, .q8_0, .q8_0, null);
+    }
+};
+
+fn initDeinitDs4(allocator: Allocator, t: *TestDs4) !void {
+    var m = try t.initModel(allocator);
+    m.deinit();
+}
+
+test "Ds4 init frees everything when an allocation fails" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitDs4, .{t});
+}
+
+test "Ds4 init rejects hash routing that names no expert" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    for ([_]i32{ TestDs4.n_experts, -1 }) |bad| {
+        t.setup(&.{});
+        t.tid2eid[TestDs4.n_used + 1] = bad;
+        try std.testing.expectError(error.InvalidModelConfig, t.initModel(std.testing.allocator));
+    }
+    // Fewer expert slots per token than the router picks.
+    t.setup(&.{});
+    t.tensors[TestDs4.first_tid2eid].info.dims[1] = TestDs4.n_used - 1;
+    try std.testing.expectError(error.InvalidModelConfig, t.initModel(std.testing.allocator));
+}
+
+test "Ds4 init rejects metadata its fixed-size tables cannot hold" {
+    const Meta = MockFormat.MetaU32;
+    const cases = [_][]const Meta{
+        &.{.{ .key = "deepseek4.block_count", .value = max_layers + 1 }},
+        &.{.{ .key = "deepseek4.expert_count", .value = max_experts + 1 }},
+        &.{.{ .key = "deepseek4.expert_used_count", .value = 0 }},
+        &.{.{ .key = "deepseek4.expert_used_count", .value = TestDs4.n_experts + 1 }},
+        &.{ .{ .key = "deepseek4.expert_count", .value = max_experts }, .{ .key = "deepseek4.expert_used_count", .value = max_active_experts + 1 } },
+        &.{ .{ .key = "deepseek4.attention.key_length", .value = 4 * max_rope_pairs }, .{ .key = "deepseek4.rope.dimension_count", .value = 2 * max_rope_pairs + 2 } },
+        &.{.{ .key = "deepseek4.rope.dimension_count", .value = TestDs4.kv_rank + 2 }},
+        &.{.{ .key = "deepseek4.attention.key_length", .value = max_compressor_dim / 2 + 1 }},
+        &.{.{ .key = "deepseek4.attention.output_group_count", .value = 0 }},
+        &.{.{ .key = "deepseek4.attention.output_group_count", .value = 3 }},
+        // The CSA layer's compressor projects 2 * 16, not 2 * kv_lora_rank.
+        &.{.{ .key = "deepseek4.attention.key_length", .value = TestDs4.kv_rank + 4 }},
+    };
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    for (cases) |c| {
+        t.setup(c);
+        try std.testing.expectError(error.InvalidModelConfig, t.initModel(std.testing.allocator));
+    }
+}
+
+test "Ds4 init makes the allocations decode and forwardTree would make" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    var m = try t.initModel(std.testing.allocator);
+    defer m.deinit();
+    try std.testing.expect(m.tensor_overrides.contains("token_embd.weight"));
+    try std.testing.expect(m.tensor_overrides.contains("output.weight"));
+    try std.testing.expectEqual(m.chunk_size * TestDs4.embd, m.pf_hidden.len);
+    try std.testing.expectEqual(m.chunk_size, m.pf_positions.len);
+}
+
+test "Ds4 forwardTree rejects a tree past the prefill chunk or the context" {
+    const t = try std.testing.allocator.create(TestDs4);
+    defer std.testing.allocator.destroy(t);
+    t.setup(&.{});
+    var m = try t.initModel(std.testing.allocator);
+    defer m.deinit();
+    const ids: [TestDs4.ctx]u32 = @splat(0);
+    const masks: [1][8]u64 = @splat(@splat(0));
+    const too_many = m.chunk_size + 1;
+    try std.testing.expectError(error.BufferTooLarge, m.forwardTree(ids[0..too_many], ids[0..too_many], &masks, @intCast(too_many)));
+    m.kv_seq_len = m.max_seq_len - 1;
+    try std.testing.expectError(error.KVCacheFull, m.forwardTree(ids[0..2], ids[0..2], &masks, 2));
+}
+
+test "Ds4 preadExpert reads into the pool only when the whole expert fits" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The mmap and the file hold the same bytes, as in SSD streaming.
+    const image = "0123456789abcdef";
+    try tmp.dir.writeFile(io, .{ .sub_path = "experts", .data = image });
+    const file = try tmp.dir.openFile(io, "experts", .{});
+    defer file.close(io);
+
+    var pool: [8]u8 = @splat(0);
+    var m: Ds4Model = undefined;
+    m.gguf_fd = file.handle;
+    m.gguf_mmap_base = image.ptr;
+    m.expert_pool = &pool;
+    m.expert_pool_slots = 1;
+    m.expert_pool_slot_size = pool.len;
+
+    const fits = m.preadExpert(image.ptr + 4, 4, 0);
+    try std.testing.expectEqual(@as([*]const u8, &pool), fits);
+    try std.testing.expectEqualStrings("4567", pool[0..4]);
+    // Larger than a slot: the mmap bytes, never a truncated pool copy.
+    try std.testing.expectEqual(@as([*]const u8, image.ptr), m.preadExpert(image.ptr, image.len, 0));
 }
