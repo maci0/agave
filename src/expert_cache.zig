@@ -120,10 +120,17 @@ pub const ExpertCache = struct {
         }
     }
 
+    /// Index into `lookup`, or null for an out-of-range layer or expert. Both
+    /// are checked: a bound on the flattened key alone lets `expert_id >=
+    /// n_experts` alias an expert of the next layer.
+    inline fn lookupKey(self: *const ExpertCache, layer: u32, expert_id: u32) ?usize {
+        if (layer >= self.n_layers or expert_id >= self.n_experts) return null;
+        return @as(usize, layer) * self.n_experts + expert_id;
+    }
+
     /// Check if an expert is in the cache. If yes, update its access time.
     pub inline fn touch(self: *ExpertCache, layer: u32, expert_id: u32) bool {
-        const key = @as(usize, layer) * self.n_experts + expert_id;
-        if (key >= self.lookup.len) return false;
+        const key = self.lookupKey(layer, expert_id) orelse return false;
         if (self.lookup[key]) |slot_idx| {
             self.tick();
             self.slots[slot_idx].last_access = self.access_counter;
@@ -140,8 +147,7 @@ pub const ExpertCache = struct {
     /// via `touch`); returns `std.math.maxInt(u32)` as a sentinel.
     pub fn admit(self: *ExpertCache, layer: u32, expert_id: u32) u32 {
         // Check if already present
-        const key = @as(usize, layer) * self.n_experts + expert_id;
-        if (key >= self.lookup.len) return std.math.maxInt(u32);
+        const key = self.lookupKey(layer, expert_id) orelse return std.math.maxInt(u32);
         if (self.lookup[key]) |slot_idx| {
             self.tick();
             self.slots[slot_idx].last_access = self.access_counter;
@@ -199,8 +205,7 @@ pub const ExpertCache = struct {
     /// Prefetch an expert's weights from the mmap'd model file.
     /// Calls madvise(WILLNEED) on the expert's byte range.
     pub fn prefetch(self: *ExpertCache, layer: u32, expert_id: u32, base_ptr: [*]const u8, expert_bytes: usize) void {
-        const key = @as(usize, layer) * self.n_experts + expert_id;
-        if (key >= self.lookup.len) return;
+        if (self.lookupKey(layer, expert_id) == null) return;
         _ = self.admit(layer, expert_id);
         backend_mod.hostPrefault(base_ptr, expert_bytes);
     }
@@ -431,4 +436,13 @@ test "fuzz: admit + touch out-of-range ids" {
             }
         }
     }.f, .{});
+}
+
+test "ExpertCache expert id past n_experts does not alias the next layer" {
+    var cache = try ExpertCache.init(std.testing.allocator, 2, 4, 2);
+    defer cache.deinit(std.testing.allocator);
+    _ = cache.admit(1, 0);
+    // (0, 4) flattens to the same key as (1, 0).
+    try std.testing.expect(!cache.touch(0, 4));
+    try std.testing.expectEqual(std.math.maxInt(u32), cache.admit(0, 4));
 }

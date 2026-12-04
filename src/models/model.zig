@@ -39,6 +39,10 @@ pub const tensor_name_buf_size: usize = 256;
 const bits_per_u32_word: u64 = 32;
 /// Default MLX quantization bit width (4-bit).
 pub const default_mlx_bits: u32 = 4;
+/// GPTQ/AWQ group size when metadata has none (or 0).
+const default_gptq_group_size: u32 = 128;
+/// HQQ group size when neither the scale shape nor metadata gives one.
+const default_hqq_group_size: u32 = 64;
 /// Cached pointer-keyed entry for converted norm weights.
 /// Used by all model implementations to cache bf16→f32 norm conversions.
 pub const NormCacheEntry = struct { key: usize, data: []f32 };
@@ -814,8 +818,8 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
             // A present-but-zero group_size reaches the GEMV's integer division
             // as a divisor; fall back to the default instead of trapping.
             const group_size = blk: {
-                const g = fmt.getMetaU32("group_size") orelse break :blk 128;
-                break :blk if (g > 0) g else 128;
+                const g = fmt.getMetaU32("group_size") orelse break :blk default_gptq_group_size;
+                break :blk if (g > 0) g else default_gptq_group_size;
             };
             const zeros_ptr: [*]const u32 = if (zeros_t) |zt|
                 @ptrCast(@alignCast(zt.data_ptr))
@@ -851,7 +855,9 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
                     const gs = k / @as(usize, st.dims[1]);
                     if (gs > 0) break :blk @intCast(gs);
                 }
-                break :blk fmt.getMetaU32("group_size") orelse 64;
+                // Same rule as GPTQ: a present-but-zero value is a divisor.
+                const g = fmt.getMetaU32("group_size") orelse break :blk default_hqq_group_size;
+                break :blk if (g > 0) g else default_hqq_group_size;
             };
             be.gemvHqq(x, t.data_ptr, scales_t.?.data_ptr, zeros_t.?.data_ptr, y, n, k, group_size);
             return;
@@ -863,6 +869,23 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
 /// Signal cancellation of a forward pass (thread-safe).
 pub inline fn signalCancel(cancelled: *std.atomic.Value(bool)) void {
     cancelled.store(true, .release);
+}
+
+/// Positions per KV block in the model's tiered or paged cache.
+/// The model struct must have fields: tiered_cache, paged_cache.
+pub fn kvBlockSize(self: anytype) usize {
+    return if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
+}
+
+/// Fail with `KVCacheFull` when the next position would leave the first
+/// tiered KV block. Tiered blocks have no paged SDPA view, so a model that
+/// attends over its first block (`getLayerKvView`) holds one tiered block of
+/// context; past it, SDPA would read beyond that block.
+/// The model struct must have fields: tiered_cache, kv_seq_len.
+pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
+    if (self.tiered_cache) |tc| {
+        if (self.kv_seq_len >= tc.block_size) return error.KVCacheFull;
+    }
 }
 
 /// Ensure a KV cache block is allocated for the next token position.
@@ -877,7 +900,7 @@ pub inline fn signalCancel(cancelled: *std.atomic.Value(bool)) void {
 /// set gets the global one, which every model's forward() then inherits and
 /// the vtable cannot narrow back to ForwardError.
 pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
-    const bs: usize = if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
+    const bs = kvBlockSize(self);
     const current_blocks = self.seq_table.block_table[0].len;
     const needed_blocks = (self.kv_seq_len + 1 + bs - 1) / bs;
     if (needed_blocks > current_blocks) {
@@ -895,26 +918,32 @@ pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
 ///
 /// The model struct must have fields: tiered_block_allocator, block_allocator,
 /// seq_table, n_layers, kv_seq_len, cancelled.
+///
+/// The fresh table is allocated before the old one is freed: if that
+/// allocation fails, the old table stays in place (its blocks are reused from
+/// position 0), so `seq_table` never points at freed memory.
 pub fn resetKvCache(self: anytype) void {
     if (self.tiered_block_allocator) |*ta| {
-        ta.freeSeqTable(&self.seq_table);
-        self.seq_table = ta.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.err("KV cache reset failed (tiered allocateSeqTable): {s}", .{@errorName(err)});
+        const fresh = ta.allocateSeqTable(self.n_layers) catch |err| {
+            std.log.warn("KV cache reset kept the previous block table (tiered allocateSeqTable: {s})", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
+        ta.freeSeqTable(&self.seq_table);
+        self.seq_table = fresh;
         ta.appendBlock(&self.seq_table) catch |err| {
             std.log.err("KV cache reset failed (tiered appendBlock): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
     } else {
-        self.block_allocator.freeSeqTable(&self.seq_table);
-        self.seq_table = self.block_allocator.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.err("KV cache reset failed (allocateSeqTable): {s}", .{@errorName(err)});
+        const fresh = self.block_allocator.allocateSeqTable(self.n_layers) catch |err| {
+            std.log.warn("KV cache reset kept the previous block table (allocateSeqTable: {s})", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
+        self.block_allocator.freeSeqTable(&self.seq_table);
+        self.seq_table = fresh;
         self.block_allocator.appendBlock(&self.seq_table) catch |err| {
             std.log.err("KV cache reset failed (appendBlock): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
@@ -1467,8 +1496,13 @@ test "signalCancel is idempotent" {
 pub const MockFormat = struct {
     tensors: []const NamedTensor,
     meta_bits: ?u32 = null,
+    meta_u32: []const MetaU32 = &.{},
+    meta_str: []const MetaStr = &.{},
+    vocab: ?[]const []const u8 = null,
 
-    const NamedTensor = struct { name: []const u8, info: format_mod.TensorInfo };
+    pub const NamedTensor = struct { name: []const u8, info: format_mod.TensorInfo };
+    pub const MetaU32 = struct { key: []const u8, value: u32 };
+    pub const MetaStr = struct { key: []const u8, value: []const u8 };
 
     fn getTensorFn(self_ptr: *anyopaque, name: []const u8) ?format_mod.TensorInfo {
         const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
@@ -1481,10 +1515,17 @@ pub const MockFormat = struct {
     fn getMetaU32Fn(self_ptr: *anyopaque, key: []const u8) ?u32 {
         const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
         if (std.mem.eql(u8, key, "bits")) return self.meta_bits;
+        for (self.meta_u32) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry.value;
+        }
         return null;
     }
 
-    fn nullStrFn(_: *anyopaque, _: []const u8) ?[]const u8 {
+    fn getMetaStrFn(self_ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
+        for (self.meta_str) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry.value;
+        }
         return null;
     }
     fn nullF32Fn(_: *anyopaque, _: []const u8) ?f32 {
@@ -1493,8 +1534,9 @@ pub const MockFormat = struct {
     fn nullU32ArrayFn(_: *anyopaque, _: []const u8) ?[]const u32 {
         return null;
     }
-    fn nullVocabFn(_: *anyopaque) ?[]const []const u8 {
-        return null;
+    fn getVocabFn(self_ptr: *anyopaque) ?[]const []const u8 {
+        const self: *MockFormat = @ptrCast(@alignCast(self_ptr));
+        return self.vocab;
     }
     fn nullMergesFn(_: *anyopaque) ?[]const []const u8 {
         return null;
@@ -1502,11 +1544,11 @@ pub const MockFormat = struct {
 
     const vtable = format_mod.Format.VTable{
         .get_tensor = @ptrCast(&getTensorFn),
-        .get_meta_str = @ptrCast(&nullStrFn),
+        .get_meta_str = @ptrCast(&getMetaStrFn),
         .get_meta_u32 = @ptrCast(&getMetaU32Fn),
         .get_meta_f32 = @ptrCast(&nullF32Fn),
         .get_meta_u32_array = @ptrCast(&nullU32ArrayFn),
-        .get_vocab = @ptrCast(&nullVocabFn),
+        .get_vocab = @ptrCast(&getVocabFn),
         .get_merges = @ptrCast(&nullMergesFn),
         .release_repacked = @ptrCast(&struct {
             fn f(_: *anyopaque) void {}
@@ -1518,6 +1560,98 @@ pub const MockFormat = struct {
 
     pub fn format(self: *MockFormat) format_mod.Format {
         return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+/// Seeded f32 weights for a tiny dense transformer under GGUF tensor names,
+/// served through `MockFormat`. Model tests build a real model on the CPU
+/// backend from it. The caller supplies the architecture metadata, which
+/// must outlive the format. Pinned: initialize in place.
+pub const SyntheticDense = struct {
+    pub const embd: usize = 8;
+    pub const n_head: usize = 2;
+    pub const n_head_kv: usize = 1;
+    pub const head_dim: usize = 4;
+    pub const n_ff: usize = 8;
+    pub const vocab_size: usize = 16;
+    pub const n_layers: usize = 2;
+    const tensors_per_layer: usize = 9;
+    const n_tensors: usize = 3 + tensors_per_layer * n_layers;
+    const weight_seed: u64 = 0x11a4;
+    /// Half-width of the uniform weight range, small enough to keep
+    /// activations bounded across layers.
+    const weight_scale: f32 = 0.25;
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, is_norm: bool = false };
+
+    const specs: [n_tensors]Spec = blk: {
+        var s: [n_tensors]Spec = undefined;
+        s[0] = .{ .name = "token_embd.weight", .rows = vocab_size, .cols = embd };
+        s[1] = .{ .name = "output_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[2] = .{ .name = "output.weight", .rows = vocab_size, .cols = embd };
+        for (0..n_layers) |li| {
+            const b = 3 + li * tensors_per_layer;
+            const p = std.fmt.comptimePrint("blk.{d}.", .{li});
+            s[b + 0] = .{ .name = p ++ "attn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 1] = .{ .name = p ++ "attn_q.weight", .rows = n_head * head_dim, .cols = embd };
+            s[b + 2] = .{ .name = p ++ "attn_k.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 3] = .{ .name = p ++ "attn_v.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 4] = .{ .name = p ++ "attn_output.weight", .rows = embd, .cols = n_head * head_dim };
+            s[b + 5] = .{ .name = p ++ "ffn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 6] = .{ .name = p ++ "ffn_gate.weight", .rows = n_ff, .cols = embd };
+            s[b + 7] = .{ .name = p ++ "ffn_up.weight", .rows = n_ff, .cols = embd };
+            s[b + 8] = .{ .name = p ++ "ffn_down.weight", .rows = embd, .cols = n_ff };
+        }
+        break :blk s;
+    };
+
+    const weight_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |spec| n += spec.rows * spec.cols;
+        break :blk n;
+    };
+
+    weights: [weight_count]f32,
+    tensors: [n_tensors]MockFormat.NamedTensor,
+    vocab: [vocab_size][]const u8,
+    mock: MockFormat,
+
+    pub fn init(self: *SyntheticDense, meta_u32: []const MockFormat.MetaU32) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off: usize = 0;
+        for (specs, 0..) |spec, i| {
+            const w = self.weights[off..][0 .. spec.rows * spec.cols];
+            for (w) |*x| x.* = if (spec.is_norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+            self.tensors[i] = .{ .name = spec.name, .info = .{
+                .name = spec.name,
+                .n_dims = 2,
+                .dims = .{ spec.cols, spec.rows, 0, 0 },
+                .dtype = .f32,
+                .data_ptr = @ptrCast(w.ptr),
+            } };
+            off += w.len;
+        }
+        for (&self.vocab) |*v| v.* = "t";
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = meta_u32, .vocab = &self.vocab };
+    }
+
+    pub fn format(self: *SyntheticDense) format_mod.Format {
+        return self.mock.format();
+    }
+
+    /// Deterministic token ids below `vocab_size`.
+    pub fn tokens(comptime n: usize) [n]u32 {
+        var out: [n]u32 = undefined;
+        for (&out, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % vocab_size);
+        return out;
+    }
+
+    /// Element-wise logits comparison at the tolerance float reordering
+    /// between batched and sequential paths needs.
+    pub fn expectLogitsClose(expected: []const f32, actual: []const f32) !void {
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-3);
     }
 };
 
@@ -2287,6 +2421,32 @@ test "resetKvCache frees old blocks and resets sequence state" {
     block_allocator.freeSeqTable(&mock.seq_table);
 }
 
+test "resetKvCache keeps a valid table when the new table allocation fails" {
+    var paged = try PagedKvCache.init(std.testing.allocator, 2, 4, 16, 4);
+    defer paged.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var block_allocator = BlockAllocator.init(&paged, failing.allocator());
+    var mock = KvMockModel{
+        .paged_cache = paged,
+        .seq_table = try block_allocator.allocateSeqTable(2),
+        .block_allocator = block_allocator,
+        .kv_seq_len = 3,
+    };
+    try ensureKvBlock(&mock);
+
+    // The next allocation (the fresh outer table) fails.
+    failing.fail_index = failing.alloc_index;
+    resetKvCache(&mock);
+    try std.testing.expectEqual(@as(usize, 0), mock.kv_seq_len);
+
+    // The table must still be live: reading and appending must not touch freed memory.
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
+    try ensureKvBlock(&mock);
+    mock.block_allocator.freeSeqTable(&mock.seq_table);
+}
+
 test "dispatchGemv HQQ path, CPU" {
     // k=4, n=1, group_size defaults to 64 (g=0 for all elements).
     // w_q: nibbles [1,2,3,4] (bytes [0x21, 0x43])
@@ -2333,6 +2493,25 @@ test "dispatchGemv HQQ path, CPU" {
     var y = [_]f32{0.0};
     dispatchGemv(be, mock.format(), &x, t, &y, 1, 4);
     // y ≈ (1+2+3+4)*1 = 10.0 (nibbles - 0) * 1.0 * x
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
+}
+
+test "dispatchGemv HQQ path, zero group_size metadata falls back to the default" {
+    // The scale tensor is 1-D, so the group size comes from metadata, which
+    // says 0. That must not reach the kernel as a divisor.
+    var w_q_data = [_]u8{ 0x21, 0x43 };
+    var scale_data = [_]u8{ 0x80, 0x3F }; // bf16 1.0
+    var zero_data = [_]u8{ 0x00, 0x00 }; // bf16 0.0
+    var tensors = [_]MockFormat.NamedTensor{
+        .{ .name = "blk.0.attn_q.W_q", .info = .{ .name = "blk.0.attn_q.W_q", .n_dims = 2, .dims = .{ 1, 2, 0, 0 }, .dtype = .hqq, .data_ptr = @ptrCast(&w_q_data) } },
+        .{ .name = "blk.0.attn_q.meta.scale", .info = .{ .name = "blk.0.attn_q.meta.scale", .n_dims = 1, .dims = .{ 1, 0, 0, 0 }, .dtype = .bf16, .data_ptr = @ptrCast(&scale_data) } },
+        .{ .name = "blk.0.attn_q.meta.zero", .info = .{ .name = "blk.0.attn_q.meta.zero", .n_dims = 1, .dims = .{ 1, 0, 0, 0 }, .dtype = .bf16, .data_ptr = @ptrCast(&zero_data) } },
+    };
+    var mock = MockFormat{ .tensors = &tensors, .meta_u32 = &.{.{ .key = "group_size", .value = 0 }} };
+    var cpu_be = backend_mod.CpuBackend{};
+    var x = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    var y = [_]f32{0.0};
+    dispatchGemv(.{ .cpu = &cpu_be }, mock.format(), &x, tensors[0].info, &y, 1, 4);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
 }
 

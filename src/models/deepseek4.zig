@@ -336,7 +336,7 @@ pub const Ds4Model = struct {
     /// Tensor data override table: maps tensor name → heap-copied data pointer.
     /// Non-expert weights are heap-copied at first access for Metal safety.
     /// Expert weights use the pread pool instead.
-    tensor_overrides: std.StringHashMap([*]const u8) = undefined,
+    tensor_overrides: std.StringHashMap([]const u8) = undefined,
     tensor_overrides_inited: bool = false,
 
     /// Expert data pool: heap-allocated buffers for pread-loaded expert weights.
@@ -571,7 +571,7 @@ pub const Ds4Model = struct {
             self.expert_pool_slots = n_pool_slots;
             self.expert_pool_slot_size = max_expert_bytes;
         }
-        self.tensor_overrides = std.StringHashMap([*]const u8).init(allocator);
+        self.tensor_overrides = std.StringHashMap([]const u8).init(allocator);
         self.tensor_overrides_inited = true;
         self.ff_up_scratch = try allocator.alloc(f32, ff_gate_elems);
         errdefer allocator.free(self.ff_up_scratch);
@@ -695,8 +695,14 @@ pub const Ds4Model = struct {
             &self.kv_k_bytes,     &self.csa_comp_kv,      &self.csa_comp_score, &self.csa_k,         &self.csa_score_scratch,
             &self.lid_comp_k,     &self.lid_query,        &self.lid_head_w,     &self.lid_scores,    &self.rope_cos_buf,
             &self.rope_sin_buf,   &self.gpu_slot_weights, &self.expert_pool,    &self.gpu_top_ids,   &self.gpu_top_weights,
+            &self.mtp_hidden_buf, &self.mtp_kv_cache,     &self.mtp_hc_state,
         }) |buf| a.free(buf.*);
         if (self.lid_topk_ids.len > 0) a.free(self.lid_topk_ids);
+        if (self.tensor_overrides_inited) {
+            var it = self.tensor_overrides.valueIterator();
+            while (it.next()) |heap_copy| a.free(heap_copy.*);
+            self.tensor_overrides.deinit();
+        }
         // Prefill buffers (page_allocator), currently empty slices (allocation deferred).
         // Guards remain for forward compatibility when batched prefill is implemented.
         {
@@ -3050,7 +3056,7 @@ pub const Ds4Model = struct {
         for (0..n_score) |pi| {
             const p = start_p + pi;
             const s = kv_quant.kvDot(q_h.ptr, kv_k_layer + p * kv_elem_bytes, kd, self.kv_type) * scale;
-            scores[p] = s;
+            scores[pi] = s;
             running_max = @max(running_max, s);
         }
         var sm: f32 = 0;
@@ -3066,52 +3072,6 @@ pub const Ds4Model = struct {
             kv_quant.kvMulAccum(ao_h.ptr, w, kv_k_layer + (start_p + pi) * kv_elem_bytes, kd, self.kv_type);
         }
     }
-
-    /// Thread-pool context for parallel attention over heads in forwardTree.
-    const PfAttnCtx = struct {
-        pf_q: [*]const f32,
-        pf_attn_out: [*]f32,
-        kv_k_layer: [*]const u8,
-        scores_buf: [*]f32,
-        kd: usize,
-        nh: usize,
-        pos: usize,
-        t: usize,
-        scale: f32,
-        kv_elem_bytes: usize,
-        ss: usize,
-        kv_type: @import("../ops/kv_quant.zig").KvQuantType,
-
-        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
-            const ctx: *const PfAttnCtx = @ptrCast(@alignCast(ctx_ptr));
-            for (start..end) |h| {
-                const q_h = ctx.pf_q + ctx.t * ctx.nh * ctx.kd + h * ctx.kd;
-                const ao_h = ctx.pf_attn_out + ctx.t * ctx.nh * ctx.kd + h * ctx.kd;
-                const scores = ctx.scores_buf + h * ctx.ss;
-                const start_p2: usize = if (ft_attn_window > 0 and ctx.pos + 1 > ft_attn_window) ctx.pos + 1 - ft_attn_window else 0;
-                const n_score2 = ctx.pos + 1 - start_p2;
-                var running_max: f32 = -std.math.inf(f32);
-                for (0..n_score2) |pi| {
-                    const p = start_p2 + pi;
-                    const s = kv_quant.kvDot(q_h, ctx.kv_k_layer + p * ctx.kv_elem_bytes, ctx.kd, ctx.kv_type) * ctx.scale;
-                    scores[pi] = s;
-                    running_max = @max(running_max, s);
-                }
-                var sm: f32 = 0;
-                for (0..n_score2) |pi| {
-                    scores[pi] = @exp(scores[pi] - running_max);
-                    sm += scores[pi];
-                }
-                const inv = 1.0 / sm;
-                @memset(ao_h[0..ctx.kd], 0.0);
-                for (0..n_score2) |pi| {
-                    const w = scores[pi] * inv;
-                    if (w < 1e-6) continue;
-                    kv_quant.kvMulAccum(ao_h, w, ctx.kv_k_layer + (start_p2 + pi) * ctx.kv_elem_bytes, ctx.kd, ctx.kv_type);
-                }
-            }
-        }
-    };
 
     /// Thread-pool context for parallelized batched MLX-Q4 GEMM.
     const BatchedGemmQ4Ctx = struct {
@@ -3503,8 +3463,8 @@ pub const Ds4Model = struct {
         if (!self.tensor_overrides_inited) return t.data_ptr;
 
         // Check override table
-        if (self.tensor_overrides.get(t.name)) |heap_ptr| {
-            return heap_ptr;
+        if (self.tensor_overrides.get(t.name)) |heap_copy| {
+            return heap_copy.ptr;
         }
 
         // First access: copy to heap
@@ -3525,7 +3485,7 @@ pub const Ds4Model = struct {
         }
         @memcpy(heap, src[0..size]);
 
-        self.tensor_overrides.put(t.name, heap.ptr) catch {
+        self.tensor_overrides.put(t.name, heap) catch {
             self.allocator.free(heap);
             return t.data_ptr;
         };
@@ -4201,4 +4161,25 @@ test "undoDuplicatedShared restores shexp plus routed sum" {
     const shexp = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
     undoDuplicatedShared(&hidden, &shexp, 1.0);
     for (hidden) |v| try std.testing.expectApproxEqAbs(@as(f32, 9.0), v, 1e-6);
+}
+
+test "pf_attn_head softmaxes the scores of its window past the first window" {
+    // One head, kd = 2, at a position whose window starts past 0. Every key
+    // is zero except the newest, which matches q strongly, so the output is
+    // close to that key. Scores read from the wrong index give a near
+    // uniform mix instead.
+    const kd: usize = 2;
+    const pos: usize = ds4_raw_attn_window + 72;
+    var keys: [(pos + 1) * kd]f32 = @splat(0);
+    keys[pos * kd] = 20.0;
+    var q = [_]f32{ 1.0, 0.0 };
+    var out = [_]f32{ 0, 0 };
+    var scores: [pos + 1]f32 = @splat(0);
+    var m: Ds4Model = undefined;
+    m.pf_q = &q;
+    m.pf_attn_out = &out;
+    m.scores_buf = &scores;
+    m.kv_type = .f32;
+    m.pf_attn_head(0, 0, pos, @ptrCast(&keys), kd, 1, 1.0, kv_quant.kvByteOffset(.f32, kd), scores.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), out[0], 0.01);
 }

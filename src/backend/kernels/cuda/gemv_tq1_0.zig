@@ -18,8 +18,6 @@ const packed_bytes_4: u32 = 4;
 const scale_bytes: u32 = 2;
 /// Number of output rows per CUDA block.
 const nr: u32 = 4;
-/// Sparse skip threshold.
-const sparse_threshold: f32 = 0.005;
 
 /// Comptime LUT for 5-trit unpacking: 243 entries, each with 5 trit values {-1,0,+1}.
 const trit5_table: [243][5]i8 = blk: {
@@ -121,7 +119,7 @@ export fn gemv_tq1_0_kernel(x: [*]const f32, w: [*]const u8, y: [*]f32, n: u32, 
                 if (a > bmax) bmax = a;
             }
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         sum0 += tq1_0BlockDot(x, w + row_base * row_bytes + blk * tq1_0_block_bytes, k, base_col);
         if (nr_active > 1)

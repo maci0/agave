@@ -1,7 +1,7 @@
-//! CPU reference GEMV kernels for IQ1/IQ2/IQ3 quantization formats.
+//! CPU reference GEMV kernels for IQ2/IQ3 quantization formats.
 //! Codebooks ported from llama.cpp ggml/src/ggml-common.h.
-//! IQ2_XXS and IQ3_XXS have full correct implementations.
-//! IQ2_XS, IQ2_S, IQ3_S, IQ1_S, IQ1_M use scale-only approximations.
+//! IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S are full implementations.
+//! IQ1_S and IQ1_M have no CPU kernel; `gemvSeq` panics on them.
 
 const std = @import("std");
 const quant = @import("../../../ops/quant.zig");
@@ -943,30 +943,6 @@ pub fn gemvIQ2_S(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize)
     }
 }
 
-// ── Stubs for IQ1_S, IQ1_M ───────────────────────────────────────────────────
-// Scale-only approximation: extracts block scale and sums x[i]*scale.
-// Produces non-zero output (better than zeroed); quality is degraded.
-// Full codebooks (iq2xs_grid, iq3s_grid, iq1s_grid) needed for correctness.
-
-fn gemvStub(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, bpb: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-    for (0..n) |row| {
-        var sum: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            const base = b * qk;
-            if (sparsity.isBlockSparse(x, base, @min(qk, k - base))) continue;
-            const d: f32 = readF16LE(rp + b * bpb, 0);
-            for (0..@min(qk, k - base)) |j| {
-                sum += @as(f64, x[base + j]) * d;
-            }
-        }
-        y[row] = @floatCast(sum * 0.25);
-    }
-}
-
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 test "gemvIQ2_XXS scale-zero produces zero output" {
@@ -1178,13 +1154,4 @@ test "fuzz: all IQ2/IQ3 GEMV functions produce finite output" {
             }
         }
     }.f, .{});
-}
-
-/// CPU GEMV for IQ1_S quantization (1.56 bits/weight).
-pub fn gemvIQ1_S(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    gemvStub(x, w, y, n, k, quant.iq1_s_block_bytes);
-}
-/// CPU GEMV for IQ1_M quantization (1.75 bits/weight).
-pub fn gemvIQ1_M(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    gemvStub(x, w, y, n, k, quant.iq1_m_block_bytes);
 }

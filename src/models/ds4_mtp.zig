@@ -179,7 +179,7 @@ pub const MtpWeights = struct {
             // this a crafted file points a read past the end of the mmap.
             if (end - start < shapeBytes(shape[0..n_dims], dtype)) return error.InvalidFormat;
 
-            if (std.mem.startsWith(u8, name, "mtp.")) {
+            if (name.len > 4 and std.mem.startsWith(u8, name, "mtp.")) {
                 const depth_char = name[4];
                 if (depth_char >= '0' and depth_char <= '9') {
                     const d = depth_char - '0' + 1;
@@ -187,8 +187,11 @@ pub const MtpWeights = struct {
                 }
             }
 
+            // Reserve first: a failed put would leave name_owned outside the
+            // map, where deinit cannot free it.
+            try self.tensors.ensureUnusedCapacity(1);
             const name_owned = try allocator.dupe(u8, name);
-            try self.tensors.put(name_owned, .{
+            self.tensors.putAssumeCapacity(name_owned, .{
                 .data_ptr = data_base + start,
                 .dtype = dtype,
                 .shape = shape,
@@ -285,6 +288,33 @@ test "mtp: a shape element of the wrong type is refused, not a trap" {
     var w = MtpWeights.init(alloc);
     defer w.deinit(alloc);
     try std.testing.expectError(error.InvalidFormat, w.parseImage(alloc, img));
+}
+
+test "mtp: a tensor named exactly mtp. is indexed without reading past its name" {
+    const alloc = std.testing.allocator;
+    const header = "{\"mtp.\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    const img = try imageFor(alloc, header, "0123");
+    defer alloc.free(img);
+    var w = MtpWeights.init(alloc);
+    defer w.deinit(alloc);
+    try w.parseImage(alloc, img);
+    try std.testing.expectEqual(@as(u32, 0), w.n_depths);
+    try std.testing.expect(w.get("mtp.") != null);
+}
+
+fn parseImageOnce(alloc: Allocator, img: []const u8) !void {
+    var w = MtpWeights.init(alloc);
+    defer w.deinit(alloc);
+    try w.parseImage(alloc, img);
+}
+
+test "mtp: an allocation failure while indexing leaks nothing" {
+    const alloc = std.testing.allocator;
+    const header = "{\"mtp.0.a.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}," ++
+        "\"mtp.1.b.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    const img = try imageFor(alloc, header, "01234567");
+    defer alloc.free(img);
+    try std.testing.checkAllAllocationFailures(alloc, parseImageOnce, .{img});
 }
 
 test "mtp: a header length past the end of the file is refused" {

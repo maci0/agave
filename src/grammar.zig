@@ -17,11 +17,20 @@ const std = @import("std");
 
 // ── Parser Constants ───────────────────────────────────────────
 
-const unresolved_rule_id: u32 = 0xFFFF;
-const forward_ref_base: u32 = 0xFF00;
+/// Rule-name map value for a name seen in pass 1 whose rule is not parsed yet.
+const unresolved_rule_id: u32 = std.math.maxInt(u32);
+/// First placeholder id for a forward reference, above any real rule id (`max_rules`).
+const forward_ref_base: u32 = 1 << 16;
 const max_json_properties: usize = 32;
 const max_schema_depth: usize = 16;
-const max_grammar_input_size: usize = 64 * 1024;
+/// Longest generated schema rule name: "root", then one suffix per nesting
+/// level, either "-N" with a two-digit property index or "-i" for array items.
+const max_rule_name_len: usize = "root".len + "-NN".len * (max_schema_depth + 1);
+comptime {
+    std.debug.assert(max_json_properties <= 100); // property index fits "-NN"
+}
+/// Largest GBNF source `Grammar.parse` accepts, in bytes.
+pub const max_grammar_input_size: usize = 64 * 1024;
 const max_rules: usize = 512;
 /// Maximum number of ranges in one `[...]` character class. Exceeding it is
 /// `error.GrammarTooLarge` rather than a silent drop, which would build a
@@ -86,6 +95,9 @@ pub const Grammar = struct {
     root_id: u32,
     rule_names: std.StringHashMap(u32),
 
+    /// Errors from building a grammar with `parse` or `fromJsonSchema`.
+    pub const Error = error{ OutOfMemory, GrammarTooLarge, TooManyRules, UndefinedRule, MissingRootRule };
+
     // Built-in grammars
     pub const json_grammar =
         \\root   ::= object | array
@@ -105,7 +117,7 @@ pub const Grammar = struct {
     /// Convert a JSON schema to GBNF grammar and parse it.
     /// Supports: object (with properties), string, number, integer, boolean,
     /// array (with items), enum, and nested schemas.
-    pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) !Grammar {
+    pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) Error!Grammar {
         if (schema_json.len > max_grammar_input_size) return error.GrammarTooLarge;
         var converter = SchemaConverter.init(allocator);
         defer converter.deinit();
@@ -117,7 +129,7 @@ pub const Grammar = struct {
     /// Parse a GBNF grammar string into a `Grammar`. The returned grammar owns all
     /// allocated rule data; call `deinit` to release it.
     /// Returns `error.GrammarTooLarge` if `input` exceeds `max_grammar_input_size`.
-    pub fn parse(allocator: std.mem.Allocator, input: []const u8) !Grammar {
+    pub fn parse(allocator: std.mem.Allocator, input: []const u8) Error!Grammar {
         if (input.len > max_grammar_input_size) return error.GrammarTooLarge;
         var parser = Parser.init(allocator, input);
         return parser.parseGrammar();
@@ -420,10 +432,11 @@ pub const GrammarState = struct {
                 const saved_completed = self.completed;
                 self.stack.append(self.grammar.allocator, .{ .rule_id = elem.lo, .elem_idx = 0 }) catch return false;
                 if (self.acceptCharInner(c, depth + 1)) return true;
-                // Subrule didn't match, restore and advance past
+                // Subrule didn't match, restore and advance past. Index the
+                // entry again: the append may have reallocated the stack.
                 self.stack.shrinkRetainingCapacity(saved_len);
                 self.completed = saved_completed;
-                top.elem_idx += 1;
+                self.stack.items[saved_len - 1].elem_idx += 1;
                 self.advancePastEnd();
                 return self.acceptCharInner(c, depth + 1);
             },
@@ -624,8 +637,8 @@ const Parser = struct {
 
         for (self.unresolved.items, 0..) |ref, i| {
             const placeholder: u32 = forward_ref_base + @as(u32, @intCast(i));
-            const resolved_id = self.rule_names.get(ref.name) orelse continue;
-            if (resolved_id == unresolved_rule_id) continue;
+            const resolved_id = self.rule_names.get(ref.name) orelse return error.UndefinedRule;
+            if (resolved_id == unresolved_rule_id) return error.UndefinedRule;
             for (self.rules.items) |rule| {
                 for (rule.elements) |*elem| {
                     switch (elem.type) {
@@ -664,12 +677,9 @@ const Parser = struct {
             self.pos += 3;
         } else return;
 
-        // Reserve a slot for this rule (pre-registered name points here).
-        // Synthetic rules from (...) groups may be inserted during body parsing,
-        // so we need to fix up the ID after parsing.
-        const pre_id: u32 = @intCast(self.rules.items.len);
-        try self.rule_names.put(name, pre_id);
-
+        // The name keeps its pass-1 placeholder while the body is parsed: the
+        // body may append synthetic rules, so this rule's ID is known only
+        // afterwards, and a self-reference resolves with the forward refs.
         const elem_start = self.elements.items.len;
         try self.parseAlternatives();
         try self.elements.append(self.allocator, .{ .type = .end });
@@ -677,15 +687,12 @@ const Parser = struct {
         const elems = try self.allocator.dupe(Element, self.elements.items[elem_start..]);
         self.elements.shrinkRetainingCapacity(elem_start);
 
-        // Actual rule ID may differ if synthetic rules were inserted
-        const actual_id: u32 = @intCast(self.rules.items.len);
-        if (actual_id != pre_id) {
-            try self.rule_names.put(name, actual_id);
-        }
+        errdefer self.allocator.free(elems);
+        try self.rule_names.put(name, @intCast(self.rules.items.len));
         try self.rules.append(self.allocator, .{ .name = name, .elements = elems });
     }
 
-    const ParseError = error{ OutOfMemory, TooManyRules, GrammarTooLarge };
+    const ParseError = error{ OutOfMemory, TooManyRules, GrammarTooLarge, UndefinedRule };
 
     fn parseAlternatives(self: *Parser) ParseError!void {
         try self.parseSequence();
@@ -728,27 +735,7 @@ const Parser = struct {
             const group_start = self.elements.items.len;
             try self.parseAlternatives();
             if (self.pos < self.input.len and self.input[self.pos] == ')') self.pos += 1;
-            const group_end = self.elements.items.len;
-
-            // Extract group elements into a synthetic rule
-            const group_elems_src = self.elements.items[group_start..group_end];
-            const n_group = group_elems_src.len + 1; // +1 for end marker
-            const group_elems = try self.allocator.alloc(Element, n_group);
-            @memcpy(group_elems[0..group_elems_src.len], group_elems_src);
-            group_elems[n_group - 1] = .{ .type = .end };
-
-            // Remove group elements from inline position
-            self.elements.shrinkRetainingCapacity(group_start);
-
-            if (self.rules.items.len >= max_rules) {
-                self.allocator.free(group_elems);
-                return error.TooManyRules;
-            }
-            const synth_id: u32 = @intCast(self.rules.items.len);
-            try self.rules.append(self.allocator, .{ .name = "_group", .elements = group_elems });
-
-            // Emit rule_ref to the synthetic rule
-            try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = synth_id });
+            try self.replaceWithSyntheticRule(group_start);
         } else if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
             try self.parseRuleRef();
         } else {
@@ -809,6 +796,23 @@ const Parser = struct {
                 }
             }
         }
+    }
+
+    /// Move `elements[start..]` into a new synthetic rule and emit one
+    /// `rule_ref` to it in their place, so a following `*`/`+`/`?` and the
+    /// rule's `.alt` sentinels apply to the whole construct.
+    fn replaceWithSyntheticRule(self: *Parser, start: usize) ParseError!void {
+        if (self.rules.items.len >= max_rules) return error.TooManyRules;
+        const body = self.elements.items[start..];
+        const rule_elems = try self.allocator.alloc(Element, body.len + 1);
+        errdefer self.allocator.free(rule_elems);
+        @memcpy(rule_elems[0..body.len], body);
+        rule_elems[body.len] = .{ .type = .end };
+        self.elements.shrinkRetainingCapacity(start);
+
+        const synth_id: u32 = @intCast(self.rules.items.len);
+        try self.rules.append(self.allocator, .{ .name = "_group", .elements = rule_elems });
+        try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = synth_id });
     }
 
     fn parseString(self: *Parser) !void {
@@ -893,25 +897,29 @@ const Parser = struct {
             }
             return;
         }
-        // Multi-range non-negated class: emit alternatives so the matcher
-        // accepts any single character from the union of ranges.
+        // Multi-range non-negated class: a synthetic rule of one-range
+        // alternatives, so the matcher accepts any single character from the
+        // union. Inline `.alt` sentinels would split the enclosing rule.
+        const class_start = self.elements.items.len;
         for (ranges[0..n_ranges], 0..) |r, i| {
-            if (i > 0) try self.elements.append(self.allocator, .{ .type = .alt, .lo = 0 });
+            if (i > 0) try self.elements.append(self.allocator, .{ .type = .alt });
             try self.elements.append(self.allocator, .{ .type = .char_range, .lo = r.lo, .hi = r.hi });
         }
+        try self.replaceWithSyntheticRule(class_start);
     }
 
-    fn parseRuleRef(self: *Parser) !void {
+    fn parseRuleRef(self: *Parser) ParseError!void {
         const start = self.pos;
         while (self.pos < self.input.len and (std.ascii.isAlphanumeric(self.input[self.pos]) or self.input[self.pos] == '_' or self.input[self.pos] == '-')) : (self.pos += 1) {}
         const name = self.input[start..self.pos];
-        const rule_id = self.rule_names.get(name) orelse 0;
+        // Pass 1 registered every defined name, so a miss is a typo or a missing rule.
+        const rule_id = self.rule_names.get(name) orelse return error.UndefinedRule;
         if (rule_id != unresolved_rule_id) {
             try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = rule_id });
         } else {
-            if (self.unresolved.items.len >= 0xFF) return;
-            const placeholder: u32 = std.math.add(u32, forward_ref_base, @as(u32, @intCast(self.unresolved.items.len))) catch return;
-            if (placeholder == unresolved_rule_id) return;
+            const placeholder: u32 = std.math.add(u32, forward_ref_base, std.math.cast(u32, self.unresolved.items.len) orelse
+                return error.GrammarTooLarge) catch return error.GrammarTooLarge;
+            if (placeholder == unresolved_rule_id) return error.GrammarTooLarge;
             try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = placeholder });
             try self.unresolved.append(self.allocator, .{
                 .name = name,
@@ -1051,7 +1059,11 @@ const SchemaConverter = struct {
             return;
         }
 
-        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws val1 "," ... "}"
+        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws root-0 "," ... "}", then
+        // one sub-rule per property. The line is finished first: a sub-rule
+        // written mid-line would land inside this rule's body.
+        var sub_name_bufs: [max_json_properties][max_rule_name_len]u8 = undefined;
+        var sub_names: [max_json_properties][]const u8 = undefined;
         try self.emit(name);
         try self.emit(" ::= \"{\" ws ");
         for (0..n_props) |i| {
@@ -1059,23 +1071,21 @@ const SchemaConverter = struct {
             try self.emit("\"\\\"");
             try self.emit(prop_names[i]);
             try self.emit("\\\"\" ws \":\" ws ");
-
-            // Generate sub-rule for this property's value
-            var sub_name_buf: [64]u8 = undefined;
-            const sub_name = std.mem.print(&sub_name_buf, "{s}-{s}", .{ name, prop_names[i] }) catch "prop";
-            try self.emitRule(sub_name, prop_schemas[i], depth + 1);
-            try self.emit(sub_name);
+            // Index, not property name: unique, and always a valid rule name.
+            sub_names[i] = std.mem.print(&sub_name_bufs[i], "{s}-{d}", .{ name, i }) catch unreachable; // max_rule_name_len covers max_schema_depth
+            try self.emit(sub_names[i]);
         }
         try self.emit(" ws \"}\"\n");
+        for (0..n_props) |i| try self.emitRule(sub_names[i], prop_schemas[i], depth + 1);
     }
 
     fn emitArray(self: *SchemaConverter, name: []const u8, schema: []const u8, depth: usize) ConvertError!void {
         const items_schema = findJsonObject(schema, "items");
 
         var item_rule: []const u8 = "value";
-        var sub_name_buf: [64]u8 = undefined;
+        var sub_name_buf: [max_rule_name_len]u8 = undefined;
         if (items_schema) |is| {
-            const sub = std.mem.print(&sub_name_buf, "{s}-item", .{name}) catch "item";
+            const sub = std.mem.print(&sub_name_buf, "{s}-i", .{name}) catch unreachable; // max_rule_name_len covers max_schema_depth
             try self.emitRule(sub, is, depth + 1);
             item_rule = sub;
         }
@@ -1202,23 +1212,23 @@ const SchemaConverter = struct {
         if (start >= json.len) return start;
         var i = start;
         switch (json[i]) {
-            '{' => {
+            '{', '[' => {
+                const open = json[i];
+                const close: u8 = if (open == '{') '}' else ']';
                 var depth: i32 = 1;
+                var in_string = false;
                 i += 1;
                 while (i < json.len and depth > 0) : (i += 1) {
-                    if (json[i] == '{') depth += 1;
-                    if (json[i] == '}') depth -= 1;
+                    // Delimiters inside a JSON string are content, not nesting.
+                    if (in_string) {
+                        if (json[i] == '\\') i += 1 else if (json[i] == '"') in_string = false;
+                        continue;
+                    }
+                    if (json[i] == '"') in_string = true;
+                    if (json[i] == open) depth += 1;
+                    if (json[i] == close) depth -= 1;
                 }
-                return i;
-            },
-            '[' => {
-                var depth: i32 = 1;
-                i += 1;
-                while (i < json.len and depth > 0) : (i += 1) {
-                    if (json[i] == '[') depth += 1;
-                    if (json[i] == ']') depth -= 1;
-                }
-                return i;
+                return @min(i, json.len);
             },
             '"' => {
                 i += 1;
@@ -1799,4 +1809,95 @@ test "Grammar.fromJsonSchema basic object" {
     };
     defer g.deinit();
     try std.testing.expect(g.rules.len >= 1);
+}
+
+fn expectAccepts(g: *const Grammar, text: []const u8) !void {
+    var state = try g.initState();
+    defer state.deinit();
+    for (text) |ch| try std.testing.expect(state.acceptChar(ch));
+    try std.testing.expect(state.isComplete());
+}
+
+test "multi-range char class stays one element of its sequence" {
+    // `[ \t]*` must repeat the whole class: an inline alt would split the
+    // rule into `"a" " " | "\t"* "b"`.
+    var g = try Grammar.parse(std.testing.allocator, "root ::= \"a\" [ \\t]* \"b\"");
+    defer g.deinit();
+    try expectAccepts(&g, "ab");
+    try expectAccepts(&g, "a \t \tb");
+    var state = try g.initState();
+    defer state.deinit();
+    try std.testing.expect(state.acceptChar('a'));
+    try std.testing.expect(!state.acceptChar('x'));
+}
+
+test "multi-range char class with plus and optional" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= [a-c0-9]+ \"-\" [xy]? \".\"");
+    defer g.deinit();
+    try expectAccepts(&g, "a1b2-.");
+    try expectAccepts(&g, "9-y.");
+    var state = try g.initState();
+    defer state.deinit();
+    try std.testing.expect(!state.acceptChar('-'));
+}
+
+test "built-in JSON grammar accepts whitespace runs and escaped strings" {
+    // String values only: the matcher does not fall back to a later
+    // alternative after a rule reference rejects, so `value` reaches
+    // `number` and `root` reaches `array` only through `string` and `object`.
+    var g = try Grammar.parse(std.testing.allocator, Grammar.json_grammar);
+    defer g.deinit();
+    try expectAccepts(&g, "{ \"a\" :\n\t\"x\\ny\", \"b\":\"c\" \r\n}");
+}
+
+test "self-recursive rule with a multi-range class resolves to itself" {
+    // The class adds a synthetic rule before `list` is appended, so a
+    // self-reference must not be bound to the ID the rule had before parsing.
+    var g = try Grammar.parse(std.testing.allocator, "root ::= list \".\"\nlist ::= [ab] list?");
+    defer g.deinit();
+    try expectAccepts(&g, "abba.");
+}
+
+test "Grammar.parse rejects a reference to an undefined rule" {
+    try std.testing.expectError(error.UndefinedRule, Grammar.parse(std.testing.allocator, "root ::= \"a\" missing"));
+}
+
+test "Grammar.parse keeps every forward reference past 255" {
+    const allocator = std.testing.allocator;
+    const n_refs = 300;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(allocator);
+    try src.appendSlice(allocator, "root ::=");
+    for (0..n_refs) |_| try src.appendSlice(allocator, " x");
+    try src.appendSlice(allocator, " \".\"\nx ::= \"a\"");
+    var g = try Grammar.parse(allocator, src.items);
+    defer g.deinit();
+    const text: [n_refs + 1]u8 = @as([n_refs]u8, @splat('a')) ++ ".".*;
+    try expectAccepts(&g, &text);
+}
+
+test "schema property values may contain braces inside strings" {
+    const allocator = std.testing.allocator;
+    var conv = SchemaConverter.init(allocator);
+    defer conv.deinit();
+    const gbnf = try conv.convert(
+        \\{"type":"object","properties":{"a":{"type":"string","description":"}"},"b":{"type":"integer"}}}
+    );
+    defer allocator.free(gbnf);
+    // A value cut short at the quoted "}" turns the rest into bogus keys.
+    const root_line =
+        \\root ::= "{" ws "\"a\"" ws ":" ws root-0 "," ws "\"b\"" ws ":" ws root-1 ws "}"
+    ;
+    try std.testing.expect(std.mem.find(u8, gbnf, root_line) != null);
+    try std.testing.expect(std.mem.find(u8, gbnf, "root-1 ::= integer") != null);
+}
+
+test "json schema object grammar accepts a matching object" {
+    // Each property sub-rule used to be written in the middle of the root
+    // rule line, so the reference to it was undefined.
+    var g = try Grammar.fromJsonSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}}
+    );
+    defer g.deinit();
+    try expectAccepts(&g, "{ \"name\": \"x\", \"tags\": [\"a\", \"b\"] }");
 }

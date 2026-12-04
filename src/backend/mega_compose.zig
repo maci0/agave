@@ -129,7 +129,9 @@ pub const ModelDesc = struct {
         return if (self.layer_sliding_window[li] != 0) self.layer_sliding_window[li] else self.sliding_window;
     }
     /// Returns true if any layer has per-layer overrides (non-uniform model).
+    /// Panics if `n_layers` exceeds `max_layers`.
     pub fn hasPerLayerVariation(self: ModelDesc) bool {
+        if (self.n_layers > max_layers) @panic("megakernel compose: n_layers exceeds max_layers");
         for (0..self.n_layers) |i| {
             if (self.layer_n_head[i] != 0 or self.layer_head_dim[i] != 0 or
                 self.layer_rope_theta[i] != 0 or self.layer_n_ff[i] != 0 or
@@ -221,7 +223,7 @@ fn emitParamsStruct(buf: []u8, pos: *usize, desc: ModelDesc) void {
             while (i < desc_inner.n_layers) : (i += 1) {
                 if (i > 0) appendSlice(b, p, ",");
                 var num_buf: [16]u8 = undefined;
-                const s = std.mem.print(&num_buf, "{d}", .{get(desc_inner, i)}) catch return;
+                const s = std.mem.print(&num_buf, "{d}", .{get(desc_inner, i)}) catch @panic("megakernel compose: per-layer value does not fit num_buf");
                 appendSlice(b, p, s);
             }
             appendSlice(b, p, "};\n");
@@ -236,7 +238,7 @@ fn emitParamsStruct(buf: []u8, pos: *usize, desc: ModelDesc) void {
             while (i < desc_inner.n_layers) : (i += 1) {
                 if (i > 0) appendSlice(b, p, ",");
                 var num_buf: [32]u8 = undefined;
-                const s = std.mem.print(&num_buf, "{d:.1}", .{get(desc_inner, i)}) catch return;
+                const s = std.mem.print(&num_buf, "{d:.1}", .{get(desc_inner, i)}) catch @panic("megakernel compose: per-layer value does not fit num_buf");
                 appendSlice(b, p, s);
             }
             appendSlice(b, p, "};\n");
@@ -252,41 +254,13 @@ fn emitParamsStruct(buf: []u8, pos: *usize, desc: ModelDesc) void {
     appendSlice(buf, pos, "\n");
 }
 
-/// GEMV function name for the given quant kind.
-fn gemvFn(quant: QuantKind) []const u8 {
-    return switch (quant) {
-        .q8_0 => "mega_gemv_q8",
-        .q4_k => "mega_gemv_q4k",
-        .q5_k => "mega_gemv_q5k",
-        .q6_k => "mega_gemv_q6k",
-        .q4_0 => "mega_gemv_q4_0",
-    };
-}
-
-/// Weight cast expression for typed vs raw pointers.
-fn weightCast(quant: QuantKind) []const u8 {
-    return switch (quant) {
-        .q8_0 => "(device const block_q8_0*)(weights + lo.{s})",
-        .q4_k, .q5_k, .q6_k => "weights + lo.{s}",
-        .q4_0 => "(device const block_q4_0*)(weights + lo.{s})",
-    };
-}
-
-/// Activation function call name.
-fn activationFn(activation: Activation) []const u8 {
-    return switch (activation) {
-        .silu => "mega_silu_mul",
-        .gelu => "mega_gelu_mul",
-        .relu_squared => "mega_relu_squared",
-    };
-}
-
 /// Compose a complete megakernel MSL source from a model descriptor.
 /// The generated kernel is a single entry point that processes all layers.
 /// Returns the generated MSL as a slice of the provided buffer. The caller
 /// sizes the buffer; generation panics rather than truncating on overflow.
-/// `desc.n_layers` must be at most `max_layers`.
+/// Panics if `desc.n_layers` exceeds `max_layers`.
 pub fn composeMSL(buf: []u8, desc: ModelDesc) []const u8 {
+    if (desc.n_layers > max_layers) @panic("megakernel compose: n_layers exceeds max_layers");
     var pos: usize = 0;
 
     // Header + params/offset structs (required for Metal compile)
@@ -810,20 +784,6 @@ test "ModelDesc.hasPerLayerVariation detects overrides" {
     try std.testing.expect(desc.hasPerLayerVariation());
 }
 
-test "gemvFn returns correct function name per quant" {
-    try std.testing.expectEqualStrings("mega_gemv_q8", gemvFn(.q8_0));
-    try std.testing.expectEqualStrings("mega_gemv_q4k", gemvFn(.q4_k));
-    try std.testing.expectEqualStrings("mega_gemv_q5k", gemvFn(.q5_k));
-    try std.testing.expectEqualStrings("mega_gemv_q6k", gemvFn(.q6_k));
-    try std.testing.expectEqualStrings("mega_gemv_q4_0", gemvFn(.q4_0));
-}
-
-test "activationFn returns correct function name" {
-    try std.testing.expectEqualStrings("mega_silu_mul", activationFn(.silu));
-    try std.testing.expectEqualStrings("mega_gelu_mul", activationFn(.gelu));
-    try std.testing.expectEqualStrings("mega_relu_squared", activationFn(.relu_squared));
-}
-
 test "composeMSL uniform model does not emit per-layer arrays" {
     var buf: [32768]u8 = undefined;
     const desc = ModelDesc{
@@ -1014,11 +974,6 @@ test "fuzz: all mega_compose functions" {
             // composeMSL
             var buf: [32768]u8 = undefined;
             _ = composeMSL(&buf, desc);
-
-            // gemvFn / activationFn / weightCast (module-level fns)
-            _ = gemvFn(.q8_0);
-            _ = activationFn(.silu);
-            _ = weightCast(.q8_0);
         }
     }.f, .{});
 }

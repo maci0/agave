@@ -11,7 +11,6 @@ export fn gemv_f16_kernel(x: [*]const f32, w: [*]const f16, y: [*]f32, n: u32, k
 
     var sum: f32 = 0.0;
     const row_offset = row * k;
-    const sparse_threshold: f32 = 0.005;
     const chunk_size: u32 = 32;
     var j = tid;
     while (j < k) : (j += bdim) {
@@ -23,7 +22,7 @@ export fn gemv_f16_kernel(x: [*]const f32, w: [*]const f16, y: [*]f32, n: u32, k
             const a = @abs(x[i]);
             if (a > bmax) bmax = a;
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         const wf: f32 = @floatCast(w[row_offset + j]);
         sum += wf * x[j];

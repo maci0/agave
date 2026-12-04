@@ -40,7 +40,6 @@ export fn gemv_q5_0_kernel(x: [*]const f32, w: [*]const u8, y: [*]f32, n: u32, k
     const row_bytes = blocks_per_row * bytes_per_block;
 
     var sum: f32 = 0.0;
-    const sparse_threshold: f32 = 0.005;
     var blk = tid;
     while (blk < blocks_per_row) : (blk += bdim) {
         const base_col = blk * values_per_block;
@@ -53,7 +52,7 @@ export fn gemv_q5_0_kernel(x: [*]const f32, w: [*]const u8, y: [*]f32, n: u32, k
                 if (a > bmax) bmax = a;
             }
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         sum += q50BlockDot(x, w + row * row_bytes + blk * bytes_per_block, k, base_col);
     }

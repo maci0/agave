@@ -11,7 +11,6 @@ const tq2_0_block_elems: u32 = 256;
 const scale_bytes: u32 = 2;
 const qs_bytes: u32 = 64;
 const nr: u32 = 4;
-const sparse_threshold: f32 = 0.005;
 
 export fn gemv_tq2_0_kernel(
     x: [*]const f32,
@@ -38,7 +37,7 @@ export fn gemv_tq2_0_kernel(
         var any_nonzero = false;
         var ei: u32 = 0;
         while (ei < elems) : (ei += 1) {
-            if (@abs(x[elem_base + ei]) >= sparse_threshold) {
+            if (@abs(x[elem_base + ei]) >= cu.sparse_threshold) {
                 any_nonzero = true;
                 break;
             }
