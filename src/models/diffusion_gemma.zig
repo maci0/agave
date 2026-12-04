@@ -40,6 +40,7 @@ const SeqBlockTable = kvcache.SeqBlockTable;
 const BlockAllocator = block_alloc_mod.BlockAllocator;
 const TieredBlockAllocator = block_alloc_mod.TieredBlockAllocator;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const TieredRestoreError = @import("../kvcache/tiered.zig").RestoreError;
 
 // ── Default architecture constants (Gemma 4 26B A4B / DiffusionGemma 26B A4B) ──
 
@@ -388,7 +389,6 @@ pub const DiffusionGemmaModel = struct {
     /// Adds token to KV cache and returns the next-token argmax.
     pub fn forward(self: *DiffusionGemmaModel, token_id: u32) !u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
-        try model_mod.checkTieredKvSpan(self);
         // Sliding layers attend without a window (no windowed paged SDPA), which
         // matches the model only while the whole prefix fits in one window.
         if (self.kv_seq_len >= self.sliding_window) return error.KVCacheFull;
@@ -593,15 +593,16 @@ pub const DiffusionGemmaModel = struct {
     /// Paged view of `layer`'s KV with a position stride of `layer_kvd`. The
     /// cache's own kv_dim is the widest layer's, but the single-block path
     /// packs each layer at its own kvd, and both must address block 0 alike.
-    fn getPagedKvView(self: *DiffusionGemmaModel, layer: usize, layer_kvd: usize) PagedKvView {
-        std.debug.assert(layer_kvd <= self.paged_cache.kv_dim);
-        return PagedKvView.initView(
-            self.seq_table.block_table[layer],
-            self.paged_cache.blocks,
-            self.paged_cache.block_size,
-            layer_kvd,
-            self.kv_seq_len,
-        );
+    /// Reads the paged or the tiered cache. Errors: a tiered block could not
+    /// be restored from SSD.
+    fn getPagedKvView(self: *DiffusionGemmaModel, layer: usize, layer_kvd: usize) TieredRestoreError!PagedKvView {
+        const table = self.seq_table.block_table[layer];
+        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
+            .{ try tc.residentBlocks(table), tc.kv_dim }
+        else
+            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
+        std.debug.assert(layer_kvd <= kv_dim);
+        return PagedKvView.initView(table, blocks, @intCast(model_mod.kvBlockSize(self)), layer_kvd, self.kv_seq_len);
     }
 
     // ── Layer implementations (encoder / autoregressive) ──────────
@@ -651,7 +652,7 @@ pub const DiffusionGemmaModel = struct {
         if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 self.q_buf.ptr,
-                self.getPagedKvView(li, nkv * hd),
+                try self.getPagedKvView(li, nkv * hd),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -665,7 +666,7 @@ pub const DiffusionGemmaModel = struct {
         } else {
             // No window: forward stops at sliding_window positions, so full
             // attention over the prefix equals the sliding-window result.
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_view.keys,
                 kv_view.values,
@@ -680,7 +681,6 @@ pub const DiffusionGemmaModel = struct {
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
                 self.be,
                 null,
-                0,
                 .f32,
                 .f32,
             );
@@ -881,7 +881,6 @@ pub const DiffusionGemmaModel = struct {
                 self.kv_seq_len,
                 cl,
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                self.be,
                 .f32,
                 .f32,
             );

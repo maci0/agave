@@ -1451,7 +1451,7 @@ pub const Gemma4Model = struct {
             if (!is_global and self.sliding_window > 0) {
                 const win: usize = @min(sl, self.sliding_window);
                 const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1466,12 +1466,11 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     .{ .start = start, .len = win },
-                    0,
                     .f32,
                     .f32,
                 );
             } else if (hd > gpu_sdpa_max_head_dim) {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1486,12 +1485,11 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     .{ .start = 0, .len = sl },
-                    0,
                     .f32,
                     .f32,
                 );
             } else {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1506,7 +1504,6 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     null,
-                    0,
                     .f32,
                     .f32,
                 );
@@ -2235,7 +2232,7 @@ pub const Gemma4Model = struct {
         // window is gone, which is what a sliding layer can see anyway.
         const image_local_end = self.image_batch_end -| self.kvBase(li);
         if (self.non_causal_attn and image_local_end > 0) {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2250,7 +2247,6 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = 0, .len = image_local_end },
-                0,
                 .f32,
                 .f32,
             );
@@ -2265,7 +2261,7 @@ pub const Gemma4Model = struct {
             // shifted cache base, so neither workaround is needed.
             const win: usize = @min(sl, self.sliding_window);
             const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2280,12 +2276,11 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = start, .len = win },
-                0,
                 .f32,
                 .f32,
             );
         } else if (hd > gpu_sdpa_max_head_dim) {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2300,14 +2295,13 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = 0, .len = sl },
-                0,
                 .f32,
                 .f32,
             );
         } else {
             // KV lives in layer_keys/layer_values, never in the paged blocks
             // (those only back the vtable's block bookkeeping).
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2322,7 +2316,6 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 null,
-                0,
                 .f32,
                 .f32,
             );
@@ -2882,7 +2875,7 @@ pub const Gemma4Model = struct {
         if (t.dtype == .mlx_q) {
             const st = self.fmt.getTensor("token_embd.scales") orelse @panic(mlx_companion_panic);
             const bt = self.fmt.getTensor("token_embd.biases") orelse @panic(mlx_companion_panic);
-            mlx_ops.mlxEmbLookup(
+            mlx_ops.mlxEmbLookupGrouped(
                 self.hidden.ptr,
                 @ptrCast(@alignCast(t.data_ptr)),
                 @ptrCast(@alignCast(st.data_ptr)),
@@ -2890,6 +2883,7 @@ pub const Gemma4Model = struct {
                 tok,
                 self.n_embd,
                 self.mlx_bits,
+                model_mod.inferMlxGroupSize(st, self.n_embd),
             );
         } else {
             self.be.embLookup(.{ .data = t.data_ptr, .dtype = t.dtype }, tok, self.hidden.ptr, self.n_embd);

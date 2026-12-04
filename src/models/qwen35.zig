@@ -16,10 +16,12 @@ const mlx_ops = @import("../ops/mlx.zig");
 const perf = @import("../perf.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kvcache = @import("../kvcache/manager.zig");
+const paged_prefill = @import("../ops/paged_prefill.zig");
 const block_alloc_mod = @import("../kvcache/block_allocator.zig");
 const BlockAllocator = block_alloc_mod.BlockAllocator;
 const TieredBlockAllocator = block_alloc_mod.TieredBlockAllocator;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const TieredRestoreError = @import("../kvcache/tiered.zig").RestoreError;
 const TransportMod = @import("../parallel/transport.zig");
 const Backend = backend_mod.Backend;
 const Format = format_mod.Format;
@@ -858,7 +860,7 @@ pub const Qwen35Model = struct {
             const st = self.fmt.getTensor("token_embd.scales") orelse return error.MissingTensor;
             const bt = self.fmt.getTensor("token_embd.biases") orelse return error.MissingTensor;
             const bits: u32 = if (st.dtype == .unknown) default_mlx_bits else (self.fmt.getMetaU32("bits") orelse default_mlx_bits);
-            mlx_ops.mlxEmbLookup(self.hidden.ptr, @ptrCast(@alignCast(t.data_ptr)), @ptrCast(@alignCast(st.data_ptr)), @ptrCast(@alignCast(bt.data_ptr)), tok, self.n_embd, bits);
+            mlx_ops.mlxEmbLookupGrouped(self.hidden.ptr, @ptrCast(@alignCast(t.data_ptr)), @ptrCast(@alignCast(st.data_ptr)), @ptrCast(@alignCast(bt.data_ptr)), tok, self.n_embd, bits, model_mod.inferMlxGroupSize(st, self.n_embd));
         } else {
             self.be.embLookup(.{ .data = t.data_ptr, .dtype = t.dtype }, tok, self.hidden.ptr, self.n_embd);
         }
@@ -896,14 +898,15 @@ pub const Qwen35Model = struct {
 
     const PagedKvView = kvcache.PagedKvView;
 
-    fn getPagedKvView(self: *Qwen35Model, layer: usize) PagedKvView {
-        return PagedKvView.initView(
-            self.seq_table.block_table[layer],
-            self.paged_cache.blocks,
-            self.paged_cache.block_size,
-            self.paged_cache.kv_dim,
-            self.kv_seq_len,
-        );
+    /// Paged view of `layer`'s KV over `seq_len` positions, from the paged or
+    /// the tiered cache. Errors: a tiered block could not be restored from SSD.
+    fn getPagedKvView(self: *Qwen35Model, layer: usize, seq_len: usize) TieredRestoreError!PagedKvView {
+        const table = self.seq_table.block_table[layer];
+        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
+            .{ try tc.residentBlocks(table), tc.kv_dim }
+        else
+            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
+        return PagedKvView.initView(table, blocks, @intCast(model_mod.kvBlockSize(self)), kv_dim, seq_len);
     }
 
     // ---- MLX-aware GEMV dispatch ----
@@ -1147,7 +1150,7 @@ pub const Qwen35Model = struct {
         if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 q_ptr,
-                self.getPagedKvView(li),
+                try self.getPagedKvView(li, self.kv_seq_len),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -1159,7 +1162,7 @@ pub const Qwen35Model = struct {
                 .f32,
             );
         } else {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 q_ptr,
                 kv_view.keys,
                 kv_view.values,
@@ -1174,7 +1177,6 @@ pub const Qwen35Model = struct {
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
                 self.be,
                 null,
-                0,
                 .f32, // PagedKvCache uses f32 blocks
                 .f32,
             );
@@ -1716,7 +1718,7 @@ pub const Qwen35Model = struct {
         self.be.rope(self.k_buf.ptr, self.mtp_kv_seq_len, nkv, hd, self.rope_dim, self.rope_theta);
 
         // SDPA with MTP flat KV cache
-        attn_ops.scaledDotProductAttention(
+        attn_ops.scaledDotProductAttentionWindowed(
             q_ptr,
             self.mtp_kv_keys,
             self.mtp_kv_values,
@@ -1731,7 +1733,6 @@ pub const Qwen35Model = struct {
             1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
             self.be,
             null,
-            0,
             .f32,
             .f32,
         );
@@ -1791,7 +1792,6 @@ pub const Qwen35Model = struct {
     /// Run one token through the model, returning the argmax next token ID.
     pub fn forward(self: *Qwen35Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
-        try model_mod.checkTieredKvSpan(self);
 
         try model_mod.ensureKvBlock(self);
 
@@ -2030,8 +2030,7 @@ pub const Qwen35Model = struct {
     /// - Models with DeltaNet SSM layers (sequential recurrence)
     /// - Tensor parallelism active (TP > 1)
     /// - Single token or chunk_size ≤ 1
-    /// Tokens are appended after the current `kv_seq_len`. Only positions
-    /// inside the first KV block are batched; the rest run through `forward`.
+    /// Tokens are appended after the current `kv_seq_len`.
     pub fn prefill(self: *Qwen35Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return error.MissingTensor;
         if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
@@ -2045,31 +2044,23 @@ pub const Qwen35Model = struct {
             @min(self.chunk_size, self.pf_positions.len)
         else
             1;
-        // sdpaPrefill reads and writes KV through the contiguous first block
-        // (getLayerKvView), so only positions inside it are batched.
-        const n_batched = @min(token_ids.len, model_mod.kvBlockSize(self) -| self.kv_seq_len);
-        if (cs <= 1 or n_batched <= 1) {
+        if (cs <= 1 or token_ids.len == 1) {
             var last: u32 = 0;
             for (token_ids) |tid| last = try self.forward(tid);
             return last;
         }
 
         var offset: usize = 0;
-        while (offset < n_batched) {
-            const chunk_len = @min(cs, n_batched - offset);
+        while (offset < token_ids.len) {
+            const chunk_len = @min(cs, token_ids.len - offset);
             try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
             offset += chunk_len;
-        }
-        if (n_batched < token_ids.len) {
-            var last: u32 = 0;
-            for (token_ids[n_batched..]) |tid| last = try self.forward(tid);
-            return last;
         }
 
         // Final: rmsNorm + logits on the LAST token only.
         // In batched mode, residuals are never deferred, pf_hidden has the
         // complete residual stream, so plain rmsNorm suffices (no addRmsNorm).
-        const last_in_chunk = (n_batched - 1) % cs;
+        const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
@@ -2091,11 +2082,7 @@ pub const Qwen35Model = struct {
         const n_tok = token_ids.len;
         const e: usize = self.n_embd;
 
-        // Ensure KV blocks allocated for all new positions
-        for (0..n_tok) |t| {
-            self.kv_seq_len = base_pos + t;
-            try model_mod.ensureKvBlock(self);
-        }
+        try model_mod.ensureKvBlocksFor(self, base_pos + n_tok);
 
         // Embedding lookup for all tokens (handles visual token injection)
         for (token_ids, 0..) |tid, t| {
@@ -2148,7 +2135,7 @@ pub const Qwen35Model = struct {
     }
 
     /// Batched attention for one layer: norm → QKV GEMM → optional gate/bias/QK-norm
-    /// → RoPE → sdpaPrefill → output GEMM → residual add.
+    /// → RoPE → sdpaPrefillPaged → output GEMM → residual add.
     fn prefillAttention(self: *Qwen35Model, li: u32, n_tok: usize) !void {
         const e: usize = self.n_embd;
         const nh: usize = self.n_head;
@@ -2222,13 +2209,10 @@ pub const Qwen35Model = struct {
             self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, self.rope_dim, self.rope_theta);
         }
 
-        // Fused causal attention
-        const kv_view = self.getLayerKvView(li);
-        const kv_keys_bytes: []u8 = kv_view.keys;
-        const kv_values_bytes: []u8 = kv_view.values;
-        const prev_len: usize = self.pf_positions[0];
+        // Causal attention through the KV block table.
+        self.be.sync();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        self.be.sdpaPrefill(q_ptr, self.pf_k.ptr, self.pf_v.ptr, kv_keys_bytes, kv_values_bytes, self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, scale, .f32, .f32);
+        paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, self.pf_positions[0]), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
 
         // Gate: attn_out *= act(gate), Qwen3.5 Q-projection gate (sigmoid or SiLU)
         if (self.has_gate) {

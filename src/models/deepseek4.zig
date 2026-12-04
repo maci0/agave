@@ -63,8 +63,8 @@ const max_rope_pairs: usize = 32;
 /// Widest compressor projection (`2 * kv_lora_rank` on CSA layers): the
 /// `ape_f32` and `compressed` stack buffers in `attentionLayer`.
 const max_compressor_dim: usize = 2048;
-/// Tokens one weight-stationary MLX Q4 GEMM accumulates: the per-token
-/// accumulator arrays in `BatchedGemmQ4Ctx` and `mlx_ops.mlxGemmQ4`.
+/// Token tile of the weight-stationary MLX Q4 GEMM: the per-token
+/// accumulator arrays in `BatchedGemmQ4Ctx`.
 const max_batched_q4_tokens: usize = 128;
 /// Largest weight `copyWeightsToHeap` copies; bigger ones stay on the mmap.
 const max_heap_copy_bytes: usize = 256 * 1024 * 1024;
@@ -1492,7 +1492,7 @@ pub const Ds4Model = struct {
             }
         } else {
             if (pos + 1 > ds4_raw_attn_window) {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_full.ptr,
                     kv_k_layer,
                     kv_k_layer,
@@ -1507,12 +1507,11 @@ pub const Ds4Model = struct {
                     scale,
                     self.computeBackend(),
                     .{ .start = pos + 1 - ds4_raw_attn_window, .len = ds4_raw_attn_window },
-                    0,
                     self.kv_type,
                     self.kv_type,
                 );
             } else {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_full.ptr,
                     kv_k_layer,
                     kv_k_layer,
@@ -1527,7 +1526,6 @@ pub const Ds4Model = struct {
                     scale,
                     self.computeBackend(),
                     null,
-                    0,
                     self.kv_type,
                     self.kv_type,
                 );
@@ -2221,7 +2219,7 @@ pub const Ds4Model = struct {
             if (emb.dtype == .mlx_q) {
                 // validateTensors requires the companion at init.
                 const c = model_mod.findMlxCompanion(self.fmt, emb, e) orelse return error.MissingTensor;
-                mlx_ops.mlxEmbLookup(self.hc_state[0..e].ptr, @ptrCast(@alignCast(self.heapTensorData(emb))), @ptrCast(@alignCast(c.scales)), @ptrCast(@alignCast(c.biases)), token_id, e, c.bits);
+                mlx_ops.mlxEmbLookupGrouped(self.hc_state[0..e].ptr, @ptrCast(@alignCast(self.heapTensorData(emb))), @ptrCast(@alignCast(c.scales)), @ptrCast(@alignCast(c.biases)), token_id, e, c.bits, c.group_size);
             } else {
                 const row_bytes = backend_mod.weightBytes(emb.dtype, 1, e);
                 quant_ops.dequantToF32(self.hc_state[0..e], self.heapTensorData(emb) + token_id * row_bytes, emb.dtype, e);
@@ -3142,7 +3140,7 @@ pub const Ds4Model = struct {
                                 pool.parallelFor(n_out, 64, @ptrCast(&dctx), DequantCtx.work);
                             } else {
                                 for (0..n_out) |row| {
-                                    mlx_ops.mlxEmbLookup(self.pf_q.ptr + row * n_in, pw, sc, bi, row, n_in, comp.bits);
+                                    mlx_ops.mlxEmbLookupGrouped(self.pf_q.ptr + row * n_in, pw, sc, bi, row, n_in, comp.bits, comp.group_size);
                                 }
                             }
                             // SGEMM: y[n_tok, n_out] = x[n_tok, n_in] × W[n_out, n_in]^T
@@ -3175,7 +3173,7 @@ pub const Ds4Model = struct {
                                     pool.parallelFor(tile_n, 64, @ptrCast(&dctx), DequantRowCtx.work);
                                 } else {
                                     for (0..tile_n) |r| {
-                                        mlx_ops.mlxEmbLookup(self.pf_q.ptr + r * n_in, pw, sc, bi, row_start + r, n_in, comp.bits);
+                                        mlx_ops.mlxEmbLookupGrouped(self.pf_q.ptr + r * n_in, pw, sc, bi, row_start + r, n_in, comp.bits, comp.group_size);
                                     }
                                 }
                                 // SGEMM: y_tile[n_tok, tile_n] = x[n_tok, n_in] × tile_W[tile_n, n_in]^T
@@ -3231,7 +3229,7 @@ pub const Ds4Model = struct {
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const DequantRowCtx = @ptrCast(@alignCast(ctx_ptr));
             for (start..end) |r| {
-                mlx_ops.mlxEmbLookup(ctx.out + r * ctx.k, ctx.pw, ctx.sc, ctx.bi, ctx.row_off + r, ctx.k, ctx.bits);
+                mlx_ops.mlxEmbLookupGrouped(ctx.out + r * ctx.k, ctx.pw, ctx.sc, ctx.bi, ctx.row_off + r, ctx.k, ctx.bits, ctx.gs);
             }
         }
     };
@@ -3249,7 +3247,7 @@ pub const Ds4Model = struct {
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const DequantCtx = @ptrCast(@alignCast(ctx_ptr));
             for (start..end) |row| {
-                mlx_ops.mlxEmbLookup(ctx.out + row * ctx.k, ctx.pw, ctx.sc, ctx.bi, row, ctx.k, ctx.bits);
+                mlx_ops.mlxEmbLookupGrouped(ctx.out + row * ctx.k, ctx.pw, ctx.sc, ctx.bi, row, ctx.k, ctx.bits, ctx.gs);
             }
         }
     };
@@ -3303,54 +3301,65 @@ pub const Ds4Model = struct {
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const BatchedGemmQ4Ctx = @ptrCast(@alignCast(ctx_ptr));
-            // Process output rows [start, end) for all n_tok input vectors
+            // Process output rows [start, end) for all n_tok input vectors,
+            // in token tiles the size of the accumulator arrays.
             for (start..end) |row| {
-                const wr = ctx.pw + row * ctx.wpr;
-                const sr = ctx.sc + row * ctx.gpr;
-                const br = ctx.bi + row * ctx.gpr;
+                var t0: usize = 0;
+                while (t0 < ctx.n_tok) : (t0 += max_batched_q4_tokens) {
+                    ctx.rowTile(row, t0, @min(max_batched_q4_tokens, ctx.n_tok - t0));
+                }
+            }
+        }
 
-                std.debug.assert(ctx.n_tok <= max_batched_q4_tokens);
-                var q_dots: [max_batched_q4_tokens]f32 = undefined;
-                var x_sums: [max_batched_q4_tokens]f32 = undefined;
-                @memset(q_dots[0..ctx.n_tok], 0);
-                @memset(x_sums[0..ctx.n_tok], 0);
+        /// Output `row` for tokens [t0, t0 + n_tok).
+        fn rowTile(ctx: *const BatchedGemmQ4Ctx, row: usize, t0: usize, n_tok: usize) void {
+            std.debug.assert(n_tok <= max_batched_q4_tokens);
+            const x = ctx.x + t0 * ctx.k;
+            const y = ctx.y + t0 * ctx.n_out;
+            const wr = ctx.pw + row * ctx.wpr;
+            const sr = ctx.sc + row * ctx.gpr;
+            const br = ctx.bi + row * ctx.gpr;
 
-                const V = 8; // nibbles_per_u32
-                for (0..ctx.gpr) |g| {
-                    const scale = @import("../ops/quant.zig").bf16ToF32(sr[g]);
-                    const bias = @import("../ops/quant.zig").bf16ToF32(br[g]);
-                    const xo = g * ctx.gs;
-                    const wo = g * (ctx.gs * 4 / 32); // wpg for 4-bit
-                    const elems = @min(ctx.gs, ctx.k - xo);
-                    const full_words = elems / V;
+            var q_dots: [max_batched_q4_tokens]f32 = undefined;
+            var x_sums: [max_batched_q4_tokens]f32 = undefined;
+            @memset(q_dots[0..n_tok], 0);
+            @memset(x_sums[0..n_tok], 0);
 
-                    for (0..full_words) |wi| {
-                        const word = wr[wo + wi];
-                        // Dequant 8 nibbles
-                        var vals: [8]f32 = undefined;
-                        inline for (0..8) |ni| {
-                            vals[ni] = @as(f32, @floatFromInt((word >> @as(u5, @intCast(ni * 4))) & 0xF));
-                        }
-                        // Dot with each token's x vector
-                        for (0..ctx.n_tok) |t_idx| {
-                            const xbase = ctx.x + t_idx * ctx.k + xo + wi * V;
-                            var qd: f32 = 0;
-                            var xs: f32 = 0;
-                            inline for (0..8) |vi| {
-                                qd += xbase[vi] * vals[vi];
-                                xs += xbase[vi];
-                            }
-                            q_dots[t_idx] += qd;
-                            x_sums[t_idx] += xs;
-                        }
+            const V = 8; // nibbles_per_u32
+            for (0..ctx.gpr) |g| {
+                const scale = @import("../ops/quant.zig").bf16ToF32(sr[g]);
+                const bias = @import("../ops/quant.zig").bf16ToF32(br[g]);
+                const xo = g * ctx.gs;
+                const wo = g * (ctx.gs * 4 / 32); // wpg for 4-bit
+                const elems = @min(ctx.gs, ctx.k - xo);
+                const full_words = elems / V;
+
+                for (0..full_words) |wi| {
+                    const word = wr[wo + wi];
+                    // Dequant 8 nibbles
+                    var vals: [8]f32 = undefined;
+                    inline for (0..8) |ni| {
+                        vals[ni] = @as(f32, @floatFromInt((word >> @as(u5, @intCast(ni * 4))) & 0xF));
                     }
-
-                    // Apply scale+bias
-                    for (0..ctx.n_tok) |t_idx| {
-                        ctx.y[t_idx * ctx.n_out + row] += scale * q_dots[t_idx] + bias * x_sums[t_idx];
-                        q_dots[t_idx] = 0;
-                        x_sums[t_idx] = 0;
+                    // Dot with each token's x vector
+                    for (0..n_tok) |t_idx| {
+                        const xbase = x + t_idx * ctx.k + xo + wi * V;
+                        var qd: f32 = 0;
+                        var xs: f32 = 0;
+                        inline for (0..8) |vi| {
+                            qd += xbase[vi] * vals[vi];
+                            xs += xbase[vi];
+                        }
+                        q_dots[t_idx] += qd;
+                        x_sums[t_idx] += xs;
                     }
+                }
+
+                // Apply scale+bias
+                for (0..n_tok) |t_idx| {
+                    y[t_idx * ctx.n_out + row] += scale * q_dots[t_idx] + bias * x_sums[t_idx];
+                    q_dots[t_idx] = 0;
+                    x_sums[t_idx] = 0;
                 }
             }
         }
@@ -3442,7 +3451,7 @@ pub const Ds4Model = struct {
             const q_b = try self.layerTensorReq(li, "attn_q_b.weight");
             // Batched Q_b: use weight-stationary mlxGemmQ4 with thread pool
             // to read the [32768×1024] weight matrix ONCE for all N tokens.
-            if (n > 1 and n <= max_batched_q4_tokens and q_b.dtype == .mlx_q) blk: {
+            if (n > 1 and q_b.dtype == .mlx_q) blk: {
                 const comp = model_mod.findMlxCompanion(self.fmt, q_b, ql) orelse break :blk;
                 if (comp.bits != 4) break :blk;
                 @memset(self.pf_q[0 .. n * nh * kd], 0);
@@ -3564,7 +3573,7 @@ pub const Ds4Model = struct {
                 // gate GEMM: [n, e] × [e, ff] → pf_q_a[0..n*ff] (reuse prefill buffer)
                 // up GEMM: [n, e] × [e, ff] → pf_kv_proj[0..n*ff] (reuse prefill buffer)
                 // This reads gate/up weights ONCE instead of N times.
-                if (n > 1 and n <= max_batched_q4_tokens and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
+                if (n > 1 and self.pf_q_a.len >= n * ff and self.pf_kv_proj.len >= n * ff and gt.dtype == .mlx_q) {
                     // Weight-stationary batched MLX-Q4 GEMM: read weights ONCE for all N tokens.
                     // Requires companion scale/bias tensors (MLX affine format).
                     const g_comp = model_mod.findMlxCompanion(self.fmt, gt, e);
@@ -4579,4 +4588,17 @@ test "Ds4 preadExpert reads into the pool only when the whole expert fits" {
     try std.testing.expectEqualStrings("4567", pool[0..4]);
     // Larger than a slot: the mmap bytes, never a truncated pool copy.
     try std.testing.expectEqual(@as([*]const u8, image.ptr), m.preadExpert(image.ptr, image.len, 0));
+}
+
+test "Ds4 batched MLX Q4 GEMM handles more tokens than one accumulator tile" {
+    const n_tok = max_batched_q4_tokens + 3;
+    const pw = [_]u32{0x76543210};
+    const sc = [_]u16{0x3F80}; // bf16(1.0)
+    const bi = [_]u16{0x0000};
+    var x: [n_tok * 8]f32 = undefined;
+    for (0..n_tok) |t| @memset(x[t * 8 ..][0..8], @floatFromInt(t + 1));
+    var y: [n_tok]f32 = @splat(0);
+    var ctx: Ds4Model.BatchedGemmQ4Ctx = .{ .x = &x, .pw = &pw, .sc = &sc, .bi = &bi, .y = &y, .n_tok = n_tok, .n_out = 1, .k = 8, .gs = 8, .gpr = 1, .wpr = 1 };
+    Ds4Model.BatchedGemmQ4Ctx.work(@ptrCast(&ctx), 0, 1);
+    for (y, 0..) |v, t| try std.testing.expectApproxEqAbs(28.0 * @as(f32, @floatFromInt(t + 1)), v, 1e-2);
 }

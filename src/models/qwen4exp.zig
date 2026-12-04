@@ -1113,7 +1113,7 @@ pub const Qwen4ExpModel = struct {
         const use_sparse = ratio > 0 and n_after > width_cap;
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         if (!use_sparse) {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 q_ptr,
                 self.qsa_k[slot],
                 self.qsa_v[slot],
@@ -1128,7 +1128,6 @@ pub const Qwen4ExpModel = struct {
                 scale,
                 self.be,
                 null,
-                0,
                 .f32,
                 .f32,
             );
@@ -1231,7 +1230,7 @@ pub const Qwen4ExpModel = struct {
         // `last`; passing the gathered row itself would alias the copy.
         const last = width - 1;
         std.debug.assert(selected[last] == pos);
-        attn_ops.scaledDotProductAttention(
+        attn_ops.scaledDotProductAttentionWindowed(
             q_ptr,
             self.gather_k,
             self.gather_v,
@@ -1246,7 +1245,6 @@ pub const Qwen4ExpModel = struct {
             scale,
             self.be,
             null,
-            0,
             .f32,
             .f32,
         );

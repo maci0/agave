@@ -20,6 +20,7 @@ const PagedKvCache = @import("../kvcache/manager.zig").PagedKvCache;
 const SeqBlockTable = @import("../kvcache/manager.zig").SeqBlockTable;
 const BlockAllocator = @import("../kvcache/block_allocator.zig").BlockAllocator;
 const TieredBlockAllocator = @import("../kvcache/block_allocator.zig").TieredBlockAllocator;
+const TieredAppendError = @import("../kvcache/block_allocator.zig").TieredAppendError;
 
 /// Vision encoder for multimodal models (SigLIP-2, CLIP-like image embedding).
 pub const VisionEncoder = @import("vision.zig").VisionEncoder;
@@ -77,6 +78,13 @@ pub const ForwardError = error{
     NcclAllReduceFailed,
     BufferTooLarge,
     InvalidFormat,
+    /// A tiered KV block on SSD could not be restored to RAM: no SSD tier
+    /// configured, the block was never spilled, the read failed or came back
+    /// short, or its offset overflowed (`tiered.RestoreError`).
+    SsdNotConfigured,
+    SsdBlockNotSpilled,
+    ReadError,
+    Overflow,
 };
 
 /// Model interface, all models implement this via comptime vtable generation.
@@ -887,17 +895,6 @@ pub fn kvBlockSize(self: anytype) usize {
     return if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
 }
 
-/// Fail with `KVCacheFull` when the next position would leave the first
-/// tiered KV block. Tiered blocks have no paged SDPA view, so a model that
-/// attends over its first block (`getLayerKvView`) holds one tiered block of
-/// context; past it, SDPA would read beyond that block.
-/// The model struct must have fields: tiered_cache, kv_seq_len.
-pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
-    if (self.tiered_cache) |tc| {
-        if (self.kv_seq_len >= tc.block_size) return error.KVCacheFull;
-    }
-}
-
 /// Warn at init when `--kv-type` asks for anything but f32 from a model whose
 /// KV is f32 paged blocks: the CPU `sdpaPaged` reads and writes f32 whatever
 /// type it is passed, so block 0 must be f32 too or the first paged step
@@ -907,12 +904,11 @@ pub fn warnKvTypesIgnored(comptime model_name: []const u8, kv_type_k: KvQuantTyp
     std.log.warn(model_name ++ ": KV cache stays f32, requested K {s} / V {s} is not supported", .{ kv_type_k.name(), kv_type_v.name() });
 }
 
-/// True when the next position falls outside paged KV block 0, so attention
-/// must read through the paged block table instead of block 0 alone.
-/// Always false under a tiered cache: `checkTieredKvSpan` stops it first.
+/// True when the next position falls outside KV block 0, so attention must
+/// read through the block table (`PagedKvView`) instead of block 0 alone.
 /// The model struct must have fields: tiered_cache, paged_cache, kv_seq_len.
 pub fn spansKvBlocks(self: anytype) bool {
-    return self.tiered_cache == null and self.kv_seq_len >= self.paged_cache.block_size;
+    return self.kv_seq_len >= kvBlockSize(self);
 }
 
 /// Append paged KV blocks until `seq_table` covers `max_seq_len` positions.
@@ -924,29 +920,33 @@ pub fn reservePagedKvBlocks(block_allocator: *BlockAllocator, seq_table: *SeqBlo
     while (seq_table.block_table[0].len < needed) try block_allocator.appendBlock(seq_table);
 }
 
-/// Ensure a KV cache block is allocated for the next token position.
-/// Called at the start of each forward() pass. Paged tables are reserved to
-/// `max_seq_len` (`reservePagedKvBlocks`) and tiered sequences stop at their
-/// first block (`checkTieredKvSpan`), so this appends only when a reset could
-/// not reserve the full table.
+/// Append KV blocks until `seq_table` covers `n_positions` positions.
+/// Paged tables are reserved to `max_seq_len` (`reservePagedKvBlocks`), so
+/// this appends only after a reset that could not reserve them. Tiered
+/// sequences grow here one block at a time; that `appendBlock` reallocates
+/// the block tables, once per block boundary.
 ///
 /// The model struct must have fields: tiered_cache, paged_cache,
-/// kv_seq_len, seq_table, tiered_block_allocator, block_allocator.
+/// seq_table, tiered_block_allocator, block_allocator.
 ///
 /// The error set is spelled out: a generic function with an inferred error
 /// set gets the global one, which every model's forward() then inherits and
 /// the vtable cannot narrow back to ForwardError.
-pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
+pub fn ensureKvBlocksFor(self: anytype, n_positions: usize) TieredAppendError!void {
     const bs = kvBlockSize(self);
-    const current_blocks = self.seq_table.block_table[0].len;
-    const needed_blocks = (self.kv_seq_len + 1 + bs - 1) / bs;
-    if (needed_blocks > current_blocks) {
+    while (self.seq_table.block_table[0].len * bs < n_positions) {
         if (self.tiered_block_allocator) |*ta| {
             try ta.appendBlock(&self.seq_table);
         } else {
             try self.block_allocator.appendBlock(&self.seq_table);
         }
     }
+}
+
+/// `ensureKvBlocksFor` the next token position. Called at the start of
+/// each forward() pass. The model struct must also have `kv_seq_len`.
+pub fn ensureKvBlock(self: anytype) TieredAppendError!void {
+    return ensureKvBlocksFor(self, self.kv_seq_len + 1);
 }
 
 /// Reset the paged KV cache for a new conversation: free all blocks in the
@@ -2441,12 +2441,8 @@ test "resetKvCache frees old blocks and resets sequence state" {
         .max_seq_len = 12,
         .cancelled = std.atomic.Value(bool).init(true),
     };
-    // Grow to 2 blocks per layer first (kv_seq_len = 7 needs blocks 0 and 1).
-    // ensureKvBlock appends ONE block per call (the next forward step then
-    // crosses the next boundary), so call twice to reach 2 blocks per layer.
-    try ensureKvBlock(&mock);
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
-    mock.kv_seq_len = 7;
+    // kv_seq_len = 7: the next position (7) needs blocks 0 and 1, and
+    // ensureKvBlock appends both.
     try ensureKvBlock(&mock);
     try std.testing.expectEqual(@as(usize, 2), mock.seq_table.block_table[0].len);
     const free_before_reset = paged.freeCount();

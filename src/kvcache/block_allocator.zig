@@ -20,12 +20,16 @@ fn allocateSeqTableImpl(allocator: Allocator, n_layers: usize) !SeqBlockTable {
 /// Errors from appending a block to every layer of a sequence table.
 pub const AppendError = error{ OutOfBlocks, OutOfMemory };
 
+/// Errors from appending a tiered block: `AppendError` plus the SSD restore
+/// failures `TieredKvCache.allocBlock` can hit (`tiered.RestoreError`).
+pub const TieredAppendError = AppendError || error{ SsdNotConfigured, SsdBlockNotSpilled, ReadError, Overflow };
+
 /// Shared helper: append one physical block from `cache` to every layer.
 /// Grows every layer table into new memory first and takes blocks only after,
 /// so a failure at any layer leaves `seq_table` untouched and every taken
 /// block back in the pool (a block freed but left in a table would be freed
 /// again by `freeSeqTable` and handed to two sequences).
-fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anytype) AppendError!void {
+fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anytype) (if (@TypeOf(cache) == *PagedKvCache) AppendError else TieredAppendError)!void {
     const new_tables = try allocator.alloc([]u32, seq_table.block_table.len);
     defer allocator.free(new_tables);
     var grown: usize = 0;
@@ -42,10 +46,8 @@ fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anyty
         t[t.len - 1] = switch (@TypeOf(cache)) {
             *PagedKvCache => cache.allocBlock() orelse return error.OutOfBlocks,
             *TieredKvCache => cache.allocBlock() catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                // AppendError is fixed by model.ensureKvBlock; an SSD read or
-                // write failure surfaces as a block that could not be had.
-                else => error.OutOfBlocks,
+                error.OutOfKvMemory => error.OutOfBlocks,
+                else => |e| e,
             },
             else => @compileError("unsupported cache type"),
         };
@@ -139,7 +141,7 @@ pub const TieredBlockAllocator = struct {
 
     /// Append a new physical block to each layer of the sequence table.
     /// Each layer gets its own independent block.
-    pub fn appendBlock(self: *TieredBlockAllocator, seq_table: *SeqBlockTable) AppendError!void {
+    pub fn appendBlock(self: *TieredBlockAllocator, seq_table: *SeqBlockTable) TieredAppendError!void {
         const free_ct = self.cache.vram_free_list.items.len + self.cache.ram_free_list.items.len + self.cache.ssd_free_list.items.len;
         if (free_ct < seq_table.block_table.len) return error.OutOfBlocks;
         return appendBlockImpl(self.allocator, seq_table, self.cache);
