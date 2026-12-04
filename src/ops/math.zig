@@ -16,6 +16,8 @@ pub const gelu_clamp_hi: f32 = 10.0;
 pub const gelu_clamp_lo: f32 = -10.0;
 /// Maximum top-k value for stack-allocated selection buffer in sampleToken.
 pub const max_top_k: usize = 1024;
+/// Largest DRY `allowed_length` the CLI and server accept.
+pub const max_dry_length: u32 = 16;
 /// Maximum candidates for top-p nucleus sampling buffer.
 /// Caps the number of probabilities tracked during threshold computation.
 const nucleus_max_candidates: usize = 1024;

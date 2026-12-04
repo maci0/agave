@@ -493,12 +493,12 @@ All sampling-related flags accepted by the `agave` binary, with their defaults f
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
 | `--temperature` | `-t` | `0` | Sampling temperature; 0 = greedy (argmax) |
-| `--top-k` | | `0` | Top-k sampling; 0 = disabled (consider all tokens) |
+| `--top-k` | | `0` | Top-k sampling; 0 = disabled (consider all tokens), max 1024 |
 | `--top-p` | | `1.0` | Nucleus sampling threshold |
 | `--min-p` | | `0` | Min-p threshold: keep tokens with prob ≥ min_p × max_prob |
 | `--repeat-penalty` | | `1.0` | Multiplicative repetition penalty |
 | `--dry-multiplier` | | `0` | DRY n-gram repetition penalty multiplier; 0 = disabled |
-| `--dry-length` | | `2` | DRY minimum n-gram length to penalize |
+| `--dry-length` | | `2` | DRY minimum n-gram length to penalize, 1..16 |
 | `--xtc-probability` | | `0` | XTC exclude-top-choices probability; 0 = disabled |
 | `--xtc-threshold` | | `0.1` | XTC probability threshold for exclusion |
 | `--mirostat-mode` | | `0` | Mirostat mode: 0 = disabled, 2 = Mirostat 2.0 |

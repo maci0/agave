@@ -531,11 +531,11 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "max-tokens", .short = 'n', .kind = .option, .help = "Maximum tokens to generate [default: 512]." },
     .{ .long = "temperature", .short = 't', .kind = .option, .help = "Sampling temperature, 0 = greedy [default: 0]." },
     .{ .long = "top-p", .kind = .option, .help = "Nucleus sampling threshold [default: 1.0]." },
-    .{ .long = "top-k", .kind = .option, .help = "Top-k sampling, 0 = disabled [default: 0]." },
+    .{ .long = "top-k", .kind = .option, .help = "Top-k sampling, 0 = disabled, max 1024 [default: 0]." },
     .{ .long = "min-p", .kind = .option, .help = "Min-p sampling threshold [default: 0]." },
     .{ .long = "repeat-penalty", .kind = .option, .help = "Repetition penalty [default: 1.0]." },
     .{ .long = "dry-multiplier", .kind = .option, .help = "DRY n-gram repetition penalty multiplier [default: 0]." },
-    .{ .long = "dry-length", .kind = .option, .help = "DRY minimum n-gram length to penalize [default: 2]." },
+    .{ .long = "dry-length", .kind = .option, .help = "DRY minimum n-gram length to penalize, 1..16 [default: 2]." },
     .{ .long = "xtc-probability", .kind = .option, .help = "XTC exclude-top-choices probability [default: 0]." },
     .{ .long = "xtc-threshold", .kind = .option, .help = "XTC probability threshold for exclusion [default: 0.1]." },
     .{ .long = "mirostat-mode", .kind = .option, .help = "Mirostat mode: 0=disabled, 2=Mirostat 2.0 [default: 0]." },
@@ -1150,8 +1150,14 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     // Validate DRY minimum n-gram length (0 would match everything)
     if (parseU32(res.option("dry-length"), "dry-length")) |dl| {
-        if (dl == 0) {
-            eprint("Error: --dry-length must be >= 1\n", .{});
+        if (dl == 0 or dl > math_ops.max_dry_length) {
+            eprint("Error: --dry-length must be 1..{d}\n", .{math_ops.max_dry_length});
+            usageExit();
+        }
+    }
+    if (parseU32(res.option("top-k"), "top-k")) |k| {
+        if (k > math_ops.max_top_k) {
+            eprint("Error: --top-k must be 0..{d}\n", .{math_ops.max_top_k});
             usageExit();
         }
     }

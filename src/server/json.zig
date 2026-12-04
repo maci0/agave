@@ -508,7 +508,7 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
             const raw = extractFloatField(body, "dry_multiplier") orelse 0;
             break :blk if (std.math.isFinite(raw)) @max(raw, 0) else 0;
         },
-        .dry_allowed_length = @intCast(@min(extractIntField(body, "dry_allowed_length") orelse 2, 16)),
+        .dry_allowed_length = @intCast(@min(extractIntField(body, "dry_allowed_length") orelse 2, math_ops.max_dry_length)),
         .mirostat = @intCast(@min(extractIntField(body, "mirostat") orelse 0, 2)),
         .mirostat_tau = blk: {
             const raw = extractFloatField(body, "mirostat_tau") orelse 5.0;
