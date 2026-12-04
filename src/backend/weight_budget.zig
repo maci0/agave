@@ -26,6 +26,10 @@ const nil: u32 = std.math.maxInt(u32);
 /// Eviction policy. See `WeightBudget.policy`.
 pub const Policy = enum { lru, mru };
 
+/// Byte-budgeted recency list over a GPU backend's weight-cache keys.
+/// Owns only its node array and index map; the device buffers named by the
+/// keys stay owned by the backend, which frees the ones `admit` and
+/// `setBudget` report as evicted.
 pub const WeightBudget = struct {
     const Node = struct {
         key: usize = 0,
@@ -68,7 +72,7 @@ pub const WeightBudget = struct {
     /// `capacity` bounds distinct live keys, not bytes: a key beyond it is
     /// reported as un-admittable rather than silently replacing another, so the
     /// caller uploads it untracked instead of losing a buffer it still uses.
-    pub fn init(allocator: std.mem.Allocator, capacity: usize, budget_bytes: usize) !WeightBudget {
+    pub fn init(allocator: std.mem.Allocator, capacity: usize, budget_bytes: usize) error{OutOfMemory}!WeightBudget {
         std.debug.assert(capacity > 0);
         const nodes = try allocator.alloc(Node, capacity);
         errdefer allocator.free(nodes);
@@ -91,6 +95,8 @@ pub const WeightBudget = struct {
         };
     }
 
+    /// Free the node array and index map. `allocator` must be the one passed
+    /// to `init`. Device buffers for still-tracked keys are the caller's.
     pub fn deinit(self: *WeightBudget, allocator: std.mem.Allocator) void {
         allocator.free(self.nodes);
         self.index.deinit(allocator);
@@ -215,19 +221,14 @@ pub const WeightBudget = struct {
         // touch. Leave it untracked and let the caller upload it directly.
         if (bytes > self.budget_bytes) return .{ .evicted = evict_buf[0..0], .tracked = false };
 
-        var n_evicted: usize = 0;
-        while (self.used_bytes + bytes > self.budget_bytes or self.free_head == nil) {
-            const victim = if (self.policy == .lru) self.lru else self.mru;
-            if (victim == nil) break; // nothing left to reclaim
-            if (n_evicted == evict_buf.len) return .{ .evicted = evict_buf[0..n_evicted], .tracked = false };
-            evict_buf[n_evicted] = self.nodes[victim].key;
-            n_evicted += 1;
-            _ = self.remove(self.nodes[victim].key);
-            self.evictions += 1;
+        const n_evicted = self.makeRoom(bytes, null, evict_buf);
+        // Still short: the evict buffer filled first. An empty list cannot be
+        // short of bytes here, since `bytes` fits the whole budget.
+        if (self.used_bytes + bytes > self.budget_bytes or self.free_head == nil) {
+            return .{ .evicted = evict_buf[0..n_evicted], .tracked = false };
         }
 
         const i = self.free_head;
-        if (i == nil) return .{ .evicted = evict_buf[0..n_evicted], .tracked = false };
         self.free_head = self.nodes[i].next;
         self.nodes[i] = .{ .key = key, .bytes = bytes, .live = true };
         self.linkMru(i);
