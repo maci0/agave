@@ -47,6 +47,7 @@ const shm_O_RDWR: c_int = 0o2;
 const shm_PROT_RW: c_int = 0x1 | 0x2;
 const shm_MAP_SHARED: c_int = 0x01;
 
+/// Kind of tensor-parallel link between ranks.
 pub const TransportKind = enum { tcp, shm, nccl, rccl };
 
 /// SIMD-accelerated element-wise add: dst[i] += src[i] for n floats.
@@ -105,7 +106,6 @@ fn waitReady(fd: c_int, events: @TypeOf(posix.POLL.IN), budget_ms: i64, poll_err
         if (sim_clock.monoMilli() >= deadline) return 0;
         if (virtual) sim_clock.advanceMs(poll_slice_ms);
     }
-    unreachable;
 }
 
 /// Wait until `flag` equals `want`, or return `error.Timeout` once the bound is
@@ -274,7 +274,7 @@ pub const Transport = struct {
 
         var addr: std.posix.sockaddr.in = .{
             .port = std.mem.nativeToBig(u16, port),
-            .addr = @as(u32, host[0]) | (@as(u32, host[1]) << 8) | (@as(u32, host[2]) << 16) | (@as(u32, host[3]) << 24),
+            .addr = std.mem.bytesToValue(u32, &host), // network byte order, as host[] holds it
         };
 
         // Non-blocking connect bounded by poll(): an unreachable address would
@@ -287,7 +287,6 @@ pub const Transport = struct {
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) {
             const ready = waitReady(fd, posix.POLL.OUT, tcp_connect_timeout_ms, error.ConnectFailed) catch return error.ConnectFailed;
             if (ready == 0) return error.ConnectTimeout;
-            if (ready < 1) return error.ConnectFailed;
             var so_err: c_int = 0;
             var so_len: c.socklen_t = @sizeOf(c_int);
             if (c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&so_err), &so_len) != 0 or so_err != 0) {
@@ -315,7 +314,6 @@ pub const Transport = struct {
         // strands rank 0 on a listen socket for the life of the process.
         const ready = waitReady(listen_fd, posix.POLL.IN, tcp_accept_timeout_ms, error.AcceptFailed) catch return error.AcceptFailed;
         if (ready == 0) return error.AcceptTimeout;
-        if (ready < 1) return error.AcceptFailed;
         var addr: std.posix.sockaddr.in = undefined;
         var addr_len: c.socklen_t = @sizeOf(@TypeOf(addr));
         const fd = c.accept(listen_fd, @ptrCast(&addr), &addr_len);

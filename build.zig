@@ -229,17 +229,14 @@ pub fn build(b: *std.Build) void {
         fix_obj.addFileArg(b.path("src/backend/kernels/rocm/fix_kd_isa.py"));
         fix_obj.addFileArg(obj.getEmittedBin());
         const fixed_obj = fix_obj.addOutputFileArg2("kernels_fixed.o", .{});
-        fix_obj.step.dependOn(&obj.step);
 
         const link = std.Build.Step.Run.create(b, "link kernels.hsaco");
         link.addFileArg(ld_lld);
         link.addArgs(&.{ "-shared", "-o" });
         const hsaco_out = link.addOutputFileArg2("kernels.hsaco", .{});
         link.addFileArg(fixed_obj);
-        link.step.dependOn(&fix_obj.step);
 
         const install_hsaco = b.addInstallFile(hsaco_out, "rocm/kernels.hsaco");
-        install_hsaco.step.dependOn(&link.step);
         amdgcn_step.dependOn(&install_hsaco.step);
     }
 
@@ -312,7 +309,7 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Only run tests whose name contains this substring (repeatable)",
     ) orelse &.{};
-    if (test_filters.len != 0) _ = rejectEmptyTestFilters(b, test_filters);
+    if (test_filters.len != 0) rejectEmptyTestFilters(b, test_filters);
 
     // Test modules use ReleaseSafe so std.debug.assert / unreachable fire.
     // Reusing mod_rel (ReleaseFast) silently no-ops ~400 assert-based checks
@@ -852,9 +849,9 @@ fn linkPlatform(
 /// GPU-guarded test on a CPU-only host) still passes the check; the failure
 /// this catches is the typo, which matches nothing at all.
 ///
-/// Returns null when every filter matched, and otherwise prints why and aborts
+/// Returns when every filter matched, and otherwise prints why and aborts
 /// the configure before any test artifact is compiled.
-fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) ?void {
+fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) void {
     // The scan reads src/ and tests/ recursively at configure time, which
     // dependOnDirectoryContents cannot express (it is not recursive); without
     // this, a cached configuration would skip the check after a test rename.
@@ -871,7 +868,7 @@ fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) ?void {
         defer dir.close(io);
         var walker = dir.walk(arena) catch @panic("out of memory");
         defer walker.deinit();
-        while (walker.next(io) catch null) |entry| {
+        while (walker.next(io) catch |err| std.debug.panic("scanning {s}/ for test names: {t}", .{ root, err })) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
             const source = dir.readFileAlloc(io, entry.path, arena, max_source_bytes) catch continue;
             var lines = std.mem.splitScalar(u8, source, '\n');
@@ -895,7 +892,6 @@ fn rejectEmptyTestFilters(b: *std.Build, filters: []const []const u8) ?void {
         );
         std.process.exit(1);
     }
-    return null;
 }
 
 /// Name of a `test "name" {` declaration, or null for any other line.

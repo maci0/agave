@@ -220,13 +220,14 @@ pub const PpmImage = struct {
     height: u32,
 };
 
-/// Parse a PPM P6 image from raw bytes.
-///
-/// PPM P6 format: "P6" magic, optional '#' comments, width/height/maxval
-/// header, then width * height * 3 raw RGB bytes.
-///
-/// Returns a PpmImage whose `pixels` field borrows from `data` (no allocation).
-pub fn decodePpm(data: []const u8) ImageError!PpmImage {
+/// PPM P6 header fields, with the offset where the RGB bytes start.
+const PpmHeader = struct { width: u32, height: u32, data_start: usize };
+/// Bytes of a PPM file `getImageDimensions` reads to find the header.
+const ppm_header_max_bytes = 256;
+
+/// Parse a PPM P6 header ("P6", optional '#' comments, width, height,
+/// maxval, one whitespace byte). Shared by `decodePpm` and `getImageDimensions`.
+fn parsePpmHeader(data: []const u8) ImageError!PpmHeader {
     if (data.len < 3) return error.InvalidImageFormat;
     if (data[0] != 'P' or data[1] != '6') return error.InvalidImageFormat;
     var pos: usize = 2;
@@ -265,15 +266,25 @@ pub fn decodePpm(data: []const u8) ImageError!PpmImage {
     if (width > max_image_dimension or height > max_image_dimension) return error.InvalidImageSize;
 
     if (pos < data.len) pos += 1;
+    return .{ .width = width, .height = height, .data_start = pos };
+}
 
-    const src_pixels: usize = std.math.mul(usize, std.math.mul(usize, @as(usize, width), height) catch
+/// Parse a PPM P6 image from raw bytes.
+///
+/// PPM P6 format: "P6" magic, optional '#' comments, width/height/maxval
+/// header, then width * height * 3 raw RGB bytes.
+///
+/// Returns a PpmImage whose `pixels` field borrows from `data` (no allocation).
+pub fn decodePpm(data: []const u8) ImageError!PpmImage {
+    const hdr = try parsePpmHeader(data);
+    const src_pixels: usize = std.math.mul(usize, std.math.mul(usize, @as(usize, hdr.width), hdr.height) catch
         return error.InvalidImageSize, rgb_channels) catch return error.InvalidImageSize;
-    if (pos + src_pixels > data.len) return error.InvalidImageSize;
+    if (hdr.data_start + src_pixels > data.len) return error.InvalidImageSize;
 
     return .{
-        .pixels = data[pos..][0..src_pixels],
-        .width = width,
-        .height = height,
+        .pixels = data[hdr.data_start..][0..src_pixels],
+        .width = hdr.width,
+        .height = hdr.height,
     };
 }
 
@@ -300,7 +311,7 @@ pub const ImageDims = struct {
 
 /// Read image dimensions from a file without full decoding.
 /// Supports PNG (reads IHDR) and PPM (reads header).
-pub fn getImageDimensions(allocator: Allocator, io: Io, path: []const u8) !ImageDims {
+pub fn getImageDimensions(io: Io, path: []const u8) !ImageDims {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var header: [32]u8 = undefined;
@@ -314,29 +325,10 @@ pub fn getImageDimensions(allocator: Allocator, io: Io, path: []const u8) !Image
         return .{ .width = w, .height = h };
     }
     if (std.mem.eql(u8, header[0..ppm_magic.len], &ppm_magic)) {
-        // PPM P6: read header to get width and height
-        const max_hdr: usize = 256;
-        const hdr_buf = try allocator.alloc(u8, max_hdr);
-        defer allocator.free(hdr_buf);
-        const hdr_n = try file.readPositionalAll(io, hdr_buf, 0);
-        var pos: usize = 3; // skip "P6\n"
-        while (pos < hdr_n and hdr_buf[pos] == '#') { // skip comments
-            while (pos < hdr_n and hdr_buf[pos] != '\n') pos += 1;
-            pos += 1;
-        }
-        // Parse width and height with overflow protection
-        var w: u32 = 0;
-        while (pos < hdr_n and hdr_buf[pos] >= '0' and hdr_buf[pos] <= '9') : (pos += 1) {
-            w = std.math.mul(u32, w, 10) catch return error.InvalidImageSize;
-            w = std.math.add(u32, w, @as(u32, hdr_buf[pos] - '0')) catch return error.InvalidImageSize;
-        }
-        pos += 1; // skip space
-        var h: u32 = 0;
-        while (pos < hdr_n and hdr_buf[pos] >= '0' and hdr_buf[pos] <= '9') : (pos += 1) {
-            h = std.math.mul(u32, h, 10) catch return error.InvalidImageSize;
-            h = std.math.add(u32, h, @as(u32, hdr_buf[pos] - '0')) catch return error.InvalidImageSize;
-        }
-        if (w > 0 and h > 0) return .{ .width = w, .height = h };
+        var hdr_buf: [ppm_header_max_bytes]u8 = undefined;
+        const hdr_n = try file.readPositionalAll(io, &hdr_buf, 0);
+        const hdr = parsePpmHeader(hdr_buf[0..hdr_n]) catch return error.InvalidImageSize;
+        return .{ .width = hdr.width, .height = hdr.height };
     }
     return error.InvalidImageSize;
 }
@@ -448,7 +440,7 @@ fn decompressZlib(allocator: Allocator, compressed: []const u8, expected_size: u
 
     const cap = std.math.add(usize, expected_size, 1) catch return error.DecompressionFailed;
     const buf = try allocator.alloc(u8, cap);
-    defer allocator.free(buf);
+    errdefer allocator.free(buf);
     var writer: std.Io.Writer = .fixed(buf);
 
     _ = decompress.reader.streamRemaining(&writer) catch |err| {
@@ -457,7 +449,8 @@ fn decompressZlib(allocator: Allocator, compressed: []const u8, expected_size: u
     };
 
     if (writer.end != expected_size) return error.DecompressionFailed;
-    return allocator.dupe(u8, buf[0..writer.end]) catch return error.OutOfMemory;
+    // The extra byte only detects overlong streams; drop it.
+    return allocator.realloc(buf, expected_size);
 }
 
 /// Reconstruct filtered scanlines in-place.
@@ -522,12 +515,12 @@ fn unfilterScanlines(data: []u8, width: usize, height: usize, bpp: usize) !void 
 /// Returns the neighbor value closest to the linear predictor p = a + b - c.
 inline fn paethPredictor(a: i16, b: i16, c: i16) u8 {
     const p = a + b - c;
-    const pa = @as(u16, @intCast(if (p >= a) p - a else a - p));
-    const pb = @as(u16, @intCast(if (p >= b) p - b else b - p));
-    const pc = @as(u16, @intCast(if (p >= c) p - c else c - p));
-    if (pa <= pb and pa <= pc) return @intCast(@as(u16, @intCast(a)));
-    if (pb <= pc) return @intCast(@as(u16, @intCast(b)));
-    return @intCast(@as(u16, @intCast(c)));
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    if (pa <= pb and pa <= pc) return @intCast(a);
+    if (pb <= pc) return @intCast(b);
+    return @intCast(c);
 }
 
 // ── Tests ───────────────────────────────────────────────────────

@@ -22,6 +22,8 @@ const Allocator = std.mem.Allocator;
 /// Maximum supported embedding dimension. Larger models are rejected at init
 /// so apply() stays a bounded, allocation-free walk of the direction vector.
 const max_embd_dim: usize = 16384;
+/// f32 lanes in the steering dot-product accumulator.
+const steer_lanes = 8;
 
 /// Applies pre-computed direction vectors to steer FFN and attention outputs
 /// at each transformer layer, enabling controllable generation without
@@ -39,16 +41,21 @@ pub const DirectionalSteering = struct {
     /// Attention output steering scale (0 = disabled).
     attn_scale: f32,
 
-    /// Initialize from pre-loaded f32 data (caller reads the file).
-    /// `data` must contain exactly n_layers × n_embd floats.
-    /// The steering struct takes ownership of the allocation.
+    /// Errors from validating direction data.
+    pub const DataError = error{ EmbeddingTooLarge, SteeringFileSizeMismatch, SteeringFileNotFinite };
+    /// Errors from `init`: opening and reading the file, then `DataError`.
+    pub const InitError = DataError || std.Io.File.OpenError || error{ OutOfMemory, SteeringFileShortRead };
+
+    /// Validate pre-loaded direction data and wrap it. `data` must hold
+    /// exactly n_layers × n_embd finite floats. The struct borrows `data`;
+    /// `deinit` frees it with the allocator passed there.
     pub fn initFromData(
         data: []const f32,
         n_layers: u32,
         n_embd: u32,
         ffn_scale: f32,
         attn_scale: f32,
-    ) !DirectionalSteering {
+    ) DataError!DirectionalSteering {
         if (n_embd > max_embd_dim) return error.EmbeddingTooLarge;
         // n_layers comes from model metadata, so the product can wrap a usize.
         const expected_floats = std.math.mul(usize, @as(usize, n_layers), @as(usize, n_embd)) catch return error.SteeringFileSizeMismatch;
@@ -57,6 +64,14 @@ pub const DirectionalSteering = struct {
                 data.len, expected_floats, n_layers, n_embd,
             });
             return error.SteeringFileSizeMismatch;
+        }
+        // A single non-finite value makes the dot product NaN, which spreads
+        // through the whole hidden state and silences every later layer.
+        for (data, 0..) |d, i| {
+            if (!std.math.isFinite(d)) {
+                std.log.err("steering: non-finite direction at index {d}", .{i});
+                return error.SteeringFileNotFinite;
+            }
         }
 
         return DirectionalSteering{
@@ -68,8 +83,8 @@ pub const DirectionalSteering = struct {
         };
     }
 
-    /// Load direction vectors from a flat f32 file via Io.
-    /// File must contain exactly n_layers × n_embd × 4 bytes.
+    /// Load direction vectors from a flat f32 file via Io and validate them
+    /// with `initFromData`. The file must hold exactly n_layers × n_embd × 4 bytes.
     pub fn init(
         allocator: Allocator,
         io: std.Io,
@@ -78,11 +93,10 @@ pub const DirectionalSteering = struct {
         n_embd: u32,
         ffn_scale: f32,
         attn_scale: f32,
-    ) !DirectionalSteering {
+    ) InitError!DirectionalSteering {
         if (n_embd > max_embd_dim) return error.EmbeddingTooLarge;
         // Both products come from model metadata (n_layers) and would wrap a
-        // usize, letting `bytes` extend past the allocation and letting apply()
-        // index with the true layer count. Fail closed instead.
+        // usize, letting `bytes` extend past the allocation. Fail closed instead.
         const expected_floats = std.math.mul(usize, @as(usize, n_layers), @as(usize, n_embd)) catch return error.SteeringFileSizeMismatch;
         const expected_bytes = std.math.mul(usize, expected_floats, @sizeOf(f32)) catch return error.SteeringFileSizeMismatch;
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -91,7 +105,7 @@ pub const DirectionalSteering = struct {
         const directions = try allocator.alloc(f32, expected_floats);
         errdefer allocator.free(directions);
 
-        const bytes: []u8 = @as([*]u8, @ptrCast(directions.ptr))[0..expected_bytes];
+        const bytes: []u8 = std.mem.sliceAsBytes(directions);
         const bytes_read = file.readPositionalAll(io, bytes, 0) catch |err| {
             std.log.err("steering: read failed: {}", .{err});
             return error.SteeringFileShortRead;
@@ -102,23 +116,7 @@ pub const DirectionalSteering = struct {
             });
             return error.SteeringFileSizeMismatch;
         }
-
-        // A single non-finite value makes the dot product NaN, which spreads
-        // through the whole hidden state and silences every later layer.
-        for (directions, 0..) |d, i| {
-            if (!std.math.isFinite(d)) {
-                std.log.err("steering: non-finite direction at index {d}", .{i});
-                return error.SteeringFileNotFinite;
-            }
-        }
-
-        return DirectionalSteering{
-            .directions = directions,
-            .n_layers = n_layers,
-            .n_embd = n_embd,
-            .ffn_scale = ffn_scale,
-            .attn_scale = attn_scale,
-        };
+        return initFromData(directions, n_layers, n_embd, ffn_scale, attn_scale);
     }
 
     /// Frees the per-layer direction vectors.
@@ -144,16 +142,22 @@ pub const DirectionalSteering = struct {
         const dir = self.directions[offset..][0..e];
 
         // Dot product: dir · y
-        var dot: f32 = 0;
-        // Tight f32 accumulation; compiler typically auto-vectorizes.
-        for (0..e) |i| {
-            dot += dir[i] * y[i];
+        // Strict f32 addition is not reassociated, so a scalar loop stays
+        // scalar; accumulate `steer_lanes` partial sums instead.
+        var acc: @Vector(steer_lanes, f32) = @splat(0);
+        var i: usize = 0;
+        while (i + steer_lanes <= e) : (i += steer_lanes) {
+            const dv: @Vector(steer_lanes, f32) = dir[i..][0..steer_lanes].*;
+            const yv: @Vector(steer_lanes, f32) = y[i..][0..steer_lanes].*;
+            acc = @mulAdd(@Vector(steer_lanes, f32), dv, yv, acc);
         }
+        var dot = @reduce(.Add, acc);
+        while (i < e) : (i += 1) dot = @mulAdd(f32, dir[i], y[i], dot);
 
         // Project: y = y - scale * dot * dir
         const coeff = scale * dot;
-        for (0..e) |i| {
-            y[i] -= coeff * dir[i];
+        for (0..e) |j| {
+            y[j] -= coeff * dir[j];
         }
     }
 

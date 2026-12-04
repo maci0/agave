@@ -5,7 +5,7 @@
 //! - agave_generate(ctx, prompt_ptr, prompt_len, max_tokens) → token count
 //! - agave_get_output(ctx, buf_ptr, buf_len) → bytes written
 //! - agave_last_error(ctx) → WasmError as i32 (0 = ok)
-//! - agave_free(ctx) — also frees the model buffer passed to agave_init
+//! - agave_free(ctx): also frees the model buffer passed to agave_init
 //!
 //! Model data is passed as a byte buffer from JS (no file I/O). The context
 //! takes ownership of that buffer and releases it in `agave_free`.
@@ -33,7 +33,10 @@ const Backend = backend_mod.Backend;
 const CpuBackend = backend_mod.CpuBackend;
 const BpeTokenizer = @import("tokenizer/bpe.zig").BpeTokenizer;
 
-const gpa = std.heap.page_allocator;
+// wasm_allocator serves small allocations from size-class slabs; page_allocator
+// rounds every allocation up to a 64 KiB wasm page. Native builds (the unit tests) keep
+// page_allocator, since wasm_allocator only compiles for wasm.
+const gpa = if (@import("builtin").cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator;
 
 const max_output_bytes = 16384;
 

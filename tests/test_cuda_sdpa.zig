@@ -1,3 +1,5 @@
+//! CUDA SDPA against the CPU backend through the shared dual-delta harness.
+
 const std = @import("std");
 const backend = @import("backend");
 const Backend = backend.Backend;

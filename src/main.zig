@@ -27,6 +27,7 @@ const Arch = arch_mod.Arch;
 const TokenizerKind = tok_mod.TokenizerKind;
 const Recipe = @import("recipe.zig").Recipe;
 const DirectionalSteering = @import("steering.zig").DirectionalSteering;
+const ExpertCache = @import("expert_cache.zig").ExpertCache;
 
 const Backend = backend_mod.Backend;
 const BackendState = backend_mod.BackendState;
@@ -118,28 +119,26 @@ fn elapsedUs(t0_ns: i96, t1_ns: i96) i64 {
 /// Read all piped stdin into an allocated buffer.
 fn readStdinAll(allocator: std.mem.Allocator, max_size: usize) ?[]const u8 {
     var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator); // empty after toOwnedSlice
     var read_buf: [4096]u8 = undefined;
     while (true) {
-        const n = std.posix.read(stdin_file.handle, &read_buf) catch break;
+        const n = std.posix.read(stdin_file.handle, &read_buf) catch |err| {
+            eprint("Error: reading piped input failed after {d} bytes: {s}\n", .{ buf.items.len, @errorName(err) });
+            failureExit();
+        };
         if (n == 0) break;
         if (buf.items.len + n > max_size) {
             eprint("Error: piped input exceeds {d} MB limit\n", .{max_size / (1024 * 1024)});
-            buf.deinit(allocator);
             failureExit();
         }
         buf.appendSlice(allocator, read_buf[0..n]) catch {
             eprint("Error: out of memory reading piped input ({d} bytes read)\n", .{buf.items.len});
-            buf.deinit(allocator);
             failureExit();
         };
     }
-    if (buf.items.len == 0) {
-        buf.deinit(allocator);
-        return null;
-    }
+    if (buf.items.len == 0) return null;
     return buf.toOwnedSlice(allocator) catch {
         eprint("Error: out of memory finalizing piped input ({d} bytes)\n", .{buf.items.len});
-        buf.deinit(allocator);
         failureExit();
     };
 }
@@ -181,6 +180,23 @@ const default_ctx_size: u32 = 4096;
 /// Percent of the usable-memory budget that `--ctx-size auto` may spend on the
 /// KV cache. The remainder covers the resident weights and runtime overhead.
 const auto_ctx_kv_percent: usize = 80;
+/// Auto ctx-size ceiling for a model that reports no native context length.
+const auto_ctx_max_without_native: usize = 131072;
+/// System memory above which --ssd-streaming mlocks the shared-expert and
+/// router weights: at or below it, mlock costs more page cache than it saves.
+const auto_pin_min_system_mem: usize = 64 * gib_bytes;
+/// Experts per layer admitted to the LRU cache from --expert-profile-in.
+const prepin_experts_per_layer: u32 = 8;
+/// Experts per layer whose weights are mlocked from --expert-profile-in.
+const mlock_experts_per_layer: u32 = 6;
+/// Expert budget for a suffix-decoding fallback forward with no draft.
+const suffix_fallback_expert_budget: u32 = 3;
+/// Expert budget during suffix-decoding verification (MoE-Spec, arXiv 2602.16052).
+const suffix_verify_expert_budget: u32 = 4;
+/// History tokens the global n-gram pool matches against.
+const ngram_pool_tail_len: usize = 10;
+/// Rounds between verbose speculative-acceptance log lines.
+const spec_log_interval_rounds: u32 = 10;
 /// Per-token KV footprint above which the model metadata is treated as
 /// degenerate rather than large, and the auto-fit falls back to the default
 /// context. No real model comes close: this is 1 MiB of KV per token.
@@ -207,14 +223,6 @@ const kv_tensors_per_position: usize = 2;
 const ram_budget_divisor: usize = 2;
 /// Buffer size for warmup progress bar formatting.
 const warmup_buf_size: usize = 256;
-/// Fallback n_layers for tiered KV cache sizing when metadata is missing.
-const tiered_fallback_n_layers: u32 = 32;
-/// Fallback n_embd for tiered KV cache sizing when metadata is missing.
-const tiered_fallback_n_embd: u32 = 2048;
-/// Fallback n_kv_heads for tiered KV cache sizing when metadata is missing.
-const tiered_fallback_n_kv_heads: u32 = 8;
-/// Fallback n_heads for tiered KV cache sizing when metadata is missing.
-const tiered_fallback_n_heads: u32 = 32;
 const max_eog_ids = arch_mod.max_eog_ids;
 /// Valid KV cache quantization type names (shared across all --kv-type* validation).
 const kv_valid_types = "f32, f16, q8_0/q8, int8/i8, fp8/fp8_e4m3, nvfp4/fp4, nvfp4_ds_mla, turbo2/tq2, turbo3/tq3, turbo4/tq4, planar2/pq2, planar3/pq3, planar4/pq4, iso2/iq2, iso3/iq3, iso4/iq4, rotor2/rq2, rotor3/rq3, rotor4/rq4, turbo (preset: K=q8_0, V=turbo4)";
@@ -327,6 +335,37 @@ fn estimateExpertBytes(fmt: Format, n_experts: u32) usize {
     const per_expert_down = down.dataByteLen() / @as(usize, n_experts);
 
     return per_expert_gate + per_expert_up + per_expert_down;
+}
+
+/// Report a model dimension `--kv-tiers` cannot size its cache without.
+/// Returns false so the caller can `return tieredMetaMissing(...)`.
+fn tieredMetaMissing(comptime key: []const u8) bool {
+    eprint("Error: --kv-tiers needs " ++ key ++ " in the model metadata\n", .{});
+    return false;
+}
+
+/// Lowest token id diffusion noise samples: ids below are special tokens.
+const diffusion_noise_min_token: u32 = 4;
+/// Exclusive upper bound on diffusion noise token ids.
+const diffusion_noise_max_token: u32 = 32000;
+
+/// RAM held back from the expert page-cache estimate for the OS, KV, and scratch.
+const ssd_cache_ram_overhead: usize = 8 * gib_bytes;
+/// Smallest auto-sized expert cache.
+const ssd_cache_min_auto_slots: u32 = 256;
+/// Expert cache size when the expert tensors cannot be measured.
+const ssd_cache_fallback_slots: u32 = 1024;
+
+/// Expert cache slots for `--ssd-streaming`: `explicit` when given, else as
+/// many (layer, expert) pairs as the page cache can keep warm in `total_ram`.
+/// The cache tracks metadata only; expert weights stay in the mmap'd file.
+fn ssdCacheSlots(explicit: ?u32, total_ram: usize, expert_bytes: usize) u32 {
+    if (explicit) |n| return n;
+    if (expert_bytes == 0) return ssd_cache_fallback_slots;
+    // Total, not free, RAM: mmap pages are reclaimable.
+    const page_cache = if (total_ram > ssd_cache_ram_overhead) total_ram - ssd_cache_ram_overhead else total_ram / 2;
+    const capped = @min(page_cache / expert_bytes, ExpertCache.max_cache_slots);
+    return @intCast(@max(capped, ssd_cache_min_auto_slots));
 }
 
 // ── Preload (fault-in mmap'd pages) ─────────────────────────────
@@ -584,7 +623,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "ssd-streaming", .help = "Enable SSD expert streaming for large MoE models that don't fit in RAM/VRAM. Uses demand-paged LRU expert cache." },
     .{ .long = "vram-budget-policy", .kind = .option, .help = "Eviction order when the weight budget is full: mru (default) or lru. A dense model scans its layers cyclically, where lru evicts exactly what the next layer needs; lru suits skewed reuse such as routed MoE experts." },
     .{ .long = "vram-budget", .kind = .option, .help = "Cap GPU memory held by cached weights: GiB (e.g. 20, or 0.5), or 'auto' to size it from free VRAM. Weights beyond the cap are evicted according to --vram-budget-policy (default mru) and re-uploaded on demand, which is what lets a model larger than VRAM run [default: unlimited]." },
-    .{ .long = "ssd-cache-slots", .kind = .option, .help = "Number of expert slots to keep resident in the SSD expert cache [default: 256]. Higher = fewer SSD reads, more RAM." },
+    .{ .long = "ssd-cache-slots", .kind = .option, .help = "Number of expert slots to keep resident in the SSD expert cache [default: sized from RAM, at least 256]. Higher = fewer SSD reads, more RAM." },
     .{ .long = "expert-profile-out", .kind = .option, .help = "Write expert activation profile JSON to this path after inference (for hotlist pre-pinning on future runs)." },
     .{ .long = "expert-profile-in", .kind = .option, .help = "Load expert activation profile JSON and pre-pin top experts into the SSD cache before inference starts." },
     // Deterministic replay
@@ -718,8 +757,8 @@ const CliArgs = struct {
     // SSD expert streaming
     /// Demand-paged LRU expert cache for large MoE models.
     ssd_streaming: bool = false,
-    /// Number of expert slots to keep resident (default 256).
-    ssd_cache_slots: u32 = 256,
+    /// Expert slots to keep resident; null auto-sizes from RAM (ssdCacheSlots).
+    ssd_cache_slots: ?u32 = null,
     /// Bytes of GPU memory cached weights may hold. 0 = unlimited (every weight
     /// stays resident once uploaded), which is correct whenever the model fits.
     /// `vram_budget_auto` derives it from the device's reported memory instead.
@@ -738,7 +777,7 @@ const CliArgs = struct {
     /// Run frontier benchmark.
     frontier_bench: bool = false,
     /// Comma-separated context lengths for frontier benchmark.
-    frontier_ctx: []const u8 = "512,2048,8192",
+    frontier_ctx: []const u8 = default_frontier_ctx,
     /// Tracks which CLI args the user explicitly set (so recipes don't override them).
     user_set: Recipe.Overrides = .{},
 };
@@ -865,7 +904,10 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
 
 /// Parses command-line arguments into a `CliArgs` struct, returning `null` on `--help`/`--version` or invalid input.
 fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
-    var res = cli_mod.parse(allocator, init_args, &cli_specs);
+    var res = cli_mod.parse(allocator, init_args, &cli_specs) catch {
+        eprint("Error: out of memory parsing arguments\n", .{});
+        failureExit();
+    };
     defer res.deinit();
 
     if (res.flag("help")) {
@@ -1654,12 +1696,12 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             // to the nearest byte (half-up, matching the display rounding).
             const whole_gib = @floor(gib);
             const frac_gib = gib - whole_gib;
-            const whole_bytes: usize = @as(usize, @intFromFloat(whole_gib)) * (1024 * 1024 * 1024);
-            const frac_bytes: usize = @as(usize, @intFromFloat(@floor(frac_gib * 1073741824.0 + 0.5)));
+            const whole_bytes: usize = @as(usize, @intFromFloat(whole_gib)) * gib_bytes;
+            const frac_bytes: usize = @as(usize, @intFromFloat(@floor(frac_gib * @as(f64, @floatFromInt(gib_bytes)) + 0.5)));
             break :blk whole_bytes + frac_bytes;
         },
         .ssd_cache_slots = blk: {
-            const v = parseU32(res.option("ssd-cache-slots"), "ssd-cache-slots") orelse 256;
+            const v = parseU32(res.option("ssd-cache-slots"), "ssd-cache-slots") orelse break :blk null;
             if (v == 0) {
                 eprint("Warning: --ssd-cache-slots is 0; no experts will be cached\n", .{});
             }
@@ -1676,7 +1718,15 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             break :blk v;
         },
         .frontier_bench = res.flag("frontier-bench"),
-        .frontier_ctx = res.option("frontier-ctx") orelse "512,2048,8192",
+        .frontier_ctx = blk: {
+            const list = res.option("frontier-ctx") orelse break :blk default_frontier_ctx;
+            var buf: [max_frontiers]u32 = undefined;
+            _ = parseFrontierCtx(list, &buf) catch |err| {
+                eprint("Error: --frontier-ctx needs 1-{d} comma-separated positive integers ({s})\n", .{ max_frontiers, @errorName(err) });
+                usageExit();
+            };
+            break :blk list;
+        },
         .user_set = .{
             .temperature = res.option("temperature") != null,
             .top_p = res.option("top-p") != null,
@@ -1771,10 +1821,6 @@ fn parseU32(s: ?[]const u8, comptime flag: []const u8) ?u32 {
 }
 fn parseU64(s: ?[]const u8, comptime flag: []const u8) ?u64 {
     return parseUint(u64, s, flag);
-}
-
-fn parseU16(s: ?[]const u8, comptime flag: []const u8) ?u16 {
-    return parseUint(u16, s, flag);
 }
 
 /// Install the `sim_clock` override from `--sim-clock-ms`, or leave the real
@@ -2017,7 +2063,13 @@ fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!gram
         eprint("Error: " ++ flag ++ " is not a valid grammar: {s}\n", .{@errorName(err)});
         usageExit();
     };
-    g.deinit();
+    defer g.deinit();
+    // Expanding the root catches left recursion and overdeep nesting now.
+    var state = g.initState() catch |err| {
+        eprint("Error: " ++ flag ++ " cannot be matched: {s}\n", .{@errorName(err)});
+        usageExit();
+    };
+    state.deinit();
 }
 
 fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
@@ -2087,33 +2139,40 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     if (msg) |m| _ = std.posix.system.write(stdout_file.handle, m.ptr, m.len) else |_| {}
 }
 
+/// Most context lengths `--frontier-ctx` takes.
+const max_frontiers = 16;
+/// `--frontier-ctx` when the flag is absent.
+const default_frontier_ctx = "512,2048,8192";
+
+/// Parse a `--frontier-ctx` list into `buf`, sorted ascending: the benchmark
+/// prefills incrementally, so each frontier extends the previous one.
+/// Errors: InvalidFrontier for an entry that is not a positive integer,
+/// TooManyFrontiers past `max_frontiers`.
+fn parseFrontierCtx(list: []const u8, buf: *[max_frontiers]u32) error{ InvalidFrontier, TooManyFrontiers }![]u32 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |s| {
+        if (n == buf.len) return error.TooManyFrontiers;
+        const v = std.fmt.parseInt(u32, std.mem.trim(u8, s, " "), 10) catch return error.InvalidFrontier;
+        if (v == 0) return error.InvalidFrontier;
+        buf[n] = v;
+        n += 1;
+    }
+    std.mem.sort(u32, buf[0..n], {}, std.sort.asc(u32));
+    return buf[0..n];
+}
+
 /// Frontier benchmark (ds4-bench style): snapshot KV at each context frontier,
 /// measure prefill and generation throughput separately per length.
 /// Mirrors ds4's approach: greedy probe at each frontier, restore state, continue.
 fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) void {
-    // Parse comma-separated context lengths from --frontier-ctx
-    const frontier_str = cli.frontier_ctx;
-    var frontiers_buf: [16]u32 = undefined;
-    var n_frontiers: usize = 0;
-    {
-        var it = std.mem.splitScalar(u8, frontier_str, ',');
-        while (it.next()) |s| {
-            if (n_frontiers >= frontiers_buf.len) break;
-            const v = std.fmt.parseInt(u32, std.mem.trim(u8, s, " "), 10) catch continue;
-            frontiers_buf[n_frontiers] = v;
-            n_frontiers += 1;
-        }
-    }
-    if (n_frontiers == 0) {
-        eprint("frontier-bench: no valid context lengths in --frontier-ctx\n", .{});
-        return;
-    }
-    // The loop below prefills incrementally and slices prompt[cursor..ctx_len],
-    // so the frontiers must ascend. Sorting also makes max_ctx the last entry.
-    std.mem.sort(u32, frontiers_buf[0..n_frontiers], {}, std.sort.asc(u32));
+    var frontiers_buf: [max_frontiers]u32 = undefined;
+    // parseCli already rejected a list this fails on.
+    const frontiers = parseFrontierCtx(cli.frontier_ctx, &frontiers_buf) catch unreachable;
+    const n_frontiers = frontiers.len;
 
     // Build a prompt long enough to cover the largest frontier.
-    const max_ctx = std.mem.max(u32, frontiers_buf[0..n_frontiers]);
+    const max_ctx = frontiers[n_frontiers - 1];
     var tok_if = tok_state.*.tokenizer();
 
     // Repeat a filler sentence to fill max_ctx tokens.
@@ -2143,7 +2202,7 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
     // Comma goes before each element and only when one was already written, so
     // a skipped frontier (duplicate or zero context) cannot leave a trailing one.
     var emitted: usize = 0;
-    for (frontiers_buf[0..n_frontiers]) |ctx_len| {
+    for (frontiers) |ctx_len| {
         // Prefill from cursor to ctx_len. `cursor` saturates at prompt.len, so
         // a frontier below it has nothing left to prefill.
         const end = @min(ctx_len, prompt.len);
@@ -2349,7 +2408,7 @@ const usage_text =
     \\      --vram-budget <GIB>          Cap GPU memory for cached weights in GiB (e.g. 20, 0.5, or auto)
     \\      --vram-budget-policy <P>     Eviction order when full: mru (default) or lru
     \\      --ssd-streaming              Stream MoE experts from SSD
-    \\      --ssd-cache-slots <N>        LRU expert cache size [default: 256]
+    \\      --ssd-cache-slots <N>        LRU expert cache size [default: from RAM]
     \\      --expert-profile-out <FILE>  Save expert activation profile
     \\      --expert-profile-in <FILE>   Load expert activation profile for cache warming
     \\
@@ -2483,6 +2542,7 @@ fn isEogToken(token: u32, eog: anytype) bool {
 
 // ── Main ─────────────────────────────────────────────────────────
 
+/// Process entry: dispatches subcommands, otherwise loads the model and runs generation, the REPL or the server.
 pub fn main(init: std.process.Init) !void {
     g_io = init.io;
     init_args = init.minimal.args;
@@ -2722,10 +2782,10 @@ pub fn main(init: std.process.Init) !void {
             const kv_budget = std.math.mul(usize, usable, auto_ctx_kv_percent) catch std.math.maxInt(usize);
             const kv_cost = std.math.mul(usize, per_token_bytes, 100) catch std.math.maxInt(usize);
             const fit_ctx = if (per_token_bytes > 0 and per_token_bytes < max_kv_bytes_per_token)
-                std.math.divTrunc(usize, kv_budget, kv_cost) catch std.math.maxInt(usize)
+                kv_budget / kv_cost
             else
                 default_ctx_size;
-            const max_ctx = if (model_native_ctx > 0) @as(usize, model_native_ctx) else 131072;
+            const max_ctx = if (model_native_ctx > 0) @as(usize, model_native_ctx) else auto_ctx_max_without_native;
             cli.ctx_size = @intCast(@max(128, @min(fit_ctx, max_ctx)));
             std.log.info("ctx-size: auto → {d} ({d} MB available, {d} B/token KV)", .{
                 cli.ctx_size,
@@ -3098,10 +3158,10 @@ fn initAndRun(
     defer if (tiered_cache_storage) |*tc| tc.deinit();
 
     if (cli.kv_tiers) |tiers_str| {
-        // Split-attention tiered SDPA has no complete implementation on any
-        // supported architecture: KV goes into tiered blocks, but SDPA runs
-        // against the first block only, so long sequences come out wrong.
-        eprint("Warning: --kv-tiers has no fully implemented architecture and may produce incorrect output.\n", .{});
+        // No architecture attends across tiered blocks yet: models read the
+        // first block only and fail with KVCacheFull past it
+        // (model.checkTieredKvSpan).
+        eprint("Warning: --kv-tiers holds one {d}-position KV block; prefill or generation past position {d} stops with KVCacheFull.\n", .{ tiered_kv_block_size, tiered_kv_block_size });
         // The RAM and VRAM tiers are a residency budget over one shared address
         // space, so a demoted block's slices still point at device memory on a
         // discrete GPU. Refuse rather than mislabel it.
@@ -3122,16 +3182,18 @@ fn initAndRun(
         else
             default_ssd_budget_gb;
 
-        // Read model metadata for cache dimension calculations.
-        const n_layers = fmt.getMetaU32("llama.block_count") orelse
-            fmt.getMetaU32("num_hidden_layers") orelse tiered_fallback_n_layers;
-        const n_embd = fmt.getMetaU32("llama.embedding_length") orelse
-            fmt.getMetaU32("hidden_size") orelse tiered_fallback_n_embd;
-        const n_kv_heads = fmt.getMetaU32("llama.attention.head_count_kv") orelse
-            fmt.getMetaU32("num_key_value_heads") orelse tiered_fallback_n_kv_heads;
-        const n_heads = fmt.getMetaU32("llama.attention.head_count") orelse
-            fmt.getMetaU32("num_attention_heads") orelse tiered_fallback_n_heads;
-        const head_dim = fmt.getMetaU32("llama.attention.key_length") orelse
+        // Cache dimensions: GGUF `<arch>.` keys, else SafeTensors config names.
+        const meta_arch = fmt.getMetaStr("general.architecture") orelse "";
+        const n_layers = fmt.getArchU32(meta_arch, "block_count") orelse
+            fmt.getMetaU32("num_hidden_layers") orelse return tieredMetaMissing("block_count");
+        const n_embd = fmt.getArchU32(meta_arch, "embedding_length") orelse
+            fmt.getMetaU32("hidden_size") orelse return tieredMetaMissing("embedding_length");
+        const n_kv_heads = fmt.getArchU32(meta_arch, "attention.head_count_kv") orelse
+            fmt.getArchArrayFirstU32(meta_arch, "attention.head_count_kv") orelse
+            fmt.getMetaU32("num_key_value_heads") orelse return tieredMetaMissing("attention.head_count_kv");
+        const n_heads = fmt.getArchU32(meta_arch, "attention.head_count") orelse
+            fmt.getMetaU32("num_attention_heads") orelse return tieredMetaMissing("attention.head_count");
+        const head_dim = fmt.getArchU32(meta_arch, "attention.key_length") orelse
             fmt.getMetaU32("head_dim") orelse if (n_heads > 0) (n_embd / n_heads) else {
             eprint("Error: n_heads=0 and no head_dim in model metadata\n", .{});
             return false;
@@ -3220,12 +3282,16 @@ fn initAndRun(
     var tp_ip_buf: [16]u8 = undefined;
     var pp_ip_buf: [16]u8 = undefined;
 
-    // TP: allocate row-shard scratch buffer for weight column extraction
+    // TP: allocate row-shard scratch buffer for weight column extraction.
+    // Only models with a `tp_row_shard_buf` field take (and free) it.
     if (cli.tp_degree > 1) {
+        const takes_shard_buf = switch (mdl) {
+            inline else => |*m| comptime @TypeOf(m.*) != void and @hasField(@TypeOf(m.*), "tp_row_shard_buf"),
+        };
         const n_embd = mdl.model().nEmbd();
         const a_str = fmt.getMetaStr("general.architecture") orelse "unknown";
         const n_ff = fmt.getArchU32(a_str, "feed_forward_length") orelse 0;
-        if (n_embd > 0 and n_ff > 0) {
+        if (takes_shard_buf and n_embd > 0 and n_ff > 0) {
             const local_ff = n_ff / cli.tp_degree;
             // Use f32 row bytes (largest possible) to cover any quant format
             const row_bytes = @max(
@@ -3255,7 +3321,7 @@ fn initAndRun(
         }
 
         // Distributed TP: connect to peers. A failed transport (e.g. peer not
-        // up yet) is fatal — running without it would allReduce over garbage.
+        // up yet) is fatal: running without it would allReduce over garbage.
         if (cli.pp_degree <= 1) if (cli.tp_peers) |peers_str| {
             const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.tp_degree, cli.transport, tp_discovery_port, be) orelse {
                 std.log.err("TP transport setup failed (rank {d}): peer unreachable, exiting", .{cli.tp_rank});
@@ -3364,7 +3430,6 @@ fn initAndRun(
     if (cli.profile) mdl.enableProfiling();
 
     // ── SSD expert streaming (ds4-style demand-paged MoE expert cache) ──
-    const ExpertCache = @import("expert_cache.zig").ExpertCache;
     const ExpertProfile = @import("expert_profile.zig").ExpertProfile;
     var expert_cache_opt: ?ExpertCache = null;
     var expert_profile_opt: ?ExpertProfile = null;
@@ -3375,30 +3440,9 @@ fn initAndRun(
     const n_lay = minfo.n_layers;
 
     if (cli.ssd_streaming and n_exp > 0) {
-        const cache_slots: u32 = if (cli.ssd_cache_slots != 256)
-            cli.ssd_cache_slots // user override
-        else blk: {
-            // Auto-size based on how many unique experts fit in the page cache.
-            // The ExpertCache tracks metadata (~20 bytes/slot), not expert data,
-            // expert weights live in the mmap'd GGUF. We estimate how many unique
-            // (layer, expert) pairs the OS can keep warm in physical RAM.
-            const expert_bytes = estimateExpertBytes(fmt, n_exp);
-            if (expert_bytes > 0) {
-                // Use total physical RAM (not free, mmap pages are reclaimable)
-                const total_ram = @import("backend/backend.zig").detectSystemMem();
-                // Budget: total RAM minus ~8GB for OS/KV/scratch, rest for page cache
-                const overhead: usize = 8 * 1024 * 1024 * 1024;
-                const page_cache = if (total_ram > overhead) total_ram - overhead else total_ram / 2;
-                const auto_slots = page_cache / expert_bytes;
-                const capped = @min(auto_slots, ExpertCache.max_cache_slots);
-                const slots: u32 = @intCast(@max(capped, 256));
-                eprint("ssd-streaming: auto-sized cache to {d} slots ({d} MB page cache est, {d} KB/expert)\n", .{
-                    slots, page_cache / (1024 * 1024), expert_bytes / 1024,
-                });
-                break :blk slots;
-            }
-            break :blk @as(u32, 1024); // fallback: generous default
-        };
+        const expert_bytes = estimateExpertBytes(fmt, n_exp);
+        const cache_slots = ssdCacheSlots(cli.ssd_cache_slots, backend_mod.detectSystemMem(), expert_bytes);
+        if (cli.ssd_cache_slots == null) eprint("ssd-streaming: auto-sized cache to {d} slots ({d} KB/expert)\n", .{ cache_slots, expert_bytes / 1024 });
         expert_cache_opt = ExpertCache.init(allocator, n_lay, n_exp, cache_slots) catch |e| blk: {
             eprint("Warning: failed to init expert cache ({s}), SSD streaming disabled\n", .{@errorName(e)});
             break :blk null;
@@ -3406,10 +3450,11 @@ fn initAndRun(
         if (expert_cache_opt != null) {
             eprint("ssd-streaming: expert cache {d} slots, {d} experts × {d} layers\n", .{ cache_slots, n_exp, n_lay });
         }
-        // Enable volatile weights for Metal safety.
-        // Heapification handles expert + non-expert weights,
-        // but Metal SDPA/wo_a still has issues, needs investigation.
-        be.setVolatileWeights(true); // OFF: causes buf_cache invalidation race // disabled: buf_cache flush causes 0.002% drift
+        // Metal reads weights from evictable mmap pages here, and a no-copy
+        // buffer over an evicted page does not fault the page back in.
+        // Volatile mode copies weight-sized buffers into Metal-owned memory
+        // (MetalBackend.getBufRef); other backends ignore the call.
+        be.setVolatileWeights(true);
     }
 
     // Pre-pin hot experts from a prior profile run before first token.
@@ -3430,11 +3475,10 @@ fn initAndRun(
                 if (p.n_experts != n_exp) {
                     eprint("Warning: expert profile '{s}' has {d} experts, model has {d}; ignored\n", .{ prof_path, p.n_experts, n_exp });
                 } else {
-                    // Pre-pin top-8 experts per layer into the LRU cache.
-                    var top_ids: [8]u32 = undefined;
+                    // Pre-pin the top experts per layer into the LRU cache.
+                    var top_ids: [prepin_experts_per_layer]u32 = undefined;
                     for (0..@min(n_lay, p.n_layers)) |li| {
-                        const k = ec.admit_prepin(@intCast(li), &top_ids, p.topExperts(@intCast(li), 8, &top_ids));
-                        _ = k;
+                        _ = ec.admitPrepin(@intCast(li), &top_ids, p.topExperts(@intCast(li), prepin_experts_per_layer, &top_ids));
                     }
                     eprint("ssd-streaming: pre-pinned hot experts from '{s}'\n", .{prof_path});
 
@@ -3444,7 +3488,7 @@ fn initAndRun(
                         var dma_count: u32 = 0;
                         var pin_buf: [128]u8 = undefined;
                         for (0..@min(n_lay, p.n_layers)) |li| {
-                            const k_pinned = p.topExperts(@intCast(li), 6, &top_ids);
+                            const k_pinned = p.topExperts(@intCast(li), mlock_experts_per_layer, &top_ids);
                             for (0..k_pinned) |j| {
                                 const eid = top_ids[j];
                                 for ([_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |suffix| {
@@ -3483,7 +3527,7 @@ fn initAndRun(
     // memory-constrained systems (≤64GB), benchmarks show mlock reduces
     // available page cache space and hurts overall throughput when model >> RAM.
     const total_mem = @import("backend/backend.zig").detectSystemMem();
-    if (cli.expert_profile_in == null and cli.ssd_streaming and expert_cache_opt != null and total_mem > 64 * 1024 * 1024 * 1024) {
+    if (cli.expert_profile_in == null and cli.ssd_streaming and expert_cache_opt != null and total_mem > auto_pin_min_system_mem) {
         var ec = &expert_cache_opt.?;
         var auto_pin: u32 = 0;
         for (0..n_lay) |li| {
@@ -3537,13 +3581,18 @@ fn initAndRun(
     if (cli.mtp_model_path) |mtp_path| {
         var mtp = MtpWeights.init(allocator);
         mtp.load(allocator, mtp_path) catch |e| {
+            mtp.deinit(allocator);
             eprint("Error: failed to load MTP weights from '{s}': {s}\n", .{ mtp_path, @errorName(e) });
+            return false;
         };
-        if (mtp.n_depths > 0) {
-            mtp_weights = mtp;
-            mdl.setMtpWeights(&mtp_weights.?);
-            eprint("MTP: {d} draft depths available\n", .{mtp.n_depths});
+        if (mtp.n_depths == 0) {
+            mtp.deinit(allocator);
+            eprint("Error: '{s}' holds no MTP draft depths\n", .{mtp_path});
+            return false;
         }
+        mtp_weights = mtp;
+        mdl.setMtpWeights(&mtp_weights.?);
+        eprint("MTP: {d} draft depths available\n", .{mtp.n_depths});
     }
 
     var model_if = mdl.model();
@@ -3563,6 +3612,9 @@ fn initAndRun(
     defer if (mmproj_gguf) |*mf| mf.deinit();
     var vision_enc: ?VisionEncoder = null;
     defer if (vision_enc) |*ve| ve.deinit();
+    // Video frame embeddings: the model borrows them for the whole run.
+    var video_embd: []f32 = &.{};
+    defer allocator.free(video_embd);
 
     // Auto-detect mmproj file if user didn't specify one.
     // For GGUF files, check the containing directory; for SafeTensors dirs, check
@@ -3652,7 +3704,7 @@ fn initAndRun(
             // Matches llama.cpp which processes at native resolution.
             const target_size: u32 = if (ve.use_native_resolution) blk: {
                 const grid: u32 = ve.patch_size * 2;
-                const orig = image.getImageDimensions(allocator, g_io, image_path) catch break :blk ve.image_size;
+                const orig = image.getImageDimensions(g_io, image_path) catch break :blk ve.image_size;
                 const side = @max(orig.width, orig.height);
                 const rounded = (@divCeil(side, grid)) * grid;
                 if (rounded > ve.image_size) {
@@ -3840,6 +3892,7 @@ fn initAndRun(
                     return false;
                 };
                 const pad_id: u32 = if (img_tokens) |it| it.pad else 0;
+                video_embd = owned;
                 model_if.setImageEmbeddings(owned, n_visual_tokens, pad_id);
                 if (!g_quiet) eprint("video: encoded {d} frames → {d} visual tokens\n", .{ frame_count, n_visual_tokens });
             } else {
@@ -4067,15 +4120,13 @@ fn initAndRun(
             eprint("Error: disaggregated inference transport allocation failed: {}\n", .{err});
             break :blk null;
         }) |dtr| disagg_blk: {
-            defer {
-                dtr.deinit();
-                allocator.destroy(dtr);
-            }
+            defer allocator.destroy(dtr);
             const peers_str = cli.tp_peers orelse break :disagg_blk;
             dtr.* = TransportMod.Transport.init(allocator, .tcp, cli.tp_rank, 2) catch |err| {
                 eprint("Error: disaggregated transport init failed: {}\n", .{err});
                 break :disagg_blk;
             };
+            defer dtr.deinit();
             const disagg_peer = peer_link.parsePeerAddr(peers_str, disagg_default_port) orelse {
                 eprint("Error: invalid peer address '{s}'\n", .{peers_str});
                 break :disagg_blk;
@@ -4171,22 +4222,20 @@ fn initAndRun(
                     0;
                 std.log.info("KV cache received ({d} positions, first_gen={d}). Generating...", .{ kv_len, next });
                 var gen_count: u32 = 0;
-                const max_gen: u32 = @intCast(cli.max_tokens);
-                while (gen_count < max_gen) {
-                    var is_eog = false;
-                    for (eog.ids[0..eog.len]) |e_id| {
-                        if (next == e_id) {
-                            is_eog = true;
-                            break;
-                        }
-                    }
-                    if (is_eog) break;
-                    const tok_slice = [1]u32{next};
-                    const text = tok.tokenizer().decode(@constCast(&tok_slice)) catch break;
+                const max_gen = cli.max_tokens;
+                while (gen_count < max_gen and !isEogToken(next, eog)) {
+                    var tok_slice = [1]u32{next};
+                    const text = tok.tokenizer().decode(&tok_slice) catch |err| {
+                        eprint("Error: decoding token {d} failed: {s}\n", .{ next, @errorName(err) });
+                        break;
+                    };
                     defer allocator.free(text);
                     _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
                     gen_count += 1;
-                    next = mdl.model().forward(next) catch break;
+                    next = mdl.model().forward(next) catch |err| {
+                        eprint("Error: generation failed at token {d}: {}\n", .{ gen_count + 1, err });
+                        break;
+                    };
                 }
                 _ = std.posix.system.write(stdout_file.handle, "\n", 1);
             }
@@ -4495,34 +4544,42 @@ fn generateDiffusion(
     var block_count: u32 = 0;
     const max_blocks = @divCeil(cli.max_tokens, canvas_len);
 
+    const vocab_sz = model.vocabSize();
+    const noise_hi = @min(vocab_sz - 1, diffusion_noise_max_token);
+    if (noise_hi <= diffusion_noise_min_token) {
+        eprint("Error: vocabulary of {d} tokens is too small for diffusion noise\n", .{vocab_sz});
+        return;
+    }
+    const logits_len = std.math.mul(usize, canvas_len, vocab_sz) catch {
+        eprint("Error: canvas of {d} x {d} logits overflows\n", .{ canvas_len, vocab_sz });
+        return;
+    };
+    // One canvas, its logits and its lock mask serve every block.
+    const canvas = allocator.alloc(u32, canvas_len) catch {
+        eprint("Error: canvas allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(canvas);
+    const canvas_logits = allocator.alloc(f32, logits_len) catch {
+        eprint("Error: canvas logits allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(canvas_logits);
+    const locked = allocator.alloc(bool, canvas_len) catch {
+        eprint("Error: allocation failed\n", .{});
+        return;
+    };
+    defer allocator.free(locked);
+
     // Track timing.
     const gen_start_ms = milliTimestamp();
 
     while (block_count < max_blocks) : (block_count += 1) {
-        // Initialize canvas with random tokens (uniform state diffusion).
-        var canvas = allocator.alloc(u32, canvas_len) catch {
-            eprint("Error: canvas allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(canvas);
-        var canvas_logits = allocator.alloc(f32, canvas_len * model.vocabSize()) catch {
-            eprint("Error: canvas logits allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(canvas_logits);
-
         // Start with random tokens (uniform state diffusion uses random noise).
         // Mix CLI seed with block index so --seed fully determines the canvas.
-        var rng = std.Random.DefaultPrng.init(cli.seed +% @as(u64, @intCast(block_count)) +% 1);
+        var rng = std.Random.DefaultPrng.init(cli.seed +% block_count +% 1);
         noteSeed(cli);
-        const vocab_sz = model.vocabSize();
-        for (canvas) |*t| t.* = rng.random().intRangeLessThan(u32, 4, @min(vocab_sz - 1, 32000));
-
-        var locked = allocator.alloc(bool, canvas_len) catch {
-            eprint("Error: allocation failed\n", .{});
-            return;
-        };
-        defer allocator.free(locked);
+        for (canvas) |*t| t.* = rng.random().intRangeLessThan(u32, diffusion_noise_min_token, noise_hi);
         @memset(locked, false);
 
         var n_locked: u32 = 0;
@@ -4542,14 +4599,11 @@ fn generateDiffusion(
                 const logits = canvas_logits[i * vocab_sz ..][0..vocab_sz];
                 const best_tok = math_ops.argmax(logits);
                 const best_score = blk: {
-                    // Softmax probability of best token.
-                    var mx: f32 = -std.math.inf(f32);
-                    for (logits) |v| if (v > mx) {
-                        mx = v;
-                    };
+                    // Softmax probability of the best token, whose logit is the max.
+                    const mx = logits[best_tok];
                     var s: f32 = 0;
                     for (logits) |v| s += @exp(v - mx);
-                    break :blk @exp(logits[best_tok] - mx) / s;
+                    break :blk 1.0 / s;
                 };
                 if (best_score >= confidence_threshold) {
                     canvas[i] = best_tok;
@@ -4557,7 +4611,7 @@ fn generateDiffusion(
                     newly_locked += 1;
                 } else {
                     // Re-noise with a fresh random token.
-                    canvas[i] = rng.random().intRangeLessThan(u32, 4, @min(vocab_sz - 1, 32000));
+                    canvas[i] = rng.random().intRangeLessThan(u32, diffusion_noise_min_token, noise_hi);
                 }
             }
             n_locked += newly_locked;
@@ -4568,14 +4622,7 @@ fn generateDiffusion(
         }
 
         // Truncate canvas at first EOS token before output.
-        const eos_id = model.eosId();
-        var eos_pos: usize = canvas_len;
-        for (canvas, 0..) |t, i| {
-            if (t == eos_id) {
-                eos_pos = i;
-                break;
-            }
-        }
+        const eos_pos = std.mem.findScalar(u32, canvas, model.eosId()) orelse canvas_len;
         const output_canvas = canvas[0..eos_pos];
 
         // Output the (possibly truncated) canvas tokens.
@@ -4739,7 +4786,6 @@ fn generateSpeculative(
         const pflash_cfg = pflash.PFlashConfig{
             .alpha = cli.pflash_alpha,
             .block_size = cli.pflash_block_size,
-            .max_kept_ratio = 0.20,
         };
         var pflash_state = pflash.PFlashState.init(allocator, pflash_cfg, prefill_toks.len) catch |e| {
             eprint("Error: PFlash state init failed: {}\n", .{e});
@@ -4900,7 +4946,7 @@ fn generateSpeculative(
     var recent_drafted: u32 = 0;
     var draft_cooldown: u32 = 0;
 
-    while (token_count < cli.max_tokens and !isEogToken(last, eog)) {
+    spec_loop: while (token_count < cli.max_tokens and !isEogToken(last, eog)) {
         // DFlash2: ingest any newly captured features before drafting so the
         // drafter's context counter always matches the target's KV position
         // (covers cooldown/fallback single-token decodes too).
@@ -4943,7 +4989,7 @@ fn generateSpeculative(
                 var np: usize = ngram_state.propose(budget, &prop);
                 if (np == 0) {
                     if (ngram_mod.global_pool) |*pl| {
-                        const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                        const tail_start = ngram_state.len -| ngram_pool_tail_len;
                         np = pl.propose(ngram_state.history[tail_start..ngram_state.len], budget, &prop);
                     }
                 }
@@ -4955,8 +5001,11 @@ fn generateSpeculative(
                 }
             }
             if (!cooldown_ng_drafted) {
-                if (use_suffix) target.setExpertBudget(3);
-                last = target.forward(last) catch break;
+                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
+                last = target.forward(last) catch |err| {
+                    eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
+                    break;
+                };
                 if (use_suffix) target.setExpertBudget(0);
                 if (use_sampling) {
                     const cl = target.getLogits();
@@ -4997,7 +5046,7 @@ fn generateSpeculative(
             // Fallback to shared ngram pool if suffix cache has no match (server mode)
             if (n == 0) {
                 if (ngram_mod.global_pool) |*pool| {
-                    const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                    const tail_start = ngram_state.len -| ngram_pool_tail_len;
                     n = pool.propose(ngram_state.history[tail_start..ngram_state.len], effective_k, &spec_state.draft_tokens);
                 }
             }
@@ -5008,7 +5057,7 @@ fn generateSpeculative(
             // Try shared pool if local history found nothing (server mode)
             if (n == 0) {
                 if (ngram_mod.global_pool) |*pool| {
-                    const tail_start = if (ngram_state.len >= 10) ngram_state.len - 10 else 0;
+                    const tail_start = ngram_state.len -| ngram_pool_tail_len;
                     n = pool.propose(ngram_state.history[tail_start..ngram_state.len], effective_k, &spec_state.draft_tokens);
                 }
             }
@@ -5079,8 +5128,11 @@ fn generateSpeculative(
             // N-gram / Suffix / Lookahead / DFlash2: no draft, single-token decode
             if (use_ngram or use_suffix or use_lookahead or use_dflash2) {
                 // Use reduced expert budget for fallback forward (50% less I/O)
-                if (use_suffix) target.setExpertBudget(3);
-                last = target.forward(last) catch break;
+                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
+                last = target.forward(last) catch |err| {
+                    eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
+                    break;
+                };
                 if (use_suffix) target.setExpertBudget(0);
                 if (use_sampling) {
                     const cl2 = target.getLogits();
@@ -5110,7 +5162,7 @@ fn generateSpeculative(
         if (n_drafted > 0 and use_suffix) {
             target.prefetchAllLayers();
             // MoE-Spec (arXiv 2602.16052): reduce expert count during verification.
-            target.setExpertBudget(4);
+            target.setExpertBudget(suffix_verify_expert_budget);
         }
 
         // Suffix without --draft-model is is_self_draft: accept all drafts and
@@ -5120,7 +5172,10 @@ fn generateSpeculative(
             // Self-draft: draft == target, 100% acceptance. Get bonus token.
             spec_state.recordRound(spec_state.n_draft);
             const last_draft = spec_state.draft_tokens[spec_state.n_draft - 1];
-            const bonus = target.forward(last_draft) catch last_draft;
+            const bonus = target.forward(last_draft) catch |err| {
+                eprint("Error: generation failed at token {d}: {}\n", .{ token_count + spec_state.n_draft + 1, err });
+                break :spec_loop;
+            };
             break :blk spec_decode.SpecResult{ .accepted = spec_state.n_draft, .next_token = bonus };
         } else if (use_ddtree or self_spec)
             spec_decode.verifyDDTree(&spec_state, target, draft_model, last, cli.tree_budget, pre_draft_pos)
@@ -5168,7 +5223,7 @@ fn generateSpeculative(
                 draft_cooldown = adaptive_window;
             }
             // Log rolling acceptance rate every adaptive_window rounds when verbose
-            if (g_verbose and spec_state.total_rounds % 10 == 0 and spec_state.total_drafted > 0) {
+            if (g_verbose and spec_state.total_rounds % spec_log_interval_rounds == 0 and spec_state.total_drafted > 0) {
                 std.log.debug("spec: {d}/{d} ({d:.1}%) accepted this window, {d:.1}% overall", .{
                     recent_accepted, recent_drafted,
                     rate * 100.0,    spec_state.acceptanceRate() * 100.0,
@@ -5231,14 +5286,14 @@ fn generateSpeculative(
 
         // Stream
         if (emit and token_count - batch_start >= batch_size) {
-            flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+            flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
             batch_start = token_count;
         }
     }
 
     // Flush remaining
     if (emit and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
     }
     if (emit and !g_tty and started_output) {
         _ = std.posix.system.write(stdout_file.handle, "\n", 1);
@@ -5392,84 +5447,52 @@ fn generateAndPrintInner(
     noteSeed(cli);
     var cli_mirostat_mu: f32 = cli.mirostat_tau * 2.0;
 
-    // Grammar-constrained decoding
+    // Grammar-constrained decoding. parseCli already built each requested
+    // grammar once, so a failure here (OOM, a changed file) ends the run
+    // rather than generating unconstrained text.
+    var grammar_source_buf: ?[]u8 = null; // --grammar file; the rules borrow into it
+    defer if (grammar_source_buf) |b| allocator.free(b);
     var grammar: ?grammar_mod.Grammar = null;
+    defer if (grammar) |*g| g.deinit();
     var grammar_state: ?grammar_mod.GrammarState = null;
-    var grammar_source_buf: ?[]u8 = null; // file buffer owned by Grammar (rules borrow into it)
+    defer if (grammar_state) |*gs| gs.deinit();
     var json_depth: i32 = 0;
     const json_mode_active = cli.json_output;
-    if (json_mode_active) {
-        // JSON mode uses brace-depth tracking instead of GBNF grammar
-        // Force first token to contain '{', stop when depth returns to 0
-    } else if (cli.json_schema) |schema| {
-        grammar = grammar_mod.Grammar.fromJsonSchema(allocator, schema) catch |err| blk: {
-            eprint("Error: failed to parse JSON schema: {}\n", .{err});
-            break :blk null;
-        };
-        if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
-            break :blk null;
-        };
-    } else if (cli.grammar_string) |gs| {
-        grammar = grammar_mod.Grammar.parse(allocator, gs) catch |err| blk: {
-            eprint("Error: failed to parse grammar string: {}\n", .{err});
-            break :blk null;
-        };
-        if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
-            break :blk null;
-        };
-    } else if (cli.grammar_path) |path| {
-        const gf = Io.Dir.cwd().openFile(g_io, path, .{}) catch |err| blk: {
-            eprint("Error: could not open grammar file '{s}': {}\n", .{ path, err });
-            break :blk null;
-        };
-        if (gf) |file| {
-            defer file.close(g_io);
-            const stat = file.stat(g_io) catch |err| blk: {
-                eprint("Error: could not stat grammar file '{s}': {}\n", .{ path, err });
-                break :blk null;
+    // --json tracks brace depth instead of using a grammar: the first token
+    // must contain '{', and generation stops when the depth returns to 0.
+    if (!json_mode_active) {
+        if (cli.json_schema) |schema| {
+            grammar = grammar_mod.Grammar.fromJsonSchema(allocator, schema) catch |err| {
+                eprint("Error: failed to parse JSON schema: {s}\n", .{@errorName(err)});
+                return null;
             };
-            if (stat) |s| {
-                const buf = allocator.alloc(u8, s.size) catch |err| blk: {
-                    eprint("Error: could not allocate {d} bytes for grammar file '{s}': {}\n", .{ s.size, path, err });
-                    break :blk null;
-                };
-                if (buf) |b| {
-                    if (file.readPositionalAll(g_io, b, 0)) |_| {
-                        grammar = grammar_mod.Grammar.parse(allocator, b) catch |err| blk: {
-                            eprint("Error: failed to parse grammar file '{s}': {}\n", .{ path, err });
-                            allocator.free(b);
-                            break :blk null;
-                        };
-                        if (grammar != null) grammar_source_buf = b; // Grammar borrows into b
-                        if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-                            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
-                            break :blk null;
-                        };
-                    } else |err| {
-                        eprint("Error: could not read grammar file '{s}': {}\n", .{ path, err });
-                        allocator.free(b);
-                    }
-                }
-            }
+        } else if (cli.grammar_string) |gs| {
+            grammar = grammar_mod.Grammar.parse(allocator, gs) catch |err| {
+                eprint("Error: failed to parse grammar string: {s}\n", .{@errorName(err)});
+                return null;
+            };
+        } else if (cli.grammar_path) |path| {
+            const b = Io.Dir.cwd().readFileAlloc(g_io, path, allocator, .limited(grammar_mod.max_grammar_input_size)) catch |err| {
+                eprint("Error: could not read grammar file '{s}': {s}\n", .{ path, @errorName(err) });
+                return null;
+            };
+            grammar_source_buf = b;
+            grammar = grammar_mod.Grammar.parse(allocator, b) catch |err| {
+                eprint("Error: failed to parse grammar file '{s}': {s}\n", .{ path, @errorName(err) });
+                return null;
+            };
         }
-    }
-    defer {
-        if (grammar_state) |*gs| gs.deinit();
-        if (grammar) |*g| g.deinit();
-        if (grammar_source_buf) |b| allocator.free(b);
+        if (grammar) |*g| grammar_state = g.initState() catch |err| {
+            eprint("Error: grammar state init failed: {s}\n", .{@errorName(err)});
+            return null;
+        };
     }
     if (token_ids.len > 0) {
         const first_logits = mdl.getLogits();
         // Grammar masking for first token
-        // Grammar masking
         if (grammar_state) |*gs| {
             if (!gs.isComplete()) {
-                gs.grammar.maskLogits(gs, first_logits, tok.id_to_token.items) catch |err| {
-                    eprint("Error: grammar mask OOM: {s}\n", .{@errorName(err)});
-                    return null;
-                };
+                gs.grammar.maskLogits(gs, first_logits, tok.id_to_token.items) catch |e| switch (e) {};
             }
         }
         // JSON mode: force first token to start with {
@@ -5597,10 +5620,7 @@ fn generateAndPrintInner(
         const has_grammar = if (grammar_state) |*gs| !gs.isComplete() else false;
         if (has_grammar) {
             const vocab_texts = tok.id_to_token.items;
-            grammar_state.?.grammar.maskLogits(&grammar_state.?, logits, vocab_texts) catch |err| {
-                eprint("Error: grammar mask OOM: {s}\n", .{@errorName(err)});
-                break;
-            };
+            grammar_state.?.grammar.maskLogits(&grammar_state.?, logits, vocab_texts) catch |e| switch (e) {};
         }
         if (cli.mirostat_mode >= 2 and use_sampling) {
             next = math_ops.sampleMirostat(logits, cli.mirostat_tau, cli.mirostat_eta, &cli_mirostat_mu, cli.temperature, prng.random());
@@ -5659,14 +5679,14 @@ fn generateAndPrintInner(
         // Stream batches, small batches for TTY (responsive), larger for pipes (efficient)
         if (emitGeneratedTokens(cli) and token_count - batch_start >= batch_size) {
             if (display.mode != .json) {
-                flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+                flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
                 batch_start = token_count;
             }
         }
     }
     // Flush remaining tokens
     if (emitGeneratedTokens(cli) and display.mode != .json and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, tok_kind, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
     }
     // Ensure a trailing newline for piped output (not TTY, not JSON)
     if (emitGeneratedTokens(cli) and !g_tty and display.mode != .json and started_output) {
@@ -5716,20 +5736,48 @@ fn generateAndPrintInner(
     return response_text;
 }
 
+/// Stack buffer for one decoded token; longer token text takes the allocating decode.
+const token_piece_buf_size: usize = 512;
+/// Stack buffer a token batch's text is gathered in before one stdout write.
+const token_batch_out_size: usize = 4096;
+
 /// Decode a batch of token IDs to text and write to stdout.
 /// Skips a single leading newline on the first batch (common model artifact).
-fn flushTokenBatch(tok: *BpeTokenizer, tok_kind: TokenizerKind, allocator: std.mem.Allocator, batch: []const u32, started: *bool) void {
-    const decoded = switch (tok_kind) {
-        .spm, .spm_no_dummy => tok.decodeSpm(batch) catch return,
-        .bpe => tok.decode(batch) catch return,
-    };
-    defer allocator.free(decoded);
-    var text: []const u8 = decoded;
-    if (!started.* and text.len > 0 and text[0] == '\n') {
-        text = text[1..];
+/// Decodes token by token into stack buffers, so the decode loop allocates
+/// only for token text longer than `token_piece_buf_size`.
+fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []const u32, started: *bool) void {
+    var piece_buf: [token_piece_buf_size]u8 = undefined;
+    var out_buf: [token_batch_out_size]u8 = undefined;
+    var out_len: usize = 0;
+    // Only the first byte of the batch's text is a candidate for the skip.
+    var skip_newline = !started.*;
+    for (batch) |id| {
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| allocator.free(o);
+        var text: []const u8 = tok.decodeOne(id, &piece_buf) orelse blk: {
+            owned = tok.tokenizer().decode(&.{id}) catch |err| {
+                eprint("\nError: decoding token {d} failed: {s}\n", .{ id, @errorName(err) });
+                continue;
+            };
+            break :blk owned.?;
+        };
+        if (text.len == 0) continue;
+        if (skip_newline and text[0] == '\n') text = text[1..];
+        skip_newline = false;
+        if (text.len == 0) continue;
+        started.* = true;
+        if (out_len + text.len > out_buf.len) {
+            _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
+            out_len = 0;
+        }
+        if (text.len > out_buf.len) {
+            _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
+            continue;
+        }
+        @memcpy(out_buf[out_len..][0..text.len], text);
+        out_len += text.len;
     }
-    if (text.len > 0) started.* = true;
-    _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
+    if (out_len > 0) _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
 }
 
 test {
@@ -5796,7 +5844,6 @@ test {
     _ = @import("models/diffusion_gemma.zig");
     _ = @import("models/qwen35.zig");
     _ = @import("models/qwen4exp.zig");
-    _ = @import("ngram_cache.zig");
     _ = @import("models/deepseek4.zig");
     _ = @import("models/llama4.zig");
     _ = @import("models/vision.zig");
@@ -6034,6 +6081,25 @@ test "isKnownShort recognizes valid short flags" {
     try std.testing.expect(!isKnownShort('Z'));
 }
 
+test "ssdCacheSlots keeps an explicit count, even the auto-size floor" {
+    const ram = 64 * gib_bytes;
+    try std.testing.expectEqual(@as(u32, 256), ssdCacheSlots(256, ram, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 7), ssdCacheSlots(7, ram, 1 << 20));
+    // Unset: page-cache estimate over expert size, clamped to the cache bounds.
+    try std.testing.expectEqual(@as(u32, 4096), ssdCacheSlots(null, ram, 1 << 20));
+    try std.testing.expectEqual(ssd_cache_min_auto_slots, ssdCacheSlots(null, ram, ram));
+    try std.testing.expectEqual(ssd_cache_fallback_slots, ssdCacheSlots(null, ram, 0));
+}
+
+test "parseFrontierCtx sorts valid lists and rejects bad or excess entries" {
+    var buf: [max_frontiers]u32 = undefined;
+    try std.testing.expectEqualSlices(u32, &.{ 512, 2048, 8192 }, try parseFrontierCtx("8192, 512,2048", &buf));
+    try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx("512,abc", &buf));
+    try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx("512,0", &buf));
+    try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx("", &buf));
+    try std.testing.expectError(error.TooManyFrontiers, parseFrontierCtx("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17", &buf));
+}
+
 test "isEogToken" {
     const eog = EogTokens{ .ids = .{ 2, 7, 0, 0, 0, 0, 0, 0 }, .len = 2 };
     try std.testing.expect(isEogToken(2, eog));
@@ -6208,7 +6274,6 @@ test "fuzz: main.zig pure functions" {
                 _ = &setupTransport;
                 _ = &parseU32;
                 _ = &parseU64;
-                _ = &parseU16;
                 _ = &parseUintLabel;
                 _ = &preferredSecret;
                 _ = &nonemptyPrompt;
@@ -6282,7 +6347,7 @@ test "fuzz: main.zig pure functions" {
 const kernel_src_max_bytes = 128 * 1024;
 
 // The CPU kernels are the bottom of the compute stack. Importing
-// `backend/backend.zig` from one of them — even for a block-layout constant —
+// `backend/backend.zig` from one of them (even for a block-layout constant)
 // pulls every GPU backend into that file and closes a 19-module import cycle
 // (dispatcher -> cpu.zig -> kernels -> dispatcher), which is how the graph
 // regressed once already. The constants they need now live in the
