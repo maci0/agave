@@ -31,6 +31,25 @@ const qsa_select_cap: usize = 4096;
 const default_hc: u32 = 4;
 const default_full_attn_interval: u32 = 4;
 const default_moe_active: u32 = 10;
+const default_hc_low_rank: u32 = 320;
+const default_n_experts: u32 = 512;
+const default_expert_ff_dim: u32 = 640;
+const default_indexer_n_head: u32 = 4;
+const default_indexer_head_size: u32 = 128;
+const default_indexer_top_k: u32 = 2048;
+const default_ple_ngram: u32 = 3;
+const default_ple_heads_per_ngram: u32 = 8;
+const default_ple_conv_kernel: u32 = 4;
+const default_ple_head_dim: u32 = 160;
+/// Compress ratio of a QSA layer missing from `attention.compress_ratios`.
+const default_qsa_compress_ratio: u32 = 4;
+/// PLE layer when the GGUF has no `ple.layers` (layer 1 in the 125B
+/// Flash-Next GGUF).
+const default_ple_layer: u6 = 1;
+/// Layers `ple_layer_mask` can mark; PLE on a later layer is ignored.
+const ple_mask_bits: u32 = @bitSizeOf(u64);
+/// `qsa_slot` entry of a layer with no QSA KV cache.
+const no_qsa_slot: u8 = 0xff;
 const ple_null_tok: i32 = -1;
 const ple_gate_floor: f32 = 1e-6;
 const expertWeightStride = model_mod.expertWeightStride;
@@ -118,11 +137,11 @@ pub const Qwen4ExpModel = struct {
     kv_seq_len: usize = 0,
 
     n_hc: u32 = default_hc,
-    hc_low_rank: u32 = 320,
-    n_experts: u32 = 512,
+    hc_low_rank: u32 = default_hc_low_rank,
+    n_experts: u32 = default_n_experts,
     n_experts_active: u32 = default_moe_active,
-    expert_ff_dim: u32 = 640,
-    shared_expert_ff_dim: u32 = 640,
+    expert_ff_dim: u32 = default_expert_ff_dim,
+    shared_expert_ff_dim: u32 = default_expert_ff_dim,
 
     ssm_d_conv: u32 = 4,
     ssm_d_state: u32 = 128,
@@ -130,15 +149,15 @@ pub const Qwen4ExpModel = struct {
     ssm_dt_rank: u32 = 48,
     ssm_d_inner: u32 = 6144,
 
-    indexer_n_head: u32 = 4,
-    indexer_head_size: u32 = 128,
-    indexer_top_k: u32 = 2048,
+    indexer_n_head: u32 = default_indexer_n_head,
+    indexer_head_size: u32 = default_indexer_head_size,
+    indexer_top_k: u32 = default_indexer_top_k,
 
-    ple_ngram: u32 = 3,
-    ple_heads_per_ngram: u32 = 8,
+    ple_ngram: u32 = default_ple_ngram,
+    ple_heads_per_ngram: u32 = default_ple_heads_per_ngram,
     ple_n_heads: u32 = 16,
-    ple_head_dim: u32 = 160,
-    ple_conv_kernel: u32 = 4,
+    ple_head_dim: u32 = default_ple_head_dim,
+    ple_conv_kernel: u32 = default_ple_conv_kernel,
     ple_eos: u32 = 248046,
     ple_image_token: u32 = 0,
     ple_layer_mask: u64 = 0,
@@ -214,13 +233,13 @@ pub const Qwen4ExpModel = struct {
     }
 
     fn isPle(self: *const Qwen4ExpModel, layer: u32) bool {
-        if (layer >= 64) return false;
+        if (layer >= ple_mask_bits) return false;
         return (self.ple_layer_mask & (@as(u64, 1) << @intCast(layer))) != 0;
     }
 
     fn compressRatio(self: *const Qwen4ExpModel, layer: u32) u32 {
         if (layer < self.compress_ratios.len) return self.compress_ratios[layer];
-        return if (self.isQsa(layer)) 4 else 0;
+        return if (self.isQsa(layer)) default_qsa_compress_ratio else 0;
     }
 
     const RatioRange = struct { min: u32, max: u32 };
@@ -463,10 +482,10 @@ pub const Qwen4ExpModel = struct {
         if (ctx_size > 0) self.max_seq_len = ctx_size;
 
         self.n_hc = f.getArchU32(arch, "hyper_connection.count") orelse default_hc;
-        self.hc_low_rank = f.getArchU32(arch, "hyper_connection.low_rank") orelse 320;
-        self.n_experts = f.getArchU32(arch, "expert_count") orelse 512;
+        self.hc_low_rank = f.getArchU32(arch, "hyper_connection.low_rank") orelse default_hc_low_rank;
+        self.n_experts = f.getArchU32(arch, "expert_count") orelse default_n_experts;
         self.n_experts_active = f.getArchU32(arch, "expert_used_count") orelse default_moe_active;
-        self.expert_ff_dim = f.getArchU32(arch, "expert_feed_forward_length") orelse 640;
+        self.expert_ff_dim = f.getArchU32(arch, "expert_feed_forward_length") orelse default_expert_ff_dim;
         self.shared_expert_ff_dim = f.getArchU32(arch, "expert_shared_feed_forward_length") orelse self.expert_ff_dim;
         if (self.n_experts_active == 0 or self.n_experts_active > max_active_experts or self.n_experts_active > self.n_experts)
             return error.InvalidModelConfig;
@@ -484,16 +503,16 @@ pub const Qwen4ExpModel = struct {
         // allocStates divides by dt_rank and sizes conv state as d_conv - 1.
         if (self.ssm_dt_rank == 0 or self.ssm_d_conv == 0) return error.InvalidModelConfig;
 
-        self.indexer_n_head = f.getArchU32(arch, "attention.indexer.head_count") orelse 4;
-        self.indexer_head_size = f.getArchU32(arch, "attention.indexer.key_length") orelse 128;
-        self.indexer_top_k = f.getArchU32(arch, "attention.indexer.top_k") orelse 2048;
+        self.indexer_n_head = f.getArchU32(arch, "attention.indexer.head_count") orelse default_indexer_n_head;
+        self.indexer_head_size = f.getArchU32(arch, "attention.indexer.key_length") orelse default_indexer_head_size;
+        self.indexer_top_k = f.getArchU32(arch, "attention.indexer.top_k") orelse default_indexer_top_k;
 
-        self.ple_ngram = f.getArchU32(arch, "ple.ngram_size") orelse 3;
-        self.ple_heads_per_ngram = f.getArchU32(arch, "ple.heads_per_ngram") orelse 8;
-        self.ple_conv_kernel = f.getArchU32(arch, "ple.conv_kernel") orelse 4;
+        self.ple_ngram = f.getArchU32(arch, "ple.ngram_size") orelse default_ple_ngram;
+        self.ple_heads_per_ngram = f.getArchU32(arch, "ple.heads_per_ngram") orelse default_ple_heads_per_ngram;
+        self.ple_conv_kernel = f.getArchU32(arch, "ple.conv_kernel") orelse default_ple_conv_kernel;
         self.ple_eos = f.getArchU32(arch, "ple.eos_token_id") orelse self.eos_token_id;
         self.ple_image_token = f.getArchU32(arch, "ple.image_token_id") orelse 0;
-        self.ple_head_dim = f.getArchU32(arch, "embedding_length_per_layer_input") orelse 160;
+        self.ple_head_dim = f.getArchU32(arch, "embedding_length_per_layer_input") orelse default_ple_head_dim;
         if (self.ple_ngram < 2 or self.ple_ngram > max_ple_ngram or self.ple_heads_per_ngram > max_ple_heads or self.ple_conv_kernel == 0)
             return error.InvalidModelConfig;
         self.ple_n_heads = (self.ple_ngram - 1) * self.ple_heads_per_ngram;
@@ -507,10 +526,10 @@ pub const Qwen4ExpModel = struct {
 
         if (f.getArchU32Array(arch, "ple.layers")) |layers| {
             for (layers) |li| {
-                if (li < 64) self.ple_layer_mask |= @as(u64, 1) << @intCast(li);
+                if (li < ple_mask_bits) self.ple_layer_mask |= @as(u64, 1) << @intCast(li);
             }
         } else {
-            self.ple_layer_mask = 1 << 1; // layer 1 is PLE in the 125B Flash-Next GGUF
+            self.ple_layer_mask = @as(u64, 1) << default_ple_layer;
         }
 
         self.compress_ratios = try allocator.alloc(u32, self.n_layers);
@@ -520,12 +539,12 @@ pub const Qwen4ExpModel = struct {
             @memcpy(self.compress_ratios[0..n], arr[0..n]);
             if (n < self.compress_ratios.len) {
                 for (n..self.compress_ratios.len) |i| {
-                    self.compress_ratios[i] = if (self.isQsa(@intCast(i))) 4 else 0;
+                    self.compress_ratios[i] = if (self.isQsa(@intCast(i))) default_qsa_compress_ratio else 0;
                 }
             }
         } else {
             for (self.compress_ratios, 0..) |*c, i| {
-                c.* = if (self.isQsa(@intCast(i))) 4 else 0;
+                c.* = if (self.isQsa(@intCast(i))) default_qsa_compress_ratio else 0;
             }
         }
         if (self.ratioRange()) |r| {
@@ -558,7 +577,7 @@ pub const Qwen4ExpModel = struct {
         const scratch = @max(qg, @max(hc_dim, @max(d_inner, ff)));
         // The widest gather comes from the largest ratio, the most pooled
         // blocks from the smallest.
-        const ratios = self.ratioRange() orelse RatioRange{ .min = 4, .max = 4 };
+        const ratios = self.ratioRange() orelse RatioRange{ .min = default_qsa_compress_ratio, .max = default_qsa_compress_ratio };
         const width = @min(self.max_seq_len, self.indexer_top_k + ratios.max -| 1);
         const n_blocks = @divCeil(self.max_seq_len, ratios.min);
         const idx_dim: usize = self.indexer_head_size;
@@ -602,8 +621,8 @@ pub const Qwen4ExpModel = struct {
         inline for (fields) |pair| {
             pair[0].* = try allocator.alloc(f32, pair[1]);
         }
-        self.gather_k = try allocator.alloc(u8, width * kvd * 4);
-        self.gather_v = try allocator.alloc(u8, width * kvd * 4);
+        self.gather_k = try allocator.alloc(u8, kv_quant.kvByteOffset(.f32, width * kvd));
+        self.gather_v = try allocator.alloc(u8, kv_quant.kvByteOffset(.f32, width * kvd));
 
         const hist = (self.ple_conv_kernel - 1) * self.ple_ngram;
         self.ple_conv_hist = try allocator.alloc(f32, hist * hc_dim);
@@ -627,11 +646,11 @@ pub const Qwen4ExpModel = struct {
         var n_qsa: u32 = 0;
         for (0..nl) |i| {
             if (self.isQsa(@intCast(i))) {
-                if (n_qsa >= 0xff) return error.InvalidModelConfig;
+                if (n_qsa >= no_qsa_slot) return error.InvalidModelConfig;
                 self.qsa_slot[i] = @intCast(n_qsa);
                 n_qsa += 1;
             } else {
-                self.qsa_slot[i] = 0xff;
+                self.qsa_slot[i] = no_qsa_slot;
             }
         }
         self.n_qsa = n_qsa;
