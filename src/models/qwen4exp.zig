@@ -704,6 +704,8 @@ pub const Qwen4ExpModel = struct {
         }
     }
 
+    /// Free every buffer init allocated, including a partially built model
+    /// (init's errdefer). The Format and backend belong to the caller.
     pub fn deinit(self: *Qwen4ExpModel) void {
         const a = self.allocator;
         inline for (.{
@@ -746,14 +748,20 @@ pub const Qwen4ExpModel = struct {
         for (self.norm_cache[0..self.norm_cache_len]) |entry| a.free(entry.data);
     }
 
+    /// Ask a running forward or prefill to stop with `error.Cancelled` at the
+    /// next layer. Safe from another thread; `resetCache` clears it.
     pub fn cancel(self: *Qwen4ExpModel) void {
         model_mod.signalCancel(&self.cancelled);
     }
 
+    /// Empty: QSA KV is a linear per-layer cache, not paged blocks.
     pub fn getBlockTable(_: *Qwen4ExpModel) []const u32 {
         return &.{};
     }
 
+    /// Start a new sequence: rewind to position 0, zero the recurrent and
+    /// PLE histories, and clear a pending cancel. QSA KV rows are overwritten
+    /// as positions refill, so they are not cleared.
     pub fn resetCache(self: *Qwen4ExpModel) void {
         self.kv_seq_len = 0;
         @memset(self.ple_tok_hist, ple_null_tok);
@@ -983,12 +991,10 @@ pub const Qwen4ExpModel = struct {
     }
 
     fn shiftPleHist(self: *Qwen4ExpModel, tok: u32) void {
-        if (self.ple_tok_hist.len == 0) return;
-        var i: usize = 0;
-        while (i + 1 < self.ple_tok_hist.len) : (i += 1) {
-            self.ple_tok_hist[i] = self.ple_tok_hist[i + 1];
-        }
-        self.ple_tok_hist[self.ple_tok_hist.len - 1] = @intCast(tok);
+        const h = self.ple_tok_hist;
+        if (h.len == 0) return;
+        @memmove(h[0 .. h.len - 1], h[1..]);
+        h[h.len - 1] = @intCast(tok);
     }
 
     fn gdnLayer(self: *Qwen4ExpModel, li: u32) !void {
@@ -1238,10 +1244,7 @@ pub const Qwen4ExpModel = struct {
         const rw = try self.layerT(li, "ffn_gate_inp.weight");
         self.gemvW(self.hidden2.ptr, rw, self.router_logits.ptr, n_exp, e);
         self.be.sync();
-        var max_logit: f32 = self.router_logits[0];
-        for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-            max_logit = self.router_logits[i];
-        };
+        const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
         var sum_e: f32 = 0.0;
         for (0..n_exp) |i| {
             self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -1299,7 +1302,7 @@ pub const Qwen4ExpModel = struct {
         @memcpy(self.hidden2[0..e], self.moe_out[0..e]);
     }
 
-    fn step(self: *Qwen4ExpModel, token_id: u32, want_logits: bool) !u32 {
+    fn step(self: *Qwen4ExpModel, token_id: u32, want_logits: bool) model_mod.ForwardError!u32 {
         if (self.cancelled.load(.monotonic)) return error.Cancelled;
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         self.cpu.pool = self.pool;
@@ -1331,11 +1334,17 @@ pub const Qwen4ExpModel = struct {
         return math_ops.argmax(self.logits_buf);
     }
 
-    pub fn forward(self: *Qwen4ExpModel, token_id: u32) !u32 {
+    /// Run one token at position `kv_seq_len`, advance it, and return the
+    /// argmax token. Fails with `KVCacheFull` at `max_seq_len` and
+    /// `Cancelled` after `cancel`.
+    pub fn forward(self: *Qwen4ExpModel, token_id: u32) model_mod.ForwardError!u32 {
         return self.step(token_id, true);
     }
 
-    pub fn prefill(self: *Qwen4ExpModel, token_ids: []const u32) !u32 {
+    /// Run `token_ids` in order and return the argmax after the last one,
+    /// skipping the logits projection for the others. An empty slice
+    /// returns 0 and changes nothing.
+    pub fn prefill(self: *Qwen4ExpModel, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return 0;
         var i: usize = 0;
         while (i + 1 < token_ids.len) : (i += 1) {
