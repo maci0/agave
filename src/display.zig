@@ -899,7 +899,9 @@ pub const Display = struct {
         var buf: [out_buf_size]u8 = undefined;
         var pos: usize = 0;
 
-        bufAppend(&buf, &pos, "  Model:    {s}\n", .{info.name});
+        // general.name is untrusted file metadata: strip control bytes before the terminal sees it.
+        var name_san_buf: [max_meta_len]u8 = undefined;
+        bufAppend(&buf, &pos, "  Model:    {s}\n", .{sanitizeMetadata(&name_san_buf, info.name)});
         bufAppend(&buf, &pos, "  Arch:     {s}\n", .{info.arch_name});
         bufAppend(&buf, &pos, "  Quant:    {s}\n", .{info.quant});
         if (info.n_params > 0) {

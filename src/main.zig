@@ -1389,6 +1389,24 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     if (res.option("dir-steering-file")) |p| validateFileExists(p, "--dir-steering-file");
     if (res.option("expert-profile-in")) |p| validateFileExists(p, "--expert-profile-in");
 
+    // Build the constraint that takes effect (same precedence as the warning
+    // above) before the model loads: generation otherwise reports the parse
+    // error and then runs unconstrained.
+    if (!res.flag("json-output")) {
+        if (json_schema) |s| {
+            checkGrammar("--json-schema", grammar_mod.Grammar.fromJsonSchema(allocator, s));
+        } else if (grammar_string) |gs| {
+            checkGrammar("--grammar-string", grammar_mod.Grammar.parse(allocator, gs));
+        } else if (grammar_path) |p| {
+            const src = Io.Dir.cwd().readFileAlloc(g_io, p, allocator, .limited(grammar_mod.max_grammar_input_size)) catch |err| {
+                eprint("Error: could not read --grammar file '{s}': {s}\n", .{ p, @errorName(err) });
+                usageExit();
+            };
+            defer allocator.free(src);
+            checkGrammar("--grammar", grammar_mod.Grammar.parse(allocator, src));
+        }
+    }
+
     // JSON mode + interactive REPL would corrupt the JSON output stream.
     // --benchmark / --frontier-bench / --model-info / --serve don't need a prompt.
     if (json_mode and jsonNeedsPrompt(
@@ -1993,6 +2011,15 @@ fn countOrExit(s: ?[]const u8, comptime flag: []const u8, default: u32) u32 {
 }
 
 /// Check that a file path exists before expensive model loading.
+/// Exit with a usage error when a constrained-decoding grammar fails to build.
+fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!grammar_mod.Grammar) void {
+    var g = built catch |err| {
+        eprint("Error: " ++ flag ++ " is not a valid grammar: {s}\n", .{@errorName(err)});
+        usageExit();
+    };
+    g.deinit();
+}
+
 fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
     const file = Io.Dir.cwd().openFile(g_io, path, .{}) catch {
         eprint("Error: " ++ flag ++ " file not found: '{s}'\n", .{path});
@@ -3549,28 +3576,31 @@ fn initAndRun(
             probe_dir.close(g_io);
             break :blk cli.model_path;
         };
-        const scan_dir = Io.Dir.cwd().openDir(g_io, model_dir, .{ .iterate = true }) catch Io.Dir.cwd();
-        var dir_buf: [Io.Dir.Reader.min_buffer_len]u8 align(@alignOf(usize)) = undefined;
-        var reader = Io.Dir.Reader.init(scan_dir, &dir_buf);
-        var best: ?[]const u8 = null;
-        while (true) {
-            var entries: [1]Io.Dir.Entry = undefined;
-            const n = reader.read(g_io, &entries) catch break;
-            if (n == 0) break;
-            const name = entries[0].name;
-            if (std.mem.startsWith(u8, name, "mmproj") and
-                std.mem.endsWith(u8, name, ".gguf"))
-            {
-                if (best == null or std.mem.lessThan(u8, name, best.?)) {
-                    const full = std.mem.print(&auto_mmproj_buf, "{s}/{s}", .{ model_dir, name }) catch continue;
-                    best = full;
+        if (Io.Dir.cwd().openDir(g_io, model_dir, .{ .iterate = true })) |scan_dir| {
+            defer scan_dir.close(g_io);
+            var dir_buf: [Io.Dir.Reader.min_buffer_len]u8 align(@alignOf(usize)) = undefined;
+            var reader = Io.Dir.Reader.init(scan_dir, &dir_buf);
+            var best: ?[]const u8 = null; // model_dir/name of the smallest name so far
+            while (true) {
+                var entries: [1]Io.Dir.Entry = undefined;
+                const n = reader.read(g_io, &entries) catch break;
+                if (n == 0) break;
+                const name = entries[0].name;
+                if (std.mem.startsWith(u8, name, "mmproj") and
+                    std.mem.endsWith(u8, name, ".gguf"))
+                {
+                    if (best == null or std.mem.lessThan(u8, name, Io.Dir.path.basename(best.?))) {
+                        const full = std.mem.print(&auto_mmproj_buf, "{s}/{s}", .{ model_dir, name }) catch continue;
+                        best = full;
+                    }
                 }
             }
-        }
-        if (scan_dir.handle != Io.Dir.cwd().handle) scan_dir.close(g_io);
-        if (best) |b| {
-            mmproj_path = b;
-            if (!g_quiet) eprint("vision: auto-detected {s}\n", .{Io.Dir.path.basename(b)});
+            if (best) |b| {
+                mmproj_path = b;
+                if (!g_quiet) eprint("vision: auto-detected {s}\n", .{Io.Dir.path.basename(b)});
+            }
+        } else |err| {
+            eprint("Warning: cannot scan '{s}' for an mmproj file ({s}); pass --mmproj\n", .{ model_dir, @errorName(err) });
         }
     }
 
@@ -3804,7 +3834,11 @@ fn initAndRun(
             }
             if (frame_count > 0 and ve.projection_dim > 0) {
                 n_visual_tokens = @intCast(all_visual_tokens.items.len / ve.projection_dim);
-                const owned = all_visual_tokens.toOwnedSlice(allocator) catch &.{};
+                // An empty slice with a nonzero token count would read out of bounds.
+                const owned = all_visual_tokens.toOwnedSlice(allocator) catch {
+                    eprint("Error: out of memory collecting video tokens\n", .{});
+                    return false;
+                };
                 const pad_id: u32 = if (img_tokens) |it| it.pad else 0;
                 model_if.setImageEmbeddings(owned, n_visual_tokens, pad_id);
                 if (!g_quiet) eprint("video: encoded {d} frames → {d} visual tokens\n", .{ frame_count, n_visual_tokens });

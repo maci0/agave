@@ -28,8 +28,11 @@ const print_buf_size: usize = 4096;
 const download_buf_size: usize = 256 * 1024;
 const progress_interval_ns: u64 = 500 * std.time.ns_per_ms;
 const max_retries: u32 = 3;
-/// Doubles per attempt: 1s, 2s, 4s.
+/// Wait before the first retry, doubling per retry: 1s, then 2s with max_retries = 3.
 const retry_base_delay_ns: u64 = 1 * std.time.ns_per_s;
+/// Highest split-GGUF shard count accepted: gguf-split writes the count as a
+/// five-digit field (`-00001-of-00003.gguf`).
+const max_gguf_shards: u32 = 99_999;
 /// Public Hugging Face API base, used when `HF_ENDPOINT` is unset.
 const hf_api_base_default = "https://huggingface.co";
 /// Prevents OOM from malicious server.
@@ -473,8 +476,9 @@ fn resolveHfApiBase(val: ?[]const u8) PullError![]const u8 {
 /// All returned memory is owned by the `ListResult.arena`; call
 /// `ListResult.deinit()` when done.
 pub fn listModelFiles(allocator: Allocator, repo: []const u8, token: ?[]const u8) (PullError || Allocator.Error)!ListResult {
+    // Holds only the request URL; the result owns its own arena.
     var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
+    defer arena.deinit();
     const arena_alloc = arena.allocator();
 
     // Build API URL: {endpoint}/api/models/{repo}
@@ -1148,7 +1152,7 @@ fn downloadFile(
             } else {
                 eprint("Retrying download (attempt {d}/{d})...\n", .{ attempt + 1, max_retries });
             }
-            sleepRetry(attempt);
+            sleepRetry(attempt - 1);
         }
 
         downloadFileOnce(allocator, url, blob_path, token, is_tty, expected_size) catch |err| {
@@ -1348,8 +1352,12 @@ fn downloadFileOnce(
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     // Success path closes explicitly below and checks the result: a failed
     // close on a write handle means buffered data was lost (e.g. ENOSPC at
-    // flush). Error paths close best-effort via errdefer.
-    errdefer _ = std.c.close(file.handle);
+    // flush). Error paths close best-effort via errdefer; `closed` stops it
+    // from closing a second time, possibly a reused fd, when that close fails.
+    var closed = false;
+    errdefer if (!closed) {
+        _ = std.c.close(file.handle);
+    };
 
     // Seek to resume offset for append.
     if (start_offset > 0) {
@@ -1461,6 +1469,7 @@ fn downloadFileOnce(
         return PullError.DownloadFailed;
     };
 
+    closed = true;
     if (std.c.close(file.handle) != 0) {
         eprint("Error: failed to close '{s}' after download (flush may have failed)\n", .{blob_path});
         return PullError.DownloadFailed;
@@ -1501,8 +1510,9 @@ pub fn pullModel(allocator: Allocator, args: PullArgs) (PullError || Allocator.E
 }
 
 /// Return the shard count if filename matches split-GGUF pattern "…-00001-of-NNNNN.gguf".
-/// Returns 0 if not a split file (single shard).
-fn detectGgufShardCount(filename: []const u8) u32 {
+/// Returns 0 if not a split file (single shard), and `error.TooManyShards`
+/// for a split name whose count exceeds `max_gguf_shards`.
+fn detectGgufShardCount(filename: []const u8) error{TooManyShards}!u32 {
     // Pattern: basename ends with -NNNNN-of-MMMMM.gguf
     const gguf_sfx = ".gguf";
     if (!std.mem.endsWith(u8, filename, gguf_sfx)) return 0;
@@ -1517,6 +1527,7 @@ fn detectGgufShardCount(filename: []const u8) u32 {
     const dash_pos = std.mem.findScalarLast(u8, pre, '-') orelse return 0;
     const idx_str = pre[dash_pos + 1 ..];
     _ = std.fmt.parseInt(u32, idx_str, 10) catch return 0;
+    if (total > max_gguf_shards) return error.TooManyShards;
     return total;
 }
 
@@ -1617,10 +1628,13 @@ fn pullGgufModel(
     }
 
     // Detect split-GGUF and download remaining shards (shard 2..N).
-    const total_shards = detectGgufShardCount(selected.filename);
+    const total_shards = detectGgufShardCount(selected.filename) catch {
+        eprint("Error: '{s}' claims more than {d} shards\n", .{ selected.filename, max_gguf_shards });
+        return error.IntegrityCheckFailed;
+    };
     if (total_shards > 1) {
         eprint("Split GGUF: {d} shards total, downloading remaining shards...\n", .{total_shards});
-        for (2..total_shards + 1) |shard_idx| {
+        for (2..@as(usize, total_shards) + 1) |shard_idx| {
             // Fatal, not a skip: a published model missing one shard fails at
             // open time with no indication that `pull` said anything was wrong.
             const shard_name = buildShardFilename(pa, selected.filename, @intCast(shard_idx), total_shards) catch |err| {
@@ -1713,14 +1727,10 @@ fn pullSafeTensorsModel(
         }
 
         // Create snapshot symlink for this shard.
-        const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, shard }) catch {
-            eprint("Warning: OOM creating symlink for shard {s}\n", .{shard});
-            continue;
-        };
-        const relative_blob = pa.print("../../blobs/{s}", .{shard}) catch {
-            eprint("Warning: OOM creating symlink for shard {s}\n", .{shard});
-            continue;
-        };
+        // Propagate: a skipped link leaves the snapshot missing a shard after
+        // "Download complete.".
+        const snapshot_link = try pa.print("{s}/{s}", .{ snapshots_dir, shard });
+        const relative_blob = try pa.print("../../blobs/{s}", .{shard});
         try atomicSymlink(pa, relative_blob, snapshot_link);
     }
 
@@ -2519,7 +2529,7 @@ test "fuzz: GGUF shard filename parse and rebuild" {
             const len = smith.indexWithHash(buf.len + 1, 1);
             const name = buf[0..len];
 
-            const total = detectGgufShardCount(name);
+            const total = detectGgufShardCount(name) catch 0;
             // A non-zero count means the name matched `-NNNNN-of-MMMMM.gguf`
             // with a total of at least 2, and the count is recoverable.
             if (total != 0) {
@@ -2528,14 +2538,14 @@ test "fuzz: GGUF shard filename parse and rebuild" {
                 defer allocator.free(rebuilt1);
                 // Rebuilding index 1 of N must round-trip to the same shard
                 // count, which is what the download loop trusts.
-                try std.testing.expectEqual(total, detectGgufShardCount(rebuilt1));
+                try std.testing.expectEqual(total, try detectGgufShardCount(rebuilt1));
 
                 // Every shard in 1..=total parses back to the same count and
                 // ends at the same digit width, so no shard is skipped.
-                for (2..total + 1) |idx| {
+                for (2..@as(usize, total) + 1) |idx| {
                     const rebuilt = buildShardFilename(allocator, name, @intCast(idx), total) catch continue;
                     defer allocator.free(rebuilt);
-                    try std.testing.expectEqual(total, detectGgufShardCount(rebuilt));
+                    try std.testing.expectEqual(total, try detectGgufShardCount(rebuilt));
                     try std.testing.expect(std.mem.endsWith(u8, rebuilt, ".gguf"));
                     try std.testing.expectEqual(rebuilt.len, rebuilt1.len);
                 }
@@ -2550,4 +2560,11 @@ test "fuzz: GGUF shard filename parse and rebuild" {
             }
         }
     }.f, .{});
+}
+
+test "detectGgufShardCount rejects a count past max_gguf_shards" {
+    // 4294967295 is maxInt(u32): the shard loop bound `total + 1` overflowed.
+    try std.testing.expectError(error.TooManyShards, detectGgufShardCount("m-00001-of-4294967295.gguf"));
+    try std.testing.expectEqual(@as(u32, max_gguf_shards), try detectGgufShardCount("m-00001-of-99999.gguf"));
+    try std.testing.expectEqual(@as(u32, 0), try detectGgufShardCount("m-00001-of-00001.gguf"));
 }

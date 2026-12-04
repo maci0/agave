@@ -11,6 +11,10 @@ const build_options = @import("build_options");
 const max_devices: usize = 16;
 const name_buf_size: usize = 64;
 const cc_buf_size: usize = 16;
+/// sizeof(VkPhysicalDeviceProperties) on 64-bit targets: VkPhysicalDeviceLimits
+/// holds VkDeviceSize fields, so it is 8-byte aligned at offset 296, and the
+/// struct pads from 820 to 824.
+const vk_physical_device_properties_size: usize = 824;
 
 /// Discrete / host backends that participate in `--list-devices` and TP/PP topology.
 /// WebGPU is intentionally omitted: it exposes one logical adapter (browser or wgpu),
@@ -300,9 +304,11 @@ fn enumerateVulkan(list: *DeviceList) void {
         deviceType: u32 = 0,
         deviceName: [256]u8 = @splat(0),
         pipelineCacheUUID: [16]u8 = @splat(0),
-        limits: [504]u8 = @splat(0),
+        limits: [504]u8 align(8) = @splat(0), // VkPhysicalDeviceLimits
         sparseProperties: [20]u8 = @splat(0),
     };
+    // The driver writes sizeof(VkPhysicalDeviceProperties) bytes into this local.
+    comptime std.debug.assert(@sizeOf(VkPhysicalDeviceProperties) == vk_physical_device_properties_size);
     const VkPhysicalDeviceMemoryProperties = extern struct {
         memoryTypeCount: u32 = 0,
         memoryTypes: [32 * 8]u8 = @splat(0),
