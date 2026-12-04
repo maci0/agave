@@ -59,11 +59,14 @@ fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anyty
     seq_table.seq_len += cache.block_size;
 }
 
+/// Free the layer tables and the table array, then leave `seq_table` empty so
+/// a repeated `freeSeqTable` is a no-op instead of a double free.
 fn freeSeqTableImpl(allocator: Allocator, seq_table: *SeqBlockTable) void {
     for (seq_table.block_table) |layer_table| {
         if (layer_table.len > 0) allocator.free(layer_table);
     }
     allocator.free(seq_table.block_table);
+    seq_table.* = .{ .block_table = &.{} };
 }
 
 /// BlockAllocator manages SeqBlockTable creation and physical block allocation.
@@ -221,6 +224,13 @@ test "freeSeqTable returns blocks to free list" {
 
     // Should have freed 2 blocks per layer = 4 total (2 layers × 2 blocks)
     try std.testing.expectEqual(free_before + 4, free_after);
+
+    // The table is empty afterwards, so a second free is a no-op rather than
+    // a double free of the layer tables and the blocks.
+    try std.testing.expectEqual(@as(usize, 0), seq_table.block_table.len);
+    try std.testing.expectEqual(@as(usize, 0), seq_table.seq_len);
+    block_alloc.freeSeqTable(&seq_table);
+    try std.testing.expectEqual(free_after, paged.freeCount());
 }
 
 test "appendBlock until exhaustion returns OutOfBlocks" {
