@@ -1828,6 +1828,26 @@ pub const Gemma4Model = struct {
 
     // ── Layer implementations ─────────────────────────────────────
 
+    /// Enable KV eviction with a `budget` of kept positions (0 disables it)
+    /// and allocate its scratch, so `evictKvCache` never allocates mid-decode.
+    /// One-time init: `ModelStorage.initFromArch` calls it right after `init`.
+    pub fn setEvictionBudget(self: *Gemma4Model, budget: u32) error{OutOfMemory}!void {
+        self.kv_eviction_budget = budget;
+        if (budget == 0 or self.eviction_scores.len > 0) return;
+        self.eviction_scores = try self.allocator.alloc(f32, self.max_seq_len);
+        errdefer {
+            self.allocator.free(self.eviction_scores);
+            self.eviction_scores = &.{};
+        }
+        self.eviction_keep = try self.allocator.alloc(bool, self.max_seq_len);
+        errdefer {
+            self.allocator.free(self.eviction_keep);
+            self.eviction_keep = &.{};
+        }
+        // TriAttention scoring scratch: calibrations arrive after init.
+        self.tri_scratch = try self.allocator.alloc(f32, self.n_head * self.max_seq_len);
+    }
+
     /// Evict low-value positions from the KV cache when it is full.
     ///
     /// Scores all cached positions by their layer-0 K-vector L2 norm, then
@@ -1835,8 +1855,8 @@ pub const Gemma4Model = struct {
     /// recent context), and compacts every per-layer K and V cache in place.
     /// Updates `kv_seq_len` to reflect the new (shorter) sequence length.
     ///
-    /// Scratch buffers (`eviction_scores`, `eviction_keep`) are lazy-allocated
-    /// on the first call so models that never trigger eviction pay nothing.
+    /// Scratch buffers come from `setEvictionBudget`, so eviction itself
+    /// allocates nothing on the decode path.
     fn evictKvCache(self: *Gemma4Model) !void {
         const seq_len = self.kv_seq_len;
         if (seq_len == 0) return;
@@ -1854,13 +1874,7 @@ pub const Gemma4Model = struct {
             return;
         }
 
-        // Lazy-allocate scratch buffers on first eviction (init-phase allocation, not hot path).
-        if (self.eviction_scores.len == 0) {
-            self.eviction_scores = try self.allocator.alloc(f32, self.max_seq_len);
-        }
-        if (self.eviction_keep.len == 0) {
-            self.eviction_keep = try self.allocator.alloc(bool, self.max_seq_len);
-        }
+        std.debug.assert(self.eviction_scores.len == self.max_seq_len); // setEvictionBudget
 
         // Score positions using layer 0's K cache.
         const layer0_kv = self.getLayerKvView(0);
@@ -1868,9 +1882,6 @@ pub const Gemma4Model = struct {
 
         if (self.tri_calibrations) |cals| {
             // TriAttention: frequency-domain scoring with calibration data
-            if (self.tri_scratch.len == 0) {
-                self.tri_scratch = try self.allocator.alloc(f32, self.n_head * self.max_seq_len);
-            }
             const hd = kvd0 / self.n_head_kv;
             kv_evict.scorePositionsTri(
                 layer0_kv.keys.ptr,
@@ -1916,7 +1927,7 @@ pub const Gemma4Model = struct {
             self.kv_eviction_budget += eviction_budget_increment;
         }
 
-        std.log.info("gemma4: KV eviction {d} -> {d} positions (budget={d}, evictions={d})", .{ seq_len, new_len, self.kv_eviction_budget, self.eviction_count });
+        std.log.debug("gemma4: KV eviction {d} -> {d} positions (budget={d}, evictions={d})", .{ seq_len, new_len, self.kv_eviction_budget, self.eviction_count });
         self.kv_seq_len = new_len;
     }
 
@@ -3726,6 +3737,24 @@ fn expectGemma4InitRejects(key: []const u8, value: u32) !void {
     // expert_used_count is read only when the model has experts.
     if (std.mem.eql(u8, key, "gemma4.expert_used_count")) t.meta_u32[8].value = 4;
     try std.testing.expectError(error.InvalidModelConfig, t.load());
+}
+
+test "Gemma4 KV eviction allocates nothing during decode" {
+    const t = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(t);
+    t.setMeta();
+    t.synth.init(&t.meta_u32);
+    t.cpu_be = .{};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    t.m = try Gemma4Model.init(failing.allocator(), t.synth.format(), .{ .cpu = &t.cpu_be }, test_ctx, .f32, .f32, null);
+    defer t.m.deinit();
+    t.m.block_allocator.setCachePtr(&t.m.paged_cache);
+    try t.m.setEvictionBudget(64);
+
+    // Any allocation from here on fails; periodic eviction runs at 128.
+    failing.fail_index = failing.alloc_index;
+    for (Synth.tokens(140)) |tok| _ = try t.m.forward(tok);
+    try std.testing.expect(t.m.eviction_count > 0);
 }
 
 test "Gemma4 load requires the PLE tensors when PLE is configured" {

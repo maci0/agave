@@ -1026,8 +1026,9 @@ pub const ModelStorage = union(enum) {
                 if (comptime @hasField(M, "kv_boundary_v")) {
                     mdl.kv_boundary_v = kv_boundary_v;
                 }
-                if (comptime @hasField(M, "kv_eviction_budget")) {
-                    mdl.kv_eviction_budget = kv_eviction_budget;
+                if (comptime @hasDecl(M, "setEvictionBudget")) {
+                    errdefer mdl.deinit();
+                    try mdl.setEvictionBudget(kv_eviction_budget);
                 }
                 if (comptime @hasField(M, "tp_rank")) {
                     mdl.tp_rank = tp_rank;
