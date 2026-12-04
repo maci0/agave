@@ -167,11 +167,7 @@ pub fn originMatchesHost(origin: []const u8, host: []const u8) bool {
 /// probes) with no ambient credentials to abuse, so it stays allowed.
 pub fn isCrossSiteFetch(headers: []const u8) bool {
     const site = getHeaderValue(headers, "sec-fetch-site") orelse return false;
-    var start: usize = 0;
-    var end: usize = site.len;
-    while (start < end and (site[start] == ' ' or site[start] == '\t' or site[start] == '\r' or site[start] == '\n')) : (start += 1) {}
-    while (end > start and (site[end - 1] == ' ' or site[end - 1] == '\t' or site[end - 1] == '\r' or site[end - 1] == '\n')) : (end -= 1) {}
-    return std.ascii.eqlIgnoreCase(site[start..end], "cross-site");
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, site, " \t\r\n"), "cross-site");
 }
 
 /// Hostname from a Host header: strip `:port` or `[ipv6]:port`.
@@ -338,7 +334,13 @@ pub fn parseContentLength(headers: []const u8) ?usize {
         if (colon == header_name.len and std.ascii.eqlIgnoreCase(line[0..header_name.len], header_name)) {
             // OWS is SP and HTAB (RFC 9110 5.6.3); trimming SP only rejected a
             // tab-separated value every other header parser here accepts.
-            const val = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch return null;
+            const digits = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            // RFC 9110 8.6 is 1*DIGIT. parseInt also takes a sign and '_'
+            // separators, which a front proxy may read differently, so the
+            // two would disagree on the body length (request smuggling).
+            if (digits.len == 0) return null;
+            for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+            const val = std.fmt.parseInt(usize, digits, 10) catch return null;
             if (found != null) return null; // Duplicate Content-Length, reject
             found = val;
         }

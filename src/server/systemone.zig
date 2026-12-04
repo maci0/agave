@@ -127,7 +127,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) ParseError!R
 
     const state = try dupeState(a, body);
 
-    var list = try std.ArrayList(Question).initCapacity(a, 0);
+    var list: std.ArrayList(Question) = .empty;
     var it = json.ObjectIterator.init(questions_obj);
     while (it.next()) |member| {
         if (list.items.len >= max_questions) return error.QuestionCount;
@@ -146,7 +146,7 @@ fn dupeState(a: std.mem.Allocator, body: []const u8) ParseError![]const u8 {
     if (json.extractObjectField(body, "state")) |structured|
         return a.dupe(u8, structured);
     const text = json.extractField(body, "state") orelse return error.MalformedRequest;
-    return json.jsonUnescape(a, text) catch error.OutOfMemory;
+    return json.jsonUnescapeOwned(a, text);
 }
 
 fn parseQuestion(a: std.mem.Allocator, name: []const u8, obj: []const u8) ParseError!Question {
@@ -161,12 +161,12 @@ fn parseQuestion(a: std.mem.Allocator, name: []const u8, obj: []const u8) ParseE
         return error.UnknownQuestionType;
 
     const instructions = if (json.extractField(obj, "instructions")) |raw|
-        json.jsonUnescape(a, raw) catch return error.OutOfMemory
+        try json.jsonUnescapeOwned(a, raw)
     else
         "";
 
     var q = Question{
-        .name = try a.dupe(u8, name),
+        .name = try json.jsonUnescapeOwned(a, name),
         .kind = kind,
         .instructions = instructions,
     };
@@ -190,24 +190,24 @@ fn parseQuestion(a: std.mem.Allocator, name: []const u8, obj: []const u8) ParseE
 /// are the values the answer reports, so their order is the label order.
 fn parseChoiceCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]Option {
     if (criteria.len == 0 or criteria[0] != '{') return error.OptionCount;
-    var list = try std.ArrayList(Option).initCapacity(a, 0);
+    var list: std.ArrayList(Option) = .empty;
     var it = json.ObjectIterator.init(criteria);
     while (it.next()) |member| {
         if (list.items.len >= max_choices) return error.OptionCount;
         if (member.key.len > max_option_len) return error.TooLong;
         try list.append(a, .{
-            .value = try a.dupe(u8, member.key),
+            .value = try json.jsonUnescapeOwned(a, member.key),
             .description = try dupeJsonString(a, member.value),
         });
     }
-    return list.toOwnedSlice(a) catch error.OutOfMemory;
+    return try list.toOwnedSlice(a);
 }
 
 /// `criteria` for a score is an array of levels, lowest first. An element is
 /// either a bare string or an object with `label` and optional `description`.
 fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]Option {
     if (criteria.len == 0 or criteria[0] != '[') return error.OptionCount;
-    var list = try std.ArrayList(Option).initCapacity(a, 0);
+    var list: std.ArrayList(Option) = .empty;
     var it = json.ArrayIterator.init(criteria);
     while (it.next()) |element| {
         if (list.items.len >= max_score_levels) return error.OptionCount;
@@ -215,9 +215,9 @@ fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]O
             const label_text = json.extractField(element, "label") orelse return error.MalformedRequest;
             if (label_text.len > max_option_len) return error.TooLong;
             try list.append(a, .{
-                .value = json.jsonUnescape(a, label_text) catch return error.OutOfMemory,
+                .value = try json.jsonUnescapeOwned(a, label_text),
                 .description = if (json.extractField(element, "description")) |d|
-                    json.jsonUnescape(a, d) catch return error.OutOfMemory
+                    try json.jsonUnescapeOwned(a, d)
                 else
                     "",
             });
@@ -225,7 +225,7 @@ fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]O
             try list.append(a, .{ .value = try dupeJsonString(a, element) });
         }
     }
-    return list.toOwnedSlice(a) catch error.OutOfMemory;
+    return try list.toOwnedSlice(a);
 }
 
 /// Unescape a raw JSON value that should be a string, yielding "" for
@@ -233,7 +233,7 @@ fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]O
 fn dupeJsonString(a: std.mem.Allocator, raw: []const u8) ParseError![]const u8 {
     if (raw.len < 2 or raw[0] != '"') return "";
     if (raw.len - 2 > max_option_len) return error.TooLong;
-    return json.jsonUnescape(a, raw[1 .. raw.len - 1]) catch error.OutOfMemory;
+    return json.jsonUnescapeOwned(a, raw[1 .. raw.len - 1]);
 }
 
 /// Two options with the same value would produce two probabilities the caller
@@ -559,4 +559,31 @@ test "resolveLabelToken reports a multi-token label rather than guessing" {
     // request has to be refused instead of reading an arbitrary piece of it.
     const tok = StubTokenizer{ .allocator = a, .table = &.{} };
     try std.testing.expectEqual(@as(?u32, null), resolveLabelToken(tok, a, "maybe"));
+}
+
+test "parseRequest owns every slice and unescapes keys" {
+    // Keys come out of ObjectIterator with JSON escapes intact; the answer
+    // writer escapes them again, so a stored escape reaches the client doubled.
+    // A slice that aliases the body outlives nothing the caller can free.
+    const a = std.testing.allocator;
+    const body = try a.dupe(u8,
+        \\{"state":"plain","questions":{"say \"hi\"":{"type":"choice","instructions":"go",
+        \\"criteria":{"a\nb":"x","c":"y"}}}}
+    );
+    var req = try parseRequest(a, body);
+    defer req.deinit();
+    const body_lo = @intFromPtr(body.ptr);
+    const body_hi = body_lo + body.len;
+    @memset(body, 0);
+    a.free(body);
+
+    try std.testing.expectEqualStrings("plain", req.state);
+    const q = req.questions[0];
+    try std.testing.expectEqualStrings("say \"hi\"", q.name);
+    try std.testing.expectEqualStrings("go", q.instructions);
+    try std.testing.expectEqualStrings("a\nb", q.options[0].value);
+    for ([_][]const u8{ req.state, q.name, q.instructions, q.options[0].description }) |s| {
+        const p = @intFromPtr(s.ptr);
+        try std.testing.expect(p < body_lo or p >= body_hi);
+    }
 }

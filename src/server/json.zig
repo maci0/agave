@@ -524,7 +524,7 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
             const raw = extractFloatField(body, "repetition_penalty") orelse 1.0;
             break :blk if (std.math.isFinite(raw) and raw > 0) raw else 1.0;
         },
-        .seed = if (extractIntField(body, "seed")) |s| @as(u64, @intCast(s)) else null,
+        .seed = if (extractIntField(body, "seed")) |s| @intCast(s) else null,
         .logprobs = extractBoolField(body, "logprobs"),
         .top_logprobs = @intCast(@min(extractIntField(body, "top_logprobs") orelse 0, 20)),
         .stream_include_usage = blk: {
@@ -560,32 +560,16 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
                 result.setStopSeq(0, stop_str);
                 result.n_stop = 1;
             }
-        } else {
-            var sbuf: [64]u8 = undefined;
-            const needle = std.mem.print(&sbuf, "\"{s}\"", .{stop_field}) catch continue;
-            if (std.mem.find(u8, body, needle)) |idx| {
-                var si = idx + needle.len;
-                while (si < body.len and (body[si] == ' ' or body[si] == ':')) : (si += 1) {}
-                if (si < body.len and body[si] == '[') {
-                    si += 1;
-                    while (si < body.len and result.n_stop < max_stop_sequences) {
-                        while (si < body.len and (body[si] == ' ' or body[si] == ',')) : (si += 1) {}
-                        if (si >= body.len or body[si] == ']') break;
-                        if (body[si] == '"') {
-                            si += 1;
-                            const str_start = si;
-                            while (si < body.len and body[si] != '"') {
-                                if (body[si] == '\\' and si + 1 < body.len) si += 1;
-                                si += 1;
-                            }
-                            const seq = body[str_start..@min(si, body.len)];
-                            if (seq.len > 0) {
-                                result.setStopSeq(result.n_stop, seq);
-                                result.n_stop += 1;
-                            }
-                            if (si < body.len) si += 1;
-                        } else break;
-                    }
+        } else if (extractObjectField(body, stop_field)) |arr| {
+            if (arr[0] != '[') continue;
+            var it = ArrayIterator.init(arr);
+            while (result.n_stop < max_stop_sequences) {
+                const elem = it.next() orelse break;
+                if (elem.len < 2 or elem[0] != '"') break;
+                const seq = elem[1 .. elem.len - 1];
+                if (seq.len > 0) {
+                    result.setStopSeq(result.n_stop, seq);
+                    result.n_stop += 1;
                 }
             }
         }
@@ -857,6 +841,16 @@ fn findObjectStart(json: []const u8, pos: *usize) ?usize {
 /// Returns conversation messages (user/assistant) and an optional system message.
 /// Message content slices point into the original JSON body, valid for the request lifetime.
 pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessages {
+    // An allocation failure mid-message must not silently drop that turn and
+    // keep the rest: a partial conversation is worse than none, and the caller
+    // falls back to the last message only when nothing was extracted.
+    return extractMessagesOrError(json, allocator) catch |err| {
+        std.log.err("extractMessages: allocation failure decoding message content ({s}); discarding partial conversation", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn extractMessagesOrError(json: []const u8, allocator: Allocator) !?ExtractedMessages {
     const msgs_key = "\"messages\"";
     const msgs_pos = std.mem.find(u8, json, msgs_key) orelse return null;
     var i = msgs_pos + msgs_key.len;
@@ -869,6 +863,10 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
     var messages_buf: [max_api_messages]Message = undefined;
     var count: usize = 0;
     var system_msg: ?[]const u8 = null;
+    errdefer {
+        for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
+        if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
+    }
 
     while (i < json.len and count < max_api_messages) {
         // Skip whitespace and commas
@@ -909,32 +907,15 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
         // The array form is checked first: extractField retries past a key whose
         // value is not a string, so on `"content": [{...}]` it would return the
         // first nested string (a part's type, or a tool result's content).
-        const owned_content: []u8 = if (joinContentParts(allocator, obj_slice) catch |err| {
-            // OOM mid-message must not silently drop this turn and continue
-            // with the rest: a partial conversation is worse than none, and
-            // the caller falls back to the last message only when nothing was
-            // extracted. Log and abort the whole extraction so the fallback
-            // path runs instead of a silently truncated history.
-            std.log.err("extractMessages: allocation failure decoding message {d} content ({s}); discarding partial conversation", .{ count, @errorName(err) });
-            for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-            if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-            return null;
-        }) |joined| blk: {
+        const owned_content: []u8 = if (try joinContentParts(allocator, obj_slice)) |joined| blk: {
             tool_use_id = joined.tool_use_id;
             break :blk joined.text;
         } else if (extractField(obj_slice, "content")) |c|
-            (jsonUnescapeOwned(allocator, c) catch |err| {
-                std.log.err("extractMessages: allocation failure decoding message {d} content ({s}); discarding partial conversation", .{ count, @errorName(err) });
-                for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-                if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-                return null;
-            })
-        else if (is_assistant) (allocator.dupe(u8, "") catch |err| {
-            std.log.err("extractMessages: allocation failure for empty assistant message {d} ({s}); discarding partial conversation", .{ count, @errorName(err) });
-            for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-            if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-            return null;
-        }) else continue;
+            try jsonUnescapeOwned(allocator, c)
+        else if (is_assistant)
+            try allocator.dupe(u8, "")
+        else
+            continue;
 
         // OpenAI o1/o3 SDK sends "developer" role instead of "system", normalize.
         if (std.mem.eql(u8, role_str, "system") or std.mem.eql(u8, role_str, "developer")) {
@@ -963,11 +944,7 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
         return null;
     }
 
-    const messages = allocator.alloc(Message, count) catch {
-        for (messages_buf[0..count]) |msg| wipeFree(allocator, @constCast(msg.content));
-        if (system_msg) |sys| wipeFree(allocator, @constCast(sys));
-        return null;
-    };
+    const messages = try allocator.alloc(Message, count);
     @memcpy(messages, messages_buf[0..count]);
 
     return .{ .messages = messages, .system = system_msg };
@@ -1498,7 +1475,7 @@ pub fn jsonUnescape(allocator: Allocator, input: []const u8) ![]u8 {
         return @constCast(input);
     }
 
-    return allocator.realloc(buf, decoded.len) catch buf[0..decoded.len];
+    return try allocator.realloc(buf, decoded.len);
 }
 
 /// Unescape a JSON string and return an owned copy (always allocated).
@@ -1887,6 +1864,16 @@ test "parseSampling stop array" {
     parseSampling(&s, "{\"stop\": [\"end\", \"quit\"]}");
     try std.testing.expectEqual(@as(u32, 2), s.n_stop);
     try std.testing.expect(s.hasStop());
+    try std.testing.expectEqualStrings("end", s.stop[0].?);
+    try std.testing.expectEqualStrings("quit", s.stop[1].?);
+}
+
+test "parseSampling stop array after a \"stop\" string value" {
+    // A message whose text is "stop" sits before the real key; the first
+    // match is a value, not a key, and must not hide the stop list.
+    var s = SamplingParams{};
+    parseSampling(&s, "{\"messages\":[{\"content\":\"stop\"}],\"stop\":\n[\"end\",\n\"quit\"]}");
+    try std.testing.expectEqual(@as(u32, 2), s.n_stop);
     try std.testing.expectEqualStrings("end", s.stop[0].?);
     try std.testing.expectEqualStrings("quit", s.stop[1].?);
 }
@@ -2777,4 +2764,19 @@ test "ArrayIterator yields elements in order" {
 
     var empty = ArrayIterator.init("[]");
     try std.testing.expect(empty.next() == null);
+}
+
+test "jsonUnescape reports OOM when the shrink cannot be done in place" {
+    // A shrinking realloc that cannot remap allocates a new buffer, and that
+    // can fail. Handing back a prefix of the old buffer instead makes the
+    // caller free it with the wrong length.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 1,
+        .resize_fail_index = 0,
+    });
+    const allocator = failing.allocator();
+    if (jsonUnescape(allocator, "a\\nb")) |out| {
+        allocator.free(out);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
 }
