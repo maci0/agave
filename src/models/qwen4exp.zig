@@ -955,6 +955,15 @@ pub const Qwen4ExpModel = struct {
         self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, self.rope_dim, self.rope_theta);
 
         const ratio = self.compressRatio(li);
+        if (ratio > 0) {
+            // Block pooling reads every earlier position's indexer key once
+            // the layer goes sparse, so dense steps store it too.
+            const idx_dim: usize = self.indexer_head_size;
+            const kq = try self.layerT(li, "indexer.k_proj.weight");
+            self.gemvW(self.hidden2.ptr, kq, self.idx_k_buf.ptr, idx_dim, e);
+            self.be.sync();
+            @memcpy(self.qsa_idx_k[slot][self.kv_seq_len * idx_dim ..][0..idx_dim], self.idx_k_buf[0..idx_dim]);
+        }
         const n_after = self.kv_seq_len + 1;
         const width_cap = self.indexer_top_k + ratio -| 1;
         const use_sparse = ratio > 0 and n_after > width_cap;
@@ -995,13 +1004,9 @@ pub const Qwen4ExpModel = struct {
         const idx_dim: usize = self.indexer_head_size;
         const n_idx_h: usize = self.indexer_n_head;
         const pos = self.kv_seq_len;
-        const kq = try self.layerT(li, "indexer.k_proj.weight");
         const qq = try self.layerT(li, "indexer.q_proj.weight");
         const kn = try self.layerT(li, "indexer.k_norm.weight");
         const qn = try self.layerT(li, "indexer.q_norm.weight");
-        self.gemvW(self.hidden2.ptr, kq, self.idx_k_buf.ptr, idx_dim, self.n_embd);
-        self.be.sync();
-        @memcpy(self.qsa_idx_k[slot][pos * idx_dim ..][0..idx_dim], self.idx_k_buf[0..idx_dim]);
         kv_quant.kvStore(self.qsa_k[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.k_buf.ptr, kvd, .f32);
         kv_quant.kvStore(self.qsa_v[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.v_buf.ptr, kvd, .f32);
 
@@ -1077,17 +1082,17 @@ pub const Qwen4ExpModel = struct {
             @memcpy(keys_f[gi * kvd ..][0..kvd], src_k[t * kvd ..][0..kvd]);
             @memcpy(vals_f[gi * kvd ..][0..kvd], src_v[t * kvd ..][0..kvd]);
         }
-        // Attend over gathered prefix; last gathered row is treated as k_new/v_new.
+        // The current token sorts last, so the gathered rows before it are the
+        // prefix and k_buf/v_buf are its row. sdpa appends k_new/v_new at row
+        // `last`; passing the gathered row itself would alias the copy.
         const last = width - 1;
-        const k_off = last * kvd;
-        const k_new: []const f32 = keys_f[k_off .. k_off + kvd];
-        const v_new: []const f32 = vals_f[k_off .. k_off + kvd];
+        std.debug.assert(selected[last] == pos);
         attn_ops.scaledDotProductAttention(
             q_ptr,
             self.gather_k,
             self.gather_v,
-            k_new,
-            v_new,
+            self.k_buf,
+            self.v_buf,
             self.attn_out.ptr,
             self.scores_buf.ptr,
             self.n_head,
@@ -1269,4 +1274,237 @@ test "hcCombine zero inject is residual add" {
     try std.testing.expectApproxEqAbs(@as(f32, 22), res[1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 13), res[2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 24), res[3], 1e-5);
+}
+
+/// Seeded one-layer qwen4exp (QSA with indexer, PLE, MoE) under GGUF tensor
+/// names, served through its own `Format` because the model reads u32 and
+/// u64 array metadata. Norm weights are f16 so `normAsF32` has to convert
+/// them. Pinned: initialize in place.
+const Q4Synth = struct {
+    const e: usize = 8;
+    const n_hc: usize = 2;
+    const hc_dim: usize = n_hc * e;
+    const lr: usize = 4;
+    const head_dim: usize = 8;
+    const qd: usize = 2 * head_dim;
+    const kvd: usize = head_dim;
+    const idx_dim: usize = 8;
+    const idx_q: usize = 2 * idx_dim;
+    const n_exp: usize = 4;
+    const ff: usize = 8;
+    const vocab: usize = 16;
+    const ple_hd: usize = 4;
+    const ple_in: usize = 2 * ple_hd;
+    const ple_kern: usize = 2;
+    const weight_seed: u64 = 0x4e4f;
+    /// Half-width of the uniform weight range, small enough to keep
+    /// activations bounded.
+    const weight_scale: f32 = 0.25;
+    const f16_one: u16 = 0x3c00;
+
+    const Config = struct {
+        top_k: u32 = 2,
+        experts_active: u32 = 2,
+        compress_ratio: u32 = 4,
+        ctx: u32 = 16,
+    };
+
+    const Spec = struct { name: []const u8, n_dims: u32, dims: [3]usize };
+
+    fn norm(name: []const u8, n: usize) Spec {
+        return .{ .name = name, .n_dims = 1, .dims = .{ n, 1, 1 } };
+    }
+    fn mat(name: []const u8, rows: usize, cols: usize) Spec {
+        return .{ .name = name, .n_dims = 2, .dims = .{ cols, rows, 1 } };
+    }
+    fn exps(name: []const u8, rows: usize, cols: usize) Spec {
+        return .{ .name = name, .n_dims = 3, .dims = .{ n_exp, rows, cols } };
+    }
+    fn elems(s: Spec) usize {
+        return s.dims[0] * s.dims[1] * s.dims[2];
+    }
+
+    const norm_specs = [_]Spec{
+        norm("output_hc_norm.weight", hc_dim),
+        norm("blk.0.hc_attn_norm.weight", hc_dim),
+        norm("blk.0.hc_ffn_norm.weight", hc_dim),
+        norm("blk.0.attn_q_norm.weight", head_dim),
+        norm("blk.0.attn_k_norm.weight", head_dim),
+        norm("blk.0.indexer.k_norm.weight", idx_dim),
+        norm("blk.0.indexer.q_norm.weight", idx_dim),
+        norm("blk.0.ple_norm_key.weight", hc_dim),
+        norm("blk.0.ple_norm_query.weight", hc_dim),
+        norm("blk.0.ple_norm_conv.weight", hc_dim),
+    };
+    const mat_specs = [_]Spec{
+        mat("token_embd.weight", vocab, e),
+        mat("output_hc_down.weight", lr, hc_dim),
+        mat("output_hc_up.weight", hc_dim, lr),
+        mat("per_layer_token_embd.weight", vocab, ple_hd),
+        mat("blk.0.hc_attn_down.weight", lr, hc_dim),
+        mat("blk.0.hc_attn_up.weight", hc_dim, lr),
+        mat("blk.0.hc_attn_inject.weight", n_hc, hc_dim),
+        mat("blk.0.hc_ffn_down.weight", lr, hc_dim),
+        mat("blk.0.hc_ffn_up.weight", hc_dim, lr),
+        mat("blk.0.hc_ffn_inject.weight", n_hc, hc_dim),
+        mat("blk.0.attn_q.weight", 2 * qd, e),
+        mat("blk.0.attn_k.weight", kvd, e),
+        mat("blk.0.attn_v.weight", kvd, e),
+        mat("blk.0.attn_output.weight", e, qd),
+        mat("blk.0.indexer.k_proj.weight", idx_dim, e),
+        mat("blk.0.indexer.q_proj.weight", idx_q, e),
+        mat("blk.0.ffn_gate_inp.weight", n_exp, e),
+        exps("blk.0.ffn_gate_exps.weight", ff, e),
+        exps("blk.0.ffn_up_exps.weight", ff, e),
+        exps("blk.0.ffn_down_exps.weight", e, ff),
+        mat("blk.0.ffn_gate_shexp.weight", ff, e),
+        mat("blk.0.ffn_up_shexp.weight", ff, e),
+        mat("blk.0.ffn_down_shexp.weight", e, ff),
+        mat("blk.0.ple_key.weight", hc_dim, ple_in),
+        mat("blk.0.ple_value.weight", e, ple_in),
+        mat("blk.0.ple_conv1d.weight", hc_dim, ple_kern),
+    };
+    const n_tensors = norm_specs.len + mat_specs.len;
+    const f16_count: usize = blk: {
+        var n: usize = 0;
+        for (norm_specs) |s| n += elems(s);
+        break :blk n;
+    };
+    const f32_count: usize = blk: {
+        var n: usize = 0;
+        for (mat_specs) |s| n += elems(s);
+        break :blk n;
+    };
+
+    const MetaU32 = struct { key: []const u8, value: u32 };
+    const n_meta = 26;
+    // PLE rows: head 0 hashes into [0, 8), head 1 into [8, 16).
+    const ple_layers = [_]u32{0};
+    const ple_multipliers = [_]u64{ 3, 5 };
+    const ple_offsets = [_]u64{ 0, 8 };
+    const ple_vocabs = [_]u64{ 8, 8 };
+
+    weights: [f32_count]f32,
+    norm_w: [f16_count]u16,
+    tensors: [n_tensors]TensorInfo,
+    meta: [n_meta]MetaU32,
+    ratios: [1]u32,
+    ctx: u32,
+    cpu_be: CpuBackend,
+
+    fn init(self: *Q4Synth, cfg: Config) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        @memset(&self.norm_w, f16_one);
+        for (&self.weights) |*x| x.* = (rand.float(f32) * 2 - 1) * weight_scale;
+        var off16: usize = 0;
+        for (norm_specs, 0..) |s, i| {
+            self.tensors[i] = .{ .name = s.name, .n_dims = s.n_dims, .dims = .{ s.dims[0], s.dims[1], s.dims[2], 0 }, .dtype = .f16, .data_ptr = @ptrCast(&self.norm_w[off16]) };
+            off16 += elems(s);
+        }
+        var off32: usize = 0;
+        for (mat_specs, norm_specs.len..) |s, i| {
+            self.tensors[i] = .{ .name = s.name, .n_dims = s.n_dims, .dims = .{ s.dims[0], s.dims[1], s.dims[2], 0 }, .dtype = .f32, .data_ptr = @ptrCast(&self.weights[off32]) };
+            off32 += elems(s);
+        }
+        self.meta = .{
+            .{ .key = "tokenizer.ggml.eos_token_id", .value = vocab - 1 },
+            .{ .key = "qwen4exp.block_count", .value = 1 },
+            .{ .key = "qwen4exp.embedding_length", .value = e },
+            .{ .key = "qwen4exp.attention.head_count", .value = qd / head_dim },
+            .{ .key = "qwen4exp.attention.head_count_kv", .value = kvd / head_dim },
+            .{ .key = "qwen4exp.attention.key_length", .value = head_dim },
+            .{ .key = "qwen4exp.vocab_size", .value = vocab },
+            .{ .key = "qwen4exp.rope.dimension_count", .value = 4 },
+            .{ .key = "qwen4exp.full_attention_interval", .value = 1 },
+            .{ .key = "qwen4exp.hyper_connection.count", .value = n_hc },
+            .{ .key = "qwen4exp.hyper_connection.low_rank", .value = lr },
+            .{ .key = "qwen4exp.expert_count", .value = n_exp },
+            .{ .key = "qwen4exp.expert_used_count", .value = cfg.experts_active },
+            .{ .key = "qwen4exp.expert_feed_forward_length", .value = ff },
+            .{ .key = "qwen4exp.ssm.conv_kernel", .value = 2 },
+            .{ .key = "qwen4exp.ssm.state_size", .value = 4 },
+            .{ .key = "qwen4exp.ssm.group_count", .value = 1 },
+            .{ .key = "qwen4exp.ssm.time_step_rank", .value = 2 },
+            .{ .key = "qwen4exp.ssm.inner_size", .value = 8 },
+            .{ .key = "qwen4exp.attention.indexer.head_count", .value = idx_q / idx_dim },
+            .{ .key = "qwen4exp.attention.indexer.key_length", .value = idx_dim },
+            .{ .key = "qwen4exp.attention.indexer.top_k", .value = cfg.top_k },
+            .{ .key = "qwen4exp.ple.ngram_size", .value = 2 },
+            .{ .key = "qwen4exp.ple.heads_per_ngram", .value = ple_in / ple_hd },
+            .{ .key = "qwen4exp.ple.conv_kernel", .value = ple_kern },
+            .{ .key = "qwen4exp.embedding_length_per_layer_input", .value = ple_hd },
+        };
+        self.ratios = .{cfg.compress_ratio};
+        self.ctx = cfg.ctx;
+        self.cpu_be = .{};
+    }
+
+    fn load(self: *Q4Synth, allocator: Allocator) !Qwen4ExpModel {
+        return Qwen4ExpModel.init(allocator, self.format(), .{ .cpu = &self.cpu_be }, self.ctx, .f32, .f32, null);
+    }
+
+    fn format(self: *Q4Synth) Format {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn getTensorFn(ptr: *anyopaque, name: []const u8) ?TensorInfo {
+        const self: *Q4Synth = @ptrCast(@alignCast(ptr));
+        for (&self.tensors) |t| if (std.mem.eql(u8, t.name, name)) return t;
+        return null;
+    }
+    fn getMetaU32Fn(ptr: *anyopaque, key: []const u8) ?u32 {
+        const self: *Q4Synth = @ptrCast(@alignCast(ptr));
+        for (&self.meta) |m| if (std.mem.eql(u8, m.key, key)) return m.value;
+        return null;
+    }
+    fn getU32ArrayFn(ptr: *anyopaque, key: []const u8) ?[]const u32 {
+        const self: *Q4Synth = @ptrCast(@alignCast(ptr));
+        if (std.mem.eql(u8, key, "qwen4exp.ple.layers")) return &ple_layers;
+        if (std.mem.eql(u8, key, "qwen4exp.attention.compress_ratios")) return &self.ratios;
+        return null;
+    }
+    fn getU64ArrayFn(_: *anyopaque, key: []const u8) ?[]const u64 {
+        if (std.mem.eql(u8, key, "qwen4exp.ple.layer_multipliers")) return &ple_multipliers;
+        if (std.mem.eql(u8, key, "qwen4exp.ple.head_offsets")) return &ple_offsets;
+        if (std.mem.eql(u8, key, "qwen4exp.ple.head_vocab_sizes")) return &ple_vocabs;
+        return null;
+    }
+    fn nullStrFn(_: *anyopaque, _: []const u8) ?[]const u8 {
+        return null;
+    }
+    fn nullF32Fn(_: *anyopaque, _: []const u8) ?f32 {
+        return null;
+    }
+    fn nullListFn(_: *anyopaque) ?[]const []const u8 {
+        return null;
+    }
+    fn noopFn(_: *anyopaque) void {}
+    fn noopFreeFn(_: *anyopaque, _: [*]const u8) void {}
+
+    const vtable = Format.VTable{
+        .get_tensor = &getTensorFn,
+        .get_meta_str = &nullStrFn,
+        .get_meta_u32 = &getMetaU32Fn,
+        .get_meta_f32 = &nullF32Fn,
+        .get_meta_u32_array = &getU32ArrayFn,
+        .get_meta_u64_array = &getU64ArrayFn,
+        .get_vocab = &nullListFn,
+        .get_merges = &nullListFn,
+        .release_repacked = &noopFn,
+        .free_repacked_tensor = &noopFreeFn,
+    };
+};
+
+test "Qwen4Exp dense QSA steps store the indexer key" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    s.init(.{});
+    var m = try s.load(std.testing.allocator);
+    defer m.deinit();
+    @memset(m.qsa_idx_k[0], std.math.nan(f32));
+    // Width cap is top_k + ratio - 1 = 5: steps 1..5 are dense, 6..8 sparse.
+    const n_steps: usize = 8;
+    for (0..n_steps) |i| _ = try m.forward(@intCast(i));
+    for (m.qsa_idx_k[0][0 .. n_steps * Q4Synth.idx_dim]) |v| try std.testing.expect(!std.math.isNan(v));
 }
