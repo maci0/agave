@@ -742,6 +742,67 @@ const Server = struct {
         self.clearCachedPromptIds();
     }
 
+    /// Outcome of exportKvState. `.ok` owns `buf`; the blob is `buf[0..len]`.
+    const KvExport = union(enum) {
+        ok: struct { buf: []u8, len: usize },
+        oom,
+        unsupported,
+        too_many,
+    };
+
+    /// Copy the first `n_tokens` positions of KV out (GET /v1/kv_cache).
+    /// Without a scheduler that is the server's one cache. With one, it is the
+    /// most recently released sequence (a finished request, a direct
+    /// generation or an import), claimed for the copy so no request runs on
+    /// it meanwhile; the claim waits while a running request holds it.
+    /// Caller holds no lock and frees `.ok.buf`.
+    fn exportKvState(self: *Server, n_tokens: usize) KvExport {
+        const kv = DirectKv.claim(self, .last_released);
+        defer kv.release();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.request_manager) |rm| rm.model_mutex.lockUncancelable(self.io);
+        defer if (self.request_manager) |rm| rm.model_mutex.unlock(self.io);
+        if (!kv.select()) return .oom;
+        if (n_tokens > self.model.kvSeqLen()) return .too_many;
+        var buf_len = estimateKvExportBytes(self.model.*, n_tokens);
+        var buf = self.allocator.alloc(u8, buf_len) catch return .oom;
+        var n_written = self.model.exportKvPrefix(buf, n_tokens);
+        // Retry at cap if estimate undershot (per-layer kvd larger than average).
+        if (n_written == 0 and buf_len < kv_export_max_bytes) {
+            self.allocator.free(buf);
+            buf_len = kv_export_max_bytes;
+            buf = self.allocator.alloc(u8, buf_len) catch return .oom;
+            n_written = self.model.exportKvPrefix(buf, n_tokens);
+        }
+        if (n_written == 0) {
+            self.allocator.free(buf);
+            return .unsupported;
+        }
+        return .{ .ok = .{ .buf = buf, .len = n_written } };
+    }
+
+    /// Restore `n_tokens` positions of KV from `blob` (POST /v1/kv_cache).
+    /// Without a scheduler this overwrites the server's one cache and marks
+    /// it valid for chat continuation. With one, it restores into a free
+    /// sequence, never one a running request owns, and releasing that
+    /// sequence makes it the one exportKvState reads until a request reuses
+    /// it. The blob carries no token IDs, so the prefix memo is dropped.
+    /// False when the model rejects the blob or cannot select a sequence.
+    fn importKvState(self: *Server, blob: []const u8, n_tokens: usize) bool {
+        const kv = DirectKv.claim(self, .lowest_free);
+        defer kv.release();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.request_manager) |rm| rm.model_mutex.lockUncancelable(self.io);
+        defer if (self.request_manager) |rm| rm.model_mutex.unlock(self.io);
+        if (!kv.select()) return false;
+        if (!self.model.importKvPrefix(blob, n_tokens)) return false;
+        self.clearCachedPromptIds();
+        self.kv_valid = true;
+        return true;
+    }
+
     /// Create a new conversation. Caller must hold self.mutex.
     /// The caller persists with `persistConversations` once the lock is free.
     fn createConv(self: *Server) ?*Conversation {
@@ -1054,22 +1115,23 @@ fn unlockModelWithScheduler() void {
 /// a request to finish) and selects it once it holds the model. Without a
 /// scheduler there is a single owner and nothing to claim.
 const DirectKv = struct {
+    server: *Server,
     slot: ?u32,
 
-    fn claim() DirectKv {
-        const rm = g_server.request_manager orelse return .{ .slot = null };
-        return .{ .slot = rm.claimDirectSlot(g_server.model.kvSlotCount()) };
+    fn claim(server: *Server, pick: scheduler.RequestManager.SlotPick) DirectKv {
+        const rm = server.request_manager orelse return .{ .server = server, .slot = null };
+        return .{ .server = server, .slot = rm.claimDirectSlot(server.model.kvSlotCount(), pick) };
     }
 
     /// Point the model at the claimed sequence. Call holding the model
     /// (lockModelWithScheduler). False when its buffers cannot be allocated.
     fn select(self: DirectKv) bool {
         const slot = self.slot orelse return true;
-        return g_server.model.selectKvSlot(slot);
+        return self.server.model.selectKvSlot(slot);
     }
 
     fn release(self: DirectKv) void {
-        if (self.slot) |slot| g_server.request_manager.?.releaseDirectSlot(slot);
+        if (self.slot) |slot| self.server.request_manager.?.releaseDirectSlot(slot);
     }
 };
 
@@ -3047,7 +3109,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // A failed write leaves a truncated body in `w`; it must not go out as 200.
         var too_large = false;
         reads: {
-            const direct_kv = DirectKv.claim();
+            const direct_kv = DirectKv.claim(g_server, .lowest_free);
             defer direct_kv.release();
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
@@ -3315,16 +3377,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/kv_cache")) {
         logRequest(method, path);
         g_server.metrics.recordRequest();
-        // With a scheduler each request owns a KV sequence for its own run and
-        // prefills from position 0, so there is no conversation cache here:
-        // an export would hand out whichever request's sequence was active
-        // last, and an import would overwrite one mid-generation.
-        if (g_server.request_manager != null) {
-            sendJsonErrorEx(stream, "501 Not Implemented", "not_implemented", "KV prefix export and import are unavailable while the continuous-batching scheduler owns the KV cache", null, "not_implemented");
-            g_server.metrics.recordClientError();
-            logRequestDone(method, path, 501, elapsedMs(request_start));
-            return;
-        }
         // Parse n_tokens from query string: ?n_tokens=<N>
         const n_tokens: usize = switch (parsePositiveQueryParam(req.query, "n_tokens")) {
             .missing => {
@@ -3342,34 +3394,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             .value => |n| n,
         };
         if (is_get) {
-            // Export under inference mutex (not stdout_mutex): KV must not race generate.
-            // Copy under lock, then release before network I/O so slow clients do not stall inference.
-            const ExportOutcome = enum { ok, oom, unsupported, too_many };
-            var export_buf: []u8 = &.{};
-            var export_n: usize = 0;
-            const outcome: ExportOutcome = blk: {
-                g_server.mutex.lockUncancelable(g_server.io);
-                defer g_server.mutex.unlock(g_server.io);
-                if (n_tokens > g_server.model.kvSeqLen()) break :blk .too_many;
-                var buf_len = estimateKvExportBytes(g_server.model.*, n_tokens);
-                var buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
-                var n_written = g_server.model.exportKvPrefix(buf, n_tokens);
-                // Retry at cap if estimate undershot (per-layer kvd larger than average).
-                if (n_written == 0 and buf_len < kv_export_max_bytes) {
-                    g_server.allocator.free(buf);
-                    buf_len = kv_export_max_bytes;
-                    buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
-                    n_written = g_server.model.exportKvPrefix(buf, n_tokens);
-                }
-                if (n_written == 0) {
-                    g_server.allocator.free(buf);
-                    break :blk .unsupported;
-                }
-                export_buf = buf;
-                export_n = n_written;
-                break :blk .ok;
-            };
-            switch (outcome) {
+            // Copy under lock, then send unlocked so a slow client does not stall inference.
+            switch (g_server.exportKvState(n_tokens)) {
                 .oom => {
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "OOM");
                     g_server.metrics.recordFailure();
@@ -3388,31 +3414,21 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     logRequestDone(method, path, 501, elapsedMs(request_start));
                     return;
                 },
-                .ok => {
-                    defer g_server.allocator.free(export_buf);
-                    sendResponse(stream, "200 OK", "application/octet-stream", export_buf[0..export_n]);
+                .ok => |blob| {
+                    defer g_server.allocator.free(blob.buf);
+                    sendResponse(stream, "200 OK", "application/octet-stream", blob.buf[0..blob.len]);
                     g_server.metrics.recordCompletion();
                     logRequestDone(method, path, 200, elapsedMs(request_start));
                 },
             }
         } else {
-            // Import under inference mutex: concurrent generate must not read torn KV.
-            // Clear prefix-cache IDs: blob has no token IDs, so bookkeeping would lie.
-            // `importKvPrefix` overwrites the live KV state, so an orchestrator
-            // retry after a lost response would clobber whatever generation
-            // advanced the cache since the first import. Run it through the
-            // replay ledger so a retried POST (same `X-Request-Id`) is refused
-            // while in flight and replays the recorded response after it.
+            // An import overwrites KV state, so an orchestrator retry after a
+            // lost response would clobber whatever advanced it since the first
+            // import. Run it through the replay ledger so a retried POST (same
+            // `X-Request-Id`) is refused while in flight and replays the
+            // recorded response after it.
             if (resolveIdempotency(stream, method, path, request_start)) return;
-            const ok = blk: {
-                g_server.mutex.lockUncancelable(g_server.io);
-                defer g_server.mutex.unlock(g_server.io);
-                if (!g_server.model.importKvPrefix(req.body, n_tokens)) break :blk false;
-                g_server.clearCachedPromptIds();
-                g_server.kv_valid = true;
-                break :blk true;
-            };
-            if (!ok) {
+            if (!g_server.importKvState(req.body, n_tokens)) {
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "KV import failed (size mismatch or unsupported)", "n_tokens", "kv_import_failed");
                 g_server.metrics.recordClientError();
                 g_server.releaseIdempotencyKey();
@@ -4822,7 +4838,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     }
 
     // Direct forward path: no scheduler, or a constrained request it cannot run.
-    const direct_kv = DirectKv.claim();
+    const direct_kv = DirectKv.claim(g_server, .lowest_free);
     defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
@@ -7760,7 +7776,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     }
 
     // Direct forward path: no scheduler, or a grammar request it cannot run.
-    const direct_kv = DirectKv.claim();
+    const direct_kv = DirectKv.claim(g_server, .lowest_free);
     defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
@@ -10969,6 +10985,129 @@ test "resetConversationKv wipes the KV only when no scheduler owns it" {
     server.resetConversationKv();
     try std.testing.expectEqual(@as(u32, 1), mock.resets);
     try std.testing.expect(!server.kv_valid);
+}
+
+test "kv_cache export and import run beside a scheduled request without touching its sequence" {
+    // Two KV sequences. Each remembers its length and one fill byte, so an
+    // import that landed in the running request's sequence, or an export that
+    // read it, shows up as the wrong byte.
+    const SlotKvModel = struct {
+        const slot_count = 2;
+        const scheduled_fill = 's';
+        eos_token_id: u32 = 0,
+        vocab_size: u32 = 1000,
+        n_layers: u32 = 1,
+        n_embd: u32 = 1,
+        n_head: u32 = 1,
+        n_head_kv: u32 = 1,
+        kv_seq_len: usize = 0,
+        logits_buf: []f32 = &.{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        be: struct {
+            pub fn setThreadContext(_: *@This()) void {}
+        } = .{},
+        active: u32 = 0,
+        saved_len: [slot_count]usize = @splat(0),
+        fill: [slot_count]u8 = @splat(0),
+
+        pub fn kvSlotCount(_: *const @This()) u32 {
+            return slot_count;
+        }
+        pub fn selectKvSlot(self: *@This(), slot: u32) bool {
+            if (slot >= slot_count) return false;
+            self.saved_len[self.active] = self.kv_seq_len;
+            self.active = slot;
+            self.kv_seq_len = self.saved_len[slot];
+            return true;
+        }
+        pub fn forward(self: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
+            self.kv_seq_len += 1;
+            self.fill[self.active] = scheduled_fill;
+            return 7;
+        }
+        pub fn prefill(self: *@This(), ids: []const u32) @import("../models/model.zig").ForwardError!u32 {
+            var last: u32 = 0;
+            for (ids) |id| last = try self.forward(id);
+            return last;
+        }
+        pub fn resetCache(self: *@This()) void {
+            self.kv_seq_len = 0;
+        }
+        pub fn cancel(_: *@This()) void {}
+        pub fn getBlockTable(_: *@This()) []const u32 {
+            return &.{};
+        }
+        pub fn exportKvPrefix(self: *@This(), dst: []u8, n_tokens: usize) usize {
+            if (n_tokens > self.kv_seq_len or dst.len < n_tokens) return 0;
+            @memset(dst[0..n_tokens], self.fill[self.active]);
+            return n_tokens;
+        }
+        pub fn importKvPrefix(self: *@This(), src: []const u8, n_tokens: usize) bool {
+            if (src.len != n_tokens or n_tokens == 0) return false;
+            self.fill[self.active] = src[0];
+            self.kv_seq_len = n_tokens;
+            return true;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var mock: SlotKvModel = .{};
+    var model = Model.from(SlotKvModel, &mock);
+    var server = Server{
+        .model = &model,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = std.testing.io,
+        .idem = Idempotency.Ledger.init(allocator),
+    };
+    defer server.idem.deinit();
+    var rm = try scheduler.RequestManager.init(allocator, &server.metrics, 2, 30, null, std.testing.io);
+    defer rm.deinit();
+    server.request_manager = &rm;
+
+    const prompt = [_]u32{ 11, 12, 13, 14 };
+    const req = try rm.enqueue(&prompt, 1);
+    req.sampling_ready.store(true, .release);
+    try rm.step(&model, &.{});
+    try std.testing.expectEqual(@as(usize, 1), rm.running.items.len);
+    const busy = req.kv_slot;
+    const busy_len = if (mock.active == busy) mock.kv_seq_len else mock.saved_len[busy];
+    try std.testing.expect(busy_len > 0);
+
+    // Import lands in the free sequence.
+    const blob = "iii";
+    try std.testing.expect(server.importKvState(blob, blob.len));
+    const free_slot: u32 = 1 - busy;
+    try std.testing.expectEqual(@as(u8, 'i'), mock.fill[free_slot]);
+    try std.testing.expectEqual(SlotKvModel.scheduled_fill, mock.fill[busy]);
+    try std.testing.expectEqual(@as(?u32, free_slot), rm.last_released_slot);
+
+    // Export reads the imported sequence back, not the running request's.
+    switch (server.exportKvState(blob.len)) {
+        .ok => |out| {
+            defer allocator.free(out.buf);
+            try std.testing.expectEqualStrings(blob, out.buf[0..out.len]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (server.exportKvState(blob.len + 1)) {
+        .too_many => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    // The scheduled request keeps its sequence and resumes on it.
+    try rm.step(&model, &.{});
+    try std.testing.expectEqual(@as(usize, 1), rm.running.items.len);
+    try std.testing.expectEqual(busy, req.kv_slot);
+    try std.testing.expectEqual(busy, mock.active);
+    try std.testing.expect(mock.kv_seq_len > busy_len);
+    try std.testing.expectEqual(@as(u8, 'i'), mock.fill[free_slot]);
+    try std.testing.expectEqual(blob.len, mock.saved_len[free_slot]);
 }
 
 test "every response header says Connection: close" {

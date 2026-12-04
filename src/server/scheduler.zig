@@ -360,6 +360,10 @@ pub const RequestManager = struct {
     /// direct-path generator (claimDirectSlot). Guarded by `mutex` with the
     /// rest of the queue state.
     kv_slots_in_use: u64 = 0,
+    /// Sequence most recently handed back by a finished request or a direct
+    /// claim, so it still holds that owner's KV. Null until the first release.
+    /// Guarded by `mutex`. /v1/kv_cache export reads this one (SlotPick).
+    last_released_slot: ?u32 = null,
     /// Direct-path generators waiting in claimDirectSlot. Admission pauses
     /// while it is nonzero, so a freed sequence goes to the waiter instead
     /// of the next queued request (on a single-sequence model it never would).
@@ -531,28 +535,47 @@ pub const RequestManager = struct {
     fn releaseKvSlot(self: *RequestManager, req: *Request) void {
         if (req.kv_slot >= kv_slot_bits) return;
         self.kv_slots_in_use &= ~(@as(u64, 1) << @intCast(req.kv_slot));
+        self.last_released_slot = req.kv_slot;
     }
 
-    /// Claim a free KV sequence for a direct-path generator (server.zig's
-    /// grammar and json_mode paths, System One) so it never prefills into a
-    /// sequence a running request owns. Waits, polling, while every sequence
-    /// is held: on a single-sequence model that lasts until the running
-    /// request finishes. Call without holding `model_mutex`, which the
-    /// scheduler needs to finish that request. Pair with releaseDirectSlot.
-    pub fn claimDirectSlot(self: *RequestManager, slot_count: u32) u32 {
+    /// Which sequence a direct claim takes.
+    pub const SlotPick = enum {
+        /// Any free sequence (the lowest). For callers that overwrite it.
+        lowest_free,
+        /// The most recently released sequence, waiting while it is in use,
+        /// for callers that read the KV its last owner left. Before any
+        /// release every sequence is fresh, so this takes the lowest free.
+        last_released,
+    };
+
+    /// Claim a KV sequence for a direct-path generator (server.zig's
+    /// grammar and json_mode paths, System One, /v1/kv_cache) so it never
+    /// touches a sequence a running request owns. Waits, polling, while no
+    /// sequence `pick` accepts is free: on a single-sequence model that
+    /// lasts until the running request finishes. Call without holding
+    /// `model_mutex`, which the scheduler needs to finish that request.
+    /// Pair with releaseDirectSlot.
+    pub fn claimDirectSlot(self: *RequestManager, slot_count: u32, pick: SlotPick) u32 {
         _ = self.direct_waiting.fetchAdd(1, .acq_rel);
         defer _ = self.direct_waiting.fetchSub(1, .acq_rel);
         while (true) {
-            if (self.tryClaimSlot(slot_count)) |slot| return slot;
+            if (self.tryClaimSlot(slot_count, pick)) |slot| return slot;
             sleepNs(scheduler_poll_ns);
         }
     }
 
-    /// One claim attempt: the lowest free sequence, marked in use, or null.
-    fn tryClaimSlot(self: *RequestManager, slot_count: u32) ?u32 {
+    /// One claim attempt: the sequence `pick` names, marked in use, or null
+    /// when it is taken.
+    fn tryClaimSlot(self: *RequestManager, slot_count: u32, pick: SlotPick) ?u32 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const slot = firstFreeSlot(self.kv_slots_in_use, @max(1, slot_count)) orelse return null;
+        const slot = switch (pick) {
+            .lowest_free => firstFreeSlot(self.kv_slots_in_use, @max(1, slot_count)),
+            .last_released => if (self.last_released_slot) |last|
+                (if (self.kv_slots_in_use & (@as(u64, 1) << @intCast(last)) == 0) last else null)
+            else
+                firstFreeSlot(self.kv_slots_in_use, @max(1, slot_count)),
+        } orelse return null;
         self.kv_slots_in_use |= @as(u64, 1) << @intCast(slot);
         return slot;
     }
@@ -563,6 +586,7 @@ pub const RequestManager = struct {
         defer self.mutex.unlock(self.io);
         std.debug.assert(self.kv_slots_in_use & (@as(u64, 1) << @intCast(slot)) != 0);
         self.kv_slots_in_use &= ~(@as(u64, 1) << @intCast(slot));
+        self.last_released_slot = slot;
     }
 
     /// Point the model at this request's KV sequence before running it.
@@ -1126,7 +1150,7 @@ test "a direct-path slot claim keeps scheduled requests out of that sequence" {
     var mock_model = MockModel{};
     var model = Model.from(MockModel, &mock_model);
 
-    const slot = manager.claimDirectSlot(1);
+    const slot = manager.claimDirectSlot(1, .lowest_free);
     try std.testing.expectEqual(@as(u32, 0), slot);
     const prompt = [_]u32{ 1, 2, 3 };
     markSamplingReady(try manager.enqueue(&prompt, 1));
@@ -1137,7 +1161,28 @@ test "a direct-path slot claim keeps scheduled requests out of that sequence" {
     try manager.step(&model, &[_]u32{});
     try std.testing.expectEqual(@as(usize, 1), manager.running.items.len);
     // The running request now holds the only sequence.
-    try std.testing.expectEqual(@as(?u32, null), manager.tryClaimSlot(1));
+    try std.testing.expectEqual(@as(?u32, null), manager.tryClaimSlot(1, .lowest_free));
+}
+
+test "a last_released claim takes the sequence its last owner left, or waits for it" {
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    const slots = 4;
+
+    // Before any release every sequence is fresh: take the lowest free.
+    try std.testing.expectEqual(@as(?u32, 0), manager.tryClaimSlot(slots, .last_released));
+    try std.testing.expectEqual(@as(?u32, 1), manager.tryClaimSlot(slots, .lowest_free));
+    manager.releaseDirectSlot(1);
+    try std.testing.expectEqual(@as(?u32, 1), manager.last_released_slot);
+    try std.testing.expectEqual(@as(?u32, 1), manager.tryClaimSlot(slots, .last_released));
+    // Sequences 2 and 3 are free, but neither holds the state asked for.
+    try std.testing.expectEqual(@as(?u32, null), manager.tryClaimSlot(slots, .last_released));
+    manager.releaseDirectSlot(1);
+    manager.releaseDirectSlot(0);
+    try std.testing.expectEqual(@as(?u32, 0), manager.tryClaimSlot(slots, .last_released));
+    manager.releaseDirectSlot(0);
 }
 
 test "admission pauses while a direct-path generator waits for a sequence" {
