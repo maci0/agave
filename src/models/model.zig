@@ -39,6 +39,10 @@ pub const tensor_name_buf_size: usize = 256;
 const bits_per_u32_word: u64 = 32;
 /// Default MLX quantization bit width (4-bit).
 pub const default_mlx_bits: u32 = 4;
+/// GPTQ/AWQ group size when metadata has none (or 0).
+const default_gptq_group_size: u32 = 128;
+/// HQQ group size when neither the scale shape nor metadata gives one.
+const default_hqq_group_size: u32 = 64;
 /// Cached pointer-keyed entry for converted norm weights.
 /// Used by all model implementations to cache bf16→f32 norm conversions.
 pub const NormCacheEntry = struct { key: usize, data: []f32 };
@@ -814,8 +818,8 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
             // A present-but-zero group_size reaches the GEMV's integer division
             // as a divisor; fall back to the default instead of trapping.
             const group_size = blk: {
-                const g = fmt.getMetaU32("group_size") orelse break :blk 128;
-                break :blk if (g > 0) g else 128;
+                const g = fmt.getMetaU32("group_size") orelse break :blk default_gptq_group_size;
+                break :blk if (g > 0) g else default_gptq_group_size;
             };
             const zeros_ptr: [*]const u32 = if (zeros_t) |zt|
                 @ptrCast(@alignCast(zt.data_ptr))
@@ -851,7 +855,9 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
                     const gs = k / @as(usize, st.dims[1]);
                     if (gs > 0) break :blk @intCast(gs);
                 }
-                break :blk fmt.getMetaU32("group_size") orelse 64;
+                // Same rule as GPTQ: a present-but-zero value is a divisor.
+                const g = fmt.getMetaU32("group_size") orelse break :blk default_hqq_group_size;
+                break :blk if (g > 0) g else default_hqq_group_size;
             };
             be.gemvHqq(x, t.data_ptr, scales_t.?.data_ptr, zeros_t.?.data_ptr, y, n, k, group_size);
             return;
@@ -2487,6 +2493,25 @@ test "dispatchGemv HQQ path, CPU" {
     var y = [_]f32{0.0};
     dispatchGemv(be, mock.format(), &x, t, &y, 1, 4);
     // y ≈ (1+2+3+4)*1 = 10.0 (nibbles - 0) * 1.0 * x
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
+}
+
+test "dispatchGemv HQQ path, zero group_size metadata falls back to the default" {
+    // The scale tensor is 1-D, so the group size comes from metadata, which
+    // says 0. That must not reach the kernel as a divisor.
+    var w_q_data = [_]u8{ 0x21, 0x43 };
+    var scale_data = [_]u8{ 0x80, 0x3F }; // bf16 1.0
+    var zero_data = [_]u8{ 0x00, 0x00 }; // bf16 0.0
+    var tensors = [_]MockFormat.NamedTensor{
+        .{ .name = "blk.0.attn_q.W_q", .info = .{ .name = "blk.0.attn_q.W_q", .n_dims = 2, .dims = .{ 1, 2, 0, 0 }, .dtype = .hqq, .data_ptr = @ptrCast(&w_q_data) } },
+        .{ .name = "blk.0.attn_q.meta.scale", .info = .{ .name = "blk.0.attn_q.meta.scale", .n_dims = 1, .dims = .{ 1, 0, 0, 0 }, .dtype = .bf16, .data_ptr = @ptrCast(&scale_data) } },
+        .{ .name = "blk.0.attn_q.meta.zero", .info = .{ .name = "blk.0.attn_q.meta.zero", .n_dims = 1, .dims = .{ 1, 0, 0, 0 }, .dtype = .bf16, .data_ptr = @ptrCast(&zero_data) } },
+    };
+    var mock = MockFormat{ .tensors = &tensors, .meta_u32 = &.{.{ .key = "group_size", .value = 0 }} };
+    var cpu_be = backend_mod.CpuBackend{};
+    var x = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    var y = [_]f32{0.0};
+    dispatchGemv(.{ .cpu = &cpu_be }, mock.format(), &x, tensors[0].info, &y, 1, 4);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
 }
 
