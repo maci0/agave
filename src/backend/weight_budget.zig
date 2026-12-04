@@ -167,7 +167,8 @@ pub const WeightBudget = struct {
             if (n == evict_buf.len) break;
             var victim = if (self.policy == .lru) self.lru else self.mru;
             while (victim != nil and self.nodes[victim].key == skip) {
-                victim = self.nodes[victim].next;
+                // Step away from the end the walk started at.
+                victim = if (self.policy == .lru) self.nodes[victim].next else self.nodes[victim].prev;
             }
             if (victim == nil) break;
             evict_buf[n] = self.nodes[victim].key;
@@ -347,6 +348,22 @@ test "WeightBudget, re-admitting a live key past the budget evicts others" {
     try testing.expectEqual(@as(?usize, 250), wb.bytesOf(1));
     try testing.expect(!wb.touch(2));
     try testing.expect(!wb.touch(3));
+}
+
+test "WeightBudget, mru re-admitting a live key past the budget evicts the next most recent" {
+    var wb = try WeightBudget.init(testing.allocator, 8, 300);
+    defer wb.deinit(testing.allocator);
+    wb.policy = .mru;
+    var buf: [8]usize = undefined;
+    for ([_]usize{ 1, 2, 3 }) |k| _ = wb.admit(k, 100, &buf);
+
+    // Growing 1 relinks it as MRU. The victim is the most recent OTHER entry, 3.
+    const a = wb.admit(1, 150, &buf);
+    try testing.expect(a.tracked);
+    try testing.expectEqualSlices(usize, &.{3}, a.evicted);
+    try testing.expectEqual(@as(usize, 250), wb.used_bytes);
+    try testing.expect(wb.touch(1));
+    try testing.expect(wb.touch(2));
 }
 
 test "WeightBudget, re-admitting a key that cannot fit alone is untracked" {
