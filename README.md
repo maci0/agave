@@ -521,7 +521,7 @@ agave [OPTIONS] <model> [prompt]
       --vram-budget <GIB>  Cap GPU memory for cached weights (GiB, e.g. 20, 0.5, or auto)
       --vram-budget-policy <P>  Weight eviction when full: mru (default) or lru
       --ssd-streaming      Stream MoE experts from SSD
-      --ssd-cache-slots <N> LRU expert cache size [default: 256]
+      --ssd-cache-slots <N> LRU expert cache size [default: from RAM]
       --expert-profile-out <FILE>  Save expert activation profile
       --expert-profile-in <FILE>   Load expert activation profile for cache warming
 ```
