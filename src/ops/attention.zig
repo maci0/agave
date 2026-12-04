@@ -32,34 +32,6 @@ fn cpuSoftmax(data: [*]f32, n: usize) void {
 /// Sliding window over cached positions [start, start + len).
 pub const Window = struct { start: usize, len: usize };
 
-/// `scaledDotProductAttentionWindowed` with the old `score_offset` slot.
-/// No caller ever prepended sink logits, and the softmax normalized them in
-/// place so heads after the first saw head 0's probabilities, so the slot is
-/// gone: `score_offset` must be 0. Kept until the model call sites move to
-/// `scaledDotProductAttentionWindowed`.
-pub fn scaledDotProductAttention(
-    q: [*]const f32,
-    kv_keys: []u8,
-    kv_values: []u8,
-    k_buf: []const f32,
-    v_buf: []const f32,
-    attn_out: [*]f32,
-    scores: [*]f32,
-    nh: usize,
-    nkv: usize,
-    hd: usize,
-    seq_len: usize,
-    scale: f32,
-    be: Backend,
-    window: ?Window,
-    score_offset: usize,
-    kv_type_k: KvQuantType,
-    kv_type_v: KvQuantType,
-) void {
-    std.debug.assert(score_offset == 0);
-    scaledDotProductAttentionWindowed(q, kv_keys, kv_values, k_buf, v_buf, attn_out, scores, nh, nkv, hd, seq_len, scale, be, window, kv_type_k, kv_type_v);
-}
-
 /// Append current K/V vectors to the per-layer KV cache, then compute
 /// scaled dot-product attention: softmax(Q @ K^T / sqrt(hd)) @ V.
 ///
@@ -789,7 +761,6 @@ test "sdpa windowed attention excludes tokens outside window" {
 ///   - n_cached: Number of prompt tokens in KV cache.
 ///   - cl: Canvas length (number of canvas tokens to attend to).
 ///   - scale: Attention scale (1/sqrt(hd)).
-///   - be: Backend, reserved, currently uses CPU softmax directly.
 ///   - kv_type_k, kv_type_v: KV cache quantization types.
 pub fn scaledDotProductAttentionCanvas(
     q: [*]const f32,
@@ -805,11 +776,9 @@ pub fn scaledDotProductAttentionCanvas(
     n_cached: usize,
     cl: usize,
     scale: f32,
-    be: Backend,
     kv_type_k: KvQuantType,
     kv_type_v: KvQuantType,
 ) void {
-    _ = be;
     std.debug.assert(nkv > 0 and hd > 0 and nh > 0);
     std.debug.assert(nh % nkv == 0);
     const hpg = nh / nkv;

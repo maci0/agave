@@ -68,7 +68,7 @@ pub const TpGroup = struct {
     }
 
     /// Run forward. Multi-rank TP needs all-reduce; fail closed until implemented.
-    pub fn forward(self: *TpGroup, token_id: u32) !u32 {
+    pub fn forward(self: *TpGroup, token_id: u32) (model_mod.ForwardError || error{TpIncomplete})!u32 {
         if (self.degree > 1) return error.TpIncomplete;
         const model = self.ranks[0].model();
         return model.forward(token_id);

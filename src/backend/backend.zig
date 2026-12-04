@@ -667,6 +667,16 @@ pub const Backend = union(enum) {
         }
     }
 
+    /// The CPU backend's thread pool, for CPU-side ops a model runs directly
+    /// (`paged_prefill.sdpaPrefillPaged`). Null on GPU backends and on a
+    /// single-threaded CPU backend.
+    pub fn cpuPool(self: Backend) ?*ThreadPool {
+        return switch (self) {
+            .cpu => |be| be.pool,
+            else => null,
+        };
+    }
+
     /// Free a KV cache slice allocated via allocKvSlice.
     /// Must use the same backend and allocator as allocation.
     pub inline fn freeKvSlice(self: Backend, allocator: std.mem.Allocator, slice: []u8) void {

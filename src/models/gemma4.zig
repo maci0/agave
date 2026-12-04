@@ -46,8 +46,14 @@ const SeqBlockTable = kvcache.SeqBlockTable;
 
 /// Maximum number of transformer layers (compile-time array size).
 const max_layers: usize = 64;
+/// Layer count at or above which prefill runs sequentially (Gemma 4 12B).
+const sequential_prefill_min_layers: usize = 48;
 /// Maximum top-k experts for stack-allocated selection arrays.
 const max_active_experts: usize = 16;
+/// Load-time checks (`validateTensors`) cover these tensors; reaching one of
+/// these panics means a path the check does not cover.
+const mlx_companion_panic = "gemma4: MLX weight has no .scales/.biases companion";
+const ple_tensor_panic = "gemma4: PLE tensor missing";
 /// Maximum cached norm weight entries (norms/layer × layers + output norm).
 const max_norm_entries: usize = 512;
 /// MLX companion tensor cache size.
@@ -298,10 +304,6 @@ pub const Gemma4Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType = .f32,
-    kv_type_v: kv_quant.KvQuantType = .f32,
-    /// Boundary V protection: first N + last N layers use f16 for V cache.
-    kv_boundary_v: u32 = 0,
     /// KV eviction budget: max positions to keep. 0 = disabled (no eviction).
     kv_eviction_budget: u32 = 0,
     /// Dynamic budget: tracks eviction count for adaptive budget adjustment.
@@ -317,7 +319,7 @@ pub const Gemma4Model = struct {
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     max_seq_len: usize = 4096,
     perf: perf.PerfCounters = .{},
     /// Enable fused megakernel for single-dispatch forward pass.
@@ -353,8 +355,36 @@ pub const Gemma4Model = struct {
     /// Exposed for Model vtable, uses sliding-window KV head count.
     n_head_kv: u32 = default_sl_n_kv_head,
 
+    /// Reject at load the tensors the PLE and MLX GEMV paths would otherwise
+    /// find missing mid-forward: with `ple_dim > 0`, the PLE token table,
+    /// context projection and every layer's gate and projection; for MLX
+    /// weights, the `.scales`/`.biases` companions of every projection.
+    fn validateTensors(f: Format, n_layers: u32, ple_dim: u32) error{MissingTensor}!void {
+        if (ple_dim > 0) {
+            for ([_][]const u8{ "per_layer_token_embd.weight", "per_layer_model_proj.weight" }) |s| {
+                if (f.getTensor(s) == null) return error.MissingTensor;
+            }
+        }
+        for ([_][]const u8{ "token_embd.weight", "output.weight", "per_layer_model_proj.weight" }) |s| {
+            if (f.getTensor(s)) |t| try model_mod.requireMlxCompanions(f, t);
+        }
+        const proj_names = [_][]const u8{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "inp_gate.weight", "proj.weight" };
+        for (0..n_layers) |l| {
+            const li: u32 = @intCast(l);
+            if (ple_dim > 0) {
+                for ([_][]const u8{ "inp_gate.weight", "proj.weight" }) |s| {
+                    if (f.layerTensor(li, s) == null) return error.MissingTensor;
+                }
+            }
+            for (proj_names) |s| {
+                if (f.layerTensor(li, s)) |t| try model_mod.requireMlxCompanions(f, t);
+            }
+        }
+    }
+
     /// Initialize the Gemma 4 model from format metadata and allocate all buffers.
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Gemma4Model {
+        model_mod.warnKvTypesIgnored("gemma4", kv_type_k, kv_type_v);
         const arch = f.getMetaStr("general.architecture") orelse "gemma4";
 
         // Some QAT/text-only 12B GUF files use "gemma4_text" as the architecture key
@@ -521,6 +551,7 @@ pub const Gemma4Model = struct {
         // PLE (Per-Layer Embeddings)
         const ple_dim = getArchAny.u32_(f, arch, "embedding_length_per_layer_input") orelse
             f.getMetaU32("hidden_size_per_layer_input") orelse default_ple_dim;
+        try validateTensors(f, n_layers, ple_dim);
 
         // Softcap
         const final_logit_softcap = getArchAny.f32_(f, arch, "final_logit_softcapping") orelse
@@ -772,8 +803,6 @@ pub const Gemma4Model = struct {
             .n_head = sl_n_head,
             .n_head_kv = sl_n_kv_head,
             .max_seq_len = max_sl,
-            .kv_type_k = kv_type_k,
-            .kv_type_v = kv_type_v,
             .tiered_cache = tiered_cache,
             .mlx_bits = f.getMetaU32("bits") orelse default_mlx_bits,
             // Gemma4 always uses norm_add_one=false: both GGUF and SafeTensors store
@@ -794,7 +823,7 @@ pub const Gemma4Model = struct {
         @memset(self.layer_values, &.{});
         errdefer {
             for (0..nl) |i| {
-                if (self.kv_source[i] == @as(u32, @intCast(i))) {
+                if (self.kv_source[i] == i) {
                     if (self.layer_keys[i].len > 0) allocator.free(self.layer_keys[i]);
                     if (self.layer_values[i].len > 0) allocator.free(self.layer_values[i]);
                 }
@@ -809,7 +838,7 @@ pub const Gemma4Model = struct {
             const lhd: usize = if (is_gl) gl_head_dim else sl_head_dim;
             self.layer_kvd[i] = lnkv * lhd;
 
-            if (kv_source[i] != @as(u32, @intCast(i))) {
+            if (kv_source[i] != i) {
                 // Shared layer, will be redirected to source in getLayerKvView
                 self.layer_keys[i] = &.{};
                 self.layer_values[i] = &.{};
@@ -848,7 +877,7 @@ pub const Gemma4Model = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         errdefer {
             if (self.tiered_block_allocator) |*ta| {
@@ -961,7 +990,7 @@ pub const Gemma4Model = struct {
         }
         // Free per-layer KV cache
         for (0..self.n_layers) |i| {
-            if (self.kv_source[i] == @as(u32, @intCast(i))) {
+            if (self.kv_source[i] == i) {
                 if (self.layer_keys[i].len > 0) self.allocator.free(self.layer_keys[i]);
                 if (self.layer_values[i].len > 0) self.allocator.free(self.layer_values[i]);
             }
@@ -1143,10 +1172,10 @@ pub const Gemma4Model = struct {
         const cs: usize = if (has_gemm) @min(self.chunk_size, default_chunk_size) else 1;
 
         // Fall back to sequential for: MoE, PLE, no GEMM, or single token.
-        // NOTE: Gemma 4 12B (n_layers >= 48) uses sequential prefill, batched prefill
-        // was tested but produces the same convergence issue as sequential for this model.
+        // Gemma 4 12B (sequential_prefill_min_layers layers) prefills
+        // sequentially: batched prefill shows the same convergence issue.
         // Image-containing sequences use the interleaved chunked path below when has_gemm.
-        if (self.n_experts > 0 or self.ple_dim > 0 or cs <= 1 or token_ids.len == 1 or self.n_layers >= 48) {
+        if (self.n_experts > 0 or self.ple_dim > 0 or cs <= 1 or token_ids.len == 1 or self.n_layers >= sequential_prefill_min_layers) {
             var last: u32 = 0;
             var i: usize = 0;
             while (i < token_ids.len) {
@@ -1422,7 +1451,7 @@ pub const Gemma4Model = struct {
             if (!is_global and self.sliding_window > 0) {
                 const win: usize = @min(sl, self.sliding_window);
                 const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1437,12 +1466,11 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     .{ .start = start, .len = win },
-                    0,
                     .f32,
                     .f32,
                 );
             } else if (hd > gpu_sdpa_max_head_dim) {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1457,12 +1485,11 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     .{ .start = 0, .len = sl },
-                    0,
                     .f32,
                     .f32,
                 );
             } else {
-                attn_ops.scaledDotProductAttention(
+                attn_ops.scaledDotProductAttentionWindowed(
                     self.q_buf.ptr,
                     kv_keys_bytes,
                     kv_values_bytes,
@@ -1477,7 +1504,6 @@ pub const Gemma4Model = struct {
                     scale,
                     self.be,
                     null,
-                    0,
                     .f32,
                     .f32,
                 );
@@ -1564,7 +1590,7 @@ pub const Gemma4Model = struct {
     fn forwardImageBatch(self: *Gemma4Model, n_tokens: u32) !void {
         const np: usize = n_tokens;
         const ed: usize = self.n_embd;
-        const vis_embd = self.image_embeddings orelse return;
+        const vis_embd = self.image_embeddings orelse unreachable; // prefill calls this only when has_image
 
         if (self.kv_seq_len + np > self.max_seq_len) return error.KVCacheFull;
 
@@ -1801,14 +1827,24 @@ pub const Gemma4Model = struct {
 
     // ── Layer implementations ─────────────────────────────────────
 
-    /// Get the effective V cache type for a layer, applying boundary protection.
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v (which may be turbo4/turbo3/etc).
-    inline fn layerVType(self: *const Gemma4Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
+    /// Enable KV eviction with a `budget` of kept positions (0 disables it)
+    /// and allocate its scratch, so `evictKvCache` never allocates mid-decode.
+    /// One-time init: `ModelStorage.initFromArch` calls it right after `init`.
+    pub fn setEvictionBudget(self: *Gemma4Model, budget: u32) error{OutOfMemory}!void {
+        self.kv_eviction_budget = budget;
+        if (budget == 0 or self.eviction_scores.len > 0) return;
+        self.eviction_scores = try self.allocator.alloc(f32, self.max_seq_len);
+        errdefer {
+            self.allocator.free(self.eviction_scores);
+            self.eviction_scores = &.{};
+        }
+        self.eviction_keep = try self.allocator.alloc(bool, self.max_seq_len);
+        errdefer {
+            self.allocator.free(self.eviction_keep);
+            self.eviction_keep = &.{};
+        }
+        // TriAttention scoring scratch: calibrations arrive after init.
+        self.tri_scratch = try self.allocator.alloc(f32, self.n_head * self.max_seq_len);
     }
 
     /// Evict low-value positions from the KV cache when it is full.
@@ -1818,8 +1854,8 @@ pub const Gemma4Model = struct {
     /// recent context), and compacts every per-layer K and V cache in place.
     /// Updates `kv_seq_len` to reflect the new (shorter) sequence length.
     ///
-    /// Scratch buffers (`eviction_scores`, `eviction_keep`) are lazy-allocated
-    /// on the first call so models that never trigger eviction pay nothing.
+    /// Scratch buffers come from `setEvictionBudget`, so eviction itself
+    /// allocates nothing on the decode path.
     fn evictKvCache(self: *Gemma4Model) !void {
         const seq_len = self.kv_seq_len;
         if (seq_len == 0) return;
@@ -1837,13 +1873,7 @@ pub const Gemma4Model = struct {
             return;
         }
 
-        // Lazy-allocate scratch buffers on first eviction (init-phase allocation, not hot path).
-        if (self.eviction_scores.len == 0) {
-            self.eviction_scores = try self.allocator.alloc(f32, self.max_seq_len);
-        }
-        if (self.eviction_keep.len == 0) {
-            self.eviction_keep = try self.allocator.alloc(bool, self.max_seq_len);
-        }
+        std.debug.assert(self.eviction_scores.len == self.max_seq_len); // setEvictionBudget
 
         // Score positions using layer 0's K cache.
         const layer0_kv = self.getLayerKvView(0);
@@ -1851,9 +1881,6 @@ pub const Gemma4Model = struct {
 
         if (self.tri_calibrations) |cals| {
             // TriAttention: frequency-domain scoring with calibration data
-            if (self.tri_scratch.len == 0) {
-                self.tri_scratch = try self.allocator.alloc(f32, self.n_head * self.max_seq_len);
-            }
             const hd = kvd0 / self.n_head_kv;
             kv_evict.scorePositionsTri(
                 layer0_kv.keys.ptr,
@@ -1899,7 +1926,7 @@ pub const Gemma4Model = struct {
             self.kv_eviction_budget += eviction_budget_increment;
         }
 
-        std.log.info("gemma4: KV eviction {d} -> {d} positions (budget={d}, evictions={d})", .{ seq_len, new_len, self.kv_eviction_budget, self.eviction_count });
+        std.log.debug("gemma4: KV eviction {d} -> {d} positions (budget={d}, evictions={d})", .{ seq_len, new_len, self.kv_eviction_budget, self.eviction_count });
         self.kv_seq_len = new_len;
     }
 
@@ -2014,7 +2041,7 @@ pub const Gemma4Model = struct {
         for (0..nl) |i| {
             // A shared layer has no storage of its own in slot 0 either;
             // getLayerKvView redirects it to its source.
-            if (self.kv_source[i] != @as(u32, @intCast(i))) continue;
+            if (self.kv_source[i] != i) continue;
             const n = self.layer_kv_cap[i] * self.layer_kvd[i];
             keys[i] = try a.alloc(f32, n);
             values[i] = try a.alloc(f32, n);
@@ -2205,7 +2232,7 @@ pub const Gemma4Model = struct {
         // window is gone, which is what a sliding layer can see anyway.
         const image_local_end = self.image_batch_end -| self.kvBase(li);
         if (self.non_causal_attn and image_local_end > 0) {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2220,7 +2247,6 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = 0, .len = image_local_end },
-                0,
                 .f32,
                 .f32,
             );
@@ -2235,7 +2261,7 @@ pub const Gemma4Model = struct {
             // shifted cache base, so neither workaround is needed.
             const win: usize = @min(sl, self.sliding_window);
             const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2250,12 +2276,11 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = start, .len = win },
-                0,
                 .f32,
                 .f32,
             );
         } else if (hd > gpu_sdpa_max_head_dim) {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2270,14 +2295,13 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 .{ .start = 0, .len = sl },
-                0,
                 .f32,
                 .f32,
             );
         } else {
             // KV lives in layer_keys/layer_values, never in the paged blocks
             // (those only back the vtable's block bookkeeping).
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -2292,7 +2316,6 @@ pub const Gemma4Model = struct {
                 scale,
                 self.be,
                 null,
-                0,
                 .f32,
                 .f32,
             );
@@ -2752,10 +2775,10 @@ pub const Gemma4Model = struct {
                 base_name.len;
             var sbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
             var bbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
-            const s_name = std.mem.print(&sbuf, "{s}.scales", .{base_name[0..prefix_len]}) catch return;
-            const b_name = std.mem.print(&bbuf, "{s}.biases", .{base_name[0..prefix_len]}) catch return;
-            const st = self.fmt.getTensor(s_name) orelse return;
-            const bt = self.fmt.getTensor(b_name) orelse return;
+            const s_name = std.mem.print(&sbuf, "{s}.scales", .{base_name[0..prefix_len]}) catch @panic(mlx_companion_panic);
+            const b_name = std.mem.print(&bbuf, "{s}.biases", .{base_name[0..prefix_len]}) catch @panic(mlx_companion_panic);
+            const st = self.fmt.getTensor(s_name) orelse @panic(mlx_companion_panic);
+            const bt = self.fmt.getTensor(b_name) orelse @panic(mlx_companion_panic);
             companion = .{ .scales = st.data_ptr, .biases = bt.data_ptr, .group_size = model_mod.inferMlxGroupSize(st, k) };
             self.mlx_cc_keys[slot] = key;
             self.mlx_cc_vals[slot] = companion;
@@ -2850,9 +2873,9 @@ pub const Gemma4Model = struct {
             return;
         };
         if (t.dtype == .mlx_q) {
-            const st = self.fmt.getTensor("token_embd.scales") orelse return;
-            const bt = self.fmt.getTensor("token_embd.biases") orelse return;
-            mlx_ops.mlxEmbLookup(
+            const st = self.fmt.getTensor("token_embd.scales") orelse @panic(mlx_companion_panic);
+            const bt = self.fmt.getTensor("token_embd.biases") orelse @panic(mlx_companion_panic);
+            mlx_ops.mlxEmbLookupGrouped(
                 self.hidden.ptr,
                 @ptrCast(@alignCast(t.data_ptr)),
                 @ptrCast(@alignCast(st.data_ptr)),
@@ -2860,6 +2883,7 @@ pub const Gemma4Model = struct {
                 tok,
                 self.n_embd,
                 self.mlx_bits,
+                model_mod.inferMlxGroupSize(st, self.n_embd),
             );
         } else {
             self.be.embLookup(.{ .data = t.data_ptr, .dtype = t.dtype }, tok, self.hidden.ptr, self.n_embd);
@@ -2890,10 +2914,7 @@ pub const Gemma4Model = struct {
         const e: usize = self.n_embd;
 
         // Step 1: Token identity lookup, per_layer_token_embd.weight [total_ple_dim, vocab]
-        const ple_embd_t = self.fmt.getTensor("per_layer_token_embd.weight") orelse {
-            @memset(self.ple_combined, 0);
-            return;
-        };
+        const ple_embd_t = self.fmt.getTensor("per_layer_token_embd.weight") orelse @panic(ple_tensor_panic);
         // Embedding lookup: extract row `tok` of size total_ple_dim
         self.be.embLookup(.{ .data = ple_embd_t.data_ptr, .dtype = ple_embd_t.dtype }, tok, self.ple_combined.ptr, total_ple_dim);
         self.be.sync();
@@ -2903,7 +2924,7 @@ pub const Gemma4Model = struct {
         for (self.ple_combined[0..total_ple_dim]) |*v| v.* *= emb_scale;
 
         // Step 2: Context projection, per_layer_model_proj @ hidden
-        const proj_t = self.fmt.getTensor("per_layer_model_proj.weight") orelse return;
+        const proj_t = self.fmt.getTensor("per_layer_model_proj.weight") orelse @panic(ple_tensor_panic);
         // Use attn_out as temp (max_qkv_dim >= total_ple_dim for these models).
         const ctx_proj = self.attn_out[0..total_ple_dim];
         self.doGemv(self.hidden.ptr, proj_t, ctx_proj.ptr, total_ple_dim, e);
@@ -2940,7 +2961,7 @@ pub const Gemma4Model = struct {
         const pd: usize = self.ple_dim;
 
         // Gate projection: [ple_dim, n_embd] @ hidden → [ple_dim]
-        const gate_w = self.fmt.layerTensor(li, "inp_gate.weight") orelse return;
+        const gate_w = self.fmt.layerTensor(li, "inp_gate.weight") orelse return error.MissingTensor;
         self.doGemv(self.hidden.ptr, gate_w, self.ple_gate_buf.ptr, pd, e);
         self.be.sync();
 
@@ -2953,7 +2974,7 @@ pub const Gemma4Model = struct {
         for (0..pd) |i| self.ple_gate_buf[i] *= ple_input[i];
 
         // Projection back to hidden dim: [n_embd, ple_dim] @ gated → [n_embd]
-        const proj_w = self.fmt.layerTensor(li, "proj.weight") orelse return;
+        const proj_w = self.fmt.layerTensor(li, "proj.weight") orelse return error.MissingTensor;
         self.doGemv(self.ple_gate_buf.ptr, proj_w, self.dense_out.ptr, e, pd);
 
         // Post-PLE RMSNorm
@@ -3211,26 +3232,6 @@ test "Gemma4 softmaxInPlace" {
     // Largest input should have largest probability
     try std.testing.expect(y[2] > y[1]);
     try std.testing.expect(y[1] > y[0]);
-}
-
-test "Gemma4 layerVType boundary protection" {
-    var m: Gemma4Model = undefined;
-    m.n_layers = 30;
-    m.kv_type_v = .turbo4;
-
-    // No boundary
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(29));
-
-    // Boundary = 2
-    m.kv_boundary_v = 2;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(2));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(27));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(28));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(29));
 }
 
 test "Gemma4 ple_combination_scale" {
@@ -3494,28 +3495,6 @@ test "fuzz: all gemma4 functions" {
                 }
             }
 
-            // -- layerVType: fuzz boundary protection logic --
-            {
-                var raw: [3]u8 = undefined;
-                smith.bytesWithHash(&raw, 2);
-                var m: Gemma4Model = undefined;
-                m.n_layers = @as(u32, raw[0] % 60) + 4;
-                m.kv_type_v = .turbo4;
-                m.kv_boundary_v = raw[1] % (m.n_layers / 2);
-                const li = raw[2] % @as(u8, @intCast(m.n_layers));
-                const result = m.layerVType(li);
-                if (m.kv_boundary_v == 0) {
-                    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, result);
-                } else {
-                    const b = m.kv_boundary_v;
-                    if (li < b or li >= m.n_layers - b) {
-                        try std.testing.expectEqual(kv_quant.KvQuantType.f16, result);
-                    } else {
-                        try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, result);
-                    }
-                }
-            }
-
             // -- rmsNormPlain: fuzz with random input --
             {
                 var input: [16]f32 = undefined;
@@ -3754,6 +3733,35 @@ fn expectGemma4InitRejects(key: []const u8, value: u32) !void {
     // expert_used_count is read only when the model has experts.
     if (std.mem.eql(u8, key, "gemma4.expert_used_count")) t.meta_u32[8].value = 4;
     try std.testing.expectError(error.InvalidModelConfig, t.load());
+}
+
+test "Gemma4 KV eviction allocates nothing during decode" {
+    const t = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(t);
+    t.setMeta();
+    t.synth.init(&t.meta_u32);
+    t.cpu_be = .{};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    t.m = try Gemma4Model.init(failing.allocator(), t.synth.format(), .{ .cpu = &t.cpu_be }, test_ctx, .f32, .f32, null);
+    defer t.m.deinit();
+    t.m.block_allocator.setCachePtr(&t.m.paged_cache);
+    try t.m.setEvictionBudget(64);
+
+    // Any allocation from here on fails; periodic eviction runs at 128.
+    failing.fail_index = failing.alloc_index;
+    for (Synth.tokens(140)) |tok| _ = try t.m.forward(tok);
+    try std.testing.expect(t.m.eviction_count > 0);
+}
+
+test "Gemma4 load requires the PLE tensors when PLE is configured" {
+    // computePleEmbeddings used to zero the embeddings and applyPle to skip
+    // the layer when these were missing.
+    const t = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(t);
+    t.setMeta();
+    t.synth.init(&t.meta_u32);
+    try Gemma4Model.validateTensors(t.synth.format(), Synth.n_layers, 0);
+    try std.testing.expectError(error.MissingTensor, Gemma4Model.validateTensors(t.synth.format(), Synth.n_layers, 4));
 }
 
 test "Gemma4 init rejects a layer count above max_layers" {

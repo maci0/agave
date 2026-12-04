@@ -20,6 +20,7 @@ const PagedKvCache = @import("../kvcache/manager.zig").PagedKvCache;
 const SeqBlockTable = @import("../kvcache/manager.zig").SeqBlockTable;
 const BlockAllocator = @import("../kvcache/block_allocator.zig").BlockAllocator;
 const TieredBlockAllocator = @import("../kvcache/block_allocator.zig").TieredBlockAllocator;
+const TieredAppendError = @import("../kvcache/block_allocator.zig").TieredAppendError;
 
 /// Vision encoder for multimodal models (SigLIP-2, CLIP-like image embedding).
 pub const VisionEncoder = @import("vision.zig").VisionEncoder;
@@ -77,6 +78,13 @@ pub const ForwardError = error{
     NcclAllReduceFailed,
     BufferTooLarge,
     InvalidFormat,
+    /// A tiered KV block on SSD could not be restored to RAM: no SSD tier
+    /// configured, the block was never spilled, the read failed or came back
+    /// short, or its offset overflowed (`tiered.RestoreError`).
+    SsdNotConfigured,
+    SsdBlockNotSpilled,
+    ReadError,
+    Overflow,
 };
 
 /// Model interface, all models implement this via comptime vtable generation.
@@ -762,6 +770,19 @@ pub fn findMlxCompanion(fmt: format_mod.Format, t: format_mod.TensorInfo, k: usi
     return .{ .scales = st.data_ptr, .biases = bt.data_ptr, .bits = bits, .group_size = group_size };
 }
 
+/// `error.MissingTensor` when `t` is an MLX weight whose companions are
+/// missing: `.scales` always, `.biases` unless the scales are MXFP4 (dtype
+/// `.unknown`). For load-time checks, so the GEMV paths never meet a weight
+/// they cannot dequantize.
+pub fn requireMlxCompanions(fmt: format_mod.Format, t: format_mod.TensorInfo) error{MissingTensor}!void {
+    if (t.dtype != .mlx_q) return;
+    const prefix = if (std.mem.endsWith(u8, t.name, ".weight")) t.name[0 .. t.name.len - ".weight".len] else t.name;
+    var buf: [tensor_name_buf_size]u8 = undefined;
+    const st = fmt.getTensor(std.mem.print(&buf, "{s}.scales", .{prefix}) catch return error.MissingTensor) orelse return error.MissingTensor;
+    if (st.dtype == .unknown) return;
+    _ = fmt.getTensor(std.mem.print(&buf, "{s}.biases", .{prefix}) catch return error.MissingTensor) orelse return error.MissingTensor;
+}
+
 /// Dispatch GEMV, tries MLX path first, falls back to standard backend gemv.
 /// Use this in models that support both GGUF and SafeTensors MLX weights.
 pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const f32, t: format_mod.TensorInfo, y: [*]f32, n: usize, k: usize) void {
@@ -788,10 +809,7 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
                     const gs = @as(*const f32, @ptrCast(@alignCast(gs_t.data_ptr))).*;
                     if (gs != 1.0 and gs != 0.0) {
                         const inv = 1.0 / gs;
-                        var yi: usize = 0;
-                        while (yi < n) : (yi += 1) {
-                            y[yi] *= inv;
-                        }
+                        for (y[0..n]) |*v| v.* *= inv;
                     }
                 }
             }
@@ -877,33 +895,46 @@ pub fn kvBlockSize(self: anytype) usize {
     return if (self.tiered_cache) |tc| tc.block_size else self.paged_cache.block_size;
 }
 
-/// Fail with `KVCacheFull` when the next position would leave the first
-/// tiered KV block. Tiered blocks have no paged SDPA view, so a model that
-/// attends over its first block (`getLayerKvView`) holds one tiered block of
-/// context; past it, SDPA would read beyond that block.
-/// The model struct must have fields: tiered_cache, kv_seq_len.
-pub fn checkTieredKvSpan(self: anytype) error{KVCacheFull}!void {
-    if (self.tiered_cache) |tc| {
-        if (self.kv_seq_len >= tc.block_size) return error.KVCacheFull;
-    }
+/// Warn at init when `--kv-type` asks for anything but f32 from a model whose
+/// KV is f32 paged blocks: the CPU `sdpaPaged` reads and writes f32 whatever
+/// type it is passed, so block 0 must be f32 too or the first paged step
+/// reads it in the wrong layout.
+pub fn warnKvTypesIgnored(comptime model_name: []const u8, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
+    if (kv_type_k == .f32 and kv_type_v == .f32) return;
+    std.log.warn(model_name ++ ": KV cache stays f32, requested K {s} / V {s} is not supported", .{ kv_type_k.name(), kv_type_v.name() });
 }
 
-/// Ensure a KV cache block is allocated for the next token position.
-/// Called at the start of each forward() pass. If the current sequence
-/// length would cross into a new block boundary, allocates one more block
-/// from either the tiered or paged block allocator.
+/// True when the next position falls outside KV block 0, so attention must
+/// read through the block table (`PagedKvView`) instead of block 0 alone.
+/// The model struct must have fields: tiered_cache, paged_cache, kv_seq_len.
+pub fn spansKvBlocks(self: anytype) bool {
+    return self.kv_seq_len >= kvBlockSize(self);
+}
+
+/// Append paged KV blocks until `seq_table` covers `max_seq_len` positions.
+/// Called from init and `resetKvCache`, never per token: `appendBlock`
+/// reallocates every layer's block table, which the decode path must not do.
+/// The paged cache allocates all its blocks up front, so this only claims them.
+pub fn reservePagedKvBlocks(block_allocator: *BlockAllocator, seq_table: *SeqBlockTable, max_seq_len: usize) error{ OutOfBlocks, OutOfMemory }!void {
+    const needed = @max(1, @divCeil(max_seq_len, block_allocator.cache.block_size));
+    while (seq_table.block_table[0].len < needed) try block_allocator.appendBlock(seq_table);
+}
+
+/// Append KV blocks until `seq_table` covers `n_positions` positions.
+/// Paged tables are reserved to `max_seq_len` (`reservePagedKvBlocks`), so
+/// this appends only after a reset that could not reserve them. Tiered
+/// sequences grow here one block at a time; that `appendBlock` reallocates
+/// the block tables, once per block boundary.
 ///
 /// The model struct must have fields: tiered_cache, paged_cache,
-/// kv_seq_len, seq_table, tiered_block_allocator, block_allocator.
+/// seq_table, tiered_block_allocator, block_allocator.
 ///
 /// The error set is spelled out: a generic function with an inferred error
 /// set gets the global one, which every model's forward() then inherits and
 /// the vtable cannot narrow back to ForwardError.
-pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
+pub fn ensureKvBlocksFor(self: anytype, n_positions: usize) TieredAppendError!void {
     const bs = kvBlockSize(self);
-    const current_blocks = self.seq_table.block_table[0].len;
-    const needed_blocks = (self.kv_seq_len + 1 + bs - 1) / bs;
-    if (needed_blocks > current_blocks) {
+    while (self.seq_table.block_table[0].len * bs < n_positions) {
         if (self.tiered_block_allocator) |*ta| {
             try ta.appendBlock(&self.seq_table);
         } else {
@@ -912,12 +943,19 @@ pub fn ensureKvBlock(self: anytype) error{ OutOfBlocks, OutOfMemory }!void {
     }
 }
 
+/// `ensureKvBlocksFor` the next token position. Called at the start of
+/// each forward() pass. The model struct must also have `kv_seq_len`.
+pub fn ensureKvBlock(self: anytype) TieredAppendError!void {
+    return ensureKvBlocksFor(self, self.kv_seq_len + 1);
+}
+
 /// Reset the paged KV cache for a new conversation: free all blocks in the
-/// current sequence table, allocate a fresh table, and append the first block.
+/// current sequence table, allocate a fresh table, and reserve its blocks
+/// (paged: up to max_seq_len, tiered: the first block).
 /// Also resets kv_seq_len and the cancellation flag.
 ///
 /// The model struct must have fields: tiered_block_allocator, block_allocator,
-/// seq_table, n_layers, kv_seq_len, cancelled.
+/// seq_table, n_layers, max_seq_len, kv_seq_len, cancelled.
 ///
 /// The fresh table is allocated before the old one is freed: if that
 /// allocation fails, the old table stays in place (its blocks are reused from
@@ -944,8 +982,8 @@ pub fn resetKvCache(self: anytype) void {
         };
         self.block_allocator.freeSeqTable(&self.seq_table);
         self.seq_table = fresh;
-        self.block_allocator.appendBlock(&self.seq_table) catch |err| {
-            std.log.err("KV cache reset failed (appendBlock): {s}", .{@errorName(err)});
+        reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len) catch |err| {
+            std.log.err("KV cache reset failed (reservePagedKvBlocks): {s}", .{@errorName(err)});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
@@ -972,9 +1010,10 @@ pub const ModelStorage = union(enum) {
     /// Returns a ModelStorage union holding the initialized concrete model.
     pub fn initFromArch(arch: Arch, allocator: std.mem.Allocator, fmt: format_mod.Format, be: backend_mod.Backend, ctx_size: u32, kv_type_k: KvQuantType, kv_type_v: KvQuantType, kv_boundary_v: u32, kv_eviction_budget: u32, tiered_cache: ?*TieredKvCache, tp_rank: u32, tp_degree: u32) !ModelStorage {
         // nvfp4_ds_mla packs 512-d MLA records (448 NoPE NVFP4 + 64 RoPE f16).
-        // GQA heads would treat the last 64 elems of a concatenated vector as RoPE.
+        // GQA heads would treat the last 64 elems of a concatenated vector as RoPE,
+        // so other architectures refuse it at load (use --kv-type q8_0 or f16).
         if ((kv_type_k.cpuSdpaOnly() or kv_type_v.cpuSdpaOnly()) and arch != .deepseek4)
-            @panic("nvfp4_ds_mla is DeepSeek MLA only, use --kv-type q8_0 or f16");
+            return error.KvTypeNeedsDeepSeekMla;
         switch (arch) {
             inline .gemma4, .diffusion_gemma, .qwen35, .qwen4exp, .qwen4_exp, .deepseek4, .llama4, .dflash2 => |a| {
                 if (comptime !a.isEnabled()) unreachable;
@@ -984,8 +1023,9 @@ pub const ModelStorage = union(enum) {
                 if (comptime @hasField(M, "kv_boundary_v")) {
                     mdl.kv_boundary_v = kv_boundary_v;
                 }
-                if (comptime @hasField(M, "kv_eviction_budget")) {
-                    mdl.kv_eviction_budget = kv_eviction_budget;
+                if (comptime @hasDecl(M, "setEvictionBudget")) {
+                    errdefer mdl.deinit();
+                    try mdl.setEvictionBudget(kv_eviction_budget);
                 }
                 if (comptime @hasField(M, "tp_rank")) {
                     mdl.tp_rank = tp_rank;
@@ -1031,7 +1071,6 @@ pub const ModelStorage = union(enum) {
         }
     }
 
-    /// Set the SSD streaming expert cache and optional activation profiler.
     /// Pre-madvise expert weights for ALL layers before speculative verification.
     /// Warms the page cache so verification forwards hit cached expert pages.
     pub fn prefetchAllLayers(self: *ModelStorage) void {
@@ -1045,6 +1084,9 @@ pub const ModelStorage = union(enum) {
         }
     }
 
+    /// Set the SSD streaming expert cache and optional activation profiler.
+    /// Both are borrowed and must outlive the model. No-op on models without
+    /// an `expert_cache` field.
     pub fn setExpertCache(self: *ModelStorage, cache: *@import("../expert_cache.zig").ExpertCache, profile: ?*@import("../expert_profile.zig").ExpertProfile) void {
         switch (self.*) {
             inline else => |*m| {
@@ -1239,12 +1281,15 @@ pub const ModelStorage = union(enum) {
         endFn: *const fn (*anyopaque) usize,
         readFn: *const fn (*anyopaque, pos: usize, dst: []f32) void,
 
+        /// First captured absolute position.
         pub fn begin(self: FeatureReader) usize {
             return self.beginFn(self.ptr);
         }
+        /// One past the last captured absolute position.
         pub fn end(self: FeatureReader) usize {
             return self.endFn(self.ptr);
         }
+        /// Write the captured features for `pos` (in [begin, end)) into `dst`.
         pub fn readAt(self: FeatureReader, pos: usize, dst: []f32) void {
             self.readFn(self.ptr, pos, dst);
         }
@@ -2314,6 +2359,7 @@ const KvMockModel = struct {
     tiered_block_allocator: ?TieredBlockAllocator = null,
     block_allocator: BlockAllocator,
     n_layers: usize = 2,
+    max_seq_len: usize = 8,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
@@ -2392,14 +2438,11 @@ test "resetKvCache frees old blocks and resets sequence state" {
         .seq_table = seq_table,
         .block_allocator = block_allocator,
         .kv_seq_len = 7,
+        .max_seq_len = 12,
         .cancelled = std.atomic.Value(bool).init(true),
     };
-    // Grow to 2 blocks per layer first (kv_seq_len = 7 needs blocks 0 and 1).
-    // ensureKvBlock appends ONE block per call (the next forward step then
-    // crosses the next boundary), so call twice to reach 2 blocks per layer.
-    try ensureKvBlock(&mock);
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
-    mock.kv_seq_len = 7;
+    // kv_seq_len = 7: the next position (7) needs blocks 0 and 1, and
+    // ensureKvBlock appends both.
     try ensureKvBlock(&mock);
     try std.testing.expectEqual(@as(usize, 2), mock.seq_table.block_table[0].len);
     const free_before_reset = paged.freeCount();
@@ -2410,15 +2453,22 @@ test "resetKvCache frees old blocks and resets sequence state" {
     try std.testing.expectEqual(@as(usize, 0), mock.kv_seq_len);
     try std.testing.expectEqual(false, mock.cancelled.load(.acquire));
 
-    // Fresh table holds exactly one block per layer.
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[0].len);
-    try std.testing.expectEqual(@as(usize, 1), mock.seq_table.block_table[1].len);
+    // Fresh table is reserved up to max_seq_len (12 positions, block size 4),
+    // so decode never has to grow it.
+    try std.testing.expectEqual(@as(usize, 3), mock.seq_table.block_table[0].len);
+    try std.testing.expectEqual(@as(usize, 3), mock.seq_table.block_table[1].len);
 
-    // The 4 blocks freed from the old table were returned, minus the 2 taken
-    // by the fresh table: net free count grows by 2.
-    try std.testing.expectEqual(free_before_reset + 2, paged.freeCount());
+    // The 4 blocks freed from the old table were returned, minus the 6 taken
+    // by the fresh table: net free count drops by 2.
+    try std.testing.expectEqual(free_before_reset - 2, paged.freeCount());
 
     block_allocator.freeSeqTable(&mock.seq_table);
+}
+
+test "initFromArch refuses the DeepSeek MLA KV type for other architectures" {
+    var mock = MockFormat{ .tensors = &.{} };
+    var cpu = backend_mod.CpuBackend{};
+    try std.testing.expectError(error.KvTypeNeedsDeepSeekMla, ModelStorage.initFromArch(.llama4, std.testing.allocator, mock.format(), .{ .cpu = &cpu }, 0, .nvfp4_ds_mla, .f32, 0, 0, null, 0, 1));
 }
 
 test "resetKvCache keeps a valid table when the new table allocation fails" {
@@ -2453,13 +2503,9 @@ test "dispatchGemv HQQ path, CPU" {
     // scale: bf16 1.0 (0x3F80), zero: bf16 0.0 (0x0000)
     // x=[1,1,1,1] → y = (1+2+3+4)*1*1 = 10.0
     var w_q_data = [_]u8{ 0x21, 0x43 }; // nibbles: lo=1,hi=2 and lo=3,hi=4
-    const one_bf16: [2]u8 = .{ 0x80, 0x3F }; // 1.0 as little-endian bf16
-    const zero_bf16: [2]u8 = .{ 0x00, 0x00 }; // 0.0
     // scale and zero are [1] element tensors (one group)
     var scale_data = [_]u8{ 0x80, 0x3F }; // bf16 1.0
     var zero_data = [_]u8{ 0x00, 0x00 }; // bf16 0.0
-    _ = one_bf16;
-    _ = zero_bf16;
 
     var tensors = [_]MockFormat.NamedTensor{
         .{ .name = "blk.0.attn_q.W_q", .info = .{
@@ -2513,30 +2559,6 @@ test "dispatchGemv HQQ path, zero group_size metadata falls back to the default"
     var y = [_]f32{0.0};
     dispatchGemv(.{ .cpu = &cpu_be }, mock.format(), &x, tensors[0].info, &y, 1, 4);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
-}
-
-test "dispatchGemv HQQ path, missing companion returns fallback" {
-    // HQQ tensor but no companion scale/zero → falls through to be.gemv (unknown dtype → zero)
-    var w_q_data = [_]u8{0x21};
-    var tensors = [_]MockFormat.NamedTensor{
-        .{ .name = "blk.0.attn_q.W_q", .info = .{
-            .name = "blk.0.attn_q.W_q",
-            .n_dims = 1,
-            .dims = .{ 1, 0, 0, 0 },
-            .dtype = .hqq,
-            .data_ptr = @ptrCast(&w_q_data),
-        } },
-    };
-    var mock = MockFormat{ .tensors = &tensors };
-    var cpu = backend_mod.CpuBackend{};
-    const be = backend_mod.Backend{ .cpu = &cpu };
-    const t = tensors[0].info;
-    var x = [_]f32{1.0};
-    var y = [_]f32{99.0};
-    // Should not panic, falls back to be.gemv with .hqq dtype → zeroed output
-    dispatchGemv(be, mock.format(), &x, t, &y, 1, 1);
-    // y = 0 because hqq is in the "warn + zero" branch
-    try std.testing.expect(std.math.isFinite(y[0]));
 }
 
 test "fuzz: all model functions" {

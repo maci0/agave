@@ -21,10 +21,12 @@ const quant = @import("../ops/quant.zig");
 const perf = @import("../perf.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kvcache = @import("../kvcache/manager.zig");
+const paged_prefill = @import("../ops/paged_prefill.zig");
 const block_alloc_mod = @import("../kvcache/block_allocator.zig");
 const BlockAllocator = block_alloc_mod.BlockAllocator;
 const TieredBlockAllocator = block_alloc_mod.TieredBlockAllocator;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const TieredRestoreError = @import("../kvcache/tiered.zig").RestoreError;
 const Backend = backend_mod.Backend;
 const Format = format_mod.Format;
 const TensorInfo = format_mod.TensorInfo;
@@ -63,11 +65,8 @@ const default_chunk_size: u32 = 8192;
 /// Positions per paged KV block.
 const paged_block_size: u16 = 256;
 /// Default prefill chunk size (tokens per batched GEMM).
-/// Must not exceed paged_block_size: sdpaPrefill writes KV into the
-/// single-block view returned by getLayerKvView.
 const default_pf_chunk_size: u32 = 256;
 comptime {
-    std.debug.assert(default_pf_chunk_size <= paged_block_size);
     std.debug.assert(default_chunk_size % paged_block_size == 0);
 }
 /// Default fallback maximum sequence length.
@@ -160,10 +159,6 @@ pub const Llama4Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType,
-    kv_type_v: kv_quant.KvQuantType,
-    /// Number of boundary layers (first/last N) that use f16 V.
-    kv_boundary_v: u32 = 0,
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
@@ -174,10 +169,36 @@ pub const Llama4Model = struct {
 
     // ── Initialization ──────────────────────────────────────────
 
+    /// Reject at load what the FFN paths would otherwise hit mid-forward. A
+    /// layer with a router is MoE: it needs the packed expert tensors, an
+    /// expert count the router logits cover, a top-k that fits the
+    /// `max_active_experts` selection arrays, and a shared expert that is
+    /// either absent or complete. Every other layer needs dense gate, up and down.
+    fn validateFfnTensors(f: Format, n_layers: u32, n_experts: u32, n_active: u32) error{ MissingTensor, InvalidModelConfig }!void {
+        const moe_names = [_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+        const shared_names = [_][]const u8{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+        const dense_names = [_][]const u8{ "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
+        for (0..n_layers) |l| {
+            const li: u32 = @intCast(l);
+            if (f.layerTensor(li, "ffn_gate_inp.weight") == null) {
+                for (dense_names) |s| if (f.layerTensor(li, s) == null) return error.MissingTensor;
+                continue;
+            }
+            if (n_active == 0 or n_active > max_active_experts or n_active > n_experts) return error.InvalidModelConfig;
+            for (moe_names) |s| if (f.layerTensor(li, s) == null) return error.MissingTensor;
+            var n_shared: usize = 0;
+            for (shared_names) |s| {
+                if (f.layerTensor(li, s) != null) n_shared += 1;
+            }
+            if (n_shared != 0 and n_shared != shared_names.len) return error.MissingTensor;
+        }
+    }
+
     /// Initialize the model from format metadata and allocate all working buffers.
     /// When `tiered_cache` is provided, the model uses tiered block allocation
     /// instead of creating its own PagedKvCache (the tiered cache is owned externally).
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Llama4Model {
+        model_mod.warnKvTypesIgnored("llama4", kv_type_k, kv_type_v);
         const arch = f.getMetaStr("general.architecture") orelse "llama4";
         const n_layers = f.getArchU32(arch, "block_count") orelse default_n_layers;
         const n_embd = f.getArchU32(arch, "embedding_length") orelse default_n_embd;
@@ -205,6 +226,7 @@ pub const Llama4Model = struct {
 
         const attn_chunk_size = f.getArchU32(arch, "attention.sliding_window") orelse default_chunk_size;
         if (attn_chunk_size % paged_block_size != 0) return error.InvalidModelConfig;
+        try validateFfnTensors(f, n_layers, n_experts, n_experts_active);
 
         var self = Llama4Model{
             .n_layers = n_layers,
@@ -228,8 +250,6 @@ pub const Llama4Model = struct {
             .fmt = f,
             .be = be,
             .allocator = allocator,
-            .kv_type_k = kv_type_k,
-            .kv_type_v = kv_type_v,
             .tiered_cache = tiered_cache,
         };
 
@@ -248,7 +268,7 @@ pub const Llama4Model = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         // The errdefers inside the branches above end with their blocks.
         errdefer if (self.tiered_block_allocator) |*ta| {
@@ -315,7 +335,8 @@ pub const Llama4Model = struct {
         errdefer pa.free(self.pf_positions);
 
         // Pre-populate norm cache so no allocations happen during inference.
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
 
         return self;
     }
@@ -372,9 +393,8 @@ pub const Llama4Model = struct {
     ///   6. SDPA (chunked for local, full for global)
     ///   7. Output projection + residual
     ///   8. FFN (dense SwiGLU or MoE top-1 + shared expert)
-    pub fn forward(self: *Llama4Model, token_id: u32) !u32 {
+    pub fn forward(self: *Llama4Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
-        try model_mod.checkTieredKvSpan(self);
 
         try model_mod.ensureKvBlock(self);
 
@@ -395,7 +415,7 @@ pub const Llama4Model = struct {
         // Final norm -> logits -> argmax
         t = self.perf.start();
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, self.n_embd), self.hidden.ptr, self.hidden.len, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         t = self.perf.start();
@@ -412,46 +432,35 @@ pub const Llama4Model = struct {
     }
 
     /// Prefill: append token_ids after the current `kv_seq_len` and return the
-    /// argmax of the last token's logits. Positions inside the first KV block
-    /// run as batched GEMM in chunks of `pf_chunk_size` tokens; the rest run
-    /// one token at a time through `forward`.
-    pub fn prefill(self: *Llama4Model, token_ids: []const u32) !u32 {
+    /// argmax of the last token's logits. Runs as batched GEMM in chunks of
+    /// `pf_chunk_size` tokens, attending through the KV block table.
+    pub fn prefill(self: *Llama4Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return error.MissingTensor;
         if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
         // MLX models: sequential per-token processing (no batched MLX GEMM kernel).
         const is_mlx = (self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor).dtype == .mlx_q;
         const cs: usize = if (is_mlx) 1 else self.pf_chunk_size;
-        // sdpaPrefill reads and writes KV through the contiguous first block
-        // (getLayerKvView), so only positions inside it are batched. Those are
-        // also inside the first attention chunk (attn_chunk_size is 0 or a
-        // multiple of the block size), so full causal attention is exact there.
-        const n_batched = @min(token_ids.len, model_mod.kvBlockSize(self) -| self.kv_seq_len);
-        if (cs <= 1 or n_batched <= 1) {
+        if (cs <= 1 or token_ids.len == 1) {
             var last: u32 = 0;
             for (token_ids) |tid| last = try self.forward(tid);
             return last;
         }
 
         var offset: usize = 0;
-        while (offset < n_batched) {
-            const chunk_len = @min(cs, n_batched - offset);
+        while (offset < token_ids.len) {
+            const chunk_len = @min(cs, token_ids.len - offset);
             try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
             offset += chunk_len;
         }
-        if (n_batched < token_ids.len) {
-            var last: u32 = 0;
-            for (token_ids[n_batched..]) |tid| last = try self.forward(tid);
-            return last;
-        }
 
         // Final: rmsNorm + logits on the LAST token only
-        const last_in_chunk = (n_batched - 1) % cs;
+        const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, e, self.rms_eps);
 
         const out_w = self.fmt.getTensor("output.weight") orelse
             self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
@@ -469,11 +478,7 @@ pub const Llama4Model = struct {
         const n_tok = token_ids.len;
         const e: usize = self.n_embd;
 
-        // Ensure KV blocks allocated for all new positions
-        for (0..n_tok) |t| {
-            self.kv_seq_len = base_pos + t;
-            try model_mod.ensureKvBlock(self);
-        }
+        try model_mod.ensureKvBlocksFor(self, base_pos + n_tok);
 
         // Embedding lookup for all tokens
         for (token_ids, 0..) |tid, t| {
@@ -509,7 +514,7 @@ pub const Llama4Model = struct {
 
         // Pre-attention norm (batched)
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
 
         // QKV projections (batched GEMM)
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
@@ -527,8 +532,8 @@ pub const Llama4Model = struct {
             // QK RMSNorm, applied AFTER RoPE on local layers only
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
                 const kn = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
-                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
-                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn), n_tok * nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn), n_tok * nkv, hd, self.rms_eps);
             }
         }
 
@@ -545,13 +550,12 @@ pub const Llama4Model = struct {
             }
         }
 
-        // SDPA: fused causal prefill attention
-        const kv_view = self.getLayerKvView(li);
-        const kv_keys_bytes: []u8 = std.mem.sliceAsBytes(kv_view.keys);
-        const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
+        // SDPA: causal prefill attention through the KV block table, chunked
+        // on local layers.
+        self.be.sync();
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const prev_len: usize = self.pf_positions[0];
-        self.be.sdpaPrefill(self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, kv_keys_bytes, kv_values_bytes, self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, attn_scale, .f32, .f32);
+        const mask: paged_prefill.Mask = if (!is_nope and self.attn_chunk_size > 0) .{ .chunked = self.attn_chunk_size } else .causal;
+        paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, 0, self.pf_positions[0]), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, attn_scale, mask);
 
         // Output projection (batched GEMM)
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
@@ -570,25 +574,25 @@ pub const Llama4Model = struct {
         // Pre-FFN norm (batched)
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
 
         if (self.fmt.layerTensor(li, "ffn_gate_inp.weight")) |_| {
             // MoE layer: process tokens sequentially (different expert routing per token)
             try self.prefillMoeLayer(li, n_tok);
         } else {
             // Dense FFN: fully batched
-            self.prefillDenseFFN(li, n_tok);
+            try self.prefillDenseFFN(li, n_tok);
         }
     }
 
     /// Dense SwiGLU FFN during prefill: batched gate+up GEMM, siluMul, down GEMM, residual.
-    fn prefillDenseFFN(self: *Llama4Model, li: u32, n_tok: usize) void {
+    fn prefillDenseFFN(self: *Llama4Model, li: u32, n_tok: usize) !void {
         const e: usize = self.n_embd;
         const ff: usize = self.n_ff;
 
-        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return;
-        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return;
-        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return;
+        const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
+        const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
+        const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
         self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
         self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
 
@@ -634,10 +638,7 @@ pub const Llama4Model = struct {
 
             // Softmax over router logits
             {
-                var max_logit: f32 = self.router_logits[0];
-                for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-                    max_logit = self.router_logits[i];
-                };
+                const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
                 var sum_e: f32 = 0.0;
                 for (0..n_exp) |i| {
                     self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -686,8 +687,8 @@ pub const Llama4Model = struct {
 
             // Shared expert (optional)
             if (shared_gate) |sg| {
-                const su = shared_up orelse continue;
-                const sd = shared_down orelse continue;
+                const su = shared_up orelse return error.MissingTensor;
+                const sd = shared_down orelse return error.MissingTensor;
                 const shared_ff: usize = @intCast(sg.dims[0]);
 
                 self.be.beginBatch();
@@ -743,7 +744,7 @@ pub const Llama4Model = struct {
         // Pre-attention norm
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         // QKV projections
@@ -772,8 +773,8 @@ pub const Llama4Model = struct {
                 t = self.perf.start();
                 const kn = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
                 self.be.beginBatch();
-                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
-                self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, hd), nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn), nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn), nkv, hd, self.rms_eps);
                 self.be.endBatch();
                 self.perf.end(.rms_norm, t);
             }
@@ -800,14 +801,14 @@ pub const Llama4Model = struct {
         const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        if (!is_nope and self.attn_chunk_size > 0 and self.isMultiBlock(li)) {
+        if (!is_nope and self.attn_chunk_size > 0 and model_mod.spansKvBlocks(self)) {
             // Chunked attention over paged KV. attn_chunk_size is a multiple of
             // the block size (checked at init), so the window is whole blocks.
             const cs: usize = self.attn_chunk_size;
             const win_start = (self.kv_seq_len / cs) * cs;
             self.be.sdpaPaged(
                 self.q_buf.ptr,
-                self.getPagedKvView(li, win_start),
+                try self.getPagedKvView(li, win_start, self.kv_seq_len),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -824,7 +825,7 @@ pub const Llama4Model = struct {
             const cs: usize = self.attn_chunk_size;
             const win_start = (self.kv_seq_len / cs) * cs;
             const win_len = self.kv_seq_len + 1 - win_start;
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -839,15 +840,14 @@ pub const Llama4Model = struct {
                 attn_scale,
                 self.be,
                 .{ .start = win_start, .len = win_len },
-                0,
                 .f32,
                 .f32,
             );
-        } else if (self.isMultiBlock(li)) {
+        } else if (model_mod.spansKvBlocks(self)) {
             // Full attention with paged KV cache
             self.be.sdpaPaged(
                 self.q_buf.ptr,
-                self.getPagedKvView(li, 0),
+                try self.getPagedKvView(li, 0, self.kv_seq_len),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -860,7 +860,7 @@ pub const Llama4Model = struct {
             );
         } else {
             // Full attention with single-block fast path
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
@@ -875,7 +875,6 @@ pub const Llama4Model = struct {
                 attn_scale,
                 self.be,
                 null,
-                0,
                 .f32,
                 .f32,
             );
@@ -912,7 +911,7 @@ pub const Llama4Model = struct {
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         t = self.perf.start();
@@ -948,7 +947,7 @@ pub const Llama4Model = struct {
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         // Router: logits = router_weight @ hidden2
@@ -960,10 +959,7 @@ pub const Llama4Model = struct {
 
         // Softmax over router logits, then top-K selection
         {
-            var max_logit: f32 = self.router_logits[0];
-            for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-                max_logit = self.router_logits[i];
-            };
+            const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
             var sum_e: f32 = 0.0;
             for (0..n_exp) |i| {
                 self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -1059,15 +1055,6 @@ pub const Llama4Model = struct {
 
     // ── Helpers ──────────────────────────────────────────────────
 
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v.
-    inline fn layerVType(self: *const Llama4Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
-    }
-
     /// Get flat f32 view of KV cache for a layer from paged/tiered blocks.
     fn getLayerKvView(self: *Llama4Model, layer: usize) kvcache.KvF32View {
         const num_blocks = self.seq_table.block_table[layer].len;
@@ -1087,24 +1074,17 @@ pub const Llama4Model = struct {
     const PagedKvView = kvcache.PagedKvView;
 
     /// Paged view of `layer`'s KV from position `first_pos` (a multiple of the
-    /// block size) to `kv_seq_len`. Paged cache only.
-    fn getPagedKvView(self: *Llama4Model, layer: usize, first_pos: usize) PagedKvView {
-        const bs: usize = self.paged_cache.block_size;
-        std.debug.assert(first_pos % bs == 0 and first_pos <= self.kv_seq_len);
-        return PagedKvView.initView(
-            self.seq_table.block_table[layer][first_pos / bs ..],
-            self.paged_cache.blocks,
-            self.paged_cache.block_size,
-            self.paged_cache.kv_dim,
-            self.kv_seq_len - first_pos,
-        );
-    }
-
-    /// True when `layer`'s KV spans more than one paged block. Always false
-    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
-    /// it at one block).
-    fn isMultiBlock(self: *Llama4Model, layer: usize) bool {
-        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
+    /// block size) to `seq_len`, from the paged or the tiered cache.
+    /// Errors: a tiered block could not be restored from SSD.
+    fn getPagedKvView(self: *Llama4Model, layer: usize, first_pos: usize, seq_len: usize) TieredRestoreError!PagedKvView {
+        const bs = model_mod.kvBlockSize(self);
+        std.debug.assert(first_pos % bs == 0 and first_pos <= seq_len);
+        const table = self.seq_table.block_table[layer][first_pos / bs ..];
+        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
+            .{ try tc.residentBlocks(table), tc.kv_dim }
+        else
+            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
+        return PagedKvView.initView(table, blocks, @intCast(bs), kv_dim, seq_len - first_pos);
     }
 
     /// Embedding lookup: fetch token embedding from weight table.
@@ -1135,46 +1115,45 @@ pub const Llama4Model = struct {
         self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n_tok, n_out, n_in);
     }
 
-    /// Pre-populate the norm weight cache during init so no allocations occur
-    /// in the hot path.
-    fn warmNormCache(self: *Llama4Model) void {
+    /// Convert every non-f32 norm weight the forward pass reads, so the hot
+    /// path never allocates.
+    fn warmNormCache(self: *Llama4Model) error{ OutOfMemory, InvalidModelConfig }!void {
         const e: usize = self.n_embd;
         const hd: usize = self.head_dim;
-        if (self.fmt.getTensor("output_norm.weight")) |t| _ = self.normAsF32(t, e);
+        if (self.fmt.getTensor("output_norm.weight")) |t| try self.cacheNorm(t, e);
         for (0..self.n_layers) |i| {
             const li: u32 = @intCast(i);
-            if (self.fmt.layerTensor(li, "attn_norm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "ffn_norm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.fmt.layerTensor(li, "post_attention_layernorm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "attn_norm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.fmt.layerTensor(li, "ffn_norm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.fmt.layerTensor(li, "post_attention_layernorm.weight")) |t| try self.cacheNorm(t, e);
         }
     }
 
-    /// Get norm weights as f32 pointer. Caches converted weights on first access
-    /// so subsequent tokens return a stable pointer with zero work.
-    fn normAsF32(self: *Llama4Model, t: TensorInfo, n: usize) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
+    /// Convert one non-f32 norm weight into the cache. Init only.
+    fn cacheNorm(self: *Llama4Model, t: TensorInfo, n: usize) error{ OutOfMemory, InvalidModelConfig }!void {
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
+        const buf = try self.allocator.alloc(f32, n);
+        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
+        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
+        self.norm_cache_len += 1;
+    }
 
-        // Check cache (linear scan, bounded by max_norm_entries)
+    /// Stable f32 pointer to a norm weight: the tensor itself when f32, else
+    /// its conversion from `warmNormCache`.
+    fn normAsF32(self: *Llama4Model, t: TensorInfo) [*]const f32 {
+        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
             if (entry.key == key) return entry.data.ptr;
         }
-
-        // Cache miss: allocate, convert, store permanently.
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
-        if (t.dtype == .bf16) {
-            const src: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |i| buf[i] = quant.bf16ToF32(src[i]);
-        } else {
-            quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        }
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        @panic("llama4: norm weight was not converted at init (warmNormCache)");
     }
 };
 
@@ -1199,27 +1178,6 @@ test "Llama4 isNopeLayer with interval 0, no NoPE layers" {
     try std.testing.expect(!m.isNopeLayer(0));
     try std.testing.expect(!m.isNopeLayer(3));
     try std.testing.expect(!m.isNopeLayer(47));
-}
-
-test "Llama4 layerVType boundary protection" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-
-    // No boundary
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(47));
-
-    // Boundary = 4: first/last 4 layers use f16
-    m.kv_boundary_v = 4;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(3));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(4));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(24));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(43));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(44));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(47));
 }
 
 test "Llama4 NoPE temperature scaling formula" {
@@ -1288,28 +1246,6 @@ test "Llama4 isNopeLayer with interval 2, alternating" {
     try std.testing.expect(m.isNopeLayer(1)); // 2 % 2 = 0
     try std.testing.expect(!m.isNopeLayer(2)); // 3 % 2 = 1
     try std.testing.expect(m.isNopeLayer(3)); // 4 % 2 = 0
-}
-
-test "Llama4 layerVType boundary covers all layers" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-    // Boundary = 24: half the layers on each side -> all layers get f16
-    m.kv_boundary_v = 24;
-    for (0..48) |i| {
-        try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(@intCast(i)));
-    }
-}
-
-test "Llama4 layerVType boundary = 1, only first and last layer" {
-    var m: Llama4Model = undefined;
-    m.n_layers = 48;
-    m.kv_type_v = .turbo3;
-    m.kv_boundary_v = 1;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(46));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(47));
 }
 
 test "Llama4 default constants are consistent" {
@@ -1408,23 +1344,6 @@ test "fuzz: all llama4 pub functions" {
             const expected_nope = ((fuzz_layer +% 1) % fuzz_interval) == 0;
             try std.testing.expectEqual(expected_nope, m.isNopeLayer(fuzz_layer));
 
-            // layerVType invariant: boundary=0 always returns kv_type_v
-            m.n_layers = @as(u32, raw[2]) +| 2;
-            m.kv_type_v = .turbo3;
-            m.kv_boundary_v = 0;
-            const layer_idx: u32 = raw[3] % m.n_layers;
-            try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(layer_idx));
-
-            // layerVType with boundary: first/last b layers get f16
-            const b = raw[4] % (m.n_layers / 2 + 1);
-            m.kv_boundary_v = b;
-            const vt = m.layerVType(layer_idx);
-            if (b > 0 and (layer_idx < b or layer_idx >= m.n_layers - b)) {
-                try std.testing.expectEqual(kv_quant.KvQuantType.f16, vt);
-            } else if (b == 0) {
-                try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, vt);
-            }
-
             // cancel: sets the atomic flag
             try std.testing.expect(!m.cancelled.load(.monotonic));
             m.cancel();
@@ -1455,6 +1374,10 @@ const TestLlama4 = struct {
     m: Llama4Model,
 
     fn init(self: *TestLlama4, attn_chunk: u32, nope_interval: u32) !void {
+        return self.initTiered(attn_chunk, nope_interval, null);
+    }
+
+    fn initTiered(self: *TestLlama4, attn_chunk: u32, nope_interval: u32, tiered: ?*TieredKvCache) !void {
         self.meta_u32 = .{
             .{ .key = "llama4.block_count", .value = Synth.n_layers },
             .{ .key = "llama4.embedding_length", .value = Synth.embd },
@@ -1468,8 +1391,8 @@ const TestLlama4 = struct {
         };
         self.synth.init(&self.meta_u32);
         self.cpu_be = .{};
-        self.m = try Llama4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
-        self.m.block_allocator.setCachePtr(&self.m.paged_cache);
+        self.m = try Llama4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, tiered);
+        if (tiered == null) self.m.block_allocator.setCachePtr(&self.m.paged_cache);
     }
 
     fn deinit(self: *TestLlama4) void {
@@ -1514,6 +1437,24 @@ test "Llama4 prefill continues from the current KV length" {
     try expectLogitsClose(seq.m.logits_buf, batched.m.logits_buf);
 }
 
+test "Llama4 decode past a KV block boundary leaves the block table alone" {
+    // appendBlock reallocates every layer's table; decode must not reach it.
+    const t = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(t);
+    try t.init(512, 2);
+    defer t.deinit();
+
+    const reserved = test_ctx / paged_block_size;
+    const table = t.m.seq_table.block_table[0];
+    try std.testing.expectEqual(reserved, table.len);
+    for (testTokens(300)) |tok| _ = try t.m.forward(tok);
+    try std.testing.expectEqual(table.ptr, t.m.seq_table.block_table[0].ptr);
+    try std.testing.expectEqual(table.len, t.m.seq_table.block_table[0].len);
+
+    t.m.resetCache();
+    try std.testing.expectEqual(reserved, t.m.seq_table.block_table[0].len);
+}
+
 test "Llama4 chunked attention reads every KV block in its window" {
     // A 512-position window over 300 positions is full attention, so the
     // chunked path must match a model with chunking off.
@@ -1552,6 +1493,87 @@ test "Llama4 chunked attention restarts at a chunk boundary in a later KV block"
     for (toks) |t| _ = try long.m.forward(t);
     for (toks[window..]) |t| _ = try tail.m.forward(t);
     try expectLogitsClose(tail.m.logits_buf, long.m.logits_buf);
+}
+
+test "Llama4 batched prefill restarts chunked attention in a later KV block" {
+    // Same check as above through prefill, whose batches span the chunk
+    // boundary at 256.
+    const toks = testTokens(300);
+    const window: u32 = paged_block_size;
+    const long = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(long);
+    try long.init(window, 0);
+    defer long.deinit();
+    const tail = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tail);
+    try tail.init(window, 0);
+    defer tail.deinit();
+
+    _ = try long.m.prefill(toks[0..100]);
+    _ = try long.m.prefill(toks[100..]);
+    for (toks[window..]) |t| _ = try tail.m.forward(t);
+    try expectLogitsClose(tail.m.logits_buf, long.m.logits_buf);
+}
+
+test "Llama4 tiered KV attends across blocks like the paged cache" {
+    const toks = testTokens(300);
+    const kv_dim = Synth.n_head_kv * Synth.head_dim;
+    const n_blocks = Synth.n_layers * @divCeil(toks.len + 1, paged_block_size);
+    var tc = try TieredKvCache.initIo(std.testing.allocator, std.testing.io, Synth.n_layers, kv_dim, n_blocks, 0, 0, paged_block_size, null);
+    defer tc.deinit();
+    const tiered = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tiered);
+    try tiered.initTiered(0, 2, &tc);
+    defer tiered.deinit();
+    const paged = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(paged);
+    try paged.init(0, 2);
+    defer paged.deinit();
+
+    _ = try tiered.m.prefill(toks[0..200]);
+    for (toks[200..]) |t| _ = try tiered.m.forward(t);
+    for (toks) |t| _ = try paged.m.forward(t);
+    try std.testing.expectEqual(toks.len, tiered.m.kv_seq_len);
+    try expectLogitsClose(paged.m.logits_buf, tiered.m.logits_buf);
+}
+
+/// Layer-0 tensors named by `names`, all pointing at one dummy byte.
+fn ffnMock(comptime names: []const []const u8) [names.len]model_mod.MockFormat.NamedTensor {
+    const dummy = struct {
+        var byte: u8 = 0;
+    };
+    var out: [names.len]model_mod.MockFormat.NamedTensor = undefined;
+    inline for (names, 0..) |n, i| out[i] = .{ .name = "blk.0." ++ n, .info = .{
+        .name = "blk.0." ++ n,
+        .n_dims = 1,
+        .dims = .{ 1, 0, 0, 0 },
+        .dtype = .f32,
+        .data_ptr = @ptrCast(&dummy.byte),
+    } };
+    return out;
+}
+
+test "Llama4 load rejects a dense layer missing an FFN tensor" {
+    var tensors = ffnMock(&.{ "ffn_gate.weight", "ffn_up.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    try std.testing.expectError(error.MissingTensor, Llama4Model.validateFfnTensors(mock.format(), 1, 0, 1));
+}
+
+test "Llama4 load rejects an expert config the router cannot select from" {
+    var tensors = ffnMock(&.{ "ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    const f = mock.format();
+    try Llama4Model.validateFfnTensors(f, 1, 16, 1);
+    // MoE detected from tensors while expert_count defaulted to 0.
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 0, 1));
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 128, max_active_experts + 1));
+    try std.testing.expectError(error.InvalidModelConfig, Llama4Model.validateFfnTensors(f, 1, 4, 5));
+}
+
+test "Llama4 load rejects a partial shared expert" {
+    var tensors = ffnMock(&.{ "ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight" });
+    var mock = model_mod.MockFormat{ .tensors = &tensors };
+    try std.testing.expectError(error.MissingTensor, Llama4Model.validateFfnTensors(mock.format(), 1, 16, 1));
 }
 
 test "Llama4 init rejects an attention chunk that is not a whole number of KV blocks" {

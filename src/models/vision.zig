@@ -46,8 +46,15 @@ const Allocator = std.mem.Allocator;
 
 /// Maximum number of ViT transformer blocks (compile-time array size).
 const max_blocks: usize = 64;
-/// Maximum norm cache entries (2 norms/block * max_blocks + misc).
-const max_norm_entries: usize = 256;
+/// Most tensors `warmNormCache` converts per block: ln1/ln2 weights plus nine
+/// biases (ln1, ln2, qkv, q, k, v, attn_out, ffn_up, ffn_down).
+const max_converted_per_block: usize = 11;
+/// Most encoder-wide tensors `warmNormCache` converts: position table, patch
+/// bias, std scale and bias, post_ln weight and bias, mm.norm weight and
+/// bias, mm.0 and mm.2 biases.
+const max_converted_global: usize = 10;
+/// Norm cache capacity: every conversion of a `max_blocks` encoder fits.
+const max_norm_entries: usize = max_converted_per_block * max_blocks + max_converted_global;
 /// Vision tensor name buffer size.
 const name_buf_size: usize = 64;
 /// Number of image channels (RGB).
@@ -72,8 +79,6 @@ const qwen_rope_theta: f32 = 10000.0;
 /// Qwen3.5 spatial merge window (config.spatial_merge_size). Groups 2×2 patches
 /// into one LLM token after the ViT; sequence layout is merge-block major.
 const qwen_spatial_merge: u32 = 2;
-/// Maximum half-head dimension for RoPE precomputation.
-const max_rope_half: usize = 128;
 /// Default Gemma 4 effective image size: 768 = 48 patches/side × 16 pixels/patch.
 /// Chosen to produce 2304 pre-merge patches → 256 post-merge tokens.
 const gemma4_effective_image_size: u32 = 768;
@@ -103,6 +108,9 @@ const VisionVariant = enum {
 
 /// Cached pointer-keyed entry for converted norm weights (defined in model.zig).
 const NormCacheEntry = model_mod.NormCacheEntry;
+/// Converting a weight into the norm cache fails on allocation or when the
+/// cache holds `max_norm_entries` already.
+const NormCacheError = Allocator.Error || error{NormCacheFull};
 
 /// Vision encoder, loads from mmproj GGUF and produces visual token embeddings.
 /// Supports Gemma 4 SigLIP-2, Gemma 3 SigLIP, and Qwen VL architectures.
@@ -201,18 +209,32 @@ pub const VisionEncoder = struct {
     /// MLP projector intermediate dimension (Qwen: mm.0 output rows).
     mlp_intermediate_dim: u32 = 0,
 
+    /// Errors from `init`: `InvalidMetadata` for a header dimension or tensor
+    /// shape the encoder cannot run, `MissingTensor` for an absent required
+    /// tensor, `UnsupportedWeightDtype` for a matrix `Backend.gemm` cannot
+    /// multiply, plus norm cache conversion failures.
+    pub const InitError = NormCacheError || error{ InvalidMetadata, MissingTensor, UnsupportedWeightDtype };
+    /// Errors from `encode`: `InvalidImageSize` for a pixel buffer that is not
+    /// `image_size * image_size * 3` bytes. The rest are unreachable after a
+    /// successful `init` and fail closed if the format changes underneath.
+    pub const EncodeError = NormCacheError || error{ InvalidImageSize, MissingTensor };
+
     /// Header dimensions that must be sane before any of them is divided by.
     const Dims = struct {
+        variant: VisionVariant,
         patch_size: u32,
         image_size: u32,
         embd_dim: u32,
+        ffn_dim: u32,
+        n_blocks: u32,
         n_heads: u32,
         projection_dim: u32,
     };
 
-    /// Reject metadata that would divide by zero or silently truncate a
-    /// derived size. Every field is read from the model file header, so a
-    /// corrupt or hand-edited file reaches these checks.
+    /// Reject metadata that would divide by zero, silently truncate a
+    /// derived size, or overrun a working buffer. Every field is read from
+    /// the model file header, so a corrupt or hand-edited file reaches these
+    /// checks.
     ///
     /// `patch_size == 0` divides by zero in `patches_per_side` and in the
     /// per-patch element count; `image_size < patch_size` yields zero patches
@@ -220,21 +242,29 @@ pub const VisionEncoder = struct {
     /// `patches_per_side` and encodes only `patches_per_side * patch_size`
     /// pixels per side, silently dropping the rest of the image;
     /// `embd_dim % n_heads != 0` truncates `head_dim`; a zero
-    /// `projection_dim` produces a zero-width output.
+    /// `projection_dim` produces a zero-width output. `n_blocks` must fit the
+    /// norm cache (`max_blocks`). Qwen VL writes its fused QKV output
+    /// (`3 * embd_dim` per patch) into the `ffn_dim`-wide `ffn_up` buffer, and
+    /// its ViT RoPE splits each head into four equal quarters.
     fn validateDims(d: Dims) error{InvalidMetadata}!void {
         if (d.patch_size == 0) return error.InvalidMetadata;
         if (d.image_size < d.patch_size) return error.InvalidMetadata;
         if (d.image_size % d.patch_size != 0) return error.InvalidMetadata;
         if (d.embd_dim == 0 or d.embd_dim % d.n_heads != 0) return error.InvalidMetadata;
         if (d.projection_dim == 0) return error.InvalidMetadata;
+        if (d.n_blocks == 0 or d.n_blocks > max_blocks) return error.InvalidMetadata;
+        if (d.variant == .qwen_vl) {
+            if (d.ffn_dim < 3 * @as(u64, d.embd_dim)) return error.InvalidMetadata;
+            const head_dim = d.embd_dim / d.n_heads;
+            if (head_dim < 4 or head_dim % 4 != 0) return error.InvalidMetadata;
+        }
     }
 
     /// Initialize the vision encoder from mmproj format metadata.
     /// Auto-detects the architecture variant from available tensors and
-    /// allocates all working buffers.
-    /// Returns `error.InvalidMetadata` when a header dimension would divide by
-    /// zero or truncate a derived size.
-    pub fn init(allocator: Allocator, fmt: Format, be: Backend, pool: ?*ThreadPool) !VisionEncoder {
+    /// allocates all working buffers and converted norm weights; the caller
+    /// owns the result and frees it with `deinit`. Errors: see `InitError`.
+    pub fn init(allocator: Allocator, fmt: Format, be: Backend, pool: ?*ThreadPool) InitError!VisionEncoder {
         const arch = "clip.vision";
 
         const patch_size = fmt.getArchU32(arch, "patch_size") orelse default_patch_size;
@@ -264,9 +294,12 @@ pub const VisionEncoder = struct {
         const n_merge: u32 = if (variant == .gemma4_siglip2 and has_std_tensors) gemma4_merge_kernel else 0;
         const image_size: u32 = if (n_merge > 0) gemma4_effective_image_size else meta_image_size;
         try validateDims(.{
+            .variant = variant,
             .patch_size = patch_size,
             .image_size = image_size,
             .embd_dim = embd_dim,
+            .ffn_dim = ffn_dim,
+            .n_blocks = n_blocks,
             .n_heads = n_heads,
             .projection_dim = projection_dim,
         });
@@ -296,6 +329,9 @@ pub const VisionEncoder = struct {
         // E2B/E4B SigLIP-2 omits these, image_mean=[0,0,0], image_std=[1,1,1].
         const has_standardization = has_std_tensors;
 
+        const pos_t = fmt.getTensor("v.position_embd.weight") orelse return error.MissingTensor;
+        try validatePosTable(pos_t, embd_dim, patches_per_side, n_patches, pos_embd_is_2d);
+
         // Pixel normalization parameters derived from image_mean/image_std metadata.
         // 26B/Gemma3 (mean=0.5, std=0.5): (pix/255 - 0.5)/0.5 = 2*pix/255 - 1 → [-1,1]
         // E2B/E4B (mean=0, std=1): (pix/255 - 0)/1 = pix/255 → [0,1]
@@ -317,19 +353,20 @@ pub const VisionEncoder = struct {
             }
         }
 
-        var temporal_patch_size: u32 = fmt.getArchU32(arch, "temporal_patch_size") orelse 1;
-        var patch_in_dim: usize = @as(usize, patch_size) * patch_size * n_channels;
+        const emb_t = fmt.getTensor("v.patch_embd.weight") orelse return error.MissingTensor;
+        const patch_spatial: usize = @as(usize, patch_size) * patch_size * n_channels;
+        var temporal_patch_size: u32 = @max(fmt.getArchU32(arch, "temporal_patch_size") orelse 1, 1);
         var patch_channels_last = false;
-        if (fmt.getTensor("v.patch_embd.weight")) |emb_t| {
+        {
             const n_out = emb_t.dims[0];
             const n_elem = emb_t.numElements();
             if (n_out > 0 and n_elem >= n_out) {
-                patch_in_dim = n_elem / n_out;
-                if (patch_in_dim % (@as(usize, patch_size) * patch_size * n_channels) == 0) {
+                const patch_in_dim = n_elem / n_out;
+                if (patch_in_dim % patch_spatial == 0) {
                     // numElements() comes from the file header, so the ratio can
                     // exceed u32 on a crafted file: keep the metadata value
                     // instead of truncating it into a wrong temporal patch size.
-                    if (std.math.cast(u32, patch_in_dim / (@as(usize, patch_size) * patch_size * n_channels))) |t_from_w| {
+                    if (std.math.cast(u32, patch_in_dim / patch_spatial)) |t_from_w| {
                         if (t_from_w > temporal_patch_size) temporal_patch_size = t_from_w;
                     }
                 }
@@ -339,6 +376,14 @@ pub const VisionEncoder = struct {
             if (variant == .qwen_vl and emb_t.n_dims >= 2 and emb_t.dims[1] != n_channels) {
                 patch_channels_last = true;
             }
+        }
+        // patchEmbed unfolds patch_spatial * T values per patch and multiplies
+        // them by embd_dim weight rows, in both kernels when Qwen2-VL ships two.
+        const patch_elems = std.math.mul(usize, patch_spatial, temporal_patch_size) catch return error.InvalidMetadata;
+        const emb_elems = std.math.mul(usize, embd_dim, patch_elems) catch return error.InvalidMetadata;
+        if (emb_t.numElements() != emb_elems) return error.InvalidMetadata;
+        if (fmt.getTensor("v.patch_embd.weight.1")) |emb_t2| {
+            if (emb_t2.numElements() != emb_elems) return error.InvalidMetadata;
         }
 
         const np: usize = n_patches;
@@ -391,6 +436,7 @@ pub const VisionEncoder = struct {
             .allocator = allocator,
             .pool = pool,
         };
+        try self.checkGemmWeights();
 
         const variant_name: []const u8 = switch (variant) {
             .gemma4_siglip2 => "Gemma4 SigLIP-2",
@@ -407,12 +453,13 @@ pub const VisionEncoder = struct {
         }
 
         // ── Working buffer allocation ────────────────────────────
-        self.patch_buf = try allocator.alloc(f32, np * ed);
+        // patch_buf first holds the channel-first image (np * patch_spatial
+        // values), norm_buf the unfolded patches (np * patch_elems).
+        self.patch_buf = try allocator.alloc(f32, np * @max(ed, patch_spatial));
         errdefer allocator.free(self.patch_buf);
         self.hidden = try allocator.alloc(f32, np * ed);
         errdefer allocator.free(self.hidden);
-        const patch_elems_alloc: usize = patch_in_dim;
-        self.norm_buf = try allocator.alloc(f32, np * @max(ed, patch_elems_alloc));
+        self.norm_buf = try allocator.alloc(f32, np * @max(ed, patch_elems));
         errdefer allocator.free(self.norm_buf);
         self.q_buf = try allocator.alloc(f32, np * ed);
         errdefer allocator.free(self.q_buf);
@@ -444,28 +491,90 @@ pub const VisionEncoder = struct {
         if (mlp_intermediate_dim > 0) {
             const mid: usize = mlp_intermediate_dim;
             self.mlp_buf = try allocator.alloc(f32, np_out * mid);
-            errdefer allocator.free(self.mlp_buf);
         }
+        // Function-scoped for the same reason as ffn_gate above.
+        errdefer if (self.mlp_buf.len > 0) allocator.free(self.mlp_buf);
 
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
         return self;
     }
 
-    /// Pre-warm the norm cache so BF16→f32 conversion happens at init, not in the forward path.
-    fn warmNormCache(self: *VisionEncoder) void {
+    /// Convert every tensor `encode` reads through `normAsF32`/`tensorAsF32`
+    /// at init, with the same element counts, so `encode` only hits the cache.
+    /// Keep in step with the lookups in `encode` and the functions it calls.
+    fn warmNormCache(self: *VisionEncoder) (NormCacheError || error{MissingTensor})!void {
         const ed: usize = self.embd_dim;
         const hd: usize = self.head_dim;
-        if (self.fmt.getTensor("v.post_ln.weight")) |t| _ = self.normAsF32(t, ed);
-        if (self.fmt.getTensor("mm.soft_emb_norm.weight")) |t| _ = self.normAsF32(t, ed);
-        if (self.fmt.getTensor("mm.norm.weight")) |t| _ = self.normAsF32(t, ed);
+        const fmt = self.fmt;
+        _ = try self.tensorAsF32(fmt.getTensor("v.position_embd.weight") orelse return error.MissingTensor);
+        if (self.has_bias) {
+            if (fmt.getTensor("v.patch_embd.bias")) |t| _ = try self.tensorAsF32(t);
+        }
+        if (self.has_standardization) {
+            _ = try self.tensorAsF32(fmt.getTensor("v.std_scale") orelse return error.MissingTensor);
+            _ = try self.tensorAsF32(fmt.getTensor("v.std_bias") orelse return error.MissingTensor);
+        }
+        if (self.has_post_ln) {
+            _ = try self.normAsF32(fmt.getTensor("v.post_ln.weight") orelse return error.MissingTensor, ed);
+            if (fmt.getTensor("v.post_ln.bias")) |t| _ = try self.tensorAsF32(t);
+        }
+        if (self.variant == .qwen_vl) {
+            if (fmt.getTensor("mm.norm.weight")) |t| {
+                _ = try self.normAsF32(t, ed);
+                if (fmt.getTensor("mm.norm.bias")) |b| _ = try self.tensorAsF32(b);
+            }
+            if (fmt.getTensor("mm.0.bias")) |t| _ = try self.tensorAsF32(t);
+            if (fmt.getTensor("mm.2.bias")) |t| _ = try self.tensorAsF32(t);
+        }
+        const block_biases = [_][]const u8{
+            "ln1.bias",      "ln2.bias",    "attn_qkv.bias", "attn_q.bias",
+            "attn_k.bias",   "attn_v.bias", "attn_out.bias", "ffn_up.bias",
+            "ffn_down.bias",
+        };
         for (0..self.n_blocks) |i| {
-            const li: u32 = @intCast(i);
-            if (self.fmt.layerTensor(li, "ln1.weight")) |t| _ = self.normAsF32(t, ed);
-            if (self.fmt.layerTensor(li, "ln2.weight")) |t| _ = self.normAsF32(t, ed);
-            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "attn_post_norm.weight")) |t| _ = self.normAsF32(t, ed);
-            if (self.fmt.layerTensor(li, "ffn_post_norm.weight")) |t| _ = self.normAsF32(t, ed);
+            const bi: u32 = @intCast(i);
+            _ = try self.normAsF32(self.blockTensor(bi, "ln1.weight") orelse return error.MissingTensor, ed);
+            _ = try self.normAsF32(self.blockTensor(bi, "ln2.weight") orelse return error.MissingTensor, ed);
+            if (self.has_bias) for (block_biases) |suffix| {
+                if (self.blockTensor(bi, suffix)) |t| _ = try self.tensorAsF32(t);
+            };
+            if (self.has_qk_norm) {
+                if (self.blockTensor(bi, "attn_q_norm.weight")) |t| _ = try self.normAsF32(t, hd);
+                if (self.blockTensor(bi, "attn_k_norm.weight")) |t| _ = try self.normAsF32(t, hd);
+            }
+            if (self.has_post_norms) {
+                if (self.blockTensor(bi, "attn_post_norm.weight")) |t| _ = try self.normAsF32(t, ed);
+                if (self.blockTensor(bi, "ffn_post_norm.weight")) |t| _ = try self.normAsF32(t, ed);
+            }
+        }
+    }
+
+    /// Require every matrix `encode` multiplies by, in a dtype `batchGemm`
+    /// can run, so a bad file fails at load instead of mid-encode.
+    fn checkGemmWeights(self: *VisionEncoder) error{ MissingTensor, UnsupportedWeightDtype }!void {
+        try requireGemmWeight(self.fmt.getTensor("v.patch_embd.weight"));
+        if (self.fmt.getTensor("v.patch_embd.weight.1")) |t| try requireGemmWeight(t);
+        for (0..self.n_blocks) |i| {
+            const bi: u32 = @intCast(i);
+            if (self.fused_qkv) {
+                try requireGemmWeight(self.blockTensor(bi, "attn_qkv.weight"));
+            } else {
+                try requireGemmWeight(self.blockTensor(bi, "attn_q.weight"));
+                try requireGemmWeight(self.blockTensor(bi, "attn_k.weight"));
+                try requireGemmWeight(self.blockTensor(bi, "attn_v.weight"));
+            }
+            try requireGemmWeight(self.blockTensor(bi, "attn_out.weight"));
+            if (self.ffn_has_gate) try requireGemmWeight(self.blockTensor(bi, "ffn_gate.weight"));
+            try requireGemmWeight(self.blockTensor(bi, "ffn_up.weight"));
+            try requireGemmWeight(self.blockTensor(bi, "ffn_down.weight"));
+        }
+        switch (self.variant) {
+            .gemma4_siglip2 => try requireGemmWeight(self.fmt.getTensor("mm.input_projection.weight")),
+            .qwen_vl => {
+                try requireGemmWeight(self.fmt.getTensor("mm.0.weight"));
+                try requireGemmWeight(self.fmt.getTensor("mm.2.weight"));
+            },
         }
     }
 
@@ -505,11 +614,11 @@ pub const VisionEncoder = struct {
     /// Input: u8 RGB pixel data [image_size * image_size * 3], row-major, channel-last (R,G,B per pixel).
     /// Output: visual token embeddings [n_patches, projection_dim] in self.output.
     /// Returns a slice of the output buffer.
-    pub fn encode(self: *VisionEncoder, pixels: []const u8) ![]const f32 {
+    pub fn encode(self: *VisionEncoder, pixels: []const u8) EncodeError![]const f32 {
         const np: usize = self.n_patches;
         const ed: usize = self.embd_dim;
         const expected_len = @as(usize, self.image_size) * self.image_size * n_channels;
-        if (pixels.len != expected_len) return error.MissingTensor;
+        if (pixels.len != expected_len) return error.InvalidImageSize;
 
         if (self.debug) std.log.info("vision debug: encode start, np={d} ed={d}", .{ np, ed });
 
@@ -587,17 +696,11 @@ pub const VisionEncoder = struct {
     /// Only called when self.debug is true.
     fn dumpBuf(self: *const VisionEncoder, filename: []const u8, data: []const f32) void {
         _ = self;
-        const fd = std.posix.openat(std.posix.AT.FDCWD, filename, .{
-            .ACCMODE = .RDWR,
-            .CREAT = true,
-        }, 0o644) catch |err| {
-            std.log.warn("vision debug: failed to create {s}: {s}", .{ filename, @errorName(err) });
+        writeDump(std.posix.AT.FDCWD, filename, data) catch |err| {
+            std.log.warn("vision debug: failed to write {s}: {s}", .{ filename, @errorName(err) });
             return;
         };
-        defer _ = std.posix.system.close(fd);
-        const bytes: []const u8 = @as([*]const u8, @ptrCast(data.ptr))[0 .. data.len * @sizeOf(f32)];
-        _ = std.posix.system.write(fd, bytes.ptr, bytes.len);
-        std.log.info("vision debug: dumped {s} ({d} floats, {d} bytes)", .{ filename, data.len, bytes.len });
+        std.log.info("vision debug: dumped {s} ({d} floats, {d} bytes)", .{ filename, data.len, data.len * @sizeOf(f32) });
     }
 
     // ── Preprocessing ─────────────────────────────────────────────
@@ -647,7 +750,7 @@ pub const VisionEncoder = struct {
 
         // Optional bias: Gemma3 and Qwen have v.patch_embd.bias [embd_dim]
         const emb_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.fmt.getTensor("v.patch_embd.bias")) |bt| self.tensorAsF32(bt) else null
+            if (self.fmt.getTensor("v.patch_embd.bias")) |bt| try self.tensorAsF32(bt) else null
         else
             null;
 
@@ -707,8 +810,8 @@ pub const VisionEncoder = struct {
         const scale_t = self.fmt.getTensor("v.std_scale") orelse return error.MissingTensor;
         const bias_t = self.fmt.getTensor("v.std_bias") orelse return error.MissingTensor;
 
-        const scale_ptr = self.tensorAsF32(scale_t);
-        const bias_ptr = self.tensorAsF32(bias_t);
+        const scale_ptr = try self.tensorAsF32(scale_t);
+        const bias_ptr = try self.tensorAsF32(bias_t);
 
         for (0..np) |p| {
             const base = p * ed;
@@ -729,7 +832,7 @@ pub const VisionEncoder = struct {
 
         const pos_t = self.fmt.getTensor("v.position_embd.weight") orelse return error.MissingTensor;
         const n_elem = pos_t.numElements();
-        const pos_data = self.normAsF32(pos_t, n_elem);
+        const pos_data = try self.normAsF32(pos_t, n_elem);
 
         // Debug: check position embedding values
         if (self.debug) {
@@ -742,7 +845,8 @@ pub const VisionEncoder = struct {
 
         if (self.pos_embd_is_2d) {
             // 2D position embedding: GGUF dims [embd_dim, max_positions, 2]
-            // GGUF memory layout is column-major (dim0=fastest varying):
+            // (TensorInfo order [2, max_positions, embd_dim], checked by
+            // validatePosTable). Memory layout, dim0 fastest varying:
             //   data[rc * max_pos * ed + pos * ed + d]
             // where rc=0 for row, rc=1 for col.
             // For each patch at grid (row, col):
@@ -763,25 +867,16 @@ pub const VisionEncoder = struct {
                 }
             }
         } else {
-            // 1D position embedding stored as a flattened table.
-            // GGUF: [embd_dim, n_pos] column-major-ish → pos[d * n_pos + p]
-            // HuggingFace: [n_pos, embd_dim] (or [1, n_pos, embd]) → pos[p * ed + d]
             const np: usize = self.n_patches;
-            const last = if (pos_t.n_dims > 0) pos_t.dims[pos_t.n_dims - 1] else 0;
-            const hf_row = last == ed;
-
-            var n_pos: usize = np;
-            if (hf_row) {
-                if (pos_t.n_dims >= 2) n_pos = @intCast(pos_t.dims[pos_t.n_dims - 2]);
-            } else if (pos_t.n_dims >= 2) {
-                n_pos = @intCast(pos_t.dims[1]);
-            }
+            const table = posTable1d(pos_t, ed, np);
+            const hf_row = table.hf_row;
+            const n_pos = table.n_pos;
 
             // Qwen3.5: nn.Embedding(num_position_embeddings, hidden) is a square
             // 2D grid. HF bilinear-resamples it onto the native patch grid with
             // align_corners=True, in spatial-merge order (already packed above).
             if (self.variant == .qwen_vl and hf_row) {
-                const side = isqrt(n_pos);
+                const side: usize = std.math.sqrt(n_pos);
                 if (side * side == n_pos and side > 0) {
                     const merge: usize = qwen_spatial_merge;
                     for (0..np) |p| {
@@ -836,9 +931,9 @@ pub const VisionEncoder = struct {
 
         // ── 1. Pre-attention LayerNorm ───────────────────────────
         const ln1_w = self.blockTensor(bi, "ln1.weight") orelse return error.MissingTensor;
-        const ln1_ptr = self.normAsF32(ln1_w, ed);
+        const ln1_ptr = try self.normAsF32(ln1_w, ed);
         const ln1_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "ln1.bias")) |bt| self.tensorAsF32(bt) else null
+            if (self.blockTensor(bi, "ln1.bias")) |bt| try self.tensorAsF32(bt) else null
         else
             null;
 
@@ -868,11 +963,11 @@ pub const VisionEncoder = struct {
         if (self.fused_qkv) {
             // Qwen: fused QKV, single batched GEMV producing [np, 3*embd_dim],
             // then scatter into separate Q/K/V buffers.
-            // ffn_up is [np * ffn_dim] which is >= [np * 3*ed] (ffn_dim > 3*embd_dim).
+            // ffn_up is [np * ffn_dim], and validateDims guarantees ffn_dim >= 3*embd_dim.
             std.debug.assert(self.ffn_dim >= 3 * self.embd_dim);
             const qkv_w = self.blockTensor(bi, "attn_qkv.weight") orelse return error.MissingTensor;
             const qkv_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_qkv.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "attn_qkv.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
 
@@ -901,15 +996,15 @@ pub const VisionEncoder = struct {
             const vw = self.blockTensor(bi, "attn_v.weight") orelse return error.MissingTensor;
 
             const q_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_q.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "attn_q.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
             const k_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_k.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "attn_k.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
             const v_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_v.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "attn_v.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
 
@@ -937,7 +1032,7 @@ pub const VisionEncoder = struct {
             const kn_t = self.blockTensor(bi, "attn_k_norm.weight");
 
             if (qn_t) |qn| {
-                const qn_ptr = self.normAsF32(qn, hd);
+                const qn_ptr = try self.normAsF32(qn, hd);
                 for (0..np) |p| {
                     for (0..nh) |h| {
                         const off = p * ed + h * hd;
@@ -946,7 +1041,7 @@ pub const VisionEncoder = struct {
                 }
             }
             if (kn_t) |kn| {
-                const kn_ptr = self.normAsF32(kn, hd);
+                const kn_ptr = try self.normAsF32(kn, hd);
                 for (0..np) |p| {
                     for (0..nh) |h| {
                         const off = p * ed + h * hd;
@@ -976,7 +1071,7 @@ pub const VisionEncoder = struct {
         // ── 5. Output projection (batched across all patches) ───
         const ow = self.blockTensor(bi, "attn_out.weight") orelse return error.MissingTensor;
         const out_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "attn_out.bias")) |bt| self.tensorAsF32(bt) else null
+            if (self.blockTensor(bi, "attn_out.bias")) |bt| try self.tensorAsF32(bt) else null
         else
             null;
 
@@ -990,7 +1085,7 @@ pub const VisionEncoder = struct {
         if (self.has_post_norms) {
             const post_attn_t = self.blockTensor(bi, "attn_post_norm.weight");
             if (post_attn_t) |pan| {
-                const pan_ptr = self.normAsF32(pan, ed);
+                const pan_ptr = try self.normAsF32(pan, ed);
                 for (0..np) |p| {
                     const base = p * ed;
                     rmsNormInPlace(self.ffn_down[base..][0..ed], pan_ptr, ed, self.norm_eps);
@@ -1003,9 +1098,9 @@ pub const VisionEncoder = struct {
 
         // ── 7. Pre-FFN LayerNorm ────────────────────────────────
         const ln2_w = self.blockTensor(bi, "ln2.weight") orelse return error.MissingTensor;
-        const ln2_ptr = self.normAsF32(ln2_w, ed);
+        const ln2_ptr = try self.normAsF32(ln2_w, ed);
         const ln2_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "ln2.bias")) |bt| self.tensorAsF32(bt) else null
+            if (self.blockTensor(bi, "ln2.bias")) |bt| try self.tensorAsF32(bt) else null
         else
             null;
 
@@ -1056,11 +1151,11 @@ pub const VisionEncoder = struct {
             const dw = self.blockTensor(bi, "ffn_down.weight") orelse return error.MissingTensor;
 
             const up_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "ffn_up.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "ffn_up.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
             const down_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "ffn_down.bias")) |bt| self.tensorAsF32(bt) else null
+                if (self.blockTensor(bi, "ffn_down.bias")) |bt| try self.tensorAsF32(bt) else null
             else
                 null;
 
@@ -1085,7 +1180,7 @@ pub const VisionEncoder = struct {
         if (self.has_post_norms) {
             const post_ffn_t = self.blockTensor(bi, "ffn_post_norm.weight");
             if (post_ffn_t) |pfn| {
-                const pfn_ptr = self.normAsF32(pfn, ed);
+                const pfn_ptr = try self.normAsF32(pfn, ed);
                 for (0..np) |p| {
                     const base = p * ed;
                     rmsNormInPlace(self.ffn_down[base..][0..ed], pfn_ptr, ed, self.norm_eps);
@@ -1245,15 +1340,15 @@ pub const VisionEncoder = struct {
             },
             .qwen_vl => {
                 // hidden is [n_patches, embd] (pixel-shuffled). Merge 2×2 → n_patches/4 tokens.
-                const merge_factor: usize = 4;
+                const merge_factor: usize = qwen_spatial_merge * qwen_spatial_merge;
                 const n_vit: usize = self.n_patches;
                 const np_merged = n_vit / merge_factor;
                 const merged_dim = ed * merge_factor;
 
                 // Qwen3.8 merger.norm: per-token norm on ViT output before 2×2 concat.
                 if (self.fmt.getTensor("mm.norm.weight")) |nw| {
-                    const nptr = self.normAsF32(nw, ed);
-                    const nbias: ?[*]const f32 = if (self.fmt.getTensor("mm.norm.bias")) |bt| self.tensorAsF32(bt) else null;
+                    const nptr = try self.normAsF32(nw, ed);
+                    const nbias: ?[*]const f32 = if (self.fmt.getTensor("mm.norm.bias")) |bt| try self.tensorAsF32(bt) else null;
                     for (0..n_vit) |p| {
                         const base = p * ed;
                         if (nbias) |bias| {
@@ -1265,9 +1360,9 @@ pub const VisionEncoder = struct {
                 }
 
                 const mm0_w = self.fmt.getTensor("mm.0.weight") orelse return error.MissingTensor;
-                const mm0_bias: ?[*]const f32 = if (self.fmt.getTensor("mm.0.bias")) |bt| self.tensorAsF32(bt) else null;
+                const mm0_bias: ?[*]const f32 = if (self.fmt.getTensor("mm.0.bias")) |bt| try self.tensorAsF32(bt) else null;
                 const mm2_w = self.fmt.getTensor("mm.2.weight") orelse return error.MissingTensor;
-                const mm2_bias: ?[*]const f32 = if (self.fmt.getTensor("mm.2.bias")) |bt| self.tensorAsF32(bt) else null;
+                const mm2_bias: ?[*]const f32 = if (self.fmt.getTensor("mm.2.bias")) |bt| try self.tensorAsF32(bt) else null;
 
                 const mid: usize = self.mlp_intermediate_dim;
 
@@ -1298,8 +1393,8 @@ pub const VisionEncoder = struct {
         const ed: usize = self.embd_dim;
 
         const ln_w = self.fmt.getTensor("v.post_ln.weight") orelse return error.MissingTensor;
-        const ln_ptr = self.normAsF32(ln_w, ed);
-        const ln_bias: ?[*]const f32 = if (self.fmt.getTensor("v.post_ln.bias")) |bt| self.tensorAsF32(bt) else null;
+        const ln_ptr = try self.normAsF32(ln_w, ed);
+        const ln_bias: ?[*]const f32 = if (self.fmt.getTensor("v.post_ln.bias")) |bt| try self.tensorAsF32(bt) else null;
 
         for (0..np) |p| {
             const base = p * ed;
@@ -1368,23 +1463,19 @@ pub const VisionEncoder = struct {
         return self.fmt.getTensor(name);
     }
 
-    /// Batched matrix multiply: Y[np, n] = X[np, k] @ W[n, k]^T.
-    /// Uses backend GEMM for GPU acceleration when the dtype is supported.
+    /// Batched matrix multiply on the backend: Y[np, n] = X[np, k] @ W[n, k]^T.
+    /// `checkGemmWeights` admitted only `gemmDtype` weights at init.
     inline fn batchGemm(self: *VisionEncoder, x: [*]const f32, t: TensorInfo, y: [*]f32, np: usize, n: usize, k: usize) void {
-        switch (t.dtype) {
-            .f32, .bf16, .f16, .q8_0, .q4_0 => {
-                self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, np, n, k);
-                self.be.sync();
-            },
-            else => batchedGemvCpu(x, t, y, np, n, k),
-        }
+        std.debug.assert(gemmDtype(t.dtype));
+        self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, np, n, k);
+        self.be.sync();
     }
 
-    /// Get norm weights as f32 pointer. Caches converted weights on first access
-    /// so subsequent images return a stable pointer with zero work.
     /// Get weights as f32 pointer. Caches conversion (and SafeTensors RMS +1 bake)
     /// so subsequent images return a stable pointer with zero work.
-    fn normAsF32(self: *VisionEncoder, t: TensorInfo, n: usize) [*]const f32 {
+    /// `warmNormCache` makes every conversion at init; after that this only
+    /// hits the cache.
+    fn normAsF32(self: *VisionEncoder, t: TensorInfo, n: usize) NormCacheError![*]const f32 {
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
             if (entry.key == key) return entry.data.ptr;
@@ -1394,8 +1485,8 @@ pub const VisionEncoder = struct {
         if (t.dtype == .f32 and !bake_one) return @ptrCast(@alignCast(t.data_ptr));
 
         if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
+            return error.NormCacheFull;
+        const buf = try self.allocator.alloc(f32, n);
         quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
         if (bake_one) {
             for (buf) |*v| v.* += 1.0;
@@ -1430,132 +1521,45 @@ pub const VisionEncoder = struct {
         return true;
     }
 
-    fn tensorAsF32(self: *VisionEncoder, t: TensorInfo) [*]const f32 {
+    /// `normAsF32` over every element of `t`.
+    fn tensorAsF32(self: *VisionEncoder, t: TensorInfo) NormCacheError![*]const f32 {
         return self.normAsF32(t, t.numElements());
     }
 };
 
 // ── Module-level helper functions ─────────────────────────────────
 
-/// CPU-side GEMV for vision encoder: y[n] = W[n,k] @ x[k].
-/// Handles F32 and BF16 weight dtypes with SIMD vectorization.
-/// Vision weights are small enough that CPU execution is acceptable
-/// (no GPU dispatch needed).
-fn gemvCpu(x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
-    const V8F = @Vector(8, f32);
-    switch (t.dtype) {
-        .f32 => {
-            const w: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |row| {
-                const row_off = row * k;
-                var j: usize = 0;
-                var acc: V8F = @splat(0.0);
-                while (j + 8 <= k) : (j += 8) {
-                    const xv: V8F = x[j..][0..8].*;
-                    const wv: V8F = w[row_off + j ..][0..8].*;
-                    acc = @mulAdd(V8F, xv, wv, acc);
-                }
-                var sum: f32 = @reduce(.Add, acc);
-                while (j < k) : (j += 1) {
-                    sum = @mulAdd(f32, x[j], w[row_off + j], sum);
-                }
-                y[row] = sum;
-            }
-        },
-        .bf16 => {
-            const w: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            const V8U16 = @Vector(8, u16);
-            const V8U32 = @Vector(8, u32);
-            for (0..n) |row| {
-                const row_off = row * k;
-                var j: usize = 0;
-                var acc: V8F = @splat(0.0);
-                while (j + 8 <= k) : (j += 8) {
-                    const xv: V8F = x[j..][0..8].*;
-                    // Vectorized BF16 -> F32: zero-extend u16 to u32, shift left 16, bitcast to f32
-                    const raw: V8U16 = w[row_off + j ..][0..8].*;
-                    const wide: V8U32 = @as(V8U32, raw) << @splat(16);
-                    const wv: V8F = @bitCast(wide);
-                    acc = @mulAdd(V8F, xv, wv, acc);
-                }
-                var sum: f32 = @reduce(.Add, acc);
-                while (j < k) : (j += 1) {
-                    sum = @mulAdd(f32, x[j], quant.bf16ToF32(w[row_off + j]), sum);
-                }
-                y[row] = sum;
-            }
-        },
-        else => {
-            // Unsupported dtype for vision encoder, zero output
-            @memset(y[0..n], 0);
-        },
+/// Write `data` as raw f32 bytes to `filename` under `dir`, replacing any
+/// earlier contents.
+fn writeDump(dir: std.posix.fd_t, filename: []const u8, data: []const f32) (std.posix.OpenError || error{WriteFailed})!void {
+    const fd = try std.posix.openat(dir, filename, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+    }, 0o644);
+    defer _ = std.posix.system.close(fd);
+    const bytes = std.mem.sliceAsBytes(data);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) return error.WriteFailed;
+        off += @intCast(n);
     }
 }
 
-/// Batched CPU-side GEMV: compute y[p*n + row] = W[row,k] @ x[p*k + ..] for all
-/// patches p in [0, np). Loads each weight row once and multiplies against all
-/// input patches, giving np× better cache reuse vs per-patch gemvCpu calls.
-///
-/// Parameters:
-///   - inputs: flattened input buffer [np * k], patch-major
-///   - t: weight tensor info [n, k]
-///   - outputs: flattened output buffer [np * n], patch-major
-///   - np: number of patches (batch size)
-///   - n: output dimension (rows in weight matrix)
-///   - k: input dimension (columns in weight matrix)
-fn batchedGemvCpu(inputs: [*]const f32, t: TensorInfo, outputs: [*]f32, np: usize, n: usize, k: usize) void {
-    const V8F = @Vector(8, f32);
-    switch (t.dtype) {
-        .f32 => {
-            const w: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |row| {
-                const w_row = w[row * k ..];
-                for (0..np) |p| {
-                    const x = inputs[p * k ..];
-                    var j: usize = 0;
-                    var acc: V8F = @splat(0.0);
-                    while (j + 8 <= k) : (j += 8) {
-                        const xv: V8F = x[j..][0..8].*;
-                        const wv: V8F = w_row[j..][0..8].*;
-                        acc = @mulAdd(V8F, xv, wv, acc);
-                    }
-                    var sum: f32 = @reduce(.Add, acc);
-                    while (j < k) : (j += 1) {
-                        sum = @mulAdd(f32, x[j], w_row[j], sum);
-                    }
-                    outputs[p * n + row] = sum;
-                }
-            }
-        },
-        .bf16 => {
-            const w: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            const V8U16 = @Vector(8, u16);
-            const V8U32 = @Vector(8, u32);
-            for (0..n) |row| {
-                const w_row = w[row * k ..];
-                for (0..np) |p| {
-                    const x = inputs[p * k ..];
-                    var j: usize = 0;
-                    var acc: V8F = @splat(0.0);
-                    while (j + 8 <= k) : (j += 8) {
-                        const xv: V8F = x[j..][0..8].*;
-                        const raw: V8U16 = w_row[j..][0..8].*;
-                        const wide: V8U32 = @as(V8U32, raw) << @splat(16);
-                        const wv: V8F = @bitCast(wide);
-                        acc = @mulAdd(V8F, xv, wv, acc);
-                    }
-                    var sum: f32 = @reduce(.Add, acc);
-                    while (j < k) : (j += 1) {
-                        sum = @mulAdd(f32, x[j], quant.bf16ToF32(w_row[j]), sum);
-                    }
-                    outputs[p * n + row] = sum;
-                }
-            }
-        },
-        else => {
-            @memset(outputs[0 .. np * n], 0);
-        },
-    }
+/// Weight dtypes `batchGemm` hands to `Backend.gemm`. The vision encoder has
+/// no other matmul path.
+fn gemmDtype(dtype: format_mod.DType) bool {
+    return switch (dtype) {
+        .f32, .bf16, .f16, .q8_0, .q4_0 => true,
+        else => false,
+    };
+}
+
+/// A matrix `encode` needs: present, in a `gemmDtype`.
+fn requireGemmWeight(t: ?TensorInfo) error{ MissingTensor, UnsupportedWeightDtype }!void {
+    const w = t orelse return error.MissingTensor;
+    if (!gemmDtype(w.dtype)) return error.UnsupportedWeightDtype;
 }
 
 /// CPU-side RMS normalization with learned weights (no bias).
@@ -1741,11 +1745,35 @@ fn patchFlatIndex(c: usize, t: usize, dy: usize, dx: usize, ps: usize, temporal:
     return c * (temporal * ps * ps) + t * (ps * ps) + dy * ps + dx;
 }
 
-fn isqrt(n: usize) usize {
-    if (n == 0) return 0;
-    var s: usize = 0;
-    while ((s + 1) * (s + 1) <= n) : (s += 1) {}
-    return s;
+/// Layout of a 1D (Gemma3/Qwen) position table.
+/// GGUF: [embd_dim, n_pos] column-major-ish → pos[d * n_pos + p]
+/// HuggingFace: [n_pos, embd_dim] (or [1, n_pos, embd]) → pos[p * ed + d]
+/// A table with no row dimension is read as `np` rows.
+fn posTable1d(pos_t: TensorInfo, ed: usize, np: usize) struct { n_pos: usize, hf_row: bool } {
+    const last = if (pos_t.n_dims > 0) pos_t.dims[pos_t.n_dims - 1] else 0;
+    const hf_row = last == ed;
+    var n_pos: usize = np;
+    if (hf_row) {
+        if (pos_t.n_dims >= 2) n_pos = @intCast(pos_t.dims[pos_t.n_dims - 2]);
+    } else if (pos_t.n_dims >= 2) {
+        n_pos = @intCast(pos_t.dims[1]);
+    }
+    return .{ .n_pos = n_pos, .hf_row = hf_row };
+}
+
+/// Reject a position table that `addPositionEmbedding` would read past.
+/// 2D (Gemma 4): TensorInfo dims [2, max_pos, ed] with `max_pos >= pps`.
+/// 1D: at least one row and `n_pos * ed` elements, where `np` is the
+/// largest patch count the encoder runs.
+fn validatePosTable(pos_t: TensorInfo, ed: usize, pps: usize, np: usize, is_2d: bool) error{InvalidMetadata}!void {
+    if (is_2d) {
+        if (pos_t.n_dims != 3 or pos_t.dims[0] < 2 or pos_t.dims[1] < pps or pos_t.dims[2] != ed)
+            return error.InvalidMetadata;
+        return;
+    }
+    const n_pos = posTable1d(pos_t, ed, np).n_pos;
+    const need = std.math.mul(usize, n_pos, ed) catch return error.InvalidMetadata;
+    if (n_pos == 0 or pos_t.numElements() < need) return error.InvalidMetadata;
 }
 
 /// Map a merge-block-major token index to the original (row, col) on a
@@ -1790,11 +1818,6 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
     const inv_rd: f32 = 1.0 / @as(f32, @floatFromInt(rope_dim));
     const neg_log_theta: f32 = -@log(theta);
     const ed = nh * hd;
-
-    // Precompute cos/sin tables for all needed positions (0..pps-1)
-    // Each position needs half_half frequency pairs
-    if (half_half > max_rope_half) @panic("vision: rope half-dim exceeds max_rope_half");
-    if (pps > 256) @panic("vision: patches_per_side exceeds 256");
 
     for (0..np) |p| {
         const py = p / pps;
@@ -1847,7 +1870,7 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
 /// `(i+n_freq, i+n_freq+half)`, with `half = head_dim/2` and `n_freq = half/2`.
 /// Token index `p` is merge-block-major; spatial (h, w) come from `qwenMergeCoords`.
 fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, merge: usize, theta: f32) void {
-    if (hd < 4 or hd % 4 != 0) @panic("vision: Qwen ViT head_dim must be divisible by 4");
+    std.debug.assert(hd >= 4 and hd % 4 == 0); // validateDims
     const half = hd / 2;
     const n_freq = half / 2;
     const rot_dim = half;
@@ -1893,9 +1916,12 @@ fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, 
 
 test "validateDims rejects degenerate header dimensions" {
     const good: VisionEncoder.Dims = .{
+        .variant = .gemma4_siglip2,
         .patch_size = default_patch_size,
         .image_size = default_image_size,
         .embd_dim = default_embd_dim,
+        .ffn_dim = default_ffn_dim,
+        .n_blocks = default_n_blocks,
         .n_heads = default_n_heads,
         .projection_dim = default_projection_dim,
     };
@@ -1927,6 +1953,12 @@ test "validateDims rejects degenerate header dimensions" {
 
     d = good;
     d.projection_dim = 0;
+    try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
+
+    d = good;
+    d.n_blocks = 0;
+    try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
+    d.n_blocks = max_blocks + 1;
     try std.testing.expectError(error.InvalidMetadata, VisionEncoder.validateDims(d));
 }
 
@@ -2075,28 +2107,6 @@ test "rmsNormInPlace basic" {
     }
 }
 
-test "gemvCpu f32" {
-    // Test 2x3 matrix-vector multiply
-    // W = [[1,2,3],[4,5,6]], x = [1,1,1]
-    // y = [6, 15]
-    const TI = format_mod.TensorInfo;
-    const w_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const x_data = [_]f32{ 1, 1, 1 };
-    var y_data: [2]f32 = undefined;
-
-    const t = TI{
-        .name = "test",
-        .n_dims = 2,
-        .dims = .{ 2, 3, 0, 0 },
-        .dtype = .f32,
-        .data_ptr = @ptrCast(&w_data),
-    };
-
-    gemvCpu(&x_data, t, &y_data, 2, 3);
-    try std.testing.expectEqual(@as(f32, 6.0), y_data[0]);
-    try std.testing.expectEqual(@as(f32, 15.0), y_data[1]);
-}
-
 test "pixel normalization" {
     // Verify pixel_scale maps 255 -> ~1.0
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), 255.0 * pixel_scale, 1e-6);
@@ -2175,12 +2185,6 @@ test "patchFlatIndex PyTorch CTHW vs MLX THWC" {
     try std.testing.expectEqual(@as(usize, 3), mlx);
 }
 
-test "isqrt of Qwen pos table" {
-    try std.testing.expectEqual(@as(usize, 48), isqrt(2304));
-    try std.testing.expectEqual(@as(usize, 0), isqrt(0));
-    try std.testing.expectEqual(@as(usize, 2), isqrt(4));
-}
-
 test "fuzz: all vision functions" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
@@ -2192,6 +2196,282 @@ test "fuzz: all vision functions" {
             }
         }
     }.f, .{});
+}
+
+// ── Synthetic Qwen ViT tests ──────────────────────────────────────
+
+/// Tiny Qwen VL ViT under GGUF tensor names, run on the CPU backend: an 8×8
+/// image in 2×2 patches (a 4×4 grid), one block, f32 matrices, and f16 norms,
+/// biases, and position table so init has conversions to cache. Tests edit
+/// `meta` or `tensors` before calling `encoder`. Pinned: initialize in place.
+const TestQwenVit = struct {
+    const ps: u32 = 2;
+    const image: u32 = 8;
+    const embd: u32 = 8;
+    const heads: u32 = 2;
+    const ffn: u32 = 3 * embd;
+    const proj: u32 = 8;
+    const mlp_mid: usize = 8;
+    const patch_in: usize = ps * ps * n_channels;
+    const grid: usize = image / ps;
+    const merged: usize = embd * qwen_spatial_merge * qwen_spatial_merge;
+    const weight_seed: u64 = 0x5651;
+    /// Half-width of the uniform weight range.
+    const weight_scale: f32 = 0.25;
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, half: bool = false, norm: bool = false };
+    const specs = [_]Spec{
+        .{ .name = "v.patch_embd.weight", .rows = embd, .cols = patch_in },
+        .{ .name = "v.blk.0.attn_qkv.weight", .rows = 3 * embd, .cols = embd },
+        .{ .name = "v.blk.0.attn_out.weight", .rows = embd, .cols = embd },
+        .{ .name = "v.blk.0.ffn_up.weight", .rows = ffn, .cols = embd },
+        .{ .name = "v.blk.0.ffn_down.weight", .rows = embd, .cols = ffn },
+        .{ .name = "mm.0.weight", .rows = mlp_mid, .cols = merged },
+        .{ .name = "mm.2.weight", .rows = proj, .cols = mlp_mid },
+        .{ .name = "v.patch_embd.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.position_embd.weight", .rows = grid * grid, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ln1.weight", .rows = 1, .cols = embd, .half = true, .norm = true },
+        .{ .name = "v.blk.0.ln1.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ln2.weight", .rows = 1, .cols = embd, .half = true, .norm = true },
+        .{ .name = "v.blk.0.ln2.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.attn_qkv.bias", .rows = 1, .cols = 3 * embd, .half = true },
+        .{ .name = "v.blk.0.attn_out.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "v.blk.0.ffn_up.bias", .rows = 1, .cols = ffn, .half = true },
+        .{ .name = "v.blk.0.ffn_down.bias", .rows = 1, .cols = embd, .half = true },
+        .{ .name = "mm.0.bias", .rows = 1, .cols = mlp_mid, .half = true },
+        .{ .name = "mm.2.bias", .rows = 1, .cols = proj, .half = true },
+    };
+    const f32_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |s| n += if (s.half) 0 else s.rows * s.cols;
+        break :blk n;
+    };
+    const f16_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |s| n += if (s.half) s.rows * s.cols else 0;
+        break :blk n;
+    };
+
+    f32s: [f32_count]f32,
+    f16s: [f16_count]u16,
+    tensors: [specs.len]MockFormatT.NamedTensor,
+    meta: [8]MockFormatT.MetaU32,
+    mock: MockFormatT,
+    cpu_be: backend_mod.CpuBackend,
+
+    const MockFormatT = model_mod.MockFormat;
+
+    fn init(self: *TestQwenVit) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off32: usize = 0;
+        var off16: usize = 0;
+        for (specs, 0..) |s, i| {
+            const n = s.rows * s.cols;
+            const ptr: [*]const u8 = if (s.half) blk: {
+                for (self.f16s[off16..][0..n]) |*h| {
+                    const v: f32 = if (s.norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+                    h.* = @bitCast(@as(f16, @floatCast(v)));
+                }
+                defer off16 += n;
+                break :blk @ptrCast(&self.f16s[off16]);
+            } else blk: {
+                for (self.f32s[off32..][0..n]) |*w| w.* = (rand.float(f32) * 2 - 1) * weight_scale;
+                defer off32 += n;
+                break :blk @ptrCast(&self.f32s[off32]);
+            };
+            self.tensors[i] = .{ .name = s.name, .info = .{
+                .name = s.name,
+                .n_dims = if (s.rows == 1) 1 else 2,
+                .dims = if (s.rows == 1) .{ s.cols, 0, 0, 0 } else .{ s.rows, s.cols, 0, 0 },
+                .dtype = if (s.half) .f16 else .f32,
+                .data_ptr = ptr,
+            } };
+        }
+        self.meta = .{
+            .{ .key = "clip.vision.patch_size", .value = ps },
+            .{ .key = "clip.vision.image_size", .value = image },
+            .{ .key = "clip.vision.embedding_length", .value = embd },
+            .{ .key = "clip.vision.feed_forward_length", .value = ffn },
+            .{ .key = "clip.vision.block_count", .value = 1 },
+            .{ .key = "clip.vision.attention.head_count", .value = heads },
+            .{ .key = "clip.vision.projection_dim", .value = proj },
+            .{ .key = "clip.vision.temporal_patch_size", .value = 1 },
+        };
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = &self.meta };
+        self.cpu_be = .{};
+    }
+
+    fn setMeta(self: *TestQwenVit, key: []const u8, value: u32) void {
+        for (&self.meta) |*m| {
+            if (std.mem.eql(u8, m.key, key)) {
+                m.value = value;
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn tensor(self: *TestQwenVit, name: []const u8) *TensorInfo {
+        for (&self.tensors) |*t| {
+            if (std.mem.eql(u8, t.name, name)) return &t.info;
+        }
+        unreachable;
+    }
+
+    /// Hide a tensor from lookups by renaming its table entry.
+    fn drop(self: *TestQwenVit, name: []const u8) void {
+        for (&self.tensors) |*t| {
+            if (std.mem.eql(u8, t.name, name)) {
+                t.name = "dropped";
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn encoder(self: *TestQwenVit) !VisionEncoder {
+        return VisionEncoder.init(std.testing.allocator, self.mock.format(), .{ .cpu = &self.cpu_be }, null);
+    }
+};
+
+fn newTestQwenVit() !*TestQwenVit {
+    const tv = try std.testing.allocator.create(TestQwenVit);
+    tv.init();
+    return tv;
+}
+
+/// Init must fail with `expected`; a returned encoder is freed so the
+/// failure reads as the wrong result, not as a leak.
+fn expectInitError(expected: anyerror, tv: *TestQwenVit) !void {
+    if (tv.encoder()) |enc| {
+        var e = enc;
+        e.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(expected, err);
+}
+
+test "vision init rejects a fused QKV wider than the FFN buffer" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.setMeta("clip.vision.feed_forward_length", 3 * TestQwenVit.embd - 1);
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision encode runs a synthetic Qwen ViT" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    var enc = try tv.encoder();
+    defer enc.deinit();
+
+    // patch_spatial (12) exceeds embd (8): the channel-first image is larger
+    // than np * embd_dim.
+    var pixels: [TestQwenVit.image * TestQwenVit.image * n_channels]u8 = undefined;
+    for (&pixels, 0..) |*p, i| p.* = @intCast(i * 37 % 256);
+
+    const cached = enc.norm_cache_len;
+    const out = try enc.encode(&pixels);
+    // Every f16 norm, bias and position table was converted at init.
+    try std.testing.expectEqual(cached, enc.norm_cache_len);
+    const n_tokens = TestQwenVit.grid * TestQwenVit.grid / (qwen_spatial_merge * qwen_spatial_merge);
+    try std.testing.expectEqual(n_tokens * TestQwenVit.proj, out.len);
+    var any_nonzero = false;
+    for (out) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        if (v != 0) any_nonzero = true;
+    }
+    try std.testing.expect(any_nonzero);
+}
+
+test "vision encode rejects a pixel buffer of the wrong size" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    var enc = try tv.encoder();
+    defer enc.deinit();
+    var pixels: [3]u8 = .{ 0, 0, 0 };
+    try std.testing.expectError(error.InvalidImageSize, enc.encode(&pixels));
+}
+
+fn initDeinitVision(allocator: Allocator, tv: *TestQwenVit) !void {
+    var enc = try VisionEncoder.init(allocator, tv.mock.format(), .{ .cpu = &tv.cpu_be }, null);
+    enc.deinit();
+}
+
+test "vision init frees everything when an allocation fails" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitVision, .{tv});
+}
+
+test "vision init rejects a temporal patch size the patch weight does not hold" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // Metadata T=2 over a Conv2d weight: patchEmbed would unfold 2x the
+    // values the weight rows (and norm_buf) hold.
+    tv.setMeta("clip.vision.temporal_patch_size", 2);
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision init rejects a position table smaller than the patch grid" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // One row of embd values: encode would read grid*grid rows from it.
+    const pos = tv.tensor("v.position_embd.weight");
+    pos.n_dims = 1;
+    pos.dims = .{ TestQwenVit.embd, 0, 0, 0 };
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision validatePosTable checks the Gemma 4 2D table shape" {
+    const ed: usize = 8;
+    const pps: usize = 4;
+    const data = [_]u8{0};
+    var t: TensorInfo = .{ .name = "v.position_embd.weight", .n_dims = 3, .dims = .{ 2, pps, ed, 0 }, .dtype = .f32, .data_ptr = &data };
+    try validatePosTable(t, ed, pps, pps * pps, true);
+
+    t.dims = .{ 2, pps - 1, ed, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.dims = .{ 1, pps, ed, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.dims = .{ 2, pps, ed - 1, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.n_dims = 2;
+    t.dims = .{ pps, ed, 0, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+}
+
+test "vision init rejects a weight dtype the GEMM path cannot run" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.tensor("v.blk.0.ffn_up.weight").dtype = .q4_k;
+    try expectInitError(error.UnsupportedWeightDtype, tv);
+}
+
+test "vision init rejects a missing projector weight" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.drop("mm.2.weight");
+    try expectInitError(error.MissingTensor, tv);
+}
+
+test "vision init rejects a Qwen head_dim not divisible by 4" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // embd 8 over 4 heads is head_dim 2.
+    tv.setMeta("clip.vision.attention.head_count", 4);
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision writeDump replaces a longer earlier dump" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long = [_]f32{ 1, 2, 3, 4 };
+    const short = [_]f32{5};
+    try writeDump(tmp.dir.handle, "dump.bin", &long);
+    try writeDump(tmp.dir.handle, "dump.bin", &short);
+    var buf: [64]u8 = undefined;
+    const got = try tmp.dir.readFile(std.testing.io, "dump.bin", &buf);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&short), got);
 }
 
 test "attention_chunk_size guard" {

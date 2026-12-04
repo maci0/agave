@@ -16,10 +16,12 @@ const mlx_ops = @import("../ops/mlx.zig");
 const perf = @import("../perf.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kvcache = @import("../kvcache/manager.zig");
+const paged_prefill = @import("../ops/paged_prefill.zig");
 const block_alloc_mod = @import("../kvcache/block_allocator.zig");
 const BlockAllocator = block_alloc_mod.BlockAllocator;
 const TieredBlockAllocator = block_alloc_mod.TieredBlockAllocator;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const TieredRestoreError = @import("../kvcache/tiered.zig").RestoreError;
 const TransportMod = @import("../parallel/transport.zig");
 const Backend = backend_mod.Backend;
 const Format = format_mod.Format;
@@ -34,6 +36,9 @@ const max_ssm_v_heads: usize = 128;
 
 /// Maximum top-k experts for stack-allocated selection arrays (MoE variant).
 const max_active_experts: usize = 16;
+/// MLX expert companions are checked at load (`validateLayerTensors`), so
+/// reaching this means a weight the check does not cover.
+const mlx_companion_panic = "qwen35: MLX expert weight has no .scales/.biases companion";
 
 /// Default top-k experts for Qwen3.5 MoE (35B-A3B variant).
 const default_moe_experts_active: u32 = 8;
@@ -168,14 +173,10 @@ pub const Qwen35Model = struct {
     block_allocator: BlockAllocator = undefined,
     tiered_cache: ?*TieredKvCache = null,
     tiered_block_allocator: ?TieredBlockAllocator = null,
-    kv_type_k: kv_quant.KvQuantType = .f32,
-    kv_type_v: kv_quant.KvQuantType = .f32,
-    /// Number of boundary layers (first/last N) that use f16 V to protect attention quality.
-    kv_boundary_v: u32 = 0,
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     perf: perf.PerfCounters = .{},
 
     // ── Visual token embeddings (multimodal) ───────────────────
@@ -259,6 +260,7 @@ pub const Qwen35Model = struct {
     /// Initialize a Qwen3.5 model from format metadata and weights.
     /// When `tiered_cache` is provided, uses tiered block allocation instead of PagedKvCache.
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) !Qwen35Model {
+        model_mod.warnKvTypesIgnored("qwen35", kv_type_k, kv_type_v);
         var self = Qwen35Model{
             .fmt = f,
             .be = be,
@@ -266,8 +268,6 @@ pub const Qwen35Model = struct {
             .is_safetensors = f.is_safetensors,
             .rms_plus_one_baked = f.is_safetensors and f.qwen35MlxNormsShifted(),
         };
-        self.kv_type_k = kv_type_k;
-        self.kv_type_v = kv_type_v;
         const arch = f.getMetaStr("general.architecture") orelse "qwen35";
         if (f.getArchU32(arch, "block_count")) |v| self.n_layers = v;
         if (f.getArchU32(arch, "embedding_length")) |v| self.n_embd = v;
@@ -380,14 +380,7 @@ pub const Qwen35Model = struct {
         if (f.layerTensor(check_layer, "attn_q.weight")) |qw| {
             const q_out_dim: usize = if (qw.n_dims >= 1) @intCast(qw.dims[0]) else 0;
             const expected_gate = @as(usize, self.n_head) * @as(usize, self.head_dim) * 2;
-            const expected_no_gate = @as(usize, self.n_head) * @as(usize, self.head_dim);
-            if (self.has_full_attn_output_gate and q_out_dim == expected_no_gate) {
-                // attn_output_gate model where gate is NOT embedded in Q proj.
-                // Q heads use head_dim directly; output gate applied separately.
-                self.has_gate = false;
-            } else {
-                self.has_gate = (q_out_dim == expected_gate);
-            }
+            self.has_gate = (q_out_dim == expected_gate);
         }
 
         // Detect Q/K per-head norms (present in Qwen3/3.5, absent in Qwen2).
@@ -593,7 +586,7 @@ pub const Qwen35Model = struct {
             self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
             self.seq_table = try self.block_allocator.allocateSeqTable(nl);
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try self.block_allocator.appendBlock(&self.seq_table);
+            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
         }
         // The errdefers inside the branches above end with their blocks.
         errdefer if (self.tiered_block_allocator) |*ta| {
@@ -696,11 +689,36 @@ pub const Qwen35Model = struct {
             // HF Qwen3_5RMSNormGated: rms(x) * w * silu(z). Weight is ones-init, not (1+w).
             quant.dequantToF32(self.dn_ssm_norm_w[i], ssm_norm_t.data_ptr, ssm_norm_t.dtype, head_v_dim);
         }
+        try self.validateLayerTensors();
 
         // Pre-populate norm cache so no allocations happen during inference.
         self.warmNormCache();
 
         return self;
+    }
+
+    /// Reject at load the tensors `fullAttnLayer` and `doGemvExpert` would
+    /// otherwise find missing mid-forward: every full-attention layer's norm,
+    /// Q/K/V/output projections and (when present on the model) Q/K norms,
+    /// and the MLX companions of packed expert weights.
+    fn validateLayerTensors(self: *const Qwen35Model) error{MissingTensor}!void {
+        const attn_names = [_][]const u8{ "attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" };
+        const qk_norm_names = [_][]const u8{ "attn_q_norm.weight", "attn_k_norm.weight" };
+        const expert_names = [_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+        for (0..self.n_layers) |i| {
+            const li: u32 = @intCast(i);
+            if (!self.layer_is_deltanet[i]) {
+                for (attn_names) |s| if (self.fmt.layerTensor(li, s) == null) return error.MissingTensor;
+                if (self.has_qk_norm) {
+                    for (qk_norm_names) |s| if (self.fmt.layerTensor(li, s) == null) return error.MissingTensor;
+                }
+            }
+            if (self.is_moe) {
+                for (expert_names) |s| {
+                    if (self.fmt.layerTensor(li, s)) |t| try model_mod.requireMlxCompanions(self.fmt, t);
+                }
+            }
+        }
     }
 
     fn ssmConvChannels(self: *const Qwen35Model) usize {
@@ -842,7 +860,7 @@ pub const Qwen35Model = struct {
             const st = self.fmt.getTensor("token_embd.scales") orelse return error.MissingTensor;
             const bt = self.fmt.getTensor("token_embd.biases") orelse return error.MissingTensor;
             const bits: u32 = if (st.dtype == .unknown) default_mlx_bits else (self.fmt.getMetaU32("bits") orelse default_mlx_bits);
-            mlx_ops.mlxEmbLookup(self.hidden.ptr, @ptrCast(@alignCast(t.data_ptr)), @ptrCast(@alignCast(st.data_ptr)), @ptrCast(@alignCast(bt.data_ptr)), tok, self.n_embd, bits);
+            mlx_ops.mlxEmbLookupGrouped(self.hidden.ptr, @ptrCast(@alignCast(t.data_ptr)), @ptrCast(@alignCast(st.data_ptr)), @ptrCast(@alignCast(bt.data_ptr)), tok, self.n_embd, bits, model_mod.inferMlxGroupSize(st, self.n_embd));
         } else {
             self.be.embLookup(.{ .data = t.data_ptr, .dtype = t.dtype }, tok, self.hidden.ptr, self.n_embd);
         }
@@ -850,15 +868,6 @@ pub const Qwen35Model = struct {
     fn isFullAttn(self: *const Qwen35Model, layer: u32) bool {
         if (self.full_attn_interval == 0) return true;
         return ((layer + 1) % self.full_attn_interval) == 0;
-    }
-
-    /// First/last `kv_boundary_v` layers use f16 to protect attention quality;
-    /// middle layers use the configured kv_type_v (which may be turbo4/turbo3/etc).
-    inline fn layerVType(self: *const Qwen35Model, li: u32) kv_quant.KvQuantType {
-        if (self.kv_boundary_v == 0) return self.kv_type_v;
-        const b = self.kv_boundary_v;
-        if (li < b or li >= self.n_layers - b) return .f16;
-        return self.kv_type_v;
     }
 
     /// Flush GPU work for accurate profiling timestamps.
@@ -889,21 +898,15 @@ pub const Qwen35Model = struct {
 
     const PagedKvView = kvcache.PagedKvView;
 
-    fn getPagedKvView(self: *Qwen35Model, layer: usize) PagedKvView {
-        return PagedKvView.initView(
-            self.seq_table.block_table[layer],
-            self.paged_cache.blocks,
-            self.paged_cache.block_size,
-            self.paged_cache.kv_dim,
-            self.kv_seq_len,
-        );
-    }
-
-    /// True when `layer`'s KV spans more than one paged block. Always false
-    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
-    /// it at one block) and leaves `paged_cache` undefined.
-    fn isMultiBlock(self: *Qwen35Model, layer: usize) bool {
-        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
+    /// Paged view of `layer`'s KV over `seq_len` positions, from the paged or
+    /// the tiered cache. Errors: a tiered block could not be restored from SSD.
+    fn getPagedKvView(self: *Qwen35Model, layer: usize, seq_len: usize) TieredRestoreError!PagedKvView {
+        const table = self.seq_table.block_table[layer];
+        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
+            .{ try tc.residentBlocks(table), tc.kv_dim }
+        else
+            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
+        return PagedKvView.initView(table, blocks, @intCast(model_mod.kvBlockSize(self)), kv_dim, seq_len);
     }
 
     // ---- MLX-aware GEMV dispatch ----
@@ -1018,11 +1021,11 @@ pub const Qwen35Model = struct {
             self.be.gemv(x, .{ .data = data, .dtype = exp_t.dtype }, y, n, k);
             return;
         }
-        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse return;
+        const wi = std.mem.findLast(u8, exp_t.name, ".weight") orelse @panic(mlx_companion_panic);
         var sbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
         const prefix = exp_t.name[0..wi];
-        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch return;
-        const st = self.fmt.getTensor(s_name) orelse return;
+        const s_name = std.mem.print(&sbuf, "{s}.scales", .{prefix}) catch @panic(mlx_companion_panic);
+        const st = self.fmt.getTensor(s_name) orelse @panic(mlx_companion_panic);
         if (st.dtype == .unknown) {
             // MXFP4: dims [n_experts, rows, groups_per_row], U8, per-expert = dims[1]*dims[2]
             const s_stride = if (st.n_dims >= 3) @as(usize, @intCast(st.dims[1])) * @as(usize, @intCast(st.dims[2])) else st.numElements();
@@ -1031,8 +1034,8 @@ pub const Qwen35Model = struct {
         } else {
             // MLX affine: dims [n_experts, rows, groups_per_row], BF16, per-expert = dims[1]*dims[2]*2
             var bbuf: [model_mod.tensor_name_buf_size]u8 = undefined;
-            const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch return;
-            const bt = self.fmt.getTensor(b_name) orelse return;
+            const b_name = std.mem.print(&bbuf, "{s}.biases", .{prefix}) catch @panic(mlx_companion_panic);
+            const bt = self.fmt.getTensor(b_name) orelse @panic(mlx_companion_panic);
             const s_stride = if (st.n_dims >= 3) @as(usize, @intCast(st.dims[1])) * @as(usize, @intCast(st.dims[2])) * 2 else st.numElements() * 2;
             // Infer bits from weight tensor: bits = words_per_row * 32 / k.
             // This handles mixed-quant models (2-bit, 4-bit, 8-bit) correctly.
@@ -1042,14 +1045,6 @@ pub const Qwen35Model = struct {
                 8;
             self.be.gemvMlxQ(x, data, st.data_ptr + ei * s_stride, bt.data_ptr + ei * s_stride, y, n, k, bits, model_mod.inferMlxGroupSize(st, k));
         }
-    }
-
-    /// HuggingFace `output_gate_type` (`swish`/`silu` vs `sigmoid`).
-    /// Full-attention Q-gate is always sigmoid (`attn_out * sigmoid(gate)` in
-    /// modeling_qwen3_5.py). `output_gate_type: "swish"` selects SiLU on the
-    /// DeltaNet RMSNormGated z-path, which this model already applies.
-    fn attnGateIsSilu(gt: []const u8) bool {
-        return std.mem.eql(u8, gt, "swish") or std.mem.eql(u8, gt, "silu");
     }
 
     /// attn *= sigmoid(gate). Matches HuggingFace Qwen3_5Attention.
@@ -1071,7 +1066,7 @@ pub const Qwen35Model = struct {
         const qd: usize = nh * hd;
 
         var t = self.perf.start();
-        const nw = self.fmt.layerTensor(li, "attn_norm.weight") orelse return;
+        const nw = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
         if (fuse_ffn_residual) {
             // Fused: hidden += hidden2 (prior FFN residual) + normalize
             self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
@@ -1083,9 +1078,9 @@ pub const Qwen35Model = struct {
 
         // Q/K/V projections, Q output size depends on gate presence
         t = self.perf.start();
-        const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return;
-        const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return;
-        const vw = self.fmt.layerTensor(li, "attn_v.weight") orelse return;
+        const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
+        const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
+        const vw = self.fmt.layerTensor(li, "attn_v.weight") orelse return error.MissingTensor;
 
         const q_out: usize = if (self.has_gate) qd * 2 else qd;
         const qw_s = self.shardColumnWeight(qw, if (self.has_gate) self.n_head * hd * 2 else self.n_head * hd, e);
@@ -1128,9 +1123,9 @@ pub const Qwen35Model = struct {
         // Q and K norms write to independent buffers, batch without barriers.
         if (self.has_qk_norm) {
             t = self.perf.start();
-            const qnw = self.fmt.layerTensor(li, "attn_q_norm.weight") orelse return;
+            const qnw = self.fmt.layerTensor(li, "attn_q_norm.weight") orelse return error.MissingTensor;
             const qnd = self.normAsF32(qnw, hd);
-            const knw = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return;
+            const knw = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
             const knd = self.normAsF32(knw, hd);
             self.be.beginBatch();
             self.be.rmsNormMulti(q_ptr, qnd, nh, hd, self.rms_eps);
@@ -1152,10 +1147,10 @@ pub const Qwen35Model = struct {
         // SDPA
         t = self.perf.start();
         const kv_view = self.getLayerKvView(li);
-        if (self.isMultiBlock(li)) {
+        if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 q_ptr,
-                self.getPagedKvView(li),
+                try self.getPagedKvView(li, self.kv_seq_len),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -1167,7 +1162,7 @@ pub const Qwen35Model = struct {
                 .f32,
             );
         } else {
-            attn_ops.scaledDotProductAttention(
+            attn_ops.scaledDotProductAttentionWindowed(
                 q_ptr,
                 kv_view.keys,
                 kv_view.values,
@@ -1182,7 +1177,6 @@ pub const Qwen35Model = struct {
                 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
                 self.be,
                 null,
-                0,
                 .f32, // PagedKvCache uses f32 blocks
                 .f32,
             );
@@ -1215,7 +1209,7 @@ pub const Qwen35Model = struct {
 
         // Output projection (row-split for TP: each rank uses local_qd input columns)
         t = self.perf.start();
-        const ow_raw = self.fmt.layerTensor(li, "attn_output.weight") orelse return;
+        const ow_raw = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
         if (self.tp_degree > 1 and self.tp_row_shard_buf.len > 0) {
             const ow_s = self.shardRowWeight(ow_raw, e, self.n_head * hd, self.tp_row_shard_buf);
             self.doGemv(self.attn_out.ptr, ow_s, self.hidden2.ptr, e, qd);
@@ -1483,10 +1477,7 @@ pub const Qwen35Model = struct {
 
         // 2. Softmax over all router logits, then top-K selection.
         {
-            var max_logit: f32 = self.router_logits[0];
-            for (1..n_exp) |i| if (self.router_logits[i] > max_logit) {
-                max_logit = self.router_logits[i];
-            };
+            const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
             var sum_e: f32 = 0.0;
             for (0..n_exp) |i| {
                 self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
@@ -1727,7 +1718,7 @@ pub const Qwen35Model = struct {
         self.be.rope(self.k_buf.ptr, self.mtp_kv_seq_len, nkv, hd, self.rope_dim, self.rope_theta);
 
         // SDPA with MTP flat KV cache
-        attn_ops.scaledDotProductAttention(
+        attn_ops.scaledDotProductAttentionWindowed(
             q_ptr,
             self.mtp_kv_keys,
             self.mtp_kv_values,
@@ -1742,7 +1733,6 @@ pub const Qwen35Model = struct {
             1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
             self.be,
             null,
-            0,
             .f32,
             .f32,
         );
@@ -1802,7 +1792,6 @@ pub const Qwen35Model = struct {
     /// Run one token through the model, returning the argmax next token ID.
     pub fn forward(self: *Qwen35Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
-        try model_mod.checkTieredKvSpan(self);
 
         try model_mod.ensureKvBlock(self);
 
@@ -2027,7 +2016,7 @@ pub const Qwen35Model = struct {
         // PP: last rank sends result token back to rank 0
         if (self.pp_degree > 1 and self.pp_rank == self.pp_degree - 1) {
             if (self.pp_transport) |transport| {
-                var tok_f32 = [1]f32{@floatFromInt(result)};
+                const tok_f32 = [1]f32{@floatFromInt(result)};
                 try transport.sendBuf(&tok_f32, 1);
             }
         }
@@ -2041,48 +2030,37 @@ pub const Qwen35Model = struct {
     /// - Models with DeltaNet SSM layers (sequential recurrence)
     /// - Tensor parallelism active (TP > 1)
     /// - Single token or chunk_size ≤ 1
-    /// Tokens are appended after the current `kv_seq_len`. Only positions
-    /// inside the first KV block are batched; the rest run through `forward`.
+    /// Tokens are appended after the current `kv_seq_len`.
     pub fn prefill(self: *Qwen35Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return error.MissingTensor;
         if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
         // Check if batched prefill is possible: buffers must be allocated
         // (not MoE, not MLX), no DeltaNet layers, no TP.
-        const has_deltanet = for (self.layer_is_deltanet[0..self.n_layers]) |d| {
-            if (d) break true;
-        } else false;
+        const has_deltanet = std.mem.findScalar(bool, self.layer_is_deltanet[0..self.n_layers], true) != null;
         // chunk_size is set after init (ModelStorage.setChunkSize); the pf_*
         // buffers hold pf_positions.len tokens.
         const cs: usize = if (self.pf_hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture_layer_ids.len == 0)
             @min(self.chunk_size, self.pf_positions.len)
         else
             1;
-        // sdpaPrefill reads and writes KV through the contiguous first block
-        // (getLayerKvView), so only positions inside it are batched.
-        const n_batched = @min(token_ids.len, model_mod.kvBlockSize(self) -| self.kv_seq_len);
-        if (cs <= 1 or n_batched <= 1) {
+        if (cs <= 1 or token_ids.len == 1) {
             var last: u32 = 0;
             for (token_ids) |tid| last = try self.forward(tid);
             return last;
         }
 
         var offset: usize = 0;
-        while (offset < n_batched) {
-            const chunk_len = @min(cs, n_batched - offset);
+        while (offset < token_ids.len) {
+            const chunk_len = @min(cs, token_ids.len - offset);
             try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
             offset += chunk_len;
-        }
-        if (n_batched < token_ids.len) {
-            var last: u32 = 0;
-            for (token_ids[n_batched..]) |tid| last = try self.forward(tid);
-            return last;
         }
 
         // Final: rmsNorm + logits on the LAST token only.
         // In batched mode, residuals are never deferred, pf_hidden has the
         // complete residual stream, so plain rmsNorm suffices (no addRmsNorm).
-        const last_in_chunk = (n_batched - 1) % cs;
+        const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
@@ -2104,11 +2082,7 @@ pub const Qwen35Model = struct {
         const n_tok = token_ids.len;
         const e: usize = self.n_embd;
 
-        // Ensure KV blocks allocated for all new positions
-        for (0..n_tok) |t| {
-            self.kv_seq_len = base_pos + t;
-            try model_mod.ensureKvBlock(self);
-        }
+        try model_mod.ensureKvBlocksFor(self, base_pos + n_tok);
 
         // Embedding lookup for all tokens (handles visual token injection)
         for (token_ids, 0..) |tid, t| {
@@ -2161,7 +2135,7 @@ pub const Qwen35Model = struct {
     }
 
     /// Batched attention for one layer: norm → QKV GEMM → optional gate/bias/QK-norm
-    /// → RoPE → sdpaPrefill → output GEMM → residual add.
+    /// → RoPE → sdpaPrefillPaged → output GEMM → residual add.
     fn prefillAttention(self: *Qwen35Model, li: u32, n_tok: usize) !void {
         const e: usize = self.n_embd;
         const nh: usize = self.n_head;
@@ -2235,13 +2209,10 @@ pub const Qwen35Model = struct {
             self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, self.rope_dim, self.rope_theta);
         }
 
-        // Fused causal attention
-        const kv_view = self.getLayerKvView(li);
-        const kv_keys_bytes: []u8 = kv_view.keys;
-        const kv_values_bytes: []u8 = kv_view.values;
-        const prev_len: usize = self.pf_positions[0];
+        // Causal attention through the KV block table.
+        self.be.sync();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        self.be.sdpaPrefill(q_ptr, self.pf_k.ptr, self.pf_v.ptr, kv_keys_bytes, kv_values_bytes, self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, scale, .f32, .f32);
+        paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, self.pf_positions[0]), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
 
         // Gate: attn_out *= act(gate), Qwen3.5 Q-projection gate (sigmoid or SiLU)
         if (self.has_gate) {
@@ -2301,7 +2272,7 @@ pub const Qwen35Model = struct {
         const bs = self.paged_cache.block_size;
         const elems_per_block = @as(usize, bs) * kvd;
         // Send seq_len and n_layers
-        var meta = [3]f32{ @floatFromInt(self.kv_seq_len), @floatFromInt(self.n_layers), 0 };
+        const meta = [3]f32{ @floatFromInt(self.kv_seq_len), @floatFromInt(self.n_layers), 0 };
         try transport.sendBuf(&meta, 3);
         // Send block data for each layer
         for (0..self.n_layers) |li| {
@@ -2488,10 +2459,7 @@ pub const Qwen35Model = struct {
 
     /// Ring slot index for capture layer id `l`, or null when not captured.
     fn captureSlot(self: *const Qwen35Model, l: u32) ?usize {
-        for (self.capture_layer_ids, 0..) |id, i| {
-            if (id == l) return i;
-        }
-        return null;
+        return std.mem.findScalar(u32, self.capture_layer_ids, l);
     }
 };
 
@@ -2502,8 +2470,9 @@ const expertWeightStride = model_mod.expertWeightStride;
 /// so the GEMV output needs to be divided by weight_global_scale to
 /// recover the true dot product magnitude.
 fn applyNvfp4Scale(fmt: Format, buf: []f32, layer: u32, expert: usize, proj: []const u8) void {
-    var nb: [256]u8 = undefined;
+    var nb: [model_mod.tensor_name_buf_size]u8 = undefined;
     const n = std.mem.print(&nb, "model.language_model.layers.{d}.mlp.experts.{d}.{s}.weight_global_scale", .{ layer, expert, proj }) catch return;
+    // Optional: a checkpoint without it was quantized with a global scale of 1.
     const t = fmt.getTensor(n) orelse return;
     const gs = @as(*const f32, @ptrCast(@alignCast(t.data_ptr))).*;
     // A NaN/inf global scale would poison every element of the buffer.
@@ -2544,28 +2513,6 @@ test "isFullAttn with interval 0, all layers are full attention" {
     try std.testing.expect(m.isFullAttn(31));
 }
 
-test "layerVType boundary protection" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 32;
-    m.kv_type_v = .turbo4;
-
-    // No boundary, all layers use configured type
-    m.kv_boundary_v = 0;
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(15));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(31));
-
-    // Boundary = 2: first 2 and last 2 layers use f16
-    m.kv_boundary_v = 2;
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(2));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(15));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo4, m.layerVType(29));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(30));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(31));
-}
-
 test "ssmConvChannels default config" {
     var m: Qwen35Model = undefined;
     m.ssm_d_inner = 2048;
@@ -2582,13 +2529,6 @@ test "ssmConvChannels Qwen3.8-27B" {
     m.ssm_d_state = 128;
     // conv_ch = 6144 + 2 * 16 * 128 = 10240
     try std.testing.expectEqual(@as(usize, 10240), m.ssmConvChannels());
-}
-
-test "attnGateIsSilu parses DeltaNet gated-norm activation" {
-    try std.testing.expect(Qwen35Model.attnGateIsSilu("swish"));
-    try std.testing.expect(Qwen35Model.attnGateIsSilu("silu"));
-    try std.testing.expect(!Qwen35Model.attnGateIsSilu("sigmoid"));
-    try std.testing.expect(!Qwen35Model.attnGateIsSilu(""));
 }
 
 test "Qwen3.8-27B named geometry" {
@@ -2651,30 +2591,6 @@ test "rmsNormPlusOne correctness" {
     try std.testing.expectApproxEqAbs(2.0 * inv_rms, output[1], 1e-5);
     try std.testing.expectApproxEqAbs(3.0 * inv_rms, output[2], 1e-5);
     try std.testing.expectApproxEqAbs(4.0 * inv_rms, output[3], 1e-5);
-}
-
-test "layerVType boundary = 1 single-layer protection" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 8;
-    m.kv_type_v = .turbo3;
-    m.kv_boundary_v = 1;
-    // Only first and last layer use f16
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(0));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(1));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(3));
-    try std.testing.expectEqual(kv_quant.KvQuantType.turbo3, m.layerVType(6));
-    try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(7));
-}
-
-test "layerVType boundary covers all layers" {
-    var m: Qwen35Model = undefined;
-    m.n_layers = 8;
-    m.kv_type_v = .turbo4;
-    // boundary = 4, n_layers = 8: first 4 + last 4 = all 8 layers use f16
-    m.kv_boundary_v = 4;
-    for (0..8) |i| {
-        try std.testing.expectEqual(kv_quant.KvQuantType.f16, m.layerVType(@intCast(i)));
-    }
 }
 
 test "isFullAttn with interval 2, alternating" {
@@ -2807,17 +2723,6 @@ test "fuzz: all qwen35 functions" {
                 if (interval == 0) {
                     try std.testing.expect(result);
                 }
-            }
-
-            // ── 2. layerVType: boundary layer protection ──
-            {
-                var m: Qwen35Model = undefined;
-                m.n_layers = 32;
-                m.kv_type_v = .turbo4;
-                m.kv_boundary_v = smith.valueWithHash(u32, 2) % 17;
-                const li = smith.valueWithHash(u32, 3) % 32;
-                const vt = m.layerVType(li);
-                _ = vt;
             }
 
             // ── 3. ssmConvChannels: arithmetic helper ──
@@ -3049,6 +2954,35 @@ fn initDeinitQwen35(allocator: Allocator, synth: *Synth, cpu_be: *backend_mod.Cp
     var m = try Qwen35Model.init(allocator, synth.format(), .{ .cpu = cpu_be }, test_ctx, .f32, .f32, null);
     m.block_allocator.setCachePtr(&m.paged_cache);
     m.deinit();
+}
+
+test "Qwen35 init rejects a full-attention layer missing a projection" {
+    // fullAttnLayer used to return early on a missing tensor, so decoding
+    // carried on with the layer skipped.
+    const t = try std.testing.allocator.create(TestQwen35);
+    defer std.testing.allocator.destroy(t);
+    t.meta_u32 = .{
+        .{ .key = "qwen35.block_count", .value = Synth.n_layers },
+        .{ .key = "qwen35.embedding_length", .value = Synth.embd },
+        .{ .key = "qwen35.attention.head_count", .value = Synth.n_head },
+        .{ .key = "qwen35.attention.head_count_kv", .value = Synth.n_head_kv },
+        .{ .key = "qwen35.attention.key_length", .value = Synth.head_dim },
+        .{ .key = "qwen35.feed_forward_length", .value = Synth.n_ff },
+        .{ .key = "qwen35.context_length", .value = test_ctx },
+        .{ .key = "qwen35.full_attention_interval", .value = 1 },
+    };
+    t.synth.init(&t.meta_u32);
+    // Drop blk.1.attn_output.weight by swapping it past the end of the slice.
+    const all = &t.synth.tensors;
+    for (all, 0..) |nt, i| {
+        if (std.mem.eql(u8, nt.name, "blk.1.attn_output.weight")) {
+            std.mem.swap(model_mod.MockFormat.NamedTensor, &all[i], &all[all.len - 1]);
+            break;
+        }
+    } else return error.TestUnexpectedResult;
+    t.synth.mock.tensors = all[0 .. all.len - 1];
+    t.cpu_be = .{};
+    try std.testing.expectError(error.MissingTensor, Qwen35Model.init(std.testing.allocator, t.synth.format(), .{ .cpu = &t.cpu_be }, test_ctx, .f32, .f32, null));
 }
 
 test "Qwen35 init frees everything when an allocation fails" {

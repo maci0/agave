@@ -524,13 +524,6 @@ fn mlxGemmQ4Tile(
     }
 }
 
-/// `mlxEmbLookupGrouped` at the default `mlx_group_size`. Wrong for any
-/// tensor quantized at another group size; kept until the model call sites
-/// pass the companion group size to `mlxEmbLookupGrouped`.
-pub fn mlxEmbLookup(out: [*]f32, pw: [*]const u32, sc: [*]const u16, bi: [*]const u16, row: usize, k: usize, bits: u32) void {
-    mlxEmbLookupGrouped(out, pw, sc, bi, row, k, bits, mlx_group_size);
-}
-
 /// Dequantize a single row from an MLX-quantized embedding table into f32.
 ///
 /// Parameters:
@@ -767,7 +760,7 @@ test "mlxGemvRaw 8-bit two rows" {
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), y[1], 1e-3);
 }
 
-test "mlxEmbLookup 2-bit basic" {
+test "mlxEmbLookupGrouped 2-bit basic" {
     // 2 rows of k=16, look up row 1 (all 2s)
     // Row 0: crumbs 0,1,2,3 repeating, Row 1: all 2s (0xAA...)
     var pw: [8]u32 = @splat(0); // 2 rows × 4 words per row
@@ -777,7 +770,7 @@ test "mlxEmbLookup 2-bit basic" {
     const bi = [_]u16{ 0x0000, 0x0000 }; // bf16(0.0)
     var out: [16]f32 = undefined;
 
-    mlxEmbLookup(&out, &pw, &sc, &bi, 1, 16, 2);
+    mlxEmbLookupGrouped(&out, &pw, &sc, &bi, 1, 16, 2, mlx_group_size);
 
     // Row 1: dequant = 1.0 * 2 + 0.0 = 2.0 for all elements
     for (0..16) |i| {
@@ -785,7 +778,7 @@ test "mlxEmbLookup 2-bit basic" {
     }
 }
 
-test "mlxEmbLookup 4-bit basic" {
+test "mlxEmbLookupGrouped 4-bit basic" {
     // 2 rows of k=8, look up row 1 (all 5s)
     // Row 0: nibbles 0..7, Row 1: all 5s
     var pw: [16]u32 = @splat(0); // 2 rows × 8 words per row
@@ -795,7 +788,7 @@ test "mlxEmbLookup 4-bit basic" {
     const bi = [_]u16{ 0x0000, 0x0000 }; // bf16(0.0)
     var out: [8]f32 = undefined;
 
-    mlxEmbLookup(&out, &pw, &sc, &bi, 1, 8, 4);
+    mlxEmbLookupGrouped(&out, &pw, &sc, &bi, 1, 8, 4, mlx_group_size);
 
     // Row 1: dequant = 1.0 * 5 + 0.0 = 5.0 for all elements
     for (0..8) |i| {
@@ -803,7 +796,7 @@ test "mlxEmbLookup 4-bit basic" {
     }
 }
 
-test "fuzz: wordsPerGroup and mlxEmbLookup" {
+test "fuzz: wordsPerGroup and mlxEmbLookupGrouped" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
             var raw: [4]u8 = undefined;
@@ -818,7 +811,7 @@ test "fuzz: wordsPerGroup and mlxEmbLookup" {
             // Invariant: wpg * 32 / bits == group_size (64).
             try std.testing.expectEqual(mlx_group_size, wpg * bits_per_u32 / bits);
 
-            // mlxEmbLookup: small 4-bit test with random data.
+            // mlxEmbLookupGrouped: small 4-bit test with random data.
             const k: usize = 8; // elements per row
             const n_rows: usize = 2;
             const words_per_row = k * 4 / bits_per_u32; // 4-bit: 1 word per 8 elems
@@ -833,7 +826,7 @@ test "fuzz: wordsPerGroup and mlxEmbLookup" {
             var out: [k]f32 = undefined;
 
             const row_idx = raw[1] % n_rows;
-            mlxEmbLookup(&out, &pw, &sc, &bi, row_idx, k, 4);
+            mlxEmbLookupGrouped(&out, &pw, &sc, &bi, row_idx, k, 4, mlx_group_size);
 
             // Invariant: output must be finite (scale=1.0, bias=0.0, values 0..15).
             for (out) |v| try std.testing.expect(std.math.isFinite(v));
