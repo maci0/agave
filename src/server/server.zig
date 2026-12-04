@@ -12,7 +12,6 @@ const net = Io.net;
 const Allocator = std.mem.Allocator;
 
 const Model = @import("../models/model.zig").Model;
-const spec_decode = @import("../spec/spec_decode.zig");
 const Tokenizer = @import("../tokenizer/tokenizer.zig").Tokenizer;
 const chat_tmpl_mod = @import("../chat_template.zig");
 const ChatTemplate = chat_tmpl_mod.ChatTemplate;
@@ -50,20 +49,6 @@ const systemone_prompt_buf_size: usize = 32 * 1024;
 const systemone_response_buf_size: usize = 256 * 1024;
 
 const Mutex = Io.Mutex;
-
-/// Carry the request's truncation into speculative verification, so a draft
-/// token is accepted against the distribution the non-speculative path would
-/// have sampled from rather than the untruncated softmax.
-fn specSampling(s: SamplingParams) spec_decode.Sampling {
-    return .{
-        .temperature = s.temperature,
-        .top_k = s.top_k,
-        .top_p = s.top_p,
-        .min_p = s.min_p,
-        .xtc_probability = s.xtc_probability,
-        .xtc_threshold = s.xtc_threshold,
-    };
-}
 
 // ── Server constants ────────────────────────────────────────────
 const slog_buf_size: usize = 4096;
@@ -641,10 +626,6 @@ const Server = struct {
     image_start_token_id: u32 = 0,
     /// Image end token ID (e.g. </img> = 230 for Gemma).
     image_end_token_id: u32 = 0,
-    /// Draft model for speculative decoding (null = no spec dec).
-    draft_model: ?*Model = null,
-    spec_tokens: u32 = 5,
-    tree_budget: u32 = 64,
     /// Graceful shutdown flag (set by SIGTERM/SIGINT).
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     /// Context window size (tokens).
@@ -5058,255 +5039,176 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     defer @memset(&stop_text_buf, 0);
     var stop_text_len: usize = 0;
 
-    // The speculative loop has no grammar masking or JSON depth tracking.
-    const has_draft = g_server.draft_model != null and !first_is_eog and token_ids.len > 0 and !use_grammar and !sampling.json_mode;
-    var spec_state_storage: spec_decode.SpecState = undefined;
-    var spec_state_valid = false;
-    if (has_draft) {
-        if (spec_decode.SpecState.init(g_server.allocator, g_server.spec_tokens, model.vocabSize())) |ok| {
-            spec_state_storage = ok;
-            spec_state_valid = true;
-            spec_state_storage.reserveSsmRewind(g_server.allocator, model) catch {
-                spec_state_storage.deinit(g_server.allocator);
-                spec_state_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-                spec_state_valid = false;
-            };
-        } else |_| {
-            spec_state_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-        }
-    }
-    defer if (spec_state_valid) spec_state_storage.deinit(g_server.allocator);
+    // Single-token generation. No speculative decoding: under --serve this
+    // path runs only for grammar, json_schema and json_mode requests.
+    for (0..effective_max -| 1) |_| {
+        if (first_is_eog or token_ids.len == 0) break;
 
-    if (spec_state_valid) {
-        var spec_state = &spec_state_storage;
-        var draft_model = g_server.draft_model.?;
-
-        // Prefill draft model if separate
-        if (draft_model.ptr != model.ptr) {
-            _ = draft_model.prefill(token_ids) catch |err| {
-                std.log.warn("req={d} draft model prefill failed: {s}", .{ log_request_id, @errorName(err) });
-            };
-        }
-
-        while (token_count < effective_max and !hit_eog) {
-            const pre_draft_pos = model.kvSeqLen();
-            spec_state.beginRound(model);
-            const is_self = (model.ptr == draft_model.ptr);
-            const spec_pen: spec_decode.Penalties = .{
-                .history = gen_tokens[0..token_count],
-                .repeat_penalty = sampling.repetition_penalty,
-                .dry_multiplier = sampling.dry_multiplier,
-                .dry_length = sampling.dry_allowed_length,
-            };
-
-            const n_drafted = if (is_self and !use_sampling)
-                spec_decode.draft(spec_state, draft_model, last)
-            else
-                spec_decode.draftWithLogits(spec_state, draft_model, last);
-            if (n_drafted == 0) break;
-
-            const result = if (is_self)
-                spec_decode.SpecResult{ .accepted = spec_state.n_draft, .next_token = blk: {
-                    spec_state.recordRound(spec_state.n_draft);
-                    const ld = spec_state.draft_tokens[spec_state.n_draft - 1];
-                    break :blk model.forward(ld) catch ld;
-                } }
-            else if (use_sampling)
-                spec_decode.verifySampling(spec_state, model, draft_model, last, pre_draft_pos, specSampling(sampling), spec_pen, prng.random())
-            else
-                spec_decode.verifySequential(spec_state, model, draft_model, last, pre_draft_pos, spec_pen);
-
-            for (0..result.accepted) |i| {
-                const accepted_tok = spec_state.draft_tokens[i];
-                if (g_server.isEog(accepted_tok)) {
-                    hit_eog = true;
-                    break;
-                }
-                if (token_count >= effective_max) break;
-                gen_tokens[token_count] = accepted_tok;
-                token_count += 1;
-            }
-            if (!hit_eog and token_count < effective_max) {
-                if (g_server.isEog(result.next_token)) {
-                    hit_eog = true;
-                } else {
-                    gen_tokens[token_count] = result.next_token;
-                    token_count += 1;
-                }
-            }
-            last = if (hit_eog) model.eosId() else result.next_token;
-        }
-    } else {
-        // Standard single-token generation
-        for (0..effective_max -| 1) |_| {
-            if (first_is_eog or token_ids.len == 0) break;
-
-            // Jump decoding: if grammar allows exactly one token, skip forward pass
-            if (use_grammar and !use_sampling) {
-                if (grammar_storage) |*g| {
-                    if (grammar_state_storage) |*gs| {
-                        if (g.singleValidToken(gs, vocab_texts)) |jump_tok| {
-                            const jt_raw = if (jump_tok < vocab_texts.len) vocab_texts[jump_tok] else "";
-                            gs.acceptToken(jt_raw);
-                            gen_tokens[token_count] = jump_tok;
-                            token_count += 1;
-                            last = jump_tok;
-                            if (gs.isComplete()) {
-                                hit_eog = true;
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            var next = model.forward(last) catch |err| {
-                if (err == error.Cancelled) {
-                    cancelled = true;
-                } else {
-                    std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
-                    forward_failed = true;
-                }
-                break;
-            };
-            const logits = model.getLogits();
-            // Grammar masking before sampling
-            if (use_grammar) {
-                if (grammar_storage) |*g| {
-                    if (grammar_state_storage) |*gs| {
-                        g.maskLogits(gs, logits, vocab_texts) catch {
-                            std.log.warn("req={d} grammar mask OOM", .{log_request_id});
-                            forward_failed = true;
+        // Jump decoding: if grammar allows exactly one token, skip forward pass
+        if (use_grammar and !use_sampling) {
+            if (grammar_storage) |*g| {
+                if (grammar_state_storage) |*gs| {
+                    if (g.singleValidToken(gs, vocab_texts)) |jump_tok| {
+                        const jt_raw = if (jump_tok < vocab_texts.len) vocab_texts[jump_tok] else "";
+                        gs.acceptToken(jt_raw);
+                        gen_tokens[token_count] = jump_tok;
+                        token_count += 1;
+                        last = jump_tok;
+                        if (gs.isComplete()) {
+                            hit_eog = true;
                             break;
-                        };
-                        next = math_ops.argmax(logits);
+                        }
+                        continue;
                     }
                 }
             }
-            if (sampling.logit_bias_count > 0) {
-                math_ops.applyLogitBias(logits, &sampling.logit_bias_ids, &sampling.logit_bias_vals, sampling.logit_bias_count);
+        }
+
+        var next = model.forward(last) catch |err| {
+            if (err == error.Cancelled) {
+                cancelled = true;
+            } else {
+                std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
+                forward_failed = true;
             }
-            // Thinking budget: bias towards </think> when inside think block and budget exceeded.
-            if (sampling.thinking_budget_tokens > 0 and g_n_think_tokens >= sampling.thinking_budget_tokens and g_in_think_block) {
-                for (close_think_ids) |tid| {
-                    if (tid < @as(u32, @intCast(logits.len))) logits[tid] += 100.0;
+            break;
+        };
+        const logits = model.getLogits();
+        // Grammar masking before sampling
+        if (use_grammar) {
+            if (grammar_storage) |*g| {
+                if (grammar_state_storage) |*gs| {
+                    g.maskLogits(gs, logits, vocab_texts) catch {
+                        std.log.warn("req={d} grammar mask OOM", .{log_request_id});
+                        forward_failed = true;
+                        break;
+                    };
+                    next = math_ops.argmax(logits);
                 }
             }
-            if (sampling.repetition_penalty != 1.0 and token_count > 0) {
-                math_ops.applyRepeatPenalty(logits, gen_tokens[0..token_count], sampling.repetition_penalty);
+        }
+        if (sampling.logit_bias_count > 0) {
+            math_ops.applyLogitBias(logits, &sampling.logit_bias_ids, &sampling.logit_bias_vals, sampling.logit_bias_count);
+        }
+        // Thinking budget: bias towards </think> when inside think block and budget exceeded.
+        if (sampling.thinking_budget_tokens > 0 and g_n_think_tokens >= sampling.thinking_budget_tokens and g_in_think_block) {
+            for (close_think_ids) |tid| {
+                if (tid < @as(u32, @intCast(logits.len))) logits[tid] += 100.0;
             }
-            if (sampling.dry_multiplier > 0 and token_count > 0) {
-                math_ops.applyDry(logits, gen_tokens[0..token_count], sampling.dry_multiplier, sampling.dry_allowed_length);
+        }
+        if (sampling.repetition_penalty != 1.0 and token_count > 0) {
+            math_ops.applyRepeatPenalty(logits, gen_tokens[0..token_count], sampling.repetition_penalty);
+        }
+        if (sampling.dry_multiplier > 0 and token_count > 0) {
+            math_ops.applyDry(logits, gen_tokens[0..token_count], sampling.dry_multiplier, sampling.dry_allowed_length);
+        }
+        if (sampling.frequency_penalty != 0 or sampling.presence_penalty != 0) {
+            math_ops.applyPenalties(logits, gen_tokens[0..token_count], sampling.frequency_penalty, sampling.presence_penalty);
+        }
+        if ((sampling.repetition_penalty != 1.0 or sampling.frequency_penalty != 0 or sampling.presence_penalty != 0 or sampling.dry_multiplier > 0) and !use_grammar and !use_sampling) {
+            next = math_ops.argmax(logits);
+        }
+        if (use_sampling and !use_grammar) {
+            if (sampling.mirostat >= 2) {
+                next = math_ops.sampleMirostat(logits, sampling.mirostat_tau, sampling.mirostat_eta, &mirostat_mu, sampling.temperature, prng.random());
+            } else {
+                if (sampling.min_p > 0) math_ops.applyMinP(logits, sampling.min_p);
+                if (sampling.xtc_probability > 0) math_ops.applyXtc(logits, sampling.xtc_probability, sampling.xtc_threshold, prng.random());
+                next = math_ops.sampleToken(logits, sampling.temperature, sampling.top_k, sampling.top_p, prng.random());
             }
-            if (sampling.frequency_penalty != 0 or sampling.presence_penalty != 0) {
-                math_ops.applyPenalties(logits, gen_tokens[0..token_count], sampling.frequency_penalty, sampling.presence_penalty);
+        }
+        if (g_server.isEog(next)) {
+            hit_eog = true;
+            break;
+        }
+        gen_tokens[token_count] = next;
+        // Decode token text for grammar/JSON/stop checks
+        const needs_text = use_grammar or sampling.json_mode or sampling.hasStop();
+        // Decode into a stack buffer; only a token whose text exceeds it
+        // falls back to the allocating path, so the common case costs no
+        // allocation per token.
+        var tok_text_buf: [stream_decode_buf_size]u8 = undefined;
+        var tok_text_alloc: ?[]u8 = null;
+        var tok_decode_ok = true;
+        var tok_text: []const u8 = "";
+        if (needs_text) {
+            if (g_server.tokenizer.decodeOne(next, &tok_text_buf)) |decoded| {
+                tok_text = decoded;
+            } else {
+                const tok_slice = [1]u32{next};
+                tok_text_alloc = g_server.tokenizer.decode(@constCast(&tok_slice)) catch |err| blk2: {
+                    std.log.warn("req={d} token decode failed (id={d}): {}", .{ log_request_id, next, err });
+                    break :blk2 null;
+                };
+                tok_text = tok_text_alloc orelse "";
+                tok_decode_ok = tok_text_alloc != null;
             }
-            if ((sampling.repetition_penalty != 1.0 or sampling.frequency_penalty != 0 or sampling.presence_penalty != 0 or sampling.dry_multiplier > 0) and !use_grammar and !use_sampling) {
-                next = math_ops.argmax(logits);
-            }
-            if (use_sampling and !use_grammar) {
-                if (sampling.mirostat >= 2) {
-                    next = math_ops.sampleMirostat(logits, sampling.mirostat_tau, sampling.mirostat_eta, &mirostat_mu, sampling.temperature, prng.random());
-                } else {
-                    if (sampling.min_p > 0) math_ops.applyMinP(logits, sampling.min_p);
-                    if (sampling.xtc_probability > 0) math_ops.applyXtc(logits, sampling.xtc_probability, sampling.xtc_threshold, prng.random());
-                    next = math_ops.sampleToken(logits, sampling.temperature, sampling.top_k, sampling.top_p, prng.random());
-                }
-            }
-            if (g_server.isEog(next)) {
+        }
+        defer if (tok_text_alloc) |t| g_server.allocator.free(t);
+        // Fail closed: accepting "" on decode failure corrupts grammar state.
+        if (use_grammar and needs_text and !tok_decode_ok) {
+            std.log.warn("req={d} grammar token decode failed, aborting generation", .{log_request_id});
+            forward_failed = true;
+            break;
+        }
+        // Accept token in grammar state, use raw vocab text for consistent BPE handling.
+        if (use_grammar and grammar_state_storage != null) {
+            const raw_tok = if (next < vocab_texts.len) vocab_texts[next] else "";
+            grammar_state_storage.?.acceptToken(raw_tok);
+            if (grammar_state_storage.?.isComplete()) {
+                token_count += 1;
                 hit_eog = true;
                 break;
             }
-            gen_tokens[token_count] = next;
-            // Decode token text for grammar/JSON/stop checks
-            const needs_text = use_grammar or sampling.json_mode or sampling.hasStop();
-            // Decode into a stack buffer; only a token whose text exceeds it
-            // falls back to the allocating path, so the common case costs no
-            // allocation per token.
-            var tok_text_buf: [stream_decode_buf_size]u8 = undefined;
-            var tok_text_alloc: ?[]u8 = null;
-            var tok_decode_ok = true;
-            var tok_text: []const u8 = "";
-            if (needs_text) {
-                if (g_server.tokenizer.decodeOne(next, &tok_text_buf)) |decoded| {
-                    tok_text = decoded;
-                } else {
-                    const tok_slice = [1]u32{next};
-                    tok_text_alloc = g_server.tokenizer.decode(@constCast(&tok_slice)) catch |err| blk2: {
-                        std.log.warn("req={d} token decode failed (id={d}): {}", .{ log_request_id, next, err });
-                        break :blk2 null;
-                    };
-                    tok_text = tok_text_alloc orelse "";
-                    tok_decode_ok = tok_text_alloc != null;
-                }
-            }
-            defer if (tok_text_alloc) |t| g_server.allocator.free(t);
-            // Fail closed: accepting "" on decode failure corrupts grammar state.
-            if (use_grammar and needs_text and !tok_decode_ok) {
-                std.log.warn("req={d} grammar token decode failed, aborting generation", .{log_request_id});
-                forward_failed = true;
+        }
+        // JSON mode: stop at balanced braces
+        if (sampling.json_mode) {
+            json_depth = trackJsonDepth(json_depth, tok_text);
+            if (json_depth <= 0) {
+                token_count += 1;
+                hit_eog = true;
+                json_complete = true;
                 break;
             }
-            // Accept token in grammar state, use raw vocab text for consistent BPE handling.
-            if (use_grammar and grammar_state_storage != null) {
-                const raw_tok = if (next < vocab_texts.len) vocab_texts[next] else "";
-                grammar_state_storage.?.acceptToken(raw_tok);
-                if (grammar_state_storage.?.isComplete()) {
-                    token_count += 1;
-                    hit_eog = true;
-                    break;
-                }
+            // At the cap the remaining tokens cannot make this balanced
+            // into anything a client can parse, so stop paying for them.
+            // `trackJsonDepth` clamps, so the test is `==`, not `>`.
+            if (json_depth == max_json_depth) {
+                std.log.warn("req={d} json_mode nesting reached the {d} deep cap; stopping generation with an unterminated object", .{ log_request_id, max_json_depth });
+                token_count += 1;
+                hit_eog = true;
+                break;
             }
-            // JSON mode: stop at balanced braces
-            if (sampling.json_mode) {
-                json_depth = trackJsonDepth(json_depth, tok_text);
-                if (json_depth <= 0) {
-                    token_count += 1;
-                    hit_eog = true;
-                    json_complete = true;
-                    break;
-                }
-                // At the cap the remaining tokens cannot make this balanced
-                // into anything a client can parse, so stop paying for them.
-                // `trackJsonDepth` clamps, so the test is `==`, not `>`.
-                if (json_depth == max_json_depth) {
-                    std.log.warn("req={d} json_mode nesting reached the {d} deep cap; stopping generation with an unterminated object", .{ log_request_id, max_json_depth });
-                    token_count += 1;
-                    hit_eog = true;
-                    break;
-                }
-            }
-            // Stop sequence check using rolling text buffer (no per-token allocation)
-            if (sampling.hasStop() and tok_text.len > 0) {
-                if (tok_text.len >= stop_buf_size) {
-                    @memcpy(&stop_text_buf, tok_text[tok_text.len - stop_buf_size ..]);
-                    stop_text_len = stop_buf_size;
-                } else if (stop_text_len + tok_text.len <= stop_buf_size) {
-                    @memcpy(stop_text_buf[stop_text_len..][0..tok_text.len], tok_text);
-                    stop_text_len += tok_text.len;
-                } else {
-                    const keep = stop_buf_size - tok_text.len;
-                    @memmove(stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
-                    @memcpy(stop_text_buf[keep..][0..tok_text.len], tok_text);
-                    stop_text_len = stop_buf_size;
-                }
-                if (sampling.matchesStop(stop_text_buf[0..stop_text_len])) {
-                    token_count += 1;
-                    hit_eog = true;
-                    break;
-                }
-            }
-            // Update thinking block state for budget tracking (vocab lookup, no per-token alloc).
-            if (sampling.thinking_budget_tokens > 0 and next < vocab_texts_gen.len) {
-                const tk_text = vocab_texts_gen[next];
-                if (std.mem.find(u8, tk_text, "<think>") != null) g_in_think_block = true;
-                if (std.mem.find(u8, tk_text, "</think>") != null) g_in_think_block = false;
-                if (g_in_think_block) g_n_think_tokens += 1;
-            }
-            last = next;
-            token_count += 1;
         }
+        // Stop sequence check using rolling text buffer (no per-token allocation)
+        if (sampling.hasStop() and tok_text.len > 0) {
+            if (tok_text.len >= stop_buf_size) {
+                @memcpy(&stop_text_buf, tok_text[tok_text.len - stop_buf_size ..]);
+                stop_text_len = stop_buf_size;
+            } else if (stop_text_len + tok_text.len <= stop_buf_size) {
+                @memcpy(stop_text_buf[stop_text_len..][0..tok_text.len], tok_text);
+                stop_text_len += tok_text.len;
+            } else {
+                const keep = stop_buf_size - tok_text.len;
+                @memmove(stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
+                @memcpy(stop_text_buf[keep..][0..tok_text.len], tok_text);
+                stop_text_len = stop_buf_size;
+            }
+            if (sampling.matchesStop(stop_text_buf[0..stop_text_len])) {
+                token_count += 1;
+                hit_eog = true;
+                break;
+            }
+        }
+        // Update thinking block state for budget tracking (vocab lookup, no per-token alloc).
+        if (sampling.thinking_budget_tokens > 0 and next < vocab_texts_gen.len) {
+            const tk_text = vocab_texts_gen[next];
+            if (std.mem.find(u8, tk_text, "<think>") != null) g_in_think_block = true;
+            if (std.mem.find(u8, tk_text, "</think>") != null) g_in_think_block = false;
+            if (g_in_think_block) g_n_think_tokens += 1;
+        }
+        last = next;
+        token_count += 1;
     }
 
     const gen_end = milliTimestamp();
@@ -7368,273 +7270,179 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     var stream_forward_failed = false;
     var stream_disconnected = false;
 
-    // The speculative loop has no grammar masking.
-    const s_has_draft = g_server.draft_model != null and token_ids.len > 0 and !(token_count == 0 and g_server.isEog(first_gen_token)) and !use_grammar_s;
-    var s_spec_storage: spec_decode.SpecState = undefined;
-    var s_spec_valid = false;
-    if (s_has_draft) {
-        if (spec_decode.SpecState.init(g_server.allocator, g_server.spec_tokens, model.vocabSize())) |ok| {
-            s_spec_storage = ok;
-            s_spec_valid = true;
-            s_spec_storage.reserveSsmRewind(g_server.allocator, model) catch {
-                s_spec_storage.deinit(g_server.allocator);
-                s_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-                s_spec_valid = false;
-            };
-        } else |_| {
-            s_spec_storage = spec_decode.SpecState{ .k = 0, .vocab_size = 0 };
-        }
+    // Standard streaming, token history for penalty tracking
+    const use_penalties_s = sampling.frequency_penalty != 0 or sampling.presence_penalty != 0 or sampling.repetition_penalty != 1.0 or sampling.dry_multiplier > 0;
+    var s_gen_tokens: [gen_ids_buf_size]u32 = undefined;
+    defer @memset(std.mem.sliceAsBytes(&s_gen_tokens), 0);
+    var s_gen_count: u32 = 0;
+    if (use_penalties_s and token_ids.len > 0 and !g_server.isEog(first_gen_token)) {
+        s_gen_tokens[0] = first_gen_token;
+        s_gen_count = 1;
     }
-    defer if (s_spec_valid) s_spec_storage.deinit(g_server.allocator);
 
-    if (s_spec_valid) {
-        // Speculative streaming: emit batches of accepted tokens
-        var s_draft = g_server.draft_model.?;
-        if (s_draft.ptr != model.ptr) {
-            _ = s_draft.prefill(token_ids) catch |err| {
-                std.log.warn("req={d} draft model prefill failed: {s}", .{ log_request_id, @errorName(err) });
-            };
-        }
-        const s_spec = &s_spec_storage;
-        // Token history for penalty tracking, mirroring the non-spec path below.
-        var s_spec_tokens: [gen_ids_buf_size]u32 = undefined;
-        defer @memset(std.mem.sliceAsBytes(&s_spec_tokens), 0);
-        var s_spec_count: u32 = 0;
-        if (token_count > 0) {
-            s_spec_tokens[0] = first_gen_token;
-            s_spec_count = 1;
-        }
-        while (token_count < max_tokens and !stream_disconnected) {
-            if (token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
-            const pre = model.kvSeqLen();
-            s_spec.beginRound(model);
-            const is_self = (model.ptr == s_draft.ptr);
-            const pen_s: spec_decode.Penalties = .{
-                .history = s_spec_tokens[0..s_spec_count],
-                .repeat_penalty = sampling.repetition_penalty,
-                .dry_multiplier = sampling.dry_multiplier,
-                .dry_length = sampling.dry_allowed_length,
-            };
-            const nd = if (is_self and !use_sampling_s)
-                spec_decode.draft(s_spec, s_draft, last)
-            else
-                spec_decode.draftWithLogits(s_spec, s_draft, last);
-            if (nd == 0) break;
-            const res = if (is_self)
-                spec_decode.SpecResult{ .accepted = s_spec.n_draft, .next_token = blk: {
-                    s_spec.recordRound(s_spec.n_draft);
-                    const ld = s_spec.draft_tokens[s_spec.n_draft - 1];
-                    break :blk model.forward(ld) catch ld;
-                } }
-            else if (use_sampling_s)
-                spec_decode.verifySampling(s_spec, model, s_draft, last, pre, specSampling(sampling), pen_s, prng_s.random())
-            else
-                spec_decode.verifySequential(s_spec, model, s_draft, last, pre, pen_s);
+    var itl = ItlTracker.init();
 
-            for (0..res.accepted) |i| {
-                const at = s_spec.draft_tokens[i];
-                if (g_server.isEog(at)) break;
-                if (token_count >= max_tokens) break;
-                if (!streamChunk(stream, &chunk_buf, tok, at, req_id, created, is_chat, &chunk_hb)) {
-                    stream_disconnected = true;
-                    break;
+    var s_stop_buf: [scheduler_stop_buf_size]u8 = undefined;
+    defer @memset(&s_stop_buf, 0);
+    var s_stop_len: usize = 0;
+    if (sampling.hasStop() and token_count > 0) {
+        var first_text_buf: [stream_decode_buf_size]u8 = undefined;
+        if (g_server.tokenizer.decodeOne(first_gen_token, &first_text_buf)) |ft| appendStopWindow(&s_stop_buf, &s_stop_len, ft);
+    }
+
+    // Thinking budget state (Anthropic-style: limit reasoning token count).
+    const think_budget = sampling.thinking_budget_tokens;
+    var think_token_count: u32 = 0;
+    var in_think_block: bool = false;
+    var close_think_owned_s: ?[]u32 = null;
+    defer if (close_think_owned_s) |ids| g_server.allocator.free(ids);
+    const vocab_texts_s = g_server.tokenizer.getVocabTexts();
+    if (think_budget > 0) {
+        close_think_owned_s = g_server.tokenizer.encode("</think>") catch |err| blk: {
+            std.log.warn("req={d} tokenizing </think> marker failed ({}); thinking-budget stop detection is off", .{ log_request_id, err });
+            break :blk null;
+        };
+    }
+    const close_think_ids_s: []const u32 = close_think_owned_s orelse &.{};
+    // Check if the first token is the start of a thinking block
+    if (think_budget > 0 and token_ids.len > 0 and !g_server.isEog(first_gen_token) and first_gen_token < vocab_texts_s.len) {
+        const ft_text = vocab_texts_s[first_gen_token];
+        if (std.mem.find(u8, ft_text, "<think>") != null) in_think_block = true;
+        if (std.mem.find(u8, ft_text, "</think>") != null) in_think_block = false;
+        if (in_think_block) think_token_count += 1;
+    }
+
+    for (0..max_tokens -| 1) |_| {
+        if (token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
+
+        // Jump decoding (streaming): skip forward pass when grammar has single valid token
+        if (use_grammar_s and !use_sampling_s) {
+            if (s_grammar) |*g| {
+                if (s_grammar_state) |*gs| {
+                    if (g.singleValidToken(gs, s_vocab_texts)) |jump_tok| {
+                        const jt_raw_s = if (jump_tok < s_vocab_texts.len) s_vocab_texts[jump_tok] else "";
+                        gs.acceptToken(jt_raw_s);
+                        if (!streamChunk(stream, &chunk_buf, tok, jump_tok, req_id, created, is_chat, &chunk_hb)) {
+                            stream_disconnected = true;
+                            break;
+                        }
+                        last = jump_tok;
+                        token_count += 1;
+                        if (gs.isComplete()) break;
+                        continue;
+                    }
                 }
-                if (s_spec_count < s_spec_tokens.len) {
-                    s_spec_tokens[s_spec_count] = at;
-                    s_spec_count += 1;
+            }
+        }
+
+        var next = model.forward(last) catch |err| {
+            if (err != error.Cancelled) {
+                std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
+                stream_forward_failed = true;
+            }
+            break;
+        };
+        const s_logits = model.getLogits();
+        if (sampling.logit_bias_count > 0) {
+            math_ops.applyLogitBias(s_logits, &sampling.logit_bias_ids, &sampling.logit_bias_vals, sampling.logit_bias_count);
+        }
+        // Thinking budget: when in a think block and budget exhausted, heavily bias
+        // towards the end-of-thinking token to force the model out of reasoning.
+        if (think_budget > 0 and in_think_block and think_token_count >= think_budget) {
+            for (close_think_ids_s) |tid| {
+                if (tid < @as(u32, @intCast(s_logits.len))) {
+                    s_logits[tid] += 100.0;
                 }
+            }
+        }
+        if (sampling.repetition_penalty != 1.0 and s_gen_count > 0) {
+            math_ops.applyRepeatPenalty(s_logits, s_gen_tokens[0..s_gen_count], sampling.repetition_penalty);
+        }
+        if (sampling.dry_multiplier > 0 and s_gen_count > 0) {
+            math_ops.applyDry(s_logits, s_gen_tokens[0..s_gen_count], sampling.dry_multiplier, sampling.dry_allowed_length);
+        }
+        if (use_penalties_s) {
+            math_ops.applyPenalties(s_logits, s_gen_tokens[0..s_gen_count], sampling.frequency_penalty, sampling.presence_penalty);
+        }
+        if (use_grammar_s) {
+            if (s_grammar) |*g| {
+                if (s_grammar_state) |*gs| {
+                    g.maskLogits(gs, s_logits, s_vocab_texts) catch {
+                        std.log.warn("req={d} stream grammar mask OOM", .{log_request_id});
+                        stream_forward_failed = true;
+                        _ = sseWriteData(stream, "{\"error\":\"grammar OOM\"}");
+                        break;
+                    };
+                    next = math_ops.argmax(s_logits);
+                }
+            }
+        } else if (use_sampling_s) {
+            if (sampling.mirostat >= 2) {
+                next = math_ops.sampleMirostat(s_logits, sampling.mirostat_tau, sampling.mirostat_eta, &mirostat_mu_s, sampling.temperature, prng_s.random());
+            } else {
+                if (sampling.min_p > 0) math_ops.applyMinP(s_logits, sampling.min_p);
+                if (sampling.xtc_probability > 0) math_ops.applyXtc(s_logits, sampling.xtc_probability, sampling.xtc_threshold, prng_s.random());
+                next = math_ops.sampleToken(s_logits, sampling.temperature, sampling.top_k, sampling.top_p, prng_s.random());
+            }
+        } else if (use_penalties_s or sampling.logit_bias_count > 0) {
+            next = math_ops.argmax(s_logits);
+        }
+        // Compute logprobs before EOG/stop checks (logits still valid)
+        const lp: ?LogprobInfo = if (sampling.logprobs) computeLogprobs(s_logits, next, sampling.top_logprobs) else null;
+
+        if (g_server.isEog(next)) break;
+        // Accept in grammar
+        if (use_grammar_s and s_grammar_state != null) {
+            const s_raw_tok = if (next < s_vocab_texts.len) s_vocab_texts[next] else "";
+            s_grammar_state.?.acceptToken(s_raw_tok);
+            if (s_grammar_state.?.isComplete()) {
+                if (!streamChunkLogprobs(stream, &chunk_buf, tok, next, req_id, created, is_chat, lp, &chunk_hb)) stream_disconnected = true;
                 token_count += 1;
+                break;
             }
-            if (!stream_disconnected and !g_server.isEog(res.next_token)) {
-                if (token_count < max_tokens) {
-                    if (!streamChunk(stream, &chunk_buf, tok, res.next_token, req_id, created, is_chat, &chunk_hb)) {
-                        stream_disconnected = true;
-                    }
-                    if (s_spec_count < s_spec_tokens.len) {
-                        s_spec_tokens[s_spec_count] = res.next_token;
-                        s_spec_count += 1;
-                    }
-                    token_count += 1;
-                }
+        }
+        // Stop sequence check against a rolling window of decoded text, so a
+        // stop sequence spanning several tokens still matches.
+        if (sampling.hasStop()) {
+            var stop_text_buf: [stream_decode_buf_size]u8 = undefined;
+            if (g_server.tokenizer.decodeOne(next, &stop_text_buf)) |stext| {
+                appendStopWindow(&s_stop_buf, &s_stop_len, stext);
+            } else {
+                // Fallback for oversized tokens: allocating batch decode.
+                const stok = [1]u32{next};
+                const stext = g_server.tokenizer.decode(&stok) catch |err| blk: {
+                    std.log.warn("req={d} stop seq decode failed (id={d}): {}", .{ log_request_id, next, err });
+                    break :blk null;
+                };
+                defer if (stext) |st| g_server.allocator.free(st);
+                if (stext) |st| appendStopWindow(&s_stop_buf, &s_stop_len, st);
             }
-            last = res.next_token;
-            if (g_server.isEog(res.next_token)) break;
+            if (sampling.matchesStop(s_stop_buf[0..s_stop_len])) {
+                token_count += 1;
+                break;
+            }
         }
-    } else {
-        // Standard streaming, token history for penalty tracking
-        const use_penalties_s = sampling.frequency_penalty != 0 or sampling.presence_penalty != 0 or sampling.repetition_penalty != 1.0 or sampling.dry_multiplier > 0;
-        var s_gen_tokens: [gen_ids_buf_size]u32 = undefined;
-        defer @memset(std.mem.sliceAsBytes(&s_gen_tokens), 0);
-        var s_gen_count: u32 = 0;
-        if (use_penalties_s and token_ids.len > 0 and !g_server.isEog(first_gen_token)) {
-            s_gen_tokens[0] = first_gen_token;
-            s_gen_count = 1;
+        if (!streamChunkLogprobs(stream, &chunk_buf, tok, next, req_id, created, is_chat, lp, &chunk_hb)) {
+            stream_disconnected = true;
+            break;
         }
-
-        var itl = ItlTracker.init();
-
-        var s_stop_buf: [scheduler_stop_buf_size]u8 = undefined;
-        defer @memset(&s_stop_buf, 0);
-        var s_stop_len: usize = 0;
-        if (sampling.hasStop() and token_count > 0) {
-            var first_text_buf: [stream_decode_buf_size]u8 = undefined;
-            if (g_server.tokenizer.decodeOne(first_gen_token, &first_text_buf)) |ft| appendStopWindow(&s_stop_buf, &s_stop_len, ft);
+        if (use_penalties_s and s_gen_count < gen_ids_buf_size) {
+            s_gen_tokens[s_gen_count] = next;
+            s_gen_count += 1;
         }
-
-        // Thinking budget state (Anthropic-style: limit reasoning token count).
-        const think_budget = sampling.thinking_budget_tokens;
-        var think_token_count: u32 = 0;
-        var in_think_block: bool = false;
-        var close_think_owned_s: ?[]u32 = null;
-        defer if (close_think_owned_s) |ids| g_server.allocator.free(ids);
-        const vocab_texts_s = g_server.tokenizer.getVocabTexts();
-        if (think_budget > 0) {
-            close_think_owned_s = g_server.tokenizer.encode("</think>") catch |err| blk: {
-                std.log.warn("req={d} tokenizing </think> marker failed ({}); thinking-budget stop detection is off", .{ log_request_id, err });
-                break :blk null;
-            };
-        }
-        const close_think_ids_s: []const u32 = close_think_owned_s orelse &.{};
-        // Check if the first token is the start of a thinking block
-        if (think_budget > 0 and token_ids.len > 0 and !g_server.isEog(first_gen_token) and first_gen_token < vocab_texts_s.len) {
-            const ft_text = vocab_texts_s[first_gen_token];
-            if (std.mem.find(u8, ft_text, "<think>") != null) in_think_block = true;
-            if (std.mem.find(u8, ft_text, "</think>") != null) in_think_block = false;
+        // Update thinking block state for next iteration (vocab lookup, no per-token alloc).
+        if (think_budget > 0 and next < vocab_texts_s.len) {
+            const tok_text = vocab_texts_s[next];
+            if (std.mem.find(u8, tok_text, "<think>") != null) in_think_block = true;
+            if (std.mem.find(u8, tok_text, "</think>") != null) in_think_block = false;
             if (in_think_block) think_token_count += 1;
         }
 
-        for (0..max_tokens -| 1) |_| {
-            if (token_ids.len == 0 or (token_count == 0 and g_server.isEog(first_gen_token))) break;
+        // Record inter-token latency
+        itl.sample();
 
-            // Jump decoding (streaming): skip forward pass when grammar has single valid token
-            if (use_grammar_s and !use_sampling_s) {
-                if (s_grammar) |*g| {
-                    if (s_grammar_state) |*gs| {
-                        if (g.singleValidToken(gs, s_vocab_texts)) |jump_tok| {
-                            const jt_raw_s = if (jump_tok < s_vocab_texts.len) s_vocab_texts[jump_tok] else "";
-                            gs.acceptToken(jt_raw_s);
-                            if (!streamChunk(stream, &chunk_buf, tok, jump_tok, req_id, created, is_chat, &chunk_hb)) {
-                                stream_disconnected = true;
-                                break;
-                            }
-                            last = jump_tok;
-                            token_count += 1;
-                            if (gs.isComplete()) break;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            var next = model.forward(last) catch |err| {
-                if (err != error.Cancelled) {
-                    std.log.warn("req={d} generation forward failed: {}", .{ log_request_id, err });
-                    stream_forward_failed = true;
-                }
-                break;
-            };
-            const s_logits = model.getLogits();
-            if (sampling.logit_bias_count > 0) {
-                math_ops.applyLogitBias(s_logits, &sampling.logit_bias_ids, &sampling.logit_bias_vals, sampling.logit_bias_count);
-            }
-            // Thinking budget: when in a think block and budget exhausted, heavily bias
-            // towards the end-of-thinking token to force the model out of reasoning.
-            if (think_budget > 0 and in_think_block and think_token_count >= think_budget) {
-                for (close_think_ids_s) |tid| {
-                    if (tid < @as(u32, @intCast(s_logits.len))) {
-                        s_logits[tid] += 100.0;
-                    }
-                }
-            }
-            if (sampling.repetition_penalty != 1.0 and s_gen_count > 0) {
-                math_ops.applyRepeatPenalty(s_logits, s_gen_tokens[0..s_gen_count], sampling.repetition_penalty);
-            }
-            if (sampling.dry_multiplier > 0 and s_gen_count > 0) {
-                math_ops.applyDry(s_logits, s_gen_tokens[0..s_gen_count], sampling.dry_multiplier, sampling.dry_allowed_length);
-            }
-            if (use_penalties_s) {
-                math_ops.applyPenalties(s_logits, s_gen_tokens[0..s_gen_count], sampling.frequency_penalty, sampling.presence_penalty);
-            }
-            if (use_grammar_s) {
-                if (s_grammar) |*g| {
-                    if (s_grammar_state) |*gs| {
-                        g.maskLogits(gs, s_logits, s_vocab_texts) catch {
-                            std.log.warn("req={d} stream grammar mask OOM", .{log_request_id});
-                            stream_forward_failed = true;
-                            _ = sseWriteData(stream, "{\"error\":\"grammar OOM\"}");
-                            break;
-                        };
-                        next = math_ops.argmax(s_logits);
-                    }
-                }
-            } else if (use_sampling_s) {
-                if (sampling.mirostat >= 2) {
-                    next = math_ops.sampleMirostat(s_logits, sampling.mirostat_tau, sampling.mirostat_eta, &mirostat_mu_s, sampling.temperature, prng_s.random());
-                } else {
-                    if (sampling.min_p > 0) math_ops.applyMinP(s_logits, sampling.min_p);
-                    if (sampling.xtc_probability > 0) math_ops.applyXtc(s_logits, sampling.xtc_probability, sampling.xtc_threshold, prng_s.random());
-                    next = math_ops.sampleToken(s_logits, sampling.temperature, sampling.top_k, sampling.top_p, prng_s.random());
-                }
-            } else if (use_penalties_s or sampling.logit_bias_count > 0) {
-                next = math_ops.argmax(s_logits);
-            }
-            // Compute logprobs before EOG/stop checks (logits still valid)
-            const lp: ?LogprobInfo = if (sampling.logprobs) computeLogprobs(s_logits, next, sampling.top_logprobs) else null;
-
-            if (g_server.isEog(next)) break;
-            // Accept in grammar
-            if (use_grammar_s and s_grammar_state != null) {
-                const s_raw_tok = if (next < s_vocab_texts.len) s_vocab_texts[next] else "";
-                s_grammar_state.?.acceptToken(s_raw_tok);
-                if (s_grammar_state.?.isComplete()) {
-                    if (!streamChunkLogprobs(stream, &chunk_buf, tok, next, req_id, created, is_chat, lp, &chunk_hb)) stream_disconnected = true;
-                    token_count += 1;
-                    break;
-                }
-            }
-            // Stop sequence check against a rolling window of decoded text, so a
-            // stop sequence spanning several tokens still matches.
-            if (sampling.hasStop()) {
-                var stop_text_buf: [stream_decode_buf_size]u8 = undefined;
-                if (g_server.tokenizer.decodeOne(next, &stop_text_buf)) |stext| {
-                    appendStopWindow(&s_stop_buf, &s_stop_len, stext);
-                } else {
-                    // Fallback for oversized tokens: allocating batch decode.
-                    const stok = [1]u32{next};
-                    const stext = g_server.tokenizer.decode(&stok) catch |err| blk: {
-                        std.log.warn("req={d} stop seq decode failed (id={d}): {}", .{ log_request_id, next, err });
-                        break :blk null;
-                    };
-                    defer if (stext) |st| g_server.allocator.free(st);
-                    if (stext) |st| appendStopWindow(&s_stop_buf, &s_stop_len, st);
-                }
-                if (sampling.matchesStop(s_stop_buf[0..s_stop_len])) {
-                    token_count += 1;
-                    break;
-                }
-            }
-            if (!streamChunkLogprobs(stream, &chunk_buf, tok, next, req_id, created, is_chat, lp, &chunk_hb)) {
-                stream_disconnected = true;
-                break;
-            }
-            if (use_penalties_s and s_gen_count < gen_ids_buf_size) {
-                s_gen_tokens[s_gen_count] = next;
-                s_gen_count += 1;
-            }
-            // Update thinking block state for next iteration (vocab lookup, no per-token alloc).
-            if (think_budget > 0 and next < vocab_texts_s.len) {
-                const tok_text = vocab_texts_s[next];
-                if (std.mem.find(u8, tok_text, "<think>") != null) in_think_block = true;
-                if (std.mem.find(u8, tok_text, "</think>") != null) in_think_block = false;
-                if (in_think_block) think_token_count += 1;
-            }
-
-            // Record inter-token latency
-            itl.sample();
-
-            last = next;
-            token_count += 1;
-        }
+        last = next;
+        token_count += 1;
     }
 
     // Send final chunk, usage chunk, and [DONE], skip if client already disconnected
@@ -7783,6 +7591,10 @@ pub const ServerConfig = struct {
     image_start_token_id: u32,
     image_end_token_id: u32,
     io: Io,
+    /// Speculative decoding settings from the CLI. The server has no
+    /// speculative decoding (every request runs on the scheduler, or on a
+    /// constrained direct path); `run` reads `draft_model` only to warn that
+    /// it is unused, and ignores `spec_tokens` and `tree_budget`.
     draft_model: ?*Model = null,
     spec_tokens: u32 = 5,
     tree_budget: u32 = 64,
@@ -7863,9 +7675,6 @@ pub fn run(config: ServerConfig) !void {
         .image_end_token_id = image_end_token_id,
         .io = io,
         .idem = Idempotency.Ledger.init(allocator),
-        .draft_model = config.draft_model,
-        .spec_tokens = config.spec_tokens,
-        .tree_budget = config.tree_budget,
         .sleep_after_s = config.sleep_after_s,
     };
     server.api_key = api_key;
@@ -7905,9 +7714,7 @@ pub fn run(config: ServerConfig) !void {
     defer if (server.html_gzip.len != 0) allocator.free(server.html_gzip);
     defer server.idem.deinit();
 
-    // Speculative decoding lives only on the direct generation paths, which
-    // --serve reaches for grammar, json_schema and json_mode requests, and
-    // those exclude it because the draft loop does not apply the constraint.
+    // The server has no speculative decoding (see ServerConfig.draft_model).
     if (config.draft_model != null) {
         std.log.warn("speculative decoding is not used by --serve: every request runs on the continuous-batching scheduler, which has none. The draft model stays loaded but idle.", .{});
     }
