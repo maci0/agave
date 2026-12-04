@@ -2017,7 +2017,13 @@ fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!gram
         eprint("Error: " ++ flag ++ " is not a valid grammar: {s}\n", .{@errorName(err)});
         usageExit();
     };
-    g.deinit();
+    defer g.deinit();
+    // Expanding the root catches left recursion and overdeep nesting now.
+    var state = g.initState() catch |err| {
+        eprint("Error: " ++ flag ++ " cannot be matched: {s}\n", .{@errorName(err)});
+        usageExit();
+    };
+    state.deinit();
 }
 
 fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
@@ -5407,7 +5413,7 @@ fn generateAndPrintInner(
             break :blk null;
         };
         if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
+            eprint("Error: grammar state init failed: {s}\n", .{@errorName(err)});
             break :blk null;
         };
     } else if (cli.grammar_string) |gs| {
@@ -5416,7 +5422,7 @@ fn generateAndPrintInner(
             break :blk null;
         };
         if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
+            eprint("Error: grammar state init failed: {s}\n", .{@errorName(err)});
             break :blk null;
         };
     } else if (cli.grammar_path) |path| {
@@ -5444,7 +5450,7 @@ fn generateAndPrintInner(
                         };
                         if (grammar != null) grammar_source_buf = b; // Grammar borrows into b
                         if (grammar) |*g| grammar_state = g.initState() catch |err| blk: {
-                            eprint("Error: grammar state init failed (OOM): {}\n", .{err});
+                            eprint("Error: grammar state init failed: {s}\n", .{@errorName(err)});
                             break :blk null;
                         };
                     } else |err| {

@@ -36,8 +36,6 @@ const max_rules: usize = 512;
 /// `error.GrammarTooLarge` rather than a silent drop, which would build a
 /// grammar that accepts fewer characters than it was written to.
 const max_char_class_ranges: usize = 64;
-const max_accept_depth: u32 = 32;
-const max_stack_growth_per_token: usize = max_accept_depth + 1;
 /// Byte-level BPE markers whose UTF-8 form opens with a C3 or C4 lead byte:
 /// Ġ (space), Ċ (newline), Ã (raw 0xC3). A leading byte pair that is not one of
 /// these is text, not a marker, and must reach the grammar intact.
@@ -76,6 +74,9 @@ pub const Element = struct {
     type: ElementType,
     lo: u32 = 0, // For char_range/char_not: low codepoint. For rule_ref: rule index.
     hi: u32 = 0, // For char_range/char_not: high codepoint (inclusive).
+    /// For the first element of a `char_not` class: how many consecutive
+    /// elements (one per range) form the class. Keeps `[^a][^b]` two classes.
+    run: u32 = 1,
 };
 
 /// A named grammar production rule consisting of a sequence of `Element`s.
@@ -83,6 +84,8 @@ pub const Element = struct {
 pub const Rule = struct {
     name: []const u8,
     elements: []Element,
+    /// Index of the first element of each alternative. Owned by the `Grammar`.
+    alt_starts: []const u32 = &.{},
 };
 
 // ── Grammar ─────────────────────────────────────────────────────
@@ -96,18 +99,18 @@ pub const Grammar = struct {
     rule_names: std.StringHashMap(u32),
 
     /// Errors from building a grammar with `parse` or `fromJsonSchema`.
-    pub const Error = error{ OutOfMemory, GrammarTooLarge, TooManyRules, UndefinedRule, MissingRootRule };
+    pub const Error = error{ OutOfMemory, GrammarTooLarge, TooManyRules, UndefinedRule, MissingRootRule, InvalidSchema };
 
     // Built-in grammars
     pub const json_grammar =
         \\root   ::= object | array
-        \\object ::= "{" ws (pair ("," ws pair)*)? ws "}"
-        \\pair   ::= ws string ws ":" ws value
-        \\array  ::= "[" ws (value ("," ws value)*)? ws "]"
+        \\object ::= "{" ws (pair (ws "," ws pair)*)? ws "}"
+        \\pair   ::= string ws ":" ws value
+        \\array  ::= "[" ws (value (ws "," ws value)*)? ws "]"
         \\value  ::= string | number | object | array | "true" | "false" | "null"
-        \\string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt] | "\\u" hex hex hex hex)* "\""
-        \\hex    ::= [0-9] | [a-f] | [A-F]
-        \\number ::= "-"? [0-9]+ ("." [0-9]+)? (("e" | "E") ("-" | "+")? [0-9]+)?
+        \\string ::= "\"" ([^"\\] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))* "\""
+        \\hex    ::= [0-9a-fA-F]
+        \\number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
         \\ws     ::= [ \t\n\r]*
     ;
 
@@ -135,85 +138,40 @@ pub const Grammar = struct {
         return parser.parseGrammar();
     }
 
-    /// Free all rule elements, the rules slice, and the rule-name map.
+    /// Free all rule elements, alternative indexes, the rules slice, and the rule-name map.
     pub fn deinit(self: *Grammar) void {
         for (self.rules) |rule| {
             self.allocator.free(rule.elements);
+            self.allocator.free(rule.alt_starts);
         }
         self.allocator.free(self.rules);
         self.rule_names.deinit();
     }
 
     /// Create a fresh `GrammarState` for constrained decoding, starting at the root rule.
-    /// Returns `error.OutOfMemory` if the stack allocation fails.
-    pub fn initState(self: *const Grammar) error{OutOfMemory}!GrammarState {
-        return try GrammarState.init(self);
+    /// See `GrammarState.init` for the errors.
+    pub fn initState(self: *const Grammar) error{ OutOfMemory, GrammarStateOverflow }!GrammarState {
+        return GrammarState.init(self);
     }
 
     /// Mask logits for tokens that don't match the grammar.
-    /// Sets disallowed token logits to -inf.
-    /// Returns `error.OutOfMemory` if the temporary test-state stack cannot be allocated
-    /// (callers must fail the request, not ignore).
-    pub fn maskLogits(self: *const Grammar, state: *GrammarState, logits: []f32, vocab: []const []const u8) error{OutOfMemory}!void {
-        if (state.completed) return;
-        if (state.stack.items.len == 0) return;
+    /// Sets disallowed token logits to -inf. Does not allocate: `state`
+    /// owns all scratch storage, so the error set is empty.
+    pub fn maskLogits(self: *const Grammar, state: *GrammarState, logits: []f32, vocab: []const []const u8) error{}!void {
+        std.debug.assert(state.grammar == self);
+        if (state.isComplete()) return;
 
-        // Reuse state.scratch across tokens so the test stack is allocated once.
-        // acceptCharInner recursion allows depth 0..max_accept_depth, each pushes at most 1 entry.
-        const src = state.stack.items;
-        try state.prepareScratch(src);
-        var test_state = GrammarState{
-            .grammar = self,
-            .stack = state.scratch,
-            .completed = state.completed,
-        };
-        defer state.scratch = test_state.stack;
-
-        // Build first-byte acceptance bitmap: test each byte 0..255 against current
-        // grammar state. Rejects ~90% of vocab tokens without per-token state copy.
-        var first_byte_valid: [256]bool = @splat(false);
-        for (0..256) |byte_val| {
-            test_state.stack.items.len = src.len;
-            @memcpy(test_state.stack.items.ptr[0..src.len], src);
-            test_state.completed = state.completed;
-            first_byte_valid[byte_val] = test_state.acceptChar(@intCast(byte_val));
-        }
+        // First-byte acceptance bitmap: rejects most of the vocabulary without
+        // walking the token text.
+        var first_byte_valid: [256]bool = undefined;
+        for (&first_byte_valid, 0..) |*valid, byte_val| valid.* = state.acceptsText(&.{@intCast(byte_val)});
 
         for (logits, 0..) |*logit, token_id| {
             if (token_id >= vocab.len) break;
             const text = vocab[token_id];
             if (text.len == 0) continue;
-
             const effective = getEffectiveText(text);
-            if (effective.len == 0) {
-                logit.* = -std.math.inf(f32);
-                continue;
-            }
-
-            // Fast reject via first-byte bitmap (avoids state copy for ~90% of tokens)
-            if (!first_byte_valid[effective[0]]) {
-                logit.* = -std.math.inf(f32);
-                continue;
-            }
-
-            // Full validation for tokens that pass first-byte check
-            test_state.stack.items.len = src.len;
-            @memcpy(test_state.stack.items.ptr[0..src.len], src);
-            test_state.completed = state.completed;
-
-            var valid = true;
-            for (effective) |c| {
-                if (test_state.completed) {
-                    // Grammar finished mid-token: remaining bytes violate it.
-                    valid = false;
-                    break;
-                }
-                if (!test_state.acceptChar(c)) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (!valid) {
+            if (effective.len == 0 or !first_byte_valid[effective[0]] or !state.acceptsText(effective)) {
                 logit.* = -std.math.inf(f32);
             }
         }
@@ -223,51 +181,18 @@ pub const Grammar = struct {
     /// return that token ID without needing a forward pass. Returns null if
     /// multiple tokens are valid (need model to choose) or zero tokens (grammar error).
     pub fn singleValidToken(self: *const Grammar, state: *GrammarState, vocab: []const []const u8) ?u32 {
-        if (state.completed) return null;
-        if (state.stack.items.len == 0) return null;
+        std.debug.assert(state.grammar == self);
+        if (state.isComplete()) return null;
 
-        const src = state.stack.items;
-        state.prepareScratch(src) catch return null;
-        var test_state = GrammarState{
-            .grammar = self,
-            .stack = state.scratch,
-            .completed = state.completed,
-        };
-        defer state.scratch = test_state.stack;
-
-        // First-byte bitmap: skip tokens whose first byte is rejected
-        var first_byte_valid: [256]bool = @splat(false);
-        for (0..256) |byte_val| {
-            test_state.stack.items.len = src.len;
-            @memcpy(test_state.stack.items.ptr[0..src.len], src);
-            test_state.completed = state.completed;
-            first_byte_valid[byte_val] = test_state.acceptChar(@intCast(byte_val));
-        }
+        var first_byte_valid: [256]bool = undefined;
+        for (&first_byte_valid, 0..) |*valid, byte_val| valid.* = state.acceptsText(&.{@intCast(byte_val)});
 
         var valid_id: ?u32 = null;
         for (vocab, 0..) |text, token_id| {
             if (text.len == 0) continue;
             const effective = getEffectiveText(text);
-            if (effective.len == 0) continue;
-
-            if (!first_byte_valid[effective[0]]) continue;
-
-            test_state.stack.items.len = src.len;
-            @memcpy(test_state.stack.items.ptr[0..src.len], src);
-            test_state.completed = state.completed;
-
-            var valid = true;
-            for (effective) |c| {
-                if (test_state.completed) {
-                    valid = false;
-                    break;
-                }
-                if (!test_state.acceptChar(c)) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (valid) {
+            if (effective.len == 0 or !first_byte_valid[effective[0]]) continue;
+            if (state.acceptsText(effective)) {
                 if (valid_id != null) return null;
                 valid_id = @intCast(token_id);
             }
@@ -299,241 +224,161 @@ pub const Grammar = struct {
 
 // ── Grammar State ───────────────────────────────────────────────
 
-const StackEntry = struct {
-    rule_id: u32,
-    elem_idx: u32,
+/// A position inside a rule: the element the stack will match next.
+const Pos = extern struct {
+    rule: u32,
+    elem: u32,
 };
 
-/// Tracks the constrained-decoding state machine: a stack of rule positions
-/// that advances as characters are accepted and detects grammar completion.
+/// Deepest rule stack a state may hold. A deeper stack (deep nesting, or
+/// left recursion, which never stops growing) overflows instead of growing.
+const max_stack_depth: usize = 128;
+/// Distinct stacks one state may hold after a character. The grammar is
+/// matched as a set of stacks so every alternative stays live until a
+/// character rules it out.
+const max_live_stacks: usize = 128;
+/// Rule positions summed over the live stacks.
+const max_live_positions: usize = max_live_stacks * 32;
+/// Stacks generated while expanding one character, before deduplication
+/// down to the live set.
+const max_work_stacks: usize = 512;
+const max_work_positions: usize = max_work_stacks * 32;
+
+/// A deduplicated set of rule stacks in one preallocated position pool.
+/// Fixed capacity: matching never allocates after `init`.
+const StackSet = struct {
+    positions: []Pos,
+    starts: []u32,
+    lens: []u32,
+    n: u32 = 0,
+    used: u32 = 0,
+
+    fn init(allocator: std.mem.Allocator, max_stacks: usize, max_positions: usize) error{OutOfMemory}!StackSet {
+        const positions = try allocator.alloc(Pos, max_positions);
+        errdefer allocator.free(positions);
+        const starts = try allocator.alloc(u32, max_stacks);
+        errdefer allocator.free(starts);
+        const lens = try allocator.alloc(u32, max_stacks);
+        return .{ .positions = positions, .starts = starts, .lens = lens };
+    }
+
+    fn deinit(self: *StackSet, allocator: std.mem.Allocator) void {
+        allocator.free(self.positions);
+        allocator.free(self.starts);
+        allocator.free(self.lens);
+    }
+
+    fn clear(self: *StackSet) void {
+        self.n = 0;
+        self.used = 0;
+    }
+
+    fn get(self: *const StackSet, i: usize) []const Pos {
+        return self.positions[self.starts[i]..][0..self.lens[i]];
+    }
+
+    /// Add `s` unless an equal stack is already present.
+    fn addUnique(self: *StackSet, s: []const Pos) error{GrammarStateOverflow}!void {
+        const bytes = std.mem.sliceAsBytes(s);
+        for (0..self.n) |i| {
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(self.get(i)), bytes)) return;
+        }
+        if (self.n == self.starts.len or self.used + s.len > self.positions.len) return error.GrammarStateOverflow;
+        @memcpy(self.positions[self.used..][0..s.len], s);
+        self.starts[self.n] = self.used;
+        self.lens[self.n] = @intCast(s.len);
+        self.used += @intCast(s.len);
+        self.n += 1;
+    }
+
+    fn copyFrom(self: *StackSet, other: *const StackSet) void {
+        std.debug.assert(other.n <= self.starts.len and other.used <= self.positions.len);
+        @memcpy(self.positions[0..other.used], other.positions[0..other.used]);
+        @memcpy(self.starts[0..other.n], other.starts[0..other.n]);
+        @memcpy(self.lens[0..other.n], other.lens[0..other.n]);
+        self.n = other.n;
+        self.used = other.used;
+    }
+};
+
+/// A stack under construction: a copy of a live stack plus the positions an
+/// expansion step pushes.
+const StackBuf = struct {
+    items: [max_stack_depth]Pos = undefined,
+    len: usize = 0,
+
+    fn from(s: []const Pos) StackBuf {
+        var b: StackBuf = .{};
+        @memcpy(b.items[0..s.len], s);
+        b.len = s.len;
+        return b;
+    }
+
+    fn push(self: *StackBuf, p: Pos) error{GrammarStateOverflow}!void {
+        if (self.len == max_stack_depth) return error.GrammarStateOverflow;
+        self.items[self.len] = p;
+        self.len += 1;
+    }
+
+    fn slice(self: *const StackBuf) []const Pos {
+        return self.items[0..self.len];
+    }
+};
+
+/// Tracks constrained decoding as the set of rule stacks consistent with the
+/// text accepted so far. Every stack's top is a character element ready to
+/// match, or the stack is empty (the root is fully matched). Alternatives
+/// therefore backtrack: a branch dies only when a character rules it out.
+/// All storage is allocated by `init`; accepting characters and masking
+/// logits do not allocate.
 pub const GrammarState = struct {
     grammar: *const Grammar,
-    stack: std.ArrayList(StackEntry),
-    completed: bool = false,
-    /// Reused by `maskLogits` / `singleValidToken` so each generated token does
-    /// not heap-allocate a fresh test stack.
-    scratch: std.ArrayList(StackEntry) = .empty,
+    live: StackSet,
+    /// Scratch for `acceptChar`, `maskLogits` and `singleValidToken`.
+    next: StackSet,
+    spare: StackSet,
+    work: StackSet,
 
-    /// Initialize a grammar state by pushing the root rule onto the stack.
-    /// Uses the grammar's allocator for stack storage.
-    pub fn init(grammar: *const Grammar) error{OutOfMemory}!GrammarState {
-        var state = GrammarState{
-            .grammar = grammar,
-            .stack = std.ArrayList(StackEntry).empty,
-        };
-        try state.stack.append(grammar.allocator, .{ .rule_id = grammar.root_id, .elem_idx = 0 });
+    /// Expand the root rule into the initial live set. Uses the grammar's
+    /// allocator. `error.GrammarStateOverflow` means the grammar expands past
+    /// the fixed capacity before the first character (left recursion, or
+    /// nesting deeper than `max_stack_depth`).
+    pub fn init(grammar: *const Grammar) error{ OutOfMemory, GrammarStateOverflow }!GrammarState {
+        const a = grammar.allocator;
+        var live = try StackSet.init(a, max_live_stacks, max_live_positions);
+        errdefer live.deinit(a);
+        var next = try StackSet.init(a, max_live_stacks, max_live_positions);
+        errdefer next.deinit(a);
+        var spare = try StackSet.init(a, max_live_stacks, max_live_positions);
+        errdefer spare.deinit(a);
+        var work = try StackSet.init(a, max_work_stacks, max_work_positions);
+        errdefer work.deinit(a);
+        var state = GrammarState{ .grammar = grammar, .live = live, .next = next, .spare = spare, .work = work };
+        state.work.clear();
+        for (grammar.rules[grammar.root_id].alt_starts) |start| {
+            try state.work.addUnique(&.{.{ .rule = grammar.root_id, .elem = start }});
+        }
+        state.live.clear();
+        try state.expand(&state.live);
         return state;
     }
 
-    /// Free the rule stack using the grammar's allocator.
+    /// Free the stack sets.
     pub fn deinit(self: *GrammarState) void {
-        self.stack.deinit(self.grammar.allocator);
-        self.scratch.deinit(self.grammar.allocator);
+        const a = self.grammar.allocator;
+        self.live.deinit(a);
+        self.next.deinit(a);
+        self.spare.deinit(a);
+        self.work.deinit(a);
     }
 
-    /// Reset `scratch` to a copy of `src` with room for acceptChar recursion.
-    fn prepareScratch(self: *GrammarState, src: []const StackEntry) error{OutOfMemory}!void {
-        const required_cap = src.len + max_stack_growth_per_token;
-        try self.scratch.ensureTotalCapacity(self.grammar.allocator, required_cap);
-        self.scratch.items.len = src.len;
-        if (src.len > 0) @memcpy(self.scratch.items[0..src.len], src);
-    }
-
-    /// Test whether byte `c` is accepted by the current grammar state.
-    /// Advances the state machine if accepted. Returns true if the byte matched.
+    /// Accept byte `c` if any live stack allows it. Returns false and leaves
+    /// the state unchanged when no stack does, or when matching would exceed
+    /// the fixed capacity.
     pub fn acceptChar(self: *GrammarState, c: u8) bool {
-        return self.acceptCharInner(c, 0);
-    }
-
-    fn acceptCharInner(self: *GrammarState, c: u8, depth: u32) bool {
-        if (depth > max_accept_depth or self.completed or self.stack.items.len == 0) return false;
-
-        const top = &self.stack.items[self.stack.items.len - 1];
-        if (top.rule_id >= self.grammar.rules.len) return false;
-        const rule = self.grammar.rules[top.rule_id];
-        if (top.elem_idx >= rule.elements.len) {
-            _ = self.stack.pop();
-            if (self.stack.items.len == 0) {
-                self.completed = true;
-                return false;
-            }
-            return self.acceptCharInner(c, depth + 1);
-        }
-
-        const elem = rule.elements[top.elem_idx];
-        switch (elem.type) {
-            .char_range => {
-                if (@as(u32, c) >= elem.lo and @as(u32, c) <= elem.hi) {
-                    top.elem_idx += 1;
-                    self.advancePastEnd();
-                    return true;
-                }
-                // Try next alternative in this rule
-                return self.tryNextAlternative(c, depth);
-            },
-            .char_not => {
-                const run_len: u32 = @intCast(self.countCharNotRun(top.rule_id, top.elem_idx));
-                if (self.charNotRunAccepts(c, top.rule_id, top.elem_idx, @intCast(run_len))) {
-                    top.elem_idx += run_len;
-                    self.advancePastEnd();
-                    return true;
-                }
-                return self.tryNextAlternative(c, depth);
-            },
-            .char_range_star => {
-                if (@as(u32, c) >= elem.lo and @as(u32, c) <= elem.hi) {
-                    return true; // match, stay at this element
-                }
-                // no match, advance past (zero matches ok)
-                top.elem_idx += 1;
-                self.advancePastEnd();
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .char_range_plus => unreachable, // decomposed to char_range + char_range_star by parser
-            .char_range_opt => {
-                // ? = zero or one
-                if (@as(u32, c) >= elem.lo and @as(u32, c) <= elem.hi) {
-                    top.elem_idx += 1;
-                    self.advancePastEnd();
-                    return true;
-                }
-                // No match, skip (zero matches ok)
-                top.elem_idx += 1;
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .char_not_star => {
-                const run_len: u32 = @intCast(self.countCharNotRun(top.rule_id, top.elem_idx));
-                if (self.charNotRunAccepts(c, top.rule_id, top.elem_idx, @intCast(run_len))) {
-                    return true; // match, stay at this run
-                }
-                top.elem_idx += run_len;
-                self.advancePastEnd();
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .char_not_plus => unreachable, // decomposed to char_not + char_not_star by parser
-            .char_not_opt => {
-                const run_len: u32 = @intCast(self.countCharNotRun(top.rule_id, top.elem_idx));
-                if (self.charNotRunAccepts(c, top.rule_id, top.elem_idx, @intCast(run_len))) {
-                    top.elem_idx += run_len;
-                    self.advancePastEnd();
-                    return true;
-                }
-                top.elem_idx += run_len;
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .rule_ref => {
-                top.elem_idx += 1;
-                self.stack.append(self.grammar.allocator, .{ .rule_id = elem.lo, .elem_idx = 0 }) catch return false;
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .rule_ref_star => {
-                // Try matching the subrule; if it fails, skip (zero matches ok)
-                const saved_len = self.stack.items.len;
-                const saved_completed = self.completed;
-                self.stack.append(self.grammar.allocator, .{ .rule_id = elem.lo, .elem_idx = 0 }) catch return false;
-                if (self.acceptCharInner(c, depth + 1)) return true;
-                // Subrule didn't match, restore and advance past. Index the
-                // entry again: the append may have reallocated the stack.
-                self.stack.shrinkRetainingCapacity(saved_len);
-                self.completed = saved_completed;
-                self.stack.items[saved_len - 1].elem_idx += 1;
-                self.advancePastEnd();
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .rule_ref_opt => {
-                // Try matching subrule once; if fails, skip
-                const saved_len = self.stack.items.len;
-                const saved_completed = self.completed;
-                top.elem_idx += 1; // advance past regardless
-                self.stack.append(self.grammar.allocator, .{ .rule_id = elem.lo, .elem_idx = 0 }) catch return false;
-                if (self.acceptCharInner(c, depth + 1)) return true;
-                // Didn't match, restore and try without
-                self.stack.shrinkRetainingCapacity(saved_len);
-                self.completed = saved_completed;
-                self.advancePastEnd();
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .rule_ref_plus => unreachable, // decomposed to rule_ref + rule_ref_star by parser
-            .alt => {
-                // Skip past this alt marker
-                top.elem_idx += 1;
-                return self.acceptCharInner(c, depth + 1);
-            },
-            .end => {
-                _ = self.stack.pop();
-                if (self.stack.items.len == 0) {
-                    self.completed = true;
-                    return false;
-                }
-                return self.acceptCharInner(c, depth + 1);
-            },
-        }
-    }
-
-    fn advancePastEnd(self: *GrammarState) void {
-        while (self.stack.items.len > 0) {
-            const t = &self.stack.items[self.stack.items.len - 1];
-            if (t.rule_id >= self.grammar.rules.len) break;
-            const r = self.grammar.rules[t.rule_id];
-            if (t.elem_idx < r.elements.len and r.elements[t.elem_idx].type != .end and r.elements[t.elem_idx].type != .alt) break;
-            // Skip past end/alt markers
-            if (t.elem_idx < r.elements.len and r.elements[t.elem_idx].type == .alt) {
-                // Skip remaining alternatives (we already matched one)
-                while (t.elem_idx < r.elements.len and r.elements[t.elem_idx].type != .end) : (t.elem_idx += 1) {}
-            }
-            if (t.elem_idx >= r.elements.len or r.elements[t.elem_idx].type == .end) {
-                _ = self.stack.pop();
-                if (self.stack.items.len == 0) {
-                    self.completed = true;
-                    return;
-                }
-            } else break;
-        }
-    }
-
-    fn tryNextAlternative(self: *GrammarState, c: u8, depth: u32) bool {
-        if (self.stack.items.len == 0) return false;
-        const top = &self.stack.items[self.stack.items.len - 1];
-        if (top.rule_id >= self.grammar.rules.len) return false;
-        const rule = self.grammar.rules[top.rule_id];
-        var idx = top.elem_idx;
-        if (idx < rule.elements.len and rule.elements[idx].type == .char_not) {
-            idx = std.math.add(u32, idx, std.math.cast(u32, self.countCharNotRun(top.rule_id, idx)) orelse 1) catch 1;
-        } else {
-            idx = std.math.add(u32, idx, 1) catch return false;
-        }
-        while (idx < rule.elements.len) : (idx += 1) {
-            if (rule.elements[idx].type == .alt) {
-                top.elem_idx = idx + 1;
-                return self.acceptCharInner(c, depth + 1);
-            }
-            if (rule.elements[idx].type == .end) break;
-        }
-        return false;
-    }
-
-    fn countCharNotRun(self: *const GrammarState, rule_id: u32, start: u32) usize {
-        if (rule_id >= self.grammar.rules.len) return 1;
-        const elems = self.grammar.rules[rule_id].elements;
-        var n: usize = 0;
-        var i = start;
-        while (i < elems.len and elems[i].type == .char_not) : (i += 1) {
-            n += 1;
-        }
-        return if (n == 0) 1 else n;
-    }
-
-    fn charNotRunAccepts(self: *const GrammarState, c: u8, rule_id: u32, start: u32, run_len: usize) bool {
-        if (rule_id >= self.grammar.rules.len) return false;
-        const elems = self.grammar.rules[rule_id].elements;
-        const uc: u32 = @as(u32, c);
-        for (0..run_len) |k| {
-            const idx = start + k;
-            if (idx >= elems.len) break;
-            const e = elems[idx];
-            if (e.type != .char_not) break;
-            if (uc >= e.lo and uc <= e.hi) return false;
-        }
+        self.step(&self.live, c, &self.next) catch return false;
+        if (self.next.n == 0) return false;
+        std.mem.swap(StackSet, &self.live, &self.next);
         return true;
     }
 
@@ -542,14 +387,141 @@ pub const GrammarState = struct {
     pub fn acceptToken(self: *GrammarState, text: []const u8) void {
         const effective = Grammar.getEffectiveText(text);
         for (effective) |c| {
-            if (self.completed) break;
+            if (self.isComplete()) break;
             if (!self.acceptChar(c)) break;
         }
     }
 
-    /// Returns true if the grammar has reached a terminal state (all rules satisfied).
+    /// True when the root is fully matched and no alternative can take more text.
     pub fn isComplete(self: *const GrammarState) bool {
-        return self.completed;
+        return completeSet(&self.live);
+    }
+
+    fn completeSet(set: *const StackSet) bool {
+        return set.n == 1 and set.lens[0] == 0;
+    }
+
+    /// Whether `text` can follow the live set in full. Uses `next` and
+    /// `spare` as scratch; `live` is untouched.
+    fn acceptsText(self: *GrammarState, text: []const u8) bool {
+        var src: *StackSet = &self.live;
+        var dst: *StackSet = &self.next;
+        for (text) |c| {
+            if (completeSet(src)) return false; // grammar finished mid-token
+            self.step(src, c, dst) catch return false;
+            if (dst.n == 0) return false;
+            src = dst;
+            dst = if (dst == &self.next) &self.spare else &self.next;
+        }
+        return true;
+    }
+
+    /// Match `c` against every stack in `src` and write the expanded result to `dst`.
+    fn step(self: *GrammarState, src: *const StackSet, c: u8, dst: *StackSet) error{GrammarStateOverflow}!void {
+        const rules = self.grammar.rules;
+        self.work.clear();
+        for (0..src.n) |i| {
+            const s = src.get(i);
+            if (s.len == 0) continue;
+            const top = s[s.len - 1];
+            const elems = rules[top.rule].elements;
+            const e = elems[top.elem];
+            const uc: u32 = c;
+            var b = StackBuf.from(s[0 .. s.len - 1]);
+            switch (e.type) {
+                .char_range, .char_range_opt => {
+                    if (uc < e.lo or uc > e.hi) continue;
+                    try pushCont(&b, elems, top.rule, top.elem + 1);
+                },
+                .char_range_star => {
+                    if (uc < e.lo or uc > e.hi) continue;
+                    b = StackBuf.from(s); // match and stay on the repetition
+                },
+                .char_not, .char_not_opt, .char_not_star => {
+                    const run = e.run;
+                    if (!charNotAccepts(elems[top.elem..][0..run], uc)) continue;
+                    if (e.type == .char_not_star) {
+                        b = StackBuf.from(s);
+                    } else {
+                        try pushCont(&b, elems, top.rule, top.elem + run);
+                    }
+                },
+                // Expansion leaves only character elements on top.
+                else => unreachable,
+            }
+            try self.work.addUnique(b.slice());
+        }
+        dst.clear();
+        try self.expand(dst);
+    }
+
+    /// Expand every stack in `work` until its top is a character element or
+    /// it is empty, and add those to `dst`. `work` grows as it is processed;
+    /// its deduplication ends cycles that consume no input.
+    fn expand(self: *GrammarState, dst: *StackSet) error{GrammarStateOverflow}!void {
+        const rules = self.grammar.rules;
+        var wi: usize = 0;
+        while (wi < self.work.n) : (wi += 1) {
+            const s = self.work.get(wi);
+            if (s.len == 0) {
+                try dst.addUnique(s);
+                continue;
+            }
+            const top = s[s.len - 1];
+            const elems = rules[top.rule].elements;
+            const e = elems[top.elem];
+            const base = s[0 .. s.len - 1];
+            switch (e.type) {
+                .end, .alt => try self.work.addUnique(base), // alternative finished
+                .char_range, .char_not => try dst.addUnique(s),
+                .char_range_star, .char_range_opt, .char_not_star, .char_not_opt => {
+                    try dst.addUnique(s);
+                    const run: u32 = if (e.type == .char_not_star or e.type == .char_not_opt)
+                        e.run
+                    else
+                        1;
+                    var skip = StackBuf.from(base);
+                    try pushCont(&skip, elems, top.rule, top.elem + run);
+                    try self.work.addUnique(skip.slice());
+                },
+                .rule_ref, .rule_ref_opt, .rule_ref_star => {
+                    if (e.type != .rule_ref) {
+                        var skip = StackBuf.from(base);
+                        try pushCont(&skip, elems, top.rule, top.elem + 1);
+                        try self.work.addUnique(skip.slice());
+                    }
+                    for (rules[e.lo].alt_starts) |start| {
+                        var enter = StackBuf.from(base);
+                        if (e.type == .rule_ref_star) {
+                            try enter.push(top); // come back to repeat
+                        } else {
+                            try pushCont(&enter, elems, top.rule, top.elem + 1);
+                        }
+                        try enter.push(.{ .rule = e.lo, .elem = start });
+                        try self.work.addUnique(enter.slice());
+                    }
+                },
+                // The parser rewrites x+ as x x*.
+                .char_range_plus, .char_not_plus, .rule_ref_plus => unreachable,
+            }
+        }
+    }
+
+    /// Push the continuation at `elem` unless the alternative ends there, so a
+    /// finished rule leaves the stack instead of waiting to be popped (keeps
+    /// right recursion at constant depth).
+    fn pushCont(b: *StackBuf, elems: []const Element, rule: u32, elem: u32) error{GrammarStateOverflow}!void {
+        switch (elems[elem].type) {
+            .end, .alt => {},
+            else => try b.push(.{ .rule = rule, .elem = elem }),
+        }
+    }
+
+    fn charNotAccepts(run: []const Element, c: u32) bool {
+        for (run) |e| {
+            if (c >= e.lo and c <= e.hi) return false;
+        }
+        return true;
     }
 };
 
@@ -580,7 +552,10 @@ const Parser = struct {
 
     fn parseGrammar(self: *Parser) !Grammar {
         errdefer {
-            for (self.rules.items) |rule| self.allocator.free(rule.elements);
+            for (self.rules.items) |rule| {
+                self.allocator.free(rule.elements);
+                self.allocator.free(rule.alt_starts);
+            }
             self.rules.deinit(self.allocator);
             self.elements.deinit(self.allocator);
             self.unresolved.deinit(self.allocator);
@@ -654,6 +629,18 @@ const Parser = struct {
         self.unresolved.deinit(self.allocator);
         self.unresolved = .empty;
         const root_id = self.rule_names.get("root") orelse return error.MissingRootRule;
+        for (self.rules.items) |*rule| {
+            var n_alts: usize = 1;
+            for (rule.elements) |e| n_alts += @intFromBool(e.type == .alt);
+            const starts = try self.allocator.alloc(u32, n_alts);
+            starts[0] = 0;
+            var k: usize = 1;
+            for (rule.elements, 0..) |e, i| if (e.type == .alt) {
+                starts[k] = @intCast(i + 1);
+                k += 1;
+            };
+            rule.alt_starts = starts;
+        }
         return Grammar{
             .allocator = self.allocator,
             .rules = try self.rules.toOwnedSlice(self.allocator),
@@ -724,6 +711,7 @@ const Parser = struct {
         self.skipWs();
         if (self.pos >= self.input.len) return;
 
+        const elem_start = self.elements.items.len;
         const c = self.input[self.pos];
         if (c == '"') {
             try self.parseString();
@@ -742,57 +730,33 @@ const Parser = struct {
             self.pos += 1;
         }
 
-        // Handle repetition modifiers: *, +, ?
+        // Repetition modifiers: *, +, ? apply to the whole element just parsed.
         if (self.pos < self.input.len) {
             const mod = self.input[self.pos];
             if (mod == '*' or mod == '+' or mod == '?') {
                 self.pos += 1;
-                if (self.elements.items.len > 0) {
-                    const last = &self.elements.items[self.elements.items.len - 1];
-                    switch (last.type) {
-                        .char_range => {
-                            if (mod == '+') {
-                                // x+ → x x* (one mandatory + zero or more)
-                                const lo = last.lo;
-                                const hi = last.hi;
-                                try self.elements.append(self.allocator, .{ .type = .char_range_star, .lo = lo, .hi = hi });
-                            } else {
-                                last.type = switch (mod) {
-                                    '*' => .char_range_star,
-                                    '?' => .char_range_opt,
-                                    else => last.type,
-                                };
-                            }
-                        },
-                        .char_not => {
-                            if (mod == '+') {
-                                // x+ → x x* (one mandatory + zero or more)
-                                const lo = last.lo;
-                                const hi = last.hi;
-                                try self.elements.append(self.allocator, .{ .type = .char_not_star, .lo = lo, .hi = hi });
-                            } else {
-                                last.type = switch (mod) {
-                                    '*' => .char_not_star,
-                                    '?' => .char_not_opt,
-                                    else => last.type,
-                                };
-                            }
-                        },
-                        .rule_ref => {
-                            if (mod == '+') {
-                                // rule+ → rule rule* (one mandatory + zero or more)
-                                const rule_id = last.lo;
-                                try self.elements.append(self.allocator, .{ .type = .rule_ref_star, .lo = rule_id });
-                            } else {
-                                last.type = switch (mod) {
-                                    '*' => .rule_ref_star,
-                                    '?' => .rule_ref_opt,
-                                    else => last.type,
-                                };
-                            }
-                        },
-                        else => {},
-                    }
+                const produced = self.elements.items.len - elem_start;
+                if (produced == 0) return; // `""*`: nothing to repeat
+                // A multi-character string or a multi-range negated class
+                // repeats as a unit only inside its own rule.
+                if (produced > 1) try self.replaceWithSyntheticRule(elem_start);
+                const last = &self.elements.items[self.elements.items.len - 1];
+                const star: ElementType, const opt: ElementType = switch (last.type) {
+                    .char_range => .{ .char_range_star, .char_range_opt },
+                    .char_not => .{ .char_not_star, .char_not_opt },
+                    .rule_ref => .{ .rule_ref_star, .rule_ref_opt },
+                    else => unreachable, // parsing emits only these as a lone element
+                };
+                switch (mod) {
+                    // x+ is x x*: one mandatory match, then zero or more.
+                    '+' => {
+                        var rest = last.*;
+                        rest.type = star;
+                        try self.elements.append(self.allocator, rest);
+                    },
+                    '*' => last.type = star,
+                    '?' => last.type = opt,
+                    else => unreachable,
                 }
             }
         }
@@ -887,14 +851,21 @@ const Parser = struct {
             n_ranges += 1;
         }
         if (self.pos < self.input.len) self.pos += 1;
-        // Single range: emit directly (no .alt needed).
-        // Negated classes: emit all ranges sequentially (acceptCharInner handles
-        // char_not by checking all consecutive char_not elements before accepting).
-        if (n_ranges <= 1 or negate) {
-            const elem_type: ElementType = if (negate) .char_not else .char_range;
-            for (ranges[0..n_ranges]) |r| {
-                try self.elements.append(self.allocator, .{ .type = elem_type, .lo = r.lo, .hi = r.hi });
+        // An empty range (lo > hi): `[]` matches nothing, `[^]` matches any byte.
+        if (n_ranges == 0) {
+            try self.elements.append(self.allocator, .{ .type = if (negate) .char_not else .char_range, .lo = 1, .hi = 0 });
+            return;
+        }
+        // Negated class: one element per range, the first carrying the count,
+        // matched together as one class.
+        if (negate) {
+            for (ranges[0..n_ranges], 0..) |r, i| {
+                try self.elements.append(self.allocator, .{ .type = .char_not, .lo = r.lo, .hi = r.hi, .run = if (i == 0) @intCast(n_ranges) else 1 });
             }
+            return;
+        }
+        if (n_ranges == 1) {
+            try self.elements.append(self.allocator, .{ .type = .char_range, .lo = ranges[0].lo, .hi = ranges[0].hi });
             return;
         }
         // Multi-range non-negated class: a synthetic rule of one-range
@@ -939,6 +910,23 @@ const Parser = struct {
 
 // ── JSON Schema → GBNF Converter ────────────────────────────────
 
+/// Primitive rules every converted schema can reference.
+const schema_shared_rules =
+    \\string ::= "\"" ([^"\\] | "\\" (["\\/bfnrt] | "u" hex hex hex hex))* "\""
+    \\hex ::= [0-9a-fA-F]
+    \\number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+    \\integer ::= "-"? ("0" | [1-9] [0-9]*)
+    \\boolean ::= "true" | "false"
+    \\null ::= "null"
+    \\ws ::= [ \t\n\r]*
+    \\value ::= object | array | string | number | boolean | null
+    \\object ::= "{" ws (string ws ":" ws value (ws "," ws string ws ":" ws value)*)? ws "}"
+    \\array ::= "[" ws (value (ws "," ws value)*)? ws "]"
+    \\
+;
+
+/// Converts a JSON schema, parsed with std.json, to GBNF. Keywords are read
+/// only from the schema object they belong to, never from nested schemas.
 const SchemaConverter = struct {
     allocator: std.mem.Allocator,
     rules: std.ArrayList(u8),
@@ -954,296 +942,137 @@ const SchemaConverter = struct {
         self.rules.deinit(self.allocator);
     }
 
-    fn convert(self: *SchemaConverter, schema_json: []const u8) ![]u8 {
-        // Shared primitive rules
-        try self.emit("string ::= \"\\\"\" ([^\"\\\\] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\"\n");
-        try self.emit("number ::= \"-\"? [0-9]+ (\".\" [0-9]+)?\n");
-        try self.emit("integer ::= \"-\"? [0-9]+\n");
-        try self.emit("boolean ::= \"true\" | \"false\"\n");
-        try self.emit("null ::= \"null\"\n");
-        try self.emit("ws ::= [ \\t\\n\\r]*\n");
-        try self.emit("value ::= string | number | boolean | null\n");
+    const ConvertError = error{ OutOfMemory, InvalidSchema, GrammarTooLarge };
 
-        try self.emitRule("root", schema_json, 0);
+    /// Return the GBNF text for `schema_json`, owned by the caller.
+    fn convert(self: *SchemaConverter, schema_json: []const u8) ConvertError![]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        // Numbers stay as their source text so enum literals match it exactly.
+        const schema = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), schema_json, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSchema,
+        };
+        try self.emit(schema_shared_rules);
+        try self.emitRule(arena.allocator(), "root", schema, 0);
         return self.rules.toOwnedSlice(self.allocator);
     }
 
-    const ConvertError = error{OutOfMemory};
-    fn emitRule(self: *SchemaConverter, name: []const u8, schema: []const u8, depth: usize) ConvertError!void {
-        if (depth > max_schema_depth) {
-            // Emit a permissive catch-all so the rule name resolves instead of
-            // silently leaving it undefined (which maps to rule 0 via orelse 0).
-            try self.emit(name);
-            try self.emit(" ::= value\n");
-            return;
-        }
-        const type_str = extractJsonStr(schema, "type");
+    fn emitRule(self: *SchemaConverter, arena: std.mem.Allocator, name: []const u8, schema: std.json.Value, depth: usize) ConvertError!void {
+        // Past the depth limit, or a non-object schema (`true`, `{}`'s
+        // boolean form): accept any JSON value.
+        const obj = switch (schema) {
+            .object => |o| o,
+            else => return self.emitAlias(name, "value"),
+        };
+        if (depth > max_schema_depth) return self.emitAlias(name, "value");
 
-        // Check for enum first
-        if (findJsonArray(schema, "enum")) |enum_content| {
+        if (obj.get("enum")) |values| {
+            const items = switch (values) {
+                .array => |a| a.items,
+                else => return error.InvalidSchema,
+            };
+            if (items.len == 0) return error.InvalidSchema;
             try self.emit(name);
             try self.emit(" ::= ");
-            try self.emitEnum(enum_content);
+            for (items, 0..) |v, i| {
+                if (i > 0) try self.emit(" | ");
+                try self.emitJsonLiteral(arena, v);
+            }
             try self.emit("\n");
             return;
         }
 
-        if (type_str) |t| {
-            if (std.mem.eql(u8, t, "object")) {
-                try self.emitObject(name, schema, depth);
-                return;
-            } else if (std.mem.eql(u8, t, "array")) {
-                try self.emitArray(name, schema, depth);
-                return;
-            }
-        }
+        const type_name = if (obj.get("type")) |t| switch (t) {
+            .string => |s| s,
+            else => return error.InvalidSchema,
+        } else return self.emitAlias(name, "value");
+
+        if (std.mem.eql(u8, type_name, "object")) return self.emitObject(arena, name, obj, depth);
+        if (std.mem.eql(u8, type_name, "array")) return self.emitArray(arena, name, obj, depth);
         const simple_types = [_][]const u8{ "string", "number", "integer", "boolean", "null" };
-        const rule_name = if (type_str) |t| blk: {
-            for (simple_types) |st| {
-                if (std.mem.eql(u8, t, st)) break :blk st;
-            }
-            break :blk "value";
-        } else "value";
+        for (simple_types) |st| {
+            if (std.mem.eql(u8, type_name, st)) return self.emitAlias(name, st);
+        }
+        return error.InvalidSchema;
+    }
+
+    fn emitAlias(self: *SchemaConverter, name: []const u8, target: []const u8) ConvertError!void {
         try self.emit(name);
         try self.emit(" ::= ");
-        try self.emit(rule_name);
+        try self.emit(target);
         try self.emit("\n");
     }
 
-    fn emitObject(self: *SchemaConverter, name: []const u8, schema: []const u8, depth: usize) ConvertError!void {
-        const props_content = findJsonObject(schema, "properties") orelse {
-            try self.emit(name);
-            try self.emit(" ::= \"{\" ws \"}\" | \"{\" ws string ws \":\" ws value (ws \",\" ws string ws \":\" ws value)* ws \"}\"\n");
-            return;
-        };
-
-        // Parse property names and their schemas
-        var prop_names: [max_json_properties][]const u8 = undefined;
-        var prop_schemas: [max_json_properties][]const u8 = undefined;
-        var n_props: usize = 0;
-
-        var pi: usize = 0;
-        while (pi < props_content.len and n_props < max_json_properties) {
-            // Skip to next property key
-            pi = skipWsSchema(props_content, pi);
-            if (pi >= props_content.len or props_content[pi] != '"') break;
-
-            const key_start = pi + 1;
-            pi = key_start;
-            while (pi < props_content.len and props_content[pi] != '"') : (pi += 1) {}
-            const key_end = pi;
-            if (pi < props_content.len) pi += 1; // skip closing "
-
-            // Skip to colon + value
-            pi = skipWsSchema(props_content, pi);
-            if (pi < props_content.len and props_content[pi] == ':') pi += 1;
-            pi = skipWsSchema(props_content, pi);
-
-            // Find the schema object for this property
-            const val_start = pi;
-            pi = skipJsonValue(props_content, pi);
-            const val_end = pi;
-
-            prop_names[n_props] = props_content[key_start..key_end];
-            prop_schemas[n_props] = props_content[val_start..val_end];
-            n_props += 1;
-
-            // Skip comma
-            pi = skipWsSchema(props_content, pi);
-            if (pi < props_content.len and props_content[pi] == ',') pi += 1;
-        }
-
-        if (n_props == 0) {
+    fn emitObject(self: *SchemaConverter, arena: std.mem.Allocator, name: []const u8, obj: std.json.ObjectMap, depth: usize) ConvertError!void {
+        const props = if (obj.get("properties")) |p| switch (p) {
+            .object => |o| o,
+            else => return error.InvalidSchema,
+        } else return self.emitAlias(name, "object");
+        if (props.count() == 0) {
             try self.emit(name);
             try self.emit(" ::= \"{\" ws \"}\"\n");
             return;
         }
+        if (props.count() > max_json_properties) return error.GrammarTooLarge;
 
-        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws root-0 "," ... "}", then
-        // one sub-rule per property. The line is finished first: a sub-rule
-        // written mid-line would land inside this rule's body.
+        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws root-0 ws "," ws ... ws "}",
+        // then one sub-rule per property. The line is finished first: a
+        // sub-rule written mid-line would land inside this rule's body.
         var sub_name_bufs: [max_json_properties][max_rule_name_len]u8 = undefined;
         var sub_names: [max_json_properties][]const u8 = undefined;
         try self.emit(name);
         try self.emit(" ::= \"{\" ws ");
-        for (0..n_props) |i| {
-            if (i > 0) try self.emit(" \",\" ws ");
-            try self.emit("\"\\\"");
-            try self.emit(prop_names[i]);
-            try self.emit("\\\"\" ws \":\" ws ");
+        for (props.keys(), 0..) |key, i| {
+            if (i > 0) try self.emit(" ws \",\" ws ");
+            try self.emitJsonLiteral(arena, .{ .string = key });
+            try self.emit(" ws \":\" ws ");
             // Index, not property name: unique, and always a valid rule name.
             sub_names[i] = std.mem.print(&sub_name_bufs[i], "{s}-{d}", .{ name, i }) catch unreachable; // max_rule_name_len covers max_schema_depth
             try self.emit(sub_names[i]);
         }
         try self.emit(" ws \"}\"\n");
-        for (0..n_props) |i| try self.emitRule(sub_names[i], prop_schemas[i], depth + 1);
+        for (props.values(), 0..) |prop_schema, i| try self.emitRule(arena, sub_names[i], prop_schema, depth + 1);
     }
 
-    fn emitArray(self: *SchemaConverter, name: []const u8, schema: []const u8, depth: usize) ConvertError!void {
-        const items_schema = findJsonObject(schema, "items");
-
-        var item_rule: []const u8 = "value";
+    fn emitArray(self: *SchemaConverter, arena: std.mem.Allocator, name: []const u8, obj: std.json.ObjectMap, depth: usize) ConvertError!void {
         var sub_name_buf: [max_rule_name_len]u8 = undefined;
-        if (items_schema) |is| {
+        const item_rule: []const u8 = if (obj.get("items")) |items| blk: {
             const sub = std.mem.print(&sub_name_buf, "{s}-i", .{name}) catch unreachable; // max_rule_name_len covers max_schema_depth
-            try self.emitRule(sub, is, depth + 1);
-            item_rule = sub;
-        }
+            try self.emitRule(arena, sub, items, depth + 1);
+            break :blk sub;
+        } else "value";
 
         try self.emit(name);
         try self.emit(" ::= \"[\" ws (");
         try self.emit(item_rule);
-        try self.emit(" (\",\" ws ");
+        try self.emit(" (ws \",\" ws ");
         try self.emit(item_rule);
         try self.emit(")*)? ws \"]\"\n");
     }
 
-    fn emitEnum(self: *SchemaConverter, content: []const u8) ConvertError!void {
-        var ei: usize = 0;
-        var first = true;
-        while (ei < content.len) {
-            ei = skipWsSchema(content, ei);
-            if (ei >= content.len) break;
-            if (content[ei] == '"') {
-                const str_start = ei + 1;
-                ei = str_start;
-                while (ei < content.len and content[ei] != '"') : (ei += 1) {}
-                const str_end = ei;
-                if (ei < content.len) ei += 1;
-                if (!first) try self.emit(" | ");
-                try self.emit("\"");
-                try self.emit(content[str_start..str_end]);
-                try self.emit("\"");
-                first = false;
-            } else if (content[ei] == ',') {
-                ei += 1;
-            } else if (content[ei] == '-' or (content[ei] >= '0' and content[ei] <= '9')) {
-                // Numeric literal (integer or float, possibly negative)
-                const lit_start = ei;
-                if (content[ei] == '-') ei += 1;
-                while (ei < content.len and ((content[ei] >= '0' and content[ei] <= '9') or content[ei] == '.' or content[ei] == 'e' or content[ei] == 'E' or content[ei] == '+' or content[ei] == '-')) : (ei += 1) {}
-                if (!first) try self.emit(" | ");
-                try self.emit("\"");
-                try self.emit(content[lit_start..ei]);
-                try self.emit("\"");
-                first = false;
-            } else if (ei + 4 <= content.len and std.mem.eql(u8, content[ei..][0..4], "true")) {
-                if (!first) try self.emit(" | ");
-                try self.emit("\"true\"");
-                ei += 4;
-                first = false;
-            } else if (ei + 5 <= content.len and std.mem.eql(u8, content[ei..][0..5], "false")) {
-                if (!first) try self.emit(" | ");
-                try self.emit("\"false\"");
-                ei += 5;
-                first = false;
-            } else if (ei + 4 <= content.len and std.mem.eql(u8, content[ei..][0..4], "null")) {
-                if (!first) try self.emit(" | ");
-                try self.emit("\"null\"");
-                ei += 4;
-                first = false;
-            } else {
-                ei += 1;
+    /// Emit a GBNF literal matching the JSON text of `v`: strings keep their
+    /// quotes and escapes, numbers their source text.
+    fn emitJsonLiteral(self: *SchemaConverter, arena: std.mem.Allocator, v: std.json.Value) ConvertError!void {
+        const json_text = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory;
+        try self.emit("\"");
+        for (json_text) |ch| {
+            switch (ch) {
+                '"', '\\' => {
+                    try self.rules.append(self.allocator, '\\');
+                    try self.rules.append(self.allocator, ch);
+                },
+                '\n' => try self.emit("\\n"),
+                '\r' => try self.emit("\\r"),
+                '\t' => try self.emit("\\t"),
+                else => try self.rules.append(self.allocator, ch),
             }
         }
+        try self.emit("\"");
     }
 
     fn emit(self: *SchemaConverter, s: []const u8) ConvertError!void {
         try self.rules.appendSlice(self.allocator, s);
-    }
-
-    // Simple JSON field extraction for schema parsing
-    fn extractJsonStr(json: []const u8, field: []const u8) ?[]const u8 {
-        var buf: [64]u8 = undefined;
-        const needle = std.mem.print(&buf, "\"{s}\"", .{field}) catch return null;
-        const idx = std.mem.find(u8, json, needle) orelse return null;
-        var i = idx + needle.len;
-        while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
-        if (i >= json.len or json[i] != '"') return null;
-        i += 1;
-        const start = i;
-        while (i < json.len and json[i] != '"') : (i += 1) {}
-        return json[start..i];
-    }
-
-    fn findJsonDelimited(json: []const u8, field: []const u8, open: u8, close: u8) ?[]const u8 {
-        var buf: [64]u8 = undefined;
-        const needle = std.mem.print(&buf, "\"{s}\"", .{field}) catch return null;
-        const idx = std.mem.find(u8, json, needle) orelse return null;
-        var i = idx + needle.len;
-        while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
-        if (i >= json.len or json[i] != open) return null;
-        const start = i + 1;
-        var depth: i32 = 1;
-        var in_string = false;
-        i += 1;
-        while (i < json.len and depth > 0) : (i += 1) {
-            // Braces and brackets inside a JSON string are content, not nesting.
-            if (json[i] == '\\' and in_string) {
-                i += 1; // skip the escaped character
-                continue;
-            }
-            if (json[i] == '"') {
-                in_string = !in_string;
-                continue;
-            }
-            if (in_string) continue;
-            if (json[i] == open) depth += 1;
-            if (json[i] == close) depth -= 1;
-        }
-        return json[start .. i - 1];
-    }
-
-    fn findJsonObject(json: []const u8, field: []const u8) ?[]const u8 {
-        return findJsonDelimited(json, field, '{', '}');
-    }
-
-    fn findJsonArray(json: []const u8, field: []const u8) ?[]const u8 {
-        return findJsonDelimited(json, field, '[', ']');
-    }
-
-    fn skipWsSchema(json: []const u8, start: usize) usize {
-        var i = start;
-        while (i < json.len and (json[i] == ' ' or json[i] == '\t' or json[i] == '\n' or json[i] == '\r')) : (i += 1) {}
-        return i;
-    }
-
-    fn skipJsonValue(json: []const u8, start: usize) usize {
-        if (start >= json.len) return start;
-        var i = start;
-        switch (json[i]) {
-            '{', '[' => {
-                const open = json[i];
-                const close: u8 = if (open == '{') '}' else ']';
-                var depth: i32 = 1;
-                var in_string = false;
-                i += 1;
-                while (i < json.len and depth > 0) : (i += 1) {
-                    // Delimiters inside a JSON string are content, not nesting.
-                    if (in_string) {
-                        if (json[i] == '\\') i += 1 else if (json[i] == '"') in_string = false;
-                        continue;
-                    }
-                    if (json[i] == '"') in_string = true;
-                    if (json[i] == open) depth += 1;
-                    if (json[i] == close) depth -= 1;
-                }
-                return @min(i, json.len);
-            },
-            '"' => {
-                i += 1;
-                while (i < json.len and json[i] != '"') {
-                    if (json[i] == '\\' and i + 1 < json.len) i += 1;
-                    i += 1;
-                }
-                if (i < json.len) i += 1;
-                return i;
-            },
-            else => {
-                while (i < json.len and json[i] != ',' and json[i] != '}' and json[i] != ']') : (i += 1) {}
-                return i;
-            },
-        }
     }
 };
 
@@ -1429,21 +1258,12 @@ test "json schema enum" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.fromJsonSchema(allocator, "{\"enum\": [\"red\", \"green\", \"blue\"]}");
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
-
-    try std.testing.expect(state.acceptChar('r'));
-    try std.testing.expect(state.acceptChar('e'));
-    try std.testing.expect(state.acceptChar('d'));
-    // "green" path from fresh state
-    var state2 = try grammar.initState();
-    defer state2.deinit();
-    try std.testing.expect(state2.acceptChar('g'));
-    try std.testing.expect(state2.acceptChar('r'));
-    // Invalid start should be rejected
-    var state3 = try grammar.initState();
-    defer state3.deinit();
-    try std.testing.expect(!state3.acceptChar('x'));
+    // An enum value is JSON text: strings keep their quotes. The converter
+    // used to emit bare `red`, which no JSON document contains.
+    try expectAccepts(&grammar, "\"red\"");
+    try expectAccepts(&grammar, "\"green\"");
+    try expectRejects(&grammar, "red");
+    try expectRejects(&grammar, "\"x\"");
 }
 
 test "json schema object" {
@@ -1814,8 +1634,24 @@ test "Grammar.fromJsonSchema basic object" {
 fn expectAccepts(g: *const Grammar, text: []const u8) !void {
     var state = try g.initState();
     defer state.deinit();
-    for (text) |ch| try std.testing.expect(state.acceptChar(ch));
+    for (text, 0..) |ch, i| {
+        if (!state.acceptChar(ch)) {
+            std.debug.print("rejected {s} at byte {d}\n", .{ text, i });
+            return error.TestUnexpectedResult;
+        }
+    }
     try std.testing.expect(state.isComplete());
+}
+
+/// Passes when some byte of `text` is rejected or the grammar is not complete after it.
+fn expectRejects(g: *const Grammar, text: []const u8) !void {
+    var state = try g.initState();
+    defer state.deinit();
+    for (text) |ch| if (!state.acceptChar(ch)) return;
+    if (state.isComplete()) {
+        std.debug.print("accepted {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "multi-range char class stays one element of its sequence" {
@@ -1842,9 +1678,6 @@ test "multi-range char class with plus and optional" {
 }
 
 test "built-in JSON grammar accepts whitespace runs and escaped strings" {
-    // String values only: the matcher does not fall back to a later
-    // alternative after a rule reference rejects, so `value` reaches
-    // `number` and `root` reaches `array` only through `string` and `object`.
     var g = try Grammar.parse(std.testing.allocator, Grammar.json_grammar);
     defer g.deinit();
     try expectAccepts(&g, "{ \"a\" :\n\t\"x\\ny\", \"b\":\"c\" \r\n}");
@@ -1886,7 +1719,7 @@ test "schema property values may contain braces inside strings" {
     defer allocator.free(gbnf);
     // A value cut short at the quoted "}" turns the rest into bogus keys.
     const root_line =
-        \\root ::= "{" ws "\"a\"" ws ":" ws root-0 "," ws "\"b\"" ws ":" ws root-1 ws "}"
+        \\root ::= "{" ws "\"a\"" ws ":" ws root-0 ws "," ws "\"b\"" ws ":" ws root-1 ws "}"
     ;
     try std.testing.expect(std.mem.find(u8, gbnf, root_line) != null);
     try std.testing.expect(std.mem.find(u8, gbnf, "root-1 ::= integer") != null);
@@ -1900,4 +1733,128 @@ test "json schema object grammar accepts a matching object" {
     );
     defer g.deinit();
     try expectAccepts(&g, "{ \"name\": \"x\", \"tags\": [\"a\", \"b\"] }");
+}
+
+test "built-in JSON grammar accepts valid documents" {
+    var g = try Grammar.parse(std.testing.allocator, Grammar.json_grammar);
+    defer g.deinit();
+    const docs = [_][]const u8{
+        "[]",
+        "{}",
+        "[1, -2.5e3, 0, 3E+2, 1e-7, -0.5]",
+        "{\"a\": {\"b\": [true, false, null]}, \"c\": \"x\\n\\u00e9\\\"q\"}",
+        "[[[]], {}, [{\"k\": []}]]",
+        "{ \"a\" : 1 , \"b\":2 }",
+        "[\n  \"tab\\there\",\n  {\"nested\": {\"deep\": [1, [2, [3]]]}}\n]",
+    };
+    for (docs) |doc| try expectAccepts(&g, doc);
+}
+
+test "built-in JSON grammar rejects malformed documents" {
+    var g = try Grammar.parse(std.testing.allocator, Grammar.json_grammar);
+    defer g.deinit();
+    const docs = [_][]const u8{
+        "[1,]",
+        "{\"a\":}",
+        "{\"a\" 1}",
+        "[1 2]",
+        "[\"\\x\"]",
+        "{\"a\":1}}",
+        "[01]",
+        "[-]",
+        "{\"a\":1",
+        "[1.]",
+        "[tru]",
+        "\"bare string\"",
+        "{'a': 1}",
+    };
+    for (docs) |doc| try expectRejects(&g, doc);
+}
+
+test "alternatives sharing a prefix stay live until a byte decides" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= x \"b\" | x \"c\"\nx ::= \"a\"");
+    defer g.deinit();
+    try expectAccepts(&g, "ab");
+    try expectAccepts(&g, "ac");
+    try expectRejects(&g, "ad");
+}
+
+test "adjacent negated classes are separate classes" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= [^a] [^b]");
+    defer g.deinit();
+    try expectAccepts(&g, "ba");
+    try expectRejects(&g, "ab");
+}
+
+test "a modifier repeats a whole string literal or negated class" {
+    // Applying the modifier to the last element only made `"ab"*` mean `"a" "b"*`.
+    var s = try Grammar.parse(std.testing.allocator, "root ::= \"ab\"* \".\"");
+    defer s.deinit();
+    try expectAccepts(&s, "abab.");
+    try expectAccepts(&s, ".");
+    try expectRejects(&s, "abb.");
+    var n = try Grammar.parse(std.testing.allocator, "root ::= [^xy.]+ \".\"");
+    defer n.deinit();
+    try expectAccepts(&n, "zq.");
+    try expectRejects(&n, "zy.");
+    try expectRejects(&n, ".");
+}
+
+test "right recursion keeps a constant stack depth" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= list \".\"\nlist ::= [ab] list?");
+    defer g.deinit();
+    const text: [2 * max_stack_depth + 1]u8 = @as([2 * max_stack_depth]u8, @splat('a')) ++ ".".*;
+    try expectAccepts(&g, &text);
+}
+
+test "left recursion overflows at init instead of looping" {
+    var g = try Grammar.parse(std.testing.allocator, "root ::= root \"a\" | \"b\"");
+    defer g.deinit();
+    try std.testing.expectError(error.GrammarStateOverflow, g.initState());
+}
+
+test "maskLogits and acceptToken do not allocate" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var g = try Grammar.parse(failing.allocator(), Grammar.json_grammar);
+    defer g.deinit();
+    var state = try g.initState();
+    defer state.deinit();
+    failing.fail_index = failing.alloc_index; // every allocation from here on fails
+
+    const vocab = [_][]const u8{ "{", "[", "x", "\"a\"", "}" };
+    var logits: [vocab.len]f32 = @splat(0);
+    try g.maskLogits(&state, &logits, &vocab);
+    const neg_inf = -std.math.inf(f32);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, neg_inf, neg_inf, neg_inf }, &logits);
+    state.acceptToken("{");
+    logits = @splat(0);
+    try g.maskLogits(&state, &logits, &vocab);
+    try std.testing.expectEqualSlices(f32, &.{ neg_inf, neg_inf, neg_inf, 0, 0 }, &logits);
+    try std.testing.expectEqual(@as(?u32, null), g.singleValidToken(&state, &vocab));
+}
+
+test "schema keywords are read only from their own schema object" {
+    // A nested "enum" used to be found by substring search and taken as the
+    // root schema's enum.
+    const schema =
+        \\{"type":"object","properties":{"color":{"enum":["red","blue"]},"n":{"type":"integer"}}}
+    ;
+    var g = try Grammar.fromJsonSchema(std.testing.allocator, schema);
+    defer g.deinit();
+    try expectAccepts(&g, "{\"color\": \"blue\", \"n\": -3}");
+    try expectRejects(&g, "{\"color\": \"green\", \"n\": 1}");
+    try expectRejects(&g, "\"red\"");
+}
+
+test "schema with invalid JSON or an unknown type is rejected" {
+    try std.testing.expectError(error.InvalidSchema, Grammar.fromJsonSchema(std.testing.allocator, "{\"type\":"));
+    try std.testing.expectError(error.InvalidSchema, Grammar.fromJsonSchema(std.testing.allocator, "{\"type\":\"widget\"}"));
+}
+
+test "schema property names are escaped as JSON" {
+    var g = try Grammar.fromJsonSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"say \"hi\"":{"type":"boolean"}}}
+    );
+    defer g.deinit();
+    try expectAccepts(&g, "{\"say \\\"hi\\\"\": true}");
 }
