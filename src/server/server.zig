@@ -3317,6 +3317,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/kv_cache")) {
         logRequest(method, path);
         g_server.metrics.recordRequest();
+        // With a scheduler each request owns a KV sequence for its own run and
+        // prefills from position 0, so there is no conversation cache here:
+        // an export would hand out whichever request's sequence was active
+        // last, and an import would overwrite one mid-generation.
+        if (g_server.request_manager != null) {
+            sendJsonErrorEx(stream, "501 Not Implemented", "not_implemented", "KV prefix export and import are unavailable while the continuous-batching scheduler owns the KV cache", null, "not_implemented");
+            g_server.metrics.recordClientError();
+            logRequestDone(method, path, 501, elapsedMs(request_start));
+            return;
+        }
         // Parse n_tokens from query string: ?n_tokens=<N>
         const n_tokens: usize = switch (parsePositiveQueryParam(req.query, "n_tokens")) {
             .missing => {
@@ -3342,12 +3352,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const outcome: ExportOutcome = blk: {
                 g_server.mutex.lockUncancelable(g_server.io);
                 defer g_server.mutex.unlock(g_server.io);
-                // server.mutex alone does not exclude the scheduler thread's
-                // Phase A/B forwards (they hold model_mutex without
-                // server.mutex). Take model_mutex too, or exportKvPrefix reads
-                // the KV cache mid-forward and hands out a torn prefix blob.
-                lockModelWithScheduler();
-                defer unlockModelWithScheduler();
                 if (n_tokens > g_server.model.kvSeqLen()) break :blk .too_many;
                 var buf_len = estimateKvExportBytes(g_server.model.*, n_tokens);
                 var buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
@@ -3405,11 +3409,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const ok = blk: {
                 g_server.mutex.lockUncancelable(g_server.io);
                 defer g_server.mutex.unlock(g_server.io);
-                // Same scheduler exclusion as the export path: importKvPrefix
-                // writes the KV buffers a concurrent scheduled forward is
-                // reading, which would silently corrupt its attention state.
-                lockModelWithScheduler();
-                defer unlockModelWithScheduler();
                 if (!g_server.model.importKvPrefix(req.body, n_tokens)) break :blk false;
                 g_server.clearCachedPromptIds();
                 g_server.kv_valid = true;
