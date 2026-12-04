@@ -1817,7 +1817,7 @@ fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) err
         const end = std.mem.findPos(u8, text, body, tc_end_tag) orelse break;
         i = end + tc_end_tag.len;
     }
-    return out.toOwnedSlice(allocator) catch text;
+    return try out.toOwnedSlice(allocator);
 }
 
 /// Plain assistant text for a response body: tool-call tag markup removed, then
@@ -8284,7 +8284,7 @@ pub fn run(config: ServerConfig) !void {
     const safe_model_name: []const u8 = blk: {
         for (model_name) |c| {
             if (http.isUnsafeJsonChar(c)) {
-                const buf = allocator.alloc(u8, model_name.len) catch break :blk model_name;
+                const buf = try allocator.alloc(u8, model_name.len);
                 for (buf, model_name) |*d, sc| {
                     d.* = if (http.isUnsafeJsonChar(sc)) '_' else sc;
                 }
@@ -9114,6 +9114,17 @@ test "stripToolCallTags removes tag markup and keeps surrounding text" {
     const open = try stripToolCallTags(alloc, unterminated, .{});
     defer if (open.ptr != unterminated.ptr) alloc.free(@constCast(open));
     try std.testing.expectEqualStrings("keep", open);
+}
+
+test "stripToolCallTags reports OOM instead of leaking and returning the tags" {
+    // The final shrink fails: the old fallback leaked the buffer and handed
+    // back the text with its tool-call markup still in it.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 1,
+        .resize_fail_index = 0,
+    });
+    const text = "<tool_call>{\"name\": \"rm\"}</tool_call>after";
+    try std.testing.expectError(error.OutOfMemory, stripToolCallTags(failing.allocator(), text, .{}));
 }
 
 test "plainContent drops tags, escapes, and falls back to the pre-escaped text" {
