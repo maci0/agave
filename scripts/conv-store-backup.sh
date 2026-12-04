@@ -420,7 +420,7 @@ verify_store() {
     (( size <= MAX_STORE_BYTES )) ||
         die "$file is $size bytes, over the $MAX_STORE_BYTES-byte limit the server loads within: the server would not read it back. Nothing has been changed."
     [[ "$(head -c 1 "$file")" == "{" ]] || die "not a JSON object: $file"
-    envelope_version "$file" | grep -qx "$STORE_FORMAT_VERSION" ||
+    grep -qx "$STORE_FORMAT_VERSION" < <(envelope_version "$file") ||
         die "no top-level \"version\":$STORE_FORMAT_VERSION envelope in $file (written by a different format version, or too damaged for the envelope to be read; inspect before restoring)"
     # Balanced braces catches the truncation that a single missing byte causes.
     # Only braces outside string literals count: message content is arbitrary
@@ -835,7 +835,7 @@ do_self_test() {
         echo "conv-store-backup: self-test FAILED: restored bytes differ from the backup" >&2
         status=1
     }
-    find "$tmp/backups" -name 'conversations-prerestore-*.json' | grep -q . || {
+    grep -q . < <(find "$tmp/backups" -name 'conversations-prerestore-*.json') || {
         echo "conv-store-backup: self-test FAILED: no pre-restore snapshot" >&2
         status=1
     }
@@ -856,7 +856,7 @@ do_self_test() {
         echo "conv-store-backup: self-test FAILED: AGAVE_KEEP=1 left $remaining dated backups, expected 1" >&2
         status=1
     }
-    find "$tmp/backups" -name 'conversations-prerestore-*.json' | grep -q . || {
+    grep -q . < <(find "$tmp/backups" -name 'conversations-prerestore-*.json') || {
         echo "conv-store-backup: self-test FAILED: retention deleted the pre-restore snapshot" >&2
         status=1
     }

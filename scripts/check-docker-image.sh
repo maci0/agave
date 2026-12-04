@@ -38,7 +38,7 @@ fi
 echo "HEALTHCHECK ok: $hc"
 
 # GPL requires the license to accompany the binary.
-if ! docker run --rm --entrypoint cat "$image" "$copyright_path" | grep -q "GNU GENERAL PUBLIC LICENSE"; then
+if ! grep -q "GNU GENERAL PUBLIC LICENSE" < <(docker run --rm --entrypoint cat "$image" "$copyright_path"); then
     echo "::error::Runtime image missing GPL license at $copyright_path"
     exit 1
 fi
@@ -48,14 +48,14 @@ echo "LICENSE ok: $copyright_path"
 # exist nowhere in the image. The notices file is the only record of the grant
 # for the Preact and Radix code inside it.
 notices_path="/usr/share/doc/agave/third-party-notices.md"
-if ! docker run --rm --entrypoint cat "$image" "$notices_path" | grep -q 'lucide-react@'; then
+if ! grep -q 'lucide-react@' < <(docker run --rm --entrypoint cat "$image" "$notices_path"); then
     echo "::error::Runtime image missing third-party notices at $notices_path"
     exit 1
 fi
 echo "Third-party notices ok: $notices_path"
 
 # The man page ships with the binary and has to match `agave --help`.
-if ! docker run --rm --entrypoint cat "$image" /usr/share/man/man1/agave.1 | grep -q '^\.TH AGAVE 1'; then
+if ! grep -q '^\.TH AGAVE 1' < <(docker run --rm --entrypoint cat "$image" /usr/share/man/man1/agave.1); then
     echo "::error::Runtime image missing the man page at /usr/share/man/man1/agave.1"
     exit 1
 fi
@@ -104,11 +104,11 @@ echo "OCI version ok: $label_version (label and /usr/share/agave/version match b
 # the expected path, not a failure.
 ldd_out="$(docker run --rm --entrypoint ldd "$image" /usr/local/bin/agave 2>&1 || true)"
 echo "$ldd_out"
-if echo "$ldd_out" | grep -qiE '=>|libc\.so'; then
+if grep -qiE '=>|libc\.so' <<<"$ldd_out"; then
     echo "::error::Expected static musl binary when CUDA/Vulkan/ROCm/WebGPU are disabled"
     exit 1
 fi
-if ! echo "$ldd_out" | grep -qiE 'not a dynamic|statically linked'; then
+if ! grep -qiE 'not a dynamic|statically linked' <<<"$ldd_out"; then
     echo "::error::Unexpected ldd output (expected static binary): $ldd_out"
     exit 1
 fi
