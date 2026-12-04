@@ -38,20 +38,25 @@ const shared_prefix_cost: f32 = 100.0;
 /// Owner-only mode for the spill file: it holds prompt-derived KV state.
 const ssd_file_mode = 0o600;
 
-/// Errors from allocation, promotion and spill.
-pub const TierError = error{
+/// Errors from restoring a spilled block to RAM.
+pub const RestoreError = error{
     OutOfMemory,
-    /// Every tier is exhausted.
-    OutOfKvMemory,
-    NoVramBlocksToDemote,
-    NoRamBlocksToEvict,
     SsdNotConfigured,
     SsdBlockNotSpilled,
     /// A spill read failed or came back short.
     ReadError,
+    Overflow,
+};
+
+/// Errors from `allocBlock`: a restore, or every tier exhausted.
+pub const AllocError = RestoreError || error{OutOfKvMemory};
+
+/// Errors from promotion to VRAM: a restore, or the demotion that makes room.
+pub const PromoteError = RestoreError || error{
+    NoVramBlocksToDemote,
+    NoRamBlocksToEvict,
     /// A spill write failed.
     WriteError,
-    Overflow,
 };
 
 const OpenError = if (is_freestanding) error{} else std.Io.File.OpenError;
@@ -365,7 +370,7 @@ pub const TieredKvCache = struct {
 
     /// Write `bytes` to the spill file at `offset`. The underlying error is
     /// logged; callers see `error.WriteError`.
-    fn writeSlot(self: *const TieredKvCache, file: SsdFile, bytes: []const u8, offset: u64) TierError!void {
+    fn writeSlot(self: *const TieredKvCache, file: SsdFile, bytes: []const u8, offset: u64) PromoteError!void {
         if (comptime is_freestanding) {
             return error.WriteError;
         } else {
@@ -378,7 +383,7 @@ pub const TieredKvCache = struct {
 
     /// Fill `buf` from the spill file at `offset`. A failed or short read is
     /// `error.ReadError`, with the underlying error logged.
-    fn readSlot(self: *const TieredKvCache, file: SsdFile, buf: []u8, offset: u64) TierError!void {
+    fn readSlot(self: *const TieredKvCache, file: SsdFile, buf: []u8, offset: u64) RestoreError!void {
         if (comptime is_freestanding) {
             return error.ReadError;
         } else {
@@ -404,14 +409,14 @@ pub const TieredKvCache = struct {
     /// Demotion happens on promotion (`promoteToVram`), which needs the slot.
     ///
     /// Returns: Physical block ID.
-    pub fn allocBlock(self: *TieredKvCache) TierError!u32 {
+    pub fn allocBlock(self: *TieredKvCache) AllocError!u32 {
         self.lockTier();
         defer self.unlockTier();
         return self.allocBlockInner();
     }
 
     /// Allocate without acquiring tier_lock. Caller must hold tier_lock.
-    fn allocBlockInner(self: *TieredKvCache) TierError!u32 {
+    fn allocBlockInner(self: *TieredKvCache) AllocError!u32 {
         if (self.vram_free_list.pop()) |block_id| {
             self.meta[block_id].tier = .vram;
             self.blocks[block_id].ref_count = 1;
@@ -485,7 +490,7 @@ pub const TieredKvCache = struct {
     /// Caller must hold tier_lock.
     ///
     /// Returns: Block ID of demoted block.
-    fn demoteToRam(self: *TieredKvCache, exclude: ?u32) TierError!u32 {
+    fn demoteToRam(self: *TieredKvCache, exclude: ?u32) PromoteError!u32 {
         if (self.ram_used.load(.monotonic) >= self.ram_block_count and self.ssd_block_count > 0) {
             const ram_victim = self.coldest(.ram, null) orelse return error.NoRamBlocksToEvict;
             try self.demoteToSsd(ram_victim);
@@ -507,7 +512,7 @@ pub const TieredKvCache = struct {
     ///
     /// After spill, frees RAM backing and sets tier tag to .ssd.
     /// Caller must hold tier_lock.
-    fn demoteToSsd(self: *TieredKvCache, block_id: u32) TierError!void {
+    fn demoteToSsd(self: *TieredKvCache, block_id: u32) PromoteError!void {
         const blk = &self.blocks[block_id];
         const m = &self.meta[block_id];
         std.debug.assert(m.tier == .ram); // Only demote from RAM
@@ -537,7 +542,7 @@ pub const TieredKvCache = struct {
     const SpillSlot = struct { file: SsdFile, offset: u64, len: usize };
 
     /// Locate `block_id`'s spill. Caller must hold tier_lock.
-    fn spillSlot(self: *const TieredKvCache, block_id: u32) TierError!SpillSlot {
+    fn spillSlot(self: *const TieredKvCache, block_id: u32) RestoreError!SpillSlot {
         return .{
             .file = self.ssd_file orelse return error.SsdNotConfigured,
             .offset = self.meta[block_id].ssd_offset orelse return error.SsdBlockNotSpilled,
@@ -546,7 +551,7 @@ pub const TieredKvCache = struct {
     }
 
     /// Read a spill into freshly allocated keys and values. Caller owns them.
-    fn readSpill(self: *TieredKvCache, slot: SpillSlot) TierError!KvF32View {
+    fn readSpill(self: *TieredKvCache, slot: SpillSlot) RestoreError!KvF32View {
         const keys = try self.allocator.alloc(f32, slot.len);
         errdefer self.allocator.free(keys);
         const values = try self.allocator.alloc(f32, slot.len);
@@ -572,7 +577,7 @@ pub const TieredKvCache = struct {
     /// Restore SSD block to RAM tier, reading under the lock.
     /// Validates the slot before allocating, so a failed promote leaves the
     /// block on SSD with no dangling slices. Caller must hold tier_lock.
-    fn promoteFromSsdInner(self: *TieredKvCache, block_id: u32) TierError!void {
+    fn promoteFromSsdInner(self: *TieredKvCache, block_id: u32) RestoreError!void {
         if (self.meta[block_id].tier != .ssd) return; // Already promoted by another thread
         const kv = try self.readSpill(try self.spillSlot(block_id));
         self.installRestored(block_id, kv);
@@ -581,7 +586,7 @@ pub const TieredKvCache = struct {
     /// Promote SSD→RAM with I/O outside tier_lock so the prefetcher worker
     /// does not freeze alloc/free/promote for the duration of pread.
     /// Concurrent promoters of the same block: loser discards its buffers.
-    pub fn promoteFromSsd(self: *TieredKvCache, block_id: u32) TierError!void {
+    pub fn promoteFromSsd(self: *TieredKvCache, block_id: u32) RestoreError!void {
         const slot, const generation = blk: {
             self.lockTier();
             defer self.unlockTier();
@@ -686,7 +691,7 @@ pub const TieredKvCache = struct {
     /// 2. Promote RAM block to VRAM (tier tag change)
     ///
     /// If VRAM is full, evicts coldest VRAM block to make room.
-    pub fn promoteToVram(self: *TieredKvCache, block_id: u32) TierError!void {
+    pub fn promoteToVram(self: *TieredKvCache, block_id: u32) PromoteError!void {
         self.lockTier();
         defer self.unlockTier();
         try self.promoteToVramInner(block_id);
@@ -694,7 +699,7 @@ pub const TieredKvCache = struct {
     }
 
     /// `promoteToVram` body. Caller must hold tier_lock.
-    fn promoteToVramInner(self: *TieredKvCache, block_id: u32) TierError!void {
+    fn promoteToVramInner(self: *TieredKvCache, block_id: u32) PromoteError!void {
         switch (self.meta[block_id].tier) {
             .vram => return,
             .ssd => try self.promoteFromSsdInner(block_id),
@@ -707,7 +712,7 @@ pub const TieredKvCache = struct {
     /// that takes VRAM over budget. The target leaves RAM before any victim is
     /// chosen, so a full RAM tier never spills the block being promoted to SSD.
     /// On error the target is back in RAM. Caller must hold tier_lock.
-    fn retagRamToVram(self: *TieredKvCache, block_id: u32) TierError!void {
+    fn retagRamToVram(self: *TieredKvCache, block_id: u32) PromoteError!void {
         const m = &self.meta[block_id];
         std.debug.assert(m.tier == .ram);
         m.tier = .vram;
@@ -731,7 +736,7 @@ pub const TieredKvCache = struct {
     /// Batch promote multiple blocks to VRAM under one lock acquisition.
     /// The per-block VRAM budget check and eviction run once per block, but the
     /// lock is taken and released once for the whole batch.
-    pub fn batchPromoteToVram(self: *TieredKvCache, block_ids: []const u32) TierError!void {
+    pub fn batchPromoteToVram(self: *TieredKvCache, block_ids: []const u32) PromoteError!void {
         self.lockTier();
         defer self.unlockTier();
         for (block_ids) |bid| try self.promoteToVramInner(bid);
@@ -748,8 +753,8 @@ pub const TieredKvCache = struct {
     /// must not promote other blocks between this call and the attention
     /// that reads the view. The prefetch worker only restores SSD blocks and
     /// never invalidates a resident one.
-    /// Errors: `TierError` from a restore; restored blocks stay restored.
-    pub fn residentBlocks(self: *TieredKvCache, block_table: []const u32) TierError![]const CacheBlock {
+    /// Errors: `RestoreError`; blocks restored before the failure stay restored.
+    pub fn residentBlocks(self: *TieredKvCache, block_table: []const u32) RestoreError![]const CacheBlock {
         self.lockTier();
         defer self.unlockTier();
         for (block_table) |id| {
