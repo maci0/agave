@@ -42,8 +42,7 @@ fn pwriteAll(file: anytype, bytes: []const u8, offset: u64) !void {
     var written: usize = 0;
     while (written < bytes.len) {
         const cur_off = std.math.add(u64, offset, @as(u64, written)) catch return error.Overflow;
-        const result = std.c.pwrite(file.handle, bytes[written..].ptr, bytes[written..].len, @intCast(cur_off));
-        const n: isize = @bitCast(result);
+        const n = std.c.pwrite(file.handle, bytes[written..].ptr, bytes[written..].len, @intCast(cur_off));
         if (n <= 0) return error.WriteError;
         written += @intCast(n);
     }
@@ -55,8 +54,7 @@ fn preadAll(file: anytype, buf: []u8, offset: u64) !usize {
     var total: usize = 0;
     while (total < buf.len) {
         const cur_off = std.math.add(u64, offset, @as(u64, total)) catch return error.Overflow;
-        const result = std.c.pread(file.handle, buf[total..].ptr, buf[total..].len, @intCast(cur_off));
-        const n: isize = @bitCast(result);
+        const n = std.c.pread(file.handle, buf[total..].ptr, buf[total..].len, @intCast(cur_off));
         if (n < 0) return error.ReadError; // I/O error, do not treat as EOF
         if (n == 0) break; // true EOF
         total += @intCast(n);
@@ -74,6 +72,9 @@ const eviction_denom: usize = 10;
 /// Eviction cost multiplier for shared prefix blocks (ref_count > 1).
 /// Higher cost protects shared prefixes from thrashing.
 const shared_prefix_cost: f32 = 100.0;
+/// Upper bound on VRAM->RAM demotions one allocation may trigger before it
+/// falls through to the RAM and SSD tiers.
+const max_demotions: usize = 16;
 
 /// Block tier enum: VRAM (T0), RAM (T1), SSD (T2).
 pub const BlockTier = enum {
@@ -99,6 +100,10 @@ pub const TieredBlock = struct {
     /// Byte offset into the SSD sparse file where this block's KV data is stored.
     /// `null` means the block has never been spilled to SSD (lives in VRAM or RAM only).
     ssd_offset: ?u64 = null,
+    /// Bumped on every free and every spill to SSD, under tier_lock. A
+    /// promoteFromSsd read issued outside the lock installs only if it is
+    /// unchanged, so it cannot install a previous owner's spilled KV.
+    generation: u32 = 0,
 };
 
 /// Tiered KV cache allocator supporting VRAM, RAM, and SSD tiers.
@@ -234,6 +239,11 @@ pub const TieredKvCache = struct {
 
         // Create sparse file for SSD tier if path provided
         var ssd_file: ?SsdFile = null;
+        // Function scope: a block allocation below can fail after the file exists.
+        errdefer if (ssd_file) |f| {
+            _ = std.c.close(f.handle);
+            deleteFileByPath(ssd_path.?);
+        };
         if (ssd_path) |path| {
             // Reject path traversal, null bytes, and absolute paths in user-supplied SSD cache path.
             if (std.mem.find(u8, path, "..") != null or
@@ -244,28 +254,18 @@ pub const TieredKvCache = struct {
                 .ACCMODE = .RDWR,
                 .CREAT = true,
             }, 0o600);
+            ssd_file = .{ .handle = fd, .flags = .{ .nonblocking = false } };
             // The spill holds prompt-derived KV state, like the conversation
             // store. A file created 0644 by an older agave, or loosened since,
-            // stays world-readable under a create-only mode, so tighten it.
-            if (!is_freestanding) {
-                var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                if (path.len < path_buf.len) {
-                    @memcpy(path_buf[0..path.len], path);
-                    path_buf[path.len] = 0;
-                    _ = std.c.chmod(@ptrCast(path_buf[0..path.len :0]), @as(std.c.mode_t, 0o600));
-                }
-            }
-            ssd_file = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-            errdefer {
-                _ = std.c.close(ssd_file.?.handle);
-                deleteFileByPath(path);
-            }
+            // stays world-readable under a create-only mode, so tighten it on
+            // the descriptor itself and refuse to spill if that fails.
+            if (!is_freestanding and std.c.fchmod(fd, 0o600) != 0) return error.AccessDenied;
 
             // Allocate sparse file (write one byte at end to reserve space)
             const total_size = std.math.mul(usize, ssd_blocks, block_bytes) catch return error.OutOfMemory;
             if (total_size > 0) {
                 const zero_buf: [1]u8 = .{0};
-                const result: isize = @bitCast(std.c.pwrite(ssd_file.?.handle, &zero_buf, 1, @intCast(total_size - 1)));
+                const result = std.c.pwrite(fd, &zero_buf, 1, @intCast(total_size - 1));
                 if (result != 1) {
                     std.log.err("SSD sparse file allocation failed (pwrite returned {d})", .{result});
                     return error.WriteError;
@@ -287,10 +287,8 @@ pub const TieredKvCache = struct {
         // Initialize VRAM tier blocks
         for (0..vram_blocks) |i| {
             const keys = try allocator.alloc(f32, slot_size);
-            const values = allocator.alloc(f32, slot_size) catch |err| {
-                allocator.free(keys);
-                return err;
-            };
+            errdefer allocator.free(keys);
+            const values = try allocator.alloc(f32, slot_size);
             blocks[i] = .{
                 .base = .{ .keys = keys, .values = values, .ref_count = 0 },
                 .tier = .vram,
@@ -302,10 +300,8 @@ pub const TieredKvCache = struct {
         // Initialize RAM tier blocks
         for (vram_blocks..(vram_blocks + ram_blocks)) |i| {
             const keys = try allocator.alloc(f32, slot_size);
-            const values = allocator.alloc(f32, slot_size) catch |err| {
-                allocator.free(keys);
-                return err;
-            };
+            errdefer allocator.free(keys);
+            const values = try allocator.alloc(f32, slot_size);
             blocks[i] = .{
                 .base = .{ .keys = keys, .values = values, .ref_count = 0 },
                 .tier = .ram,
@@ -372,11 +368,13 @@ pub const TieredKvCache = struct {
     ///
     /// Allocation state machine:
     /// 1. Try VRAM free list first (fastest tier)
-    /// 2. If VRAM exhausted AND VRAM usage >90%, demote coldest VRAM block to RAM
-    /// 3. Retry allocation from VRAM (now has 1 free block from demotion)
-    /// 4. Fallback to RAM tier if VRAM still unavailable
-    /// 5. Fallback to SSD tier (promote from SSD to RAM before use)
-    /// 6. Return error if all tiers exhausted
+    /// 2. If VRAM exhausted AND VRAM usage >90%, re-tag the coldest live VRAM
+    ///    block as RAM (counted in `demotions_vram_to_ram`), repeating until
+    ///    usage is under 90%. This frees no VRAM slot: the free list stays
+    ///    empty and the re-tagged block returns to the RAM free list when freed
+    /// 3. Fallback to RAM tier (the VRAM retry in step 1 cannot succeed)
+    /// 4. Fallback to SSD tier (promote from SSD to RAM before use)
+    /// 5. Return error if all tiers exhausted
     ///
     /// Automatically triggers demotion when VRAM usage exceeds 90% threshold.
     ///
@@ -391,7 +389,6 @@ pub const TieredKvCache = struct {
     fn allocBlockInner(self: *TieredKvCache) !u32 {
         // Try VRAM first, loop with bounded demotion attempts (avoids unbounded recursion)
         var demotions: usize = 0;
-        const max_demotions: usize = 16;
         while (demotions < max_demotions) : (demotions += 1) {
             if (self.vram_free_list.items.len > 0) {
                 const block_id = self.vram_free_list.pop().?;
@@ -411,12 +408,12 @@ pub const TieredKvCache = struct {
             const rhs = std.math.mul(usize, vram_total, eviction_numer) catch 0;
             if (lhs > rhs) {
                 // Demote coldest VRAM block to RAM (block stays in-use, just re-tagged)
-                const evicted = try self.demoteToRam();
+                const evicted = try self.demoteToRam(null);
                 std.log.debug("Demoted block {d} from VRAM to RAM (usage: {d:.1}%)", .{
                     evicted,
                     @as(f32, @floatFromInt(vram_used)) / @as(f32, @floatFromInt(vram_total)) * 100.0,
                 });
-                continue; // retry, vram_used decreased, eventually falls below threshold
+                continue; // re-check: vram_used decreased, eventually falls below threshold
             }
             break; // no eviction possible, fall through to RAM/SSD
         }
@@ -467,9 +464,10 @@ pub const TieredKvCache = struct {
     /// Last block of sequence evicted first (minimize shared prefix eviction).
     ///
     /// If RAM is full, demotes coldest RAM block to SSD first.
+    /// `exclude` is never chosen as the VRAM victim (the block being promoted).
     ///
     /// Returns: Block ID of demoted block.
-    fn demoteToRam(self: *TieredKvCache) !u32 {
+    fn demoteToRam(self: *TieredKvCache, exclude: ?u32) !u32 {
         // Check if RAM is full, if so, demote RAM → SSD first
         const ram_used = self.ram_used.load(.monotonic);
         if (ram_used >= self.ram_block_count and self.ssd_block_count > 0) {
@@ -488,6 +486,7 @@ pub const TieredKvCache = struct {
         for (self.blocks, 0..) |*blk, id| {
             if (blk.tier != .vram) continue; // Only demote from VRAM
             if (blk.base.ref_count == 0) continue; // Skip free blocks
+            if (exclude) |x| if (x == id) continue;
 
             // Frequency × cost metric (shared prefixes prioritized)
             const cost: f32 = if (blk.base.ref_count > 1) shared_prefix_cost else 1.0;
@@ -570,6 +569,7 @@ pub const TieredKvCache = struct {
         // Update tier metadata
         blk.tier = .ssd;
         blk.ssd_offset = offset;
+        blk.generation +%= 1;
         _ = self.ram_used.fetchSub(1, .monotonic);
         _ = self.demotions_ram_to_ssd.fetchAdd(1, .monotonic);
 
@@ -597,35 +597,16 @@ pub const TieredKvCache = struct {
 
         const keys = try self.allocator.alloc(f32, slot_size);
         errdefer self.allocator.free(keys);
-        const values = self.allocator.alloc(f32, slot_size) catch |err| {
-            self.allocator.free(keys);
-            return err;
-        };
+        const values = try self.allocator.alloc(f32, slot_size);
+        errdefer self.allocator.free(values);
 
         // Read from SSD using positioned I/O (pread) to avoid
         // seek+read races when prefetcher and scheduler access the file concurrently.
         const keys_bytes = std.mem.sliceAsBytes(keys);
         const values_bytes = std.mem.sliceAsBytes(values);
-        const values_off = std.math.add(u64, offset, @as(u64, keys_bytes.len)) catch {
-            self.allocator.free(values);
-            return error.Overflow;
-        };
-        const n_k = preadAll(ssd, keys_bytes, offset) catch |err| {
-            self.allocator.free(values);
-            return err;
-        };
-        if (n_k != keys_bytes.len) {
-            self.allocator.free(values);
-            return error.ReadError;
-        }
-        const n_v = preadAll(ssd, values_bytes, values_off) catch |err| {
-            self.allocator.free(values);
-            return err;
-        };
-        if (n_v != values_bytes.len) {
-            self.allocator.free(values);
-            return error.ReadError;
-        }
+        const values_off = std.math.add(u64, offset, @as(u64, keys_bytes.len)) catch return error.Overflow;
+        if (try preadAll(ssd, keys_bytes, offset) != keys_bytes.len) return error.ReadError;
+        if (try preadAll(ssd, values_bytes, values_off) != values_bytes.len) return error.ReadError;
 
         blk.base.keys = keys;
         blk.base.values = values;
@@ -640,7 +621,7 @@ pub const TieredKvCache = struct {
     /// does not freeze alloc/free/promote for the duration of pread.
     /// Concurrent promoters of the same block: loser discards its buffers.
     pub fn promoteFromSsd(self: *TieredKvCache, block_id: u32) !void {
-        const ssd, const offset, const slot_size = blk: {
+        const ssd, const offset, const slot_size, const generation = blk: {
             self.lockTier();
             defer self.unlockTier();
             const b = &self.blocks[block_id];
@@ -648,63 +629,33 @@ pub const TieredKvCache = struct {
             const file = self.ssd_file orelse return error.SsdNotConfigured;
             const off = b.ssd_offset orelse return error.SsdBlockNotSpilled;
             const size = std.math.mul(usize, @as(usize, self.block_size), self.kv_dim) catch return error.OutOfMemory;
-            break :blk .{ file, off, size };
+            break :blk .{ file, off, size, b.generation };
         };
 
-        var installed = false;
         const keys = try self.allocator.alloc(f32, slot_size);
-        errdefer if (!installed) self.allocator.free(keys);
+        errdefer self.allocator.free(keys);
         const values = try self.allocator.alloc(f32, slot_size);
-        errdefer if (!installed) self.allocator.free(values);
+        errdefer self.allocator.free(values);
 
         const keys_bytes = std.mem.sliceAsBytes(keys);
         const values_bytes = std.mem.sliceAsBytes(values);
-        const values_off2 = std.math.add(u64, offset, @as(u64, keys_bytes.len)) catch {
-            self.allocator.free(keys);
-            self.allocator.free(values);
-            installed = true;
-            return error.Overflow;
-        };
-        const n_k2 = preadAll(ssd, keys_bytes, offset) catch |e| {
-            self.allocator.free(keys);
-            self.allocator.free(values);
-            installed = true;
-            return e;
-        };
-        if (n_k2 != keys_bytes.len) {
-            self.allocator.free(keys);
-            self.allocator.free(values);
-            installed = true;
-            return error.ReadError;
-        }
-        const n_v2 = preadAll(ssd, values_bytes, values_off2) catch |e| {
-            self.allocator.free(keys);
-            self.allocator.free(values);
-            installed = true;
-            return e;
-        };
-        if (n_v2 != values_bytes.len) {
-            self.allocator.free(keys);
-            self.allocator.free(values);
-            installed = true;
-            return error.ReadError;
-        }
+        const values_off2 = std.math.add(u64, offset, @as(u64, keys_bytes.len)) catch return error.Overflow;
+        if (try preadAll(ssd, keys_bytes, offset) != keys_bytes.len) return error.ReadError;
+        if (try preadAll(ssd, values_bytes, values_off2) != values_bytes.len) return error.ReadError;
 
         self.lockTier();
         defer self.unlockTier();
         var b = &self.blocks[block_id];
-        // Drop if another promoter won, or the block was freed while we read
-        // (ref_count==0 on free list). Installing into a free SSD block would
-        // corrupt ram_used and hand live buffers to a recycled slot.
-        if (b.tier != .ssd or b.base.ref_count == 0) {
+        // Drop the read if another promoter won, or the block was freed (and
+        // possibly reallocated and spilled again to the same slot) while we
+        // read: the bytes would belong to the previous owner.
+        if (b.tier != .ssd or b.generation != generation) {
             self.allocator.free(keys);
             self.allocator.free(values);
-            installed = true; // disarm errdefer (already freed)
             return;
         }
         b.base.keys = keys;
         b.base.values = values;
-        installed = true;
         b.tier = .ram;
         b.last_access_ms = milliTimestamp();
         _ = self.ram_used.fetchAdd(1, .monotonic);
@@ -742,27 +693,21 @@ pub const TieredKvCache = struct {
         // Debug-mode per-block double-free check: scan ALL tier free lists (tier
         // may have changed since previous free due to promotion/demotion).
         if (builtin.mode.runtimeSafety()) {
-            for (self.vram_free_list.items) |fid| {
-                if (fid == block_id) {
-                    std.log.err("freeBlockInner: block {d} already on vram free list (double-free)", .{block_id});
-                    return;
-                }
-            }
-            for (self.ram_free_list.items) |fid| {
-                if (fid == block_id) {
-                    std.log.err("freeBlockInner: block {d} already on ram free list (double-free)", .{block_id});
-                    return;
-                }
-            }
-            for (self.ssd_free_list.items) |fid| {
-                if (fid == block_id) {
-                    std.log.err("freeBlockInner: block {d} already on ssd free list (double-free)", .{block_id});
+            const lists = [_]struct { []const u8, []const u32 }{
+                .{ "vram", self.vram_free_list.items },
+                .{ "ram", self.ram_free_list.items },
+                .{ "ssd", self.ssd_free_list.items },
+            };
+            for (lists) |l| {
+                if (std.mem.findScalar(u32, l[1], block_id) != null) {
+                    std.log.err("freeBlockInner: block {d} already on {s} free list (double-free)", .{ block_id, l[0] });
                     return;
                 }
             }
         }
 
         blk.base.ref_count = 0;
+        blk.generation +%= 1;
         blk.base.used = 0;
         blk.access_count = 0;
 
@@ -805,31 +750,39 @@ pub const TieredKvCache = struct {
         self.lockTier();
         defer self.unlockTier();
 
-        var blk = &self.blocks[block_id];
-
-        if (blk.tier == .vram) return; // Already in VRAM
+        if (self.blocks[block_id].tier == .vram) return; // Already in VRAM
 
         // If block is in SSD, promote to RAM first (inner: lock already held)
-        if (blk.tier == .ssd) {
+        if (self.blocks[block_id].tier == .ssd) {
             try self.promoteFromSsdInner(block_id);
         }
+        try self.retagRamToVram(block_id);
+        std.log.debug("Promoted block {d} to VRAM", .{block_id});
+    }
 
-        // Check if VRAM budget is exceeded (free list length can be non-zero
-        // even when usage has reached the budget due to tier migrations).
-        if (self.vram_used.load(.monotonic) >= self.vram_block_count) {
-            // VRAM budget full, evict coldest to make room
-            const evicted = try self.demoteToRam();
-            std.log.debug("Evicted block {d} to make room for promotion of {d}", .{ evicted, block_id });
-        }
-
+    /// Re-tag a RAM block as VRAM, demoting the coldest other VRAM block when
+    /// that takes VRAM over budget. The target leaves RAM before any victim is
+    /// chosen, so a full RAM tier never spills the block being promoted to SSD.
+    /// On error the target is back in RAM. Caller must hold tier_lock.
+    fn retagRamToVram(self: *TieredKvCache, block_id: u32) !void {
+        const blk = &self.blocks[block_id];
         std.debug.assert(blk.tier == .ram);
         blk.tier = .vram;
-        blk.last_access_ms = milliTimestamp();
-        blk.access_count +|= 1;
         _ = self.ram_used.fetchSub(1, .monotonic);
         _ = self.vram_used.fetchAdd(1, .monotonic);
-
-        std.log.debug("Promoted block {d} to VRAM", .{block_id});
+        errdefer {
+            blk.tier = .ram;
+            _ = self.vram_used.fetchSub(1, .monotonic);
+            _ = self.ram_used.fetchAdd(1, .monotonic);
+        }
+        // Budget check on usage, not the free list: its length can be non-zero
+        // even when usage has reached the budget due to tier migrations.
+        if (self.vram_used.load(.monotonic) > self.vram_block_count) {
+            const evicted = try self.demoteToRam(block_id);
+            std.log.debug("Evicted block {d} to make room for promotion of {d}", .{ evicted, block_id });
+        }
+        blk.last_access_ms = milliTimestamp();
+        blk.access_count +|= 1;
     }
 
     /// Batch promote multiple blocks to VRAM under one lock acquisition.
@@ -840,19 +793,9 @@ pub const TieredKvCache = struct {
         defer self.unlockTier();
 
         for (block_ids) |bid| {
-            var blk = &self.blocks[bid];
-            if (blk.tier == .vram) continue;
-            if (blk.tier == .ssd) try self.promoteFromSsdInner(bid);
-
-            if (self.vram_used.load(.monotonic) >= self.vram_block_count) {
-                _ = try self.demoteToRam();
-            }
-
-            blk.tier = .vram;
-            blk.last_access_ms = milliTimestamp();
-            blk.access_count +|= 1;
-            _ = self.ram_used.fetchSub(1, .monotonic);
-            _ = self.vram_used.fetchAdd(1, .monotonic);
+            if (self.blocks[bid].tier == .vram) continue;
+            if (self.blocks[bid].tier == .ssd) try self.promoteFromSsdInner(bid);
+            try self.retagRamToVram(bid);
         }
     }
 
@@ -872,8 +815,8 @@ pub const TieredKvCache = struct {
     /// counter only ever grows.
     pub fn demotionCounts(self: *const TieredKvCache) struct { vram_to_ram: u64, ram_to_ssd: u64 } {
         return .{
-            .vram_to_ram = @as(u64, self.demotions_vram_to_ram.load(.monotonic)),
-            .ram_to_ssd = @as(u64, self.demotions_ram_to_ssd.load(.monotonic)),
+            .vram_to_ram = self.demotions_vram_to_ram.load(.monotonic),
+            .ram_to_ssd = self.demotions_ram_to_ssd.load(.monotonic),
         };
     }
 
@@ -1137,6 +1080,68 @@ test "freed SSD slot is not resurrected with a stale spill" {
     try std.testing.expectEqual(@as(usize, 16 * 4), cache.blocks[b1].base.keys.len);
     try std.testing.expectEqual(BlockTier.ram, cache.blocks[b1].tier);
 
+    cache.freeBlock(b1);
+}
+
+test "promoteToVram from SSD frees each buffer once when the values allocation fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var path_buf: [128]u8 = undefined;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_oom_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    var cache = try TieredKvCache.init(failing.allocator(), 1, 4, 1, 1, 1, 16, ssd_path);
+    defer cache.deinit();
+
+    const b0 = try cache.allocBlock();
+    cache.blocks[b0].tier = .ram;
+    _ = cache.vram_used.fetchSub(1, .monotonic);
+    _ = cache.ram_used.fetchAdd(1, .monotonic);
+    try cache.demoteToSsd(b0);
+    // The keys allocation succeeds, the values allocation fails.
+    failing.fail_index = failing.alloc_index + 1;
+    try std.testing.expectError(error.OutOfMemory, cache.promoteToVram(b0));
+    try std.testing.expectEqual(BlockTier.ssd, cache.blocks[b0].tier);
+    failing.fail_index = std.math.maxInt(usize);
+    cache.freeBlock(b0);
+}
+
+test "TieredKvCache.init removes the spill file when a later allocation fails" {
+    var path_buf: [128]u8 = undefined;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_init_oom_{d}.tmp\x00", .{std.c.getpid()}) catch unreachable;
+    const path = ssd_path[0 .. ssd_path.len - 1];
+    // The block array, three free lists, then the first VRAM block's keys:
+    // fail there, after the spill file exists.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 4 });
+    try std.testing.expectError(error.OutOfMemory, TieredKvCache.init(failing.allocator(), 1, 4, 1, 1, 1, 16, path));
+    try std.testing.expect(std.c.access(@ptrCast(ssd_path.ptr), std.c.F_OK) != 0);
+}
+
+test "promoteToVram does not spill the block it is promoting" {
+    var path_buf: [128]u8 = undefined;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_self_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    // 1 VRAM, 1 RAM, 1 SSD.
+    var cache = try TieredKvCache.init(std.testing.allocator, 1, 4, 1, 1, 1, 16, ssd_path);
+    defer cache.deinit();
+
+    // b0 fills VRAM; allocating b1 demotes b0, so both start in RAM.
+    const b0 = try cache.allocBlock();
+    const b1 = try cache.allocBlock();
+    try std.testing.expectEqual(BlockTier.ram, cache.blocks[b0].tier);
+    try std.testing.expectEqual(BlockTier.ram, cache.blocks[b1].tier);
+    try cache.promoteToVram(b0);
+    // VRAM and RAM are now full and b1 is the only (so the coldest) RAM
+    // block: promoting it must not first spill it to SSD.
+    try cache.promoteToVram(b1);
+    try std.testing.expectEqual(BlockTier.vram, cache.blocks[b1].tier);
+    try std.testing.expectEqual(@as(usize, 16 * 4), cache.blocks[b1].base.keys.len);
+    try std.testing.expectEqual(BlockTier.ram, cache.blocks[b0].tier);
+    try std.testing.expectEqual(@as(usize, 1), cache.vram_used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), cache.ram_used.load(.monotonic));
+
+    try cache.batchPromoteToVram(&.{b0});
+    try std.testing.expectEqual(BlockTier.vram, cache.blocks[b0].tier);
+    try std.testing.expectEqual(@as(usize, 16 * 4), cache.blocks[b0].base.keys.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.vram_used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), cache.ram_used.load(.monotonic));
+    cache.freeBlock(b0);
     cache.freeBlock(b1);
 }
 

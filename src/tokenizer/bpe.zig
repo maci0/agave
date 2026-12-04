@@ -8,7 +8,6 @@ const TokenizerKind = @import("tokenizer.zig").TokenizerKind;
 
 const merge_key_buf_size: usize = 512;
 const max_spm_token_len: usize = 64;
-const fallback_unknown_token_id: u32 = 3;
 /// SPM word-initial marker: U+2581 LOWER ONE EIGHTH BLOCK (▁), UTF-8 encoded.
 const spm_prefix = "\xe2\x96\x81";
 /// Default Qwen EOS token ID, used when tokenizer.json doesn't specify one.
@@ -50,9 +49,9 @@ const SpmTrieChild = struct {
 };
 
 /// SPM longest-match index: byte trie over vocab tokens. Lookups walk bytes
-/// until a missing child, then use the deepest token seen — O(match length)
-/// instead of one hash per length tried. Built lazily from `id_to_token` on
-/// first SPM encode.
+/// until a missing child, then use the deepest token seen: O(match length)
+/// instead of one hash per length tried. Built once by `loadFromGGUFSpm`, then
+/// read-only, so concurrent encodes need no lock.
 const SpmTrie = struct {
     nodes: std.ArrayList(SpmTrieNode) = .empty,
     children: std.ArrayList(SpmTrieChild) = .empty,
@@ -63,8 +62,8 @@ const SpmTrie = struct {
         self.children.deinit(allocator);
     }
 
-    fn ensureBuilt(self: *SpmTrie, allocator: Allocator, vocab: []const []const u8, token_to_id: *const std.StringHashMap(u32)) !void {
-        if (self.built) return;
+    fn build(self: *SpmTrie, allocator: Allocator, vocab: []const []const u8, token_to_id: *const std.StringHashMap(u32)) !void {
+        std.debug.assert(!self.built);
         try self.nodes.append(allocator, .{});
         for (vocab) |tok| {
             var node_idx: u32 = 0;
@@ -174,6 +173,8 @@ pub const BpeTokenizer = struct {
     unicode_to_byte: std.StringHashMap(u8),
     byte_mappings_init: bool = false,
     vocab_size: u32 = 0,
+    /// SPM id for a byte with no token and no `<0xNN>` piece: the vocab's `<unk>`, else 0.
+    unk_token_id: u32 = 0,
     eos_token_id: u32 = qwen_default_eos_id,
     bos_token_id: u32 = qwen_default_bos_id,
     tok_kind: TokenizerKind = .bpe,
@@ -383,7 +384,8 @@ pub const BpeTokenizer = struct {
         if (self.byte_mappings_init) return;
         self.byte_mappings_init = true;
         errdefer {
-            // Clean up partially-allocated byte_to_unicode entries on error.
+            // The map keys are the strings freed below.
+            self.unicode_to_byte.clearRetainingCapacity();
             for (&self.byte_to_unicode) |*s| {
                 if (s.len > 0) {
                     self.allocator.free(s.*);
@@ -918,9 +920,13 @@ pub const BpeTokenizer = struct {
     }
 
     /// Load vocabulary from GGUF for SPM-style tokenizer (no merges).
-    /// Uses greedy longest-match encoding instead of BPE merges.
+    /// Uses greedy longest-match encoding instead of BPE merges. Builds the
+    /// longest-match trie here so concurrent encodes only read it.
+    /// Errors: `EmptyVocab`, `VocabTooLarge`, `OutOfMemory`.
     pub fn loadFromGGUFSpm(self: *BpeTokenizer, vocab: []const []const u8, eos_id: u32) !void {
         self.eos_token_id = eos_id;
+        // An empty vocab leaves no in-range id for the unknown-byte fallback.
+        if (vocab.len == 0) return error.EmptyVocab;
         // Reject vocab counts that overflow u32 (token IDs are u32).
         const vocab_len: u32 = std.math.cast(u32, vocab.len) orelse return error.VocabTooLarge;
         // Pre-allocate maps to avoid repeated rehashing during bulk insert.
@@ -941,6 +947,8 @@ pub const BpeTokenizer = struct {
         }
         self.sortSpecialList();
         self.vocab_size = vocab_len;
+        self.unk_token_id = self.token_to_id.get("<unk>") orelse 0;
+        try self.spm_trie.build(self.allocator, self.id_to_token.items, &self.token_to_id);
         std.log.info("[bpe] Loaded {} special tokens from GGUF vocab (SPM mode)", .{special_count});
         // No merges for SPM, encode uses greedy longest match
         // No byte mappings needed, SPM tokens are raw UTF-8
@@ -964,7 +972,7 @@ pub const BpeTokenizer = struct {
 
     fn encodeSpmInner(self: *BpeTokenizer, text: []const u8, add_dummy_prefix: bool) ![]u32 {
         if (text.len == 0) return try self.allocator.alloc(u32, 0);
-        try self.spm_trie.ensureBuilt(self.allocator, self.id_to_token.items, &self.token_to_id);
+        std.debug.assert(self.spm_trie.built);
         var result: std.ArrayList(u32) = .empty;
         errdefer result.deinit(self.allocator);
         try result.ensureTotalCapacity(self.allocator, text.len);
@@ -1070,7 +1078,7 @@ pub const BpeTokenizer = struct {
                 if (self.token_to_id.get(hex)) |id| {
                     try result.append(self.allocator, id);
                 } else {
-                    try result.append(self.allocator, fallback_unknown_token_id); // unknown token
+                    try result.append(self.allocator, self.unk_token_id);
                 }
                 word_start = add_dummy_prefix and (text[start] == '\n');
                 start += 1;
@@ -1711,4 +1719,53 @@ test "fuzz: loadFromGGUF with fuzzed vocab and merges" {
             for (spm_nodummy) |id| try std.testing.expect(id < spm.vocab_size);
         }
     }.f, .{});
+}
+
+test "SPM unmatched byte maps to the vocab's own unk id" {
+    const allocator = std.testing.allocator;
+    {
+        // No <unk> and no <0xNN> tokens: the fallback must stay in range.
+        var tok = BpeTokenizer.init(allocator);
+        defer tok.deinit();
+        const vocab = [_][]const u8{ "a", "b" };
+        try tok.loadFromGGUFSpm(&vocab, 0);
+        const ids = try tok.encodeSpmNoDummy("z");
+        defer allocator.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{0}, ids);
+    }
+    {
+        var tok = BpeTokenizer.init(allocator);
+        defer tok.deinit();
+        const vocab = [_][]const u8{ "<s>", "<unk>", "a" };
+        try tok.loadFromGGUFSpm(&vocab, 0);
+        const ids = try tok.encodeSpmNoDummy("z");
+        defer allocator.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{1}, ids);
+    }
+}
+
+test "loadFromGGUFSpm rejects an empty vocab" {
+    var tok = BpeTokenizer.init(std.testing.allocator);
+    defer tok.deinit();
+    try std.testing.expectError(error.EmptyVocab, tok.loadFromGGUFSpm(&.{}, 0));
+}
+
+test "loadFromGGUFSpm builds the SPM trie before the first encode" {
+    // Server threads encode concurrently; a lazy build on first encode races.
+    var tok = BpeTokenizer.init(std.testing.allocator);
+    defer tok.deinit();
+    const vocab = [_][]const u8{ "a", "b" };
+    try tok.loadFromGGUFSpm(&vocab, 0);
+    try std.testing.expect(tok.spm_trie.built);
+}
+
+test "initByteMappings leaves no freed key in unicode_to_byte on OOM" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 20 });
+    var tok = BpeTokenizer.init(failing.allocator());
+    defer tok.deinit();
+    try std.testing.expectError(error.OutOfMemory, tok.initByteMappings());
+    try std.testing.expectEqual(@as(u32, 0), tok.unicode_to_byte.count());
+    failing.fail_index = std.math.maxInt(usize);
+    try tok.initByteMappings();
+    try std.testing.expectEqual(@as(u32, 256), tok.unicode_to_byte.count());
 }

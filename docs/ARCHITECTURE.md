@@ -102,7 +102,7 @@ agave/
 │   │   ├── awq.zig        # AWQ INT4 GEMV kernel (column-major, GEMM-order nibble interleave)
 │   │   ├── hqq.zig        # HQQ 4-bit GEMV kernel (uint8 2-nibble, float meta.scale/meta.zero)
 │   │   ├── kv_evict.zig   # KV eviction: norm-based scoring, cache compaction
-│   │   └── split_attention.zig # Split-attention: async CPU-GPU KV cache offloading
+│   │   └── split_attention.zig # Split-attention: CPU-GPU KV cache offloading
 │   ├── backend/
 │   │   ├── backend.zig    # Backend interface (gemv, rmsNorm, softmax, ...)
 │   │   ├── cpu.zig        # CPU: V8 SIMD, 4-row GEMV, precomputed RoPE

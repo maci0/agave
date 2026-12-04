@@ -8,6 +8,8 @@ const quant = @import("quant.zig");
 /// Default MLX quantization parameters.
 /// 64 elements per quantization group.
 pub const mlx_group_size: usize = 64;
+/// Token tile of `mlxGemmQ4`: its per-token accumulators live on the stack.
+const max_gemm_tokens: usize = 128;
 /// MXFP4 group size: the NVIDIA MXFP4 spec uses 16-element blocks, so each
 /// scale covers 16 weight elements. Any other group size shifts the scale byte
 /// offset, so every row after row 0 reads the wrong scale bytes.
@@ -428,7 +430,8 @@ pub fn mlxMxfp4GemvRows(
 /// Weight-stationary batched MLX-Q4 GEMM: y[n_tok, n_out] = x[n_tok, k] @ W[n_out, k]^T.
 /// Reads each weight row ONCE and accumulates dot products for all n_tok input vectors.
 /// This is N× less memory bandwidth than N sequential GEMVs.
-/// Uses the same factored scale/bias as `mlxGemvPackedRows`.
+/// Uses the same factored scale/bias as `mlxGemvPackedRows`. Any `n_tok`:
+/// tokens run in tiles of `max_gemm_tokens`, the per-token accumulator size.
 pub fn mlxGemmQ4(
     x: [*]const f32,
     pw: [*]const u32,
@@ -440,6 +443,25 @@ pub fn mlxGemmQ4(
     k: usize,
     gs: usize,
 ) void {
+    var t0: usize = 0;
+    while (t0 < n_tok) : (t0 += max_gemm_tokens) {
+        const tile = @min(max_gemm_tokens, n_tok - t0);
+        mlxGemmQ4Tile(x + t0 * k, pw, sc, bi, y + t0 * n_out, tile, n_out, k, gs);
+    }
+}
+
+fn mlxGemmQ4Tile(
+    x: [*]const f32,
+    pw: [*]const u32,
+    sc: [*]const u16,
+    bi: [*]const u16,
+    y: [*]f32,
+    n_tok: usize,
+    n_out: usize,
+    k: usize,
+    gs: usize,
+) void {
+    std.debug.assert(n_tok <= max_gemm_tokens);
     const V = nibbles_per_u32;
     const VecF32 = @Vector(V, f32);
     const VecU32 = @Vector(V, u32);
@@ -455,9 +477,9 @@ pub fn mlxGemmQ4(
         const sr = sc + row * gpr;
         const br = bi + row * gpr;
 
-        // Per-token accumulators (stack-allocated, max 128 tokens)
-        var q_dots: [128]f32 = undefined;
-        var x_sums: [128]f32 = undefined;
+        // Per-token accumulators (stack-allocated, one tile)
+        var q_dots: [max_gemm_tokens]f32 = undefined;
+        var x_sums: [max_gemm_tokens]f32 = undefined;
         for (0..n_tok) |t| {
             q_dots[t] = 0;
             x_sums[t] = 0;
@@ -604,6 +626,18 @@ test "mlxGemvRaw 4-bit basic" {
     mlxGemvRaw(&x, &pw, &sc, &bi, &y, 1, 8, 4, mlx_group_size);
 
     try std.testing.expectApproxEqAbs(@as(f32, 28.0), y[0], 1e-3);
+}
+
+test "mlxGemmQ4 handles more tokens than one accumulator tile" {
+    const n_tok = max_gemm_tokens + 3;
+    const pw = [_]u32{ 0x76543210, 0, 0, 0, 0, 0, 0, 0 };
+    const sc = [_]u16{0x3F80}; // bf16(1.0)
+    const bi = [_]u16{0x0000};
+    var x: [n_tok * 8]f32 = undefined;
+    for (0..n_tok) |t| @memset(x[t * 8 ..][0..8], @floatFromInt(t + 1));
+    var y: [n_tok]f32 = @splat(0);
+    mlxGemmQ4(&x, &pw, &sc, &bi, &y, n_tok, 1, 8, mlx_group_size);
+    for (y, 0..) |v, t| try std.testing.expectApproxEqAbs(28.0 * @as(f32, @floatFromInt(t + 1)), v, 1e-2);
 }
 
 test "mlxGemvRaw 2-bit basic" {

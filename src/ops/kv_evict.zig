@@ -155,13 +155,20 @@ pub fn selectVictims(
         if (hi - lo < 1e-10) break;
     }
 
-    // Apply threshold: keep positions with score >= lo, up to middle_budget.
-    // Using `lo` (not `hi`) ensures tied positions at the boundary pass the
-    // check. The `kept < middle_budget` guard handles the case where ties
-    // cause more positions to pass than the budget allows.
+    // Keep everything at or above `hi` first, then fill the rest of the
+    // budget from the boundary band [lo, hi). A single position-order pass
+    // over `>= lo` would spend the budget on early boundary entries and drop
+    // higher scores that come later. The `kept < middle_budget` guard covers
+    // ties at the maximum, where count(>= hi) can exceed the budget.
     var kept: usize = 0;
     for (middle_start..middle_end) |i| {
-        if (scores[i] >= lo and kept < middle_budget) {
+        if (scores[i] >= hi and kept < middle_budget) {
+            keep[i] = true;
+            kept += 1;
+        }
+    }
+    for (middle_start..middle_end) |i| {
+        if (!keep[i] and scores[i] >= lo and kept < middle_budget) {
             keep[i] = true;
             kept += 1;
         }
@@ -491,6 +498,14 @@ test "selectVictims budget covers all positions" {
     const kept = selectVictims(&scores, &keep, 4, 10, 2, 1);
     try std.testing.expectEqual(@as(usize, 4), kept);
     for (0..4) |i| try std.testing.expect(keep[i]);
+}
+
+test "selectVictims keeps a later high score over earlier boundary ties" {
+    // Middle scores [5, 5, 9] with a middle budget of 1: the 9 must stay.
+    const scores = [_]f32{ 0, 5, 5, 9, 0 };
+    var keep: [5]bool = undefined;
+    try std.testing.expectEqual(@as(usize, 3), selectVictims(&scores, &keep, 5, 3, 1, 1));
+    try std.testing.expectEqualSlices(bool, &.{ true, false, false, true, true }, &keep);
 }
 
 test "fuzz: scorePositions selectVictims compactCache" {

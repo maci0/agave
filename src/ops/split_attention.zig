@@ -1,5 +1,6 @@
-//! Split-attention: async CPU-GPU KV cache offloading.
-//! Partitions KV cache blocks by tier, dispatches GPU and CPU SDPA concurrently,
+//! Split-attention: CPU-GPU KV cache offloading.
+//! Partitions KV cache blocks by tier, runs CPU SDPA over the host prefix, then
+//! GPU SDPA over the resident suffix (`parallelFor` blocks, so the two do not overlap),
 //! and merges partial outputs via online softmax correction (FlashAttention-2 style).
 //!
 //! Architecture overview:
@@ -52,7 +53,7 @@ const max_split_heads: usize = 128;
 /// demotes oldest-first, so that is the shape it produces, but a partition
 /// that interleaves cannot be served by one slice per side.
 fn contiguousPrefixSplit(partition: *const Partition, total: usize) ?usize {
-    if (partition.gpu_count == 0) return null;
+    if (partition.gpu_count == 0 or partition.ranges_dropped) return null;
     const split = partition.total_cpu_positions;
     if (split == 0 or split >= total) return null;
     if (split + partition.total_gpu_positions != total) return null;
@@ -87,6 +88,9 @@ pub const Partition = struct {
     total_gpu_positions: usize = 0,
     /// Total positions across all CPU ranges.
     total_cpu_positions: usize = 0,
+    /// A range arrived after `max_ranges` were recorded: it is in the totals
+    /// but not in `gpu`/`cpu`, so the ranges do not describe the sequence.
+    ranges_dropped: bool = false,
 };
 
 /// Partition a layer's block table into GPU and CPU position ranges by inspecting
@@ -125,6 +129,8 @@ pub fn partitionBlocks(
             } else if (result.gpu_count < max_ranges) {
                 result.gpu[result.gpu_count] = .{ .start = pos, .len = block_len };
                 result.gpu_count += 1;
+            } else {
+                result.ranges_dropped = true;
             }
             result.total_gpu_positions += block_len;
         } else {
@@ -134,6 +140,8 @@ pub fn partitionBlocks(
             } else if (result.cpu_count < max_ranges) {
                 result.cpu[result.cpu_count] = .{ .start = pos, .len = block_len };
                 result.cpu_count += 1;
+            } else {
+                result.ranges_dropped = true;
             }
             result.total_cpu_positions += block_len;
         }
@@ -215,13 +223,14 @@ const CpuSdpaJob = struct {
     }
 };
 
-/// Async split-attention: partitions KV by tier, runs GPU and CPU SDPA
-/// concurrently, merges via online softmax.
+/// Split-attention: partitions KV by tier, runs CPU and GPU SDPA one after
+/// the other, merges via online softmax.
 ///
 /// Falls through to regular `be.sdpa()` when all blocks are GPU-resident (zero
-/// overhead fast path). When blocks span tiers, GPU SDPA runs with stats export
-/// (deferred on Metal/UMA), CPU SDPA runs on the thread pool concurrently, and
-/// the two partial results are merged via `splitSdpaMerge()`.
+/// overhead fast path). When blocks span tiers, CPU SDPA over the prefix runs
+/// on the thread pool and finishes (`parallelFor` blocks), then GPU SDPA with
+/// stats export runs over the suffix, and the two partial results are merged
+/// via `splitSdpaMerge()`.
 ///
 /// Parameters:
 ///   - q: Query buffer [nh * hd].
@@ -892,6 +901,12 @@ test "contiguousPrefixSplit accepts a demoted prefix and refuses interleaving" {
     bad.gpu_count = 1;
     bad.total_gpu_positions = 2;
     try std.testing.expect(contiguousPrefixSplit(&bad, 9) == null);
+
+    // A range past `max_ranges` was counted but not recorded, so the
+    // recorded ranges cannot prove the split.
+    var dropped = p;
+    dropped.ranges_dropped = true;
+    try std.testing.expect(contiguousPrefixSplit(&dropped, 9) == null);
 }
 
 test "mixed-tier split attention equals full attention" {

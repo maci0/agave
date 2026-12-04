@@ -555,7 +555,7 @@ pub const KvQuantType = enum {
         return self.isTurbo() or self.isPlanar() or self.isIso() or self.isRotor();
     }
 
-    /// Returns the bit-width for rotation/turbo quant types (2, 3, or 4), 8 for Q8_0, 0 for others.
+    /// Returns the bit-width for rotation/turbo quant types (2, 3, or 4), 8 for Q8_0, 16 for F16, 0 for others.
     pub fn turboBits(self: KvQuantType) u32 {
         return switch (self) {
             .turbo2, .planar2, .iso2, .rotor2 => 2,
@@ -1569,22 +1569,24 @@ fn f32ToFp8E4M3(val: f32) u8 {
         const mant_with_implicit = (1 << 23) | f32_mant;
         const shifted = mant_with_implicit >> shift;
         const mant3: u8 = @truncate((shifted + (1 << 19)) >> 20); // round
-        return (sign << 7) | @as(u8, @min(mant3, 7));
+        // mant3 == 8 carries into the exponent field: 0x08 is the smallest normal.
+        return (sign << 7) | mant3;
     }
 
-    if (e4m3_exp >= fp8_e4m3_max_biased_exp) {
-        return (sign << 7) | fp8_e4m3_max_finite;
-    }
+    // `clamped <= 448` keeps the exponent at or below 15, and the top binade
+    // (256..448) is normal: only its all-ones mantissa, 0x7F, is NaN.
+    std.debug.assert(e4m3_exp <= fp8_e4m3_max_biased_exp);
 
     // Normal: round mantissa from 23 bits to 3 bits
     const mant3: u8 = @truncate((f32_mant + (1 << 19)) >> 20);
     if (mant3 >= 8) {
         // Mantissa overflow → increment exponent
         const new_exp: u8 = @intCast(e4m3_exp + 1);
-        if (new_exp >= fp8_e4m3_max_biased_exp) return (sign << 7) | fp8_e4m3_max_finite;
+        if (new_exp > fp8_e4m3_max_biased_exp) return (sign << 7) | fp8_e4m3_max_finite;
         return (sign << 7) | (new_exp << 3);
     }
-    return (sign << 7) | (@as(u8, @intCast(e4m3_exp)) << 3) | mant3;
+    const code = (@as(u8, @intCast(e4m3_exp)) << 3) | mant3;
+    return (sign << 7) | @min(code, fp8_e4m3_max_finite);
 }
 
 // ── E2M1 f32→nibble conversion ───────────────────────────────────
@@ -1909,6 +1911,20 @@ test "f32ToFp8E4M3 basic values" {
     try std.testing.expectEqual(@as(u8, 0x7E), f32ToFp8E4M3(500.0));
     // Negative clamping: -500 clamps to -448.0 = 0xFE
     try std.testing.expectEqual(@as(u8, 0xFE), f32ToFp8E4M3(-500.0));
+}
+
+test "f32ToFp8E4M3 encodes the top binade and the denormal carry" {
+    // Biased exponent 15 holds normals 256..448; only 0x7F is NaN.
+    try std.testing.expectEqual(@as(u8, 0x79), f32ToFp8E4M3(300.0)); // 288
+    try std.testing.expectEqual(@as(u8, 0x78), f32ToFp8E4M3(252.0)); // rounds up to 256
+    try std.testing.expectEqual(@as(u8, 0x7E), f32ToFp8E4M3(448.0));
+    // 0.97 * 2^-6 rounds to 8/8 * 2^-6, the smallest normal 0x08.
+    try std.testing.expectEqual(@as(u8, 0x08), f32ToFp8E4M3(0.97 * 0x1p-6));
+    // Every finite code round-trips.
+    for (0..0x7F) |c| {
+        const code: u8 = @intCast(c);
+        try std.testing.expectEqual(code, f32ToFp8E4M3(quant.fp8e4m3ToF32(code)));
+    }
 }
 
 test "f32ToFp8E4M3 denormal and boundary values" {
@@ -2273,12 +2289,14 @@ test "fuzz: all kv_quant functions" {
             const irq = kv_type.isRotationQuant();
             std.debug.assert(irq == (it or ip or ii or ir));
 
-            // turboBits, 2/3/4 for rotation, 8 for Q8_0, 0 otherwise
+            // turboBits, 2/3/4 for rotation, 8 for Q8_0, 16 for F16, 0 otherwise
             const tb = kv_type.turboBits();
             if (irq) {
                 std.debug.assert(tb >= 2 and tb <= 4);
             } else if (kv_type == .q8_0) {
                 std.debug.assert(tb == 8);
+            } else if (kv_type == .f16) {
+                std.debug.assert(tb == 16);
             } else {
                 std.debug.assert(tb == 0);
             }
