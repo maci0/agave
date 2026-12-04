@@ -1445,14 +1445,13 @@ test "fuzz: mxfp4Lookup exhaustive" {
 
 test "fuzz: e8m0ToF32 exhaustive" {
     const quant = @import("ops/quant.zig");
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            const e = smith.valueWithHash(u8, 0);
-            const result = quant.e8m0ToF32(e);
-            try std.testing.expect(std.math.isFinite(result));
-            try std.testing.expect(result >= 0.0);
-        }
-    }.f, .{});
+    // 0xFF is the E8M0 NaN encoding; every other byte is zero or a finite power of two.
+    for (0..0xFF) |e| {
+        const result = quant.e8m0ToF32(@intCast(e));
+        try std.testing.expect(std.math.isFinite(result));
+        try std.testing.expect(result >= 0.0);
+    }
+    try std.testing.expect(std.math.isNan(quant.e8m0ToF32(0xFF)));
 }
 
 test "fuzz: getScaleMinK4 no crash" {
