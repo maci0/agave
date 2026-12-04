@@ -560,32 +560,16 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
                 result.setStopSeq(0, stop_str);
                 result.n_stop = 1;
             }
-        } else {
-            var sbuf: [64]u8 = undefined;
-            const needle = std.mem.print(&sbuf, "\"{s}\"", .{stop_field}) catch continue;
-            if (std.mem.find(u8, body, needle)) |idx| {
-                var si = idx + needle.len;
-                while (si < body.len and (body[si] == ' ' or body[si] == ':')) : (si += 1) {}
-                if (si < body.len and body[si] == '[') {
-                    si += 1;
-                    while (si < body.len and result.n_stop < max_stop_sequences) {
-                        while (si < body.len and (body[si] == ' ' or body[si] == ',')) : (si += 1) {}
-                        if (si >= body.len or body[si] == ']') break;
-                        if (body[si] == '"') {
-                            si += 1;
-                            const str_start = si;
-                            while (si < body.len and body[si] != '"') {
-                                if (body[si] == '\\' and si + 1 < body.len) si += 1;
-                                si += 1;
-                            }
-                            const seq = body[str_start..@min(si, body.len)];
-                            if (seq.len > 0) {
-                                result.setStopSeq(result.n_stop, seq);
-                                result.n_stop += 1;
-                            }
-                            if (si < body.len) si += 1;
-                        } else break;
-                    }
+        } else if (extractObjectField(body, stop_field)) |arr| {
+            if (arr[0] != '[') continue;
+            var it = ArrayIterator.init(arr);
+            while (result.n_stop < max_stop_sequences) {
+                const elem = it.next() orelse break;
+                if (elem.len < 2 or elem[0] != '"') break;
+                const seq = elem[1 .. elem.len - 1];
+                if (seq.len > 0) {
+                    result.setStopSeq(result.n_stop, seq);
+                    result.n_stop += 1;
                 }
             }
         }
@@ -1887,6 +1871,16 @@ test "parseSampling stop array" {
     parseSampling(&s, "{\"stop\": [\"end\", \"quit\"]}");
     try std.testing.expectEqual(@as(u32, 2), s.n_stop);
     try std.testing.expect(s.hasStop());
+    try std.testing.expectEqualStrings("end", s.stop[0].?);
+    try std.testing.expectEqualStrings("quit", s.stop[1].?);
+}
+
+test "parseSampling stop array after a \"stop\" string value" {
+    // A message whose text is "stop" sits before the real key; the first
+    // match is a value, not a key, and must not hide the stop list.
+    var s = SamplingParams{};
+    parseSampling(&s, "{\"messages\":[{\"content\":\"stop\"}],\"stop\":\n[\"end\",\n\"quit\"]}");
+    try std.testing.expectEqual(@as(u32, 2), s.n_stop);
     try std.testing.expectEqualStrings("end", s.stop[0].?);
     try std.testing.expectEqualStrings("quit", s.stop[1].?);
 }
