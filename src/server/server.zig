@@ -2930,6 +2930,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         if (json.extractBoolField(body, "stream")) {
+            // generateStream does not enforce json_mode; fail closed rather
+            // than stream unconstrained text.
+            if (sampling_c.json_mode) {
+                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "response_format json_object is not supported with stream on /v1/completions", "response_format", "unsupported_value");
+                g_server.metrics.recordClientError();
+                logRequestDone(method, path, 400, elapsedMs(request_start));
+                return;
+            }
             const stream_status = startStreamRaw(stream, prompt, max_tokens, sampling_c);
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
@@ -4976,7 +4984,8 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     defer @memset(&stop_text_buf, 0);
     var stop_text_len: usize = 0;
 
-    const has_draft = g_server.draft_model != null and !first_is_eog and token_ids.len > 0;
+    // The speculative loop has no grammar masking or JSON depth tracking.
+    const has_draft = g_server.draft_model != null and !first_is_eog and token_ids.len > 0 and !use_grammar and !sampling.json_mode;
     var spec_state_storage: spec_decode.SpecState = undefined;
     var spec_state_valid = false;
     if (has_draft) {
@@ -5311,9 +5320,10 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, reset: b
     const token_ids: []const u32 = if (injected_ids_cs) |ids| ids else raw_token_ids;
     const prompt_token_count: u32 = @intCast(token_ids.len);
 
-    // Scheduler path: grammar/json_schema/json_mode requests bypass (no grammar/JSON support in scheduler).
-    const use_grammar_cs = (sampling.grammar_string != null or sampling.json_schema != null) and !sampling.json_mode;
-    if (g_server.request_manager != null and !use_grammar_cs and !sampling.json_mode) {
+    // Neither path below enforces grammar, json_schema or json_mode. The web-UI
+    // form carries none of them (parseFormSampling), so none arrive here.
+    std.debug.assert(!needsConstrainedDecoding(sampling));
+    if (g_server.request_manager != null) {
         const rm = g_server.request_manager.?;
         const gen_start = milliTimestamp();
         const req = rm.enqueue(token_ids, log_request_id) catch |err| {
@@ -5857,12 +5867,80 @@ fn startAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_token
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
+    if (needsConstrainedDecoding(sampling)) return bufferedAnthropicStream(stream, formatted, max_tokens, input_tokens, sampling);
     return generateAnthropicStream(stream, formatted, max_tokens, input_tokens, sampling);
 }
 
-/// Longest raw text piece handed to emitAnthropicDeltaPiece; its escaped form
-/// must fit sse_event_buf_size.
-const anthropic_delta_piece_len: usize = 256;
+/// True when the request asks for grammar, json_schema or json_mode output.
+/// Only generateNPre enforces these. The token streamers and the scheduler do
+/// not, so a constrained streaming request is generated whole and then sent.
+fn needsConstrainedDecoding(sampling: SamplingParams) bool {
+    return sampling.json_mode or sampling.grammar_string != null or sampling.json_schema != null;
+}
+
+/// Longest raw text piece handed to an `emit*DeltaPiece` function. Its escaped
+/// form (6 bytes per control byte, `\u00XX`) plus the event framing must fit
+/// sse_event_buf_size, or the piece is dropped.
+const buffered_delta_piece_len: usize = 128;
+
+/// Send `text` through `emitFn` in pieces of at most buffered_delta_piece_len
+/// bytes, never splitting a UTF-8 sequence. Returns false on client disconnect.
+fn emitTextPieces(stream: http.TcpStream, text: []const u8, comptime emitFn: fn (http.TcpStream, []const u8) bool) bool {
+    var piece_start: usize = 0;
+    while (piece_start < text.len) {
+        var piece_end = @min(piece_start + buffered_delta_piece_len, text.len);
+        if (piece_end < text.len) {
+            while (piece_end > piece_start and (text[piece_end] & 0xC0) == 0x80) piece_end -= 1;
+            // More continuation bytes than the piece is long leaves no lead
+            // byte in range. Step forward so the walk always progresses.
+            if (piece_end == piece_start) piece_end = piece_start + 1;
+        }
+        if (!emitFn(stream, text[piece_start..piece_end])) return false;
+        piece_start = piece_end;
+    }
+    return true;
+}
+
+/// Anthropic SSE stream for a constrained request (see needsConstrainedDecoding):
+/// generateNPre runs to completion, then the text goes out as one text block.
+fn bufferedAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, input_tokens: u32, sampling: SamplingParams) u16 {
+    const req_id = currentRequestId();
+    const start = milliTimestamp();
+    const gen = generateEscapedN(formatted, true, max_tokens, sampling);
+    defer gen.deinit();
+
+    var msg_buf: [response_buf_size]u8 = undefined;
+    const msg_start = std.mem.print(&msg_buf,
+        \\{{"type":"message_start","message":{{"id":"msg_{d}","type":"message","role":"assistant","content":[],"model":"{s}","stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":0}}}}}}
+    , .{ req_id, g_server.model_name, input_tokens }) catch return stream_status_client_gone;
+    if (!sseWriteEvent(stream, "message_start", msg_start)) return stream_status_client_gone;
+    if (!sseWriteEvent(stream, "content_block_start",
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+    )) return stream_status_client_gone;
+
+    if (std.mem.eql(u8, gen.finish_reason, "error")) {
+        g_server.metrics.recordFailure();
+        sendAnthropicFinalEvents(stream, "end_turn", 0);
+        return 500;
+    }
+    if (!emitTextPieces(stream, gen.raw, emitAnthropicDeltaPiece)) return stream_status_client_gone;
+    const stop_reason: []const u8 = if (std.mem.eql(u8, gen.finish_reason, "length")) "max_tokens" else "end_turn";
+    sendAnthropicFinalEvents(stream, stop_reason, gen.stats.tokens_generated);
+    recordBufferedStreamMetrics(gen.stats, start);
+    return 200;
+}
+
+/// Metrics for a stream whose generation ran to completion before sending.
+fn recordBufferedStreamMetrics(stats: Stats, start: i64) void {
+    const time_ms = elapsedMs(start);
+    g_server.metrics.recordLatency(time_ms);
+    g_server.metrics.recordTokens(stats.tokens_generated);
+    g_server.metrics.recordThroughput(stats.tokens_generated, time_ms);
+    g_server.metrics.recordTPOT(stats.tokens_generated, time_ms);
+    g_server.metrics.recordPromptTokens(stats.prompt_tokens);
+    g_server.metrics.recordGenerationTokens(stats.tokens_generated);
+    g_server.metrics.recordCompletion();
+}
 
 /// Anthropic SSE streaming with tools. Tool calls cannot be detected mid-stream
 /// without holding back `<tool_call>` tokens, so, like the OpenAI tools path,
@@ -5922,19 +6000,10 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
             if (!sseWriteEvent(stream, "content_block_start", block_start)) return stream_status_client_gone;
 
             // input_json_delta carries the arguments as an escaped JSON string
-            // per the Anthropic streaming spec.
-            const escaped_args = json.jsonEscape(g_server.allocator, args_obj) catch "";
-            defer if (escaped_args.ptr != args_obj.ptr and escaped_args.len > 0) g_server.allocator.free(escaped_args);
-            if (escaped_args.len > 0) {
-                var dbuf: [response_buf_size]u8 = undefined;
-                const delta = std.mem.print(&dbuf,
-                    \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
-                , .{ call_idx, escaped_args }) catch {
-                    std.log.warn("req={d} anthropic tool input_json_delta exceeded buffer ({d} bytes), truncating call {d}", .{ log_request_id, escaped_args.len, call_idx });
-                    continue;
-                };
-                if (!sseWriteEvent(stream, "content_block_delta", delta)) return stream_status_client_gone;
-            }
+            // per the Anthropic streaming spec. Once content_block_start is out,
+            // the block must be closed, so the arguments are split across
+            // events rather than skipped when long.
+            if (!emitAnthropicInputJson(stream, call_idx, args_obj)) return stream_status_client_gone;
 
             var stop_buf: [64]u8 = undefined;
             const block_stop = std.mem.print(&stop_buf,
@@ -5957,19 +6026,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
         if (!sseWriteEvent(stream, "content_block_start",
             \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
         )) return stream_status_client_gone;
-        var piece_start: usize = 0;
-        while (piece_start < gen.raw.len) {
-            var piece_end = @min(piece_start + anthropic_delta_piece_len, gen.raw.len);
-            // Never split a UTF-8 sequence across events.
-            if (piece_end < gen.raw.len) {
-                while (piece_end > piece_start and (gen.raw[piece_end] & 0xC0) == 0x80) piece_end -= 1;
-                // More continuation bytes than the piece is long leaves no lead
-                // byte in range. Step forward so the walk always progresses.
-                if (piece_end == piece_start) piece_end = piece_start + 1;
-            }
-            if (!emitAnthropicDeltaPiece(stream, gen.raw[piece_start..piece_end])) return stream_status_client_gone;
-            piece_start = piece_end;
-        }
+        if (!emitTextPieces(stream, gen.raw, emitAnthropicDeltaPiece)) return stream_status_client_gone;
         sendAnthropicFinalEvents(stream, stop_reason, gen.stats.tokens_generated);
     }
 
@@ -5982,6 +6039,40 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
     g_server.metrics.recordGenerationTokens(gen.stats.tokens_generated);
     g_server.metrics.recordCompletion();
     return 200;
+}
+
+/// Write `args` (raw JSON object text) as input_json_delta events for the
+/// tool_use block at `index`, in pieces so no event overflows its buffer.
+/// Returns false on client disconnect.
+fn emitAnthropicInputJson(stream: http.TcpStream, index: usize, args: []const u8) bool {
+    var piece_start: usize = 0;
+    while (piece_start < args.len) {
+        var piece_end = @min(piece_start + buffered_delta_piece_len, args.len);
+        if (piece_end < args.len) {
+            while (piece_end > piece_start and (args[piece_end] & 0xC0) == 0x80) piece_end -= 1;
+            if (piece_end == piece_start) piece_end = piece_start + 1;
+        }
+        var esc_buf: [buffered_delta_piece_len * json_escape_max_expansion]u8 = undefined;
+        const escaped = json.jsonEscapeInto(&esc_buf, args[piece_start..piece_end]) orelse unreachable;
+        var dbuf: [sse_event_buf_size]u8 = undefined;
+        const delta = std.mem.print(&dbuf,
+            \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
+        , .{ index, escaped }) catch unreachable;
+        if (!sseWriteEvent(stream, "content_block_delta", delta)) return false;
+        piece_start = piece_end;
+    }
+    return true;
+}
+
+/// Longest JSON escape of one input byte: `\u00XX`.
+const json_escape_max_expansion: usize = 6;
+/// Upper bound on the framing around an escaped piece in any delta event.
+const delta_event_framing_max: usize = 128;
+
+comptime {
+    // An escaped piece plus framing always fits one event buffer, so the
+    // buffered emitters never drop or truncate a piece.
+    std.debug.assert(buffered_delta_piece_len * json_escape_max_expansion + delta_event_framing_max <= sse_event_buf_size);
 }
 
 /// Result of resolving a <tool_call> payload's `arguments` into JSON object text.
@@ -6141,9 +6232,10 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
         \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
     )) return stream_status_client_gone;
 
-    // Scheduler path: grammar/json_mode requests bypass (no grammar/JSON support in scheduler).
-    const use_grammar_anth = (sampling_a.grammar_string != null or sampling_a.json_schema != null) and !sampling_a.json_mode;
-    if (g_server.request_manager != null and !use_grammar_anth and !sampling_a.json_mode) {
+    // Neither path below enforces grammar, json_schema or json_mode;
+    // startAnthropicStream sends those requests to bufferedAnthropicStream.
+    std.debug.assert(!needsConstrainedDecoding(sampling_a));
+    if (g_server.request_manager != null) {
         const rm = g_server.request_manager.?;
         const req = rm.enqueue(token_ids, log_request_id) catch |err| {
             std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
@@ -6520,7 +6612,33 @@ fn startResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: 
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
+    if (needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, prompt, max_tokens, sampling);
     return generateResponsesStream(stream, prompt, max_tokens, sampling);
+}
+
+/// Responses API SSE stream for a constrained request (see
+/// needsConstrainedDecoding): generateNPre runs to completion, then the text
+/// goes out as output_text deltas and the usual final events.
+fn bufferedResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+    const req_id = currentRequestId();
+    const created = timestamp();
+    const start = milliTimestamp();
+    const formatted = g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt;
+    defer if (formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
+    const gen = generateEscapedN(formatted, true, max_tokens, sampling);
+    defer gen.deinit();
+
+    sendResponsesStartEvents(stream, req_id, created);
+    if (std.mem.eql(u8, gen.finish_reason, "error")) {
+        g_server.metrics.recordFailure();
+        sendResponsesFinalEvents(stream, req_id, created, "stop", "", gen.stats.prompt_tokens, 0);
+        return 500;
+    }
+    if (!emitTextPieces(stream, gen.raw, emitResponsesDeltaPiece)) return stream_status_client_gone;
+    const stop_reason: []const u8 = if (std.mem.eql(u8, gen.finish_reason, "length")) "max_tokens" else "stop";
+    sendResponsesFinalEvents(stream, req_id, created, stop_reason, gen.escaped, gen.stats.prompt_tokens, gen.stats.tokens_generated);
+    recordBufferedStreamMetrics(gen.stats, start);
+    return 200;
 }
 
 /// Send the Responses API setup events: response.created, response.output_item.added,
@@ -6653,9 +6771,10 @@ fn generateResponsesStream(stream: http.TcpStream, prompt: []const u8, max_token
     // Send setup events
     sendResponsesStartEvents(stream, req_id, created);
 
-    // Scheduler path: grammar/json_mode requests bypass (no grammar/JSON support in scheduler).
-    const use_grammar_resp = (sampling_r.grammar_string != null or sampling_r.json_schema != null) and !sampling_r.json_mode;
-    if (g_server.request_manager != null and !use_grammar_resp and !sampling_r.json_mode) {
+    // Neither path below enforces grammar, json_schema or json_mode;
+    // startResponsesStream sends those requests to bufferedResponsesStream.
+    std.debug.assert(!needsConstrainedDecoding(sampling_r));
+    if (g_server.request_manager != null) {
         const rm = g_server.request_manager.?;
         const req = rm.enqueue(token_ids, log_request_id) catch |err| {
             std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
@@ -7024,11 +7143,43 @@ fn recordStreamLatency(stream_status: u16, request_start: i64) void {
 /// and writes each as an SSE frame. Runs synchronously on the handler thread.
 /// Returns the status the access log records for the request.
 fn startStream(stream: http.TcpStream, prompt: []const u8, is_chat: bool, format_prompt: bool, max_tokens: usize, sampling: SamplingParams) u16 {
+    if (sampling.json_mode) {
+        std.debug.assert(is_chat and !format_prompt);
+        return startBufferedChatStream(stream, prompt, max_tokens, sampling);
+    }
     if (!sendSseHeaders(stream)) {
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
     return generateStream(stream, prompt, currentRequestId(), timestamp(), is_chat, format_prompt, max_tokens, sampling);
+}
+
+/// Chat-completions SSE stream for a `json_mode` request. generateStream
+/// enforces grammar and json_schema but not json_mode, so generateNPre runs to
+/// completion and the text goes out as content deltas.
+fn startBufferedChatStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+    if (!sendSseHeaders(stream)) {
+        g_server.metrics.recordCancellation();
+        return stream_status_client_gone;
+    }
+    const req_id = currentRequestId();
+    const created = timestamp();
+    const start = milliTimestamp();
+    const gen = generateEscapedN(prompt, true, max_tokens, sampling);
+    defer gen.deinit();
+    if (std.mem.eql(u8, gen.finish_reason, "error")) {
+        _ = sseWriteData(stream, "{\"error\":\"Generation failed\"}");
+        _ = sseWriteData(stream, "[DONE]");
+        g_server.metrics.recordFailure();
+        return 500;
+    }
+    var chunk_buf: [response_buf_size]u8 = undefined;
+    writeStreamedContent(stream, &chunk_buf, g_server.model_name, req_id, created, gen.escaped, gen.finish_reason);
+    if (sampling.stream_include_usage)
+        sendUsageChunk(stream, &chunk_buf, req_id, created, true, gen.stats.prompt_tokens, gen.stats.tokens_generated);
+    _ = sseWriteData(stream, "[DONE]");
+    recordBufferedStreamMetrics(gen.stats, start);
+    return 200;
 }
 
 /// Maximum escaped-content bytes per streamed content delta. Longer outputs are
@@ -7376,8 +7527,11 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     // Scheduler path: enqueue request and poll for tokens.
     // Grammar-constrained/json_mode decoding bypasses the scheduler (grammar state
     // is per-request and the scheduler loop has no grammar/JSON support).
-    const use_grammar_stream = (sampling.grammar_string != null or sampling.json_schema != null) and !sampling.json_mode;
-    if (g_server.request_manager != null and !use_grammar_stream and !sampling.json_mode) {
+    // json_mode is not enforced below; startStream and the /v1/completions
+    // handler keep it out.
+    std.debug.assert(!sampling.json_mode);
+    const use_grammar_stream = sampling.grammar_string != null or sampling.json_schema != null;
+    if (g_server.request_manager != null and !use_grammar_stream) {
         const rm = g_server.request_manager.?;
         const req = rm.enqueue(token_ids, log_request_id) catch |err| {
             std.log.warn("req={d} scheduler enqueue failed ({d} tokens): {}", .{ log_request_id, token_ids.len, err });
@@ -7640,7 +7794,8 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     var stream_forward_failed = false;
     var stream_disconnected = false;
 
-    const s_has_draft = g_server.draft_model != null and token_ids.len > 0 and !(token_count == 0 and g_server.isEog(first_gen_token));
+    // The speculative loop has no grammar masking.
+    const s_has_draft = g_server.draft_model != null and token_ids.len > 0 and !(token_count == 0 and g_server.isEog(first_gen_token)) and !use_grammar_s;
     var s_spec_storage: spec_decode.SpecState = undefined;
     var s_spec_valid = false;
     if (s_has_draft) {
@@ -10509,4 +10664,65 @@ test "scheduler stream paths pass client_connected, not its negation" {
         try std.testing.expect(!std.mem.endsWith(u8, rest[0..arg_end], "_client_connected"));
         i = at + needle.len;
     }
+}
+
+test "constrained requests are recognized from the request body" {
+    // Streaming routes send these to the buffered path, the only one that
+    // enforces them; an unconstrained request keeps the token streamer.
+    const bodies = [_][]const u8{
+        "{\"response_format\":{\"type\":\"json_object\"}}",
+        "{\"response_format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}",
+        "{\"grammar\":\"root ::= \\\"a\\\"\"}",
+        "{\"json_schema\":\"{\\\"type\\\":\\\"object\\\"}\"}",
+    };
+    for (bodies) |body| {
+        var s = json.SamplingParams{};
+        json.parseSampling(&s, body);
+        try std.testing.expect(needsConstrainedDecoding(s));
+    }
+    var plain = json.SamplingParams{};
+    json.parseSampling(&plain, "{\"temperature\":0.5}");
+    try std.testing.expect(!needsConstrainedDecoding(plain));
+}
+
+test "anthropic input_json_delta splits long arguments across events" {
+    // An oversized delta used to be skipped after content_block_start went
+    // out, leaving the block open. Every piece must arrive, escaped, in order.
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    var tx = http.TcpStream{ .handle = fds[0] };
+    var rx = http.TcpStream{ .handle = fds[1] };
+    defer rx.close();
+
+    var args_buf: [buffered_delta_piece_len * 3]u8 = undefined;
+    @memset(&args_buf, '"');
+    args_buf[0] = '{';
+    args_buf[args_buf.len - 1] = '}';
+    try std.testing.expect(emitAnthropicInputJson(tx, 2, &args_buf));
+    tx.close();
+
+    var out: [16384]u8 = undefined;
+    var n: usize = 0;
+    while (n < out.len) {
+        const got = try rx.read(out[n..]);
+        if (got == 0) break;
+        n += got;
+    }
+    // Rebuild the arguments from the partial_json strings.
+    var rebuilt: [args_buf.len]u8 = undefined;
+    var rebuilt_len: usize = 0;
+    var events: usize = 0;
+    const key = "\"partial_json\":\"";
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, out[0..n], pos, key)) |at| {
+        try std.testing.expect(std.mem.find(u8, out[pos..at], "\"index\":2") != null);
+        const start = at + key.len;
+        const end = std.mem.findPos(u8, out[0..n], start, "\"}}") orelse return error.TestUnexpectedResult;
+        const piece = json.jsonUnescapeInto(rebuilt[rebuilt_len..], out[start..end]) orelse return error.TestUnexpectedResult;
+        rebuilt_len += piece.len;
+        events += 1;
+        pos = end;
+    }
+    try std.testing.expectEqual(@as(usize, 3), events);
+    try std.testing.expectEqualStrings(&args_buf, rebuilt[0..rebuilt_len]);
 }
