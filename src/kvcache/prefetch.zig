@@ -164,7 +164,7 @@ test "Prefetcher, constants" {
 
 test "Prefetcher, initial state" {
     const allocator = std.testing.allocator;
-    var cache = try TieredKvCache.init(allocator, 1, 2, 1, 1, 0, 16, null);
+    var cache = try TieredKvCache.initIo(allocator, std.testing.io, 1, 2, 1, 1, 0, 16, null);
     defer cache.deinit();
 
     const pref = Prefetcher.init(&cache);
@@ -192,7 +192,7 @@ test "Prefetcher, struct size is reasonable" {
 test "Prefetcher, default field values" {
     // Construct via init and assert defaults on a live instance (not tautological 0==0).
     const allocator = std.testing.allocator;
-    var cache = try TieredKvCache.init(allocator, 1, 2, 1, 1, 0, 16, null);
+    var cache = try TieredKvCache.initIo(allocator, std.testing.io, 1, 2, 1, 1, 0, 16, null);
     defer cache.deinit();
 
     const pref = Prefetcher.init(&cache);

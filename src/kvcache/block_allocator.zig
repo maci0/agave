@@ -292,7 +292,7 @@ test "appendBlock leaves no freed block in a table when a later table allocation
     const allocator = std.testing.allocator;
     var paged = try PagedKvCache.init(allocator, 3, 32, 8, 8);
     defer paged.deinit();
-    var tiered = try TieredKvCache.init(allocator, 3, 32, 8, 0, 0, 8, null);
+    var tiered = try TieredKvCache.initIo(allocator, std.testing.io, 3, 32, 8, 0, 0, 8, null);
     defer tiered.deinit();
 
     // Every allocation index up to the last one an append makes.
@@ -407,7 +407,7 @@ test "setCachePtr updates pointer" {
 
 test "TieredBlockAllocator allocateSeqTable" {
     const allocator = std.testing.allocator;
-    var tiered = try TieredKvCache.init(allocator, 2, 4, 4, 2, 0, 16, null);
+    var tiered = try TieredKvCache.initIo(allocator, std.testing.io, 2, 4, 4, 2, 0, 16, null);
     defer tiered.deinit();
 
     var block_alloc = TieredBlockAllocator.init(&tiered, allocator);
@@ -473,7 +473,7 @@ test "fuzz: all block_allocator functions" {
             // ── TieredBlockAllocator ──
             {
                 // TieredBlockAllocator.init
-                var tiered = TieredKvCache.init(allocator, n_layers, 4, num_blocks, 0, 0, 8, null) catch return;
+                var tiered = TieredKvCache.initIo(allocator, std.testing.io, n_layers, 4, num_blocks, 0, 0, 8, null) catch return;
                 defer tiered.deinit();
 
                 var tba = TieredBlockAllocator.init(&tiered, allocator);
