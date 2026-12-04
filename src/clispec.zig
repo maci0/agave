@@ -76,7 +76,6 @@ fn parseMode(value: []const u8) ?[]const u8 {
 const Scan = struct {
     word: ?[]const u8 = null,
     bad: ?[]const u8 = null,
-    json: bool = false,
 };
 
 fn scan(args: std.process.Args) Scan {
@@ -85,10 +84,7 @@ fn scan(args: std.process.Args) Scan {
     var out = Scan{};
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) return out;
-        if (std.mem.eql(u8, arg, "--json")) {
-            out.json = true;
-            continue;
-        }
+        if (std.mem.eql(u8, arg, "--json")) continue;
         const value: ?[]const u8 = if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output"))
             iter.next()
         else if (std.mem.startsWith(u8, arg, "--output="))
@@ -102,11 +98,10 @@ fn scan(args: std.process.Args) Scan {
                 out.bad = bad_output_msg;
                 return out;
             };
-            const mode = parseMode(got) orelse {
+            if (parseMode(got) == null) {
                 out.bad = bad_output_msg;
                 return out;
-            };
-            out.json = std.mem.eql(u8, mode, "json");
+            }
             continue;
         }
         out.word = arg;

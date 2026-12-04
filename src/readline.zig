@@ -14,7 +14,6 @@ const search_buf_size = 256;
 const leftover_buf_size = 128;
 const input_read_buf_size = 256;
 const ctrl_c_double_tap_ms: i64 = 1000;
-const poll_in: u16 = 0x0001;
 
 /// Millisecond timestamp for the Ctrl-C double-tap interval.
 /// Routes through sim_clock's MONOTONIC timeline: the interval must not jump
@@ -241,7 +240,7 @@ pub const LineEditor = struct {
         self: *LineEditor,
         key: Key,
         searching: *bool,
-        search_buf: *[256]u8,
+        search_buf: *[search_buf_size]u8,
         search_len: *usize,
         search_match: *?usize,
         input: *TextInput,
@@ -401,7 +400,7 @@ pub const LineEditor = struct {
     fn pollInput(self: *LineEditor, timeout_ms: i32) bool {
         var fds = [1]posix.pollfd{.{
             .fd = self.fd,
-            .events = poll_in,
+            .events = posix.POLL.IN,
             .revents = 0,
         }};
         const nr = posix.poll(&fds, timeout_ms) catch return false;
