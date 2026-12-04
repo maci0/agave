@@ -980,8 +980,9 @@ pub const Backend = union(enum) {
         }
     }
 
-    /// Enable volatile weight mode (SSD streaming). Metal flushes its buffer
-    /// cache on each sync to prevent stale references to evicted mmap'd pages.
+    /// Enable volatile weight mode (SSD streaming). Metal copies buffers of
+    /// at least `volatile_weight_threshold` bytes into its own memory instead
+    /// of wrapping mmap'd pages, and flushes its buffer cache once on enable.
     /// No-op on non-Metal backends.
     pub inline fn setVolatileWeights(self: Backend, v: bool) void {
         switch (self) {
