@@ -419,6 +419,7 @@ pub const VisionEncoder = struct {
             .allocator = allocator,
             .pool = pool,
         };
+        try self.checkGemmWeights();
 
         const variant_name: []const u8 = switch (variant) {
             .gemma4_siglip2 => "Gemma4 SigLIP-2",
@@ -495,6 +496,34 @@ pub const VisionEncoder = struct {
             if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| _ = self.normAsF32(t, hd);
             if (self.fmt.layerTensor(li, "attn_post_norm.weight")) |t| _ = self.normAsF32(t, ed);
             if (self.fmt.layerTensor(li, "ffn_post_norm.weight")) |t| _ = self.normAsF32(t, ed);
+        }
+    }
+
+    /// Require every matrix `encode` multiplies by, in a dtype `batchGemm`
+    /// can run, so a bad file fails at load instead of mid-encode.
+    fn checkGemmWeights(self: *VisionEncoder) error{ MissingTensor, UnsupportedWeightDtype }!void {
+        try requireGemmWeight(self.fmt.getTensor("v.patch_embd.weight"));
+        if (self.fmt.getTensor("v.patch_embd.weight.1")) |t| try requireGemmWeight(t);
+        for (0..self.n_blocks) |i| {
+            const bi: u32 = @intCast(i);
+            if (self.fused_qkv) {
+                try requireGemmWeight(self.blockTensor(bi, "attn_qkv.weight"));
+            } else {
+                try requireGemmWeight(self.blockTensor(bi, "attn_q.weight"));
+                try requireGemmWeight(self.blockTensor(bi, "attn_k.weight"));
+                try requireGemmWeight(self.blockTensor(bi, "attn_v.weight"));
+            }
+            try requireGemmWeight(self.blockTensor(bi, "attn_out.weight"));
+            if (self.ffn_has_gate) try requireGemmWeight(self.blockTensor(bi, "ffn_gate.weight"));
+            try requireGemmWeight(self.blockTensor(bi, "ffn_up.weight"));
+            try requireGemmWeight(self.blockTensor(bi, "ffn_down.weight"));
+        }
+        switch (self.variant) {
+            .gemma4_siglip2 => try requireGemmWeight(self.fmt.getTensor("mm.input_projection.weight")),
+            .qwen_vl => {
+                try requireGemmWeight(self.fmt.getTensor("mm.0.weight"));
+                try requireGemmWeight(self.fmt.getTensor("mm.2.weight"));
+            },
         }
     }
 
@@ -1389,16 +1418,12 @@ pub const VisionEncoder = struct {
         return self.fmt.getTensor(name);
     }
 
-    /// Batched matrix multiply: Y[np, n] = X[np, k] @ W[n, k]^T.
-    /// Uses backend GEMM for GPU acceleration when the dtype is supported.
+    /// Batched matrix multiply on the backend: Y[np, n] = X[np, k] @ W[n, k]^T.
+    /// `checkGemmWeights` admitted only `gemmDtype` weights at init.
     inline fn batchGemm(self: *VisionEncoder, x: [*]const f32, t: TensorInfo, y: [*]f32, np: usize, n: usize, k: usize) void {
-        switch (t.dtype) {
-            .f32, .bf16, .f16, .q8_0, .q4_0 => {
-                self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, np, n, k);
-                self.be.sync();
-            },
-            else => batchedGemvCpu(x, t, y, np, n, k),
-        }
+        std.debug.assert(gemmDtype(t.dtype));
+        self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, np, n, k);
+        self.be.sync();
     }
 
     /// Get norm weights as f32 pointer. Caches converted weights on first access
@@ -1458,125 +1483,19 @@ pub const VisionEncoder = struct {
 
 // ── Module-level helper functions ─────────────────────────────────
 
-/// CPU-side GEMV for vision encoder: y[n] = W[n,k] @ x[k].
-/// Handles F32 and BF16 weight dtypes with SIMD vectorization.
-/// Vision weights are small enough that CPU execution is acceptable
-/// (no GPU dispatch needed).
-fn gemvCpu(x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
-    const V8F = @Vector(8, f32);
-    switch (t.dtype) {
-        .f32 => {
-            const w: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |row| {
-                const row_off = row * k;
-                var j: usize = 0;
-                var acc: V8F = @splat(0.0);
-                while (j + 8 <= k) : (j += 8) {
-                    const xv: V8F = x[j..][0..8].*;
-                    const wv: V8F = w[row_off + j ..][0..8].*;
-                    acc = @mulAdd(V8F, xv, wv, acc);
-                }
-                var sum: f32 = @reduce(.Add, acc);
-                while (j < k) : (j += 1) {
-                    sum = @mulAdd(f32, x[j], w[row_off + j], sum);
-                }
-                y[row] = sum;
-            }
-        },
-        .bf16 => {
-            const w: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            const V8U16 = @Vector(8, u16);
-            const V8U32 = @Vector(8, u32);
-            for (0..n) |row| {
-                const row_off = row * k;
-                var j: usize = 0;
-                var acc: V8F = @splat(0.0);
-                while (j + 8 <= k) : (j += 8) {
-                    const xv: V8F = x[j..][0..8].*;
-                    // Vectorized BF16 -> F32: zero-extend u16 to u32, shift left 16, bitcast to f32
-                    const raw: V8U16 = w[row_off + j ..][0..8].*;
-                    const wide: V8U32 = @as(V8U32, raw) << @splat(16);
-                    const wv: V8F = @bitCast(wide);
-                    acc = @mulAdd(V8F, xv, wv, acc);
-                }
-                var sum: f32 = @reduce(.Add, acc);
-                while (j < k) : (j += 1) {
-                    sum = @mulAdd(f32, x[j], quant.bf16ToF32(w[row_off + j]), sum);
-                }
-                y[row] = sum;
-            }
-        },
-        else => {
-            // Unsupported dtype for vision encoder, zero output
-            @memset(y[0..n], 0);
-        },
-    }
+/// Weight dtypes `batchGemm` hands to `Backend.gemm`. The vision encoder has
+/// no other matmul path.
+fn gemmDtype(dtype: format_mod.DType) bool {
+    return switch (dtype) {
+        .f32, .bf16, .f16, .q8_0, .q4_0 => true,
+        else => false,
+    };
 }
 
-/// Batched CPU-side GEMV: compute y[p*n + row] = W[row,k] @ x[p*k + ..] for all
-/// patches p in [0, np). Loads each weight row once and multiplies against all
-/// input patches, giving np× better cache reuse vs per-patch gemvCpu calls.
-///
-/// Parameters:
-///   - inputs: flattened input buffer [np * k], patch-major
-///   - t: weight tensor info [n, k]
-///   - outputs: flattened output buffer [np * n], patch-major
-///   - np: number of patches (batch size)
-///   - n: output dimension (rows in weight matrix)
-///   - k: input dimension (columns in weight matrix)
-fn batchedGemvCpu(inputs: [*]const f32, t: TensorInfo, outputs: [*]f32, np: usize, n: usize, k: usize) void {
-    const V8F = @Vector(8, f32);
-    switch (t.dtype) {
-        .f32 => {
-            const w: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |row| {
-                const w_row = w[row * k ..];
-                for (0..np) |p| {
-                    const x = inputs[p * k ..];
-                    var j: usize = 0;
-                    var acc: V8F = @splat(0.0);
-                    while (j + 8 <= k) : (j += 8) {
-                        const xv: V8F = x[j..][0..8].*;
-                        const wv: V8F = w_row[j..][0..8].*;
-                        acc = @mulAdd(V8F, xv, wv, acc);
-                    }
-                    var sum: f32 = @reduce(.Add, acc);
-                    while (j < k) : (j += 1) {
-                        sum = @mulAdd(f32, x[j], w_row[j], sum);
-                    }
-                    outputs[p * n + row] = sum;
-                }
-            }
-        },
-        .bf16 => {
-            const w: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            const V8U16 = @Vector(8, u16);
-            const V8U32 = @Vector(8, u32);
-            for (0..n) |row| {
-                const w_row = w[row * k ..];
-                for (0..np) |p| {
-                    const x = inputs[p * k ..];
-                    var j: usize = 0;
-                    var acc: V8F = @splat(0.0);
-                    while (j + 8 <= k) : (j += 8) {
-                        const xv: V8F = x[j..][0..8].*;
-                        const raw: V8U16 = w_row[j..][0..8].*;
-                        const wide: V8U32 = @as(V8U32, raw) << @splat(16);
-                        const wv: V8F = @bitCast(wide);
-                        acc = @mulAdd(V8F, xv, wv, acc);
-                    }
-                    var sum: f32 = @reduce(.Add, acc);
-                    while (j < k) : (j += 1) {
-                        sum = @mulAdd(f32, x[j], quant.bf16ToF32(w_row[j]), sum);
-                    }
-                    outputs[p * n + row] = sum;
-                }
-            }
-        },
-        else => {
-            @memset(outputs[0 .. np * n], 0);
-        },
-    }
+/// A matrix `encode` needs: present, in a `gemmDtype`.
+fn requireGemmWeight(t: ?TensorInfo) error{ MissingTensor, UnsupportedWeightDtype }!void {
+    const w = t orelse return error.MissingTensor;
+    if (!gemmDtype(w.dtype)) return error.UnsupportedWeightDtype;
 }
 
 /// CPU-side RMS normalization with learned weights (no bias).
@@ -2136,28 +2055,6 @@ test "rmsNormInPlace basic" {
     }
 }
 
-test "gemvCpu f32" {
-    // Test 2x3 matrix-vector multiply
-    // W = [[1,2,3],[4,5,6]], x = [1,1,1]
-    // y = [6, 15]
-    const TI = format_mod.TensorInfo;
-    const w_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const x_data = [_]f32{ 1, 1, 1 };
-    var y_data: [2]f32 = undefined;
-
-    const t = TI{
-        .name = "test",
-        .n_dims = 2,
-        .dims = .{ 2, 3, 0, 0 },
-        .dtype = .f32,
-        .data_ptr = @ptrCast(&w_data),
-    };
-
-    gemvCpu(&x_data, t, &y_data, 2, 3);
-    try std.testing.expectEqual(@as(f32, 6.0), y_data[0]);
-    try std.testing.expectEqual(@as(f32, 15.0), y_data[1]);
-}
-
 test "pixel normalization" {
     // Verify pixel_scale maps 255 -> ~1.0
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), 255.0 * pixel_scale, 1e-6);
@@ -2472,6 +2369,20 @@ test "vision validatePosTable checks the Gemma 4 2D table shape" {
     t.n_dims = 2;
     t.dims = .{ pps, ed, 0, 0 };
     try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+}
+
+test "vision init rejects a weight dtype the GEMM path cannot run" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.tensor("v.blk.0.ffn_up.weight").dtype = .q4_k;
+    try expectInitError(error.UnsupportedWeightDtype, tv);
+}
+
+test "vision init rejects a missing projector weight" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    tv.drop("mm.2.weight");
+    try expectInitError(error.MissingTensor, tv);
 }
 
 test "vision init rejects a Qwen head_dim not divisible by 4" {
