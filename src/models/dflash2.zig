@@ -229,7 +229,7 @@ pub const DFlash2Model = struct {
             var it = std.mem.tokenizeScalar(u8, ids_str, ',');
             while (it.next()) |tok| {
                 const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch continue;
-                ids.append(allocator, id) catch break;
+                try ids.append(allocator, id);
             }
             if (ids.items.len != self.n_layers) {
                 std.log.err("dflash2: target_layer_ids has {d} entries, expected {d}", .{ ids.items.len, self.n_layers });
@@ -249,7 +249,7 @@ pub const DFlash2Model = struct {
         }
 
         // Validate geometry against actual tensors before allocating.
-        const concat_dim: usize = @as(usize, self.target_layer_ids.len) * self.n_embd;
+        const concat_dim: usize = self.target_layer_ids.len * self.n_embd;
         _ = try self.tensor(&.{ "fc.weight", "dflash.fc.weight" }, concat_dim * self.n_embd, "fusion fc");
         for (0..self.n_layers) |li| {
             const lid: u32 = @intCast(li);
@@ -308,10 +308,15 @@ pub const DFlash2Model = struct {
         self.norm_fc = try self.loadNormAny(&.{ "hidden_norm.weight", "fc_norm.weight" }, e);
         self.norm_final = try self.loadNormAny(&.{ "norm.weight", "output_norm.weight" }, e);
         self.norm_input = try a.alloc([]f32, nl);
+        @memset(self.norm_input, &.{});
         self.norm_post = try a.alloc([]f32, nl);
+        @memset(self.norm_post, &.{});
         self.norm_q = try a.alloc([]f32, nl);
+        @memset(self.norm_q, &.{});
         self.norm_k = try a.alloc([]f32, nl);
+        @memset(self.norm_k, &.{});
         self.conv_base = try a.alloc([]f32, nl);
+        @memset(self.conv_base, &.{});
         for (0..nl) |li| {
             const lid: u32 = @intCast(li);
             self.norm_input[li] = try self.loadLayerNorm(lid, .input, e);
@@ -333,7 +338,9 @@ pub const DFlash2Model = struct {
 
         // Context caches.
         self.ctx_k = try a.alloc([]f32, nl);
+        @memset(self.ctx_k, &.{});
         self.ctx_v = try a.alloc([]f32, nl);
+        @memset(self.ctx_v, &.{});
         for (0..nl) |li| {
             self.ctx_k[li] = try a.alloc(f32, self.cap * kvd);
             @memset(self.ctx_k[li], 0);
@@ -378,30 +385,23 @@ pub const DFlash2Model = struct {
         return self;
     }
 
+    /// Free every buffer init allocated, after a backend sync. Safe on a
+    /// partially initialized model (init's error path calls it).
     pub fn deinit(self: *DFlash2Model) void {
         self.be.sync();
         const a = self.allocator;
         if (self.target_layer_ids.len > 0) a.free(self.target_layer_ids);
         if (self.norm_fc.len > 0) a.free(self.norm_fc);
         if (self.norm_final.len > 0) a.free(self.norm_final);
-        for (0..self.norm_input.len) |i| {
-            if (self.norm_input[i].len > 0) a.free(self.norm_input[i]);
-            if (self.norm_post[i].len > 0) a.free(self.norm_post[i]);
-            if (self.norm_q[i].len > 0) a.free(self.norm_q[i]);
-            if (self.norm_k[i].len > 0) a.free(self.norm_k[i]);
-            if (self.conv_base[i].len > 0) a.free(self.conv_base[i]);
+        inline for (.{
+            &self.norm_input, &self.norm_post, &self.norm_q, &self.norm_k,
+            &self.conv_base,  &self.ctx_k,     &self.ctx_v,
+        }) |table| {
+            for (table.*) |buf| {
+                if (buf.len > 0) a.free(buf);
+            }
+            if (table.len > 0) a.free(table.*);
         }
-        if (self.norm_input.len > 0) a.free(self.norm_input);
-        if (self.norm_post.len > 0) a.free(self.norm_post);
-        if (self.norm_q.len > 0) a.free(self.norm_q);
-        if (self.norm_k.len > 0) a.free(self.norm_k);
-        if (self.conv_base.len > 0) a.free(self.conv_base);
-        for (0..self.ctx_k.len) |i| {
-            if (self.ctx_k[i].len > 0) a.free(self.ctx_k[i]);
-            if (self.ctx_v[i].len > 0) a.free(self.ctx_v[i]);
-        }
-        if (self.ctx_k.len > 0) a.free(self.ctx_k);
-        if (self.ctx_v.len > 0) a.free(self.ctx_v);
         inline for (.{
             &self.blk_x,       &self.blk_h,      &self.blk_q,     &self.blk_k,
             &self.blk_v,       &self.blk_attn,   &self.cnv_a,     &self.cnv_b,
@@ -628,7 +628,7 @@ pub const DFlash2Model = struct {
         }
         const e: usize = self.n_embd;
         const kvd: usize = @as(usize, self.n_head_kv) * self.head_dim;
-        const concat_dim: usize = @as(usize, self.target_layer_ids.len) * e;
+        const concat_dim: usize = self.target_layer_ids.len * e;
         const fc = try self.tensor(&.{ "fc.weight", "dflash.fc.weight" }, concat_dim * e, "fusion fc");
 
         for (0..n_pos) |pi| {
@@ -1066,4 +1066,184 @@ test "dflash2 geometry defaults match Qwen3.8-27B-DFlash2 config" {
     try std.testing.expectEqual(@as(u32, 16), m.conv_group);
     try std.testing.expectEqual(@as(u32, 256), m.sel_rank);
     try std.testing.expectEqual(@as(u32, 16), m.sel_top_k);
+}
+
+// ── Synthetic-model tests ─────────────────────────────────────────
+//
+// A two-layer drafter with seeded f32 weights under GGUF tensor names, on the
+// CPU backend. The target embedding and LM head live in the same mock format.
+
+const MockFormat = model_mod.MockFormat;
+
+/// Synthetic checkpoint plus the model built from it. Pinned: initialize in place.
+const TestDFlash2 = struct {
+    const embd: usize = 8;
+    const n_head: usize = 2;
+    const n_head_kv: usize = 1;
+    const head_dim: usize = 4;
+    const n_ff: usize = 8;
+    const vocab: usize = 16;
+    const n_layers: usize = 2;
+    const block: usize = 4;
+    const conv_kernel: usize = 2;
+    const conv_group: usize = 4;
+    const rank: usize = 4;
+    const top_k: usize = 2;
+    const window: usize = 8;
+    const ctx: u32 = 64;
+    const k_groups: usize = conv_kernel * (embd / conv_group);
+    const concat_dim: usize = n_layers * embd;
+    const gamma: u32 = block - 1;
+    const weight_seed: u64 = 0xdf2;
+    const weight_scale: f32 = 0.25;
+
+    const meta_u32 = [_]MockFormat.MetaU32{
+        .{ .key = "dflash.num_layers", .value = n_layers },
+        .{ .key = "dflash.hidden_size", .value = embd },
+        .{ .key = "dflash.num_attention_heads", .value = n_head },
+        .{ .key = "dflash.num_key_value_heads", .value = n_head_kv },
+        .{ .key = "dflash.head_dim", .value = head_dim },
+        .{ .key = "dflash.intermediate_size", .value = n_ff },
+        .{ .key = "dflash.vocab_size", .value = vocab },
+        .{ .key = "sliding_window", .value = window },
+        .{ .key = "dflash.block_size", .value = block },
+        .{ .key = "dflash.mask_token_id", .value = vocab - 1 },
+        .{ .key = "dflash.conv_kernel_size", .value = conv_kernel },
+        .{ .key = "dflash.conv_group_size", .value = conv_group },
+        .{ .key = "dflash.selector_rank", .value = rank },
+        .{ .key = "dflash.selector_top_k", .value = top_k },
+    };
+    const meta_str = [_]MockFormat.MetaStr{.{ .key = "dflash.target_layer_ids", .value = "1,2" }};
+
+    const Spec = struct { name: []const u8, rows: usize, cols: usize, is_norm: bool = false };
+    const n_global: usize = 8;
+    const per_layer: usize = 15;
+    const n_tensors: usize = n_global + per_layer * n_layers;
+    const emb_name = "token_embd.weight";
+    const head_name = "output.weight";
+
+    const specs: [n_tensors]Spec = blk: {
+        var s: [n_tensors]Spec = undefined;
+        s[0] = .{ .name = "fc.weight", .rows = embd, .cols = concat_dim };
+        s[1] = .{ .name = "hidden_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[2] = .{ .name = "norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+        s[3] = .{ .name = "candidate_selector.hidden_projection.weight", .rows = rank, .cols = embd };
+        s[4] = .{ .name = "candidate_selector.predecessor_codebook", .rows = vocab, .cols = rank };
+        s[5] = .{ .name = "candidate_selector.successor_codebook", .rows = vocab, .cols = rank };
+        s[6] = .{ .name = emb_name, .rows = vocab, .cols = embd };
+        s[7] = .{ .name = head_name, .rows = vocab, .cols = embd };
+        for (0..n_layers) |li| {
+            const b = n_global + li * per_layer;
+            const p = std.fmt.comptimePrint("blk.{d}.", .{li});
+            s[b + 0] = .{ .name = p ++ "attn_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 1] = .{ .name = p ++ "post_attention_norm.weight", .rows = 1, .cols = embd, .is_norm = true };
+            s[b + 2] = .{ .name = p ++ "attn_q_norm.weight", .rows = 1, .cols = head_dim, .is_norm = true };
+            s[b + 3] = .{ .name = p ++ "attn_k_norm.weight", .rows = 1, .cols = head_dim, .is_norm = true };
+            s[b + 4] = .{ .name = p ++ "attn_q.weight", .rows = n_head * head_dim, .cols = embd };
+            s[b + 5] = .{ .name = p ++ "attn_k.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 6] = .{ .name = p ++ "attn_v.weight", .rows = n_head_kv * head_dim, .cols = embd };
+            s[b + 7] = .{ .name = p ++ "attn_output.weight", .rows = embd, .cols = n_head * head_dim };
+            s[b + 8] = .{ .name = p ++ "conv_attn.base", .rows = 2 * conv_kernel, .cols = embd };
+            s[b + 9] = .{ .name = p ++ "conv_attn.kernel_proj", .rows = 2 * k_groups, .cols = embd };
+            s[b + 10] = .{ .name = p ++ "conv_ffn.base", .rows = 2 * conv_kernel, .cols = embd };
+            s[b + 11] = .{ .name = p ++ "conv_ffn.kernel_proj", .rows = 2 * k_groups, .cols = embd };
+            s[b + 12] = .{ .name = p ++ "ffn_gate.weight", .rows = n_ff, .cols = embd };
+            s[b + 13] = .{ .name = p ++ "ffn_up.weight", .rows = n_ff, .cols = embd };
+            s[b + 14] = .{ .name = p ++ "ffn_down.weight", .rows = embd, .cols = n_ff };
+        }
+        break :blk s;
+    };
+
+    const weight_count: usize = blk: {
+        var n: usize = 0;
+        for (specs) |spec| n += spec.rows * spec.cols;
+        break :blk n;
+    };
+
+    weights: [weight_count]f32,
+    tensors: [n_tensors]MockFormat.NamedTensor,
+    mock: MockFormat,
+    cpu_be: backend_mod.CpuBackend,
+    m: DFlash2Model,
+
+    /// Seed the weights and tensor table. Does not build the model.
+    fn initWeights(self: *TestDFlash2) void {
+        var prng = std.Random.DefaultPrng.init(weight_seed);
+        const rand = prng.random();
+        var off: usize = 0;
+        for (specs, 0..) |spec, i| {
+            const w = self.weights[off..][0 .. spec.rows * spec.cols];
+            for (w) |*x| x.* = if (spec.is_norm) 1.0 else (rand.float(f32) * 2 - 1) * weight_scale;
+            self.tensors[i] = .{ .name = spec.name, .info = .{
+                .name = spec.name,
+                .n_dims = 2,
+                .dims = .{ spec.cols, spec.rows, 0, 0 },
+                .dtype = .f32,
+                .data_ptr = @ptrCast(w.ptr),
+            } };
+            off += w.len;
+        }
+        self.mock = .{ .tensors = &self.tensors, .meta_u32 = &meta_u32, .meta_str = &meta_str };
+        self.cpu_be = .{};
+    }
+
+    /// Build the model over the current weights and bind the target tensors.
+    fn load(self: *TestDFlash2, ctx_size: u32) !void {
+        const f = self.mock.format();
+        self.m = try DFlash2Model.init(std.testing.allocator, f, .{ .cpu = &self.cpu_be }, ctx_size, .f32, .f32, null);
+        self.m.bindTarget(f.getTensor(emb_name).?, f.getTensor(head_name).?, f);
+    }
+
+    fn deinit(self: *TestDFlash2) void {
+        self.m.deinit();
+    }
+
+    /// Mutable weights of the named tensor.
+    fn weightsOf(self: *TestDFlash2, name: []const u8) []f32 {
+        var off: usize = 0;
+        for (specs) |spec| {
+            const n = spec.rows * spec.cols;
+            if (std.mem.eql(u8, spec.name, name)) return self.weights[off..][0..n];
+            off += n;
+        }
+        unreachable;
+    }
+
+    /// Deterministic context features for `n` positions.
+    fn features(comptime n: usize) [n * concat_dim]f32 {
+        var out: [n * concat_dim]f32 = undefined;
+        for (&out, 0..) |*x, i| x.* = @as(f32, @floatFromInt((i * 5 + 1) % 11)) / 11.0 - 0.5;
+        return out;
+    }
+
+    /// Greedy proposal logits for `anchor` at the current context length.
+    fn propose(self: *TestDFlash2, anchor: u32, rows: *[gamma][vocab]f32) !void {
+        var prng = std.Random.DefaultPrng.init(0);
+        var toks: [gamma]u32 = undefined;
+        var row_slices: [gamma][]f32 = undefined;
+        for (&row_slices, rows) |*s, *r| s.* = r;
+        const n = try self.m.proposeBlock(anchor, self.m.contextLen(), gamma, 0, prng.random(), &toks, &row_slices);
+        try std.testing.expectEqual(gamma, n);
+    }
+
+    /// Fresh model over the current weights: ingest 3 positions, then propose.
+    fn freshLogits(self: *TestDFlash2, rows: *[gamma][vocab]f32) !void {
+        try self.load(ctx);
+        defer self.deinit();
+        const feat = features(3);
+        try self.m.ingestContext(&feat, 0, 3);
+        try self.propose(3, rows);
+    }
+};
+
+fn initDeinitDFlash2(allocator: Allocator, mock: *MockFormat, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try DFlash2Model.init(allocator, mock.format(), .{ .cpu = cpu_be }, TestDFlash2.ctx, .f32, .f32, null);
+    m.deinit();
+}
+
+test "dflash2 init frees everything when an allocation fails" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitDFlash2, .{ &t.mock, &t.cpu_be });
 }
