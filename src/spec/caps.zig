@@ -41,6 +41,7 @@ pub const Caps = struct {
     draft: bool = false,
     mtp: bool = false,
 
+    /// Whether the process currently provides `p`.
     pub fn has(self: Caps, p: Provider) bool {
         return switch (p) {
             .draft => self.draft,
@@ -117,11 +118,7 @@ test "providerName matches wait token" {
 test "fuzz: spec caps provider requirements" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
-            const modes = [_]SpecMode{
-                .none,      .standard, .ddtree, .self_spec, .ngram,
-                .suffix,    .mtp,      .eagle,  .eagle3,    .mlp,
-                .lookahead, .pflash,   .dspark, .dflash2,
-            };
+            const modes = comptime std.enums.values(SpecMode);
             const mode = modes[smith.indexWithHash(modes.len, 0)];
             const caps = Caps{
                 .draft = smith.boolWeightedWithHash(1, 1, 1),
