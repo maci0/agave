@@ -336,7 +336,8 @@ pub const Llama4Model = struct {
         errdefer pa.free(self.pf_positions);
 
         // Pre-populate norm cache so no allocations happen during inference.
-        self.warmNormCache();
+        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        try self.warmNormCache();
 
         return self;
     }
@@ -393,7 +394,7 @@ pub const Llama4Model = struct {
     ///   6. SDPA (chunked for local, full for global)
     ///   7. Output projection + residual
     ///   8. FFN (dense SwiGLU or MoE top-1 + shared expert)
-    pub fn forward(self: *Llama4Model, token_id: u32) !u32 {
+    pub fn forward(self: *Llama4Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         try model_mod.checkTieredKvSpan(self);
 
@@ -416,7 +417,7 @@ pub const Llama4Model = struct {
         // Final norm -> logits -> argmax
         t = self.perf.start();
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, self.n_embd), self.hidden.ptr, self.hidden.len, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         t = self.perf.start();
@@ -436,7 +437,7 @@ pub const Llama4Model = struct {
     /// argmax of the last token's logits. Positions inside the first KV block
     /// run as batched GEMM in chunks of `pf_chunk_size` tokens; the rest run
     /// one token at a time through `forward`.
-    pub fn prefill(self: *Llama4Model, token_ids: []const u32) !u32 {
+    pub fn prefill(self: *Llama4Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return error.MissingTensor;
         if (self.kv_seq_len + token_ids.len > self.max_seq_len) return error.KVCacheFull;
 
@@ -472,7 +473,7 @@ pub const Llama4Model = struct {
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
 
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, e, self.rms_eps);
 
         const out_w = self.fmt.getTensor("output.weight") orelse
             self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
@@ -530,7 +531,7 @@ pub const Llama4Model = struct {
 
         // Pre-attention norm (batched)
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
 
         // QKV projections (batched GEMM)
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
@@ -548,8 +549,8 @@ pub const Llama4Model = struct {
             // QK RMSNorm, applied AFTER RoPE on local layers only
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
                 const kn = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
-                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
-                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn), n_tok * nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn), n_tok * nkv, hd, self.rms_eps);
             }
         }
 
@@ -591,7 +592,7 @@ pub const Llama4Model = struct {
         // Pre-FFN norm (batched)
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
 
         if (self.fmt.layerTensor(li, "ffn_gate_inp.weight")) |_| {
             // MoE layer: process tokens sequentially (different expert routing per token)
@@ -761,7 +762,7 @@ pub const Llama4Model = struct {
         // Pre-attention norm
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         // QKV projections
@@ -790,8 +791,8 @@ pub const Llama4Model = struct {
                 t = self.perf.start();
                 const kn = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
                 self.be.beginBatch();
-                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
-                self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, hd), nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn), nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn), nkv, hd, self.rms_eps);
                 self.be.endBatch();
                 self.perf.end(.rms_norm, t);
             }
@@ -930,7 +931,7 @@ pub const Llama4Model = struct {
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         t = self.perf.start();
@@ -966,7 +967,7 @@ pub const Llama4Model = struct {
         var t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w, e), self.hidden2.ptr, self.hidden.len, self.rms_eps);
+        self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
         // Router: logits = router_weight @ hidden2
@@ -1134,46 +1135,45 @@ pub const Llama4Model = struct {
         self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n_tok, n_out, n_in);
     }
 
-    /// Pre-populate the norm weight cache during init so no allocations occur
-    /// in the hot path.
-    fn warmNormCache(self: *Llama4Model) void {
+    /// Convert every non-f32 norm weight the forward pass reads, so the hot
+    /// path never allocates.
+    fn warmNormCache(self: *Llama4Model) error{ OutOfMemory, InvalidModelConfig }!void {
         const e: usize = self.n_embd;
         const hd: usize = self.head_dim;
-        if (self.fmt.getTensor("output_norm.weight")) |t| _ = self.normAsF32(t, e);
+        if (self.fmt.getTensor("output_norm.weight")) |t| try self.cacheNorm(t, e);
         for (0..self.n_layers) |i| {
             const li: u32 = @intCast(i);
-            if (self.fmt.layerTensor(li, "attn_norm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| _ = self.normAsF32(t, hd);
-            if (self.fmt.layerTensor(li, "ffn_norm.weight")) |t| _ = self.normAsF32(t, e);
-            if (self.fmt.layerTensor(li, "post_attention_layernorm.weight")) |t| _ = self.normAsF32(t, e);
+            if (self.fmt.layerTensor(li, "attn_norm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |t| try self.cacheNorm(t, hd);
+            if (self.fmt.layerTensor(li, "ffn_norm.weight")) |t| try self.cacheNorm(t, e);
+            if (self.fmt.layerTensor(li, "post_attention_layernorm.weight")) |t| try self.cacheNorm(t, e);
         }
     }
 
-    /// Get norm weights as f32 pointer. Caches converted weights on first access
-    /// so subsequent tokens return a stable pointer with zero work.
-    fn normAsF32(self: *Llama4Model, t: TensorInfo, n: usize) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
+    /// Convert one non-f32 norm weight into the cache. Init only.
+    fn cacheNorm(self: *Llama4Model, t: TensorInfo, n: usize) error{ OutOfMemory, InvalidModelConfig }!void {
+        if (t.dtype == .f32) return;
+        const key = @intFromPtr(t.data_ptr);
+        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
+            if (entry.key == key) return;
+        }
+        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
+        const buf = try self.allocator.alloc(f32, n);
+        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
+        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
+        self.norm_cache_len += 1;
+    }
 
-        // Check cache (linear scan, bounded by max_norm_entries)
+    /// Stable f32 pointer to a norm weight: the tensor itself when f32, else
+    /// its conversion from `warmNormCache`.
+    fn normAsF32(self: *Llama4Model, t: TensorInfo) [*]const f32 {
+        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
         const key = @intFromPtr(t.data_ptr);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| {
             if (entry.key == key) return entry.data.ptr;
         }
-
-        // Cache miss: allocate, convert, store permanently.
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
-        if (t.dtype == .bf16) {
-            const src: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |i| buf[i] = quant.bf16ToF32(src[i]);
-        } else {
-            quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        }
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        @panic("llama4: norm weight was not converted at init (warmNormCache)");
     }
 };
 
