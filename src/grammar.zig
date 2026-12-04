@@ -17,10 +17,18 @@ const std = @import("std");
 
 // ── Parser Constants ───────────────────────────────────────────
 
-const unresolved_rule_id: u32 = 0xFFFF;
-const forward_ref_base: u32 = 0xFF00;
+/// Rule-name map value for a name seen in pass 1 whose rule is not parsed yet.
+const unresolved_rule_id: u32 = std.math.maxInt(u32);
+/// First placeholder id for a forward reference, above any real rule id (`max_rules`).
+const forward_ref_base: u32 = 1 << 16;
 const max_json_properties: usize = 32;
 const max_schema_depth: usize = 16;
+/// Longest generated schema rule name: "root", then one suffix per nesting
+/// level, either "-N" with a two-digit property index or "-i" for array items.
+const max_rule_name_len: usize = "root".len + "-NN".len * (max_schema_depth + 1);
+comptime {
+    std.debug.assert(max_json_properties <= 100); // property index fits "-NN"
+}
 const max_grammar_input_size: usize = 64 * 1024;
 const max_rules: usize = 512;
 /// Maximum number of ranges in one `[...]` character class. Exceeding it is
@@ -625,8 +633,8 @@ const Parser = struct {
 
         for (self.unresolved.items, 0..) |ref, i| {
             const placeholder: u32 = forward_ref_base + @as(u32, @intCast(i));
-            const resolved_id = self.rule_names.get(ref.name) orelse continue;
-            if (resolved_id == unresolved_rule_id) continue;
+            const resolved_id = self.rule_names.get(ref.name) orelse return error.UndefinedRule;
+            if (resolved_id == unresolved_rule_id) return error.UndefinedRule;
             for (self.rules.items) |rule| {
                 for (rule.elements) |*elem| {
                     switch (elem.type) {
@@ -680,7 +688,7 @@ const Parser = struct {
         try self.rules.append(self.allocator, .{ .name = name, .elements = elems });
     }
 
-    const ParseError = error{ OutOfMemory, TooManyRules, GrammarTooLarge };
+    const ParseError = error{ OutOfMemory, TooManyRules, GrammarTooLarge, UndefinedRule };
 
     fn parseAlternatives(self: *Parser) ParseError!void {
         try self.parseSequence();
@@ -896,17 +904,18 @@ const Parser = struct {
         try self.replaceWithSyntheticRule(class_start);
     }
 
-    fn parseRuleRef(self: *Parser) !void {
+    fn parseRuleRef(self: *Parser) ParseError!void {
         const start = self.pos;
         while (self.pos < self.input.len and (std.ascii.isAlphanumeric(self.input[self.pos]) or self.input[self.pos] == '_' or self.input[self.pos] == '-')) : (self.pos += 1) {}
         const name = self.input[start..self.pos];
-        const rule_id = self.rule_names.get(name) orelse 0;
+        // Pass 1 registered every defined name, so a miss is a typo or a missing rule.
+        const rule_id = self.rule_names.get(name) orelse return error.UndefinedRule;
         if (rule_id != unresolved_rule_id) {
             try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = rule_id });
         } else {
-            if (self.unresolved.items.len >= 0xFF) return;
-            const placeholder: u32 = std.math.add(u32, forward_ref_base, @as(u32, @intCast(self.unresolved.items.len))) catch return;
-            if (placeholder == unresolved_rule_id) return;
+            const placeholder: u32 = std.math.add(u32, forward_ref_base, std.math.cast(u32, self.unresolved.items.len) orelse
+                return error.GrammarTooLarge) catch return error.GrammarTooLarge;
+            if (placeholder == unresolved_rule_id) return error.GrammarTooLarge;
             try self.elements.append(self.allocator, .{ .type = .rule_ref, .lo = placeholder });
             try self.unresolved.append(self.allocator, .{
                 .name = name,
@@ -1046,7 +1055,11 @@ const SchemaConverter = struct {
             return;
         }
 
-        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws val1 "," ... "}"
+        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws root-0 "," ... "}", then
+        // one sub-rule per property. The line is finished first: a sub-rule
+        // written mid-line would land inside this rule's body.
+        var sub_name_bufs: [max_json_properties][max_rule_name_len]u8 = undefined;
+        var sub_names: [max_json_properties][]const u8 = undefined;
         try self.emit(name);
         try self.emit(" ::= \"{\" ws ");
         for (0..n_props) |i| {
@@ -1054,23 +1067,21 @@ const SchemaConverter = struct {
             try self.emit("\"\\\"");
             try self.emit(prop_names[i]);
             try self.emit("\\\"\" ws \":\" ws ");
-
-            // Generate sub-rule for this property's value
-            var sub_name_buf: [64]u8 = undefined;
-            const sub_name = std.mem.print(&sub_name_buf, "{s}-{s}", .{ name, prop_names[i] }) catch "prop";
-            try self.emitRule(sub_name, prop_schemas[i], depth + 1);
-            try self.emit(sub_name);
+            // Index, not property name: unique, and always a valid rule name.
+            sub_names[i] = std.mem.print(&sub_name_bufs[i], "{s}-{d}", .{ name, i }) catch unreachable; // max_rule_name_len covers max_schema_depth
+            try self.emit(sub_names[i]);
         }
         try self.emit(" ws \"}\"\n");
+        for (0..n_props) |i| try self.emitRule(sub_names[i], prop_schemas[i], depth + 1);
     }
 
     fn emitArray(self: *SchemaConverter, name: []const u8, schema: []const u8, depth: usize) ConvertError!void {
         const items_schema = findJsonObject(schema, "items");
 
         var item_rule: []const u8 = "value";
-        var sub_name_buf: [64]u8 = undefined;
+        var sub_name_buf: [max_rule_name_len]u8 = undefined;
         if (items_schema) |is| {
-            const sub = std.mem.print(&sub_name_buf, "{s}-item", .{name}) catch "item";
+            const sub = std.mem.print(&sub_name_buf, "{s}-i", .{name}) catch unreachable; // max_rule_name_len covers max_schema_depth
             try self.emitRule(sub, is, depth + 1);
             item_rule = sub;
         }
@@ -1197,23 +1208,23 @@ const SchemaConverter = struct {
         if (start >= json.len) return start;
         var i = start;
         switch (json[i]) {
-            '{' => {
+            '{', '[' => {
+                const open = json[i];
+                const close: u8 = if (open == '{') '}' else ']';
                 var depth: i32 = 1;
+                var in_string = false;
                 i += 1;
                 while (i < json.len and depth > 0) : (i += 1) {
-                    if (json[i] == '{') depth += 1;
-                    if (json[i] == '}') depth -= 1;
+                    // Delimiters inside a JSON string are content, not nesting.
+                    if (in_string) {
+                        if (json[i] == '\\') i += 1 else if (json[i] == '"') in_string = false;
+                        continue;
+                    }
+                    if (json[i] == '"') in_string = true;
+                    if (json[i] == open) depth += 1;
+                    if (json[i] == close) depth -= 1;
                 }
-                return i;
-            },
-            '[' => {
-                var depth: i32 = 1;
-                i += 1;
-                while (i < json.len and depth > 0) : (i += 1) {
-                    if (json[i] == '[') depth += 1;
-                    if (json[i] == ']') depth -= 1;
-                }
-                return i;
+                return @min(i, json.len);
             },
             '"' => {
                 i += 1;
@@ -1841,4 +1852,48 @@ test "self-recursive rule with a multi-range class resolves to itself" {
     var g = try Grammar.parse(std.testing.allocator, "root ::= list \".\"\nlist ::= [ab] list?");
     defer g.deinit();
     try expectAccepts(&g, "abba.");
+}
+
+test "Grammar.parse rejects a reference to an undefined rule" {
+    try std.testing.expectError(error.UndefinedRule, Grammar.parse(std.testing.allocator, "root ::= \"a\" missing"));
+}
+
+test "Grammar.parse keeps every forward reference past 255" {
+    const allocator = std.testing.allocator;
+    const n_refs = 300;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(allocator);
+    try src.appendSlice(allocator, "root ::=");
+    for (0..n_refs) |_| try src.appendSlice(allocator, " x");
+    try src.appendSlice(allocator, " \".\"\nx ::= \"a\"");
+    var g = try Grammar.parse(allocator, src.items);
+    defer g.deinit();
+    const text: [n_refs + 1]u8 = @as([n_refs]u8, @splat('a')) ++ ".".*;
+    try expectAccepts(&g, &text);
+}
+
+test "schema property values may contain braces inside strings" {
+    const allocator = std.testing.allocator;
+    var conv = SchemaConverter.init(allocator);
+    defer conv.deinit();
+    const gbnf = try conv.convert(
+        \\{"type":"object","properties":{"a":{"type":"string","description":"}"},"b":{"type":"integer"}}}
+    );
+    defer allocator.free(gbnf);
+    // A value cut short at the quoted "}" turns the rest into bogus keys.
+    const root_line =
+        \\root ::= "{" ws "\"a\"" ws ":" ws root-0 "," ws "\"b\"" ws ":" ws root-1 ws "}"
+    ;
+    try std.testing.expect(std.mem.find(u8, gbnf, root_line) != null);
+    try std.testing.expect(std.mem.find(u8, gbnf, "root-1 ::= integer") != null);
+}
+
+test "json schema object grammar accepts a matching object" {
+    // Each property sub-rule used to be written in the middle of the root
+    // rule line, so the reference to it was undefined.
+    var g = try Grammar.fromJsonSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}}
+    );
+    defer g.deinit();
+    try expectAccepts(&g, "{ \"name\": \"x\", \"tags\": [\"a\", \"b\"] }");
 }
