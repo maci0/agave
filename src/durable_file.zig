@@ -134,8 +134,7 @@ pub fn syncParent(path: []const u8) !void {
         .DIRECTORY = true,
     }, 0);
     defer closeFd(fd);
-    const rc = std.c.fsync(fd);
-    if (rc != 0) return error.FileSyncFailed;
+    try syncFd(fd);
 }
 
 /// Rename `old_path` over `new_path`. Both must be on the same filesystem.

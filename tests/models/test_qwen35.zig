@@ -1,3 +1,6 @@
+//! Golden-output test for Qwen3.5 9B: runs agave on the model at `model_path` and
+//! checks it with tests/golden/verify_output.py (golden_harness.zig).
+
 const golden = @import("golden_harness.zig");
 
 const model_path = "models/lmstudio-community/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q8_0.gguf";

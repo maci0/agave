@@ -102,11 +102,11 @@ pub fn runDualDeltaTest(
     var max_gpu_err: f32 = 0.0;
     for (0..nh * hd) |i| {
         // Reject NaN/Inf in outputs, these indicate kernel bugs, not rounding error
-        if (std.math.isNan(cpu_output[i]) or std.math.isInf(cpu_output[i])) {
+        if (!std.math.isFinite(cpu_output[i])) {
             std.debug.print("CPU output[{d}] is NaN or Inf\n", .{i});
             return error.TestFailed;
         }
-        if (std.math.isNan(gpu_output[i]) or std.math.isInf(gpu_output[i])) {
+        if (!std.math.isFinite(gpu_output[i])) {
             std.debug.print("GPU output[{d}] is NaN or Inf\n", .{i});
             return error.TestFailed;
         }

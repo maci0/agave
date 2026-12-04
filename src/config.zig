@@ -41,14 +41,17 @@ pub fn unsupportedEnvFlagValue(val: ?[]const u8) ?[]const u8 {
     return v;
 }
 
-/// Get an environment variable (Zig 0.16 idiom via C getenv).
+/// Longest environment variable name `getenv` looks up; longer names are unset.
+const max_env_name_len = 255;
+
+/// Get an environment variable through C getenv.
 /// Empty and whitespace-only values are unset (see `nonemptyEnv`).
 pub fn getenv(name: []const u8) ?[]const u8 {
-    var buf: [256]u8 = undefined;
+    var buf: [max_env_name_len + 1]u8 = undefined;
     if (name.len >= buf.len) return null;
     @memcpy(buf[0..name.len], name);
     buf[name.len] = 0;
-    const result = std.c.getenv(@ptrCast(buf[0..name.len :0])) orelse return null;
+    const result = std.c.getenv(buf[0..name.len :0].ptr) orelse return null;
     return nonemptyEnv(std.mem.span(result));
 }
 
