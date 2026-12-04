@@ -3499,7 +3499,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         if (json.extractBoolField(body, "stream")) {
-            const stream_status = startResponsesStream(stream, input, max_tokens, sampling_r);
+            const tools_r: ?ToolCallCtx = if (toolsWanted(&tool_params_r)) serverToolCallCtx(&tool_params_r) else null;
+            const stream_status = startResponsesStream(stream, formatted_rl, max_tokens, sampling_r, tools_r);
             recordStreamLatency(stream_status, request_start);
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
@@ -6663,48 +6664,89 @@ fn streamAnthropicDelta(stream: http.TcpStream, tok: *Tokenizer, token_id: u32, 
 // ── Responses API Streaming ─────────────────────────────────────
 
 /// Start a Responses API SSE streaming response for /v1/responses.
-fn startResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+/// `formatted` is the chat-templated prompt, tool definitions included.
+/// `tools` is non-null when the request declared tools: tool calls are only
+/// detectable in the finished output, so those requests are buffered.
+fn startResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, tools: ?ToolCallCtx) u16 {
     if (!sendSseHeaders(stream)) {
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
-    if (needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, prompt, max_tokens, sampling);
-    return generateResponsesStream(stream, prompt, max_tokens, sampling);
+    if (tools != null or needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, formatted, max_tokens, sampling, tools);
+    return generateResponsesStream(stream, formatted, max_tokens, sampling);
 }
 
-/// Responses API SSE stream for a constrained request (see
-/// needsConstrainedDecoding): generateNPre runs to completion, then the text
-/// goes out as output_text deltas and the usual final events.
-fn bufferedResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+/// Responses API SSE stream for a constrained or tool-declaring request:
+/// generateNPre runs to completion first. Parsed tool calls go out as
+/// response.created plus a response.completed carrying the same response
+/// object the non-streaming route returns. Otherwise the text, tool-call
+/// markup removed, goes out as output_text deltas and the usual final events.
+fn bufferedResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, tools: ?ToolCallCtx) u16 {
     const req_id = currentRequestId();
     const created = timestamp();
     const start = milliTimestamp();
-    const formatted = g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt;
-    defer if (formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
     const gen = generateEscapedN(formatted, true, max_tokens, sampling);
     defer gen.deinit();
 
+    if (std.mem.eql(u8, gen.finish_reason, "error")) return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    if (tools) |ctx| if (hasToolCalls(gen.raw, ctx.tags)) {
+        var resp_buf: [response_buf_size]u8 = undefined;
+        // "" when no declared tool parses: fall through to plain text.
+        const body = buildResponsesToolCallResponse(&resp_buf, gen.raw, req_id, created, gen.stats.prompt_tokens, gen.stats.tokens_generated, ctx);
+        if (body.len > 0) {
+            if (!sendResponsesCreatedEvent(stream, req_id, created)) return stream_status_client_gone;
+            // Written in parts: `body` may already fill a response buffer.
+            for ([_][]const u8{ "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":", body, "}\n\n" }) |part| {
+                stream.writeAll(part) catch return stream_status_client_gone;
+            }
+            recordBufferedStreamMetrics(gen.stats, start);
+            return 200;
+        }
+    };
+
+    // Deltas carry the raw text and the final events the escaped text, both
+    // without tool-call markup.
+    const visible = stripToolCallTags(g_server.allocator, gen.raw, serverToolTags()) catch {
+        std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+        return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    };
+    defer if (visible.ptr != gen.raw.ptr) g_server.allocator.free(@constCast(visible));
+    const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+        std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+        return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    };
+    defer plain.deinit(g_server.allocator);
+
     sendResponsesStartEvents(stream, req_id, created);
-    if (std.mem.eql(u8, gen.finish_reason, "error")) {
-        g_server.metrics.recordFailure();
-        sendResponsesFinalEvents(stream, req_id, created, "stop", "", gen.stats.prompt_tokens, 0);
-        return 500;
-    }
-    if (!emitTextPieces(stream, gen.raw, emitResponsesDeltaPiece)) return stream_status_client_gone;
+    if (!emitTextPieces(stream, visible, emitResponsesDeltaPiece)) return stream_status_client_gone;
     const stop_reason: []const u8 = if (std.mem.eql(u8, gen.finish_reason, "length")) "max_tokens" else "stop";
-    sendResponsesFinalEvents(stream, req_id, created, stop_reason, gen.escaped, gen.stats.prompt_tokens, gen.stats.tokens_generated);
+    sendResponsesFinalEvents(stream, req_id, created, stop_reason, plain.text, gen.stats.prompt_tokens, gen.stats.tokens_generated);
     recordBufferedStreamMetrics(gen.stats, start);
     return 200;
+}
+
+/// Close a buffered Responses stream that produced nothing to send.
+fn failBufferedResponsesStream(stream: http.TcpStream, req_id: u64, created: i64, input_tokens: u32) u16 {
+    sendResponsesStartEvents(stream, req_id, created);
+    g_server.metrics.recordFailure();
+    sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
+    return 500;
+}
+
+/// Write the response.created event. Returns false on client disconnect or
+/// when the event does not fit its buffer.
+fn sendResponsesCreatedEvent(stream: http.TcpStream, req_id: u64, created: i64) bool {
+    var buf: [response_buf_size]u8 = undefined;
+    const created_evt = std.mem.print(&buf,
+        \\{{"type":"response.created","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"usage":null}}}}
+    , .{ req_id, created, g_server.model_name }) catch return false;
+    return sseWriteEvent(stream, "response.created", created_evt);
 }
 
 /// Send the Responses API setup events: response.created, response.output_item.added,
 /// response.content_part.added.
 fn sendResponsesStartEvents(stream: http.TcpStream, req_id: u64, created: i64) void {
-    var buf: [response_buf_size]u8 = undefined;
-    const created_evt = std.mem.print(&buf,
-        \\{{"type":"response.created","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"usage":null}}}}
-    , .{ req_id, created, g_server.model_name }) catch return;
-    _ = sseWriteEvent(stream, "response.created", created_evt);
+    if (!sendResponsesCreatedEvent(stream, req_id, created)) return;
 
     _ = sseWriteEvent(stream, "response.output_item.added",
         \\{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_0","status":"in_progress","role":"assistant","content":[]}}
@@ -6807,13 +6849,11 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
 /// When the scheduler is active, routes through RequestManager.enqueue()
 /// and polls for generated tokens. Falls back to direct model.forward()
 /// when no scheduler is running.
-fn generateResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling_r: SamplingParams) u16 {
+fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling_r: SamplingParams) u16 {
     const tok = g_server.tokenizer;
     const req_id = currentRequestId();
     const created = timestamp();
 
-    const formatted = g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt;
-    defer if (formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
     const token_ids = tok.encode(formatted) catch |err| {
         std.log.err("req={d} responses streaming tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
         g_server.metrics.recordFailure();
