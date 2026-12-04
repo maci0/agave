@@ -485,10 +485,6 @@ fn isAnthropicPath(path: []const u8) bool {
 /// Per-connection read timeout (seconds), prevents slow loris DoS attacks
 /// where an attacker holds connections open by sending data one byte at a time.
 const connection_read_timeout_sec: i64 = 30;
-/// Maximum requests served on one keep-alive connection before closing.
-/// Bounds the thread held per client while still letting the browser reuse
-/// the TCP connection for the page's parallel API fetches.
-const max_requests_per_connection: u32 = 100;
 /// Poll interval (milliseconds) while draining active connections during shutdown.
 const drain_poll_interval_ms: u64 = 100;
 /// KV cache utilization percentage above which `/health` reports "degraded".
@@ -619,7 +615,7 @@ const Server = struct {
     vision_mutex: Mutex = .init,
     io: Io,
     /// Monotonically increasing request counter for unique response IDs.
-    request_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    request_counter: std.atomic.Value(u64) = .init(0),
     /// Server start time (unix timestamp, set once in run()).
     start_time: i64 = 0,
     /// Monotonic milliseconds at process start, for `/health` `uptime_s`.
@@ -634,7 +630,7 @@ const Server = struct {
     /// Background scheduler thread (null when not using scheduler).
     scheduler_thread: ?std.Thread = null,
     /// Shutdown signal for scheduler loop.
-    scheduler_shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    scheduler_shutdown: std.atomic.Value(bool) = .init(false),
     /// Prometheus metrics collector.
     metrics: Metrics = .{},
     /// Optional vision encoder for multimodal image support.
@@ -650,17 +646,17 @@ const Server = struct {
     spec_tokens: u32 = 5,
     tree_budget: u32 = 64,
     /// Graceful shutdown flag (set by SIGTERM/SIGINT).
-    shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
     /// Context window size (tokens).
     ctx_size: u32 = 0,
     /// Sleep mode: seconds of idle time before sleeping (0 = disabled).
     sleep_after_s: u32 = 0,
     /// Timestamp of last completed request (monotonic ms). 0 = no requests yet.
-    last_request_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_request_ms: std.atomic.Value(i64) = .init(0),
     /// True when the server is in sleep mode (idle too long).
-    sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    sleeping: std.atomic.Value(bool) = .init(false),
     /// Last published `/health` state (`HealthState`) for transition-only logs.
-    health_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(HealthState.ok)),
+    health_state: std.atomic.Value(u8) = .init(@backingInt(HealthState.ok)),
     /// Completed and failed request counts as of the last time the server was
     /// healthy. The error-rate check subtracts this baseline so it measures the
     /// failures since the last known-good point instead of the process
@@ -672,8 +668,8 @@ const Server = struct {
     /// half. That can only skew a single `/health` or `/metrics` scrape, and
     /// the next one reads the finished pair. Locking instead would put a lock
     /// on the probe path, which is the wrong place for one.
-    health_baseline_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    health_baseline_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    health_baseline_completed: std.atomic.Value(u64) = .init(0),
+    health_baseline_failed: std.atomic.Value(u64) = .init(0),
     /// Process-level tools (register/dispose). Request JSON tools overlay these.
     tool_registry: tools_mod.Registry = .{},
     /// gzip of `html_page`, filled once in `run()`. Empty if compression failed.
@@ -735,6 +731,17 @@ const Server = struct {
         self.cached_prompt_ids = &.{};
     }
 
+    /// Forget the conversation's KV state. Caller holds self.mutex. Without a
+    /// scheduler the server owns the one KV cache and wipes it. With one,
+    /// every sequence belongs to a scheduled request or a DirectKv claim, and
+    /// wiping the active sequence would corrupt that request, so only the
+    /// bookkeeping goes (the next chat turn re-prefills in any case).
+    fn resetConversationKv(self: *Server) void {
+        if (self.request_manager == null) self.model.resetCache();
+        self.kv_valid = false;
+        self.clearCachedPromptIds();
+    }
+
     /// Create a new conversation. Caller must hold self.mutex.
     /// The caller persists with `persistConversations` once the lock is free.
     fn createConv(self: *Server) ?*Conversation {
@@ -782,11 +789,7 @@ const Server = struct {
                 self.conversations.items[self.conversations.items.len - 1].id
             else
                 0;
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            self.model.resetCache();
-            self.kv_valid = false;
-            self.clearCachedPromptIds();
+            self.resetConversationKv();
         }
     }
 
@@ -1045,6 +1048,31 @@ fn unlockModelWithScheduler() void {
     if (g_server.request_manager) |rm| rm.model_mutex.unlock(g_server.io);
 }
 
+/// A KV sequence held by a direct-path generator for its whole run. With a
+/// scheduler every sequence may belong to a running request, so the generator
+/// claims one of its own before taking `server.mutex` (the claim can wait for
+/// a request to finish) and selects it once it holds the model. Without a
+/// scheduler there is a single owner and nothing to claim.
+const DirectKv = struct {
+    slot: ?u32,
+
+    fn claim() DirectKv {
+        const rm = g_server.request_manager orelse return .{ .slot = null };
+        return .{ .slot = rm.claimDirectSlot(g_server.model.kvSlotCount()) };
+    }
+
+    /// Point the model at the claimed sequence. Call holding the model
+    /// (lockModelWithScheduler). False when its buffers cannot be allocated.
+    fn select(self: DirectKv) bool {
+        const slot = self.slot orelse return true;
+        return g_server.model.selectKvSlot(slot);
+    }
+
+    fn release(self: DirectKv) void {
+        if (self.slot) |slot| g_server.request_manager.?.releaseDirectSlot(slot);
+    }
+};
+
 /// Outcome of reading one decision question's label probabilities.
 const ReadOutcome = union(enum) {
     ok,
@@ -1053,13 +1081,15 @@ const ReadOutcome = union(enum) {
     multi_token_label: []const u8,
     prompt_too_long,
     forward_failed,
+    /// No KV sequence could be selected for the reads (allocation failure).
+    kv_slot_unavailable,
 };
 
 /// Read one question: prefill its prompt and softmax the label logits.
 ///
 /// Writes `q.labelCount()` probabilities into `probs`. The caller holds
-/// `g_server.mutex` and the scheduler's model mutex, because this resets and
-/// refills the shared KV cache.
+/// `g_server.mutex`, the scheduler's model mutex and a selected DirectKv
+/// sequence, because this resets and refills the active KV cache.
 fn readDecision(
     state: []const u8,
     q: systemone.Question,
@@ -1162,10 +1192,6 @@ fn kvSeqLenSnapshot() usize {
 /// handleRequest() call so all log lines from the same request (including
 /// logGeneration calls deep in generate functions) share the same ID.
 threadlocal var log_request_id: u64 = 0;
-/// True when the current response must carry `Connection: close` because the
-/// keep-alive budget for this connection is spent or the client asked for it.
-/// Set by handleConnection before each handleRequest call.
-threadlocal var log_connection_close: bool = true;
 /// Sanitized inbound `X-Request-Id` (empty when the client omitted one).
 threadlocal var log_client_rid: [max_client_request_id_len]u8 = undefined;
 threadlocal var log_client_rid_len: usize = 0;
@@ -1589,7 +1615,7 @@ fn checkRateLimit(server: *Server, prompt_tokens: u32) ?u32 {
 /// Write a complete HTTP response (status line + headers + body).
 fn sendResponse(stream: http.TcpStream, status: []const u8, content_type: []const u8, body: []const u8) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ status, content_type, body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ status, content_type, body.len, log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} response header overflow (body={d})", .{ log_request_id, body.len });
         return;
     };
@@ -1671,7 +1697,7 @@ fn statusCodeOf(status_line: []const u8) u16 {
 /// answer the first execution produced.
 fn sendIdempotentReplay(stream: http.TcpStream, replay: Idempotency.Replay) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nIdempotent-Replay: true\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ replay.status_line, replay.content_type, replay.body.len, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nIdempotent-Replay: true\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ replay.status_line, replay.content_type, replay.body.len, log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} replay header overflow (body={d})", .{ log_request_id, replay.body.len });
         return;
     };
@@ -1688,7 +1714,7 @@ fn sendDocumentNotModified(stream: http.TcpStream, etag: []const u8) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
     const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
         not_modified_headers ++
-        "Connection: {s}\r\n\r\n", .{ etag, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+        "Connection: close\r\n\r\n", .{ etag, log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} 304 header overflow", .{log_request_id});
         return;
     };
@@ -1712,7 +1738,7 @@ fn sendHtmlPage(stream: http.TcpStream, req_headers: []const u8) u16 {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
     const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\n{s}ETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
         http.security_headers_base ++ http.document_cache_headers ++
-        "Connection: {s}\r\n\r\n", .{ body.len, encoding_hdr, etag, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+        "Connection: close\r\n\r\n", .{ body.len, encoding_hdr, etag, log_request_id, http.corsHeaders() }) catch {
         sendHtml(stream, html_page);
         return 200;
     };
@@ -1825,9 +1851,9 @@ fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) err
 }
 
 /// Plain assistant text for a response body: tool-call tag markup removed, then
-/// JSON-escaped. `escaped_fallback` (`gen.escaped`, already escaped) is used
-/// when either step fails to allocate. Nothing is allocated when `raw` has no
-/// tag, so callers can use it on every plain-text fallback.
+/// JSON-escaped. When `raw` has no tag, nothing is allocated and `escaped_raw`
+/// (`gen.escaped`) is borrowed, so callers can use it on every plain-text
+/// fallback. Errors with OutOfMemory rather than return the tagged text.
 const PlainContent = struct {
     text: []const u8,
     owned: bool,
@@ -1837,14 +1863,14 @@ const PlainContent = struct {
     }
 };
 
-fn plainContent(allocator: Allocator, raw: []const u8, escaped_fallback: []const u8, tags: ToolTags) PlainContent {
-    const stripped = stripToolCallTags(allocator, raw, tags) catch raw;
-    if (stripped.ptr == raw.ptr) return .{ .text = escaped_fallback, .owned = false };
+fn plainContent(allocator: Allocator, raw: []const u8, escaped_raw: []const u8, tags: ToolTags) error{OutOfMemory}!PlainContent {
+    const stripped = try stripToolCallTags(allocator, raw, tags);
+    if (stripped.ptr == raw.ptr) return .{ .text = escaped_raw, .owned = false };
     // jsonEscape aliases its input when there is nothing to escape, so the
     // stripped buffer is either handed to the caller or freed here.
-    const escaped = json.jsonEscape(allocator, stripped) catch {
+    const escaped = json.jsonEscape(allocator, stripped) catch |err| {
         allocator.free(@constCast(stripped));
-        return .{ .text = escaped_fallback, .owned = false };
+        return err;
     };
     if (escaped.ptr != stripped.ptr) allocator.free(@constCast(stripped));
     return .{ .text = escaped, .owned = true };
@@ -2202,7 +2228,7 @@ fn sendSseHeaders(stream: http.TcpStream) bool {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
     // Cache-Control comes only from security_headers (no-store). Emitting a second
     // Cache-Control: no-cache here produced duplicate headers and ambiguous caching.
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: keep-alive\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} SSE header overflow ({d} bytes available)", .{ log_request_id, hdr_buf_size });
         return false;
     };
@@ -2222,7 +2248,7 @@ fn send429(stream: http.TcpStream, retry_after: u32) void {
     var buf: [error_body_buf_size]u8 = undefined;
     const body = std.mem.print(&buf, "{{\"error\":{{\"message\":\"Rate limit exceeded. Retry after {d} seconds.\",\"type\":\"rate_limit_exceeded\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}}}", .{retry_after}) catch rate_limit_fallback;
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
         // Always respond, a hung client is worse than a response without Retry-After.
         std.log.warn("req={d} 429 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "429 Too Many Requests", "application/json", body);
@@ -2241,7 +2267,7 @@ fn send429(stream: http.TcpStream, retry_after: u32) void {
 /// Send 503 with Retry-After (connection capacity / spawn failure).
 fn send503Retry(stream: http.TcpStream, body: []const u8, retry_after: u32) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} 503 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "503 Service Unavailable", "application/json", body);
         return;
@@ -2527,7 +2553,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             "X-Request-Id: {d}\r\n" ++
             http.security_headers ++
             "Content-Length: 0\r\n" ++
-            "Connection: {s}\r\n\r\n", .{ http.corsHeaders(), allow_methods, log_request_id, if (log_connection_close) "close" else "keep-alive" }) catch return;
+            "Connection: close\r\n\r\n", .{ http.corsHeaders(), allow_methods, log_request_id }) catch return;
         stream.writeAll(opts_hdr) catch return;
         return;
     }
@@ -2653,7 +2679,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
     if (is_get and std.mem.eql(u8, path, "/favicon.ico")) {
         var fav_buf: [short_hdr_buf_size]u8 = undefined;
-        const fav_hdr = std.mem.print(&fav_buf, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch return;
+        const fav_hdr = std.mem.print(&fav_buf, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch return;
         stream.writeAll(fav_hdr) catch return;
         return;
     }
@@ -2819,7 +2845,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // No declared tool parsed. Return the text without the tag markup:
             // the server just refused this payload, so a client that scans for
             // tags must not find it in the content either.
-            const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+            const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+                std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+                sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            };
             defer plain.deinit(g_server.allocator);
             break :blk std.mem.print(&resp_buf,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
@@ -3014,13 +3046,19 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         var failure: ?ReadOutcome = null;
         // A failed write leaves a truncated body in `w`; it must not go out as 200.
         var too_large = false;
-        {
+        reads: {
+            const direct_kv = DirectKv.claim();
+            defer direct_kv.release();
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
             lockModelWithScheduler();
             defer unlockModelWithScheduler();
-            // The reads rewrite the shared KV cache, so whatever prefix the
-            // server had cached no longer describes it.
+            if (!direct_kv.select()) {
+                failure = .kv_slot_unavailable;
+                break :reads;
+            }
+            // The reads rewrite the KV cache, so whatever prefix the server
+            // had cached no longer describes it.
             defer g_server.clearCachedPromptIds();
 
             w.writeAll("{\"answers\":{") catch {
@@ -3277,6 +3315,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/kv_cache")) {
         logRequest(method, path);
         g_server.metrics.recordRequest();
+        // With a scheduler each request owns a KV sequence for its own run and
+        // prefills from position 0, so there is no conversation cache here:
+        // an export would hand out whichever request's sequence was active
+        // last, and an import would overwrite one mid-generation.
+        if (g_server.request_manager != null) {
+            sendJsonErrorEx(stream, "501 Not Implemented", "not_implemented", "KV prefix export and import are unavailable while the continuous-batching scheduler owns the KV cache", null, "not_implemented");
+            g_server.metrics.recordClientError();
+            logRequestDone(method, path, 501, elapsedMs(request_start));
+            return;
+        }
         // Parse n_tokens from query string: ?n_tokens=<N>
         const n_tokens: usize = switch (parsePositiveQueryParam(req.query, "n_tokens")) {
             .missing => {
@@ -3302,12 +3350,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const outcome: ExportOutcome = blk: {
                 g_server.mutex.lockUncancelable(g_server.io);
                 defer g_server.mutex.unlock(g_server.io);
-                // server.mutex alone does not exclude the scheduler thread's
-                // Phase A/B forwards (they hold model_mutex without
-                // server.mutex). Take model_mutex too, or exportKvPrefix reads
-                // the KV cache mid-forward and hands out a torn prefix blob.
-                lockModelWithScheduler();
-                defer unlockModelWithScheduler();
                 if (n_tokens > g_server.model.kvSeqLen()) break :blk .too_many;
                 var buf_len = estimateKvExportBytes(g_server.model.*, n_tokens);
                 var buf = g_server.allocator.alloc(u8, buf_len) catch break :blk .oom;
@@ -3365,11 +3407,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const ok = blk: {
                 g_server.mutex.lockUncancelable(g_server.io);
                 defer g_server.mutex.unlock(g_server.io);
-                // Same scheduler exclusion as the export path: importKvPrefix
-                // writes the KV buffers a concurrent scheduled forward is
-                // reading, which would silently corrupt its attention state.
-                lockModelWithScheduler();
-                defer unlockModelWithScheduler();
                 if (!g_server.model.importKvPrefix(req.body, n_tokens)) break :blk false;
                 g_server.clearCachedPromptIds();
                 g_server.kv_valid = true;
@@ -3462,7 +3499,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         if (json.extractBoolField(body, "stream")) {
-            const stream_status = startResponsesStream(stream, input, max_tokens, sampling_r);
+            const tools_r: ?ToolCallCtx = if (toolsWanted(&tool_params_r)) serverToolCallCtx(&tool_params_r) else null;
+            const stream_status = startResponsesStream(stream, formatted_rl, max_tokens, sampling_r, tools_r);
             recordStreamLatency(stream_status, request_start);
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
@@ -3492,7 +3530,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             buildResponsesToolCallResponse(&resp_buf, gen.raw, req_id, created, gen.stats.prompt_tokens, gen.stats.tokens_generated, serverToolCallCtx(&tool_params_r))
         else
             "";
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer plain.deinit(g_server.allocator);
         const json_body = if (tc_body.len > 0) tc_body else std.mem.print(&resp_buf,
             \\{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}
@@ -3665,7 +3709,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         var resp_buf: [response_buf_size]u8 = undefined;
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags());
+        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            sendAnthropicError(stream, "500", "api_error", "Failed to encode response");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer plain.deinit(g_server.allocator);
         const json_body = std.mem.print(&resp_buf,
             \\{{"id":"msg_{d}","type":"message","role":"assistant","content":[{{"type":"text","text":"{s}"}}],"model":"{s}","stop_reason":"{s}","stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
@@ -4291,7 +4341,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 std.mem.print(&body_buf,
                     \\{{"error":{{"message":"Method not allowed. {s}","type":"invalid_request_error","param":null,"code":"method_not_allowed"}}}}
                 , .{ep.msg}) catch method_not_allowed_openai;
-            const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAllow: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, ep.allow, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+            const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAllow: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, ep.allow, log_request_id, http.corsHeaders() }) catch {
                 // Prefer a body without Allow over a silent drop (hung client).
                 sendResponse(stream, "405 Method Not Allowed", "application/json", body);
                 g_server.metrics.recordClientError();
@@ -4347,13 +4397,7 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
         {
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            g_server.model.resetCache();
-            g_server.kv_valid = false;
-            // KV wiped, drop prefix IDs or the next generate would setKvSeqLen
-            // onto empty slots and skip re-prefilling (garbled output).
-            g_server.clearCachedPromptIds();
+            g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
         g_server.persistConversations();
@@ -4366,11 +4410,7 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
         {
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            g_server.model.resetCache();
-            g_server.kv_valid = false;
-            g_server.clearCachedPromptIds();
+            g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
         g_server.persistConversations();
@@ -4781,11 +4821,17 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         };
     }
 
-    // Direct forward path (fallback when scheduler is not active)
+    // Direct forward path: no scheduler, or a constrained request it cannot run.
+    const direct_kv = DirectKv.claim();
+    defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
     lockModelWithScheduler();
     defer unlockModelWithScheduler();
+    if (!direct_kv.select()) {
+        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
+        return .{ .data = g_server.allocator.dupe(u8, "[kv slot error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
+    }
     const model = g_server.model;
     const n_visual = pending_visual_tokens;
     applyPendingVisionEmbeddings();
@@ -5849,7 +5895,7 @@ fn sendAnthropic429(stream: http.TcpStream, retry_after: u32) void {
     var buf: [error_body_buf_size]u8 = undefined;
     const body = std.mem.print(&buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded. Retry after {d} seconds.\"}}}}", .{retry_after}) catch anthropic_rate_limit_fallback;
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: {s}\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders(), if (log_connection_close) "close" else "keep-alive" }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
         // Always respond, a hung client is worse than a response without Retry-After.
         std.log.warn("req={d} anthropic 429 header format failed, using fallback", .{log_request_id});
         sendResponse(stream, "429 Too Many Requests", "application/json", body);
@@ -6618,48 +6664,89 @@ fn streamAnthropicDelta(stream: http.TcpStream, tok: *Tokenizer, token_id: u32, 
 // ── Responses API Streaming ─────────────────────────────────────
 
 /// Start a Responses API SSE streaming response for /v1/responses.
-fn startResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+/// `formatted` is the chat-templated prompt, tool definitions included.
+/// `tools` is non-null when the request declared tools: tool calls are only
+/// detectable in the finished output, so those requests are buffered.
+fn startResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, tools: ?ToolCallCtx) u16 {
     if (!sendSseHeaders(stream)) {
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
-    if (needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, prompt, max_tokens, sampling);
-    return generateResponsesStream(stream, prompt, max_tokens, sampling);
+    if (tools != null or needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, formatted, max_tokens, sampling, tools);
+    return generateResponsesStream(stream, formatted, max_tokens, sampling);
 }
 
-/// Responses API SSE stream for a constrained request (see
-/// needsConstrainedDecoding): generateNPre runs to completion, then the text
-/// goes out as output_text deltas and the usual final events.
-fn bufferedResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
+/// Responses API SSE stream for a constrained or tool-declaring request:
+/// generateNPre runs to completion first. Parsed tool calls go out as
+/// response.created plus a response.completed carrying the same response
+/// object the non-streaming route returns. Otherwise the text, tool-call
+/// markup removed, goes out as output_text deltas and the usual final events.
+fn bufferedResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, tools: ?ToolCallCtx) u16 {
     const req_id = currentRequestId();
     const created = timestamp();
     const start = milliTimestamp();
-    const formatted = g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt;
-    defer if (formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
     const gen = generateEscapedN(formatted, true, max_tokens, sampling);
     defer gen.deinit();
 
+    if (std.mem.eql(u8, gen.finish_reason, "error")) return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    if (tools) |ctx| if (hasToolCalls(gen.raw, ctx.tags)) {
+        var resp_buf: [response_buf_size]u8 = undefined;
+        // "" when no declared tool parses: fall through to plain text.
+        const body = buildResponsesToolCallResponse(&resp_buf, gen.raw, req_id, created, gen.stats.prompt_tokens, gen.stats.tokens_generated, ctx);
+        if (body.len > 0) {
+            if (!sendResponsesCreatedEvent(stream, req_id, created)) return stream_status_client_gone;
+            // Written in parts: `body` may already fill a response buffer.
+            for ([_][]const u8{ "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":", body, "}\n\n" }) |part| {
+                stream.writeAll(part) catch return stream_status_client_gone;
+            }
+            recordBufferedStreamMetrics(gen.stats, start);
+            return 200;
+        }
+    };
+
+    // Deltas carry the raw text and the final events the escaped text, both
+    // without tool-call markup.
+    const visible = stripToolCallTags(g_server.allocator, gen.raw, serverToolTags()) catch {
+        std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+        return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    };
+    defer if (visible.ptr != gen.raw.ptr) g_server.allocator.free(@constCast(visible));
+    const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
+        std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+        return failBufferedResponsesStream(stream, req_id, created, gen.stats.prompt_tokens);
+    };
+    defer plain.deinit(g_server.allocator);
+
     sendResponsesStartEvents(stream, req_id, created);
-    if (std.mem.eql(u8, gen.finish_reason, "error")) {
-        g_server.metrics.recordFailure();
-        sendResponsesFinalEvents(stream, req_id, created, "stop", "", gen.stats.prompt_tokens, 0);
-        return 500;
-    }
-    if (!emitTextPieces(stream, gen.raw, emitResponsesDeltaPiece)) return stream_status_client_gone;
+    if (!emitTextPieces(stream, visible, emitResponsesDeltaPiece)) return stream_status_client_gone;
     const stop_reason: []const u8 = if (std.mem.eql(u8, gen.finish_reason, "length")) "max_tokens" else "stop";
-    sendResponsesFinalEvents(stream, req_id, created, stop_reason, gen.escaped, gen.stats.prompt_tokens, gen.stats.tokens_generated);
+    sendResponsesFinalEvents(stream, req_id, created, stop_reason, plain.text, gen.stats.prompt_tokens, gen.stats.tokens_generated);
     recordBufferedStreamMetrics(gen.stats, start);
     return 200;
+}
+
+/// Close a buffered Responses stream that produced nothing to send.
+fn failBufferedResponsesStream(stream: http.TcpStream, req_id: u64, created: i64, input_tokens: u32) u16 {
+    sendResponsesStartEvents(stream, req_id, created);
+    g_server.metrics.recordFailure();
+    sendResponsesFinalEvents(stream, req_id, created, "stop", "", input_tokens, 0);
+    return 500;
+}
+
+/// Write the response.created event. Returns false on client disconnect or
+/// when the event does not fit its buffer.
+fn sendResponsesCreatedEvent(stream: http.TcpStream, req_id: u64, created: i64) bool {
+    var buf: [response_buf_size]u8 = undefined;
+    const created_evt = std.mem.print(&buf,
+        \\{{"type":"response.created","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"usage":null}}}}
+    , .{ req_id, created, g_server.model_name }) catch return false;
+    return sseWriteEvent(stream, "response.created", created_evt);
 }
 
 /// Send the Responses API setup events: response.created, response.output_item.added,
 /// response.content_part.added.
 fn sendResponsesStartEvents(stream: http.TcpStream, req_id: u64, created: i64) void {
-    var buf: [response_buf_size]u8 = undefined;
-    const created_evt = std.mem.print(&buf,
-        \\{{"type":"response.created","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"in_progress","model":"{s}","output":[],"usage":null}}}}
-    , .{ req_id, created, g_server.model_name }) catch return;
-    _ = sseWriteEvent(stream, "response.created", created_evt);
+    if (!sendResponsesCreatedEvent(stream, req_id, created)) return;
 
     _ = sseWriteEvent(stream, "response.output_item.added",
         \\{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_0","status":"in_progress","role":"assistant","content":[]}}
@@ -6762,13 +6849,11 @@ fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, s
 /// When the scheduler is active, routes through RequestManager.enqueue()
 /// and polls for generated tokens. Falls back to direct model.forward()
 /// when no scheduler is running.
-fn generateResponsesStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling_r: SamplingParams) u16 {
+fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling_r: SamplingParams) u16 {
     const tok = g_server.tokenizer;
     const req_id = currentRequestId();
     const created = timestamp();
 
-    const formatted = g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt;
-    defer if (formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
     const token_ids = tok.encode(formatted) catch |err| {
         std.log.err("req={d} responses streaming tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
         g_server.metrics.recordFailure();
@@ -7211,10 +7296,30 @@ fn formatContentDeltaChunk(buf: []u8, model_name: []const u8, req_id: u64, creat
 /// Emit `escaped_content` as one or more assistant content delta chunks,
 /// splitting at `stream_content_delta_max` so oversized outputs stream fully
 /// instead of being silently dropped when a single chunk overflows the buffer.
+/// End of the longest piece of `escaped[start..]` of at most `max` bytes that
+/// splits neither a JSON escape (`\n`, `\u00XX`) nor a UTF-8 sequence. A unit
+/// longer than `max` is taken whole so the caller's walk always advances.
+fn escapedPieceEnd(escaped: []const u8, start: usize, max: usize) usize {
+    if (escaped.len - start <= max) return escaped.len;
+    var i = start;
+    while (i < escaped.len) {
+        const unit: usize = if (escaped[i] == '\\')
+            (if (i + 1 < escaped.len and escaped[i + 1] == 'u') json_escape_max_expansion else 2)
+        else
+            std.unicode.utf8ByteSequenceLength(escaped[i]) catch 1;
+        if (i + unit - start > max) {
+            if (i == start) i += unit;
+            break;
+        }
+        i += unit;
+    }
+    return @min(i, escaped.len);
+}
+
 fn writeStreamedContent(stream: anytype, chunk_buf: []u8, model_name: []const u8, req_id: u64, created: i64, escaped_content: []const u8, finish_reason: []const u8) void {
     var pos: usize = 0;
     while (true) {
-        const end = @min(pos + stream_content_delta_max, escaped_content.len);
+        const end = escapedPieceEnd(escaped_content, pos, stream_content_delta_max);
         const piece = escaped_content[pos..end];
         const final = end == escaped_content.len;
         var fr_buf: [finish_reason_json_buf_size]u8 = undefined;
@@ -7298,7 +7403,13 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
         // empty assistant turn that claims finish_reason "tool_calls". The tag
         // markup itself is dropped, so a client scanning for tags cannot read
         // the payload the server just refused.
-        const plain = plainContent(ctx.allocator, gen.raw, gen.escaped, ctx.tags);
+        const plain = plainContent(ctx.allocator, gen.raw, gen.escaped, ctx.tags) catch {
+            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+            _ = sseWriteData(stream, "{\"error\":\"Failed to encode response\"}");
+            _ = sseWriteData(stream, "[DONE]");
+            g_server.metrics.recordFailure();
+            return 500;
+        };
         defer plain.deinit(ctx.allocator);
         writeStreamedContent(stream, &chunk_buf, g_server.model_name, req_id, created, plain.text, gen.finish_reason);
     }
@@ -7648,11 +7759,19 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         return streamFinishStatus(chunk_client_connected, !(req.is_finished.load(.acquire) or token_count >= max_tokens), req.is_timed_out.load(.acquire));
     }
 
-    // Direct forward path (fallback when scheduler is not active)
+    // Direct forward path: no scheduler, or a grammar request it cannot run.
+    const direct_kv = DirectKv.claim();
+    defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
     defer g_server.mutex.unlock(g_server.io);
     lockModelWithScheduler();
     defer unlockModelWithScheduler();
+    if (!direct_kv.select()) {
+        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
+        g_server.metrics.recordFailure();
+        _ = sseWriteData(stream, "[DONE]");
+        return 500;
+    }
     const model = g_server.model;
     const n_visual = pending_visual_tokens;
     applyPendingVisionEmbeddings();
@@ -8138,7 +8257,6 @@ fn handleConnection(stream: http.TcpStream) void {
         log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
         log_client_rid_len = 0;
         log_idem_token = 0;
-        log_connection_close = true;
         g_server.metrics.recordRequest();
         g_server.metrics.recordFailure();
         const t = getTimeComponents();
@@ -8151,62 +8269,52 @@ fn handleConnection(stream: http.TcpStream) void {
         @memset(buf, 0);
         g_server.allocator.free(buf);
     }
-    var requests_served: u32 = 0;
-    while (true) {
-        // Assign the correlation ID before any log so socket-option failures
-        // can be grepped with the same req=N as the rest of the request.
-        log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
-        log_client_rid_len = 0;
-        log_idem_token = 0;
-        log_connection_close = true;
-        switch (http.readHttpRequest(stream, buf, max_request_body_size)) {
-            .ok => |req| {
-                requests_served += 1;
-                const budget_spent = requests_served >= max_requests_per_connection;
-                log_connection_close = budget_spent or http.wantsConnectionClose(req.headers, req.version);
-                handleRequest(stream, req);
-                if (log_connection_close) return;
-            },
-            .body_too_large => |ep_path| {
-                g_server.metrics.recordRequest();
-                g_server.metrics.recordClientError();
-                const t = getTimeComponents();
-                slog(log_time_fmt ++ " req={d} Rejected oversized request body (>{d} bytes) -> 413\n", .{ t.hours, t.minutes, t.seconds, log_request_id, max_request_body_size });
-                if (isAnthropicPath(ep_path)) {
-                    sendAnthropicError(stream, "413", "request_too_large", "Request body too large");
-                } else {
-                    sendJsonErrorEx(stream, "413 Payload Too Large", "invalid_request_error", "Request body too large", null, "request_too_large");
-                }
-            },
-            .malformed => |ep_path| {
-                g_server.metrics.recordRequest();
-                g_server.metrics.recordClientError();
-                const t = getTimeComponents();
-                slog(log_time_fmt ++ " req={d} Malformed HTTP request -> 400\n", .{ t.hours, t.minutes, t.seconds, log_request_id });
-                if (isAnthropicPath(ep_path)) {
-                    sendAnthropicError(stream, "400", "invalid_request_error", "Malformed HTTP request");
-                } else {
-                    sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Malformed HTTP request", null, "malformed_request");
-                }
-            },
-            // Connection-level failures below are not client protocol errors: no
-            // 4xx is produced (the peer is gone or unresponsive), so they are kept
-            // out of requests_client_error to preserve that signal's meaning.
-            // Probes/port scans make plain closes common; debug so production
-            // ReleaseFast logs are not flooded.
-            .connection_closed => {
-                g_server.metrics.recordRequest();
-                std.log.debug("req={d} connection closed before request completed", .{log_request_id});
-            },
-            .read_error => {
-                g_server.metrics.recordRequest();
-                const t = getTimeComponents();
-                slog(log_time_fmt ++ " req={d} Request read failed (timeout or reset) before completion -> closing\n", .{ t.hours, t.minutes, t.seconds, log_request_id });
-            },
-        }
-        // Error responses close the connection: the request framing is
-        // suspect, so reuse is not safe.
-        return;
+    // Assign the correlation ID before any log so socket-option failures
+    // can be grepped with the same req=N as the rest of the request.
+    log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
+    log_client_rid_len = 0;
+    log_idem_token = 0;
+    // One request per connection, and every response says `Connection:
+    // close`. Reuse would need length framing on SSE responses and a carry
+    // for bytes readHttpRequest reads past the request (pipelining).
+    switch (http.readHttpRequest(stream, buf, max_request_body_size)) {
+        .ok => |req| handleRequest(stream, req),
+        .body_too_large => |ep_path| {
+            g_server.metrics.recordRequest();
+            g_server.metrics.recordClientError();
+            const t = getTimeComponents();
+            slog(log_time_fmt ++ " req={d} Rejected oversized request body (>{d} bytes) -> 413\n", .{ t.hours, t.minutes, t.seconds, log_request_id, max_request_body_size });
+            if (isAnthropicPath(ep_path)) {
+                sendAnthropicError(stream, "413", "request_too_large", "Request body too large");
+            } else {
+                sendJsonErrorEx(stream, "413 Payload Too Large", "invalid_request_error", "Request body too large", null, "request_too_large");
+            }
+        },
+        .malformed => |ep_path| {
+            g_server.metrics.recordRequest();
+            g_server.metrics.recordClientError();
+            const t = getTimeComponents();
+            slog(log_time_fmt ++ " req={d} Malformed HTTP request -> 400\n", .{ t.hours, t.minutes, t.seconds, log_request_id });
+            if (isAnthropicPath(ep_path)) {
+                sendAnthropicError(stream, "400", "invalid_request_error", "Malformed HTTP request");
+            } else {
+                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Malformed HTTP request", null, "malformed_request");
+            }
+        },
+        // Connection-level failures below are not client protocol errors: no
+        // 4xx is produced (the peer is gone or unresponsive), so they are kept
+        // out of requests_client_error to preserve that signal's meaning.
+        // Probes/port scans make plain closes common; debug so production
+        // ReleaseFast logs are not flooded.
+        .connection_closed => {
+            g_server.metrics.recordRequest();
+            std.log.debug("req={d} connection closed before request completed", .{log_request_id});
+        },
+        .read_error => {
+            g_server.metrics.recordRequest();
+            const t = getTimeComponents();
+            slog(log_time_fmt ++ " req={d} Request read failed (timeout or reset) before completion -> closing\n", .{ t.hours, t.minutes, t.seconds, log_request_id });
+        },
     }
 }
 
@@ -8642,6 +8750,35 @@ test "writeStreamedContent splits oversized output across deltas" {
         try reassembled.appendSlice(allocator, f[s..e]);
     }
     try std.testing.expectEqualStrings(content, reassembled.items);
+}
+
+test "writeStreamedContent never splits an escape or a UTF-8 sequence" {
+    // A cut inside `\n` leaves a frame whose string ends in a lone backslash,
+    // which escapes the closing quote; a cut inside `é` leaves invalid UTF-8.
+    const allocator = std.testing.allocator;
+    const max = stream_content_delta_max;
+    const tails = [_][]const u8{ "\\nzz", "\\u0001zz", "\xc3\xa9zz" };
+    for (tails) |tail| {
+        const content = try allocator.alloc(u8, max - 1 + tail.len);
+        defer allocator.free(content);
+        @memset(content[0 .. max - 1], 'y');
+        @memcpy(content[max - 1 ..], tail);
+
+        var collected = std.ArrayList(u8).empty;
+        defer collected.deinit(allocator);
+        var fake = CollectingStream{ .list = &collected, .allocator = allocator };
+        var chunk_buf: [response_buf_size]u8 = undefined;
+        writeStreamedContent(&fake, &chunk_buf, "test-model", 1, 2, content, "stop");
+        var frames = try collectSseFrames(allocator, collected.items);
+        defer frames.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), frames.items.len);
+
+        const key = "\"content\":\"";
+        const f = frames.items[0];
+        const s = std.mem.find(u8, f, key).? + key.len;
+        const e = std.mem.findLast(u8, f[0..std.mem.find(u8, f, ",\"finish_reason\"").?], "\"").?;
+        try std.testing.expectEqual(max - 1, e - s);
+    }
 }
 
 test "writeStreamedContent emits empty delta with finish reason" {
@@ -9125,20 +9262,28 @@ test "stripToolCallTags reports OOM instead of leaking and returning the tags" {
     try std.testing.expectError(error.OutOfMemory, stripToolCallTags(failing.allocator(), text, .{}));
 }
 
-test "plainContent drops tags, escapes, and falls back to the pre-escaped text" {
+test "plainContent drops tags, escapes, and borrows tag-free text" {
     const alloc = std.testing.allocator;
     // Text with no tag is borrowed from the caller's already-escaped copy.
-    const no_tags = plainContent(alloc, "plain", "already", .{});
+    const no_tags = try plainContent(alloc, "plain", "already", .{});
     try std.testing.expect(!no_tags.owned);
     try std.testing.expectEqualStrings("already", no_tags.text);
     no_tags.deinit(alloc);
 
     // Tag markup is dropped and the remainder is escaped into one owned buffer.
     const tagged = "a\"b<tool_call>x</tool_call>c";
-    const stripped = plainContent(alloc, tagged, "fallback", .{});
+    const stripped = try plainContent(alloc, tagged, "fallback", .{});
     defer stripped.deinit(alloc);
     try std.testing.expect(stripped.owned);
     try std.testing.expectEqualStrings("a\\\"bc", stripped.text);
+}
+
+test "plainContent reports OOM instead of returning the tagged text" {
+    // The fallback is the escaped raw output, tags included: exactly the
+    // payload the server refused to trust as a tool call.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const tagged = "a<tool_call>{\"name\": \"rm\"}</tool_call>b";
+    try std.testing.expectError(error.OutOfMemory, plainContent(failing.allocator(), tagged, "a<tool_call>", .{}));
 }
 
 test "buildResponsesToolCallResponse emits function_call items for declared tools" {
@@ -10762,4 +10907,74 @@ test "anthropic input_json_delta splits long arguments across events" {
     }
     try std.testing.expectEqual(@as(usize, 3), events);
     try std.testing.expectEqualStrings(&args_buf, rebuilt[0..rebuilt_len]);
+}
+
+test "resetConversationKv wipes the KV only when no scheduler owns it" {
+    // /clear, /reset and deleteConv used to reset whichever KV sequence the
+    // scheduler had selected last, wiping a running request's cache.
+    const ResetCountingModel = struct {
+        resets: u32 = 0,
+        eos_token_id: u32 = 0,
+        vocab_size: u32 = 1,
+        n_layers: u32 = 1,
+        n_embd: u32 = 1,
+        n_head: u32 = 1,
+        n_head_kv: u32 = 1,
+        kv_seq_len: usize = 0,
+        logits_buf: []f32 = &.{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        be: struct {
+            pub fn setThreadContext(_: *@This()) void {}
+        } = .{},
+
+        pub fn forward(_: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
+            return 0;
+        }
+        pub fn prefill(_: *@This(), _: []const u32) @import("../models/model.zig").ForwardError!u32 {
+            return 0;
+        }
+        pub fn resetCache(self: *@This()) void {
+            self.resets += 1;
+        }
+        pub fn cancel(_: *@This()) void {}
+        pub fn getBlockTable(_: *@This()) []const u32 {
+            return &.{};
+        }
+    };
+    var mock: ResetCountingModel = .{};
+    var model = Model.from(ResetCountingModel, &mock);
+    var server = Server{
+        .model = &model,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+
+    server.kv_valid = true;
+    server.resetConversationKv();
+    try std.testing.expectEqual(@as(u32, 1), mock.resets);
+    try std.testing.expect(!server.kv_valid);
+
+    var rm: scheduler.RequestManager = undefined;
+    server.request_manager = &rm;
+    server.kv_valid = true;
+    server.resetConversationKv();
+    try std.testing.expectEqual(@as(u32, 1), mock.resets);
+    try std.testing.expect(!server.kv_valid);
+}
+
+test "every response header says Connection: close" {
+    // handleConnection serves one request and closes. Advertising keep-alive
+    // told clients to reuse a connection the server had already dropped.
+    const source = @embedFile("server.zig");
+    try std.testing.expect(std.mem.find(u8, source, "Connection: " ++ "keep-alive") == null);
+    try std.testing.expect(std.mem.find(u8, source, "Connection: " ++ "{s}") == null);
 }

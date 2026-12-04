@@ -437,7 +437,7 @@ test "rejects more score levels and choices than a label alphabet holds" {
     try std.testing.expectError(error.OptionCount, parseRequest(allocator, too_many_levels));
 
     // 27 choices, one past the alphabet.
-    var buf = try std.ArrayList(u8).initCapacity(allocator, 0);
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":{");
     var name_buf: [16]u8 = undefined;

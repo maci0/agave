@@ -71,9 +71,6 @@ const itl_buckets = [_]HistBucket{
     .{ .bound = 1000, .le = "1.0" },
 };
 
-/// Cache line size for padding to prevent false sharing between atomic groups.
-const cache_line: usize = 64;
-
 /// Milliseconds per second, used for ms→seconds conversion in Prometheus output.
 const ms_per_second: f64 = 1000.0;
 /// Microseconds per second, used for µs→seconds conversion in Prometheus output.
@@ -83,12 +80,14 @@ const us_per_ms: u64 = 1000;
 
 /// Prometheus metrics collector with atomic counters and gauges.
 ///
-/// Atomic groups are separated by cache-line padding to prevent false sharing
+/// Each atomic group starts on its own cache line to prevent false sharing
 /// when different threads update independent counter groups concurrently
-/// (e.g. HTTP handler threads vs scheduler thread vs generation thread).
-pub const Metrics = struct {
+/// (e.g. HTTP handler threads vs scheduler thread vs generation thread). The
+/// struct is `extern` so groups keep declaration order: the auto layout may
+/// reorder fields and interleave groups.
+pub const Metrics = extern struct {
     // ── Group 1: Request lifecycle counters (HTTP handler threads) ──
-    requests_total: std.atomic.Value(u64) = .init(0),
+    requests_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     requests_completed: std.atomic.Value(u64) = .init(0),
     requests_cancelled: std.atomic.Value(u64) = .init(0),
     requests_failed: std.atomic.Value(u64) = .init(0),
@@ -104,16 +103,14 @@ pub const Metrics = struct {
     conv_store_save_failures: std.atomic.Value(u64) = .init(0),
     /// 1 when idle sleep mode is active (see --sleep-after); 0 otherwise.
     sleeping: std.atomic.Value(u32) = .init(0),
-    _pad0: [cache_line]u8 = undefined,
 
     // ── Group 2: Generation counters (generation thread) ──
-    tokens_generated_total: std.atomic.Value(u64) = .init(0),
+    tokens_generated_total: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     prefill_tokens_total: std.atomic.Value(u64) = .init(0),
     last_tps_x100: std.atomic.Value(u64) = .init(0),
-    _pad1: [cache_line]u8 = undefined,
 
     // ── Group 3: Scheduler gauges (scheduler thread) ──
-    queue_depth: std.atomic.Value(u32) = .init(0),
+    queue_depth: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     active_requests: std.atomic.Value(u32) = .init(0),
     active_connections: std.atomic.Value(u32) = .init(0),
     scheduler_errors: std.atomic.Value(u64) = .init(0),
@@ -138,10 +135,9 @@ pub const Metrics = struct {
     /// means blocks stay on a slower tier, which is the cause of the latency
     /// the demotion counters alone would attribute to cache pressure.
     kv_promote_failures: std.atomic.Value(u64) = .init(0),
-    _pad2: [cache_line]u8 = undefined,
 
     // ── Group 4: Latency histogram (per-request completion) ──
-    latency_10ms: std.atomic.Value(u64) = .init(0),
+    latency_10ms: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     latency_50ms: std.atomic.Value(u64) = .init(0),
     latency_100ms: std.atomic.Value(u64) = .init(0),
     latency_500ms: std.atomic.Value(u64) = .init(0),
@@ -151,10 +147,9 @@ pub const Metrics = struct {
     latency_30s: std.atomic.Value(u64) = .init(0),
     latency_inf: std.atomic.Value(u64) = .init(0),
     latency_sum: std.atomic.Value(u64) = .init(0),
-    _pad3: [cache_line]u8 = undefined,
 
     // ── Group 5: TTFT histogram (per-request prefill) ──
-    ttft_10ms: std.atomic.Value(u64) = .init(0),
+    ttft_10ms: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     ttft_50ms: std.atomic.Value(u64) = .init(0),
     ttft_100ms: std.atomic.Value(u64) = .init(0),
     ttft_500ms: std.atomic.Value(u64) = .init(0),
@@ -164,30 +159,26 @@ pub const Metrics = struct {
     ttft_30s: std.atomic.Value(u64) = .init(0),
     ttft_inf: std.atomic.Value(u64) = .init(0),
     ttft_sum: std.atomic.Value(u64) = .init(0),
-    _pad4: [cache_line]u8 = undefined,
 
     // ── Group 6: Prefix cache metrics (enqueue path) ──
-    kv_cache_hits: std.atomic.Value(u64) = .init(0),
+    kv_cache_hits: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     kv_cache_misses: std.atomic.Value(u64) = .init(0),
     prefix_tokens_reused: std.atomic.Value(u64) = .init(0),
     prefix_tokens_total: std.atomic.Value(u64) = .init(0),
-    _pad5: [cache_line]u8 = undefined,
 
     // ── Group 7: Process metadata (set once at startup) ──
-    process_start_time: std.atomic.Value(i64) = .init(0),
-    _pad6: [cache_line]u8 = undefined,
+    process_start_time: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0),
 
     // ── Group 8: llm-d routing gauges ──
     /// Prompt tokens currently being prefilled across all active requests.
-    input_tokens_in_flight: std.atomic.Value(u32) = .init(0),
+    input_tokens_in_flight: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     /// KV cache block size in tokens (set once at startup).
     cache_block_size: std.atomic.Value(u32) = .init(0),
     /// Total number of GPU KV cache blocks (set once at startup).
     cache_num_blocks: std.atomic.Value(u32) = .init(0),
-    _pad7: [cache_line]u8 = undefined,
 
     // ── Group 9: TPOT histogram (time per output token, milliseconds) ──
-    tpot_5ms: std.atomic.Value(u64) = .init(0),
+    tpot_5ms: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     tpot_10ms: std.atomic.Value(u64) = .init(0),
     tpot_20ms: std.atomic.Value(u64) = .init(0),
     tpot_50ms: std.atomic.Value(u64) = .init(0),
@@ -196,10 +187,9 @@ pub const Metrics = struct {
     tpot_500ms: std.atomic.Value(u64) = .init(0),
     tpot_inf: std.atomic.Value(u64) = .init(0),
     tpot_sum: std.atomic.Value(u64) = .init(0),
-    _pad8: [cache_line]u8 = undefined,
 
     // ── Group 10: Queue time histogram (milliseconds waiting before execution) ──
-    queue_time_10ms: std.atomic.Value(u64) = .init(0),
+    queue_time_10ms: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     queue_time_50ms: std.atomic.Value(u64) = .init(0),
     queue_time_100ms: std.atomic.Value(u64) = .init(0),
     queue_time_500ms: std.atomic.Value(u64) = .init(0),
@@ -209,10 +199,9 @@ pub const Metrics = struct {
     queue_time_30s: std.atomic.Value(u64) = .init(0),
     queue_time_inf: std.atomic.Value(u64) = .init(0),
     queue_time_sum: std.atomic.Value(u64) = .init(0),
-    _pad9: [cache_line]u8 = undefined,
 
     // ── Group 11: Prompt token count histogram ──
-    prompt_tok_16: std.atomic.Value(u64) = .init(0),
+    prompt_tok_16: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     prompt_tok_64: std.atomic.Value(u64) = .init(0),
     prompt_tok_128: std.atomic.Value(u64) = .init(0),
     prompt_tok_256: std.atomic.Value(u64) = .init(0),
@@ -222,10 +211,9 @@ pub const Metrics = struct {
     prompt_tok_4096: std.atomic.Value(u64) = .init(0),
     prompt_tok_inf: std.atomic.Value(u64) = .init(0),
     prompt_tok_sum: std.atomic.Value(u64) = .init(0),
-    _pad10: [cache_line]u8 = undefined,
 
     // ── Group 12: Generation token count histogram ──
-    gen_tok_16: std.atomic.Value(u64) = .init(0),
+    gen_tok_16: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     gen_tok_64: std.atomic.Value(u64) = .init(0),
     gen_tok_128: std.atomic.Value(u64) = .init(0),
     gen_tok_256: std.atomic.Value(u64) = .init(0),
@@ -235,10 +223,9 @@ pub const Metrics = struct {
     gen_tok_4096: std.atomic.Value(u64) = .init(0),
     gen_tok_inf: std.atomic.Value(u64) = .init(0),
     gen_tok_sum: std.atomic.Value(u64) = .init(0),
-    _pad11: [cache_line]u8 = undefined,
 
     // ── Group 13: Inter-token latency histogram ──
-    itl_5ms: std.atomic.Value(u64) = .init(0),
+    itl_5ms: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
     itl_10ms: std.atomic.Value(u64) = .init(0),
     itl_20ms: std.atomic.Value(u64) = .init(0),
     itl_50ms: std.atomic.Value(u64) = .init(0),
@@ -1423,4 +1410,30 @@ test "Metrics: renderPrometheus, throughput rendered" {
     try metrics.renderPrometheus(&writer);
     const output = writer.buffered();
     try std.testing.expect(std.mem.find(u8, output, "agave_tokens_per_second 50.00\n") != null);
+}
+
+test "metric groups never share a cache line" {
+    // Last field of each group, then the first field of the next. The auto
+    // layout may reorder fields, so padding arrays between groups guaranteed
+    // nothing; extern order plus per-group alignment does.
+    const boundaries = [_][2][]const u8{
+        .{ "sleeping", "tokens_generated_total" },
+        .{ "last_tps_x100", "queue_depth" },
+        .{ "kv_promote_failures", "latency_10ms" },
+        .{ "latency_sum", "ttft_10ms" },
+        .{ "ttft_sum", "kv_cache_hits" },
+        .{ "prefix_tokens_total", "process_start_time" },
+        .{ "process_start_time", "input_tokens_in_flight" },
+        .{ "cache_num_blocks", "tpot_5ms" },
+        .{ "tpot_sum", "queue_time_10ms" },
+        .{ "queue_time_sum", "prompt_tok_16" },
+        .{ "prompt_tok_sum", "gen_tok_16" },
+        .{ "gen_tok_sum", "itl_5ms" },
+    };
+    inline for (boundaries) |b| {
+        const last_end = @offsetOf(Metrics, b[0]) + @sizeOf(@FieldType(Metrics, b[0])) - 1;
+        const next = @offsetOf(Metrics, b[1]);
+        try std.testing.expect(next > last_end);
+        try std.testing.expect(last_end / std.atomic.cache_line != next / std.atomic.cache_line);
+    }
 }
