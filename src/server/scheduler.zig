@@ -309,13 +309,28 @@ fn prefillTokensInFlight(self: *const RequestManager) u32 {
     return std.math.cast(u32, total) orelse std.math.maxInt(u32);
 }
 
+/// The request Phase B advances this step: one already part-way through its
+/// prefill when there is one, so a started prefill is never interleaved with
+/// another (the model's single visual token index belongs to it), else the
+/// first unprefilled request in `running` order.
+fn prefillTarget(running: []const *Request) ?*Request {
+    var first: ?*Request = null;
+    for (running) |req| {
+        if (req.is_cancelled.load(.acquire) or req.is_finished.load(.acquire)) continue;
+        if (req.prefill_pos >= req.prompt_tokens) continue;
+        if (req.prefill_pos > 0) return req;
+        if (first == null) first = req;
+    }
+    return first;
+}
+
 /// Calculate cache-aware priority for a request.
 /// SGLang-style cache-aware scheduling: longer cached prefixes get priority boost.
 /// Formula: priority = α × cached_prefix_length − elapsed_ms
 /// Higher priority = better (should be scheduled sooner).
 fn requestPriority(req: *const Request, now: i64) i64 {
     const cache_factor = comptime @as(i64, @intFromFloat(cache_priority_alpha * ms_per_second));
-    return @as(i64, @intCast(req.cached_prefix_len)) * cache_factor - (now - req.enqueued_at);
+    return @as(i64, req.cached_prefix_len) * cache_factor - (now - req.enqueued_at);
 }
 
 /// Total order for the waiting queue (ascending). Pop from the end admits first.
@@ -360,9 +375,16 @@ pub const RequestManager = struct {
     model_mutex: Mutex = .init,
     completed_total: u32 = 0,
     cancelled_total: u32 = 0,
+    /// Token forwarded at position 0 of every request's KV sequence before its
+    /// prompt, as the direct generation paths do. The tokenizer does not add
+    /// it, and models like Gemma degrade without it. 0 means the model has none.
+    bos_token_id: u32 = 0,
     /// Dirty flag: set when enqueue adds a new request, cleared after sort.
     /// Avoids re-sorting an already-sorted waiting queue every 1ms step.
     queue_dirty: bool = false,
+    /// True when the last `step` ran a forward pass. Written and read only
+    /// by the scheduler thread; runSchedulerLoop sleeps after idle steps only.
+    ran_forward: bool = false,
 
     /// Optional tiered KV cache (from Plan 02).
     tiered_cache: ?*TieredKvCache = null,
@@ -528,6 +550,7 @@ pub const RequestManager = struct {
     /// 4. Call model.forward() for each running request
     pub fn step(self: *RequestManager, model: *Model, eog_ids: []const u32) !void {
         const now = milliTimestamp();
+        self.ran_forward = false;
 
         // Lock during queue manipulation (scoped to ensure unlock on all paths)
         {
@@ -726,22 +749,27 @@ pub const RequestManager = struct {
             self.model_mutex.lockUncancelable(self.io);
             defer self.model_mutex.unlock(self.io);
 
-            // Handler threads must not write Model.image_embeddings: they race
-            // this forward loop. Copy from the admitted request (single-sequence
-            // admission: at most one running) or clear leftover vision state.
-            if (self.running.items.len > 0) {
-                const vis = self.running.items[0];
-                model.setImageEmbeddings(vis.image_embeddings, vis.n_visual_tokens, vis.image_pad_token_id);
-            } else {
-                model.setImageEmbeddings(null, 0, 0);
-            }
-
             if (self.running.items.len > 1) {
                 std.mem.sort(*Request, self.running.items, {}, struct {
                     fn lessThan(_: void, a: *Request, b: *Request) bool {
                         return a.id < b.id;
                     }
                 }.lessThan);
+            }
+
+            // Handler threads must not write Model.image_embeddings: they race
+            // this forward loop. The model keeps one image and one visual
+            // token index, and setImageEmbeddings resets that index, so the
+            // prefiller's image is installed once, when its prefill starts,
+            // and stays until that prefill ends (prefillTarget never switches
+            // away from a part-done prefill). With nothing prefilling, the
+            // borrowed handler buffer is dropped so it cannot dangle.
+            const prefiller = prefillTarget(self.running.items);
+            self.ran_forward = prefiller != null;
+            if (prefiller) |p| {
+                if (p.prefill_pos == 0) model.setImageEmbeddings(p.image_embeddings, p.n_visual_tokens, p.image_pad_token_id);
+            } else {
+                model.setImageEmbeddings(null, 0, 0);
             }
 
             // Phase A: decode all requests that finished prefill (one token each)
@@ -755,6 +783,7 @@ pub const RequestManager = struct {
                 if (!useKvSlot(model, req)) continue;
                 model.setKvSeqLen(req.kv_position);
 
+                self.ran_forward = true;
                 const greedy = model.forward(req.last_token_id) catch |err| {
                     std.log.err("req={d} forward failed: {}", .{ req.id, err });
                     req.is_cancelled.store(true, .release);
@@ -786,10 +815,8 @@ pub const RequestManager = struct {
 
             // Phase B: advance ONE prefilling request by chunk_size tokens
             // Only one prefill chunk per step to minimize decode latency impact
-            for (self.running.items) |req| {
-                if (req.is_cancelled.load(.acquire)) continue;
-                if (req.is_finished.load(.acquire)) continue;
-                if (req.prefill_pos >= req.prompt_tokens) continue;
+            if (prefiller) |req| prefill: {
+                if (req.is_cancelled.load(.acquire)) break :prefill;
 
                 // NOTE: no SSM state restore here. Prefill recomputes from
                 // position 0 (cached_prefix_len only influences queue
@@ -799,8 +826,16 @@ pub const RequestManager = struct {
                 // RequestManager above.
 
                 // This request's own KV sequence, then its position in it.
-                if (!useKvSlot(model, req)) continue;
+                if (!useKvSlot(model, req)) break :prefill;
                 model.setKvSeqLen(req.kv_position);
+
+                if (req.prefill_pos == 0 and req.kv_position == 0 and self.bos_token_id > 0) {
+                    _ = model.forward(self.bos_token_id) catch |err| {
+                        std.log.err("req={d} BOS forward failed: {}", .{ req.id, err });
+                        req.is_cancelled.store(true, .release);
+                        break :prefill;
+                    };
+                }
 
                 // Process up to prefill_chunk_size tokens
                 const remaining = req.prompt_tokens - req.prefill_pos;
@@ -828,8 +863,6 @@ pub const RequestManager = struct {
                     req.last_token_id = first;
                     req.appendToken(first, eog_ids);
                 }
-
-                break; // Only one prefill chunk per step
             }
         }
     }
@@ -874,7 +907,9 @@ pub fn runSchedulerLoop(
             std.log.err("Scheduler step failed: {}", .{err});
             manager.metrics.recordSchedulerError();
         };
-        sleepNs(scheduler_poll_ns);
+        // A sleep between steps that have work is a syscall per decoded
+        // token; poll only while idle.
+        if (!manager.ran_forward) sleepNs(scheduler_poll_ns);
     }
 
     // Shutdown cleanup: wake every queued request and remove it from the
@@ -1044,6 +1079,70 @@ test "step admits one request at a time while KV is single-sequence" {
     stats = manager.getStats();
     try std.testing.expectEqual(@as(u32, 2), stats.waiting_count);
     try std.testing.expectEqual(@as(u32, 1), stats.running_count);
+}
+
+test "step forwards BOS before the prompt" {
+    // The tokenizer adds no BOS and the direct paths forward it themselves, so
+    // a scheduled request that skipped it ran Gemma without one.
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    manager.bos_token_id = 7;
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    markSamplingReady(try manager.enqueue(&prompt, 1));
+
+    var mock_model = MockModel{};
+    var model = Model.from(MockModel, &mock_model);
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(?u32, 7), mock_model.first_forwarded);
+}
+
+test "step reports whether it ran a forward, so the loop sleeps only when idle" {
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    var mock_model = MockModel{};
+    var model = Model.from(MockModel, &mock_model);
+
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expect(!manager.ran_forward);
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    markSamplingReady(try manager.enqueue(&prompt, 1));
+    try manager.step(&model, &[_]u32{}); // prefill
+    try std.testing.expect(manager.ran_forward);
+    try manager.step(&model, &[_]u32{}); // decode
+    try std.testing.expect(manager.ran_forward);
+}
+
+test "step keeps the visual token index across prefill chunks" {
+    // setImageEmbeddings resets the model's visual index. Calling it every
+    // step re-injected embeddings 0..chunk-1 into each chunk of a long image.
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+
+    const pad: u32 = 9;
+    const n_pads = prefill_chunk_size + 8;
+    var prompt: [n_pads + 2]u32 = @splat(pad);
+    prompt[0] = 1;
+    prompt[prompt.len - 1] = 2;
+    const embd: [4]f32 = @splat(0);
+    const req = try manager.enqueue(&prompt, 1);
+    req.image_embeddings = &embd;
+    req.n_visual_tokens = n_pads;
+    req.image_pad_token_id = pad;
+    markSamplingReady(req);
+
+    var mock_model = MockModel{};
+    var model = Model.from(MockModel, &mock_model);
+    try manager.step(&model, &[_]u32{});
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(u32, n_pads), mock_model.visual_token_idx);
 }
 
 test "drainForShutdown hands queued requests to their handlers" {
@@ -1662,8 +1761,18 @@ const MockModel = struct {
     n_head_kv: u32 = 12,
     kv_seq_len: usize = 0,
     logits_buf: []f32 = &.{},
+    /// First token passed to forward, for tests that check prompt order.
+    first_forwarded: ?u32 = null,
+    // Vision fields Model.from wires to setImageEmbeddings. forward advances
+    // visual_token_idx per pad token, as a real model consumes one embedding.
+    image_embeddings: ?[]const f32 = null,
+    n_visual_tokens: u32 = 0,
+    image_pad_token_id: u32 = 0,
+    visual_token_idx: u32 = 0,
 
-    pub fn forward(_: *MockModel, _: u32) !u32 {
+    pub fn forward(self: *MockModel, token: u32) !u32 {
+        if (self.first_forwarded == null) self.first_forwarded = token;
+        if (self.image_embeddings != null and token == self.image_pad_token_id) self.visual_token_idx += 1;
         return 42; // Return dummy token
     }
 

@@ -714,6 +714,10 @@ const Server = struct {
     fn publishCachedPromptIds(self: *Server, token_ids: []const u32, n_visual: u32) void {
         self.clearCachedPromptIds();
         if (!prefixCacheApplies(n_visual)) return;
+        // Scheduled requests rewrite the KV cache between direct-path requests
+        // and never update this memo, so with a scheduler running a later
+        // direct-path prefix hit would reuse KV that no longer holds the prefix.
+        if (self.request_manager != null) return;
         self.cached_prompt_ids = self.allocator.dupe(u32, token_ids) catch blk: {
             std.log.warn("req={d} prefix-cache OOM ({d} tokens); next request will re-prefill", .{ log_request_id, token_ids.len });
             break :blk &.{};
@@ -4152,7 +4156,10 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             };
             // Title is set at createConv time (opaque "Chat {id}"); never store message text.
 
-            const need_reset = !g_server.kv_valid;
+            // The scheduler prefills every request from position 0 of its own
+            // KV sequence and keeps nothing between requests, so a
+            // continuation-only prompt would reach the model without history.
+            const need_reset = !g_server.kv_valid or g_server.request_manager != null;
             const formatted = if (need_reset)
                 g_server.chat_template.formatConversation(g_server.allocator, system_prompt, conv.messages.items) catch |err| fmt_err: {
                     std.log.warn("req={d} chat template formatting failed (OOM), using raw input: {}", .{ log_request_id, err });
@@ -8368,6 +8375,7 @@ pub fn run(config: ServerConfig) !void {
     const admission_limit = scheduler.admissionLimit(server.model, effective_batch_size);
     var request_manager = try scheduler.RequestManager.init(allocator, &server.metrics, effective_batch_size, scheduler_timeout_sec, tiered_cache, io);
     defer request_manager.deinit();
+    request_manager.bos_token_id = server.bos_token_id;
     server.request_manager = &request_manager;
 
     const eog_slice = server.eog_ids[0..server.eog_len];
@@ -9673,6 +9681,13 @@ test "prefix memo: a vision request publishes nothing for the next text request"
 
     // A vision request must leave no memo behind, not the placeholder IDs.
     server.publishCachedPromptIds(&prompt, 2);
+    try std.testing.expectEqual(@as(usize, 0), server.cached_prompt_ids.len);
+
+    // With a scheduler running, scheduled requests overwrite the KV cache
+    // without touching the memo, so nothing may be published.
+    var rm: scheduler.RequestManager = undefined;
+    server.request_manager = &rm;
+    server.publishCachedPromptIds(&prompt, 0);
     try std.testing.expectEqual(@as(usize, 0), server.cached_prompt_ids.len);
 }
 
