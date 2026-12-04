@@ -45,6 +45,10 @@ pub fn globalIdx() u32 {
 /// Negative f32 max: identity element for max-reductions on GPU (no std.math on nvptx).
 pub const neg_f32_max: f32 = -3.4028235e+38;
 
+/// GEMV skips an input block whose largest |x| is below this. Same value as
+/// the CPU `activation_sparsity.sparse_threshold`.
+pub const sparse_threshold: f32 = 0.005;
+
 /// log2(e), used to convert exp(x) → exp2(x * log2e).
 const log2e: f32 = 1.4426950408889634;
 

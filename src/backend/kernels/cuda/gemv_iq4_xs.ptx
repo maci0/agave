@@ -7,7 +7,7 @@
 .address_size 64
 
 	// .globl	gemv_iq4_xs_kernel
-.global .align 1 .b8 __anon_605[16] = {129, 152, 173, 191, 207, 221, 234, 246, 1, 13, 25, 38, 53, 69, 89, 113};
+.global .align 1 .b8 __anon_606[16] = {129, 152, 173, 191, 207, 221, 234, 246, 1, 13, 25, 38, 53, 69, 89, 113};
 
 .visible .func gemv_iq4_xs_kernel(
 	.param .b64 gemv_iq4_xs_kernel_param_0,
@@ -223,7 +223,7 @@ $L__BB0_14:
 	ld.b32 	%r52, [%rd65+-4];
 	and.b16 	%rs20, %rs2, 15;
 	cvt.u64.u16 	%rd39, %rs20;
-	mov.b64 	%rd40, __anon_605;
+	mov.b64 	%rd40, __anon_606;
 	add.s64 	%rd41, %rd40, %rd39;
 	ld.global.nc.s8 	%rs21, [%rd41];
 	cvt.rn.f32.s16 	%r53, %rs21;
