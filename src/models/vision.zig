@@ -333,19 +333,20 @@ pub const VisionEncoder = struct {
             }
         }
 
-        var temporal_patch_size: u32 = fmt.getArchU32(arch, "temporal_patch_size") orelse 1;
-        var patch_in_dim: usize = @as(usize, patch_size) * patch_size * n_channels;
+        const emb_t = fmt.getTensor("v.patch_embd.weight") orelse return error.MissingTensor;
+        const patch_spatial: usize = @as(usize, patch_size) * patch_size * n_channels;
+        var temporal_patch_size: u32 = @max(fmt.getArchU32(arch, "temporal_patch_size") orelse 1, 1);
         var patch_channels_last = false;
-        if (fmt.getTensor("v.patch_embd.weight")) |emb_t| {
+        {
             const n_out = emb_t.dims[0];
             const n_elem = emb_t.numElements();
             if (n_out > 0 and n_elem >= n_out) {
-                patch_in_dim = n_elem / n_out;
-                if (patch_in_dim % (@as(usize, patch_size) * patch_size * n_channels) == 0) {
+                const patch_in_dim = n_elem / n_out;
+                if (patch_in_dim % patch_spatial == 0) {
                     // numElements() comes from the file header, so the ratio can
                     // exceed u32 on a crafted file: keep the metadata value
                     // instead of truncating it into a wrong temporal patch size.
-                    if (std.math.cast(u32, patch_in_dim / (@as(usize, patch_size) * patch_size * n_channels))) |t_from_w| {
+                    if (std.math.cast(u32, patch_in_dim / patch_spatial)) |t_from_w| {
                         if (t_from_w > temporal_patch_size) temporal_patch_size = t_from_w;
                     }
                 }
@@ -355,6 +356,14 @@ pub const VisionEncoder = struct {
             if (variant == .qwen_vl and emb_t.n_dims >= 2 and emb_t.dims[1] != n_channels) {
                 patch_channels_last = true;
             }
+        }
+        // patchEmbed unfolds patch_spatial * T values per patch and multiplies
+        // them by embd_dim weight rows, in both kernels when Qwen2-VL ships two.
+        const patch_elems = std.math.mul(usize, patch_spatial, temporal_patch_size) catch return error.InvalidMetadata;
+        const emb_elems = std.math.mul(usize, embd_dim, patch_elems) catch return error.InvalidMetadata;
+        if (emb_t.numElements() != emb_elems) return error.InvalidMetadata;
+        if (fmt.getTensor("v.patch_embd.weight.1")) |emb_t2| {
+            if (emb_t2.numElements() != emb_elems) return error.InvalidMetadata;
         }
 
         const np: usize = n_patches;
@@ -423,12 +432,13 @@ pub const VisionEncoder = struct {
         }
 
         // ── Working buffer allocation ────────────────────────────
-        self.patch_buf = try allocator.alloc(f32, np * ed);
+        // patch_buf first holds the channel-first image (np * patch_spatial
+        // values), norm_buf the unfolded patches (np * patch_elems).
+        self.patch_buf = try allocator.alloc(f32, np * @max(ed, patch_spatial));
         errdefer allocator.free(self.patch_buf);
         self.hidden = try allocator.alloc(f32, np * ed);
         errdefer allocator.free(self.hidden);
-        const patch_elems_alloc: usize = patch_in_dim;
-        self.norm_buf = try allocator.alloc(f32, np * @max(ed, patch_elems_alloc));
+        self.norm_buf = try allocator.alloc(f32, np * @max(ed, patch_elems));
         errdefer allocator.free(self.norm_buf);
         self.q_buf = try allocator.alloc(f32, np * ed);
         errdefer allocator.free(self.q_buf);
@@ -2376,6 +2386,37 @@ test "vision init rejects a fused QKV wider than the FFN buffer" {
     const tv = try newTestQwenVit();
     defer std.testing.allocator.destroy(tv);
     tv.setMeta("clip.vision.feed_forward_length", 3 * TestQwenVit.embd - 1);
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision encode runs a synthetic Qwen ViT" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    var enc = try tv.encoder();
+    defer enc.deinit();
+
+    // patch_spatial (12) exceeds embd (8): the channel-first image is larger
+    // than np * embd_dim.
+    var pixels: [TestQwenVit.image * TestQwenVit.image * n_channels]u8 = undefined;
+    for (&pixels, 0..) |*p, i| p.* = @intCast(i * 37 % 256);
+
+    const out = try enc.encode(&pixels);
+    const n_tokens = TestQwenVit.grid * TestQwenVit.grid / (qwen_spatial_merge * qwen_spatial_merge);
+    try std.testing.expectEqual(n_tokens * TestQwenVit.proj, out.len);
+    var any_nonzero = false;
+    for (out) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        if (v != 0) any_nonzero = true;
+    }
+    try std.testing.expect(any_nonzero);
+}
+
+test "vision init rejects a temporal patch size the patch weight does not hold" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // Metadata T=2 over a Conv2d weight: patchEmbed would unfold 2x the
+    // values the weight rows (and norm_buf) hold.
+    tv.setMeta("clip.vision.temporal_patch_size", 2);
     try expectInitError(error.InvalidMetadata, tv);
 }
 
