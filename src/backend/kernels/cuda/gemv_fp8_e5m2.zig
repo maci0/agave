@@ -21,7 +21,6 @@ export fn gemv_fp8_e5m2_kernel(
     const row_offset = row * k;
 
     var sum: f32 = 0.0;
-    const sparse_threshold: f32 = 0.005;
     const chunk_size: u32 = 32;
     var j = tid;
     while (j < k) : (j += bdim) {
@@ -33,7 +32,7 @@ export fn gemv_fp8_e5m2_kernel(
             const a = @abs(x[i]);
             if (a > bmax) bmax = a;
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         const wval = cu.fp8e5m2ToF32(w[row_offset + j]);
         sum += wval * x[j];

@@ -42,6 +42,7 @@ pub fn sdpaHead(q: [*]const f32, keys: [*]const f32, values: [*]const f32, outpu
     const kvh = h / hpg;
     const q_base = h * hd;
     if (sl > max_sdpa_seq_len) @panic("CPU SDPA: sequence length exceeds max_sdpa_seq_len");
+    if (hd > max_head_dim) @panic("CPU SDPA: head dimension exceeds max_head_dim");
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
     // Cache Q for this head
@@ -125,6 +126,7 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
     const kvh = h / hpg;
     const q_base = h * hd;
     if (sl > max_sdpa_seq_len) @panic("CPU SDPA: sequence length exceeds max_sdpa_seq_len");
+    if (hd > max_head_dim) @panic("CPU SDPA: head dimension exceeds max_head_dim");
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
     // Cache Q for this head
@@ -532,6 +534,7 @@ pub fn sdpaPagedHead(q: [*]const f32, kv_view: PagedKvView, output: [*]f32, h: u
     const kvh = h / hpg;
     const q_base = h * hd;
     if (sl > max_sdpa_seq_len) @panic("CPU SDPA: sequence length exceeds max_sdpa_seq_len");
+    if (hd > max_head_dim) @panic("CPU SDPA: head dimension exceeds max_head_dim");
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
     var q_cached: [max_head_dim]f32 = undefined;
