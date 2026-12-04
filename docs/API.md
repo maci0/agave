@@ -710,9 +710,26 @@ Content-Type: application/octet-stream
 → 200 OK  {"imported":512}
 ```
 
+**Under `--serve`'s scheduler** each request owns a KV sequence (one on most
+architectures, several on Gemma 4) and prefills from position 0, so there is
+no single live cache. Export and import each claim a sequence no running
+request owns, and admission pauses until they release it:
+
+- Export reads the most recently released sequence: the one a finished
+  request, a grammar or JSON-mode generation, or an import left behind. While
+  a running request holds that sequence, export waits for it to finish.
+- Import restores into a free sequence (waiting while every sequence is busy)
+  and leaves it as the most recently released one, so a following export
+  returns the imported prefix until a request reuses that sequence.
+- No request generates from imported KV: scheduled requests and grammar or
+  JSON-mode generations all re-prefill their prompt from position 0, so the
+  `kv_valid` an import sets has no effect while the scheduler runs. Import is
+  a staging area for a later export, not a warm start.
+
 Missing `n_tokens` returns `400` (`code: missing_required_parameter`). Present
 but non-positive or non-numeric `n_tokens` returns `400` (`code: invalid_value`).
-Exporting more tokens than the cache currently holds (`n_tokens` > current
+Exporting more tokens than the cache (under the scheduler, the sequence export
+reads) currently holds (`n_tokens` > current
 `kv_seq_len`) also returns `400` (`code: invalid_value`).
 
 `/v1/kv_cache` and `/v1/kv_cache/info` require authentication if `--api-key` or
@@ -916,7 +933,7 @@ All responses include these headers:
 | `Permissions-Policy` | Disables geolocation, microphone, camera, accelerometer, gyroscope |
 | `Content-Security-Policy` | Restrictive CSP: `default-src 'none'`, inline scripts and styles, plus scripts from `cdn.jsdelivr.net` for the web UI's markdown and highlighting libraries |
 | `Cache-Control` | `no-store` on API, SSE, and error responses. `GET /` (chat UI) uses `private, no-cache` plus `ETag` / `Vary: Accept-Encoding`. |
-| `Connection` | `close` (non-streaming) or `keep-alive` (SSE streaming) |
+| `Connection` | `close` on every response, SSE included. Each connection serves one request; open a new one per request. |
 
 Rate-limited responses (429) and connection-capacity responses (503 with
 `code` `server_overloaded`) include `Retry-After` with seconds until the next

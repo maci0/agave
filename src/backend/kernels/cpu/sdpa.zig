@@ -106,21 +106,21 @@ pub fn sdpaQuantHeads(q: [*]const f32, keys: [*]const u8, values: [*]const u8, o
 pub fn sdpaQuantHead(q: [*]const f32, keys: [*]const u8, values: [*]const u8, output: [*]f32, h: usize, nh: usize, nkv: usize, hd: usize, sl: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
     var head_max: f32 = undefined;
     var head_sum: f32 = undefined;
-    sdpaQuantHeadWithStats(q, keys, values, output, h, nh, nkv, hd, sl, scale, kv_type_k, kv_type_v, @ptrCast(&head_max), @ptrCast(&head_sum));
+    sdpaQuantHeadWithStats(q, keys, values, output, h, nh, nkv, hd, sl, scale, kv_type_k, kv_type_v, &head_max, &head_sum);
 }
 
 /// Process all heads sequentially with quantized KV, returning per-head softmax stats.
 /// Same as sdpaQuantHeads but additionally outputs max and sum for online softmax merge.
 pub fn sdpaQuantHeadsWithStats(q: [*]const f32, keys: [*]const u8, values: [*]const u8, output: [*]f32, nh: usize, nkv: usize, hd: usize, sl: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType, head_max: [*]f32, head_sum: [*]f32) void {
     for (0..nh) |h| {
-        sdpaQuantHeadWithStats(q, keys, values, output, h, nh, nkv, hd, sl, scale, kv_type_k, kv_type_v, head_max, head_sum);
+        sdpaQuantHeadWithStats(q, keys, values, output, h, nh, nkv, hd, sl, scale, kv_type_k, kv_type_v, &head_max[h], &head_sum[h]);
     }
 }
 
 /// Process a single query head with quantized KV cache, returning softmax stats.
 /// Same as sdpaQuantHead but additionally outputs max and sum for online softmax merge.
-/// head_max[h] receives the pre-softmax max score, head_sum[h] receives sum(exp(scores - max)).
-pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]const u8, output: [*]f32, h: usize, nh: usize, nkv: usize, hd: usize, sl: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType, head_max: [*]f32, head_sum: [*]f32) void {
+/// head_max receives this head's pre-softmax max score, head_sum its sum(exp(scores - max)).
+pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]const u8, output: [*]f32, h: usize, nh: usize, nkv: usize, hd: usize, sl: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType, head_max: *f32, head_sum: *f32) void {
     const kvd = nkv * hd;
     const hpg = nh / nkv;
     const kvh = h / hpg;
@@ -144,8 +144,8 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
     const stats = softmaxWithStats(scores);
 
     // Export stats for online softmax merge
-    head_max[h] = stats.max_val;
-    head_sum[h] = stats.sum_val;
+    head_max.* = stats.max_val;
+    head_sum.* = stats.sum_val;
 
     // Normalize
     if (stats.sum_val > 0) {
@@ -657,7 +657,7 @@ test "fuzz: all sdpa functions" {
             for (head_max) |m| std.debug.assert(std.math.isFinite(m));
             for (head_sum) |s| std.debug.assert(std.math.isFinite(s));
 
-            sdpaQuantHeadWithStats(&q, &qk_buf, &qv_buf, &output, 0, nh, nkv, hd, sl, scale, .f16, .f16, &head_max, &head_sum);
+            sdpaQuantHeadWithStats(&q, &qk_buf, &qv_buf, &output, 0, nh, nkv, hd, sl, scale, .f16, .f16, &head_max[0], &head_sum[0]);
             for (output) |o| std.debug.assert(std.math.isFinite(o));
 
             // 8. dotProductF32

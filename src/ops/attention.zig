@@ -229,8 +229,8 @@ pub fn scaledDotProductAttention(
 // ── Tiered split-attention ────────────────────────────────────────
 
 /// Info struct for tiered KV cache split-attention dispatch.
-/// Passed to `scaledDotProductAttentionTiered()` to enable concurrent
-/// GPU + CPU SDPA when KV blocks span VRAM and RAM tiers.
+/// Passed to `scaledDotProductAttentionTiered()` to enable split
+/// CPU-then-GPU SDPA when KV blocks span VRAM and RAM tiers.
 pub const TieredSdpaInfo = struct {
     /// Block tier partition for this layer (from partitionBlocks). Borrowed:
     /// an 8 KiB value copied by value here would cost more than the CPU SDPA

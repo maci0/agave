@@ -439,7 +439,8 @@ fn formatNullPrefetchPlan(_: *anyopaque) *Format.PrefetchPlan {
     return &empty_prefetch_plan;
 }
 
-var empty_prefetch_plan: Format.PrefetchPlan = .{ .ranges = &.{} };
+/// Shared empty plan returned when a loader has no plan to offer.
+pub var empty_prefetch_plan: Format.PrefetchPlan = .{ .ranges = &.{} };
 
 /// Page-align a byte range for madvise, or null when it is empty or overflows.
 fn pageAlignedRange(data: [*]const u8, len: usize) ?Format.PrefetchRange {

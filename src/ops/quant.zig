@@ -151,9 +151,11 @@ pub inline fn mxfp4Lookup(nibble: u8) f32 {
 }
 
 /// E8M0 scale: pure power-of-2 with bias 127 (OCP Microscaling spec).
-/// Returns 2^(e - 127) for e > 0; for e = 0, returns 0.0 (zero per spec).
+/// Returns 2^(e - 127) for 0 < e < 0xFF, 0.0 for e = 0, and NaN for 0xFF
+/// (the spec's NaN encoding).
 pub inline fn e8m0ToF32(e: u8) f32 {
     if (e == 0) return 0.0;
+    if (e == 0xFF) return std.math.nan(f32);
     return @bitCast(@as(u32, @intCast(e)) << f32_mant_bits);
 }
 
@@ -478,6 +480,12 @@ test "bf16ToF32 non-power-of-2 values" {
     const smallest = bf16ToF32(0x0080);
     try std.testing.expect(smallest > 0.0);
     try std.testing.expect(smallest < 1e-37);
+}
+
+test "e8m0ToF32 decodes 0xFF as NaN" {
+    try std.testing.expect(std.math.isNan(e8m0ToF32(0xFF)));
+    try std.testing.expectEqual(@as(f32, 1.0), e8m0ToF32(127));
+    try std.testing.expectEqual(@as(f32, 0x1p127), e8m0ToF32(0xFE));
 }
 
 test "mxfp4Lookup" {
@@ -818,10 +826,14 @@ test "fuzz: all quant functions" {
             const mxfp4_result = mxfp4Lookup(nibble);
             try std.testing.expect(std.math.isFinite(mxfp4_result));
 
-            // e8m0ToF32: any u8 input is valid, result is finite (pure power-of-2 or 0).
+            // e8m0ToF32: a power of two or 0, except 0xFF, which is NaN.
             const e8m0_result = e8m0ToF32(buf[0]);
-            try std.testing.expect(std.math.isFinite(e8m0_result));
-            try std.testing.expect(e8m0_result >= 0.0);
+            if (buf[0] == 0xFF) {
+                try std.testing.expect(std.math.isNan(e8m0_result));
+            } else {
+                try std.testing.expect(std.math.isFinite(e8m0_result));
+                try std.testing.expect(e8m0_result >= 0.0);
+            }
 
             // fp8e4m3ToF32: any u8 input is valid.
             const fp8e4m3_result = fp8e4m3ToF32(buf[1]);

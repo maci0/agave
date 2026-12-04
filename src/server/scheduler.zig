@@ -144,12 +144,12 @@ pub const Request = struct {
     /// True when `is_cancelled` was set by the scheduler timeout path.
     /// Lets HTTP handlers avoid counting timeouts as `requests_failed`
     /// (which would poison `/ready` error-rate degradation).
-    is_timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    is_timed_out: std.atomic.Value(bool) = .init(false),
     visible_len: std.atomic.Value(u32),
     /// Set by the scheduler when the request is removed from its queues.
     /// The HTTP handler must wait on this before freeing the Request to
     /// prevent use-after-free when the scheduler is still iterating.
-    scheduler_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    scheduler_done: std.atomic.Value(bool) = .init(false),
     enqueued_at: i64,
     prompt_tokens: u32,
     cached_prefix_len: u32 = 0,
@@ -197,7 +197,7 @@ pub const Request = struct {
     /// False until the handler finishes writing sampling fields. Scheduler
     /// must not admit the request while this is false (avoids racing
     /// temperature/top_p/prng with sampleNextToken).
-    sampling_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    sampling_ready: std.atomic.Value(bool) = .init(true),
     /// Logit interceptors for this request. Built by `rebuildSampler`.
     sampler: sampler_stack.Stack = .{},
     /// Borrowed vision embeddings for this request (null = text-only).
@@ -356,9 +356,18 @@ pub const RequestManager = struct {
     radix_tree: RadixTree,
     metrics: *Metrics,
     max_batch_size: usize,
-    /// One bit per KV sequence currently owned by a running request.
-    /// Guarded by `mutex` with the rest of the queue state.
+    /// One bit per KV sequence currently owned by a running request or a
+    /// direct-path generator (claimDirectSlot). Guarded by `mutex` with the
+    /// rest of the queue state.
     kv_slots_in_use: u64 = 0,
+    /// Sequence most recently handed back by a finished request or a direct
+    /// claim, so it still holds that owner's KV. Null until the first release.
+    /// Guarded by `mutex`. /v1/kv_cache export reads this one (SlotPick).
+    last_released_slot: ?u32 = null,
+    /// Direct-path generators waiting in claimDirectSlot. Admission pauses
+    /// while it is nonzero, so a freed sequence goes to the waiter instead
+    /// of the next queued request (on a single-sequence model it never would).
+    direct_waiting: std.atomic.Value(u32) = .init(0),
     timeout_sec: u32,
     allocator: Allocator,
     mutex: Mutex,
@@ -496,9 +505,9 @@ pub const RequestManager = struct {
             .id = id,
             .tokens = .empty,
             .last_token_id = 0,
-            .is_finished = std.atomic.Value(bool).init(false),
-            .is_cancelled = std.atomic.Value(bool).init(false),
-            .visible_len = std.atomic.Value(u32).init(0),
+            .is_finished = .init(false),
+            .is_cancelled = .init(false),
+            .visible_len = .init(0),
             .enqueued_at = now,
             .prompt_tokens = @intCast(prompt_tokens_slice.len),
             .cached_prefix_len = @intCast(prefix_match.matched),
@@ -509,7 +518,7 @@ pub const RequestManager = struct {
             // the scheduler may admit this request, so the request id must not
             // seed the stream: it follows connection-accept order.
             .prng = std.Random.DefaultPrng.init(0),
-            .sampling_ready = std.atomic.Value(bool).init(false),
+            .sampling_ready = .init(false),
         };
 
         try req.tokens.ensureTotalCapacity(self.allocator, initial_token_capacity);
@@ -526,6 +535,58 @@ pub const RequestManager = struct {
     fn releaseKvSlot(self: *RequestManager, req: *Request) void {
         if (req.kv_slot >= kv_slot_bits) return;
         self.kv_slots_in_use &= ~(@as(u64, 1) << @intCast(req.kv_slot));
+        self.last_released_slot = req.kv_slot;
+    }
+
+    /// Which sequence a direct claim takes.
+    pub const SlotPick = enum {
+        /// Any free sequence (the lowest). For callers that overwrite it.
+        lowest_free,
+        /// The most recently released sequence, waiting while it is in use,
+        /// for callers that read the KV its last owner left. Before any
+        /// release every sequence is fresh, so this takes the lowest free.
+        last_released,
+    };
+
+    /// Claim a KV sequence for a direct-path generator (server.zig's
+    /// grammar and json_mode paths, System One, /v1/kv_cache) so it never
+    /// touches a sequence a running request owns. Waits, polling, while no
+    /// sequence `pick` accepts is free: on a single-sequence model that
+    /// lasts until the running request finishes. Call without holding
+    /// `model_mutex`, which the scheduler needs to finish that request.
+    /// Pair with releaseDirectSlot.
+    pub fn claimDirectSlot(self: *RequestManager, slot_count: u32, pick: SlotPick) u32 {
+        _ = self.direct_waiting.fetchAdd(1, .acq_rel);
+        defer _ = self.direct_waiting.fetchSub(1, .acq_rel);
+        while (true) {
+            if (self.tryClaimSlot(slot_count, pick)) |slot| return slot;
+            sleepNs(scheduler_poll_ns);
+        }
+    }
+
+    /// One claim attempt: the sequence `pick` names, marked in use, or null
+    /// when it is taken.
+    fn tryClaimSlot(self: *RequestManager, slot_count: u32, pick: SlotPick) ?u32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const slot = switch (pick) {
+            .lowest_free => firstFreeSlot(self.kv_slots_in_use, @max(1, slot_count)),
+            .last_released => if (self.last_released_slot) |last|
+                (if (self.kv_slots_in_use & (@as(u64, 1) << @intCast(last)) == 0) last else null)
+            else
+                firstFreeSlot(self.kv_slots_in_use, @max(1, slot_count)),
+        } orelse return null;
+        self.kv_slots_in_use |= @as(u64, 1) << @intCast(slot);
+        return slot;
+    }
+
+    /// Return a sequence taken by claimDirectSlot.
+    pub fn releaseDirectSlot(self: *RequestManager, slot: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        std.debug.assert(self.kv_slots_in_use & (@as(u64, 1) << @intCast(slot)) != 0);
+        self.kv_slots_in_use &= ~(@as(u64, 1) << @intCast(slot));
+        self.last_released_slot = slot;
     }
 
     /// Point the model at this request's KV sequence before running it.
@@ -619,7 +680,8 @@ pub const RequestManager = struct {
             // 4. Fill batch from waiting queue (ascending sort, pop takes highest priority).
             // Reverse-iterate and skip non-ready entries so a single unready request
             // at the head does not block admission of lower-priority ready requests.
-            {
+            // Paused while a direct-path generator waits for a sequence.
+            if (self.direct_waiting.load(.acquire) == 0) {
                 const slot_count: usize = @max(1, model.kvSlotCount());
                 const batch_limit = admissionLimit(model, self.max_batch_size);
                 var idx: usize = self.waiting.items.len;
@@ -971,9 +1033,9 @@ fn testRequest(tokens: std.ArrayList(u32), allocator: Allocator) Request {
         .id = 1,
         .tokens = tokens,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = 0,
         .prompt_tokens = 0,
         .allocator = allocator,
@@ -1076,6 +1138,69 @@ test "step admits one request at a time while KV is single-sequence" {
     stats = manager.getStats();
     try std.testing.expectEqual(@as(u32, 2), stats.waiting_count);
     try std.testing.expectEqual(@as(u32, 1), stats.running_count);
+}
+
+test "a direct-path slot claim keeps scheduled requests out of that sequence" {
+    // Direct-path generators used to prefill into whichever sequence the
+    // scheduler selected last, overwriting a running request's KV.
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    var mock_model = MockModel{};
+    var model = Model.from(MockModel, &mock_model);
+
+    const slot = manager.claimDirectSlot(1, .lowest_free);
+    try std.testing.expectEqual(@as(u32, 0), slot);
+    const prompt = [_]u32{ 1, 2, 3 };
+    markSamplingReady(try manager.enqueue(&prompt, 1));
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(usize, 0), manager.running.items.len);
+
+    manager.releaseDirectSlot(slot);
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(usize, 1), manager.running.items.len);
+    // The running request now holds the only sequence.
+    try std.testing.expectEqual(@as(?u32, null), manager.tryClaimSlot(1, .lowest_free));
+}
+
+test "a last_released claim takes the sequence its last owner left, or waits for it" {
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    const slots = 4;
+
+    // Before any release every sequence is fresh: take the lowest free.
+    try std.testing.expectEqual(@as(?u32, 0), manager.tryClaimSlot(slots, .last_released));
+    try std.testing.expectEqual(@as(?u32, 1), manager.tryClaimSlot(slots, .lowest_free));
+    manager.releaseDirectSlot(1);
+    try std.testing.expectEqual(@as(?u32, 1), manager.last_released_slot);
+    try std.testing.expectEqual(@as(?u32, 1), manager.tryClaimSlot(slots, .last_released));
+    // Sequences 2 and 3 are free, but neither holds the state asked for.
+    try std.testing.expectEqual(@as(?u32, null), manager.tryClaimSlot(slots, .last_released));
+    manager.releaseDirectSlot(1);
+    manager.releaseDirectSlot(0);
+    try std.testing.expectEqual(@as(?u32, 0), manager.tryClaimSlot(slots, .last_released));
+    manager.releaseDirectSlot(0);
+}
+
+test "admission pauses while a direct-path generator waits for a sequence" {
+    const allocator = std.testing.allocator;
+    var metrics = Metrics{};
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    defer manager.deinit();
+    var mock_model = MockModel{};
+    var model = Model.from(MockModel, &mock_model);
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    markSamplingReady(try manager.enqueue(&prompt, 1));
+    manager.direct_waiting.store(1, .release);
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(usize, 0), manager.running.items.len);
+    manager.direct_waiting.store(0, .release);
+    try manager.step(&model, &[_]u32{});
+    try std.testing.expectEqual(@as(usize, 1), manager.running.items.len);
 }
 
 test "step forwards BOS before the prompt" {
@@ -1424,9 +1549,9 @@ test "elapsedSeconds clamps negative to zero" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = 5000,
         .prompt_tokens = 0,
         .allocator = undefined,
@@ -1442,9 +1567,9 @@ test "requestPriority prefers longer cached prefix" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 100,
         .prompt_tokens = 100,
         .cached_prefix_len = 50,
@@ -1454,9 +1579,9 @@ test "requestPriority prefers longer cached prefix" {
         .id = 2,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 100,
         .prompt_tokens = 100,
         .cached_prefix_len = 0,
@@ -1471,9 +1596,9 @@ test "waitingOrderLessThan breaks equal-priority ties by id FIFO" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 100,
         .prompt_tokens = 10,
         .cached_prefix_len = 0,
@@ -1483,9 +1608,9 @@ test "waitingOrderLessThan breaks equal-priority ties by id FIFO" {
         .id = 2,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 100,
         .prompt_tokens = 10,
         .cached_prefix_len = 0,
@@ -1503,9 +1628,9 @@ test "waitingOrderLessThan prefers higher cache priority over id" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now,
         .prompt_tokens = 10,
         .cached_prefix_len = 0,
@@ -1515,9 +1640,9 @@ test "waitingOrderLessThan prefers higher cache priority over id" {
         .id = 99,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now,
         .prompt_tokens = 10,
         .cached_prefix_len = 50,
@@ -1561,9 +1686,9 @@ test "elapsedSeconds large elapsed" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = 1000,
         .prompt_tokens = 0,
         .allocator = undefined,
@@ -1582,9 +1707,9 @@ test "requestPriority older request has lower priority" {
         .id = 1,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 5000, // 5 seconds ago
         .prompt_tokens = 100,
         .cached_prefix_len = 0,
@@ -1594,9 +1719,9 @@ test "requestPriority older request has lower priority" {
         .id = 2,
         .tokens = .empty,
         .last_token_id = 0,
-        .is_finished = std.atomic.Value(bool).init(false),
-        .is_cancelled = std.atomic.Value(bool).init(false),
-        .visible_len = std.atomic.Value(u32).init(0),
+        .is_finished = .init(false),
+        .is_cancelled = .init(false),
+        .visible_len = .init(0),
         .enqueued_at = now - 100, // 100ms ago
         .prompt_tokens = 100,
         .cached_prefix_len = 0,
@@ -1801,9 +1926,9 @@ test "fuzz: all scheduler functions" {
                 .id = smith.valueWithHash(u64, 2),
                 .tokens = .empty,
                 .last_token_id = 0,
-                .is_finished = std.atomic.Value(bool).init(false),
-                .is_cancelled = std.atomic.Value(bool).init(false),
-                .visible_len = std.atomic.Value(u32).init(0),
+                .is_finished = .init(false),
+                .is_cancelled = .init(false),
+                .visible_len = .init(0),
                 .enqueued_at = enqueued_at,
                 .prompt_tokens = 0,
                 .allocator = undefined,

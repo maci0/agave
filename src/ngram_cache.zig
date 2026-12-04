@@ -2,7 +2,7 @@
 //! Mirrors src/expert_cache.zig but for the PLE ngram table.
 //! 20M ngrams × 2560 hidden ≈ 51B, 128 shards (~400MB each). Demand-paged
 //! the same way as ExpertCache, with madvise(WILLNEED) prefetch. Keep this
-//! module standalone so it doesn't pollute ExpertCache's MoE semantics — the
+//! module standalone so it doesn't pollute ExpertCache's MoE semantics: the
 //! ngram working set is tiny (a few shards per sequence) vs MoE's per-layer
 //! routing.
 //!
@@ -15,6 +15,7 @@ const backend_mod = @import("backend/backend.zig");
 
 /// LRU cache for PLE ngram shards (mirrors ExpertCache but 1-D by shard).
 pub const NgramCache = struct {
+    /// Upper bound on cache slots; `init` clamps the requested count to it.
     pub const max_cache_shards: usize = 128;
 
     n_shards: u32,
@@ -32,6 +33,7 @@ pub const NgramCache = struct {
         occupied: bool = false,
     };
 
+    /// Allocates the slot table (at most `max_cache_shards`) and a shard lookup of `n_shards`. Caller owns; free with `deinit`. Errors with ZeroCacheSlots or OutOfMemory.
     pub fn init(allocator: Allocator, n_shards: u32, n_cache_slots: u32) !NgramCache {
         const n_slots = @min(n_cache_slots, @as(u32, @intCast(max_cache_shards)));
         if (n_slots == 0) return error.ZeroCacheSlots;
@@ -43,6 +45,7 @@ pub const NgramCache = struct {
         return .{ .n_shards = n_shards, .n_slots = n_slots, .slots = slots, .lookup = lookup };
     }
 
+    /// Frees the slot and lookup tables.
     pub fn deinit(self: *NgramCache, allocator: Allocator) void {
         allocator.free(self.slots);
         allocator.free(self.lookup);
@@ -74,6 +77,7 @@ pub const NgramCache = struct {
         }
     }
 
+    /// Marks `shard_id` resident and returns its slot, evicting the least recently used shard when full. Returns maxInt(u32) for an out-of-range shard.
     pub fn admit(self: *NgramCache, shard_id: u32) u32 {
         if (shard_id >= self.n_shards) return std.math.maxInt(u32);
         if (self.lookup[shard_id]) |slot_idx| {
@@ -126,6 +130,7 @@ pub const NgramCache = struct {
         backend_mod.hostPrefault(base_ptr + offset, shard_bytes);
     }
 
+    /// Logs slot count, hits, misses and hit rate.
     pub fn reportStats(self: *const NgramCache) void {
         const total = self.hits + self.misses;
         const hit_rate: f32 = if (total > 0) @as(f32, @floatFromInt(self.hits)) / @as(f32, @floatFromInt(total)) else 0;

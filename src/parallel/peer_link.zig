@@ -18,6 +18,7 @@ const TransportMod = @import("transport.zig");
 /// accepts the connection and then stalls must not hang the run forever.
 const peer_handshake_timeout_ms: i32 = 5000;
 
+/// IPv4 address and TCP port of a peer rank.
 pub const PeerAddr = struct { host: [4]u8, port: u16 };
 
 /// Parse a dotted-quad IPv4 literal into `out`. Rejects empty input, leading

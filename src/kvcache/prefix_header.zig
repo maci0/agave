@@ -26,9 +26,6 @@ pub const version: u32 = 1;
 /// Leading bytes of every exported prefix. Length is part of the layout.
 pub const magic = [8]u8{ 'A', 'G', 'V', 'K', 'V', 'P', 'F', 'X' };
 
-const fnv1a_offset_basis: u64 = 0xcbf29ce484222325;
-const fnv1a_prime: u64 = 0x100000001b3;
-
 /// Fixed-layout prefix header. `extern` so the field order and padding are
 /// the ABI, not whatever the compiler picks: these bytes cross a process
 /// boundary.
@@ -72,15 +69,12 @@ pub const Header = extern struct {
 /// FNV-1a over the per-layer KV dimensions, so a geometry change shows up
 /// even when the total size does not.
 pub fn shapeHash(kvds: []const usize) u64 {
-    var hash: u64 = fnv1a_offset_basis;
+    var h = std.hash.Fnv1a_64.init();
     for (kvds) |kvd| {
         const bytes: [8]u8 = @bitCast(@as(u64, kvd));
-        for (bytes) |b| {
-            hash ^= @as(u64, b);
-            hash *%= fnv1a_prime;
-        }
+        h.update(&bytes);
     }
-    return hash;
+    return h.final();
 }
 
 /// Write `h` at the front of `dst`. Returns false when `dst` is too short,
@@ -191,4 +185,6 @@ test "shapeHash separates orderings and lengths" {
     try std.testing.expect(shapeHash(&.{ 1, 2 }) != shapeHash(&.{ 2, 1 }));
     try std.testing.expect(shapeHash(&.{ 1, 2 }) != shapeHash(&.{ 1, 2, 0 }));
     try std.testing.expectEqual(shapeHash(&.{ 4, 4 }), shapeHash(&.{ 4, 4 }));
+    // Persisted in prefix headers: the value must not change.
+    try std.testing.expectEqual(@as(u64, 11533168917208295407), shapeHash(&.{ 256, 256, 512 }));
 }

@@ -193,11 +193,9 @@ fn compareGemv(gpu: Backend, cpu: Backend, allocator: std.mem.Allocator) !void {
 /// the same KV buffers, comparing the GPU output against CPU at every step.
 ///
 /// The shared `sdpa_harness.runDualDeltaTest` pre-fills the KV cache on the host
-/// and makes a single call. That is invalid for the CUDA and ROCm backends,
-/// whose `getOrAllocKvBuf` allocates device memory without ever uploading host
-/// contents: everything before the appended position reads as uninitialised
-/// device memory. Appending incrementally is both the fair comparison and the
-/// one that matches how the model actually calls this.
+/// and makes a single call. CUDA and ROCm `getOrAllocKvBuf` upload the host
+/// bytes when they first allocate a KV buffer, so that test is valid too; this
+/// one appends incrementally because that is how the model calls SDPA.
 fn compareSdpaIncremental(gpu: Backend, cpu: Backend, allocator: std.mem.Allocator) !void {
     const kvd = sdpa_nkv * sdpa_hd;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(sdpa_hd)));

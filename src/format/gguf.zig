@@ -253,10 +253,17 @@ pub const TensorInfo = struct {
     /// Non-null for tensors from a secondary shard: absolute pointer into that shard's mmap.
     abs_ptr: ?[*]const u8 = null,
 
-    /// Returns the total number of elements (product of all dimensions).
+    /// Returns the total number of elements (product of all dimensions), or 0
+    /// when the product overflows. `parseHeader` rejects such tensors, so a
+    /// loaded file never hits the 0.
     pub fn numElements(self: *const TensorInfo) usize {
+        return self.checkedNumElements() orelse 0;
+    }
+
+    /// Product of all dimensions, or null when it overflows usize.
+    fn checkedNumElements(self: *const TensorInfo) ?usize {
         var n: usize = 1;
-        for (0..self.n_dims) |i| n = std.math.mul(usize, n, std.math.cast(usize, self.dims[i]) orelse return 0) catch return 0;
+        for (self.dims[0..self.n_dims]) |d| n = std.math.mul(usize, n, std.math.cast(usize, d) orelse return null) catch return null;
         return n;
     }
 
@@ -296,7 +303,12 @@ pub const GGUFFile = struct {
     /// Lazily-built per-layer weight prefetch ranges, owned by this file and
     /// freed in deinit(). Built from `block_count` on the first prefetchLayer.
     prefetch_plan: ?*Format.PrefetchPlan = null,
+    /// Set when the plan cannot be built (no layer count, or OOM), so the
+    /// per-token prefetchLayer call returns the empty plan without retrying.
+    prefetch_plan_unavailable: bool = false,
 
+    /// A merged LoRA tensor that replaces the mmap'd one. `data` is owned by
+    /// the GGUFFile allocator and freed in deinit().
     pub const LoraOverride = struct {
         data: []f32,
         n_dims: u32,
@@ -389,21 +401,23 @@ pub const GGUFFile = struct {
             @memcpy(idx_buf[idx_width - idx_raw.len .. idx_width], idx_raw);
             @memcpy(tot_buf[idx_width - tot_raw.len .. idx_width], tot_raw);
 
-            const shard_name = self.allocator.print("{s}{s}-of-{s}{s}", .{
+            const shard_name = try self.allocator.print("{s}{s}-of-{s}{s}", .{
                 base_prefix, idx_buf[0..idx_width], tot_buf[0..idx_width], gguf_sfx,
-            }) catch continue;
+            });
             defer self.allocator.free(shard_name);
 
             const sfd = posix.openat(posix.AT.FDCWD, shard_name, .{}, 0) catch |open_err| {
                 std.log.warn("split GGUF: shard {d}/{d} not found at '{s}' ({}), stopping", .{ si, total, shard_name, open_err });
                 break;
             };
+            // The mapping outlives the fd. Stat and map the same descriptor so
+            // the size cannot come from a different file than the one mapped.
+            defer closeFd(sfd);
             const sfsize: usize = blk: {
                 if (comptime @import("builtin").os.tag == .linux) {
                     var buf2: std.os.linux.Statx = undefined;
                     const rc = std.os.linux.statx(sfd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf2);
                     if (rc != 0) {
-                        closeFd(sfd);
                         // A silently dropped shard leaves tensors missing from the
                         // merged table, which surfaces later as an unrelated
                         // "tensor not found" or as weights quietly left out.
@@ -414,56 +428,39 @@ pub const GGUFFile = struct {
                 } else {
                     var ss: posix.Stat = undefined;
                     if (std.c.fstat(sfd, &ss) != 0) {
-                        closeFd(sfd);
                         std.log.err("split GGUF: cannot stat shard {d}/{d} '{s}': errno {d}", .{ si, total, shard_name, std.c._errno().* });
                         return error.InvalidFormat;
                     }
                     break :blk @intCast(ss.size);
                 }
             };
-            closeFd(sfd); // close the stat fd; re-open for mmap below
 
             // mmap the shard and parse its tensor table.
-            const sfd2 = posix.openat(posix.AT.FDCWD, shard_name, .{}, 0) catch |err| {
-                std.log.err("split GGUF: cannot reopen shard {d}/{d} '{s}': {}", .{ si, total, shard_name, err });
-                return error.InvalidFormat;
-            };
-            const smapped = posix.mmap(null, sfsize, .{ .READ = true }, .{ .TYPE = .SHARED }, sfd2, 0) catch |err| {
-                closeFd(sfd2);
+            const smapped = posix.mmap(null, sfsize, .{ .READ = true }, .{ .TYPE = .SHARED }, sfd, 0) catch |err| {
                 std.log.err("split GGUF: cannot mmap shard {d}/{d} '{s}' ({d} bytes): {}", .{ si, total, shard_name, sfsize, err });
                 return error.InvalidFormat;
             };
-            closeFd(sfd2);
             posix.madvise(smapped.ptr, smapped.len, posix.MADV.SEQUENTIAL) catch {};
 
-            self.extra_shards.append(self.allocator, smapped) catch |err| {
-                posix.munmap(smapped);
-                return err;
-            };
+            {
+                errdefer posix.munmap(smapped);
+                try self.extra_shards.append(self.allocator, smapped);
+            }
 
-            // Parse the shard header and merge tensors into self.tensors.
+            // Parse the shard header and merge tensors into self.tensors. The
+            // mapping belongs to self.extra_shards, so the shard parses it as a
+            // borrowed buffer and its deinit() frees only what parsing allocated.
             var shard_gguf = GGUFFile{
-                .mapped_data = smapped,
+                .raw_data = smapped,
+                .is_buffer = true,
                 .file_size = sfsize,
                 .metadata = std.StringHashMap(MetaValue).init(self.allocator),
                 .tensors = std.StringHashMap(TensorInfo).init(self.allocator),
                 .allocator = self.allocator,
             };
+            errdefer shard_gguf.deinit();
             shard_gguf.parseHeader() catch |err| {
-                shard_gguf.metadata.deinit();
-                shard_gguf.tensors.deinit();
-                for (shard_gguf.owned_strings.items) |s| self.allocator.free(s);
-                shard_gguf.owned_strings.deinit(self.allocator);
-                for (shard_gguf.owned_arrays.items, shard_gguf.owned_array_lens.items) |ptr, len| {
-                    const slice: []const []const u8 = @as([*]const []const u8, @ptrCast(@alignCast(ptr)))[0..len];
-                    self.allocator.free(slice);
-                }
-                shard_gguf.owned_arrays.deinit(self.allocator);
-                shard_gguf.owned_array_lens.deinit(self.allocator);
-                for (shard_gguf.owned_u32_arrays.items) |s| self.allocator.free(s);
-                shard_gguf.owned_u32_arrays.deinit(self.allocator);
-                for (shard_gguf.owned_u64_arrays.items) |s| self.allocator.free(s);
-                shard_gguf.owned_u64_arrays.deinit(self.allocator);
+                if (err == error.OutOfMemory) return err;
                 // The shard is present but unreadable (truncated download, wrong
                 // file). Skipping it would merge a partial tensor table, so the
                 // load fails with the shard named instead.
@@ -481,27 +478,29 @@ pub const GGUFFile = struct {
                     return err;
                 };
             }
-            shard_gguf.tensors.clearRetainingCapacity();
-            shard_gguf.metadata.deinit();
-            shard_gguf.tensors.deinit();
-            // Transfer heap-allocated owned resources into self so deinit() frees them.
-            // Tensor names and metadata strings are heap copies (via allocator.dupe in own()),
-            // not mmap pointers, so they must be tracked for cleanup.
-            // These must propagate OOM, silently dropping would leak the individual
-            // heap-allocated strings/arrays that are already referenced by self.tensors.
-            try self.owned_strings.appendSlice(self.allocator, shard_gguf.owned_strings.items);
-            shard_gguf.owned_strings.deinit(self.allocator);
-            try self.owned_arrays.appendSlice(self.allocator, shard_gguf.owned_arrays.items);
-            shard_gguf.owned_arrays.deinit(self.allocator);
-            try self.owned_array_lens.appendSlice(self.allocator, shard_gguf.owned_array_lens.items);
-            shard_gguf.owned_array_lens.deinit(self.allocator);
-            try self.owned_u32_arrays.appendSlice(self.allocator, shard_gguf.owned_u32_arrays.items);
-            shard_gguf.owned_u32_arrays.deinit(self.allocator);
-            try self.owned_u64_arrays.appendSlice(self.allocator, shard_gguf.owned_u64_arrays.items);
-            shard_gguf.owned_u64_arrays.deinit(self.allocator);
+            // Transfer heap-allocated owned resources into self so deinit() frees
+            // them: tensor names and metadata strings are heap copies made by own().
+            // Reserve first so the moves below cannot fail halfway.
+            try self.owned_strings.ensureUnusedCapacity(self.allocator, shard_gguf.owned_strings.items.len);
+            try self.owned_arrays.ensureUnusedCapacity(self.allocator, shard_gguf.owned_arrays.items.len);
+            try self.owned_array_lens.ensureUnusedCapacity(self.allocator, shard_gguf.owned_array_lens.items.len);
+            try self.owned_u32_arrays.ensureUnusedCapacity(self.allocator, shard_gguf.owned_u32_arrays.items.len);
+            try self.owned_u64_arrays.ensureUnusedCapacity(self.allocator, shard_gguf.owned_u64_arrays.items.len);
+            self.owned_strings.appendSliceAssumeCapacity(shard_gguf.owned_strings.items);
+            self.owned_arrays.appendSliceAssumeCapacity(shard_gguf.owned_arrays.items);
+            self.owned_array_lens.appendSliceAssumeCapacity(shard_gguf.owned_array_lens.items);
+            self.owned_u32_arrays.appendSliceAssumeCapacity(shard_gguf.owned_u32_arrays.items);
+            self.owned_u64_arrays.appendSliceAssumeCapacity(shard_gguf.owned_u64_arrays.items);
+            shard_gguf.owned_strings.clearRetainingCapacity();
+            shard_gguf.owned_arrays.clearRetainingCapacity();
+            shard_gguf.owned_array_lens.clearRetainingCapacity();
+            shard_gguf.owned_u32_arrays.clearRetainingCapacity();
+            shard_gguf.owned_u64_arrays.clearRetainingCapacity();
+            const shard_tensor_count = shard_gguf.tensor_count;
+            shard_gguf.deinit();
 
             self.file_size += sfsize;
-            std.log.info("split GGUF: loaded shard {d}/{d} ({d} tensors)", .{ si, total, shard_gguf.tensor_count });
+            std.log.info("split GGUF: loaded shard {d}/{d} ({d} tensors)", .{ si, total, shard_tensor_count });
         }
     }
 
@@ -659,13 +658,20 @@ pub const GGUFFile = struct {
         return total;
     }
 
-    /// Build the per-layer prefetch plan on first use. `block_count` gives the
-    /// layer count; a model without it has no per-layer weight layout to walk.
+    /// Build the per-layer prefetch plan on first use. `{arch}.block_count`
+    /// gives the layer count; a model without it has no per-layer weight
+    /// layout to walk. A failed build is recorded and not retried.
     fn fmtGetPrefetchPlan(self: *GGUFFile) *Format.PrefetchPlan {
         if (self.prefetch_plan) |p| return p;
-        const n_layers = fmtGetMetaU32(self, "block_count") orelse return &emptyPrefetchPlan;
+        if (self.prefetch_plan_unavailable) return &fmt.empty_prefetch_plan;
+        // The HF key maps to the arch-prefixed `{arch}.block_count`.
+        const n_layers = fmtGetMetaU32(self, "num_hidden_layers") orelse {
+            self.prefetch_plan_unavailable = true;
+            return &fmt.empty_prefetch_plan;
+        };
         const plan = fmt.buildPrefetchPlan(self.allocator, getTensorByPtr, self, n_layers) catch {
-            return &emptyPrefetchPlan;
+            self.prefetch_plan_unavailable = true;
+            return &fmt.empty_prefetch_plan;
         };
         self.prefetch_plan = plan;
         return plan;
@@ -676,8 +682,6 @@ pub const GGUFFile = struct {
     fn getTensorByPtr(ptr: *anyopaque, name: []const u8) ?FormatTensorInfo {
         return fmtGetTensor(@ptrCast(@alignCast(ptr)), name);
     }
-
-    var emptyPrefetchPlan: Format.PrefetchPlan = .{ .ranges = &.{} };
 
     /// Release all resources: metadata, tensors, owned strings, and the mmap.
     pub fn deinit(self: *GGUFFile) void {
@@ -853,7 +857,7 @@ pub const GGUFFile = struct {
                 }
                 return .{ .val = .{ .uint32 = 0 }, .len = pos - off };
             },
-            _ => return .{ .val = .{ .uint32 = 0 }, .len = 4 },
+            _ => return error.InvalidFormat,
         }
     }
 
@@ -946,7 +950,9 @@ pub const GGUFFile = struct {
             const info_offset = std.math.cast(usize, info.offset) orelse return error.OffsetOutOfBounds;
             const abs_offset = std.math.add(usize, self.data_offset, info_offset) catch
                 return error.OffsetOutOfBounds;
-            const data_bytes = info.dataBytes();
+            // A wrapped element count would size the tensor as 0 bytes.
+            const n_elements = info.checkedNumElements() orelse return error.OffsetOutOfBounds;
+            const data_bytes = info.ggml_type.tensorBytes(n_elements);
             // Detect overflow saturation from tensorBytes(), crafted dimensions.
             if (data_bytes == std.math.maxInt(usize)) return error.OffsetOutOfBounds;
             const tensor_end = std.math.add(usize, abs_offset, data_bytes) catch
@@ -2030,4 +2036,122 @@ test "fuzz: GGUF fromBuffer structured metadata and tensors" {
             _ = g.getMetaU32Array("k0");
         }
     }.f, .{});
+}
+
+const TestKv = struct { key: []const u8, vtype: u32, payload: []const u8 };
+
+/// Test-only GGUF writer: `kvs` first, then one tensor per name with dims
+/// given inner-first (as stored on disk), all of `ggml_type`, with data packed
+/// back to back from data offset 0. Returns the byte length.
+fn testWriteGguf(
+    buf: []u8,
+    kvs: []const TestKv,
+    tensor_names: []const []const u8,
+    tensor_dims: []const []const u64,
+    ggml_type: GGMLType,
+    data_bytes_per_tensor: usize,
+) usize {
+    @memset(buf, 0);
+    std.mem.writeInt(u32, buf[0..4], gguf_magic, .little);
+    std.mem.writeInt(u32, buf[4..8], 3, .little);
+    std.mem.writeInt(u64, buf[8..16], tensor_names.len, .little);
+    std.mem.writeInt(u64, buf[16..24], kvs.len, .little);
+    var pos: usize = 24;
+    for (kvs) |kv| {
+        std.mem.writeInt(u64, buf[pos..][0..8], kv.key.len, .little);
+        pos += 8;
+        @memcpy(buf[pos..][0..kv.key.len], kv.key);
+        pos += kv.key.len;
+        std.mem.writeInt(u32, buf[pos..][0..4], kv.vtype, .little);
+        pos += 4;
+        @memcpy(buf[pos..][0..kv.payload.len], kv.payload);
+        pos += kv.payload.len;
+    }
+    for (tensor_names, tensor_dims, 0..) |name, dims, ti| {
+        std.mem.writeInt(u64, buf[pos..][0..8], name.len, .little);
+        pos += 8;
+        @memcpy(buf[pos..][0..name.len], name);
+        pos += name.len;
+        std.mem.writeInt(u32, buf[pos..][0..4], @intCast(dims.len), .little);
+        pos += 4;
+        for (dims) |d| {
+            std.mem.writeInt(u64, buf[pos..][0..8], d, .little);
+            pos += 8;
+        }
+        std.mem.writeInt(u32, buf[pos..][0..4], @backingInt(ggml_type), .little);
+        pos += 4;
+        std.mem.writeInt(u64, buf[pos..][0..8], ti * data_bytes_per_tensor, .little);
+        pos += 8;
+    }
+    pos = std.mem.alignForward(usize, pos, 32);
+    return pos + tensor_names.len * data_bytes_per_tensor;
+}
+
+test "GGUF fromBuffer rejects tensor dims whose product overflows" {
+    var buf: [256]u8 align(8) = undefined;
+    // [2^31, 2^33] multiplies to 2^64: numElements wraps to 0, so dataBytes is
+    // 0 and a bounds check on it passes a tensor that spans 2^66 bytes.
+    const len = testWriteGguf(&buf, &.{}, &.{"t"}, &.{&.{ 1 << 31, 1 << 33 }}, .f32, 16);
+    try std.testing.expectError(error.OffsetOutOfBounds, GGUFFile.fromBuffer(std.testing.allocator, buf[0..len]));
+}
+
+test "GGUF fromBuffer rejects an unknown metadata value type" {
+    var buf: [256]u8 align(8) = undefined;
+    const unknown_vtype: u32 = 0xFFFF;
+    const len = testWriteGguf(&buf, &.{.{ .key = "k", .vtype = unknown_vtype, .payload = "" }}, &.{}, &.{}, .f32, 0);
+    try std.testing.expectError(error.InvalidFormat, GGUFFile.fromBuffer(std.testing.allocator, buf[0..len]));
+}
+
+test "GGUF prefetch plan resolves layers from arch block_count" {
+    var buf: [512]u8 align(8) = undefined;
+    var arch_payload: [8 + 5]u8 = undefined;
+    std.mem.writeInt(u64, arch_payload[0..8], 5, .little);
+    @memcpy(arch_payload[8..], "llama");
+    var count_payload: [4]u8 = undefined;
+    std.mem.writeInt(u32, &count_payload, 2, .little);
+    const len = testWriteGguf(&buf, &.{
+        .{ .key = "general.architecture", .vtype = @backingInt(MetaValueType.string), .payload = &arch_payload },
+        .{ .key = "llama.block_count", .vtype = @backingInt(MetaValueType.uint32), .payload = &count_payload },
+    }, &.{ "blk.0.attn_q.weight", "blk.1.attn_q.weight" }, &.{ &.{4}, &.{4} }, .f32, 16);
+    var g = try GGUFFile.fromBuffer(std.testing.allocator, buf[0..len]);
+    defer g.deinit();
+    const plan = GGUFFile.fmtGetPrefetchPlan(&g);
+    try std.testing.expectEqual(@as(usize, 2), plan.ranges.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.ranges[0].len);
+    try std.testing.expectEqual(@as(usize, 1), plan.ranges[1].len);
+    try std.testing.expectEqual(plan, GGUFFile.fmtGetPrefetchPlan(&g));
+}
+
+fn testOpenSplit(allocator: Allocator, path: []const u8) !void {
+    var g = try GGUFFile.open(allocator, path);
+    defer g.deinit();
+    try std.testing.expect(g.tensors.contains("a"));
+    try std.testing.expect(g.tensors.contains("b"));
+    const b = g.tensors.getPtr("b").?;
+    try std.testing.expectEqual(@as(u8, 0xBB), g.tensorData(b)[0]);
+}
+
+test "GGUFFile.open merges split shards and frees everything on OOM" {
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var kv_payload: [8 + 2]u8 = undefined;
+    std.mem.writeInt(u64, kv_payload[0..8], 2, .little);
+    @memcpy(kv_payload[8..], "kv");
+    const kvs = [_]TestKv{.{ .key = "general.name", .vtype = @backingInt(MetaValueType.string), .payload = &kv_payload }};
+    var buf: [256]u8 align(8) = undefined;
+    const len_a = testWriteGguf(&buf, &kvs, &.{"a"}, &.{&.{4}}, .f32, 16);
+    @memset(buf[len_a - 16 .. len_a], 0xAA);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00001-of-00002.gguf", .data = buf[0..len_a] });
+    const len_b = testWriteGguf(&buf, &kvs, &.{"b"}, &.{&.{4}}, .f32, 16);
+    @memset(buf[len_b - 16 .. len_b], 0xBB);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m-00002-of-00002.gguf", .data = buf[0..len_b] });
+
+    var path_buf: [96]u8 = undefined;
+    const path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/m-00001-of-00002.gguf", .{tmp.sub_path});
+    try std.testing.checkAllAllocationFailures(allocator, testOpenSplit, .{path});
 }

@@ -102,7 +102,7 @@ agave/
 │   │   ├── awq.zig        # AWQ INT4 GEMV kernel (column-major, GEMM-order nibble interleave)
 │   │   ├── hqq.zig        # HQQ 4-bit GEMV kernel (uint8 2-nibble, float meta.scale/meta.zero)
 │   │   ├── kv_evict.zig   # KV eviction: norm-based scoring, cache compaction
-│   │   └── split_attention.zig # Split-attention: async CPU-GPU KV cache offloading
+│   │   └── split_attention.zig # Split-attention: CPU-GPU KV cache offloading
 │   ├── backend/
 │   │   ├── backend.zig    # Backend interface (gemv, rmsNorm, softmax, ...)
 │   │   ├── cpu.zig        # CPU: V8 SIMD, 4-row GEMV, precomputed RoPE
@@ -384,6 +384,8 @@ Activated via `--grammar <file.gbnf>` or `--json-schema <schema>` CLI flags, or 
 Browser inference entry point for running Agave in WebAssembly environments. Provides GGUF parsing from an in-memory buffer. CPU backend only (no GPU in wasm32 freestanding). The JS glue (`web/agave.ts`) exposes `AgaveEngine` and typed `AgaveError` codes; engine state is read through `ready`, `hasModel`, and `initMessage`, and `fetchModel()` streams a model with progress before `loadModel()` takes the buffer. `agave_free` owns the model buffer passed to `agave_init`. Full forward-pass inference is blocked by a Zig 0.16 + LLVM 21 wasm32 codegen bug; init, parse, and tokenize work.
 
 ### Speculative Decoding (`src/spec/`)
+
+Speculative decoding runs in CLI generation only. `--serve` puts every request on the continuous-batching scheduler, which has no draft/verify loop, so `--draft-model` and `--spec-mode` have no effect there; the server logs a warning at startup when a draft model is loaded.
 
 Agave supports 15 speculative decoding modes via `--spec-mode` (including `auto` and the `medusa` alias for `mtp`):
 

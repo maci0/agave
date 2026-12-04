@@ -20,10 +20,6 @@ const ngram_mod = @import("ngram.zig");
 
 pub const max_draft_tokens: usize = 32;
 const log_softmax_eps: f32 = 1e-10;
-/// Minimum verification rounds before adaptive K profiling engages.
-const adaptive_k_min_rounds: u64 = 10;
-/// Minimum samples per draft length before including it in optimal K selection.
-const adaptive_k_min_samples: u32 = 3;
 
 /// Pre-allocated state for speculative decoding.
 pub const SpecState = struct {
@@ -42,10 +38,11 @@ pub const SpecState = struct {
     total_drafted: u64 = 0,
     total_rounds: u64 = 0,
 
-    /// Profile-guided adaptive K: adjust draft length based on acceptance history.
-    /// Tracks per-K acceptance rates to find optimal draft length.
-    k_accept_counts: [max_draft_tokens]u32 = @splat(0),
-    k_total_counts: [max_draft_tokens]u32 = @splat(0),
+    /// Per draft position p (recorded when adaptive K is enabled): rounds that
+    /// reached p with every earlier position accepted, and of those, rounds
+    /// that accepted p. Their ratio is the conditional acceptance `dsparkTrimDraft` uses.
+    pos_accept_counts: [max_draft_tokens]u32 = @splat(0),
+    pos_total_counts: [max_draft_tokens]u32 = @splat(0),
     adaptive_k_enabled: bool = false,
     /// Adaptive V2: current per-request k (starts at configured k, adjusts within request).
     current_k: u32 = 5,
@@ -103,8 +100,10 @@ pub const SpecState = struct {
         const bytes = model.ssmStateBytes();
         if (bytes == 0 or self.ssm_snapshot.len == bytes) return;
         if (self.ssm_snapshot.len > 0) allocator.free(self.ssm_snapshot);
-        self.ssm_snapshot = try allocator.alloc(u8, bytes);
+        // Empty until the alloc succeeds, so an OOM leaves nothing for deinit to free twice.
+        self.ssm_snapshot = &.{};
         self.ssm_snapshot_len = 0;
+        self.ssm_snapshot = try allocator.alloc(u8, bytes);
     }
 
     /// Capture the target's recurrent state at the round's committed position.
@@ -135,18 +134,20 @@ pub const SpecState = struct {
         return @as(f32, @floatFromInt(self.total_accepted)) / @as(f32, @floatFromInt(self.total_rounds));
     }
 
-    /// Record results of a speculative round: updates counters, per-K profiling
-    /// (when adaptive enabled), and sliding-window acceptance for adaptive V2.
+    /// Record results of a speculative round: updates counters, per-position
+    /// acceptance (when adaptive enabled), and sliding-window acceptance for adaptive V2.
     pub fn recordRound(self: *SpecState, accepted: u32) void {
         self.total_accepted += accepted;
         self.total_drafted += self.n_draft;
         self.total_rounds += 1;
 
-        // Profile-guided: record per-K acceptance for adaptive tuning
-        if (self.adaptive_k_enabled and self.n_draft > 0 and self.n_draft <= max_draft_tokens) {
-            const ki = self.n_draft - 1;
-            self.k_total_counts[ki] += 1;
-            self.k_accept_counts[ki] += accepted;
+        if (self.adaptive_k_enabled) {
+            // Positions past the first rejection were never judged.
+            const reached = @min(self.n_draft, accepted + 1, max_draft_tokens);
+            for (0..reached) |p| {
+                self.pos_total_counts[p] += 1;
+                self.pos_accept_counts[p] += @intFromBool(p < accepted);
+            }
         }
 
         // Adaptive V2: per-request sliding window (last 8 rounds).
@@ -177,38 +178,11 @@ pub const SpecState = struct {
         }
     }
 
-    /// Compute optimal K based on acceptance history.
-    /// Adaptive V2: uses current_k (per-request sliding window) when available,
-    /// falling back to the global profile-guided optimal.
-    /// Expected value: E[tokens] = k × accept_rate(k) + 1 (bonus token).
-    /// Cost model: verify cost ≈ 1 forward pass regardless of k (tree verify).
-    /// Optimal k maximizes E[tokens] / cost = k × accept_rate(k) + 1.
-    /// Returns the configured k if insufficient data for profiling.
+    /// Draft length for the next round: the sliding-window `current_k` once
+    /// adaptive K has a full window of rounds, else the configured k.
     pub fn optimalK(self: *const SpecState) u32 {
-        // V2: use sliding-window adjusted k if it has converged (enough rounds)
-        if (self.adaptive_k_enabled and self.total_rounds >= 8) return self.current_k;
-        if (!self.adaptive_k_enabled or self.total_rounds < adaptive_k_min_rounds) return self.k;
-
-        var best_k: u32 = self.k;
-        var best_ev: f32 = 0;
-
-        for (0..@min(self.k, max_draft_tokens)) |ki| {
-            if (self.k_total_counts[ki] < adaptive_k_min_samples) continue;
-            // u64 product: k_total_counts * (ki + 1) wraps a u32 after ~134M
-            // rounds at the deepest k, and the wrapped denominator picks a
-            // garbage accept_rate that then drives best_k.
-            const total = @as(u64, self.k_total_counts[ki]) * (@as(u64, ki) + 1);
-            if (total == 0) continue;
-            const accept_rate = @as(f32, @floatFromInt(self.k_accept_counts[ki])) /
-                @as(f32, @floatFromInt(total));
-            const k_val: f32 = @floatFromInt(ki + 1);
-            const ev = k_val * accept_rate + 1.0;
-            if (ev > best_ev) {
-                best_ev = ev;
-                best_k = @intCast(ki + 1);
-            }
-        }
-        return best_k;
+        if (self.adaptive_k_enabled and self.total_rounds >= self.recent_accepted.len) return self.current_k;
+        return self.k;
     }
 };
 
@@ -234,15 +208,13 @@ pub fn dsparkTrimDraft(state: *SpecState) void {
     const n = state.n_draft;
     if (n <= 1) return;
 
-    // Estimate per-position survival prob from long-run acceptance history.
-    // c[k] ≈ accept_rate(k) / accept_rate(k-1) (conditional given prefix ok).
-    // Use k_accept_counts[k] / k_total_counts[k] as the marginal acceptance at depth k.
-    // Fall back to uniform 0.75 if insufficient history.
+    // c[k]: acceptance at depth k given every earlier depth was accepted,
+    // from long-run history. Fall back to uniform 0.75 if insufficient history.
     var survival: f32 = 1.0;
     for (0..n) |k| {
-        const total = state.k_total_counts[k];
+        const total = state.pos_total_counts[k];
         const c: f32 = if (total >= 5)
-            @as(f32, @floatFromInt(state.k_accept_counts[k])) / @as(f32, @floatFromInt(total))
+            @as(f32, @floatFromInt(state.pos_accept_counts[k])) / @as(f32, @floatFromInt(total))
         else
             0.75; // prior until we have data
         survival *= c;
@@ -321,8 +293,8 @@ pub fn draftDFlash2(
 ///
 /// Proposes an n-gram continuation from history (with shared-pool fallback)
 /// and splices it into the drafted block: positions where the n-gram agrees
-/// with the drafter confirm its picks, and any exact-match tail extends the
-/// block up to the budget. Pure disagreement leaves the drafter untouched,
+/// with the drafter confirm its picks, and a block the n-gram matches in full
+/// extends up to the budget. Any disagreement leaves the drafter untouched,
 /// learned proposals are never clobbered by a blind history guess.
 pub fn dflash2HybridNgram(
     state: *SpecState,
@@ -343,7 +315,8 @@ pub fn dflash2HybridNgram(
     if (np == 0) return;
     var agree: usize = 0;
     while (agree < state.n_draft and agree < np and state.draft_tokens[agree] == prop[agree]) agree += 1;
-    if (agree == 0) return;
+    // The n-gram tail continues its own prefix, so only a fully agreeing block extends.
+    if (agree == 0 or agree < state.n_draft) return;
     while (state.n_draft < np and state.n_draft < budget) {
         state.draft_tokens[state.n_draft] = prop[state.n_draft];
         state.n_draft += 1;
@@ -453,7 +426,11 @@ pub fn draftMlpSpeculatorWithLogits(state: *SpecState, target_model: Model, draf
 /// Advances all branches in the lookahead window by running target.forward() once
 /// per branch slot. Then searches for any n-gram match with the current context.
 /// Returns number of draft tokens proposed (0 = no match, fallback to single decode).
+/// The branch forwards append to the target's cache; when nothing is drafted
+/// the target is rewound to its position on entry, so the caller's single
+/// decode fallback starts from the committed context.
 pub fn draftLookahead(state: *SpecState, target_model: *Model, last_token: u32, la_state: *ngram_mod.LookaheadState, context: []const u32) u32 {
+    const pre_draft_pos = target_model.kvSeqLen();
     // Advance each branch: run target.forward(branch_last_token) to extend
     var next_tokens: [ngram_mod.LookaheadState.max_branches]u32 = undefined;
     const n_branches = la_state.n_branches;
@@ -462,13 +439,21 @@ pub fn draftLookahead(state: *SpecState, target_model: *Model, last_token: u32, 
             la_state.branches[b][la_state.branch_len[b] - 1]
         else
             last_token;
-        const predicted = target_model.forward(branch_last) catch last_token;
-        next_tokens[b] = predicted;
+        next_tokens[b] = target_model.forward(branch_last) catch |err| {
+            std.log.warn("spec lookahead: branch forward failed: {s}", .{@errorName(err)});
+            rewindTarget(state, target_model, pre_draft_pos);
+            state.n_draft = 0;
+            return 0;
+        };
     }
     la_state.advance(next_tokens[0..n_branches]);
 
     // Search for n-gram match between any branch and current context tail
-    const match = la_state.findMatch(context) orelse return 0;
+    const match = la_state.findMatch(context) orelse {
+        rewindTarget(state, target_model, pre_draft_pos);
+        state.n_draft = 0;
+        return 0;
+    };
     const n = la_state.proposeContinuation(match.branch, match.match_len, state.k, &state.draft_tokens);
     state.n_draft = @intCast(n);
     return @intCast(n);
@@ -676,25 +661,17 @@ pub fn verifySequential(
     if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
     rewindTarget(state, target_model, pre_draft_pos);
     var accepted: u32 = 0;
-    // Prediction the target last made for the position after the committed
-    // prefix. On a forward failure that is the only token still consistent
-    // with the cache, so it becomes the round's next token.
-    var last_pred = last_accepted_token;
 
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         const target_next = target_model.forward(input) catch |err| {
             std.log.warn("spec verify: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
-            // The cache holds exactly `accepted` committed tokens here, so
-            // replaying the last draft token would put the cache and the
-            // emitted stream out of step. Emit the prediction that matches it.
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_pred);
+            return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
         const chosen = greedyWithPenalties(target_model, pen, target_next);
 
         if (chosen == state.draft_tokens[i]) {
             accepted += 1;
-            last_pred = chosen;
         } else {
             return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, chosen);
         }
@@ -704,7 +681,7 @@ pub fn verifySequential(
     const last_draft = state.draft_tokens[state.n_draft - 1];
     const bonus = target_model.forward(last_draft) catch |err| {
         std.log.warn("spec verify: bonus forward failed: {s}", .{@errorName(err)});
-        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_draft);
+        return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, greedyWithPenalties(target_model, pen, bonus));
 }
@@ -725,15 +702,12 @@ pub fn verifySampling(
     rewindTarget(state, target_model, pre_draft_pos);
     const vs = state.vocab_size;
     var accepted: u32 = 0;
-    // See verifySequential: on a forward failure the cache holds exactly
-    // `accepted` tokens, so the round emits the token that matches them.
-    var last_pred = last_accepted_token;
 
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         _ = target_model.forward(input) catch |err| {
             std.log.warn("spec sampling: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_pred);
+            return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
 
         // p is the target distribution we sample from, so the masks belong on it.
@@ -748,7 +722,6 @@ pub fn verifySampling(
         // Accept with probability min(1, p/q)
         if (q_tok > 0 and rng.float(f32) < @min(1.0, p_tok / q_tok)) {
             accepted += 1;
-            last_pred = draft_tok;
         } else {
             const correction = sampleResidual(tp, draft_lp, vs, rng, state.sampling_buf);
             return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, correction);
@@ -759,7 +732,7 @@ pub fn verifySampling(
     const last_draft = state.draft_tokens[state.n_draft - 1];
     _ = target_model.forward(last_draft) catch |err| {
         std.log.warn("spec sampling: bonus forward failed: {s}", .{@errorName(err)});
-        return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, last_draft);
+        return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     const bonus = sampleTarget(target_model, pen, samp, rng);
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
@@ -779,7 +752,8 @@ pub fn verifyDDTree(
     rewindTarget(state, target_model, pre_draft_pos);
 
     var builder = ddtree.DDTreeBuilder{};
-    builder.budget = @min(budget, ddtree.max_budget);
+    // One mask row and bit go to the root token, so the tree gets the rest.
+    builder.budget = @min(budget, ddtree.max_budget - 1);
     builder.presort(state.depth_slices[0..state.n_draft]);
     builder.buildTree();
 
@@ -839,8 +813,9 @@ pub fn verifyDDTree(
                     // plus every accepted token, which is `accepted + 1`
                     // forwards. Leaving them out makes the next round read a
                     // context that predates the tokens this round emits.
-                    if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted + 1)) {
-                        return .{ .accepted = 0, .next_token = last_accepted_token };
+                    const committed = commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted + 1);
+                    if (committed < accepted + 1) {
+                        return abortRound(state, target_model, draft_model, committed, pre_draft_pos, last_accepted_token);
                     }
                     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, next);
                 }
@@ -848,19 +823,20 @@ pub fn verifyDDTree(
         } else {
             // Commit the root token: first_target was drawn from the logits of
             // the root node, whose only input is the token itself.
-            if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, 1)) {
-                return .{ .accepted = 0, .next_token = last_accepted_token };
+            if (commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, 1) < 1) {
+                return abortRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
             }
             return finishRound(state, target_model, draft_model, 0, pre_draft_pos, first_target);
         }
 
         // Commit accepted tokens to KV cache (forwardTree didn't modify cache)
-        if (!commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted)) {
-            return .{ .accepted = 0, .next_token = last_accepted_token };
+        const committed = commitTargetPrefix(state, target_model, last_accepted_token, pre_draft_pos, accepted);
+        if (committed < accepted) {
+            return abortRound(state, target_model, draft_model, committed, pre_draft_pos, last_accepted_token);
         }
         const bonus = target_model.forward(state.draft_tokens[accepted - 1]) catch |err| {
             std.log.warn("spec commit: bonus forward failed: {s}", .{@errorName(err)});
-            return .{ .accepted = accepted, .next_token = state.draft_tokens[accepted - 1] };
+            return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
         return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
     }
@@ -886,10 +862,7 @@ fn verifyDDTreeSequential(
     while (true) {
         const target_next = target_model.forward(input_tok) catch |err| {
             std.log.warn("spec ddtree: target forward failed after {d} accepted: {s}", .{ accepted, @errorName(err) });
-            // The cache holds exactly `accepted` tokens. Committing anything
-            // else would desync it from the tokens this round emits.
-            const emitted = if (accepted > 0) state.draft_tokens[accepted - 1] else last_accepted_token;
-            return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, emitted);
+            return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
 
         if (tree.findChild(current_parent, target_next)) |child_idx| {
@@ -904,7 +877,10 @@ fn verifyDDTreeSequential(
         if (accepted >= builder.n_nodes) break;
     }
 
-    const bonus = target_model.forward(input_tok) catch input_tok;
+    const bonus = target_model.forward(input_tok) catch |err| {
+        std.log.warn("spec ddtree: bonus forward failed: {s}", .{@errorName(err)});
+        return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
+    };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
 }
 
@@ -917,25 +893,38 @@ fn verifyDDTreeSequential(
 /// `pre_draft_pos + count`, holding every emitted token except the round's
 /// `next_token`, which the next round feeds as its first input.
 ///
-/// Returns false if a forward failed, leaving the cache at the last position
-/// that did commit; the caller must then not report a prefix it cannot back.
+/// Returns how many tokens reached the cache: `count`, or fewer if a forward
+/// failed. A short count must go to `abortRound`, never report a prefix the
+/// cache cannot back.
 fn commitTargetPrefix(
     state: *SpecState,
     target_model: *Model,
     last_accepted_token: u32,
     pre_draft_pos: usize,
     count: u32,
-) bool {
+) u32 {
     rewindTarget(state, target_model, pre_draft_pos);
     var commit_tok = last_accepted_token;
     for (0..count) |i| {
         _ = target_model.forward(commit_tok) catch |err| {
             std.log.warn("spec commit: target forward failed at token {d}/{d}: {s}", .{ i, count, @errorName(err) });
-            return false;
+            return @intCast(i);
         };
-        commit_tok = state.draft_tokens[i];
+        // A full-depth chain has `count == max_draft_tokens + 1`: no input follows the last forward.
+        if (i + 1 < count) commit_tok = state.draft_tokens[i];
     }
-    return true;
+    return count;
+}
+
+/// Exit for a forward that failed after `committed` tokens of the round
+/// reached the target cache (`last_accepted_token`, then the drafts in order).
+/// The first draft missing from the cache becomes the next token, so the
+/// caller's `draft_tokens[0..accepted]` then `next_token` emits nothing twice
+/// and the next round feeds it in. With nothing committed there is no token to
+/// hand back, and the caller emits `last_accepted_token` again.
+fn abortRound(state: *SpecState, target_model: *Model, draft_model: *Model, committed: u32, pre_draft_pos: usize, last_accepted_token: u32) SpecResult {
+    if (committed == 0) return finishRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+    return finishRound(state, target_model, draft_model, committed - 1, pre_draft_pos, state.draft_tokens[committed - 1]);
 }
 
 /// Rewind the target to the round's committed position.
@@ -951,10 +940,14 @@ fn rewindTarget(state: *const SpecState, target_model: *Model, pre_draft_pos: us
 }
 
 /// Shared exit path: record stats, sync draft KV cache, return result.
+/// The drafter wrote `last_accepted_token` at `pre_draft_pos`, then draft j at
+/// `pre_draft_pos + j + 1` for j < n_draft - 1, so it keeps the target's
+/// `accepted + 1` tokens. On full acceptance it never forwarded the last draft
+/// and stays one token short of the target.
 fn finishRound(state: *SpecState, target_model: *Model, draft_model: *Model, accepted: u32, pre_draft_pos: usize, next_token: u32) SpecResult {
     state.recordRound(accepted);
     if (target_model.ptr != draft_model.ptr)
-        draft_model.setKvSeqLen(pre_draft_pos + accepted);
+        draft_model.setKvSeqLen(pre_draft_pos + @min(accepted + 1, state.n_draft));
     return .{ .accepted = accepted, .next_token = next_token };
 }
 
@@ -1070,8 +1063,11 @@ const RecurrentMock = struct {
     /// Stand-in for conv + recurrence state: one f32 the forwards accumulate.
     ssm_state: f32 = 0,
     forward_count: u32 = 0,
+    /// Forward call (0-based) that fails, leaving state untouched.
+    fail_at: u32 = std.math.maxInt(u32),
 
     pub fn forward(self: *RecurrentMock, _: u32) @import("../models/model.zig").ForwardError!u32 {
+        if (self.forward_count == self.fail_at) return error.KVCacheFull;
         self.ssm_state += 1.0;
         self.kv_seq_len += 1;
         self.forward_count += 1;
@@ -1136,6 +1132,113 @@ test "verify rewinds recurrent state the drafter advanced" {
     // Rewound to the snapshot (1.0), then exactly one verify forward.
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), mock.ssm_state, 1e-6);
     try std.testing.expectEqual(@as(usize, pre_draft_pos + 1), model.kvSeqLen());
+}
+
+fn testMockModel(mock: *RecurrentMock, logits: []f32) Model {
+    mock.logits_buf = logits;
+    return Model.from(RecurrentMock, mock);
+}
+
+test "verify forward failure does not emit the last accepted token twice" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 2 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+
+    // The mock predicts 7, so all three drafts match until forward 2 fails.
+    s.n_draft = 3;
+    s.draft_tokens[0..3].* = .{ 7, 7, 7 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    // The cache holds 1 and draft 0. Draft 1 is not in it, so it is the
+    // next token and only draft 0 counts as accepted.
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    try std.testing.expectEqual(@as(u32, 7), r.next_token);
+    try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+test "verify bonus failure reports the last draft as next, not accepted" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 2 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 2;
+    s.draft_tokens[0..2].* = .{ 7, 7 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+test "verify keeps the separate drafter's copy of the last accepted token" {
+    var logits: [8]f32 = @splat(0);
+    var target_mock = RecurrentMock{ .kv_seq_len = 10 };
+    var target = testMockModel(&target_mock, &logits);
+    // The drafter forwarded 1, 7, 3 at slots 10, 11, 12.
+    var draft_mock = RecurrentMock{ .kv_seq_len = 13 };
+    var draft_model = testMockModel(&draft_mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, target_mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 3;
+    s.draft_tokens[0..3].* = .{ 7, 3, 5 };
+    const r = verifySequential(&s, &target, &draft_model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    // Both caches hold 1 and 7.
+    try std.testing.expectEqual(target.kvSeqLen(), draft_model.kvSeqLen());
+}
+
+test "commitTargetPrefix replays a full-depth chain without reading past draft_tokens" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 0 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, max_draft_tokens, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    @memset(&s.draft_tokens, 7);
+    const count: u32 = max_draft_tokens + 1;
+    try std.testing.expectEqual(count, commitTargetPrefix(&s, &model, 1, 0, count));
+    try std.testing.expectEqual(@as(usize, count), model.kvSeqLen());
+}
+
+test "verifyDDTree with the maximum budget keeps the root inside the mask" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 0 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, max_draft_tokens, 100);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = max_draft_tokens;
+    for (0..max_draft_tokens) |d| {
+        const row = s.draft_log_probs[d * 100 ..][0..100];
+        for (row, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i)) * 0.01;
+        s.depth_slices[d] = row;
+    }
+    _ = verifyDDTree(&s, &model, &model, 1, ddtree.max_budget, 0);
+}
+
+test "draftLookahead rewinds the target when no branch matches" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    var la = ngram_mod.LookaheadState{};
+    la.seed(&.{ 1, 2, 3, 4, 5 });
+    const n = draftLookahead(&s, &model, 5, &la, &.{ 0, 0 });
+    try std.testing.expectEqual(@as(u32, 0), n);
+    try std.testing.expectEqual(@as(usize, 10), model.kvSeqLen());
+}
+
+test "draftLookahead stops on a forward error instead of drafting from it" {
+    var logits: [8]f32 = @splat(0);
+    var mock = RecurrentMock{ .kv_seq_len = 10, .fail_at = 1 };
+    var model = testMockModel(&mock, &logits);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    var la = ngram_mod.LookaheadState{};
+    la.seed(&.{ 1, 2, 3, 4, 5 });
+    const before = la.branch_len;
+    try std.testing.expectEqual(@as(u32, 0), draftLookahead(&s, &model, 5, &la, &.{ 0, 0 }));
+    try std.testing.expectEqualSlices(usize, &before, &la.branch_len);
+    try std.testing.expectEqual(@as(usize, 10), model.kvSeqLen());
 }
 
 test "verify leaves attention-only models untouched by the rewind" {
@@ -1253,7 +1356,7 @@ test "optimalK returns configured k without sufficient data" {
 
     // After enough rounds, V2 adaptive uses current_k (sliding-window).
     // V2 activates at total_rounds >= 8; set current_k=3 to verify V2 path.
-    s.total_rounds = adaptive_k_min_rounds;
+    s.total_rounds = 10;
     s.current_k = 3; // simulate V2 having converged to k=3
     const optimal = s.optimalK();
     // V2 should return current_k = 3
@@ -1289,21 +1392,58 @@ test "SpecState recordRound with adaptive K profiling" {
 
     s.adaptive_k_enabled = true;
 
-    // Record rounds with different draft lengths
+    // Counters are per draft position: every drafted position is a trial,
+    // and positions before the first rejection are successes.
     s.n_draft = 3;
     s.recordRound(2);
-    try std.testing.expectEqual(@as(u32, 1), s.k_total_counts[2]); // index 2 = k=3
-    try std.testing.expectEqual(@as(u32, 2), s.k_accept_counts[2]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1, 0, 0 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 0, 0, 0 }, s.pos_accept_counts[0..5]);
 
     s.n_draft = 5;
     s.recordRound(4);
-    try std.testing.expectEqual(@as(u32, 1), s.k_total_counts[4]); // index 4 = k=5
-    try std.testing.expectEqual(@as(u32, 4), s.k_accept_counts[4]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 1, 1 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 1, 1, 0 }, s.pos_accept_counts[0..5]);
+
+    // Positions after the first rejection were never judged.
+    s.n_draft = 5;
+    s.recordRound(0);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 2, 1, 1 }, s.pos_total_counts[0..5]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2, 1, 1, 0 }, s.pos_accept_counts[0..5]);
 
     // Cumulative stats should be correct
     try std.testing.expectEqual(@as(u64, 6), s.total_accepted);
-    try std.testing.expectEqual(@as(u64, 8), s.total_drafted);
-    try std.testing.expectEqual(@as(u64, 2), s.total_rounds);
+    try std.testing.expectEqual(@as(u64, 13), s.total_drafted);
+    try std.testing.expectEqual(@as(u64, 3), s.total_rounds);
+}
+
+test "dsparkTrimDraft trims from recorded rounds that reject at depth 1" {
+    var s = try SpecState.init(std.testing.allocator, 4, 100);
+    defer s.deinit(std.testing.allocator);
+    s.adaptive_k_enabled = true;
+    for (0..10) |_| {
+        s.n_draft = 4;
+        s.recordRound(1);
+    }
+    s.n_draft = 4;
+    dsparkTrimDraft(&s);
+    try std.testing.expectEqual(@as(u32, 2), s.n_draft);
+}
+
+test "reserveSsmRewind leaves no freed buffer behind on OOM" {
+    const model_mod = @import("../models/model.zig");
+    var mock = RecurrentMock{ .ssm_state = 1.0, .kv_seq_len = 0 };
+    var logits = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    mock.logits_buf = &logits;
+    var model = model_mod.Model.from(RecurrentMock, &mock);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const fa = failing.allocator();
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    // A snapshot sized for another model, so the reserve must reallocate.
+    s.ssm_snapshot = try fa.alloc(u8, 1);
+    try std.testing.expectError(error.OutOfMemory, s.reserveSsmRewind(fa, &model));
+    try std.testing.expectEqual(@as(usize, 0), s.ssm_snapshot.len);
 }
 
 test "SpecState zero draft round" {
@@ -1429,12 +1569,8 @@ test "fuzz: all spec_decode functions" {
             );
 
             // -- SpecState.optimalK --
-            // Populate enough rounds for adaptive path
+            // Populate enough rounds for the adaptive path
             s.total_rounds = 20;
-            for (0..@min(@as(usize, k), max_draft_tokens)) |ki| {
-                s.k_total_counts[ki] = smith.valueWithHash(u8, @intCast(ki + 10)) / 2 + 1;
-                s.k_accept_counts[ki] = smith.valueWithHash(u8, @intCast(ki + 42)) % (s.k_total_counts[ki] * (@as(u32, @intCast(ki)) + 1) + 1);
-            }
             const ok = s.optimalK();
             try std.testing.expect(ok >= 1 and ok <= @as(u32, max_draft_tokens));
 
@@ -1541,6 +1677,13 @@ test "dflash2HybridNgram extends agreeing blocks, keeps disagreeing ones" {
     dflash2HybridNgram(&s, &ng, null, 8);
     try std.testing.expectEqual(@as(u32, 2), s.n_draft);
     try std.testing.expectEqual(@as(u32, 99), s.draft_tokens[0]);
+
+    // Partial agreement: the n-gram tail continues a prefix the drafter left.
+    s.draft_tokens[0] = 13;
+    s.draft_tokens[1] = 98;
+    s.n_draft = 2;
+    dflash2HybridNgram(&s, &ng, null, 8);
+    try std.testing.expectEqual(@as(u32, 2), s.n_draft);
 }
 
 test "dsparkTrimDraft with no history uses default prior" {
@@ -1548,7 +1691,7 @@ test "dsparkTrimDraft with no history uses default prior" {
     defer s.deinit(std.testing.allocator);
 
     s.n_draft = 8;
-    // No k_accept_counts/k_total_counts set, all zeros → uses 0.75 prior.
+    // No pos_accept_counts/pos_total_counts set, all zeros → uses 0.75 prior.
     // survival = 0.75^k: at k=1 → 0.75, k=2 → 0.5625, k=3 → 0.4219, k=4 → 0.3164,
     //                     k=5 → 0.2373, k=6 → 0.1780, k=7 → 0.1335 < 0.15 → trims at k=7
     dsparkTrimDraft(&s);
@@ -1564,8 +1707,8 @@ test "dsparkTrimDraft with high acceptance keeps all drafts" {
     s.n_draft = 4;
     // Set high acceptance at all depths (90%)
     for (0..4) |k| {
-        s.k_total_counts[k] = 10;
-        s.k_accept_counts[k] = 9; // 0.9 acceptance
+        s.pos_total_counts[k] = 10;
+        s.pos_accept_counts[k] = 9; // 0.9 acceptance
     }
     dsparkTrimDraft(&s);
     // 0.9^4 = 0.6561 >> 0.15 → should keep all 4
@@ -1578,12 +1721,12 @@ test "dsparkTrimDraft trims at low-acceptance depth" {
 
     s.n_draft = 5;
     // Depth 0: good (0.9), Depth 1: terrible (0.1)
-    s.k_total_counts[0] = 10;
-    s.k_accept_counts[0] = 9;
-    s.k_total_counts[1] = 10;
-    s.k_accept_counts[1] = 1; // 0.1
-    s.k_total_counts[2] = 10;
-    s.k_accept_counts[2] = 9;
+    s.pos_total_counts[0] = 10;
+    s.pos_accept_counts[0] = 9;
+    s.pos_total_counts[1] = 10;
+    s.pos_accept_counts[1] = 1; // 0.1
+    s.pos_total_counts[2] = 10;
+    s.pos_accept_counts[2] = 9;
     dsparkTrimDraft(&s);
     // survival after depth 1 = 0.9 * 0.1 = 0.09 < 0.15 → trim at k=2
     try std.testing.expectEqual(@as(u32, 2), s.n_draft);

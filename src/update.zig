@@ -15,18 +15,21 @@ const test_stdout = @import("test_stdout.zig");
 
 const version = @import("build_options").version;
 
+/// GitHub `owner/name` queried for releases when `--repo` is not given.
 pub const default_repo = "maci0/agave";
+/// Binary name used in status lines.
 pub const tool_name = "agave";
 
 const stdout_file = std.Io.File.stdout();
 const stderr_file = std.Io.File.stderr();
 
-const exec_mode: std.Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755)));
+const exec_mode: std.Io.File.Permissions = .fromMode(0o755);
 
 const max_api_bytes: usize = 10 * 1024 * 1024;
 const max_sidecar_bytes: usize = 64 * 1024;
 const max_asset_bytes: usize = 256 * 1024 * 1024;
 
+/// Outcome of comparing the running build with the latest release.
 pub const Verdict = enum {
     current,
     missing_asset,
@@ -36,6 +39,7 @@ pub const Verdict = enum {
     replaced,
 };
 
+/// Everything `decide` needs: versions, the asset and sidecar URLs and bytes, and the asset basename the sidecar must name.
 pub const Inputs = struct {
     running: []const u8,
     tag: []const u8,
@@ -46,11 +50,13 @@ pub const Inputs = struct {
     basename: []const u8 = "",
 };
 
+/// One release asset: file name and download URL.
 pub const ListedAsset = struct {
     name: []const u8,
     url: []const u8,
 };
 
+/// The fields of a GitHub release that `update` reads. Slices borrow from the parse arena.
 pub const Release = struct {
     tag: []const u8,
     page: []const u8,
@@ -73,14 +79,17 @@ pub fn targetTriple(buf: []u8, arch: []const u8, os_name: []const u8, abi: []con
     return std.mem.print(buf, "{s}-{s}-{s}", .{ arch, os_name, abi }) catch buf[0..0];
 }
 
+/// Release target triple of this build, written into `buf`. Empty when `buf` is too small.
 pub fn thisTarget(buf: []u8) []const u8 {
     return targetTriple(buf, @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi));
 }
 
+/// Release asset name `agave-<tag>-<target>`, written into `buf`.
 pub fn writeAssetName(buf: []u8, tag: []const u8, target: []const u8) error{NameTooLong}![]const u8 {
     return std.mem.print(buf, "agave-{s}-{s}", .{ tag, target }) catch return error.NameTooLong;
 }
 
+/// Checksum sidecar name `<asset>.sha256`, written into `buf`.
 pub fn writeSidecarName(buf: []u8, asset_name: []const u8) error{NameTooLong}![]const u8 {
     return std.mem.print(buf, "{s}.sha256", .{asset_name}) catch return error.NameTooLong;
 }
@@ -175,6 +184,7 @@ pub fn checksumMatches(asset: []const u8, sidecar: []const u8, basename: []const
     return true;
 }
 
+/// Decides whether to replace the binary. Returns `replaced` only for a newer release whose asset and sidecar come from trusted GitHub URLs and whose checksum matches.
 pub fn decide(in: Inputs) Verdict {
     if (sameRelease(in.running, in.tag)) return .current;
     const url = in.asset_url orelse return .missing_asset;
@@ -217,18 +227,22 @@ pub fn replaceVerified(
     try af.replace(io);
 }
 
+/// "<tool> <running> is current" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
 pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
     return std.mem.print(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
 }
 
+/// "New release" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
 pub fn formatNewRelease(buf: []u8, tag: []const u8, running: []const u8) ![]const u8 {
     return std.mem.print(buf, "New release: {s} (running {s})", .{ tag, running });
 }
 
+/// "Installed <tag> to <path>" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
 pub fn formatInstalled(buf: []u8, tag: []const u8, path: []const u8) ![]const u8 {
     return std.mem.print(buf, "Installed {s} to {s}", .{ tag, path });
 }
 
+/// Parses a GitHub release JSON body. Allocates into `arena`; the result borrows from it. Errors with MalformedRelease on missing or mistyped fields.
 pub fn parseRelease(arena: std.mem.Allocator, body: []const u8) !Release {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return error.MalformedRelease;
     const obj = switch (parsed) {
@@ -270,6 +284,7 @@ pub fn parseRelease(arena: std.mem.Allocator, body: []const u8) !Release {
     };
 }
 
+/// Download URL of the asset named `name`, or null when the release does not list it.
 pub fn assetUrl(rel: Release, name: []const u8) ?[]const u8 {
     for (rel.assets) |asset| {
         if (std.mem.eql(u8, asset.name, name)) return asset.url;
@@ -343,36 +358,27 @@ fn fetchBody(
     // Goes through `request` rather than `fetch` so the socket is reachable
     // for the read timeout; `fetch` hides it and would leave this call able to
     // hang indefinitely.
-    const uri = std.Uri.parse(url) catch |err| return err;
-    var req = client.request(.GET, uri, .{
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{
         .headers = headers,
         .privileged_headers = priv_headers,
-    }) catch |err| return err;
+    });
     defer req.deinit();
     try req.sendBodiless();
     setFetchSocketTimeout(req, fetch_stall_timeout_sec);
 
     var redirect_buf: [8 * 1024]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch |err| return err;
+    var response = try req.receiveHead(&redirect_buf);
 
     const status_code = @backingInt(response.head.status);
     if (status_code >= 400) return error.HttpStatus;
 
     var transfer_buf: [64 * 1024]u8 = undefined;
     const reader = response.reader(&transfer_buf);
-    const cap = max_size + 1;
-    const buf = try gpa.alloc(u8, cap);
-    defer gpa.free(buf);
-    var writer: std.Io.Writer = .fixed(buf);
-    _ = reader.streamRemaining(&writer) catch |err| {
-        if (err == error.WriteFailed) return error.PayloadTooLarge;
-        return err;
+    return reader.allocRemaining(arena, .limited(max_size)) catch |err| switch (err) {
+        error.StreamTooLong => error.PayloadTooLarge,
+        else => |e| e,
     };
-
-    const data = buf[0..writer.end];
-    if (data.len > max_size) return error.PayloadTooLarge;
-
-    return try arena.dupe(u8, data);
 }
 
 /// Replace the running executable with `asset`. Returns its path, allocated
@@ -390,6 +396,7 @@ fn replaceExecutable(io: std.Io, arena: std.mem.Allocator, asset: []const u8) ![
     return exe;
 }
 
+/// Prints `agave update --help` to stdout.
 pub fn printUsage() void {
     const usage =
         \\Usage: agave update [OPTIONS]

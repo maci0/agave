@@ -76,7 +76,6 @@ fn parseMode(value: []const u8) ?[]const u8 {
 const Scan = struct {
     word: ?[]const u8 = null,
     bad: ?[]const u8 = null,
-    json: bool = false,
 };
 
 fn scan(args: std.process.Args) Scan {
@@ -85,10 +84,7 @@ fn scan(args: std.process.Args) Scan {
     var out = Scan{};
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) return out;
-        if (std.mem.eql(u8, arg, "--json")) {
-            out.json = true;
-            continue;
-        }
+        if (std.mem.eql(u8, arg, "--json")) continue;
         const value: ?[]const u8 = if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output"))
             iter.next()
         else if (std.mem.startsWith(u8, arg, "--output="))
@@ -102,11 +98,10 @@ fn scan(args: std.process.Args) Scan {
                 out.bad = bad_output_msg;
                 return out;
             };
-            const mode = parseMode(got) orelse {
+            if (parseMode(got) == null) {
                 out.bad = bad_output_msg;
                 return out;
-            };
-            out.json = std.mem.eql(u8, mode, "json");
+            }
             continue;
         }
         out.word = arg;
@@ -115,14 +110,17 @@ fn scan(args: std.process.Args) Scan {
     return out;
 }
 
+/// The error message for a missing or invalid `-o`/`--output` value, or null when the value is valid or absent.
 pub fn badOutput(args: std.process.Args) ?[]const u8 {
     return scan(args).bad;
 }
 
+/// First non-flag argument before `--`, skipping output flags and their values.
 pub fn commandWord(args: std.process.Args) ?[]const u8 {
     return scan(args).word;
 }
 
+/// True when `--json` or `--output json` precedes the command.
 pub fn wantsJson(args: std.process.Args) bool {
     var iter = args.iterate();
     _ = iter.next();
@@ -155,6 +153,7 @@ pub fn wantsJson(args: std.process.Args) bool {
     return json;
 }
 
+/// Writes `{"error":{"kind","message"}}` to stderr when JSON output is selected; does nothing otherwise. `message` must not need JSON escaping.
 pub fn writeError(args: std.process.Args, kind: []const u8, message: []const u8) void {
     if (!wantsJson(args)) return;
     var buf: [192]u8 = undefined;
@@ -162,6 +161,7 @@ pub fn writeError(args: std.process.Args, kind: []const u8, message: []const u8)
     writeStderr(line);
 }
 
+/// Prints the version as JSON or text, following the selected output mode.
 pub fn printVersionCommand(args: std.process.Args) void {
     if (wantsJson(args)) {
         var buf: [80]u8 = undefined;
@@ -191,6 +191,7 @@ fn append(buf: []u8, used: *usize, text: []const u8) !void {
     used.* += text.len;
 }
 
+/// Writes the CLI Spec 0.3 document into `buf`, limited to commands under `path` (all when empty). Errors with Unknown when no command matches and NoSpace when `buf` is too small.
 pub fn renderSchema(buf: []u8, version: []const u8, path: []const []const u8) ![]const u8 {
     var matched: usize = 0;
     for (commands) |cmd| {
@@ -243,6 +244,7 @@ fn schemaPath(args: std.process.Args, storage: [][]const u8) ![]const []const u8
     return storage[0..count];
 }
 
+/// Entry point for `agave schema [command]`. Prints the schema to stdout and returns the exit code: 0, 1 when it does not fit, 2 on a bad flag or unknown path.
 pub fn schemaMain(args: std.process.Args) u8 {
     var storage: [8][]const u8 = undefined;
     const path = schemaPath(args, &storage) catch |err| switch (err) {

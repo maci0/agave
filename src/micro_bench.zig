@@ -628,17 +628,19 @@ const BenchCtx = struct {
 /// Reference Q4_K row dot on host, structure mirrors the validated TileLang
 /// reference implementation (research/kernels/tilelang), checked bit-exact
 /// against `gguf.dequantize` on real checkpoint tensors.
+/// A row covers whole 256-element super-blocks, so when k is not a multiple
+/// of 256 the last one reaches past `x`; those elements count as zero.
 fn dequantQ4KRowDotHost(row: []const u8, x: []const f32, out_y: *f32) void {
-    const nblk = row.len / 144;
+    const nblk = row.len / q4_k_block_bytes;
     var acc: f32 = 0;
     const wu: [*]const u32 = @ptrCast(@alignCast(row.ptr));
     var sb: usize = 0;
     while (sb < nblk) : (sb += 1) {
-        const blk_u32 = sb * 36;
+        const blk_u32 = sb * (q4_k_block_bytes / @sizeOf(u32));
         const head = wu[blk_u32];
         const d: f32 = @floatCast(@as(f16, @bitCast(@as(u16, @truncate(head)))));
         const dmin: f32 = @floatCast(@as(f16, @bitCast(@as(u16, @truncate(head >> 16)))));
-        const BB = sb * 144;
+        const BB = sb * q4_k_block_bytes;
         const scl = row[BB + 4 ..][0..12];
         var ln: usize = 0;
         while (ln < 8) : (ln += 1) {
@@ -656,19 +658,23 @@ fn dequantQ4KRowDotHost(row: []const u8, x: []const f32, out_y: *f32) void {
             const g = ln / 2;
             const sh: u5 = @intCast(4 * (ln % 2));
             const wbase = blk_u32 + 4 + g * 8;
-            const xb = sb * 256 + ln * 32;
+            const xb = sb * backend_mod.quant_super_block_elems + ln * 32;
             var jj: usize = 0;
             while (jj < 8) : (jj += 1) {
                 const word = wu[wbase + jj];
                 const eb = xb + jj * 4;
-                acc += (d * scf * @as(f32, @floatFromInt((word >> sh) & 0xF)) - dmin * mnf) * x[eb];
-                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 8)) & 0xF)) - dmin * mnf) * x[eb + 1];
-                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 16)) & 0xF)) - dmin * mnf) * x[eb + 2];
-                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 24)) & 0xF)) - dmin * mnf) * x[eb + 3];
+                acc += (d * scf * @as(f32, @floatFromInt((word >> sh) & 0xF)) - dmin * mnf) * xAt(x, eb);
+                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 8)) & 0xF)) - dmin * mnf) * xAt(x, eb + 1);
+                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 16)) & 0xF)) - dmin * mnf) * xAt(x, eb + 2);
+                acc += (d * scf * @as(f32, @floatFromInt((word >> (sh + 24)) & 0xF)) - dmin * mnf) * xAt(x, eb + 3);
             }
         }
     }
     out_y.* = acc;
+}
+
+fn xAt(x: []const f32, i: usize) f32 {
+    return if (i < x.len) x[i] else 0;
 }
 
 // ── Kernel runner functions ──────────────────────────────────────
@@ -1142,18 +1148,18 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
 // ── Kernel dispatch ──────────────────────────────────────────────
 
 /// Runs the requested kernel benchmark and emits JSON output.
-fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: usize, iters: usize, reupload: bool, validate: bool, allocator: std.mem.Allocator, io: std.Io) void {
+fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: usize, iters: usize, reupload: bool, validate: bool, allocator: std.mem.Allocator, io: std.Io) error{OutOfMemory}!void {
     // page_allocator used intentionally: benchmark buffers need page alignment
     // for zero-copy GPU wrapping, and this is a one-time allocation, not hot path.
     const page = std.heap.page_allocator;
 
     switch (kernel) {
         .gemv_f32 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const w = page.alloc(f32, n * k) catch return;
+            const w = try page.alloc(f32, n * k);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1177,11 +1183,11 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_bf16 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const w = page.alloc(u16, n * k) catch return;
+            const w = try page.alloc(u16, n * k);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1204,11 +1210,11 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_f16 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const w = page.alloc(f16, n * k) catch return;
+            const w = try page.alloc(f16, n * k);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1231,14 +1237,14 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_q8_0 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q8_0_block_bytes;
             const total_w = n * row_bytes;
-            const w = page.alloc(u8, total_w) catch return;
+            const w = try page.alloc(u8, total_w);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1262,9 +1268,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_q4_k => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             // Round up, matching backend.gemvRowBytes: a k that is not a multiple of
             // 256 still gets a whole final super-block on disk, and a kernel reading it
@@ -1272,7 +1278,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             const nb = (k + 255) / 256;
             const row_bytes = nb * q4_k_block_bytes;
             const total_w = n * row_bytes;
-            const w = page.alloc(u8, total_w) catch return;
+            const w = try page.alloc(u8, total_w);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1327,14 +1333,14 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_q4_0 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q4_0_block_bytes;
             const total_w = n * row_bytes;
-            const w = page.alloc(u8, total_w) catch return;
+            const w = try page.alloc(u8, total_w);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1362,13 +1368,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         // op mishandling any token past the first) shows at 2 and does not need
         // a realistic chunk to reproduce.
         .gemv_q5_0 => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q5_0_block_bytes;
-            const w = page.alloc(u8, n * row_bytes) catch return;
+            const w = try page.alloc(u8, n * row_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1381,13 +1387,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_q6_k => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const nb = (k + 255) / 256;
             const row_bytes = nb * q6_k_block_bytes;
-            const w = page.alloc(u8, n * row_bytes) catch return;
+            const w = try page.alloc(u8, n * row_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1428,13 +1434,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                 else => unreachable,
             };
 
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const nb = @divCeil(k, geom.elems);
             const row_bytes = nb * geom.bytes;
-            const w = page.alloc(u8, n * row_bytes) catch return;
+            const w = try page.alloc(u8, n * row_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1448,13 +1454,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
 
         .gemm_q8_0 => {
             const n_tok = batched_n_tok;
-            const x = page.alloc(f32, n_tok * k) catch return;
+            const x = try page.alloc(f32, n_tok * k);
             defer page.free(x);
-            const y = page.alloc(f32, n_tok * n) catch return;
+            const y = try page.alloc(f32, n_tok * n);
             defer page.free(y);
             const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q8_0_block_bytes;
-            const w = page.alloc(u8, n * row_bytes) catch return;
+            const w = try page.alloc(u8, n * row_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1477,13 +1483,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
 
         .gemm_q4_0 => {
             const n_tok = batched_n_tok;
-            const x = page.alloc(f32, n_tok * k) catch return;
+            const x = try page.alloc(f32, n_tok * k);
             defer page.free(x);
-            const y = page.alloc(f32, n_tok * n) catch return;
+            const y = try page.alloc(f32, n_tok * n);
             defer page.free(y);
             const nb = @divCeil(k, quant_group_size);
             const row_bytes = nb * q4_0_block_bytes;
-            const w = page.alloc(u8, n * row_bytes) catch return;
+            const w = try page.alloc(u8, n * row_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1506,15 +1512,15 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
 
         .rms_norm_batched => {
             const n_tok = batched_n_tok;
-            const x = page.alloc(f32, n_tok * n) catch return;
+            const x = try page.alloc(f32, n_tok * n);
             defer page.free(x);
-            const w_norm = page.alloc(f32, n) catch return;
+            const w_norm = try page.alloc(f32, n);
             defer page.free(w_norm);
-            const out = page.alloc(f32, n_tok * n) catch return;
+            const out = try page.alloc(f32, n_tok * n);
             defer page.free(out);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
-            for (w_norm) |*v| v.* = 1.0;
+            @memset(w_norm, 1.0);
 
             var ctx = BenchCtx{
                 .be = be,
@@ -1535,9 +1541,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             const n_heads = default_n_heads;
             const head_dim = default_head_dim;
             const stride = n_heads * head_dim;
-            const x = page.alloc(f32, n_tok * stride) catch return;
+            const x = try page.alloc(f32, n_tok * stride);
             defer page.free(x);
-            const positions = page.alloc(u32, n_tok) catch return;
+            const positions = try page.alloc(u32, n_tok);
             defer page.free(positions);
             for (positions, 0..) |*pos, t| pos.* = @intCast(t);
 
@@ -1581,19 +1587,19 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             const kv_dim = n_kv_heads * head_dim;
             const capacity = prev_len + n_tok;
 
-            const q = page.alloc(f32, n_tok * n_heads * head_dim) catch return;
+            const q = try page.alloc(f32, n_tok * n_heads * head_dim);
             defer page.free(q);
-            const k_new = page.alloc(f32, n_tok * kv_dim) catch return;
+            const k_new = try page.alloc(f32, n_tok * kv_dim);
             defer page.free(k_new);
-            const v_new = page.alloc(f32, n_tok * kv_dim) catch return;
+            const v_new = try page.alloc(f32, n_tok * kv_dim);
             defer page.free(v_new);
-            const out = page.alloc(f32, n_tok * n_heads * head_dim) catch return;
+            const out = try page.alloc(f32, n_tok * n_heads * head_dim);
             defer page.free(out);
-            const keys = page.alloc(u8, capacity * kv_dim * @sizeOf(f32)) catch return;
+            const keys = try page.alloc(u8, capacity * kv_dim * @sizeOf(f32));
             defer page.free(keys);
-            const values = page.alloc(u8, capacity * kv_dim * @sizeOf(f32)) catch return;
+            const values = try page.alloc(u8, capacity * kv_dim * @sizeOf(f32));
             defer page.free(values);
-            const dummy = page.alloc(f32, 1) catch return;
+            const dummy = try page.alloc(f32, 1);
             defer page.free(dummy);
 
             fillSyntheticF32(q, sdpa_q_mod, sdpa_q_scale, sdpa_q_offset);
@@ -1629,9 +1635,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             // against whatever the benchmark iterations left on the GPU. A pair
             // used for the first time here has no device state to inherit.
             if (validate) {
-                const keys2 = page.alloc(u8, capacity * kv_dim * @sizeOf(f32)) catch return;
+                const keys2 = try page.alloc(u8, capacity * kv_dim * @sizeOf(f32));
                 defer page.free(keys2);
-                const values2 = page.alloc(u8, capacity * kv_dim * @sizeOf(f32)) catch return;
+                const values2 = try page.alloc(u8, capacity * kv_dim * @sizeOf(f32));
                 defer page.free(values2);
                 ctx.keys = keys2;
                 ctx.values = values2;
@@ -1643,11 +1649,11 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         .rms_norm_multi => {
             const n_tok = batched_n_tok;
             const n_heads = 8;
-            const head_dim = 128;
+            const head_dim = default_head_dim;
             const total = n_tok * n_heads * head_dim;
-            const x = page.alloc(f32, total) catch return;
+            const x = try page.alloc(f32, total);
             defer page.free(x);
-            const w_norm = page.alloc(f32, head_dim) catch return;
+            const w_norm = try page.alloc(f32, head_dim);
             defer page.free(w_norm);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1669,9 +1675,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .add_aliased, .silu_mul_aliased => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             fillSyntheticF32(y, synthetic_x_mod + 1, synthetic_x_scale, synthetic_x_offset);
@@ -1692,14 +1698,14 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
 
         // ── Ops the model uses that no benchmark reached ─────────
         .deinterleave, .split_q_gate => {
-            const n_heads = 32;
-            const head_dim = 128;
+            const n_heads = default_n_heads;
+            const head_dim = default_head_dim;
             const total = n_heads * head_dim * 2; // interleaved pairs
-            const x = page.alloc(f32, total) catch return;
+            const x = try page.alloc(f32, total);
             defer page.free(x);
-            const a = page.alloc(f32, total / 2) catch return;
+            const a = try page.alloc(f32, total / 2);
             defer page.free(a);
-            const b = page.alloc(f32, total / 2) catch return;
+            const b = try page.alloc(f32, total / 2);
             defer page.free(b);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
 
@@ -1718,13 +1724,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .add_rms_norm, .rms_norm_add, .gelu_mul, .clamped_silu_mul => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const w_norm = page.alloc(f32, n) catch return;
+            const w_norm = try page.alloc(f32, n);
             defer page.free(w_norm);
-            const out = page.alloc(f32, n) catch return;
+            const out = try page.alloc(f32, n);
             defer page.free(out);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             fillSyntheticF32(y, synthetic_x_mod + 1, synthetic_x_scale, synthetic_x_offset);
@@ -1749,9 +1755,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .sigmoid_mul, .add_scaled => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             fillSyntheticF32(y, synthetic_x_mod + 1, synthetic_x_scale, synthetic_x_offset);
@@ -1780,12 +1786,12 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             // it reported a flat 1.0 relative error because Metal flushes the
             // denormal f16 scales those bytes decode to while the CPU keeps
             // them.
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             const blocks_per_row = @divCeil(n, quant_group_size);
-            const w = page.alloc(u8, k * blocks_per_row * q8_0_block_bytes) catch return;
+            const w = try page.alloc(u8, k * blocks_per_row * q8_0_block_bytes);
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1806,14 +1812,14 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gemv_multi, .emb_lookup => {
-            const x = page.alloc(f32, k) catch return;
+            const x = try page.alloc(f32, k);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const y2 = page.alloc(f32, n) catch return;
+            const y2 = try page.alloc(f32, n);
             defer page.free(y2);
             // f32 weights: gemvT and embLookup both index raw f32 rows.
-            const w = page.alloc(f32, n * k) catch return;
+            const w = try page.alloc(f32, n * k);
             defer page.free(w);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             fillSyntheticF32(w, synthetic_x_mod + 3, synthetic_x_scale, synthetic_x_offset);
@@ -1829,12 +1835,10 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             };
             const timing = switch (kernel) {
                 .gemv_multi => collectTiming(runGemvMulti, &ctx, iters),
-                .gemv_t => collectTiming(runGemvT, &ctx, iters),
                 else => collectTiming(runEmbLookup, &ctx, iters),
             };
             if (validate) switch (kernel) {
                 .gemv_multi => validateVsCpu(runGemvMulti, refillNone, &ctx, y, allocator, io, @tagName(kernel), be_name),
-                .gemv_t => validateVsCpu(runGemvT, refillNone, &ctx, y, allocator, io, @tagName(kernel), be_name),
                 else => validateVsCpu(runEmbLookup, refillNone, &ctx, y, allocator, io, @tagName(kernel), be_name),
             };
             emitJson(@tagName(kernel), be_name, timing, computeGbps(n * k * @sizeOf(f32), timing.min_ns), 0, iters);
@@ -1843,7 +1847,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         .rope_mrope => {
             const n_heads = default_n_heads;
             const head_dim = default_head_dim;
-            const x = page.alloc(f32, n_heads * head_dim) catch return;
+            const x = try page.alloc(f32, n_heads * head_dim);
             defer page.free(x);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             var ctx = BenchCtx{ .be = be, .x = x, .n_heads = n_heads, .head_dim = head_dim, .n = n, .k = k };
@@ -1853,9 +1857,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .all_reduce_add => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
             fillSyntheticF32(y, synthetic_x_mod + 1, synthetic_x_scale, synthetic_x_offset);
@@ -1867,15 +1871,15 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .rms_norm => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const w_norm = page.alloc(f32, n) catch return;
+            const w_norm = try page.alloc(f32, n);
             defer page.free(w_norm);
-            const out = page.alloc(f32, n) catch return;
+            const out = try page.alloc(f32, n);
             defer page.free(out);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
-            for (w_norm) |*v| v.* = 1.0;
+            @memset(w_norm, 1.0);
 
             var ctx = BenchCtx{
                 .be = be,
@@ -1894,9 +1898,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .silu => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1917,9 +1921,9 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .gelu => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1938,7 +1942,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .softmax => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1957,7 +1961,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .l2_norm => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -1976,11 +1980,11 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .add => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const out = page.alloc(f32, n) catch return;
+            const out = try page.alloc(f32, n);
             defer page.free(out);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -2002,11 +2006,11 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         },
 
         .mul => {
-            const x = page.alloc(f32, n) catch return;
+            const x = try page.alloc(f32, n);
             defer page.free(x);
-            const y = page.alloc(f32, n) catch return;
+            const y = try page.alloc(f32, n);
             defer page.free(y);
-            const out = page.alloc(f32, n) catch return;
+            const out = try page.alloc(f32, n);
             defer page.free(out);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -2032,7 +2036,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             const n_heads: usize = if (head_dim > 0) n / head_dim else 1;
             const total = n_heads * head_dim;
 
-            const x = page.alloc(f32, total) catch return;
+            const x = try page.alloc(f32, total);
             defer page.free(x);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
@@ -2074,13 +2078,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             };
             const is_turbo = kv_type != .f32;
 
-            const q = page.alloc(f32, total_q) catch return;
+            const q = try page.alloc(f32, total_q);
             defer page.free(q);
-            const k_new = page.alloc(f32, kv_dim) catch return;
+            const k_new = try page.alloc(f32, kv_dim);
             defer page.free(k_new);
-            const v_new = page.alloc(f32, kv_dim) catch return;
+            const v_new = try page.alloc(f32, kv_dim);
             defer page.free(v_new);
-            const sdpa_out = page.alloc(f32, total_q) catch return;
+            const sdpa_out = try page.alloc(f32, total_q);
             defer page.free(sdpa_out);
 
             fillSyntheticF32(q, sdpa_q_mod, sdpa_q_scale, sdpa_q_offset);
@@ -2090,14 +2094,14 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
 
             // Dummy x/y for BenchCtx (unused by SDPA runner)
-            const dummy = page.alloc(f32, 1) catch return;
+            const dummy = try page.alloc(f32, 1);
             defer page.free(dummy);
 
             // Allocate KV buffers at this scope so defers outlive the benchmark.
             const kv_bytes = if (is_turbo) kv_quant.kvSliceBytes(kv_type, total_kv_elems) else total_kv_elems * @sizeOf(f32);
-            const keys_buf = page.alloc(u8, kv_bytes) catch return;
+            const keys_buf = try page.alloc(u8, kv_bytes);
             defer page.free(keys_buf);
-            const values_buf = page.alloc(u8, kv_bytes) catch return;
+            const values_buf = try page.alloc(u8, kv_bytes);
             defer page.free(values_buf);
 
             if (is_turbo) {
@@ -2105,7 +2109,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                 @memset(values_buf, 0);
 
                 // Pre-fill KV cache with quantized synthetic data
-                const tmp = page.alloc(f32, kv_dim) catch return;
+                const tmp = try page.alloc(f32, kv_dim);
                 defer page.free(tmp);
                 for (0..seq_len - 1) |pos| {
                     fillSyntheticF32(tmp, sdpa_k_mod + pos, sdpa_kv_scale, sdpa_k_offset);
@@ -2172,7 +2176,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
 /// Parameters:
 ///   - allocator: Memory allocator for model/tokenizer init.
 ///   - cli: Parsed CLI arguments (model_path, backend, n = gen_tokens).
-fn runE2e(allocator: std.mem.Allocator, cli: CliArgs) u8 {
+fn runE2e(allocator: std.mem.Allocator, io: std.Io, cli: CliArgs) u8 {
     // model_path guaranteed by parseCli validation
     const model_path = cli.model_path.?;
     const gen_tokens = cli.n;
@@ -2227,8 +2231,7 @@ fn runE2e(allocator: std.mem.Allocator, cli: CliArgs) u8 {
 
     // ── Initialize backend ───────────────────────────────────────
     var bs = BackendState{};
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    bs.init(allocator, cli.backend, threaded.io(), 0);
+    bs.init(allocator, cli.backend, io, 0);
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
     const be_name = bs.name;
@@ -2269,8 +2272,7 @@ fn runE2e(allocator: std.mem.Allocator, cli: CliArgs) u8 {
     }
 
     // ── Initialize model and run inference ────────────────────────
-    runE2eWithArch(allocator, arch, fmt, be, be_name, &tok, tok_kind, eos_id, gen_tokens, name, quant);
-    return 0;
+    return if (runE2eWithArch(allocator, arch, fmt, be, be_name, &tok, tok_kind, eos_id, gen_tokens, name, quant)) 0 else 1;
 }
 
 /// Dispatches to the correct model type based on architecture, initializes
@@ -2287,21 +2289,22 @@ fn runE2eWithArch(
     gen_tokens: usize,
     model_name: []const u8,
     quant: []const u8,
-) void {
+) bool {
     const ModelStorage = model_mod.ModelStorage;
     var mdl = ModelStorage.initFromArch(arch, allocator, fmt, be, 0, .f32, .f32, 0, 0, null, 0, 1) catch |e| {
         eprint("Error: failed to initialize {s}: {}\n", .{ arch.displayName(), e });
-        return;
+        return false;
     };
     defer mdl.deinit();
     mdl.fixBlockAllocator();
 
     var model_if = mdl.model();
-    runE2eInference(&model_if, tok, tok_kind, eos_id, gen_tokens, be_name, model_name, quant, arch);
+    return runE2eInference(allocator, &model_if, tok, tok_kind, eos_id, gen_tokens, be_name, model_name, quant, arch);
 }
 
 /// Core e2e inference loop: encode prompt, prefill, generate, and emit JSON.
 fn runE2eInference(
+    allocator: std.mem.Allocator,
     mdl: *Model,
     tok: *BpeTokenizer,
     tok_kind: TokenizerKind,
@@ -2311,30 +2314,29 @@ fn runE2eInference(
     model_name: []const u8,
     quant: []const u8,
     arch: Arch,
-) void {
-    const page_alloc = std.heap.page_allocator;
+) bool {
 
     // Format prompt with chat template
     const template = arch.chatTemplate();
-    const formatted = template.format(page_alloc, null, e2e_prompt) catch {
+    const formatted = template.format(allocator, null, e2e_prompt) catch {
         eprint("Error: failed to format prompt\n", .{});
-        return;
+        return false;
     };
-    defer page_alloc.free(formatted);
+    defer allocator.free(formatted);
 
     // Encode prompt (token_ids allocated by tokenizer's internal allocator)
     const token_ids = switch (tok_kind) {
         .spm => tok.encodeSpm(formatted) catch {
             eprint("Error: failed to encode prompt\n", .{});
-            return;
+            return false;
         },
         .spm_no_dummy => tok.encodeSpmNoDummy(formatted) catch {
             eprint("Error: failed to encode prompt\n", .{});
-            return;
+            return false;
         },
         .bpe => tok.encode(formatted) catch {
             eprint("Error: failed to encode prompt\n", .{});
-            return;
+            return false;
         },
     };
     defer tok.allocator.free(token_ids);
@@ -2343,7 +2345,7 @@ fn runE2eInference(
     if (tok.bos_token_id > 0) {
         _ = mdl.forward(tok.bos_token_id) catch {
             eprint("Error: BOS forward failed\n", .{});
-            return;
+            return false;
         };
     }
 
@@ -2353,7 +2355,7 @@ fn runE2eInference(
     for (token_ids) |tid| {
         first_gen_token = mdl.forward(tid) catch |e| {
             eprint("Error: prefill failed: {}\n", .{e});
-            return;
+            return false;
         };
     }
     const prefill_ns = prefill_timer.read();
@@ -2374,7 +2376,10 @@ fn runE2eInference(
 
     for (0..gen_tokens -| 1) |_| {
         if (token_ids.len == 0 or last == eos_id) break;
-        const next = mdl.forward(last) catch break;
+        const next = mdl.forward(last) catch |e| {
+            eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, e });
+            return false;
+        };
         if (next == eos_id) break;
         last = next;
         token_count += 1;
@@ -2401,6 +2406,7 @@ fn runE2eInference(
         "{{\"mode\":\"e2e\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
         .{ model_name, quant, be_name, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
     );
+    return true;
 }
 
 const getQuantName = Format.getQuantName;
@@ -2415,19 +2421,21 @@ pub fn main(init: std.process.Init) u8 {
 
     // E2E mode: load model and run end-to-end inference benchmark
     if (cli.mode == .e2e) {
-        return runE2e(allocator, cli);
+        return runE2e(allocator, init.io, cli);
     }
 
     // Initialize backend
     var bs = BackendState{};
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    bs.init(allocator, cli.backend, threaded.io(), 0);
+    bs.init(allocator, cli.backend, init.io, 0);
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
     const be_name = bs.name;
 
     // Dispatch to kernel benchmark
-    benchKernel(cli.kernel.?, be, be_name, cli.n, cli.k, cli.iters, cli.reupload, cli.validate, allocator, threaded.io());
+    benchKernel(cli.kernel.?, be, be_name, cli.n, cli.k, cli.iters, cli.reupload, cli.validate, allocator, init.io) catch |err| {
+        eprint("Error: allocating benchmark buffers failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     return if (validation_failed) 1 else 0;
 }
 

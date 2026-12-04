@@ -98,23 +98,6 @@ pub fn acceptsEncoding(headers: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// True when the client asked to close the connection after this response
-/// (`Connection: close`), or sent an HTTP/1.0 request without `keep-alive`
-/// (HTTP/1.0 closes by default). HTTP/1.1 clients keep the connection open
-/// by default, so a missing header means reuse is wanted.
-pub fn wantsConnectionClose(headers: []const u8, version: []const u8) bool {
-    if (getHeaderValue(headers, "connection")) |conn| {
-        var tokens = std.mem.splitScalar(u8, conn, ',');
-        while (tokens.next()) |raw| {
-            const token = std.mem.trim(u8, raw, " \t");
-            if (std.ascii.eqlIgnoreCase(token, "close")) return true;
-        }
-        return false;
-    }
-    // No Connection header: HTTP/1.1 defaults to keep-alive, HTTP/1.0 to close.
-    return std.ascii.eqlIgnoreCase(version, "HTTP/1.0");
-}
-
 /// True when `If-None-Match` is `*` or lists `etag` (strong or weak).
 pub fn ifNoneMatch(headers: []const u8, etag: []const u8) bool {
     const inm = getHeaderValue(headers, "if-none-match") orelse return false;

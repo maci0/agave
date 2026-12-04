@@ -482,9 +482,7 @@ pub fn listModelFiles(allocator: Allocator, repo: []const u8, token: ?[]const u8
     const arena_alloc = arena.allocator();
 
     // Build API URL: {endpoint}/api/models/{repo}
-    const url = arena_alloc.print("{s}/api/models/{s}", .{ try hfApiBase(), repo }) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const url = try arena_alloc.print("{s}/api/models/{s}", .{ try hfApiBase(), repo });
 
     const body = httpGet(allocator, url, token) catch |err| {
         switch (err) {
@@ -538,9 +536,8 @@ fn parseModelListing(allocator: Allocator, body: []const u8) (PullError || Alloc
     errdefer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, body, .{}) catch
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, body, .{}) catch
         return PullError.ApiResponseInvalid;
-    const root = parsed.value;
 
     const sha_val = if (root == .object) root.object.get("sha") else null;
     const commit_sha: []const u8 = if (sha_val) |sv| switch (sv) {
@@ -891,9 +888,7 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
 /// Slashes in the repo name are replaced with `--` per HF convention.
 pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocator.Error)![]u8 {
     // Replace '/' with '--' in repo name.
-    const repo_escaped = replaceSlashes(allocator, repo) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const repo_escaped = try replaceSlashes(allocator, repo);
     defer allocator.free(repo_escaped);
 
     // HF_HOME takes highest precedence (e.g. /data/huggingface)
@@ -920,25 +915,7 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
 
 /// Replace all occurrences of '/' with '--' in a string.
 fn replaceSlashes(allocator: Allocator, input: []const u8) Allocator.Error![]u8 {
-    var slash_count: usize = 0;
-    for (input) |c| {
-        if (c == '/') slash_count += 1;
-    }
-
-    const out_len = std.math.add(usize, input.len, slash_count) catch return error.OutOfMemory; // each '/' becomes '--' (1 extra char)
-    var result = try allocator.alloc(u8, out_len);
-    var out_idx: usize = 0;
-    for (input) |c| {
-        if (c == '/') {
-            result[out_idx] = '-';
-            result[out_idx + 1] = '-';
-            out_idx += 2;
-        } else {
-            result[out_idx] = c;
-            out_idx += 1;
-        }
-    }
-    return result;
+    return std.mem.replaceOwned(u8, allocator, input, "/", "--");
 }
 
 /// Create a directory path, ignoring if it already exists.
