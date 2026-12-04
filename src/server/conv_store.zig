@@ -477,34 +477,27 @@ fn parse(allocator: Allocator, data: []const u8) !ParseResult {
         seen_len += 1;
         const title_raw = json.extractField(obj, "title") orelse "";
         const title_un = try json.jsonUnescapeOwned(allocator, title_raw);
+        defer allocator.free(title_un);
         // The writer clips titles on a character boundary, but this file is
         // user-editable, so clip again on load: a hand-edited title over the
         // cap must not reach the UI as a half-encoded character.
-        const title_prefix = term.utf8BytePrefix(title_un, max_title_len);
-        const title = allocator.dupe(u8, title_prefix) catch |err| {
-            allocator.free(title_un);
-            return err;
-        };
-        allocator.free(title_un);
+        const title = try allocator.dupe(u8, term.utf8BytePrefix(title_un, max_title_len));
+        errdefer allocator.free(title);
 
         var messages: []Message = &.{};
         if (json.extractObjectField(obj, "messages")) |msgs_arr| {
-            messages = parseMessages(allocator, msgs_arr, &truncated) catch |err| {
-                allocator.free(title);
-                return err;
-            };
+            messages = try parseMessages(allocator, msgs_arr, &truncated);
+        }
+        errdefer {
+            freeMessages(allocator, messages);
+            allocator.free(messages);
         }
 
-        convs.append(allocator, .{
+        try convs.append(allocator, .{
             .id = id,
             .title = title,
             .messages = messages,
-        }) catch |err| {
-            allocator.free(title);
-            freeMessages(allocator, messages);
-            allocator.free(messages);
-            return err;
-        };
+        });
     }
 
     return ParseResult{
@@ -550,32 +543,16 @@ fn parseMessages(allocator: Allocator, arr: []const u8, truncated: *bool) ![]Mes
             return error.CorruptStore;
 
         const content_raw = json.extractField(obj, "content") orelse "";
-        const content = try json.jsonUnescapeOwned(allocator, content_raw);
-
-        var tool_call_id: ?[]const u8 = null;
-        if (json.extractField(obj, "tool_call_id")) |tcid_raw| {
-            tool_call_id = json.jsonUnescapeOwned(allocator, tcid_raw) catch |err| {
-                // No tool_call_id to free yet, so only the content needs the wipe.
-                const owned = @constCast(content);
-                @memset(owned, 0);
-                allocator.free(owned);
-                return err;
-            };
-        }
-
-        list.append(allocator, .{
+        var msg: Message = .{
             .role = role,
-            .content = content,
-            .tool_call_id = tool_call_id,
-        }) catch |err| {
-            // Not yet in `list`, so the errdefer above does not see it.
-            freeMessage(allocator, .{
-                .role = role,
-                .content = content,
-                .tool_call_id = tool_call_id,
-            });
-            return err;
+            .content = try json.jsonUnescapeOwned(allocator, content_raw),
         };
+        // Not yet in `list`, so the errdefer above does not see it.
+        errdefer freeMessage(allocator, msg);
+        if (json.extractField(obj, "tool_call_id")) |tcid_raw| {
+            msg.tool_call_id = try json.jsonUnescapeOwned(allocator, tcid_raw);
+        }
+        try list.append(allocator, msg);
     }
     return try list.toOwnedSlice(allocator);
 }
