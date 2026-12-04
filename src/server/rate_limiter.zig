@@ -65,8 +65,8 @@ pub const RateLimiter = struct {
     /// Both buckets start at full capacity.
     pub fn init(req_per_min: u32, tokens_per_min: u32, io: Io) RateLimiter {
         const now = milliTimestamp();
-        const req_capacity = @as(f64, @floatFromInt(req_per_min));
-        const token_capacity = @as(f64, @floatFromInt(tokens_per_min));
+        const req_capacity: f64 = @floatFromInt(req_per_min);
+        const token_capacity: f64 = @floatFromInt(tokens_per_min);
 
         return .{
             .request_bucket = .{

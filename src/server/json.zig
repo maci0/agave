@@ -524,7 +524,7 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
             const raw = extractFloatField(body, "repetition_penalty") orelse 1.0;
             break :blk if (std.math.isFinite(raw) and raw > 0) raw else 1.0;
         },
-        .seed = if (extractIntField(body, "seed")) |s| @as(u64, @intCast(s)) else null,
+        .seed = if (extractIntField(body, "seed")) |s| @intCast(s) else null,
         .logprobs = extractBoolField(body, "logprobs"),
         .top_logprobs = @intCast(@min(extractIntField(body, "top_logprobs") orelse 0, 20)),
         .stream_include_usage = blk: {

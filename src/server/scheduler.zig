@@ -69,11 +69,8 @@ const kv_slot_bits: usize = 64;
 
 /// Lowest free KV sequence in `mask`, or null when all are taken.
 fn firstFreeSlot(mask: u64, slots: usize) ?u32 {
-    const n = @min(slots, kv_slot_bits);
-    for (0..n) |i| {
-        if (mask & (@as(u64, 1) << @intCast(i)) == 0) return @intCast(i);
-    }
-    return null;
+    const i = @ctz(~mask);
+    return if (i < @min(slots, kv_slot_bits)) i else null;
 }
 
 /// Initial token output buffer capacity per request.

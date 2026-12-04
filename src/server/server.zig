@@ -312,7 +312,7 @@ fn configureSchedulerSampling(req: *scheduler.Request, sampling: SamplingParams)
     req.mirostat_tau = sampling.mirostat_tau;
     req.mirostat_eta = sampling.mirostat_eta;
     req.mirostat_mu = sampling.mirostat_tau * 2.0;
-    const n_bias = @min(sampling.logit_bias_count, @as(u32, @intCast(req.logit_bias_ids.len)));
+    const n_bias: u32 = @min(sampling.logit_bias_count, req.logit_bias_ids.len);
     req.logit_bias_count = n_bias;
     @memcpy(req.logit_bias_ids[0..n_bias], sampling.logit_bias_ids[0..n_bias]);
     @memcpy(req.logit_bias_vals[0..n_bias], sampling.logit_bias_vals[0..n_bias]);
@@ -1977,11 +1977,7 @@ fn splitThinkingWith(text: []const u8, think_open: []const u8, think_close: []co
     if (std.mem.startsWith(u8, text, think_open)) {
         if (std.mem.find(u8, text, think_close)) |end| {
             const reasoning = text[think_open.len..end];
-            const content = blk2: {
-                var s = text[end + think_close.len ..];
-                while (s.len > 0 and (s[0] == 32 or s[0] == 9 or s[0] == 13 or s[0] == 10)) s = s[1..];
-                break :blk2 s;
-            };
+            const content = std.mem.trimStart(u8, text[end + think_close.len ..], " \t\r\n");
             return .{ .reasoning = reasoning, .content = content };
         }
     }
@@ -1989,12 +1985,7 @@ fn splitThinkingWith(text: []const u8, think_open: []const u8, think_close: []co
     if (std.mem.find(u8, text, think_open)) |start| {
         if (std.mem.find(u8, text[start..], think_close)) |rel_end| {
             const reasoning = text[start + think_open.len .. start + rel_end];
-            const after = text[start + rel_end + think_close.len ..];
-            const content = blk2: {
-                var s = after;
-                while (s.len > 0 and (s[0] == 32 or s[0] == 9 or s[0] == 13 or s[0] == 10)) s = s[1..];
-                break :blk2 s;
-            };
+            const content = std.mem.trimStart(u8, text[start + rel_end + think_close.len ..], " \t\r\n");
             return .{ .reasoning = reasoning, .content = if (content.len > 0) content else text[0..start] };
         }
     }
@@ -4664,9 +4655,9 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     defer if (injected_ids) |ids| g_server.allocator.free(ids);
     var token_ids: []const u32 = if (injected_ids) |ids| ids else raw_token_ids;
     // Apply truncation_side: if prompt exceeds ctx_size, trim left or right.
-    if (g_server.ctx_size > 0 and token_ids.len > @as(usize, g_server.ctx_size)) {
+    if (g_server.ctx_size > 0 and token_ids.len > g_server.ctx_size) {
         const orig_len = token_ids.len;
-        const limit = @as(usize, g_server.ctx_size);
+        const limit: usize = g_server.ctx_size;
         token_ids = switch (sampling.truncation_side) {
             .right => token_ids[0..limit], // keep prefix
             .left => token_ids[token_ids.len - limit ..], // keep suffix (recency)
@@ -6200,7 +6191,6 @@ fn resolveAnthropicToolInput(allocator: Allocator, tc_json: []const u8, call_idx
         return .{ .obj = "{}" };
     }
     // Unescape allocated a new buffer; hand ownership to the caller.
-    errdefer allocator.free(@constCast(unescaped));
     const trimmed = std.mem.trim(u8, unescaped, " \t\r\n");
     if (isCompleteJsonObject(trimmed)) return .{ .obj = trimmed, .owned = @constCast(unescaped) };
     std.log.warn("req={d} tool call {d}: arguments not a JSON object, substituting {{}}", .{ log_request_id, call_idx });
