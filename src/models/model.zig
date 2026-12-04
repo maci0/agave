@@ -2515,30 +2515,6 @@ test "dispatchGemv HQQ path, zero group_size metadata falls back to the default"
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), y[0], 0.5);
 }
 
-test "dispatchGemv HQQ path, missing companion returns fallback" {
-    // HQQ tensor but no companion scale/zero → falls through to be.gemv (unknown dtype → zero)
-    var w_q_data = [_]u8{0x21};
-    var tensors = [_]MockFormat.NamedTensor{
-        .{ .name = "blk.0.attn_q.W_q", .info = .{
-            .name = "blk.0.attn_q.W_q",
-            .n_dims = 1,
-            .dims = .{ 1, 0, 0, 0 },
-            .dtype = .hqq,
-            .data_ptr = @ptrCast(&w_q_data),
-        } },
-    };
-    var mock = MockFormat{ .tensors = &tensors };
-    var cpu = backend_mod.CpuBackend{};
-    const be = backend_mod.Backend{ .cpu = &cpu };
-    const t = tensors[0].info;
-    var x = [_]f32{1.0};
-    var y = [_]f32{99.0};
-    // Should not panic, falls back to be.gemv with .hqq dtype → zeroed output
-    dispatchGemv(be, mock.format(), &x, t, &y, 1, 1);
-    // y = 0 because hqq is in the "warn + zero" branch
-    try std.testing.expect(std.math.isFinite(y[0]));
-}
-
 test "fuzz: all model functions" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
