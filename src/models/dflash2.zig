@@ -282,6 +282,8 @@ pub const DFlash2Model = struct {
             std.log.err("dflash2: unsupported block_size {d} (max {d})", .{ self.block_size, max_block_size });
             return error.MissingTensor;
         }
+        // proposeBlock looks the mask token up in the target embedding table.
+        if (self.mask_token_id >= self.vocab_size) return error.InvalidModelConfig;
         if (self.conv_group == 0 or self.n_embd % self.conv_group != 0) {
             std.log.err("dflash2: conv_group_size {d} must divide hidden_size {d}", .{ self.conv_group, self.n_embd });
             return error.MissingTensor;
@@ -1363,4 +1365,16 @@ test "dflash2 init rejects a selector codebook with no fixed row size" {
         if (std.mem.eql(u8, nt.name, "candidate_selector.successor_codebook")) nt.info.dtype = .mlx_q;
     }
     try std.testing.expectError(error.UnsupportedTensorType, t.load(TestDFlash2.ctx));
+}
+
+test "dflash2 init rejects a mask token outside the vocabulary" {
+    const t = try std.testing.allocator.create(TestDFlash2);
+    defer std.testing.allocator.destroy(t);
+    t.initWeights();
+    var meta = TestDFlash2.meta_u32;
+    for (&meta) |*m| {
+        if (std.mem.eql(u8, m.key, "dflash.mask_token_id")) m.value = TestDFlash2.vocab;
+    }
+    t.mock.meta_u32 = &meta;
+    try std.testing.expectError(error.InvalidModelConfig, t.load(TestDFlash2.ctx));
 }
