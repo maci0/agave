@@ -1,3 +1,5 @@
+//! Metal SDPA against the CPU backend through the shared dual-delta harness.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const backend = @import("backend");

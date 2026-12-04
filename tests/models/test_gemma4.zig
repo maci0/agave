@@ -1,3 +1,6 @@
+//! Golden-output test for Gemma4 26B-A4B: runs agave on the model at `model_path` and
+//! checks it with tests/golden/verify_output.py (golden_harness.zig).
+
 const golden = @import("golden_harness.zig");
 
 const model_path = "models/lmstudio-community/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_K_M.gguf";

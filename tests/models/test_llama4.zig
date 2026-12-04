@@ -1,3 +1,6 @@
+//! Golden-output test for Llama 4: runs agave on the model at `model_path` and
+//! checks it with tests/golden/verify_output.py (golden_harness.zig).
+
 const golden = @import("golden_harness.zig");
 
 const model_path = "models/llama-4/llama-4.gguf";

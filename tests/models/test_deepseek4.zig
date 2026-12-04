@@ -1,3 +1,6 @@
+//! Golden-output test for DeepSeek V4: runs agave on the model at `model_path` and
+//! checks it with tests/golden/verify_output.py (golden_harness.zig).
+
 const golden = @import("golden_harness.zig");
 
 const model_path = "models/deepseek-v4/deepseek-v4.gguf";
