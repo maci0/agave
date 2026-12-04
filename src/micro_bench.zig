@@ -223,6 +223,7 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
     _ = args_iter.skip(); // skip program name
 
     var n_was_set = false;
+    var k_was_set = false;
     var result = CliArgs{
         .mode = .kernel,
         .kernel = null,
@@ -288,6 +289,7 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
                 eprint("Run 'agave-bench --help' for more information.\n", .{});
                 std.process.exit(2);
             };
+            k_was_set = true;
         } else if (getArgValue(args_slice, &i, "--warmup-ms")) |v| {
             const ms = std.fmt.parseInt(u64, v, 10) catch {
                 eprint("Error: invalid value for --warmup-ms: '{s}'\n", .{v});
@@ -343,6 +345,15 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
     if (result.mode == .e2e and !n_was_set) {
         result.n = default_gen_tokens;
     }
+    // SDPA reads -n as heads and -k as head_dim; 0 selects its own defaults
+    // (default_n_heads, default_head_dim) instead of the GEMV dimensions.
+    if (result.kernel) |kern| switch (kern) {
+        .sdpa, .sdpa_f16, .sdpa_turbo4, .sdpa_turbo3, .sdpa_turbo2 => {
+            if (!n_was_set) result.n = 0;
+            if (!k_was_set) result.k = 0;
+        },
+        else => {},
+    };
 
     // Validate e2e mode requires --model before we spend time initializing backends
     if (result.mode == .e2e and result.model_path == null) {
@@ -472,7 +483,9 @@ fn printUsage() void {
         \\  -v, --version    Print version and exit
         \\  -n, --n <N>      Kernel: output dimension [default: 4096]
         \\                   E2E: tokens to generate [default: 10]
+        \\                   sdpa*: attention heads [default: 32]
         \\  -k, --k <K>      Input dimension for GEMV [default: 4096]
+        \\                   sdpa*: head dimension [default: 128]
         \\  --iters <N>      Number of timed iterations [default: 100, max: 1000]
         \\  --warmup-ms <N>  Sustained work before sampling, in ms [default: 200].
         \\                   Covers the GPU clock ramp; 0 for correctness runs.
@@ -2161,6 +2174,7 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                 .sdpa_turbo4 => "sdpa_turbo4",
                 .sdpa_turbo3 => "sdpa_turbo3",
                 .sdpa_turbo2 => "sdpa_turbo2",
+                .sdpa_f16 => "sdpa_f16",
                 else => "sdpa",
             };
             emitJson(kernel_name, be_name, timing, computeGbps(total_bytes, timing.min_ns), computeGflops(total_flops, timing.min_ns), iters);
