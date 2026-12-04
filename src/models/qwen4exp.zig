@@ -401,6 +401,21 @@ pub const Qwen4ExpModel = struct {
         }
     }
 
+    /// Reject PLE metadata whose hashed rows can fall outside the table.
+    /// `pleRowIndices` yields `offset` when the head's vocab is 0, else a
+    /// row in `[offset, offset + vocab)`; `applyPle` reads rows of
+    /// `ple_head_dim` elements.
+    fn checkPleRows(self: *const Qwen4ExpModel) error{ MissingTensor, InvalidModelConfig }!void {
+        if (self.ple_head_dim == 0) return error.InvalidModelConfig;
+        const table = try self.globalT("per_layer_token_embd.weight");
+        const rows: u64 = table.numElements() / self.ple_head_dim;
+        for (self.ple_offsets[0..self.ple_n_heads], self.ple_vocabs[0..self.ple_n_heads]) |off, vs| {
+            const end = std.math.add(u64, off, @max(vs, 1)) catch return error.InvalidModelConfig;
+            // Rows are u32 in `ple_rows`.
+            if (end > rows or end - 1 > std.math.maxInt(u32)) return error.InvalidModelConfig;
+        }
+    }
+
     /// Fail at load on any weight `step` needs, so generation never stops on
     /// a missing tensor. The norms are checked by `warmNormCache` and the
     /// gated-DeltaNet constants by `allocStates`.
@@ -556,6 +571,7 @@ pub const Qwen4ExpModel = struct {
         }
 
         try self.requireTensors();
+        if (self.ple_layer_mask != 0) try self.checkPleRows();
         try self.allocScratch(allocator);
         try self.allocStates(allocator);
         try self.warmNormCache();
@@ -1440,6 +1456,7 @@ const Q4Synth = struct {
         experts_active: u32 = 2,
         compress_ratio: u32 = 4,
         ctx: u32 = 16,
+        ple_vocab: u64 = 8,
     };
 
     const Spec = struct { name: []const u8, n_dims: u32, dims: [3]usize };
@@ -1511,17 +1528,18 @@ const Q4Synth = struct {
 
     const MetaU32 = struct { key: []const u8, value: u32 };
     const n_meta = 26;
-    // PLE rows: head 0 hashes into [0, 8), head 1 into [8, 16).
+    // PLE rows: with the default vocab of 8 per head, head 0 hashes into
+    // [0, 8) and head 1 into [8, 16), the table's 16 rows.
     const ple_layers = [_]u32{0};
     const ple_multipliers = [_]u64{ 3, 5 };
     const ple_offsets = [_]u64{ 0, 8 };
-    const ple_vocabs = [_]u64{ 8, 8 };
 
     weights: [f32_count]f32,
     norm_w: [f16_count]u16,
     tensors: [n_tensors]TensorInfo,
     meta: [n_meta]MetaU32,
     ratios: [1]u32,
+    ple_vocabs: [2]u64,
     ctx: u32,
     cpu_be: CpuBackend,
 
@@ -1570,6 +1588,7 @@ const Q4Synth = struct {
         };
         self.ratios = .{cfg.compress_ratio};
         self.ctx = cfg.ctx;
+        self.ple_vocabs = @splat(cfg.ple_vocab);
         self.cpu_be = .{};
     }
 
@@ -1597,10 +1616,11 @@ const Q4Synth = struct {
         if (std.mem.eql(u8, key, "qwen4exp.attention.compress_ratios")) return &self.ratios;
         return null;
     }
-    fn getU64ArrayFn(_: *anyopaque, key: []const u8) ?[]const u64 {
+    fn getU64ArrayFn(ptr: *anyopaque, key: []const u8) ?[]const u64 {
+        const self: *Q4Synth = @ptrCast(@alignCast(ptr));
         if (std.mem.eql(u8, key, "qwen4exp.ple.layer_multipliers")) return &ple_multipliers;
         if (std.mem.eql(u8, key, "qwen4exp.ple.head_offsets")) return &ple_offsets;
-        if (std.mem.eql(u8, key, "qwen4exp.ple.head_vocab_sizes")) return &ple_vocabs;
+        if (std.mem.eql(u8, key, "qwen4exp.ple.head_vocab_sizes")) return &self.ple_vocabs;
         return null;
     }
     fn nullStrFn(_: *anyopaque, _: []const u8) ?[]const u8 {
@@ -1692,4 +1712,16 @@ test "Qwen4Exp decode allocates nothing after init" {
     const after_init = failing.allocations;
     for (0..8) |i| _ = try m.forward(@intCast(i));
     try std.testing.expectEqual(after_init, failing.allocations);
+}
+
+test "Qwen4Exp init rejects PLE rows past the embedding table" {
+    const s = try std.testing.allocator.create(Q4Synth);
+    defer std.testing.allocator.destroy(s);
+    // Head 1 would hash into [8, 17) of a 16-row table.
+    s.init(.{ .ple_vocab = 9 });
+    try std.testing.expectError(error.InvalidModelConfig, s.load(std.testing.allocator));
+    // A zero vocab pins the head to its offset row, which must exist.
+    s.init(.{ .ple_vocab = 0 });
+    var m = try s.load(std.testing.allocator);
+    m.deinit();
 }
