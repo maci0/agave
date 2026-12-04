@@ -294,13 +294,21 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
                 eprint("Run 'agave-bench --help' for more information.\n", .{});
                 std.process.exit(2);
             };
-            warmup_ns = ms * std.time.ns_per_ms;
+            warmup_ns = std.math.mul(u64, ms, std.time.ns_per_ms) catch {
+                eprint("Error: --warmup-ms {d} overflows\n", .{ms});
+                std.process.exit(2);
+            };
         } else if (getArgValue(args_slice, &i, "--iters")) |v| {
             result.iters = std.fmt.parseInt(usize, v, 10) catch {
                 eprint("Error: invalid value for --iters: '{s}'\n", .{v});
                 eprint("Run 'agave-bench --help' for more information.\n", .{});
                 std.process.exit(2);
             };
+            // collectTiming reads samples[0]: zero iterations would read undefined memory.
+            if (result.iters == 0) {
+                eprint("Error: --iters must be at least 1\n", .{});
+                std.process.exit(2);
+            }
             if (result.iters > max_samples) {
                 eprint("Warning: clamping iters to {d}\n", .{max_samples});
                 result.iters = max_samples;
