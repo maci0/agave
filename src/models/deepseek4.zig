@@ -68,12 +68,18 @@ const max_compressor_dim: usize = 2048;
 const max_batched_q4_tokens: usize = 128;
 /// Largest weight `copyWeightsToHeap` copies; bigger ones stay on the mmap.
 const max_heap_copy_bytes: usize = 256 * 1024 * 1024;
+/// Most-recently-used experts per layer prefetched ahead of use.
+const lookahead_prefetch_experts: usize = 6;
 /// Cap on GGUF `context_length` when the caller passes no ctx_size.
 const max_metadata_ctx: u32 = 65536;
 /// MTP stack buffers are sized for DeepSeek V4 Flash dims.
 const mtp_max_embd: usize = 4096;
 const mtp_max_kv_lora_rank: usize = 512;
 const mtp_max_q_lora_rank: usize = 1024;
+/// MTP attention skips V rows whose softmax weight is below this.
+const mtp_sparse_v_threshold: f32 = 1e-7;
+/// Added to the MTP softmax denominator so an all-underflow row stays finite.
+const mtp_softmax_eps: f32 = 1e-10;
 
 const NormCacheEntry = struct { key: usize, data: []f32 };
 
@@ -1384,7 +1390,7 @@ pub const Ds4Model = struct {
                     // Optional: the pooled vector is used unnormalized without it.
                     if (self.layerTensor(li, "attn_compressor_norm.weight")) |cn| {
                         const norm_w = self.normAsF32(cn, kd);
-                        var comp_first = compressed[0..kd];
+                        const comp_first = compressed[0..kd];
                         plainRmsNorm(comp_first, self.rms_eps);
                         for (0..kd) |i| comp_first[i] *= norm_w[i];
                     }
@@ -2125,7 +2131,7 @@ pub const Ds4Model = struct {
                 inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                     if (self.layerTensor(li + 1, tensor_name)) |t| {
                         const stride = ds4ExpertStride(t, self.n_experts);
-                        ec.prefetchTopResidents(@intCast(li + 1), t.data_ptr, stride, 6);
+                        ec.prefetchTopResidents(@intCast(li + 1), t.data_ptr, stride, lookahead_prefetch_experts);
                     }
                 }
             }
@@ -2195,7 +2201,7 @@ pub const Ds4Model = struct {
     /// hyper-connection pre/post mixing, MLA attention, and MoE FFN, then apply
     /// the output HC head, final RMS norm, and LM head projection.
     /// Returns the argmax next-token ID. Advances `kv_seq_len` by one.
-    pub fn forward(self: *Ds4Model, token_id: u32) !u32 {
+    pub fn forward(self: *Ds4Model, token_id: u32) model_mod.ForwardError!u32 {
         if (self.cancelled.load(.monotonic)) return error.Cancelled;
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         // Ensure dedicated CPU backend has the current thread pool.
@@ -2334,7 +2340,7 @@ pub const Ds4Model = struct {
         }
         if (self.pp_degree > 1 and self.pp_rank + 1 == self.pp_degree) {
             if (self.pp_transport) |transport| {
-                var tok_f32 = [1]f32{@floatFromInt(result)};
+                const tok_f32 = [1]f32{@floatFromInt(result)};
                 try transport.sendBuf(&tok_f32, 1);
             }
         }
@@ -2360,7 +2366,7 @@ pub const Ds4Model = struct {
     /// `depth` is the draft position for chaining; hidden-state chaining uses `mtp_hidden_buf`.
     /// Errors: `MissingTensor` without MTP weights or a required MTP tensor,
     /// `InvalidFormat` when the model dims exceed the MTP stack buffers.
-    pub fn mtpForward(self: *Ds4Model, token_id: u32, depth: u32) !u32 {
+    pub fn mtpForward(self: *Ds4Model, token_id: u32, depth: u32) model_mod.ForwardError!u32 {
         const mtp = self.mtp_weights orelse return error.MissingTensor;
         _ = depth;
         try self.checkMtpDims();
@@ -2557,11 +2563,11 @@ pub const Ds4Model = struct {
                 self.scores_buf[t] = @exp(self.scores_buf[t] - max_score);
                 sum_exp += self.scores_buf[t];
             }
-            const inv_sum: f32 = 1.0 / (sum_exp + 1e-10);
+            const inv_sum: f32 = 1.0 / (sum_exp + mtp_softmax_eps);
             @memset(ao_h, 0.0);
             for (0..self.mtp_kv_len) |t| {
                 const w = self.scores_buf[t] * inv_sum;
-                if (w < 1e-7) continue;
+                if (w < mtp_sparse_v_threshold) continue;
                 const kv_t = self.mtp_kv_cache[t * kd ..][0..kd];
                 const wv: V8 = @splat(w);
                 var vi: usize = 0;
@@ -2669,10 +2675,10 @@ pub const Ds4Model = struct {
     /// 4. **Grouped output LoRA:** 8-group × 1024-rank attention output projection
     ///    is non-standard and would need its own batched path.
     ///
-    /// The pf_* buffers are allocated for forward compatibility, a future
-    /// implementation can batch the MLA attention within each layer (as GLM-4 does)
-    /// while keeping HC, MoE, and compressor passes per-token.
-    pub fn prefill(self: *Ds4Model, token_ids: []const u32) !u32 {
+    /// A future implementation can batch the MLA attention within each layer
+    /// (as GLM-4 does) in the forwardTree pf_* buffers, while keeping HC, MoE,
+    /// and compressor passes per-token.
+    pub fn prefill(self: *Ds4Model, token_ids: []const u32) model_mod.ForwardError!u32 {
         var last: u32 = 0;
         for (token_ids) |tid| last = try self.forward(tid);
         return last;
@@ -3277,7 +3283,7 @@ pub const Ds4Model = struct {
         @memset(ao_h, 0.0);
         for (0..n_score) |pi| {
             const w = scores[pi] * inv;
-            if (w < 1e-6) continue;
+            if (w < sparse_v_threshold) continue;
             kv_quant.kvMulAccum(ao_h.ptr, w, kv_k_layer + (start_p + pi) * kv_elem_bytes, kd, self.kv_type);
         }
     }
@@ -3307,10 +3313,8 @@ pub const Ds4Model = struct {
                 std.debug.assert(ctx.n_tok <= max_batched_q4_tokens);
                 var q_dots: [max_batched_q4_tokens]f32 = undefined;
                 var x_sums: [max_batched_q4_tokens]f32 = undefined;
-                for (0..ctx.n_tok) |t_idx| {
-                    q_dots[t_idx] = 0;
-                    x_sums[t_idx] = 0;
-                }
+                @memset(q_dots[0..ctx.n_tok], 0);
+                @memset(x_sums[0..ctx.n_tok], 0);
 
                 const V = 8; // nibbles_per_u32
                 for (0..ctx.gpr) |g| {
@@ -3366,7 +3370,7 @@ pub const Ds4Model = struct {
         position_ids: []const u32,
         _: [*]const [8]u64, // ancestor_masks (unused, we use standard causal attention)
         n_nodes: u32,
-    ) !void {
+    ) model_mod.ForwardError!void {
         if (n_nodes == 0) return;
         const n: usize = n_nodes;
         if (n > self.chunk_size) return error.BufferTooLarge;
@@ -3719,7 +3723,7 @@ pub const Ds4Model = struct {
             inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                 if (self.layerTensor(li, tensor_name)) |t| {
                     const stride = ds4ExpertStride(t, self.n_experts);
-                    ec.prefetchTopResidents(@intCast(li), t.data_ptr, stride, 6);
+                    ec.prefetchTopResidents(@intCast(li), t.data_ptr, stride, lookahead_prefetch_experts);
                 }
             }
         }
@@ -3740,7 +3744,7 @@ pub const Ds4Model = struct {
                             const stride = ds4ExpertStride(t, ctx.model.n_experts);
                             // Touch first byte of each of the top-6 MRU experts
                             if (ctx.model.expert_cache) |ec2| {
-                                var top_ids: [6]u32 = undefined;
+                                var top_ids: [lookahead_prefetch_experts]u32 = undefined;
                                 const n_top = ec2.getTopResidents(@intCast(li), &top_ids);
                                 for (0..n_top) |i| {
                                     if (!isLocalExpert(top_ids[i], ctx.model.tp_rank, ctx.model.epDegree())) continue;
