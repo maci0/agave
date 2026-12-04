@@ -65,16 +65,9 @@ const view = @import("view.zig");
 const CacheBlock = view.CacheBlock;
 const KvF32View = view.KvF32View;
 
-/// Integer numerator/denominator for threshold check without float division:
-/// vram_used/vram_total > 0.90  ⟺  vram_used * eviction_denom > vram_total * eviction_numer
-const eviction_numer: usize = 9;
-const eviction_denom: usize = 10;
 /// Eviction cost multiplier for shared prefix blocks (ref_count > 1).
 /// Higher cost protects shared prefixes from thrashing.
 const shared_prefix_cost: f32 = 100.0;
-/// Upper bound on VRAM->RAM demotions one allocation may trigger before it
-/// falls through to the RAM and SSD tiers.
-const max_demotions: usize = 16;
 
 /// Block tier enum: VRAM (T0), RAM (T1), SSD (T2).
 pub const BlockTier = enum {
@@ -107,8 +100,8 @@ pub const TieredBlock = struct {
 };
 
 /// Tiered KV cache allocator supporting VRAM, RAM, and SSD tiers.
-/// Blocks are allocated from highest available tier, with automatic demotion
-/// when VRAM usage exceeds threshold (90%).
+/// Blocks are allocated from the highest tier with a free block. Promoting a
+/// block into a full VRAM tier demotes the coldest VRAM block to RAM.
 ///
 /// SSD tier: Sparse file with fixed-size block slots.
 /// Block offset = block_id × block_bytes. Blocks spilled to SSD have no RAM
@@ -366,17 +359,16 @@ pub const TieredKvCache = struct {
 
     /// Allocate a block from highest available tier.
     ///
-    /// Allocation state machine:
-    /// 1. Try VRAM free list first (fastest tier)
-    /// 2. If VRAM exhausted AND VRAM usage >90%, re-tag the coldest live VRAM
-    ///    block as RAM (counted in `demotions_vram_to_ram`), repeating until
-    ///    usage is under 90%. This frees no VRAM slot: the free list stays
-    ///    empty and the re-tagged block returns to the RAM free list when freed
-    /// 3. Fallback to RAM tier (the VRAM retry in step 1 cannot succeed)
-    /// 4. Fallback to SSD tier (promote from SSD to RAM before use)
-    /// 5. Return error if all tiers exhausted
+    /// Allocation order:
+    /// 1. VRAM free list (fastest tier)
+    /// 2. RAM free list
+    /// 3. SSD free list (fresh RAM backing, or a restore of its spill)
+    /// 4. `error.OutOfKvMemory` when all tiers are exhausted
     ///
-    /// Automatically triggers demotion when VRAM usage exceeds 90% threshold.
+    /// Allocation never demotes. Re-tagging a live VRAM block frees no VRAM
+    /// slot, so it would only move that block to RAM and, with RAM counted
+    /// full, spill a live block to SSD while RAM blocks were still free.
+    /// Demotion happens on promotion (`promoteToVram`), which needs the slot.
     ///
     /// Returns: Physical block ID.
     pub fn allocBlock(self: *TieredKvCache) !u32 {
@@ -387,35 +379,12 @@ pub const TieredKvCache = struct {
 
     /// Allocate without acquiring tier_lock. Caller must hold tier_lock.
     fn allocBlockInner(self: *TieredKvCache) !u32 {
-        // Try VRAM first, loop with bounded demotion attempts (avoids unbounded recursion)
-        var demotions: usize = 0;
-        while (demotions < max_demotions) : (demotions += 1) {
-            if (self.vram_free_list.items.len > 0) {
-                const block_id = self.vram_free_list.pop().?;
-                self.blocks[block_id].tier = .vram;
-                self.blocks[block_id].base.ref_count = 1;
-                self.blocks[block_id].base.used = 0;
-                _ = self.vram_used.fetchAdd(1, .monotonic);
-                return block_id;
-            }
-
-            // VRAM exhausted, check if we can evict (trigger at eviction_numer/eviction_denom).
-            // Integer comparison avoids float division on allocation path.
-            const vram_used = self.vram_used.load(.monotonic);
-            const vram_total = self.vram_block_count;
-
-            const lhs = std.math.mul(usize, vram_used, eviction_denom) catch std.math.maxInt(usize);
-            const rhs = std.math.mul(usize, vram_total, eviction_numer) catch 0;
-            if (lhs > rhs) {
-                // Demote coldest VRAM block to RAM (block stays in-use, just re-tagged)
-                const evicted = try self.demoteToRam(null);
-                std.log.debug("Demoted block {d} from VRAM to RAM (usage: {d:.1}%)", .{
-                    evicted,
-                    @as(f32, @floatFromInt(vram_used)) / @as(f32, @floatFromInt(vram_total)) * 100.0,
-                });
-                continue; // re-check: vram_used decreased, eventually falls below threshold
-            }
-            break; // no eviction possible, fall through to RAM/SSD
+        if (self.vram_free_list.pop()) |block_id| {
+            self.blocks[block_id].tier = .vram;
+            self.blocks[block_id].base.ref_count = 1;
+            self.blocks[block_id].base.used = 0;
+            _ = self.vram_used.fetchAdd(1, .monotonic);
+            return block_id;
         }
 
         // Fallback to RAM tier
@@ -887,12 +856,14 @@ test "TieredKvCache allocBlock falls back to RAM when VRAM full" {
     try std.testing.expectEqual(BlockTier.vram, cache.blocks[b0].tier);
     try std.testing.expectEqual(@as(u64, 0), cache.demotionCounts().vram_to_ram);
 
-    // VRAM full, next alloc demotes b0 to RAM then falls back to RAM free list
+    // VRAM full: the next alloc takes the RAM free list and leaves b0 in
+    // VRAM. Re-tagging b0 would free no VRAM slot, only move it to RAM.
     const b1 = try cache.allocBlock();
     try std.testing.expectEqual(BlockTier.ram, cache.blocks[b1].tier);
-    // The demotion is the only in-band signal of VRAM pressure, so it has to
-    // be counted: the per-event log line is debug-level and gone in ReleaseFast.
-    try std.testing.expectEqual(@as(u64, 1), cache.demotionCounts().vram_to_ram);
+    try std.testing.expectEqual(BlockTier.vram, cache.blocks[b0].tier);
+    try std.testing.expectEqual(@as(usize, 1), cache.vram_used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), cache.ram_used.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), cache.demotionCounts().vram_to_ram);
     try std.testing.expectEqual(@as(u64, 0), cache.demotionCounts().ram_to_ssd);
 
     cache.freeBlock(b0);
@@ -910,9 +881,14 @@ test "TieredKvCache demotion counts start at zero and never decrement" {
 
     _ = try cache.allocBlock();
     _ = try cache.allocBlock();
-    _ = try cache.allocBlock();
+    const b2 = try cache.allocBlock();
+    try std.testing.expectEqual(@as(u64, 0), cache.demotionCounts().vram_to_ram);
+    // Promoting into a full VRAM tier demotes the coldest VRAM block. That
+    // demotion is the only in-band signal of VRAM pressure, so it is counted:
+    // the per-event log line is debug-level and gone in ReleaseFast.
+    try cache.promoteToVram(b2);
     const after = cache.demotionCounts();
-    try std.testing.expect(after.vram_to_ram >= 1);
+    try std.testing.expectEqual(@as(u64, 1), after.vram_to_ram);
     try std.testing.expectEqual(@as(u64, 0), after.ram_to_ssd);
 }
 
@@ -1121,14 +1097,13 @@ test "promoteToVram does not spill the block it is promoting" {
     var cache = try TieredKvCache.init(std.testing.allocator, 1, 4, 1, 1, 1, 16, ssd_path);
     defer cache.deinit();
 
-    // b0 fills VRAM; allocating b1 demotes b0, so both start in RAM.
+    // b0 fills VRAM, b1 lands in RAM, and both tiers are full.
     const b0 = try cache.allocBlock();
     const b1 = try cache.allocBlock();
-    try std.testing.expectEqual(BlockTier.ram, cache.blocks[b0].tier);
+    try std.testing.expectEqual(BlockTier.vram, cache.blocks[b0].tier);
     try std.testing.expectEqual(BlockTier.ram, cache.blocks[b1].tier);
-    try cache.promoteToVram(b0);
-    // VRAM and RAM are now full and b1 is the only (so the coldest) RAM
-    // block: promoting it must not first spill it to SSD.
+    // b1 is the only (so the coldest) RAM block: promoting it must not
+    // first spill it to SSD. b0 is demoted to make room.
     try cache.promoteToVram(b1);
     try std.testing.expectEqual(BlockTier.vram, cache.blocks[b1].tier);
     try std.testing.expectEqual(@as(usize, 16 * 4), cache.blocks[b1].base.keys.len);
@@ -1139,6 +1114,7 @@ test "promoteToVram does not spill the block it is promoting" {
     try cache.batchPromoteToVram(&.{b0});
     try std.testing.expectEqual(BlockTier.vram, cache.blocks[b0].tier);
     try std.testing.expectEqual(@as(usize, 16 * 4), cache.blocks[b0].base.keys.len);
+    try std.testing.expectEqual(BlockTier.ram, cache.blocks[b1].tier);
     try std.testing.expectEqual(@as(usize, 1), cache.vram_used.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), cache.ram_used.load(.monotonic));
     cache.freeBlock(b0);
