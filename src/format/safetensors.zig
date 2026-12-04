@@ -94,6 +94,9 @@ pub const SafeTensorsDir = struct {
     /// Lazily-built per-layer weight prefetch ranges, owned by this loader and
     /// freed in deinit(). Built on the first Format.prefetchLayer call.
     prefetch_plan: ?*Format.PrefetchPlan = null,
+    /// Set when the plan cannot be built (no layer count, or OOM), so the
+    /// per-token prefetchLayer call returns the empty plan without retrying.
+    prefetch_plan_unavailable: bool = false,
 
     /// All tensors across all shards, keyed by their original HuggingFace name.
     tensors: std.StringHashMap(TensorEntry),
@@ -409,6 +412,7 @@ pub const SafeTensorsDir = struct {
     fn getPrefetchPlanImpl(ptr: *anyopaque) *Format.PrefetchPlan {
         const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
         if (self.prefetch_plan) |p| return p;
+        if (self.prefetch_plan_unavailable) return &format_mod.empty_prefetch_plan;
         var n_layers: u32 = 0;
         for (layer_count_keys) |key| {
             if (getMetaU32Impl(ptr, key)) |v| {
@@ -416,15 +420,13 @@ pub const SafeTensorsDir = struct {
                 break;
             }
         }
-        if (n_layers == 0) return &emptyPrefetchPlan;
-        const plan = format_mod.buildPrefetchPlan(self.allocator, getTensorImpl, self, n_layers) catch {
-            return &emptyPrefetchPlan;
+        const plan = if (n_layers == 0) null else format_mod.buildPrefetchPlan(self.allocator, getTensorImpl, self, n_layers) catch null;
+        self.prefetch_plan = plan orelse {
+            self.prefetch_plan_unavailable = true;
+            return &format_mod.empty_prefetch_plan;
         };
-        self.prefetch_plan = plan;
-        return plan;
+        return self.prefetch_plan.?;
     }
-
-    var emptyPrefetchPlan: Format.PrefetchPlan = .{ .ranges = &.{} };
 
     /// Look up a tensor by name. Tries exact GGUF-style name first, then
     /// translates to HuggingFace-style using known prefixes ("language_model.model.", "model.").
