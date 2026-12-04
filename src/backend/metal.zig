@@ -1341,7 +1341,7 @@ pub const MetalBackend = struct {
         self.dispatchBinaryOp(self.pipe_silu_mul, a, b, out, n);
     }
 
-    /// Clamped SiLU×mul: gate clamped to (-∞,10], up to [-10,10], out = silu(gate)*up.
+    /// Clamped SiLU×mul: gate and up clamped to [-10,10], out = silu(gate)*up.
     pub fn clampedSiluMul(self: *MetalBackend, gate: [*]const f32, up: [*]const f32, out: [*]f32, n: usize) void {
         if (n <= clamped_silu_mul_cpu_max_elems) {
             if (self.active_cmd != null) self.sync();
