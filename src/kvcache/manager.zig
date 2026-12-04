@@ -49,10 +49,8 @@ pub fn allocKvCache(allocator: Allocator, n_layers: usize, kv_bytes_per_layer: u
 
     for (0..n_layers) |i| {
         keys[i] = try allocator.alloc(u8, kv_bytes_per_layer);
-        values[i] = allocator.alloc(u8, kv_bytes_per_layer) catch |err| {
-            allocator.free(keys[i]);
-            return err;
-        };
+        errdefer allocator.free(keys[i]);
+        values[i] = try allocator.alloc(u8, kv_bytes_per_layer);
         init_count = i + 1;
     }
 
@@ -103,10 +101,8 @@ pub const PagedKvCache = struct {
         for (0..num_blocks) |i| {
             const slot_size = std.math.mul(usize, @as(usize, block_size), kv_dim) catch return error.OutOfMemory;
             const block_keys = try allocator.alloc(f32, slot_size);
-            const block_values = allocator.alloc(f32, slot_size) catch |err| {
-                allocator.free(block_keys);
-                return err;
-            };
+            errdefer allocator.free(block_keys);
+            const block_values = try allocator.alloc(f32, slot_size);
             blocks[i] = .{ .keys = block_keys, .values = block_values };
             init_count = i + 1;
         }
@@ -187,10 +183,9 @@ pub const PagedKvCache = struct {
 
 /// Maximum children per radix tree node. Token IDs are hashed into buckets.
 const radix_fanout = 256;
-/// Depth bound for the iterative walks over the tree. Every node holds at
-/// least one token, so the tree cannot be deeper than it has nodes; the walk
-/// stack is sized from that rather than recursing on untrusted token input.
-const radix_max_depth: usize = 64;
+/// Linear probes past a token's home bucket before a lookup or insert gives
+/// up. matchPrefix and insert's pre-allocation and attach probes must agree.
+const radix_max_probes: u8 = 4;
 /// Node slots one insert must have free before it starts walking. A radix
 /// insert creates at most a split node plus a new child; the margin covers
 /// the walk reaching a second split.
@@ -219,8 +214,6 @@ const RadixNode = struct {
     block_ids: []u32,
     /// Child nodes indexed by hash of next token ID.
     children: [radix_fanout]?*RadixNode,
-    /// Reference count for sharing.
-    ref_count: u16 = 1,
     /// Last access timestamp for LRU eviction.
     last_access: i64 = 0,
 
@@ -284,8 +277,7 @@ pub const RadixTree = struct {
     node_count: usize = 1,
     /// xxHash fast-path cache: maps hash(tokens) → (matched_len, node pointer).
     /// Avoids full tree walk for repeated prefix queries (e.g., same system prompt).
-    hash_cache: std.AutoHashMap(u64, HashCacheEntry) = undefined,
-    hash_cache_inited: bool = false,
+    hash_cache: std.AutoHashMap(u64, HashCacheEntry),
     /// Block pool evicted nodes return their blocks to. Null when the tree is
     /// only a prefix index and owns no physical blocks.
     blocks: ?*PagedKvCache = null,
@@ -299,13 +291,11 @@ pub const RadixTree = struct {
 
     /// Create an empty radix tree with a root node.
     pub fn init(allocator: Allocator) !RadixTree {
-        var tree = RadixTree{
+        return .{
             .root = try RadixNode.init(allocator, &.{}, &.{}),
             .allocator = allocator,
+            .hash_cache = std.AutoHashMap(u64, HashCacheEntry).init(allocator),
         };
-        tree.hash_cache = std.AutoHashMap(u64, HashCacheEntry).init(allocator);
-        tree.hash_cache_inited = true;
-        return tree;
     }
 
     /// Allocate a node against the tree's node budget. Returns
@@ -348,7 +338,7 @@ pub const RadixTree = struct {
     /// Uses xxHash fast path for repeated queries (same system prompt).
     pub fn matchPrefix(self: *RadixTree, tokens: []const u32) PrefixMatch {
         // Fast path: check hash cache for exact prefix match
-        if (self.hash_cache_inited and tokens.len > 0) {
+        if (tokens.len > 0) {
             const h = hashTokens(tokens, hash_seed_primary);
             if (self.hash_cache.get(h)) |entry| {
                 // Length plus a second independent hash: a single xxHash64
@@ -373,9 +363,8 @@ pub const RadixTree = struct {
             // Linear probe: check ideal bucket and a few neighbors
             // to find children displaced by collisions during insert.
             var probe_bucket = ideal_bucket;
-            const max_probes: u8 = 4;
             var probes: u8 = 0;
-            while (probes < max_probes) : (probes += 1) {
+            while (probes < radix_max_probes) : (probes += 1) {
                 if (node.children[probe_bucket]) |c| {
                     if (c.tokens.len <= tokens[pos..].len and
                         std.mem.eql(u32, tokens[pos..][0..c.tokens.len], c.tokens))
@@ -394,7 +383,7 @@ pub const RadixTree = struct {
         }
 
         // Cache result for future lookups
-        if (self.hash_cache_inited and pos > 0 and tokens.len > 0) {
+        if (pos > 0 and tokens.len > 0) {
             const h = hashTokens(tokens, hash_seed_primary);
             if (self.hash_cache.count() >= hash_cache_max_entries and self.hash_cache.get(h) == null) {
                 self.evictOneHashCacheEntry();
@@ -430,8 +419,7 @@ pub const RadixTree = struct {
             {
                 var probe_bucket = ideal_bucket;
                 var probes: u8 = 0;
-                const max_probes: u8 = 4;
-                while (probes < max_probes) : (probes += 1) {
+                while (probes < radix_max_probes) : (probes += 1) {
                     if (node.children[probe_bucket]) |c| {
                         if (c.tokens[0] == tokens[pos]) {
                             found_child = c;
@@ -492,13 +480,12 @@ pub const RadixTree = struct {
                         const leaf_ideal = tokenBucket(new_remaining[0]);
                         // Linear probe for a free slot (max 4 probes to bound worst case)
                         var leaf_bucket = leaf_ideal;
-                        const leaf_max_probes: u8 = 4;
                         var leaf_probes: u8 = 0;
-                        while (leaf_probes < leaf_max_probes) : (leaf_probes += 1) {
+                        while (leaf_probes < radix_max_probes) : (leaf_probes += 1) {
                             if (leaf_bucket != suffix_bucket and mid.children[leaf_bucket] == null) break;
                             leaf_bucket +%= 1;
                         }
-                        if (leaf_probes < leaf_max_probes) {
+                        if (leaf_probes < radix_max_probes) {
                             new_leaf = try self.createNode(new_remaining, new_blocks);
                         }
                     }
@@ -525,13 +512,12 @@ pub const RadixTree = struct {
                         const nl_bucket = tokenBucket(nl.tokens[0]);
                         // Use same probing to find the slot (mirrors the pre-allocation probe)
                         var attach_bucket = nl_bucket;
-                        const attach_max: u8 = 4;
                         var attach_probes: u8 = 0;
-                        while (attach_probes < attach_max) : (attach_probes += 1) {
+                        while (attach_probes < radix_max_probes) : (attach_probes += 1) {
                             if (attach_bucket != suffix_attach and mid.children[attach_bucket] == null) break;
                             attach_bucket +%= 1;
                         }
-                        if (attach_probes >= attach_max) {
+                        if (attach_probes >= radix_max_probes) {
                             // Probe exhaustion, all slots occupied; free leaf to avoid
                             // overwriting an existing child or leaking memory.
                             self.destroyNode(nl);
@@ -559,7 +545,7 @@ pub const RadixTree = struct {
 
     /// Invalidate hash cache (call after tree structure changes).
     pub fn invalidateHashCache(self: *RadixTree) void {
-        if (self.hash_cache_inited) self.hash_cache.clearRetainingCapacity();
+        self.hash_cache.clearRetainingCapacity();
     }
 
     /// Evict until one insert's worth of nodes fits, or nothing is left to
@@ -582,8 +568,7 @@ pub const RadixTree = struct {
     /// A leaf and the parent slot holding it.
     const LeafSlot = struct { parent: *RadixNode, bucket: u8, node: *RadixNode };
 
-    /// Least recently used evictable leaf, or null when the tree is just the
-    /// root or every leaf is still referenced.
+    /// Least recently used leaf, or null when the tree is just the root.
     ///
     /// Only leaves are evictable. An interior node's blocks hold the prefix
     /// every descendant continues from, so freeing one would leave the
@@ -591,21 +576,23 @@ pub const RadixTree = struct {
     fn lruLeaf(self: *RadixTree) ?LeafSlot {
         var best: ?LeafSlot = null;
         var best_access: i64 = std.math.maxInt(i64);
-        var stack: [radix_max_depth]*RadixNode = undefined;
-        var depth: usize = 0;
+        // Iterative DFS work stack, not recursion on untrusted token input.
+        // Every node is pushed at most once, so the node bound sizes it.
+        var stack: [radix_max_nodes]*RadixNode = undefined;
         stack[0] = self.root;
-        depth = 1;
+        var depth: usize = 1;
         while (depth > 0) {
             depth -= 1;
             const node = stack[depth];
             for (&node.children, 0..) |*slot, bucket| {
                 const child = slot.* orelse continue;
                 if (child.isLeaf()) {
-                    if (child.ref_count > 0 and child.last_access < best_access) {
+                    if (child.last_access < best_access) {
                         best_access = child.last_access;
                         best = .{ .parent = node, .bucket = @intCast(bucket), .node = child };
                     }
-                } else if (depth < stack.len) {
+                } else {
+                    std.debug.assert(depth < stack.len);
                     stack[depth] = child;
                     depth += 1;
                 }
@@ -633,7 +620,7 @@ pub const RadixTree = struct {
 
     /// Free the entire radix tree (all nodes and their token/block arrays).
     pub fn deinit(self: *RadixTree) void {
-        if (self.hash_cache_inited) self.hash_cache.deinit();
+        self.hash_cache.deinit();
         self.root.deinit(self.allocator);
     }
 };
@@ -791,6 +778,40 @@ test "RadixTree evicts the least recently used leaf" {
     try std.testing.expectEqual(@as(usize, 0), tree.matchPrefix(&.{ 5, 6 }).matched);
     try std.testing.expectEqual(@as(usize, 2), tree.matchPrefix(&.{ 1, 2 }).matched);
     try std.testing.expectEqual(@as(usize, 2), tree.matchPrefix(&.{ 3, 4 }).matched);
+}
+
+test "RadixTree eviction finds the coldest leaf past 64 pending interior nodes" {
+    const allocator = std.testing.allocator;
+    var tree = try RadixTree.init(allocator);
+    defer tree.deinit();
+
+    // 100 interior children of the root, each in its own bucket, each with
+    // one leaf. The walk pushes interior nodes in bucket order.
+    const n_branches = 100;
+    var firsts: [n_branches]u32 = undefined;
+    var used: [radix_fanout]bool = @splat(false);
+    var n: usize = 0;
+    var t: u32 = 1;
+    while (n < n_branches) : (t += 1) {
+        if (used[tokenBucket(t)]) continue;
+        used[tokenBucket(t)] = true;
+        firsts[n] = t;
+        n += 1;
+    }
+    var coldest = firsts[0];
+    for (firsts) |f| {
+        if (tokenBucket(f) > tokenBucket(coldest)) coldest = f;
+        try tree.insert(&.{ f, 1 }, &.{});
+        try tree.insert(&.{ f, 1, 2 }, &.{});
+    }
+    // Touch every leaf except the one in the highest bucket, the last
+    // interior node the walk reaches.
+    for (firsts) |f| if (f != coldest) {
+        _ = tree.matchPrefix(&.{ f, 1, 2 });
+    };
+
+    try std.testing.expect(tree.evictLru());
+    try std.testing.expectEqual(@as(usize, 2), tree.matchPrefix(&.{ coldest, 1, 2 }).matched);
 }
 
 test "RadixTree eviction returns blocks to the pool" {
