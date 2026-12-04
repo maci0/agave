@@ -21,6 +21,19 @@ pub const MTLSize = extern struct {
 extern "c" fn objc_getClass(name: [*:0]const u8) ?Class;
 extern "c" fn sel_registerName(name: [*:0]const u8) SEL;
 extern "c" fn objc_msgSend() void;
+extern "c" fn objc_autoreleasePoolPush() *anyopaque;
+extern "c" fn objc_autoreleasePoolPop(pool: *anyopaque) void;
+
+/// Push an autorelease pool. Objects autoreleased until the matching
+/// `autoreleasePoolPop` (same thread, LIFO order) are released by that pop.
+pub fn autoreleasePoolPush() *anyopaque {
+    return objc_autoreleasePoolPush();
+}
+
+/// Pop `pool` and release every object autoreleased since its push.
+pub fn autoreleasePoolPop(pool: *anyopaque) void {
+    objc_autoreleasePoolPop(pool);
+}
 
 /// Get the default Metal device (plain C function, not ObjC).
 pub extern "c" fn MTLCreateSystemDefaultDevice() ?id;
