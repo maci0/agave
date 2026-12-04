@@ -615,7 +615,7 @@ const Server = struct {
     vision_mutex: Mutex = .init,
     io: Io,
     /// Monotonically increasing request counter for unique response IDs.
-    request_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    request_counter: std.atomic.Value(u64) = .init(0),
     /// Server start time (unix timestamp, set once in run()).
     start_time: i64 = 0,
     /// Monotonic milliseconds at process start, for `/health` `uptime_s`.
@@ -630,7 +630,7 @@ const Server = struct {
     /// Background scheduler thread (null when not using scheduler).
     scheduler_thread: ?std.Thread = null,
     /// Shutdown signal for scheduler loop.
-    scheduler_shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    scheduler_shutdown: std.atomic.Value(bool) = .init(false),
     /// Prometheus metrics collector.
     metrics: Metrics = .{},
     /// Optional vision encoder for multimodal image support.
@@ -646,17 +646,17 @@ const Server = struct {
     spec_tokens: u32 = 5,
     tree_budget: u32 = 64,
     /// Graceful shutdown flag (set by SIGTERM/SIGINT).
-    shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    shutdown_requested: std.atomic.Value(bool) = .init(false),
     /// Context window size (tokens).
     ctx_size: u32 = 0,
     /// Sleep mode: seconds of idle time before sleeping (0 = disabled).
     sleep_after_s: u32 = 0,
     /// Timestamp of last completed request (monotonic ms). 0 = no requests yet.
-    last_request_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_request_ms: std.atomic.Value(i64) = .init(0),
     /// True when the server is in sleep mode (idle too long).
-    sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    sleeping: std.atomic.Value(bool) = .init(false),
     /// Last published `/health` state (`HealthState`) for transition-only logs.
-    health_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(HealthState.ok)),
+    health_state: std.atomic.Value(u8) = .init(@backingInt(HealthState.ok)),
     /// Completed and failed request counts as of the last time the server was
     /// healthy. The error-rate check subtracts this baseline so it measures the
     /// failures since the last known-good point instead of the process
@@ -668,8 +668,8 @@ const Server = struct {
     /// half. That can only skew a single `/health` or `/metrics` scrape, and
     /// the next one reads the finished pair. Locking instead would put a lock
     /// on the probe path, which is the wrong place for one.
-    health_baseline_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    health_baseline_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    health_baseline_completed: std.atomic.Value(u64) = .init(0),
+    health_baseline_failed: std.atomic.Value(u64) = .init(0),
     /// Process-level tools (register/dispose). Request JSON tools overlay these.
     tool_registry: tools_mod.Registry = .{},
     /// gzip of `html_page`, filled once in `run()`. Empty if compression failed.
