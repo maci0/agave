@@ -79,8 +79,6 @@ const qwen_rope_theta: f32 = 10000.0;
 /// Qwen3.5 spatial merge window (config.spatial_merge_size). Groups 2×2 patches
 /// into one LLM token after the ViT; sequence layout is merge-block major.
 const qwen_spatial_merge: u32 = 2;
-/// Maximum half-head dimension for RoPE precomputation.
-const max_rope_half: usize = 128;
 /// Default Gemma 4 effective image size: 768 = 48 patches/side × 16 pixels/patch.
 /// Chosen to produce 2304 pre-merge patches → 256 post-merge tokens.
 const gemma4_effective_image_size: u32 = 768;
@@ -878,7 +876,7 @@ pub const VisionEncoder = struct {
             // 2D grid. HF bilinear-resamples it onto the native patch grid with
             // align_corners=True, in spatial-merge order (already packed above).
             if (self.variant == .qwen_vl and hf_row) {
-                const side = isqrt(n_pos);
+                const side: usize = std.math.sqrt(n_pos);
                 if (side * side == n_pos and side > 0) {
                     const merge: usize = qwen_spatial_merge;
                     for (0..np) |p| {
@@ -1342,7 +1340,7 @@ pub const VisionEncoder = struct {
             },
             .qwen_vl => {
                 // hidden is [n_patches, embd] (pixel-shuffled). Merge 2×2 → n_patches/4 tokens.
-                const merge_factor: usize = 4;
+                const merge_factor: usize = qwen_spatial_merge * qwen_spatial_merge;
                 const n_vit: usize = self.n_patches;
                 const np_merged = n_vit / merge_factor;
                 const merged_dim = ed * merge_factor;
@@ -1747,13 +1745,6 @@ fn patchFlatIndex(c: usize, t: usize, dy: usize, dx: usize, ps: usize, temporal:
     return c * (temporal * ps * ps) + t * (ps * ps) + dy * ps + dx;
 }
 
-fn isqrt(n: usize) usize {
-    if (n == 0) return 0;
-    var s: usize = 0;
-    while ((s + 1) * (s + 1) <= n) : (s += 1) {}
-    return s;
-}
-
 /// Layout of a 1D (Gemma3/Qwen) position table.
 /// GGUF: [embd_dim, n_pos] column-major-ish → pos[d * n_pos + p]
 /// HuggingFace: [n_pos, embd_dim] (or [1, n_pos, embd]) → pos[p * ed + d]
@@ -1827,11 +1818,6 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
     const inv_rd: f32 = 1.0 / @as(f32, @floatFromInt(rope_dim));
     const neg_log_theta: f32 = -@log(theta);
     const ed = nh * hd;
-
-    // Precompute cos/sin tables for all needed positions (0..pps-1)
-    // Each position needs half_half frequency pairs
-    if (half_half > max_rope_half) @panic("vision: rope half-dim exceeds max_rope_half");
-    if (pps > 256) @panic("vision: patches_per_side exceeds 256");
 
     for (0..np) |p| {
         const py = p / pps;
@@ -2197,12 +2183,6 @@ test "patchFlatIndex PyTorch CTHW vs MLX THWC" {
     try std.testing.expectEqual(@as(usize, 1), pt);
     const mlx = patchFlatIndex(c, t, dy, dx, ps, temporal, true);
     try std.testing.expectEqual(@as(usize, 3), mlx);
-}
-
-test "isqrt of Qwen pos table" {
-    try std.testing.expectEqual(@as(usize, 48), isqrt(2304));
-    try std.testing.expectEqual(@as(usize, 0), isqrt(0));
-    try std.testing.expectEqual(@as(usize, 2), isqrt(4));
 }
 
 test "fuzz: all vision functions" {
