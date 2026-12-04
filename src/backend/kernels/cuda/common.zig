@@ -45,6 +45,10 @@ pub fn globalIdx() u32 {
 /// Negative f32 max: identity element for max-reductions on GPU (no std.math on nvptx).
 pub const neg_f32_max: f32 = -3.4028235e+38;
 
+/// GEMV skips an input block whose largest |x| is below this. Same value as
+/// the CPU `activation_sparsity.sparse_threshold`.
+pub const sparse_threshold: f32 = 0.005;
+
 /// log2(e), used to convert exp(x) → exp2(x * log2e).
 const log2e: f32 = 1.4426950408889634;
 
@@ -205,34 +209,10 @@ pub fn blockReduceAdd(val: f32) f32 {
 // Used by multiple GEMV kernels. Defined once here to avoid duplication.
 
 /// Convert little-endian f16 (2 bytes at `ptr`) to f32.
-/// Full IEEE 754 half-precision handling: zero, denormal, normal, inf/NaN.
+/// Full IEEE 754 half-precision handling, subnormals included.
 pub fn f16tof32(ptr: [*]const u8) f32 {
     const val = @as(u16, ptr[0]) | (@as(u16, ptr[1]) << 8);
-    const sign: u32 = @as(u32, val >> 15) << 31;
-    const exp_f16: u32 = (val >> 10) & 0x1F;
-    const mant_f16: u32 = val & 0x3FF;
-
-    // Zero
-    if (exp_f16 == 0 and mant_f16 == 0) return @bitCast(sign);
-
-    // Denormal (simplified: treat as tiny normal)
-    if (exp_f16 == 0) {
-        const mant_f32 = mant_f16 << 13;
-        const exp_f32: u32 = (127 - 15) << 23;
-        return @bitCast(sign | exp_f32 | mant_f32);
-    }
-
-    // Inf/NaN
-    if (exp_f16 == 0x1F) {
-        const exp_f32: u32 = 0xFF << 23;
-        const mant_f32: u32 = mant_f16 << 13;
-        return @bitCast(sign | exp_f32 | mant_f32);
-    }
-
-    // Normal: exp_f32 = exp_f16 + (127 - 15), mant_f32 = mant_f16 << 13
-    const exp_f32: u32 = (exp_f16 + (127 - 15)) << 23;
-    const mant_f32: u32 = mant_f16 << 13;
-    return @bitCast(sign | exp_f32 | mant_f32);
+    return @floatCast(@as(f16, @bitCast(val)));
 }
 
 /// Convert BF16 (stored as u16) to f32: zero-extend lower 16 bits.

@@ -37,7 +37,6 @@ export fn gemv_iq4_nl_kernel(x: [*]const f32, w: [*]const u8, y: [*]f32, n: u32,
     const row_bytes = nb * block_bytes;
 
     var sum: f32 = 0.0;
-    const sparse_threshold: f32 = 0.005;
     var blk = tid;
     while (blk < nb) : (blk += bdim) {
         const base_col = blk * block_elems;
@@ -50,7 +49,7 @@ export fn gemv_iq4_nl_kernel(x: [*]const f32, w: [*]const u8, y: [*]f32, n: u32,
                 if (a > bmax) bmax = a;
             }
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         sum += iq4nlBlockDot(x, w + row * row_bytes + blk * block_bytes, k, base_col);
     }

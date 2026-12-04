@@ -46,7 +46,7 @@ pub const gemvBF16 = gemv_bf16.gemvBF16;
 pub const gemvFP8_E4M3 = gemv_fp8.gemvFP8_E4M3;
 pub const gemvFP8_E5M2 = gemv_fp8.gemvFP8_E5M2;
 pub const gemvMXFP8 = gemv_fp8.gemvMXFP8;
-pub const gemvMXFP4 = gemv_fp4.gemvMXFP4_V;
+pub const gemvMXFP4 = gemv_fp4.gemvMXFP4;
 pub const gemvNVFP4 = gemv_fp4.gemvNVFP4;
 pub const gemvIQ4_NL = gemv_iq4.gemvIQ4_NL;
 pub const gemvIQ4_XS = gemv_iq4.gemvIQ4_XS;
@@ -96,8 +96,9 @@ pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n:
         .iq2_xxs => @import("gemv_iq_small.zig").gemvIQ2_XXS(x, w_data, y, n, k),
         .iq2_xs => @import("gemv_iq_small.zig").gemvIQ2_XS(x, w_data, y, n, k),
         .iq2_s => @import("gemv_iq_small.zig").gemvIQ2_S(x, w_data, y, n, k),
-        .iq1_s => @import("gemv_iq_small.zig").gemvIQ1_S(x, w_data, y, n, k),
-        .iq1_m => @import("gemv_iq_small.zig").gemvIQ1_M(x, w_data, y, n, k),
+        // No CPU kernel. Fail closed like the GPU backends instead of
+        // returning fabricated logits.
+        inline .iq1_s, .iq1_m => |t| @panic("CPU GEMV: no kernel for dtype " ++ @tagName(t)),
         .mlx_q, .gptq, .awq, .hqq, .unknown => {
             std.log.warn("GEMV: unsupported dtype {s}, output zeroed", .{@tagName(dtype)});
             @memset(y[0..n], 0);
@@ -214,6 +215,7 @@ test "fuzz: all gemv functions" {
             gemvSeq(&x, &w_buf, .gptq, &y, N, K);
             gemvSeq(&x, &w_buf, .awq, &y, N, K);
             gemvSeq(&x, &w_buf, .unknown, &y, N, K);
+            // .iq1_s and .iq1_m panic by design.
         }
     }.f, .{});
 }

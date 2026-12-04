@@ -88,166 +88,166 @@ const us_per_ms: u64 = 1000;
 /// (e.g. HTTP handler threads vs scheduler thread vs generation thread).
 pub const Metrics = struct {
     // ── Group 1: Request lifecycle counters (HTTP handler threads) ──
-    requests_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_cancelled: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_auth_failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_rate_limited: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    connections_rejected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_timeout: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    requests_total: std.atomic.Value(u64) = .init(0),
+    requests_completed: std.atomic.Value(u64) = .init(0),
+    requests_cancelled: std.atomic.Value(u64) = .init(0),
+    requests_failed: std.atomic.Value(u64) = .init(0),
+    requests_auth_failed: std.atomic.Value(u64) = .init(0),
+    requests_rate_limited: std.atomic.Value(u64) = .init(0),
+    connections_rejected: std.atomic.Value(u64) = .init(0),
+    requests_timeout: std.atomic.Value(u64) = .init(0),
     /// Client-caused rejects (4xx except auth/rate-limit). Kept separate from
     /// requests_failed so /ready error-rate degradation tracks server faults only.
-    requests_client_error: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    requests_client_error: std.atomic.Value(u64) = .init(0),
     /// Conversation store writes that failed. Requests still return 200, so this
     /// counter is the only signal that user history is being dropped.
-    conv_store_save_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    conv_store_save_failures: std.atomic.Value(u64) = .init(0),
     /// 1 when idle sleep mode is active (see --sleep-after); 0 otherwise.
-    sleeping: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    sleeping: std.atomic.Value(u32) = .init(0),
     _pad0: [cache_line]u8 = undefined,
 
     // ── Group 2: Generation counters (generation thread) ──
-    tokens_generated_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prefill_tokens_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    last_tps_x100: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    tokens_generated_total: std.atomic.Value(u64) = .init(0),
+    prefill_tokens_total: std.atomic.Value(u64) = .init(0),
+    last_tps_x100: std.atomic.Value(u64) = .init(0),
     _pad1: [cache_line]u8 = undefined,
 
     // ── Group 3: Scheduler gauges (scheduler thread) ──
-    queue_depth: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    active_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    scheduler_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    queue_depth: std.atomic.Value(u32) = .init(0),
+    active_requests: std.atomic.Value(u32) = .init(0),
+    active_connections: std.atomic.Value(u32) = .init(0),
+    scheduler_errors: std.atomic.Value(u64) = .init(0),
     /// Occupied blocks per KV tier. A tier at its total while the aggregate
     /// looks half empty means live blocks are spilling down the hierarchy,
     /// which is what turns into slow prefill and re-promotion stalls.
-    vram_kv_blocks_used: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    vram_kv_blocks_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    ram_kv_blocks_used: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    ram_kv_blocks_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    ssd_kv_blocks_used: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    ssd_kv_blocks_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    vram_kv_blocks_used: std.atomic.Value(u32) = .init(0),
+    vram_kv_blocks_total: std.atomic.Value(u32) = .init(0),
+    ram_kv_blocks_used: std.atomic.Value(u32) = .init(0),
+    ram_kv_blocks_total: std.atomic.Value(u32) = .init(0),
+    ssd_kv_blocks_used: std.atomic.Value(u32) = .init(0),
+    ssd_kv_blocks_total: std.atomic.Value(u32) = .init(0),
     /// Blocks demoted VRAM→RAM since start. Rises only when the VRAM tier is
     /// over its eviction threshold, so any sustained rate is KV pressure.
-    kv_demotions_vram_to_ram: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    kv_demotions_vram_to_ram: std.atomic.Value(u64) = .init(0),
     /// Blocks demoted RAM→SSD since start. Rises when RAM is full, one tier
     /// deeper than VRAM pressure and far more expensive per access.
-    kv_demotions_ram_to_ssd: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    kv_blocks_used: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    kv_blocks_total: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    kv_demotions_ram_to_ssd: std.atomic.Value(u64) = .init(0),
+    kv_blocks_used: std.atomic.Value(u32) = .init(0),
+    kv_blocks_total: std.atomic.Value(u32) = .init(0),
     /// Tiered-cache promotions that failed, counted per block. A rising rate
     /// means blocks stay on a slower tier, which is the cause of the latency
     /// the demotion counters alone would attribute to cache pressure.
-    kv_promote_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    kv_promote_failures: std.atomic.Value(u64) = .init(0),
     _pad2: [cache_line]u8 = undefined,
 
     // ── Group 4: Latency histogram (per-request completion) ──
-    latency_10ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_50ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_100ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_500ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_1s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_5s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_10s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_30s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    latency_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    latency_10ms: std.atomic.Value(u64) = .init(0),
+    latency_50ms: std.atomic.Value(u64) = .init(0),
+    latency_100ms: std.atomic.Value(u64) = .init(0),
+    latency_500ms: std.atomic.Value(u64) = .init(0),
+    latency_1s: std.atomic.Value(u64) = .init(0),
+    latency_5s: std.atomic.Value(u64) = .init(0),
+    latency_10s: std.atomic.Value(u64) = .init(0),
+    latency_30s: std.atomic.Value(u64) = .init(0),
+    latency_inf: std.atomic.Value(u64) = .init(0),
+    latency_sum: std.atomic.Value(u64) = .init(0),
     _pad3: [cache_line]u8 = undefined,
 
     // ── Group 5: TTFT histogram (per-request prefill) ──
-    ttft_10ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_50ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_100ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_500ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_1s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_5s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_10s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_30s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    ttft_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ttft_10ms: std.atomic.Value(u64) = .init(0),
+    ttft_50ms: std.atomic.Value(u64) = .init(0),
+    ttft_100ms: std.atomic.Value(u64) = .init(0),
+    ttft_500ms: std.atomic.Value(u64) = .init(0),
+    ttft_1s: std.atomic.Value(u64) = .init(0),
+    ttft_5s: std.atomic.Value(u64) = .init(0),
+    ttft_10s: std.atomic.Value(u64) = .init(0),
+    ttft_30s: std.atomic.Value(u64) = .init(0),
+    ttft_inf: std.atomic.Value(u64) = .init(0),
+    ttft_sum: std.atomic.Value(u64) = .init(0),
     _pad4: [cache_line]u8 = undefined,
 
     // ── Group 6: Prefix cache metrics (enqueue path) ──
-    kv_cache_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    kv_cache_misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prefix_tokens_reused: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prefix_tokens_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    kv_cache_hits: std.atomic.Value(u64) = .init(0),
+    kv_cache_misses: std.atomic.Value(u64) = .init(0),
+    prefix_tokens_reused: std.atomic.Value(u64) = .init(0),
+    prefix_tokens_total: std.atomic.Value(u64) = .init(0),
     _pad5: [cache_line]u8 = undefined,
 
     // ── Group 7: Process metadata (set once at startup) ──
-    process_start_time: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    process_start_time: std.atomic.Value(i64) = .init(0),
     _pad6: [cache_line]u8 = undefined,
 
     // ── Group 8: llm-d routing gauges ──
     /// Prompt tokens currently being prefilled across all active requests.
-    input_tokens_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    input_tokens_in_flight: std.atomic.Value(u32) = .init(0),
     /// KV cache block size in tokens (set once at startup).
-    cache_block_size: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    cache_block_size: std.atomic.Value(u32) = .init(0),
     /// Total number of GPU KV cache blocks (set once at startup).
-    cache_num_blocks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    cache_num_blocks: std.atomic.Value(u32) = .init(0),
     _pad7: [cache_line]u8 = undefined,
 
     // ── Group 9: TPOT histogram (time per output token, milliseconds) ──
-    tpot_5ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_10ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_20ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_50ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_100ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_200ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_500ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    tpot_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    tpot_5ms: std.atomic.Value(u64) = .init(0),
+    tpot_10ms: std.atomic.Value(u64) = .init(0),
+    tpot_20ms: std.atomic.Value(u64) = .init(0),
+    tpot_50ms: std.atomic.Value(u64) = .init(0),
+    tpot_100ms: std.atomic.Value(u64) = .init(0),
+    tpot_200ms: std.atomic.Value(u64) = .init(0),
+    tpot_500ms: std.atomic.Value(u64) = .init(0),
+    tpot_inf: std.atomic.Value(u64) = .init(0),
+    tpot_sum: std.atomic.Value(u64) = .init(0),
     _pad8: [cache_line]u8 = undefined,
 
     // ── Group 10: Queue time histogram (milliseconds waiting before execution) ──
-    queue_time_10ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_50ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_100ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_500ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_1s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_5s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_10s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_30s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    queue_time_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    queue_time_10ms: std.atomic.Value(u64) = .init(0),
+    queue_time_50ms: std.atomic.Value(u64) = .init(0),
+    queue_time_100ms: std.atomic.Value(u64) = .init(0),
+    queue_time_500ms: std.atomic.Value(u64) = .init(0),
+    queue_time_1s: std.atomic.Value(u64) = .init(0),
+    queue_time_5s: std.atomic.Value(u64) = .init(0),
+    queue_time_10s: std.atomic.Value(u64) = .init(0),
+    queue_time_30s: std.atomic.Value(u64) = .init(0),
+    queue_time_inf: std.atomic.Value(u64) = .init(0),
+    queue_time_sum: std.atomic.Value(u64) = .init(0),
     _pad9: [cache_line]u8 = undefined,
 
     // ── Group 11: Prompt token count histogram ──
-    prompt_tok_16: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_64: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_128: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_256: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_512: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_1024: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_2048: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_4096: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    prompt_tok_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    prompt_tok_16: std.atomic.Value(u64) = .init(0),
+    prompt_tok_64: std.atomic.Value(u64) = .init(0),
+    prompt_tok_128: std.atomic.Value(u64) = .init(0),
+    prompt_tok_256: std.atomic.Value(u64) = .init(0),
+    prompt_tok_512: std.atomic.Value(u64) = .init(0),
+    prompt_tok_1024: std.atomic.Value(u64) = .init(0),
+    prompt_tok_2048: std.atomic.Value(u64) = .init(0),
+    prompt_tok_4096: std.atomic.Value(u64) = .init(0),
+    prompt_tok_inf: std.atomic.Value(u64) = .init(0),
+    prompt_tok_sum: std.atomic.Value(u64) = .init(0),
     _pad10: [cache_line]u8 = undefined,
 
     // ── Group 12: Generation token count histogram ──
-    gen_tok_16: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_64: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_128: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_256: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_512: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_1024: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_2048: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_4096: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    gen_tok_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    gen_tok_16: std.atomic.Value(u64) = .init(0),
+    gen_tok_64: std.atomic.Value(u64) = .init(0),
+    gen_tok_128: std.atomic.Value(u64) = .init(0),
+    gen_tok_256: std.atomic.Value(u64) = .init(0),
+    gen_tok_512: std.atomic.Value(u64) = .init(0),
+    gen_tok_1024: std.atomic.Value(u64) = .init(0),
+    gen_tok_2048: std.atomic.Value(u64) = .init(0),
+    gen_tok_4096: std.atomic.Value(u64) = .init(0),
+    gen_tok_inf: std.atomic.Value(u64) = .init(0),
+    gen_tok_sum: std.atomic.Value(u64) = .init(0),
     _pad11: [cache_line]u8 = undefined,
 
     // ── Group 13: Inter-token latency histogram ──
-    itl_5ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_10ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_20ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_50ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_100ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_200ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_500ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_1s: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_inf: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    itl_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    itl_5ms: std.atomic.Value(u64) = .init(0),
+    itl_10ms: std.atomic.Value(u64) = .init(0),
+    itl_20ms: std.atomic.Value(u64) = .init(0),
+    itl_50ms: std.atomic.Value(u64) = .init(0),
+    itl_100ms: std.atomic.Value(u64) = .init(0),
+    itl_200ms: std.atomic.Value(u64) = .init(0),
+    itl_500ms: std.atomic.Value(u64) = .init(0),
+    itl_1s: std.atomic.Value(u64) = .init(0),
+    itl_inf: std.atomic.Value(u64) = .init(0),
+    itl_sum: std.atomic.Value(u64) = .init(0),
 
     /// Increment total request counter.
     pub fn recordRequest(self: *Metrics) void {
@@ -381,7 +381,7 @@ pub const Metrics = struct {
     }
 
     /// Render a histogram in Prometheus cumulative-bucket format using comptime field dispatch.
-    fn renderHistogram(self: *const Metrics, writer: anytype, name: []const u8, help: []const u8, comptime fields: anytype, comptime labels: anytype, comptime sum_field: []const u8, comptime sum_divisor: f64) !void {
+    fn renderHistogram(self: *const Metrics, writer: *std.Io.Writer, name: []const u8, help: []const u8, comptime fields: anytype, comptime labels: anytype, comptime sum_field: []const u8, comptime sum_divisor: f64) !void {
         try writer.print("# HELP {s} {s}\n# TYPE {s} histogram\n", .{ name, help, name });
         var cumulative: u64 = 0;
         inline for (fields, labels) |field, label| {
@@ -444,7 +444,7 @@ pub const Metrics = struct {
     /// Record throughput from a completed request (tokens per second × 100).
     pub fn recordThroughput(self: *Metrics, tokens: u32, duration_ms: u64) void {
         if (duration_ms > 0) {
-            const scaled = std.math.mul(u64, @as(u64, tokens), 100_000) catch std.math.maxInt(u64);
+            const scaled = std.math.mul(u64, tokens, 100_000) catch std.math.maxInt(u64);
             const tps_x100: u64 = scaled / duration_ms;
             self.last_tps_x100.store(tps_x100, .monotonic);
         }
@@ -475,7 +475,7 @@ pub const Metrics = struct {
     pub fn recordTPOT(self: *Metrics, tokens: u32, decode_ms: u64) void {
         if (tokens == 0) return;
         const decode_us = std.math.mul(u64, decode_ms, us_per_ms) catch std.math.maxInt(u64);
-        const tpot_us = decode_us / @as(u64, tokens);
+        const tpot_us = decode_us / tokens;
         _ = self.tpot_sum.fetchAdd(tpot_us, .monotonic);
         self.recordToBuckets(tpot_us, .{
             "tpot_5ms",   "tpot_10ms",  "tpot_20ms",  "tpot_50ms",
@@ -495,7 +495,7 @@ pub const Metrics = struct {
     /// Record prompt token count for the prompt length distribution histogram.
     pub fn recordPromptTokens(self: *Metrics, count: u32) void {
         _ = self.prompt_tok_sum.fetchAdd(count, .monotonic);
-        self.recordToBuckets(@as(u64, count), .{
+        self.recordToBuckets(count, .{
             "prompt_tok_16",  "prompt_tok_64",   "prompt_tok_128",  "prompt_tok_256",
             "prompt_tok_512", "prompt_tok_1024", "prompt_tok_2048", "prompt_tok_4096",
         }, comptime histBounds(&token_buckets), "prompt_tok_inf");
@@ -504,14 +504,14 @@ pub const Metrics = struct {
     /// Record generation token count for the output length distribution histogram.
     pub fn recordGenerationTokens(self: *Metrics, count: u32) void {
         _ = self.gen_tok_sum.fetchAdd(count, .monotonic);
-        self.recordToBuckets(@as(u64, count), .{
+        self.recordToBuckets(count, .{
             "gen_tok_16",  "gen_tok_64",   "gen_tok_128",  "gen_tok_256",
             "gen_tok_512", "gen_tok_1024", "gen_tok_2048", "gen_tok_4096",
         }, comptime histBounds(&token_buckets), "gen_tok_inf");
     }
 
     /// Render metrics in Prometheus text format.
-    pub fn renderPrometheus(self: *const Metrics, writer: anytype) !void {
+    pub fn renderPrometheus(self: *const Metrics, writer: *std.Io.Writer) !void {
         // Counters
         try writer.writeAll("# HELP agave_requests_total Total HTTP requests received\n");
         try writer.writeAll("# TYPE agave_requests_total counter\n");

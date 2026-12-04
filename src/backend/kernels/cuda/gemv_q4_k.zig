@@ -90,7 +90,6 @@ export fn gemv_q4_k_kernel(
     var sum0: f32 = 0.0;
     var sum1: f32 = 0.0;
 
-    const sparse_threshold: f32 = 0.005;
     var b = tid;
     while (b < num_blocks) : (b += bdim) {
         const block_start = b * values_per_block;
@@ -102,7 +101,7 @@ export fn gemv_q4_k_kernel(
             const a = @abs(x[i]);
             if (a > bmax) bmax = a;
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         sum0 += q4kBlockDot(x, w + (row_base) * num_blocks * bytes_per_block + b * bytes_per_block, k, block_start);
         if (nr_active > 1)

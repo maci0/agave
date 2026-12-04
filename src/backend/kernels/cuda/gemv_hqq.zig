@@ -7,7 +7,6 @@
 const cu = @import("common.zig");
 
 const nr: u32 = 4;
-const sparse_threshold: f32 = 0.005;
 
 export fn gemv_hqq_kernel(
     x: [*]const f32,
@@ -41,7 +40,7 @@ export fn gemv_hqq_kernel(
         var any_nonzero = false;
         var ei: u32 = 0;
         while (ei < elems) : (ei += 1) {
-            if (@abs(x[elem_base + ei]) >= sparse_threshold) {
+            if (@abs(x[elem_base + ei]) >= cu.sparse_threshold) {
                 any_nonzero = true;
                 break;
             }
@@ -93,7 +92,7 @@ const std = @import("std");
 
 test "constants valid" {
     comptime std.debug.assert(nr > 0);
-    comptime std.debug.assert(sparse_threshold > 0.0);
+    comptime std.debug.assert(cu.sparse_threshold > 0.0);
 }
 
 test "fuzz: gemv_hqq functions" {

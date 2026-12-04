@@ -149,37 +149,30 @@ fn parseSysfsCacheSize(path: []const u8) usize {
     const raw = readSmallFile(path, &buf);
     if (raw.len == 0) return 0;
     const data = std.mem.trimEnd(u8, raw, "\n ");
-    if (data.len == 0) return 0;
-    var val: usize = 0;
-    var i: usize = 0;
-    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        const d = data[i] - '0';
-        const scaled = std.math.mul(usize, val, 10) catch return 0;
-        val = std.math.add(usize, scaled, d) catch return 0;
-    }
-    if (i < data.len) {
-        if (data[i] == 'K') return std.math.mul(usize, val, kb_to_bytes) catch 0;
-        if (data[i] == 'M') return std.math.mul(usize, val, mb_to_bytes) catch 0;
+    const digits = digitPrefix(data);
+    const val = std.fmt.parseInt(usize, digits, 10) catch return 0;
+    if (digits.len < data.len) {
+        if (data[digits.len] == 'K') return std.math.mul(usize, val, kb_to_bytes) catch 0;
+        if (data[digits.len] == 'M') return std.math.mul(usize, val, mb_to_bytes) catch 0;
     }
     return val;
 }
 
-/// Detect total system physical memory in bytes.
+/// The leading run of ASCII decimal digits in `data`, possibly empty.
+fn digitPrefix(data: []const u8) []const u8 {
+    return data[0 .. std.mem.findNone(u8, data, "0123456789") orelse data.len];
+}
+
 /// Read a kB-denominated `/proc/meminfo` line ("MemTotal:  16342156 kB") and
 /// return it in bytes. Returns 0 when the line is absent or malformed.
 fn parseMeminfoKb(data: []const u8, needle: []const u8) usize {
     const pos = std.mem.find(u8, data, needle) orelse return 0;
-    var i = pos + needle.len;
-    while (i < data.len and data[i] == ' ') i += 1;
-    var val: usize = 0;
-    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-        const d = data[i] - '0';
-        const scaled = std.math.mul(usize, val, 10) catch return 0;
-        val = std.math.add(usize, scaled, d) catch return 0;
-    }
+    const rest = std.mem.trimStart(u8, data[pos + needle.len ..], " ");
+    const val = std.fmt.parseInt(usize, digitPrefix(rest), 10) catch return 0;
     return std.math.mul(usize, val, kb_to_bytes) catch 0;
 }
 
+/// Detect total system physical memory in bytes.
 pub fn detectSystemMem() usize {
     if (comptime builtin.target.os.tag == .macos) {
         return sysctlU64("hw.memsize");
@@ -299,17 +292,15 @@ fn markSiblingList(data: []const u8, out: *CpuBitSet) void {
     while (i < data.len) {
         while (i < data.len and (data[i] < '0' or data[i] > '9')) : (i += 1) {}
         if (i >= data.len) return;
-        var lo: usize = 0;
-        while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-            lo = std.math.add(usize, std.math.mul(usize, lo, 10) catch return, data[i] - '0') catch return;
-        }
+        const lo_digits = digitPrefix(data[i..]);
+        const lo = std.fmt.parseInt(usize, lo_digits, 10) catch return;
+        i += lo_digits.len;
         var hi = lo;
         if (i < data.len and data[i] == '-') {
             i += 1;
-            hi = 0;
-            while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {
-                hi = std.math.add(usize, std.math.mul(usize, hi, 10) catch return, data[i] - '0') catch return;
-            }
+            const hi_digits = digitPrefix(data[i..]);
+            hi = std.fmt.parseInt(usize, hi_digits, 10) catch return;
+            i += hi_digits.len;
         }
         if (hi < lo) return;
         var cpu = lo;
@@ -437,8 +428,7 @@ const softmax_width: comptime_int = 8; // SIMD width for softmax: 4, 8, or 16
 const parallel_min_rows: usize = 32;
 /// Row granularity for work-stealing (aligned to 4-row batch size).
 const parallel_grain: usize = 16;
-/// Maximum number of SSM v-heads for DeltaNet stack buffers.
-const max_deltanet_v_heads: usize = 128;
+const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
 /// Minimum v-heads to parallelize DeltaNet recurrence across the thread pool.
 const deltanet_parallel_min_heads: usize = 4;
 
@@ -571,10 +561,8 @@ pub const CpuBackend = struct {
                 const count = @min(block_elems, out_dim - out_base);
                 var k: usize = 0;
                 while (k + 8 <= count) : (k += 8) {
-                    var qv: V8 = undefined;
-                    inline for (0..8) |idx| {
-                        qv[idx] = @floatFromInt(@as(i8, @bitCast(q[k + idx])));
-                    }
+                    const raw: @Vector(8, u8) = q[k..][0..8].*;
+                    const qv: V8 = @floatFromInt(@as(@Vector(8, i16), @intCast(@as(@Vector(8, i8), @bitCast(raw)))));
                     const cur: V8 = y[out_base + k ..][0..8].*;
                     y[out_base + k ..][0..8].* = @mulAdd(V8, qv, sv, cur);
                 }
@@ -975,13 +963,12 @@ pub const CpuBackend = struct {
     /// Appends all KV data in bulk, then computes attention per token
     /// with parallel head dispatch via the thread pool.
     pub fn sdpaPrefill(self: *CpuBackend, q: [*]const f32, k: [*]const f32, v: [*]const f32, kv_keys: []u8, kv_values: []u8, output: [*]f32, nh: usize, nkv: usize, hd: usize, prev_len: usize, n_tok: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
-        const kvd = std.math.mul(usize, nkv, hd) catch return;
+        const kvd = nkv * hd;
 
         // Bulk KV append: store all n_tok key/value vectors into the cache
         for (0..n_tok) |t| {
-            const src_off = std.math.mul(usize, t, kvd) catch continue;
-            const prev_off = std.math.add(usize, prev_len, t) catch continue;
-            const dst_elem = std.math.mul(usize, prev_off, kvd) catch continue;
+            const src_off = t * kvd;
+            const dst_elem = (prev_len + t) * kvd;
             const dst_byte_k = kv_quant.kvByteOffset(kv_type_k, dst_elem);
             const dst_byte_v = kv_quant.kvByteOffset(kv_type_v, dst_elem);
             kv_quant.kvStore(kv_keys.ptr + dst_byte_k, k + src_off, kvd, kv_type_k);
@@ -993,9 +980,9 @@ pub const CpuBackend = struct {
             const f32_keys: [*]const f32 = @ptrCast(@alignCast(kv_keys.ptr));
             const f32_values: [*]const f32 = @ptrCast(@alignCast(kv_values.ptr));
             for (0..n_tok) |t| {
-                const sl = (std.math.add(usize, prev_len, t) catch continue) + 1;
-                const n_h_hd = std.math.mul(usize, nh, hd) catch continue;
-                const q_off = std.math.mul(usize, t, n_h_hd) catch continue;
+                const sl = prev_len + t + 1;
+                const n_h_hd = nh * hd;
+                const q_off = t * n_h_hd;
                 const out_off = q_off;
                 if (self.pool) |pool| {
                     if (nh >= sdpa_parallel_min_heads) {
@@ -1018,9 +1005,9 @@ pub const CpuBackend = struct {
             }
         } else {
             for (0..n_tok) |t| {
-                const sl = (std.math.add(usize, prev_len, t) catch continue) + 1;
-                const n_h_hd2 = std.math.mul(usize, nh, hd) catch continue;
-                const q_off = std.math.mul(usize, t, n_h_hd2) catch continue;
+                const sl = prev_len + t + 1;
+                const n_h_hd2 = nh * hd;
+                const q_off = t * n_h_hd2;
                 const out_off = q_off;
                 if (self.pool) |pool| {
                     if (nh >= sdpa_parallel_min_heads) {
@@ -1057,10 +1044,10 @@ pub const CpuBackend = struct {
     /// Supports quantized KV cache: quantizes k_new/v_new on append,
     /// dequantizes during QK dot products and V accumulation.
     pub fn sdpa(self: *CpuBackend, q: [*]const f32, keys: []u8, values: []u8, k_new: [*]const f32, v_new: [*]const f32, output: [*]f32, nh: usize, nkv: usize, hd: usize, seq_len: usize, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
-        const kvd = std.math.mul(usize, nkv, hd) catch return;
+        const kvd = nkv * hd;
 
         // KV append: quantize k_new/v_new into cache at position seq_len
-        const k_elem_off = std.math.mul(usize, seq_len, kvd) catch return;
+        const k_elem_off = seq_len * kvd;
         const v_elem_off = k_elem_off;
         const k_byte_off = kv_quant.kvByteOffset(kv_type_k, k_elem_off);
         const v_byte_off = kv_quant.kvByteOffset(kv_type_v, v_elem_off);
@@ -1277,6 +1264,7 @@ pub const CpuBackend = struct {
         const num_v_heads: usize = p.num_v_heads;
         const num_k_heads: usize = p.num_k_heads;
         const head_k_dim: usize = p.head_k_dim;
+        if (num_v_heads > max_deltanet_v_heads) @panic("CPU deltaNet: num_v_heads exceeds max_deltanet_v_heads");
 
         // 1. Gate & beta computation
         var gate_vals: [max_deltanet_v_heads]f32 = undefined;
@@ -2284,4 +2272,75 @@ test "CpuBackend, gemvMulti over three ops matches three separate gemv calls" {
     try std.testing.expectEqualSlices(f32, &single0, &batched0);
     try std.testing.expectEqualSlices(f32, &single1, &batched1);
     try std.testing.expectEqualSlices(f32, &single2, &batched2);
+}
+
+test "CpuBackend, deltaNet honors kqv_order" {
+    // Two tokens through the full pipeline (gate, conv1d, L2 norm, recurrence).
+    // The same channels fed in K,Q,V order with kqv_order=true must give the
+    // Q,K,V result. Two tokens, because with a zero state the first output is
+    // symmetric in Q and K and cannot tell the orders apart.
+    const DeltaNetParams = backend_mod.DeltaNetParams;
+    const num_heads: u32 = 1;
+    const head_k: u32 = 8;
+    const head_v: u32 = 8;
+    const d_conv: u32 = 4;
+    const n_qk = num_heads * head_k;
+    const conv_ch = 2 * n_qk + num_heads * head_v;
+
+    const Run = struct {
+        fn run(kqv_order: bool, swap_qk: bool) [2][head_v]f32 {
+            const p = DeltaNetParams{
+                .conv_ch = conv_ch,
+                .d_conv = d_conv,
+                .d_inner = num_heads * head_v,
+                .num_k_heads = num_heads,
+                .head_k_dim = head_k,
+                .num_v_heads = num_heads,
+                .head_v_dim = head_v,
+                .q_scale = 1.0,
+                .rms_eps = 1e-6,
+                .kqv_order = kqv_order,
+            };
+            var be = CpuBackend{};
+            var conv_out: [conv_ch]f32 = undefined;
+            var z_buf: [num_heads * head_v]f32 = @splat(1.0);
+            var alpha_buf: [num_heads]f32 = @splat(0.0);
+            var beta_buf: [num_heads]f32 = @splat(0.0);
+            var conv_state: [conv_ch * (d_conv - 1)]f32 = @splat(0.0);
+            var ssm_state: [num_heads * head_v * head_k]f32 = @splat(0.0);
+            var ssm_a: [num_heads]f32 = @splat(-1.0);
+            var dt_bias: [num_heads]f32 = @splat(0.0);
+            var conv_w: [conv_ch * d_conv]f32 = @splat(0.25);
+            var ssm_norm_w: [head_v]f32 = @splat(1.0);
+            var outs: [2][head_v]f32 = undefined;
+            for (0..2) |t| {
+                var conv_in: [conv_ch]f32 = undefined;
+                for (0..n_qk) |i| {
+                    const fi: f32 = @floatFromInt(i + t * 3);
+                    const q = @sin(fi + 1.0);
+                    const k = @cos(2.0 * fi + 0.5);
+                    conv_in[i] = if (swap_qk) k else q;
+                    conv_in[n_qk + i] = if (swap_qk) q else k;
+                }
+                for (0..head_v) |i| conv_in[2 * n_qk + i] = @floatFromInt(@as(i32, @intCast(i + t)) - 3);
+                be.deltaNet(&conv_in, &conv_out, &z_buf, &alpha_buf, &beta_buf, &outs[t], &conv_state, &ssm_state, &ssm_a, &dt_bias, &conv_w, &ssm_norm_w, p);
+            }
+            return outs;
+        }
+    };
+
+    const qkv = Run.run(false, false);
+    const kqv = Run.run(true, true);
+    const misread = Run.run(true, false);
+    for (0..2) |t| {
+        for (0..head_v) |i| {
+            try std.testing.expect(std.math.isFinite(qkv[t][i]));
+            try std.testing.expectApproxEqAbs(qkv[t][i], kqv[t][i], 1e-5);
+        }
+    }
+    // Reading Q,K,V data as K,Q,V must change the second token's output, or
+    // the comparison above proves nothing.
+    var max_diff: f32 = 0;
+    for (0..head_v) |i| max_diff = @max(max_diff, @abs(qkv[1][i] - misread[1][i]));
+    try std.testing.expect(max_diff > 1e-3);
 }

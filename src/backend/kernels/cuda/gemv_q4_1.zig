@@ -26,7 +26,6 @@ export fn gemv_q4_1_kernel(
     // another row's bytes.
     const nb = (k + q4_1_block_elems - 1) / q4_1_block_elems;
     var sum: f32 = 0.0;
-    const sparse_threshold: f32 = 0.005;
 
     var b: u32 = tid;
     while (b < nb) : (b += bdim) {
@@ -40,7 +39,7 @@ export fn gemv_q4_1_kernel(
                 if (a > bmax) bmax = a;
             }
         }
-        if (bmax < sparse_threshold) continue;
+        if (bmax < cu.sparse_threshold) continue;
 
         const bp = w + (row * nb + b) * q4_1_block_bytes;
         // Read f16 scale and min (little-endian)

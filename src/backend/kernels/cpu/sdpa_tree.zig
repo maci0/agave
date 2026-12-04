@@ -16,6 +16,9 @@ const sparse_v_threshold = sdpa_kernel.sparse_v_threshold;
 const max_sdpa_seq_len = sdpa_kernel.max_sdpa_seq_len;
 const max_head_dim = sdpa_kernel.max_head_dim;
 
+/// Tree nodes one `[8]u64` ancestor mask can address.
+const max_tree_nodes: usize = 8 * 64;
+
 inline fn isAncestor(mask: [8]u64, j: usize) bool {
     return mask[j / 64] & (@as(u64, 1) << @intCast(@as(u6, @truncate(j)))) != 0;
 }
@@ -41,6 +44,9 @@ pub fn sdpaTree(
     kv_type_k: KvQuantType,
     kv_type_v: KvQuantType,
 ) void {
+    if (hd > max_head_dim) @panic("CPU tree SDPA: head dimension exceeds max_head_dim");
+    if (n_nodes > max_tree_nodes) @panic("CPU tree SDPA: n_nodes exceeds the ancestor mask width");
+    if (prefix_len + n_nodes > max_sdpa_seq_len) @panic("CPU tree SDPA: prefix_len + n_nodes exceeds max_sdpa_seq_len");
     for (0..n_nodes) |node_i| {
         for (0..nh) |h| {
             sdpaTreeNodeHead(

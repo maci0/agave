@@ -14,6 +14,7 @@ const TensorData = backend_mod.TensorData;
 const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const kv_quant = @import("../ops/kv_quant.zig");
+const mlx_ops = @import("../ops/mlx.zig");
 const CpuBackend = @import("cpu.zig").CpuBackend;
 const config = @import("../config.zig");
 
@@ -673,8 +674,13 @@ const sdpa_max_seq_len: usize = 4096;
 /// Maximum per-head dimension for the fused SDPA kernel.
 const sdpa_max_head_dim: usize = 256;
 
-/// Assumed maximum vocabulary size for embedding table caching.
-const emb_max_vocab_size: usize = 256000;
+/// Upper bound on DeltaNet value heads (stack arrays for gate/beta).
+const max_deltanet_v_heads: usize = 128;
+
+/// Bias bound by causalConv1dSilu when the layer has none. Module-level so the
+/// address `getOrUpload` caches stays valid for the process lifetime.
+const conv_missing_bias_zero: f32 = 0;
+
 /// MXFP4 push constants: n, k, gs, scale_fmt.
 const mxfp4_push_bytes: u32 = 16;
 /// Minimum MXFP4 group size (8 nibbles = one u32 word).
@@ -888,6 +894,9 @@ pub const VulkanBackend = struct {
         buf: VkBuf = .{ .buf = null, .mem = null },
         size: usize = 0,
         in_use: bool = false,
+        /// Released while a recorded dispatch may still read it; freed for
+        /// reuse by `submitPending` once the command buffer has completed.
+        release_on_submit: bool = false,
     };
 
     /// Get a pooled buffer of at least `size` bytes.
@@ -915,15 +924,24 @@ pub const VulkanBackend = struct {
         return buf;
     }
 
-    /// Return a buffer to the pool for reuse.
+    /// Return a buffer to the pool for reuse. While dispatches are recorded
+    /// but not submitted, the buffer stays reserved until `submitPending`:
+    /// pooled memory is host-mapped, so a later op's `uploadBuffer` into it
+    /// would overwrite data the pending dispatch has not read yet.
     fn releasePooledBuf(self: *VulkanBackend, buf: VkBuf) void {
         for (0..self.act_pool_count) |i| {
             if (self.act_pool[i].buf.buf == buf.buf) {
-                self.act_pool[i].in_use = false;
+                if (self.cmd_recording) {
+                    self.act_pool[i].release_on_submit = true;
+                } else {
+                    self.act_pool[i].in_use = false;
+                }
                 return;
             }
         }
-        // Not in pool (pool was full when created), destroy it
+        // Not in pool (pool was full when created): destroy it, after any
+        // pending dispatch that reads it has run.
+        self.submitPending();
         self.destroyBuffer(buf);
     }
 
@@ -1037,6 +1055,8 @@ pub const VulkanBackend = struct {
         var dev_count: u32 = 0;
         _ = self.vkEnumeratePhysicalDevices(self.instance, &dev_count, null);
         if (dev_count == 0) return error.NoVulkanDevice;
+        // The fill call writes at most dev_count entries, so clamp it to the array.
+        dev_count = @min(dev_count, max_physical_devices);
         if (device_id >= dev_count) return error.NoVulkanDevice;
         var devs: [max_physical_devices]VkPhysicalDevice = undefined;
         _ = self.vkEnumeratePhysicalDevices(self.instance, &dev_count, &devs);
@@ -1074,6 +1094,7 @@ pub const VulkanBackend = struct {
         // Find compute queue family
         var qf_count: u32 = 0;
         self.vkGetPhysicalDeviceQueueFamilyProperties(self.phys_device, &qf_count, null);
+        qf_count = @min(qf_count, max_queue_families);
         var qf_props: [max_queue_families]VkQueueFamilyProperties = undefined;
         self.vkGetPhysicalDeviceQueueFamilyProperties(self.phys_device, &qf_count, &qf_props);
         for (0..qf_count) |i| {
@@ -1441,6 +1462,47 @@ pub const VulkanBackend = struct {
         const addr = @intFromPtr(ptr);
         if (self.act_cache.getPtr(addr)) |act| {
             act.state = .stale;
+        }
+    }
+
+    /// Host byte range an op reads or writes outside `act_cache`.
+    const HostRange = struct {
+        addr: usize,
+        len: usize,
+
+        fn of(ptr: anytype, len: usize) HostRange {
+            return .{ .addr = @intFromPtr(ptr), .len = len };
+        }
+
+        fn overlaps(r: HostRange, base: usize, len: usize) bool {
+            return r.addr < base + len and base < r.addr + r.len;
+        }
+    };
+
+    /// Keep `act_cache` coherent for an op that uploads host `inputs` into
+    /// pooled buffers and downloads into host `outputs`. If any entry over
+    /// those ranges is dirty, the host copy is older than the GPU's, so flush
+    /// first (which also leaves every entry stale). Otherwise mark entries
+    /// over `outputs` stale: the op's host write makes their device copy old.
+    fn syncHostRanges(self: *VulkanBackend, inputs: []const HostRange, outputs: []const HostRange) void {
+        var it = self.act_cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.state != .dirty) continue;
+            const base = entry.key_ptr.*;
+            for ([_][]const HostRange{ inputs, outputs }) |ranges| {
+                for (ranges) |r| {
+                    if (r.overlaps(base, entry.value_ptr.size)) {
+                        self.flushActivations();
+                        return;
+                    }
+                }
+            }
+        }
+        it = self.act_cache.iterator();
+        while (it.next()) |entry| {
+            for (outputs) |r| {
+                if (r.overlaps(entry.key_ptr.*, entry.value_ptr.size)) entry.value_ptr.state = .stale;
+            }
         }
     }
 
@@ -1946,6 +2008,12 @@ pub const VulkanBackend = struct {
         self.cmd_recording = false;
         // Free all per-dispatch descriptor sets at once
         _ = self.vkResetDescriptorPool(self.device, self.desc_pool, 0);
+        for (self.act_pool[0..self.act_pool_count]) |*e| {
+            if (e.release_on_submit) {
+                e.release_on_submit = false;
+                e.in_use = false;
+            }
+        }
     }
 
     // ── Weight size helper ──────────────────────────────────────
@@ -2047,12 +2115,13 @@ pub const VulkanBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
-        const blocks_per_row = (out_dim + 31) / 32;
-        const row_bytes = blocks_per_row * 34; // 34 bytes per Q8_0 block
+        const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
+        const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         const x_sz = in_dim * @sizeOf(f32);
         const w_sz = in_dim * row_bytes;
         const y_sz = out_dim * @sizeOf(f32);
 
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_buf = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_buf);
         const y_buf = self.getPooledBuf(y_sz);
@@ -2162,6 +2231,8 @@ pub const VulkanBackend = struct {
 
     /// Embedding lookup via GPU shader (eliminates CPU fallback).
     pub fn embLookup(self: *VulkanBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        const output_sz = dim * @sizeOf(f32);
+        self.syncHostRanges(&.{}, &.{HostRange.of(output, output_sz)});
         const dtype_id: u32 = switch (table.dtype) {
             .f32 => 0,
             .bf16 => 1,
@@ -2176,29 +2247,29 @@ pub const VulkanBackend = struct {
             .bf16, .f16 => 2,
             else => 4,
         };
-        // Upload only through the row being indexed, never a fixed maximum vocab.
-        // The embLookup contract carries no row count, so a table smaller than
-        // that maximum was being read far past its end: a 512-row fixture asked
-        // for 256000 rows and segfaulted, and a real checkpoint quietly uploaded
-        // whatever followed the tensor in the mapping. getOrUpload grows its
-        // cached buffer, so this settles at the largest token id actually seen.
-        const table_sz = dim * bytes_per_elem * (@as(usize, token_id) + 1);
-        const table_buf = self.getOrUpload(table.data, table_sz);
+        // Upload only the indexed row, as row 0 of a pooled buffer. The
+        // embLookup contract carries no row count, and caching a prefix sized
+        // by token id re-created and re-uploaded the table on every new
+        // largest id during decode.
+        const row_sz = dim * bytes_per_elem;
+        const row_buf = self.getPooledBuf(row_sz);
+        defer self.releasePooledBuf(row_buf);
+        self.uploadBuffer(row_buf.mem, table.data + @as(usize, token_id) * row_sz, row_sz);
 
         const token_id_sz = @sizeOf(u32);
         const token_id_buf = self.getPooledBuf(token_id_sz);
         defer self.releasePooledBuf(token_id_buf);
-        const output_sz = dim * @sizeOf(f32);
         const output_buf = self.getPooledBuf(output_sz);
         defer self.releasePooledBuf(output_buf);
 
-        self.uploadBuffer(token_id_buf.mem, @ptrCast(&token_id), token_id_sz);
+        const row_index: u32 = 0;
+        self.uploadBuffer(token_id_buf.mem, @ptrCast(&row_index), token_id_sz);
 
         const Params = extern struct { vocab_size_val: u32, n_embd_val: u32, dtype_val: u32 };
         const params = Params{ .vocab_size_val = 0, .n_embd_val = @intCast(dim), .dtype_val = dtype_id };
 
-        const bufs = [_]VkBuf{ token_id_buf, table_buf, output_buf };
-        const sizes = [_]usize{ token_id_sz, table_sz, output_sz };
+        const bufs = [_]VkBuf{ token_id_buf, row_buf, output_buf };
+        const sizes = [_]usize{ token_id_sz, row_sz, output_sz };
         const n_groups = @divCeil(dim, workgroup_size);
 
         self.dispatch(self.pipe_embedding, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(n_groups));
@@ -2230,8 +2301,7 @@ pub const VulkanBackend = struct {
         const conv_w_buf = self.getOrUpload(@ptrCast(conv_w), conv_w_sz);
 
         // Bias buffer, use zeros if no bias
-        var zero_buf: [1]f32 = .{0.0};
-        const bias_vk = if (conv_b) |b| self.getOrUpload(@ptrCast(b), conv_ch_sz) else self.getOrUpload(@ptrCast(&zero_buf), @sizeOf(f32));
+        const bias_vk = if (conv_b) |b| self.getOrUpload(@ptrCast(b), conv_ch_sz) else self.getOrUpload(@ptrCast(&conv_missing_bias_zero), @sizeOf(f32));
 
         self.uploadBuffer(input_buf.mem, @ptrCast(conv_in), conv_ch_sz);
         self.uploadBuffer(state_buf.mem, @ptrCast(conv_state), state_sz);
@@ -2279,6 +2349,7 @@ pub const VulkanBackend = struct {
         const w_sz = nk / 2;
         const s_sz = nk / 16;
         const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const w_vk = self.getOrUpload(@ptrCast(w_packed), w_sz);
@@ -2293,15 +2364,19 @@ pub const VulkanBackend = struct {
         self.downloadF32(y_pool.mem, y, n);
     }
 
-    /// MLX affine quantized GEMV.
-    pub fn gemvMlxQ(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, _: u32, _: u32) void {
+    /// MLX affine quantized GEMV. Only the 4-bit, group-64 shader exists on
+    /// Vulkan; any other bit width or group size panics.
+    pub fn gemvMlxQ(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (bits != 4 or gs != mlx_ops.mlx_group_size)
+            std.debug.panic("Vulkan MLX GEMV: no shader for bits={d} group_size={d} (only 4-bit, group {d})", .{ bits, gs, mlx_ops.mlx_group_size });
         const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const gpr = (std.math.add(usize, k, 63) catch return) / 64;
-        const wpr = std.math.mul(usize, gpr, 8) catch return;
+        const gpr = @divCeil(k, mlx_ops.mlx_group_size);
+        const wpr = gpr * mlx_ops.mlx_group_size * bits / @bitSizeOf(u32);
         const w_sz = std.math.mul(usize, std.math.mul(usize, n, wpr) catch return, @sizeOf(u32)) catch return;
         const s_sz = std.math.mul(usize, n, gpr * @sizeOf(u16)) catch return;
         const b_sz = s_sz;
         const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const w_vk = self.getOrUpload(@ptrCast(w_packed), w_sz);
@@ -2323,7 +2398,7 @@ pub const VulkanBackend = struct {
     /// MXFP4 SafeTensors GEMV. `gs` is 16 (NVIDIA) or 32 (MLX MoE experts).
     /// Weights are uploaded through the activation pool, not the weight cache,
     /// so SSD-streamed expert slices at reused host addresses stay coherent.
-    pub fn gemvMxfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         const group_size: u32 = @intCast(@max(gs, mxfp4_min_group_size));
         const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch return) / @as(usize, group_size);
         const wpg = @as(usize, group_size) / 8;
@@ -2331,6 +2406,7 @@ pub const VulkanBackend = struct {
         const w_sz = std.math.mul(usize, std.math.mul(usize, n, gpr) catch return, wpg * @sizeOf(u32)) catch return;
         const s_sz = @max(std.math.mul(usize, n, gpr) catch return, 4);
         const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const w_pool = self.getPooledBuf(w_sz);
@@ -2349,7 +2425,7 @@ pub const VulkanBackend = struct {
         self.dispatch(self.pipe_gemv_mxfp4_st, &bufs, &sizes, @ptrCast(&params), mxfp4_push_bytes, @intCast(n));
         self.downloadF32(y_pool.mem, y, n);
     }
-    pub fn gemvMxfp4StGpu(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4StGpu(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
@@ -2363,6 +2439,7 @@ pub const VulkanBackend = struct {
         const z_sz = n_groups * ((n + 7) / 8) * @sizeOf(u32);
         const y_sz = n * @sizeOf(f32);
 
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const w_vk = self.getOrUpload(@ptrCast(qweight), w_sz);
@@ -2388,6 +2465,7 @@ pub const VulkanBackend = struct {
         const z_sz = n_groups * (n / 8) * @sizeOf(u32);
         const y_sz = n * @sizeOf(f32);
 
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const w_vk = self.getOrUpload(@ptrCast(qweight), w_sz);
@@ -2414,6 +2492,7 @@ pub const VulkanBackend = struct {
         const zr_sz = n * n_groups * @sizeOf(u16); // bf16 zero  array
         const y_sz = n * @sizeOf(f32);
 
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
         const wq_vk = self.getOrUpload(@ptrCast(w_q), wq_sz);
@@ -2478,6 +2557,7 @@ pub const VulkanBackend = struct {
         const total = n_heads * head_dim;
         const sz = total * @sizeOf(f32);
         const wsz = head_dim * @sizeOf(f32);
+        self.syncHostRanges(&.{ HostRange.of(data, sz), HostRange.of(weight, wsz) }, &.{HostRange.of(data, sz)});
         const d_buf = self.getPooledBuf(sz);
         defer self.releasePooledBuf(d_buf);
         const w_buf = self.getPooledBuf(wsz);
@@ -2616,6 +2696,10 @@ pub const VulkanBackend = struct {
             const kv_sz = prefix_len * kvd * @sizeOf(f32);
             const tk_sz = n_nodes * kvd * @sizeOf(f32);
             const mask_sz = n_nodes * 8 * @sizeOf(u64);
+            self.syncHostRanges(&.{
+                HostRange.of(q_all, q_sz),      HostRange.of(prefix_keys, kv_sz), HostRange.of(prefix_values, kv_sz),
+                HostRange.of(tree_keys, tk_sz), HostRange.of(tree_values, tk_sz), HostRange.of(ancestor_masks, mask_sz),
+            }, &.{HostRange.of(output, q_sz)});
             const q_pool = self.getPooledBuf(q_sz);
             defer self.releasePooledBuf(q_pool);
             const pk_pool = self.getPooledBuf(kv_sz);
@@ -2668,8 +2752,9 @@ pub const VulkanBackend = struct {
         const hvd = p.head_v_dim;
 
         self.sync();
-        var gate_arr: [128]f32 = undefined; // max_ssm_v_heads
-        var beta_arr: [128]f32 = undefined;
+        if (num_v > max_deltanet_v_heads) @panic("Vulkan deltaNet: num_v_heads exceeds max_deltanet_v_heads");
+        var gate_arr: [max_deltanet_v_heads]f32 = undefined;
+        var beta_arr: [max_deltanet_v_heads]f32 = undefined;
         for (0..num_v) |h| {
             gate_arr[h] = ssm_a[h] * math_ops.softplus(alpha_buf[h] + dt_bias[h]);
             beta_arr[h] = math_ops.sigmoid(beta_buf[h]);
@@ -3086,9 +3171,7 @@ test "Vulkan tuning constants are valid" {
 
     try testing.expect(sdpa_max_seq_len >= 1024);
     try testing.expect(sdpa_max_head_dim >= 64);
-    try testing.expect(emb_max_vocab_size > 0);
     try testing.expectEqual(@as(u32, 65535), max_workgroups_per_dim);
-    try testing.expect(emb_max_vocab_size > max_workgroups_per_dim);
     try testing.expectEqual(@as(u32, 16), mxfp4_push_bytes);
     try testing.expectEqual(@as(u32, 8), mxfp4_min_group_size);
     try testing.expectEqual(builtin.target.os.tag != .macos, persist_pipeline_cache);
@@ -3289,4 +3372,48 @@ test "fuzz: all vulkan functions" {
             }
         }
     }.f, .{});
+}
+
+test "Vulkan releasePooledBuf keeps a buffer reserved while dispatches are recorded" {
+    var be = VulkanBackend{};
+    const buf: VulkanBackend.VkBuf = .{ .buf = @ptrFromInt(0x1000), .mem = @ptrFromInt(0x2000) };
+    be.act_pool[0] = .{ .buf = buf, .size = 64, .in_use = true };
+    be.act_pool_count = 1;
+
+    // A recorded SDPA still reads this buffer: reusing it now would let the
+    // next op's upload overwrite the KV data before the submit.
+    be.cmd_recording = true;
+    be.releasePooledBuf(buf);
+    try std.testing.expect(be.act_pool[0].in_use);
+    try std.testing.expect(be.act_pool[0].release_on_submit);
+
+    // Nothing pending: the buffer is free at once.
+    be.act_pool[0] = .{ .buf = buf, .size = 64, .in_use = true };
+    be.cmd_recording = false;
+    be.releasePooledBuf(buf);
+    try std.testing.expect(!be.act_pool[0].in_use);
+    try std.testing.expect(!be.act_pool[0].release_on_submit);
+}
+
+test "Vulkan syncHostRanges marks activations under a host-written output stale" {
+    var be = VulkanBackend{};
+    be.act_cache = std.AutoHashMap(usize, VulkanBackend.ActBuf).init(std.testing.allocator);
+    defer be.act_cache.deinit();
+    const vk_buf: VulkanBackend.VkBuf = .{ .buf = @ptrFromInt(0x1000), .mem = @ptrFromInt(0x2000) };
+
+    var y: [64]f32 = @splat(0);
+    var x: [64]f32 = @splat(0);
+    var other: [64]f32 = @splat(0);
+    try be.act_cache.put(@intFromPtr(&y), .{ .vk_buf = vk_buf, .size = @sizeOf(@TypeOf(y)), .state = .clean });
+    try be.act_cache.put(@intFromPtr(&x), .{ .vk_buf = vk_buf, .size = @sizeOf(@TypeOf(x)), .state = .clean });
+    try be.act_cache.put(@intFromPtr(&other), .{ .vk_buf = vk_buf, .size = @sizeOf(@TypeOf(other)), .state = .clean });
+
+    // The op writes y[8..16] on the host: y's device copy is now old, so its
+    // entry must be re-uploaded before the next GPU read. Inputs and
+    // unrelated entries keep their state.
+    const H = VulkanBackend.HostRange;
+    be.syncHostRanges(&.{H.of(&x, @sizeOf(@TypeOf(x)))}, &.{H.of(y[8..].ptr, 8 * @sizeOf(f32))});
+    try std.testing.expectEqual(VulkanBackend.BufState.stale, be.act_cache.get(@intFromPtr(&y)).?.state);
+    try std.testing.expectEqual(VulkanBackend.BufState.clean, be.act_cache.get(@intFromPtr(&x)).?.state);
+    try std.testing.expectEqual(VulkanBackend.BufState.clean, be.act_cache.get(@intFromPtr(&other)).?.state);
 }

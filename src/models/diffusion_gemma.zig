@@ -66,6 +66,8 @@ const default_gl_partial_rotary: f32 = 0.25;
 const default_n_experts: u32 = 128;
 const default_top_k_experts: u32 = 8;
 const default_moe_ff: u32 = 704;
+/// Size of the stack arrays that hold the selected experts per token.
+const max_top_k_experts: usize = 16;
 
 /// Global attention every N layers (e.g. every 6th: 5 sliding + 1 global).
 const global_attn_stride: u32 = 6;
@@ -240,6 +242,8 @@ pub const DiffusionGemmaModel = struct {
             f.getMetaU32("num_experts_per_tok") orelse default_top_k_experts;
         self.moe_ff = f.getMetaU32("text_config.moe_intermediate_size") orelse
             f.getMetaU32("moe_intermediate_size") orelse default_moe_ff;
+        if (self.top_k_experts == 0 or self.top_k_experts > max_top_k_experts or self.top_k_experts > self.n_experts)
+            return error.InvalidModelConfig;
 
         // Canvas.
         self.canvas_length = f.getMetaU32("canvas_length") orelse default_canvas_length;
@@ -379,6 +383,7 @@ pub const DiffusionGemmaModel = struct {
     /// Adds token to KV cache and returns the next-token argmax.
     pub fn forward(self: *DiffusionGemmaModel, token_id: u32) !u32 {
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
+        try model_mod.checkTieredKvSpan(self);
         try model_mod.ensureKvBlock(self);
 
         const emb = self.fmt.getTensor("model.decoder.embed_tokens.weight") orelse return error.MissingTensor;
@@ -425,6 +430,9 @@ pub const DiffusionGemmaModel = struct {
             break :blk max_cl;
         } else canvas.len;
         const emb_t = self.fmt.getTensor("model.decoder.embed_tokens.weight") orelse return error.MissingTensor;
+        // canvasLayer attends over the prompt KV through the contiguous first
+        // block (getLayerKvView); there is no paged canvas SDPA.
+        if (self.kv_seq_len > model_mod.kvBlockSize(self)) return error.KVCacheFull;
 
         // Embed each canvas token into pf_hidden[0..cl*e] with Gemma scaling.
         const canvas_clamped = canvas[0..cl];
@@ -553,18 +561,25 @@ pub const DiffusionGemmaModel = struct {
 
     const PagedKvView = kvcache.PagedKvView;
 
-    fn getPagedKvView(self: *DiffusionGemmaModel, layer: usize) PagedKvView {
+    /// Paged view of `layer`'s KV with a position stride of `layer_kvd`. The
+    /// cache's own kv_dim is the widest layer's, but the single-block path
+    /// packs each layer at its own kvd, and both must address block 0 alike.
+    fn getPagedKvView(self: *DiffusionGemmaModel, layer: usize, layer_kvd: usize) PagedKvView {
+        std.debug.assert(layer_kvd <= self.paged_cache.kv_dim);
         return PagedKvView.initView(
             self.seq_table.block_table[layer],
             self.paged_cache.blocks,
             self.paged_cache.block_size,
-            self.paged_cache.kv_dim,
+            layer_kvd,
             self.kv_seq_len,
         );
     }
 
+    /// True when `layer`'s KV spans more than one paged block. Always false
+    /// for a tiered cache, which has no paged view (`checkTieredKvSpan` caps
+    /// it at one block) and leaves `paged_cache` undefined.
     fn isMultiBlock(self: *DiffusionGemmaModel, layer: usize) bool {
-        return self.paged_cache.block_size > 0 and self.seq_table.block_table[layer].len > 1;
+        return self.tiered_cache == null and self.seq_table.block_table[layer].len > 1;
     }
 
     // ── Layer implementations (encoder / autoregressive) ──────────
@@ -614,7 +629,7 @@ pub const DiffusionGemmaModel = struct {
         if (self.isMultiBlock(li)) {
             self.be.sdpaPaged(
                 self.q_buf.ptr,
-                self.getPagedKvView(li),
+                self.getPagedKvView(li, nkv * hd),
                 self.k_buf.ptr,
                 self.v_buf.ptr,
                 self.attn_out.ptr,
@@ -708,8 +723,8 @@ pub const DiffusionGemmaModel = struct {
         self.be.gemv(self.hidden2.ptr, .{ .data = rw.data_ptr, .dtype = rw.dtype }, self.router_logits.ptr, n_exp, e);
         self.be.sync();
 
-        var top_ids: [16]usize = undefined;
-        var top_weights: [16]f32 = undefined;
+        var top_ids: [max_top_k_experts]usize = undefined;
+        var top_weights: [max_top_k_experts]f32 = undefined;
         math_ops.topKExperts(self.router_logits[0..n_exp], k, top_ids[0..k], top_weights[0..k]);
         const n_sel = k;
 
@@ -914,8 +929,8 @@ pub const DiffusionGemmaModel = struct {
         self.be.gemv(inp, .{ .data = rw.data_ptr, .dtype = rw.dtype }, self.router_logits.ptr, n_exp, e);
         self.be.sync();
 
-        var top_ids: [16]usize = undefined;
-        var top_weights: [16]f32 = undefined;
+        var top_ids: [max_top_k_experts]usize = undefined;
+        var top_weights: [max_top_k_experts]f32 = undefined;
         math_ops.topKExperts(self.router_logits[0..n_exp], k, top_ids[0..k], top_weights[0..k]);
         const n_sel = k;
 

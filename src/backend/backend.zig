@@ -468,12 +468,8 @@ pub const NullBackend = struct {
         unreachable;
     }
 
-    pub fn clampedSiluMul(_: *NullBackend, gate: [*]const f32, up: [*]const f32, out: [*]f32, n: usize) void {
-        for (0..n) |i| {
-            const g = @min(@as(f32, 10.0), @max(@as(f32, -10.0), gate[i]));
-            const u = @min(@as(f32, 10.0), @max(@as(f32, -10.0), up[i]));
-            out[i] = (g / (1.0 + @exp(-g))) * u;
-        }
+    pub fn clampedSiluMul(_: *NullBackend, _: [*]const f32, _: [*]const f32, _: [*]f32, _: usize) void {
+        unreachable;
     }
     pub fn siluMul(_: *NullBackend, _: [*]const f32, _: [*]const f32, _: [*]f32, _: usize) void {
         unreachable;
@@ -938,7 +934,8 @@ pub const Backend = union(enum) {
         }
     }
 
-    /// Clamped SiLU×mul: gate(-∞,10] + up[-10,10] + silu(gate)*up in one dispatch.
+    /// Clamped SiLU×mul: clamp gate and up to [-10,10], then silu(gate)*up, in
+    /// one dispatch.
     pub inline fn clampedSiluMul(self: Backend, gate: [*]const f32, up: [*]const f32, out: [*]f32, n: usize) void {
         switch (self) {
             inline else => |be| be.clampedSiluMul(gate, up, out, n),
@@ -1384,17 +1381,21 @@ pub const BackendState = struct {
     /// warning and relabels its output as the GPU's, which is how a bad
     /// kernel ships and how a benchmark reports CPU numbers under a GPU
     /// name. Matches the fail-closed rule for a missing kernel at load.
-    ///
-    /// Compared by name so one helper covers backends with unrelated error
-    /// sets.
     fn failClosedOnKernelDefect(name: []const u8, err: anyerror) void {
-        if (std.mem.eql(u8, @errorName(err), "ShaderCompileFailed")) {
+        if (isKernelDefect(err)) {
             std.log.err(
                 "{s}: kernel compilation failed. This is a defect in agave's shaders, not a missing device, so there is no fallback.",
                 .{name},
             );
             @panic("GPU kernel compilation failed");
         }
+    }
+
+    /// True for a backend init error that means agave's own kernels are
+    /// broken rather than the device being absent. Takes `anyerror` so one
+    /// check covers backends with unrelated error sets.
+    fn isKernelDefect(err: anyerror) bool {
+        return err == error.ShaderCompileFailed;
     }
 
     /// Initialize the requested compute backend, with automatic fallback.
@@ -1528,11 +1529,14 @@ pub const BackendState = struct {
                 .auto => {
                     // Try Metal (macOS only)
                     if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
-                        self.metal_be = MetalBackend.init(allocator) catch {
+                        self.metal_be = MetalBackend.init(allocator) catch |metal_err| {
+                            failClosedOnKernelDefect("Metal", metal_err);
                             if (comptime build_options.enable_cuda) {
-                                self.cuda_be = CudaBackend.init(allocator, device_id) catch {
+                                self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
+                                    failClosedOnKernelDefect("CUDA", cuda_err);
                                     if (comptime build_options.enable_vulkan) {
-                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                                            failClosedOnKernelDefect("Vulkan", vulkan_err);
                                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                         };
                                         self.name = "Vulkan";
@@ -1544,7 +1548,8 @@ pub const BackendState = struct {
                                 self.cuda_be.cpu.pool = &self.pool.?;
                                 break :blk .{ .cuda = &self.cuda_be };
                             } else if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1561,11 +1566,14 @@ pub const BackendState = struct {
                     }
                     // Try CUDA
                     if (comptime build_options.enable_cuda) {
-                        self.cuda_be = CudaBackend.init(allocator, device_id) catch {
+                        self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
+                            failClosedOnKernelDefect("CUDA", cuda_err);
                             if (comptime build_options.enable_rocm) {
-                                self.rocm_be = RocmBackend.init(allocator, device_id) catch {
+                                self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
+                                    failClosedOnKernelDefect("ROCm", rocm_err);
                                     if (comptime build_options.enable_vulkan) {
-                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                                            failClosedOnKernelDefect("Vulkan", vulkan_err);
                                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                         };
                                         self.name = "Vulkan";
@@ -1578,7 +1586,8 @@ pub const BackendState = struct {
                                 break :blk .{ .rocm = &self.rocm_be };
                             }
                             if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1592,9 +1601,11 @@ pub const BackendState = struct {
                     }
                     // Try ROCm
                     if (comptime build_options.enable_rocm) {
-                        self.rocm_be = RocmBackend.init(allocator, device_id) catch {
+                        self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
+                            failClosedOnKernelDefect("ROCm", rocm_err);
                             if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1608,7 +1619,8 @@ pub const BackendState = struct {
                     }
                     // Try Vulkan
                     if (comptime build_options.enable_vulkan) {
-                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch {
+                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
+                            failClosedOnKernelDefect("Vulkan", vulkan_err);
                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
                         };
                         self.name = "Vulkan";
@@ -3184,9 +3196,7 @@ test "a shader compile failure is fatal, a missing device is not" {
     // The fallback exists for a machine without the driver. A shader that
     // does not compile means agave's own kernels are broken with the device
     // right there, and continuing on CPU relabels CPU output as the GPU's.
-    // Only the name is compared, so backends with unrelated error sets share
-    // one guard.
-    try std.testing.expect(std.mem.eql(u8, @errorName(error.ShaderCompileFailed), "ShaderCompileFailed"));
+    try std.testing.expect(BackendState.isKernelDefect(error.ShaderCompileFailed));
     // Everything an absent device reports must stay fallback-eligible.
     for ([_]anyerror{
         error.NoDevice,
@@ -3194,6 +3204,40 @@ test "a shader compile failure is fatal, a missing device is not" {
         error.OutOfMemory,
         error.DeviceCreationFailed,
     }) |err| {
-        try std.testing.expect(!std.mem.eql(u8, @errorName(err), "ShaderCompileFailed"));
+        try std.testing.expect(!BackendState.isKernelDefect(err));
     }
+}
+
+test "Metal clampedSiluMul GPU path matches the CPU reference past the clamp" {
+    // Metal routes n <= 16384 to the CPU kernel, so use more elements than that
+    // to reach the clamped_silu_mul_f32 shader. Gate and up span [-20, 20] so
+    // both clamp bounds are exercised.
+    if (comptime !(build_options.enable_metal and build_options.enable_cpu and builtin.target.os.tag == .macos)) return error.SkipZigTest;
+    const n: usize = 32768;
+    var metal = MetalBackend.init(std.testing.allocator) catch |err| {
+        if (err == error.NoMetalDevice) return error.SkipZigTest;
+        return err;
+    };
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+
+    const gate = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(gate);
+    const up = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(up);
+    const want = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(want);
+    const got = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(got);
+    for (gate, up, 0..) |*g, *u, i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+        g.* = -20.0 + 40.0 * t;
+        u.* = 20.0 - 40.0 * t;
+    }
+
+    cpu.clampedSiluMul(gate.ptr, up.ptr, want.ptr, n);
+    metal.clampedSiluMul(gate.ptr, up.ptr, got.ptr, n);
+    metal.sync();
+    // Relative to max(1, |want|): Metal exp is not bit-exact with the CPU one.
+    for (want, got) |w, g| try std.testing.expect(@abs(w - g) <= 1e-4 * @max(1.0, @abs(w)));
 }
