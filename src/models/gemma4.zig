@@ -373,6 +373,8 @@ pub const Gemma4Model = struct {
 
         const n_layers = getArchAny.u32_(f, arch, "block_count") orelse
             f.getMetaU32("num_hidden_layers") orelse default_n_layers;
+        // Every per-layer table is a [max_layers] array.
+        if (n_layers == 0 or n_layers > max_layers) return error.InvalidModelConfig;
         const n_embd = getArchAny.u32_(f, arch, "embedding_length") orelse
             f.getMetaU32("hidden_size") orelse default_n_embd;
         const vocab_size: u32 = if (f.getVocab()) |v| @intCast(v.len) else getArchAny.u32_(f, arch, "vocab_size") orelse default_vocab_size;
@@ -459,6 +461,9 @@ pub const Gemma4Model = struct {
             if (has_expert_tensors) default_n_experts else 0;
         const top_k_experts = if (n_experts == 0) @as(u32, 0) else getArchAny.u32_(f, arch, "expert_used_count") orelse
             f.getMetaU32("num_experts_per_tok") orelse default_top_k_experts;
+        // moeFfn selects into [max_active_experts] arrays.
+        if (n_experts > 0 and (top_k_experts == 0 or top_k_experts > max_active_experts or top_k_experts > n_experts))
+            return error.InvalidModelConfig;
         const moe_intermediate = if (n_experts == 0) @as(u32, 0) else getArchAny.u32_(f, arch, "expert_feed_forward_length") orelse
             f.getMetaU32("expert_intermediate_size") orelse default_moe_intermediate;
 
@@ -1890,7 +1895,7 @@ pub const Gemma4Model = struct {
         // Dynamic budget: after multiple evictions, slightly increase budget
         // to reduce eviction frequency. Caps at max_seq_len.
         self.eviction_count += 1;
-        if (self.eviction_count % eviction_budget_grow_interval == 0 and self.kv_eviction_budget < self.max_seq_len - eviction_budget_increment) {
+        if (self.eviction_count % eviction_budget_grow_interval == 0 and self.kv_eviction_budget + eviction_budget_increment < self.max_seq_len) {
             self.kv_eviction_budget += eviction_budget_increment;
         }
 
@@ -2529,7 +2534,7 @@ pub const Gemma4Model = struct {
 
         var top_experts: [max_active_experts]usize = undefined;
         var top_scores: [max_active_experts]f32 = undefined;
-        if (n_active > max_active_experts) @panic("gemma4 moeFfn: n_active exceeds max_active_experts");
+        std.debug.assert(n_active <= max_active_experts); // checked in init
         math_ops.topKExperts(self.router_buf[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
 
         // Normalize selected expert weights to sum to 1.
@@ -3670,11 +3675,17 @@ const test_ctx: u32 = 1024;
 /// Synthetic model plus everything it points into. Pinned: initialize in place.
 const TestGemma4 = struct {
     synth: Synth,
-    meta_u32: [8]model_mod.MockFormat.MetaU32,
+    meta_u32: [10]model_mod.MockFormat.MetaU32,
     cpu_be: backend_mod.CpuBackend,
     m: Gemma4Model,
 
     fn init(self: *TestGemma4) !void {
+        self.setMeta();
+        try self.load();
+    }
+
+    /// Default metadata; tests overwrite entries before `load`.
+    fn setMeta(self: *TestGemma4) void {
         self.meta_u32 = .{
             .{ .key = "gemma4.block_count", .value = Synth.n_layers },
             .{ .key = "gemma4.embedding_length", .value = Synth.embd },
@@ -3685,7 +3696,13 @@ const TestGemma4 = struct {
             .{ .key = "gemma4.context_length", .value = test_ctx },
             // Layer 1 is global: it takes the full-attention path.
             .{ .key = "gemma4.attention.global_layer_interval", .value = 2 },
+            // Dense: no experts.
+            .{ .key = "gemma4.expert_count", .value = 0 },
+            .{ .key = "gemma4.expert_used_count", .value = 0 },
         };
+    }
+
+    fn load(self: *TestGemma4) !void {
         self.synth.init(&self.meta_u32);
         self.cpu_be = .{};
         self.m = try Gemma4Model.init(std.testing.allocator, self.synth.format(), .{ .cpu = &self.cpu_be }, test_ctx, .f32, .f32, null);
@@ -3725,4 +3742,25 @@ test "Gemma4 prefill across KV blocks matches sequential forward" {
 
 test "Gemma4 prefill continues from the current KV length" {
     try expectGemma4PrefillMatchesForward(&.{ 100, 150 });
+}
+
+fn expectGemma4InitRejects(key: []const u8, value: u32) !void {
+    const t = try std.testing.allocator.create(TestGemma4);
+    defer std.testing.allocator.destroy(t);
+    t.setMeta();
+    for (&t.meta_u32) |*e| {
+        if (std.mem.eql(u8, e.key, key)) e.value = value;
+    }
+    // expert_used_count is read only when the model has experts.
+    if (std.mem.eql(u8, key, "gemma4.expert_used_count")) t.meta_u32[8].value = 4;
+    try std.testing.expectError(error.InvalidModelConfig, t.load());
+}
+
+test "Gemma4 init rejects a layer count above max_layers" {
+    try expectGemma4InitRejects("gemma4.block_count", max_layers + 1);
+}
+
+test "Gemma4 init rejects more active experts than it can select" {
+    try expectGemma4InitRejects("gemma4.expert_used_count", max_active_experts + 1);
+    try expectGemma4InitRejects("gemma4.expert_used_count", 5);
 }
