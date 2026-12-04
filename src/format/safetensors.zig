@@ -1516,48 +1516,31 @@ fn fuseOneProjection(
         // requires page-aligned pointers).
         const pa = std.heap.page_allocator;
         const repacked_w = try pa.alloc(u8, total_w);
-        @memset(repacked_w, 0); // zero-init: prevent uninitialized weights on bounds-check failure
         repacked_u8_list.append(allocator, @alignCast(repacked_w)) catch {
             pa.free(repacked_w);
             return error.OutOfMemory;
         };
         const repacked_s = try pa.alloc(u8, total_s);
-        @memset(repacked_s, 0);
         repacked_u8_list.append(allocator, @alignCast(repacked_s)) catch {
             pa.free(repacked_s);
             return error.OutOfMemory;
         };
 
+        // Every expert must be present, sized like expert 0, and inside its
+        // shard: a gap would run as zero weights, a smaller expert would pull
+        // in the next tensor's bytes. Fail the fusion instead.
         for (0..n_experts) |ei| {
-            const ei_off = std.math.mul(usize, ei, w_bytes) catch continue;
-            const ei_s_off = std.math.mul(usize, ei, s_bytes) catch continue;
-            const ei_w_dst_end = std.math.add(usize, ei_off, w_bytes) catch continue;
-            const ei_s_dst_end = std.math.add(usize, ei_s_off, s_bytes) catch continue;
-            if (ei_w_dst_end > total_w or ei_s_dst_end > total_s) continue;
-            // Copy weight_packed
-            const ei_w_name2 = std.mem.print(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch continue;
-            const ei_w2 = tensors.get(ei_w_name2) orelse continue;
-            if (ei_w2.shard_idx >= shard_data.len) continue;
-            const w_shard = shard_data[ei_w2.shard_idx];
-            if (w_shard.data.len > 0) {
-                const w_src_start = std.math.add(usize, w_shard.tensor_base, ei_w2.data_start) catch continue;
-                const w_src_end = std.math.add(usize, w_src_start, w_bytes) catch continue;
-                if (w_src_end <= w_shard.data.len) {
-                    @memcpy(repacked_w[ei_off..][0..w_bytes], w_shard.data[w_src_start..w_src_end]);
-                }
-            }
-            // Copy weight_scale
-            const ei_s_name2 = std.mem.print(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch continue;
-            const ei_s2 = tensors.get(ei_s_name2) orelse continue;
-            if (ei_s2.shard_idx >= shard_data.len) continue;
-            const s_shard = shard_data[ei_s2.shard_idx];
-            if (s_shard.data.len > 0) {
-                const s_src_start = std.math.add(usize, s_shard.tensor_base, ei_s2.data_start) catch continue;
-                const s_src_end = std.math.add(usize, s_src_start, s_bytes) catch continue;
-                if (s_src_end <= s_shard.data.len) {
-                    @memcpy(repacked_s[ei_s_off..][0..s_bytes], s_shard.data[s_src_start..s_src_end]);
-                }
-            }
+            const ei_w_name2 = std.mem.print(&en_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_packed", .{ prefix, layer, ei, hf_proj }) catch return error.InvalidSafeTensors;
+            const ei_w2 = tensors.get(ei_w_name2) orelse return error.InvalidSafeTensors;
+            if (ei_w2.data_end - ei_w2.data_start != w_bytes) return error.InvalidSafeTensors;
+            const w_src = shardSpan(shard_data, ei_w2, w_bytes) orelse return error.InvalidSafeTensors;
+            @memcpy(repacked_w[ei * w_bytes ..][0..w_bytes], w_src[0..w_bytes]);
+
+            const ei_s_name2 = std.mem.print(&sn_buf, "{s}layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ prefix, layer, ei, hf_proj }) catch return error.InvalidSafeTensors;
+            const ei_s2 = tensors.get(ei_s_name2) orelse return error.InvalidSafeTensors;
+            if (ei_s2.data_end - ei_s2.data_start != s_bytes) return error.InvalidSafeTensors;
+            const s_src = shardSpan(shard_data, ei_s2, s_bytes) orelse return error.InvalidSafeTensors;
+            @memcpy(repacked_s[ei * s_bytes ..][0..s_bytes], s_src[0..s_bytes]);
         }
 
         // Create synthetic GGUF entries pointing to repacked buffers
@@ -2036,26 +2019,26 @@ fn fuseDs4RoutedExperts(
     const w_ptrs: [*]u64 = @ptrCast(@alignCast(w_tbl.ptr));
     const s_ptrs: [*]u64 = @ptrCast(@alignCast(s_tbl.ptr));
 
+    // An expert whose weight or scale is absent (its shard is not on this
+    // node) or malformed keeps a null slot; doGemvExpert checks for it.
+    const w_bytes = std.math.mul(usize, @intCast(w_rows), @intCast(w_cols)) catch return;
     var s_buf: [fusion_name_buf_size]u8 = undefined;
     for (0..n_experts) |ei| {
         const e_name = std.mem.print(&name_buf, "layers.{d}.ffn.experts.{d}.{s}.weight", .{ layer, ei, hf_proj }) catch continue;
         const e = tensors.get(e_name) orelse continue;
-        if (e.shard_idx >= shard_data.len) continue;
-        const sh = shard_data[e.shard_idx];
-        if (sh.data.len == 0) continue;
-        const src_start = std.math.add(usize, sh.tensor_base, e.data_start) catch continue;
-        const src_end = std.math.add(usize, src_start, std.math.mul(usize, @as(usize, @intCast(w_rows)), @as(usize, @intCast(w_cols))) catch continue) catch continue;
-        if (src_end > sh.data.len) continue;
-        w_ptrs[ei] = @intFromPtr(sh.data.ptr + src_start);
+        // Every expert is read with expert 0's shape.
+        if (e.dims[0] != w_rows or e.dims[1] != w_cols or e.data_end - e.data_start != w_bytes) continue;
+        const w_ptr = shardSpan(shard_data, e, w_bytes) orelse continue;
 
         const es_name = std.mem.print(&s_buf, "layers.{d}.ffn.experts.{d}.{s}.scale", .{ layer, ei, hf_proj }) catch continue;
         const es = tensors.get(es_name) orelse continue;
-        if (es.shard_idx >= shard_data.len) continue;
-        const ssh = shard_data[es.shard_idx];
-        if (ssh.data.len == 0) continue;
-        const s_src_start = std.math.add(usize, ssh.tensor_base, es.data_start) catch continue;
-        if (s_src_start >= ssh.data.len) continue;
-        s_ptrs[ei] = @intFromPtr(ssh.data.ptr + s_src_start);
+        if (es.n_dims < 2 or es.dims[0] != w_rows) continue;
+        const es_bytes = std.math.mul(usize, std.math.cast(usize, es.dims[0]) orelse continue, std.math.cast(usize, es.dims[1]) orelse continue) catch continue;
+        if (es.data_end - es.data_start != es_bytes) continue;
+        const s_ptr = shardSpan(shard_data, es, es_bytes) orelse continue;
+
+        w_ptrs[ei] = @intFromPtr(w_ptr);
+        s_ptrs[ei] = @intFromPtr(s_ptr);
     }
 
     // Create the fused entries (pointer tables).
@@ -2082,6 +2065,18 @@ fn fuseDs4RoutedExperts(
         .n_dims = 2,
         .dims = .{ n_experts, 1, 0, 0 },
     });
+}
+
+/// Pointer to `len` bytes of `entry` in its mapped shard, or null when the
+/// shard is absent or the span runs past the mapping.
+fn shardSpan(shard_data: []const ShardInfo, entry: TensorEntry, len: usize) ?[*]const u8 {
+    if (entry.shard_idx >= shard_data.len) return null;
+    const sh = shard_data[entry.shard_idx];
+    if (sh.data.len == 0) return null;
+    const start = std.math.add(usize, sh.tensor_base, entry.data_start) catch return null;
+    const end = std.math.add(usize, start, len) catch return null;
+    if (end > sh.data.len) return null;
+    return sh.data.ptr + start;
 }
 
 /// Dequantize one F8_E4M3 weight tensor with F8_E8M0 per-128×128-block scales
@@ -4738,4 +4733,125 @@ test "SafeTensorsDir.open falls back to discovery when the index fails partway" 
     defer st.deinit();
     try std.testing.expect(st.tensors.contains("a"));
     try std.testing.expect(st.tensors.contains("b"));
+}
+
+test "fuseDs4RoutedExperts leaves a slot null when an expert's scale or weight overruns" {
+    const allocator = std.testing.allocator;
+    const pa = std.heap.page_allocator;
+    const page = std.heap.page_size_min;
+    const shard_buf = try pa.alignedAlloc(u8, .fromByteUnits(page), page);
+    defer pa.free(shard_buf);
+    @memset(shard_buf, 0);
+    var shard_data = [_]ShardInfo{.{ .data = shard_buf, .tensor_base = 0 }};
+
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var fused = std.StringHashMap(TensorEntry).init(allocator);
+    defer fused.deinit();
+    var repacked: std.ArrayList([]align(std.heap.page_size_min) u8) = .empty;
+    defer {
+        for (repacked.items) |b| pa.free(b);
+        repacked.deinit(allocator);
+    }
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    // Weight [4, 16] packed bytes, scale [4, 1]. Expert 0 is valid. Expert 1's
+    // scale starts inside the shard but its 4x1024 extent runs past it.
+    // Expert 2's weight span is shorter than expert 0's shape.
+    const w = TensorEntry{ .shard_idx = 0, .data_start = 0, .data_end = 64, .dtype = .unknown, .n_dims = 2, .dims = .{ 4, 16, 0, 0 } };
+    var w1 = w;
+    w1.data_start = 64;
+    w1.data_end = 128;
+    var w2 = w;
+    w2.data_start = 128;
+    w2.data_end = 160;
+    w2.dims = .{ 2, 16, 0, 0 };
+    const s = TensorEntry{ .shard_idx = 0, .data_start = 256, .data_end = 260, .dtype = .unknown, .n_dims = 2, .dims = .{ 4, 1, 0, 0 } };
+    var s1 = s;
+    s1.data_start = page - 8;
+    s1.data_end = page - 8 + 4096;
+    s1.dims = .{ 4, 1024, 0, 0 };
+    var s2 = s;
+    s2.data_start = 264;
+    s2.data_end = 268;
+    try tensors.put("layers.0.ffn.experts.0.w1.weight", w);
+    try tensors.put("layers.0.ffn.experts.0.w1.scale", s);
+    try tensors.put("layers.0.ffn.experts.1.w1.weight", w1);
+    try tensors.put("layers.0.ffn.experts.1.w1.scale", s1);
+    try tensors.put("layers.0.ffn.experts.2.w1.weight", w2);
+    try tensors.put("layers.0.ffn.experts.2.w1.scale", s2);
+
+    try fuseDs4RoutedExperts(allocator, &tensors, &fused, &repacked, &shard_data, 0, 3, "w1", "ffn_gate_exps", &owned);
+
+    const w_tbl: [*]const u64 = @ptrFromInt(fused.get("blk.0.ffn_gate_exps.weight").?.data_start);
+    const s_tbl: [*]const u64 = @ptrFromInt(fused.get("blk.0.ffn_gate_exps.scales").?.data_start);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(shard_buf.ptr)), w_tbl[0]);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(shard_buf.ptr + 256)), s_tbl[0]);
+    try std.testing.expectEqual(@as(u64, 0), s_tbl[1]);
+    try std.testing.expectEqual(@as(u64, 0), w_tbl[2]);
+    try std.testing.expectEqual(@as(u64, 0), s_tbl[2]);
+}
+
+test "fuseOneProjection repacks non-contiguous experts and rejects a mis-sized one" {
+    const allocator = std.testing.allocator;
+    const pa = std.heap.page_allocator;
+    const page = std.heap.page_size_min;
+    const shard_buf = try pa.alignedAlloc(u8, .fromByteUnits(page), page);
+    defer pa.free(shard_buf);
+    for (shard_buf, 0..) |*b, i| b.* = @truncate(i);
+    var shard_data = [_]ShardInfo{.{ .data = shard_buf, .tensor_base = 0 }};
+
+    var tensors = std.StringHashMap(TensorEntry).init(allocator);
+    defer tensors.deinit();
+    var fused = std.StringHashMap(TensorEntry).init(allocator);
+    defer fused.deinit();
+    var repacked_f32: std.ArrayList([]f32) = .empty;
+    defer {
+        for (repacked_f32.items) |s| allocator.free(s);
+        repacked_f32.deinit(allocator);
+    }
+    var repacked: std.ArrayList([]align(std.heap.page_size_min) u8) = .empty;
+    defer {
+        for (repacked.items) |b| pa.free(b);
+        repacked.deinit(allocator);
+    }
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    // Weight [2, 4] (8 bytes), scale [2, 1] (2 bytes); expert 1 sits after a gap.
+    const w0 = TensorEntry{ .shard_idx = 0, .data_start = 0, .data_end = 8, .dtype = .nvfp4, .n_dims = 2, .dims = .{ 2, 4, 0, 0 } };
+    var w1 = w0;
+    w1.data_start = 100;
+    w1.data_end = 108;
+    const s0 = TensorEntry{ .shard_idx = 0, .data_start = 200, .data_end = 202, .dtype = .fp8_e4m3, .n_dims = 2, .dims = .{ 2, 1, 0, 0 } };
+    var s1 = s0;
+    s1.data_start = 300;
+    s1.data_end = 302;
+    try tensors.put("layers.0.mlp.experts.0.gate_proj.weight_packed", w0);
+    try tensors.put("layers.0.mlp.experts.1.gate_proj.weight_packed", w1);
+    try tensors.put("layers.0.mlp.experts.0.gate_proj.weight_scale", s0);
+    try tensors.put("layers.0.mlp.experts.1.gate_proj.weight_scale", s1);
+
+    try fuseOneProjection(allocator, &tensors, &fused, &repacked_f32, &repacked, &shard_data, &owned, "", 0, 2, "gate_proj", "ffn_gate_exps.weight", "ffn_gate_exps.scales", false);
+    const fw = fused.get("blk.0.ffn_gate_exps.weight").?;
+    const w_out: [*]const u8 = @ptrFromInt(fw.data_start);
+    try std.testing.expectEqualSlices(u8, shard_buf[0..8], w_out[0..8]);
+    try std.testing.expectEqualSlices(u8, shard_buf[100..108], w_out[8..16]);
+
+    // Expert 1 now spans 4 bytes: copying 8 would pull in the next tensor.
+    w1.data_end = 104;
+    w1.dims = .{ 1, 4, 0, 0 };
+    try tensors.put("layers.0.mlp.experts.1.gate_proj.weight_packed", w1);
+    try std.testing.expectError(error.InvalidSafeTensors, fuseOneProjection(allocator, &tensors, &fused, &repacked_f32, &repacked, &shard_data, &owned, "", 0, 2, "gate_proj", "ffn_gate_exps.weight", "ffn_gate_exps.scales", false));
+
+    // A missing expert must not run as zero weights.
+    _ = tensors.remove("layers.0.mlp.experts.1.gate_proj.weight_packed");
+    try std.testing.expectError(error.InvalidSafeTensors, fuseOneProjection(allocator, &tensors, &fused, &repacked_f32, &repacked, &shard_data, &owned, "", 0, 2, "gate_proj", "ffn_gate_exps.weight", "ffn_gate_exps.scales", false));
 }
