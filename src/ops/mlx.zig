@@ -480,10 +480,8 @@ fn mlxGemmQ4Tile(
         // Per-token accumulators (stack-allocated, one tile)
         var q_dots: [max_gemm_tokens]f32 = undefined;
         var x_sums: [max_gemm_tokens]f32 = undefined;
-        for (0..n_tok) |t| {
-            q_dots[t] = 0;
-            x_sums[t] = 0;
-        }
+        @memset(q_dots[0..n_tok], 0);
+        @memset(x_sums[0..n_tok], 0);
 
         for (0..gpr) |g| {
             const scale = quant.bf16ToF32(sr[g]);
@@ -526,6 +524,13 @@ fn mlxGemmQ4Tile(
     }
 }
 
+/// `mlxEmbLookupGrouped` at the default `mlx_group_size`. Wrong for any
+/// tensor quantized at another group size; kept until the model call sites
+/// pass the companion group size to `mlxEmbLookupGrouped`.
+pub fn mlxEmbLookup(out: [*]f32, pw: [*]const u32, sc: [*]const u16, bi: [*]const u16, row: usize, k: usize, bits: u32) void {
+    mlxEmbLookupGrouped(out, pw, sc, bi, row, k, bits, mlx_group_size);
+}
+
 /// Dequantize a single row from an MLX-quantized embedding table into f32.
 ///
 /// Parameters:
@@ -536,7 +541,9 @@ fn mlxGemmQ4Tile(
 ///   - row:   Row index (token ID).
 ///   - k:     Embedding dimension.
 ///   - bits:  Quantization bit width (2, 4, 6, or 8).
-pub fn mlxEmbLookup(
+///   - gs:    Elements per quantization group, from the tensor's companion
+///            metadata (MLX defaults to `mlx_group_size`, but 32 exists).
+pub fn mlxEmbLookupGrouped(
     out: [*]f32,
     pw: [*]const u32,
     sc: [*]const u16,
@@ -544,9 +551,10 @@ pub fn mlxEmbLookup(
     row: usize,
     k: usize,
     bits: u32,
+    gs: usize,
 ) void {
     if (bits != 2 and bits != 4 and bits != 6 and bits != 8) @panic("MLX GEMV: unsupported bits per weight (expected 2, 4, 6, or 8)");
-    const gs = mlx_group_size;
+    std.debug.assert(gs > 0);
     const gpr = @divCeil(k, gs);
     const wpg = wordsPerGroup(bits, gs);
     const wpr = gpr * wpg;
@@ -617,7 +625,7 @@ test "mlxGemvRaw 4-bit basic" {
     // Weights: nibbles 0..7 packed into first u32 word
     // scale=1.0 (bf16), bias=0.0 → dequant(val) = val
     // x = all ones → y[0] = sum(0..7) = 28
-    var pw = [_]u32{ 0x76543210, 0, 0, 0, 0, 0, 0, 0 };
+    const pw = [_]u32{ 0x76543210, 0, 0, 0, 0, 0, 0, 0 };
     const sc = [_]u16{0x3F80}; // bf16(1.0)
     const bi = [_]u16{0x0000}; // bf16(0.0)
     const x = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1 };
@@ -626,6 +634,19 @@ test "mlxGemvRaw 4-bit basic" {
     mlxGemvRaw(&x, &pw, &sc, &bi, &y, 1, 8, 4, mlx_group_size);
 
     try std.testing.expectApproxEqAbs(@as(f32, 28.0), y[0], 1e-3);
+}
+
+test "mlxEmbLookupGrouped reads scales at the tensor's group size" {
+    // gs = 32, k = 64, 4-bit: two groups of 4 words, scales 1.0 and 2.0.
+    // Every nibble is 1, so group 0 dequantizes to 1.0 and group 1 to 2.0.
+    const ones: u32 = 0x11111111;
+    const pw: [8]u32 = @splat(ones);
+    const sc = [_]u16{ 0x3F80, 0x4000 }; // bf16 1.0, 2.0
+    const bi = [_]u16{ 0, 0 };
+    var out: [64]f32 = undefined;
+    mlxEmbLookupGrouped(&out, &pw, &sc, &bi, 0, 64, 4, 32);
+    for (out[0..32]) |v| try std.testing.expectEqual(@as(f32, 1.0), v);
+    for (out[32..64]) |v| try std.testing.expectEqual(@as(f32, 2.0), v);
 }
 
 test "mlxGemmQ4 handles more tokens than one accumulator tile" {
@@ -695,7 +716,7 @@ test "mlxGemvRaw 2-bit two rows" {
 
 test "mlxGemvRaw 4-bit with bias" {
     // Verify bias is applied: all-zero weights + bias=1.0 → y = sum(x) * bias
-    var pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
     const sc = [_]u16{0x4000}; // bf16(2.0), scale doesn't matter, weights are 0
     const bi = [_]u16{0x3F80}; // bf16(1.0)
     const x = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1 };

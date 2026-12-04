@@ -43,6 +43,10 @@ inline fn simdMaxF32(buf: []const f32) f32 {
     return m;
 }
 
+/// Set by the first all-NaN `maxWithIndex`, so a run of NaN logits costs one
+/// stderr write instead of one per sampled token.
+var argmax_nan_warned: std.atomic.Value(bool) = .init(false);
+
 /// Maximum of `buf` and the index of its first occurrence, in one pass.
 /// Callers that need both take this instead of a separate `argmax`, so a
 /// vocabulary-sized sweep is not paid twice. An all-NaN buffer reports index 0.
@@ -57,7 +61,7 @@ inline fn maxWithIndex(buf: []const f32) struct { val: f32, idx: u32 } {
         const chunk: V8 = buf[i..][0..8].*;
         const local_max = @reduce(.Max, chunk);
         if (std.math.isNan(local_max)) {
-            const arr: [8]f32 = @bitCast(chunk);
+            const arr: [8]f32 = chunk;
             for (arr, 0..) |val, l| {
                 if (std.math.isNan(val)) continue;
                 if (!found_finite or val > best_val) {
@@ -69,7 +73,7 @@ inline fn maxWithIndex(buf: []const f32) struct { val: f32, idx: u32 } {
             continue;
         }
         if (!found_finite or local_max > best_val) {
-            const arr: [8]f32 = @bitCast(chunk);
+            const arr: [8]f32 = chunk;
             var lane: usize = 0;
             for (arr, 0..) |val, l| {
                 if (val == local_max) {
@@ -92,7 +96,7 @@ inline fn maxWithIndex(buf: []const f32) struct { val: f32, idx: u32 } {
         }
     }
     if (!found_finite) {
-        std.log.warn("argmax: NaN detected in logits", .{});
+        if (!argmax_nan_warned.swap(true, .monotonic)) std.log.warn("argmax: NaN detected in logits", .{});
         return .{ .val = -std.math.inf(f32), .idx = 0 };
     }
     return .{ .val = best_val, .idx = best_idx };
@@ -120,10 +124,8 @@ pub fn topKExperts(
     std.debug.assert(k > 0);
     std.debug.assert(out_indices.len >= k);
     std.debug.assert(out_scores.len >= k);
-    for (0..k) |i| {
-        out_scores[i] = -std.math.inf(f32);
-        out_indices[i] = 0;
-    }
+    @memset(out_scores[0..k], -std.math.inf(f32));
+    @memset(out_indices[0..k], 0);
     // Track min across iterations; rescan only after insertion.
     var min_idx: usize = 0;
     var min_val = out_scores[0];
@@ -658,7 +660,7 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
         const k: usize = top_k;
         var top_buf: [max_top_k]f32 = undefined;
         const buf_k = @min(k, max_top_k);
-        for (0..buf_k) |i| top_buf[i] = neg_inf;
+        @memset(top_buf[0..buf_k], neg_inf);
         var mi: usize = 0;
         var fallback_logit: f32 = neg_inf;
 

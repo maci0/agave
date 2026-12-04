@@ -314,6 +314,12 @@ pub const Format = struct {
     ///
     /// `elems_per_row` is the row width in elements, not bytes. Rows past the
     /// end of the tensor are skipped. No-op on freestanding.
+    ///
+    /// Hot-path exception: this issues one madvise per row per call, and the
+    /// caller runs it every token. The rows differ per token, so the
+    /// once-per-layer gate `prefetchLayer` uses does not apply, and a lossy
+    /// "already hinted" filter would stop hinting rows that were never
+    /// touched. The syscalls replace blocking major faults on the same rows.
     pub fn prefetchRows(_: Format, tensor: TensorInfo, rows: []const u32, elems_per_row: usize) void {
         const row_bytes = tensor.byteLenFor(elems_per_row);
         if (row_bytes == 0) return;
@@ -380,15 +386,8 @@ pub const Format = struct {
 /// Issue madvise(WILL_NEED) on a byte range to hint the OS to page it in.
 /// Aligns the range to page boundaries as required by madvise.
 fn prefetchRegion(data: [*]const u8, len: usize) void {
-    if (comptime @import("builtin").os.tag == .freestanding) return;
-    if (len == 0) return;
-    const page = std.heap.page_size_min;
-    const addr = @intFromPtr(data);
-    const start = addr & ~(@as(usize, page - 1));
-    const addr_end = std.math.add(usize, addr, len) catch return;
-    const end = std.mem.alignForward(usize, addr_end, page);
-    const aligned_ptr: [*]u8 = @ptrFromInt(start);
-    std.posix.madvise(@alignCast(aligned_ptr), end - start, std.posix.MADV.WILLNEED) catch |err| {
+    const r = pageAlignedRange(data, len) orelse return;
+    std.posix.madvise(@alignCast(@constCast(r.ptr)), r.len, std.posix.MADV.WILLNEED) catch |err| {
         std.log.debug("prefetchLayer: madvise failed: {s}", .{@errorName(err)});
     };
 }
@@ -448,7 +447,7 @@ fn pageAlignedRange(data: [*]const u8, len: usize) ?Format.PrefetchRange {
     if (len == 0) return null;
     const page = std.heap.page_size_min;
     const addr = @intFromPtr(data);
-    const start = addr & ~(@as(usize, page - 1));
+    const start = std.mem.alignBackward(usize, addr, page);
     const addr_end = std.math.add(usize, addr, len) catch return null;
     const end = std.mem.alignForward(usize, addr_end, page);
     return .{ .ptr = @ptrFromInt(start), .len = end - start };
@@ -679,11 +678,80 @@ test "prefetch plan resolves layers once and gates repeats" {
     // Nothing issued until prefetchLayer runs.
     try std.testing.expectEqual(@as(u32, 0), plan.issued_through.load(.acquire));
 
-    // The gate is what keeps the per-token path free of madvise calls: a
-    // request at or below the highest issued layer is skipped outright.
-    plan.issued_through.store(1, .release);
-    try std.testing.expect(0 <= plan.issued_through.load(.acquire));
+    // Drive the gate through Format.prefetchLayer: an in-range layer above
+    // the gate advances it, and a past-the-end request (the last layer asks
+    // for `li + 1`) must not consume it.
+    var mock = TestFormat{ .plan = plan };
+    const f = mock.format();
+    f.prefetchLayer(1);
+    try std.testing.expectEqual(@as(u32, 1), plan.issued_through.load(.acquire));
+    f.prefetchLayer(2);
+    try std.testing.expectEqual(@as(u32, 1), plan.issued_through.load(.acquire));
+    f.prefetchLayer(0);
+    try std.testing.expectEqual(@as(u32, 1), plan.issued_through.load(.acquire));
 }
+
+/// Format backed by fixed answers, recording the last name or key asked for.
+const TestFormat = struct {
+    plan: *Format.PrefetchPlan = &empty_prefetch_plan,
+    last: [arch_key_buf_size]u8 = undefined,
+    last_len: usize = 0,
+
+    const vtable = Format.VTable{
+        .get_tensor = getTensor,
+        .get_meta_str = getMetaStr,
+        .get_meta_u32 = getMetaU32,
+        .get_meta_f32 = getMetaF32,
+        .get_meta_u32_array = getMetaU32Array,
+        .get_vocab = getNone,
+        .get_merges = getNone,
+        .release_repacked = releaseRepacked,
+        .free_repacked_tensor = freeRepackedTensor,
+        .get_prefetch_plan = getPlan,
+    };
+
+    fn format(self: *TestFormat) Format {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn record(ptr: *anyopaque, name: []const u8) *TestFormat {
+        const self: *TestFormat = @ptrCast(@alignCast(ptr));
+        @memcpy(self.last[0..name.len], name);
+        self.last_len = name.len;
+        return self;
+    }
+    fn lastName(self: *const TestFormat) []const u8 {
+        return self.last[0..self.last_len];
+    }
+    fn getTensor(ptr: *anyopaque, name: []const u8) ?TensorInfo {
+        _ = record(ptr, name);
+        return null;
+    }
+    fn getMetaStr(ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        _ = record(ptr, key);
+        return null;
+    }
+    fn getMetaU32(ptr: *anyopaque, key: []const u8) ?u32 {
+        _ = record(ptr, key);
+        return 7;
+    }
+    fn getMetaF32(ptr: *anyopaque, key: []const u8) ?f32 {
+        _ = record(ptr, key);
+        return 0.5;
+    }
+    fn getMetaU32Array(ptr: *anyopaque, key: []const u8) ?[]const u32 {
+        _ = record(ptr, key);
+        return null;
+    }
+    fn getNone(_: *anyopaque) ?[]const []const u8 {
+        return null;
+    }
+    fn releaseRepacked(_: *anyopaque) void {}
+    fn freeRepackedTensor(_: *anyopaque, _: [*]const u8) void {}
+    fn getPlan(ptr: *anyopaque) *Format.PrefetchPlan {
+        const self: *TestFormat = @ptrCast(@alignCast(ptr));
+        return self.plan;
+    }
+};
 
 test "TensorInfo numElements overflow protection" {
     var dummy: u8 = 0;
@@ -700,24 +768,21 @@ test "TensorInfo numElements overflow protection" {
 }
 
 test "Format getArchU32 and getArchF32 formatting" {
-    // Test that arch key formatting works correctly by verifying buffer format
-    var buf: [arch_key_buf_size]u8 = undefined;
-    const key = std.mem.print(&buf, "{s}.{s}", .{ "gemma3", "block_count" }) catch unreachable;
-    try std.testing.expectEqualStrings("gemma3.block_count", key);
-
-    const key2 = std.mem.print(&buf, "{s}.{s}", .{ "qwen3_5_moe_text", "attention.head_count" }) catch unreachable;
-    try std.testing.expectEqualStrings("qwen3_5_moe_text.attention.head_count", key2);
+    var mock = TestFormat{};
+    const f = mock.format();
+    try std.testing.expectEqual(@as(?u32, 7), f.getArchU32("gemma3", "block_count"));
+    try std.testing.expectEqualStrings("gemma3.block_count", mock.lastName());
+    try std.testing.expectEqual(@as(?f32, 0.5), f.getArchF32("qwen3_5_moe_text", "attention.head_count"));
+    try std.testing.expectEqualStrings("qwen3_5_moe_text.attention.head_count", mock.lastName());
 }
 
 test "Format layerTensor name formatting" {
-    // Verify the layer tensor name format string
-    const layer_name_buf_sz: usize = 128;
-    var buf: [layer_name_buf_sz]u8 = undefined;
-    const name0 = std.mem.print(&buf, "blk.{d}.{s}", .{ @as(u32, 0), "attn_q.weight" }) catch unreachable;
-    try std.testing.expectEqualStrings("blk.0.attn_q.weight", name0);
-
-    const name42 = std.mem.print(&buf, "blk.{d}.{s}", .{ @as(u32, 42), "ffn_gate_exps.weight" }) catch unreachable;
-    try std.testing.expectEqualStrings("blk.42.ffn_gate_exps.weight", name42);
+    var mock = TestFormat{};
+    const f = mock.format();
+    try std.testing.expect(f.layerTensor(0, "attn_q.weight") == null);
+    try std.testing.expectEqualStrings("blk.0.attn_q.weight", mock.lastName());
+    try std.testing.expect(f.layerTensor(42, "ffn_gate_exps.weight") == null);
+    try std.testing.expectEqualStrings("blk.42.ffn_gate_exps.weight", mock.lastName());
 }
 
 test "fuzz: all format functions" {

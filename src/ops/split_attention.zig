@@ -29,9 +29,6 @@ const kv_quant = @import("kv_quant.zig");
 const KvQuantType = kv_quant.KvQuantType;
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const sdpa_cpu = @import("../backend/backend.zig").CpuSdpa;
-/// Block layout for the tier tests below. From the leaf layout module, not the
-/// cache manager, so this file never reaches past `tiered.zig` into manager.zig.
-const CacheBlock = @import("../kvcache/view.zig").CacheBlock;
 
 /// SIMD vector width (number of f32 lanes) for merge accumulation loops.
 const simd_width: usize = 8;
@@ -103,7 +100,7 @@ pub const Partition = struct {
 ///
 /// Parameters:
 ///   - block_table: Per-layer mapping from logical block index to physical block ID.
-///   - tiered_blocks: Full array of tiered blocks (indexed by physical block ID).
+///   - tiered_blocks: Tier state of every block (`TieredKvCache.meta`), indexed by physical block ID.
 ///   - block_size: Number of positions per block.
 ///   - seq_len: Total sequence length (positions to scan).
 ///
@@ -155,7 +152,7 @@ pub fn partitionBlocks(
 pub fn partitionBlocksLocked(cache: *tiered.TieredKvCache, block_table: []const u32, seq_len: usize) Partition {
     cache.lockTier();
     defer cache.unlockTier();
-    return partitionBlocks(block_table, cache.blocks, cache.block_size, seq_len);
+    return partitionBlocks(block_table, cache.meta, cache.block_size, seq_len);
 }
 
 /// Job context for parallelizing CPU-only SDPA across query heads (no stats needed).
@@ -433,6 +430,11 @@ pub fn splitSdpaMerge(
     }
 }
 
+test {
+    // Not in main.zig's discovery list yet; reached through this file.
+    _ = @import("paged_prefill.zig");
+}
+
 test "splitSdpaMerge correctness" {
     // Two splits of a 4-position sequence, 1 head, hd=4
     // Split A: positions 0-1, Split B: positions 2-3
@@ -470,12 +472,12 @@ test "splitSdpaMerge correctness" {
 
 test "partitionBlocksLocked matches unlocked scan" {
     const allocator = std.testing.allocator;
-    var cache = try tiered.TieredKvCache.init(allocator, 1, 2, 2, 2, 0, 16, null);
+    var cache = try tiered.TieredKvCache.initIo(allocator, std.testing.io, 1, 2, 2, 2, 0, 16, null);
     defer cache.deinit();
     const b0 = try cache.allocBlock();
     const b1 = try cache.allocBlock();
     const table = [_]u32{ b0, b1 };
-    const unlocked = partitionBlocks(&table, cache.blocks, cache.block_size, 32);
+    const unlocked = partitionBlocks(&table, cache.meta, cache.block_size, 32);
     const locked = partitionBlocksLocked(&cache, &table, 32);
     try std.testing.expectEqual(unlocked.gpu_count, locked.gpu_count);
     try std.testing.expectEqual(unlocked.cpu_count, locked.cpu_count);
@@ -486,10 +488,10 @@ test "partitionBlocksLocked matches unlocked scan" {
 test "partitionBlocks mixed tiers" {
     // 4 blocks: [vram, ram, vram, ram], block_size=16, seq_len=60
     var blocks: [4]TieredBlock = undefined;
-    blocks[0] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .vram };
-    blocks[1] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .ram };
-    blocks[2] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .vram };
-    blocks[3] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .ram };
+    blocks[0] = .{ .tier = .vram };
+    blocks[1] = .{ .tier = .ram };
+    blocks[2] = .{ .tier = .vram };
+    blocks[3] = .{ .tier = .ram };
     const table = [_]u32{ 0, 1, 2, 3 };
 
     const p = partitionBlocks(&table, &blocks, 16, 60);
@@ -521,8 +523,8 @@ test "partitionBlocks mixed tiers" {
 
 test "partitionBlocks all gpu" {
     var blocks: [2]TieredBlock = undefined;
-    blocks[0] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .vram };
-    blocks[1] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .vram };
+    blocks[0] = .{ .tier = .vram };
+    blocks[1] = .{ .tier = .vram };
     const table = [_]u32{ 0, 1 };
 
     const p = partitionBlocks(&table, &blocks, 16, 32);
@@ -537,9 +539,9 @@ test "partitionBlocks all gpu" {
 
 test "partitionBlocks all cpu" {
     var blocks: [3]TieredBlock = undefined;
-    blocks[0] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .ram };
-    blocks[1] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .ssd };
-    blocks[2] = .{ .base = CacheBlock{ .keys = &[_]f32{}, .values = &[_]f32{} }, .tier = .ram };
+    blocks[0] = .{ .tier = .ram };
+    blocks[1] = .{ .tier = .ssd };
+    blocks[2] = .{ .tier = .ram };
     const table = [_]u32{ 0, 1, 2 };
 
     const p = partitionBlocks(&table, &blocks, 8, 20);
@@ -652,7 +654,6 @@ test "fuzz: partitionBlocks and splitSdpaMerge" {
             for (0..n_blocks) |i| {
                 block_table[i] = @intCast(i);
                 tiered_blocks[i] = .{
-                    .base = undefined,
                     .tier = if (raw[1 + i] % 2 == 0) .vram else .ram,
                 };
             }

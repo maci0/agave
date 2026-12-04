@@ -21,7 +21,7 @@ const max_metadata_kv_count: usize = 100_000;
 /// Maximum allowed tensor count.
 const max_tensor_count: usize = 100_000;
 /// Maximum allowed metadata array length.
-/// Largest real use is tokenizer vocab (~256K tokens); 500K covers that with margin.
+/// Largest real use is tokenizer vocab (~256K tokens); 1M covers that with margin.
 const max_array_len: usize = 1_000_000;
 /// Maximum allowed alignment (prevents arithmetic issues from crafted metadata).
 /// Standard GGUF alignment is 32; values beyond 1 MiB are nonsensical.
@@ -38,12 +38,10 @@ const shard_digits: usize = 10;
 /// Buffer size for tensor/metadata name formatting (must fit longest GGUF key).
 const name_buf_size: usize = 256;
 
+/// Close a descriptor. `posix.system` is std.c under libc and the raw
+/// syscall without it; a close failure leaves nothing to recover.
 fn closeFd(fd: posix.fd_t) void {
-    if (comptime @import("builtin").os.tag == .linux) {
-        _ = posix.system.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    }
+    _ = posix.system.close(fd);
 }
 
 /// GGML quantization type identifiers.
@@ -458,7 +456,7 @@ pub const GGUFFile = struct {
                 .tensors = std.StringHashMap(TensorInfo).init(self.allocator),
                 .allocator = self.allocator,
             };
-            errdefer shard_gguf.deinit();
+            defer shard_gguf.deinit();
             shard_gguf.parseHeader() catch |err| {
                 if (err == error.OutOfMemory) return err;
                 // The shard is present but unreadable (truncated download, wrong
@@ -497,7 +495,6 @@ pub const GGUFFile = struct {
             shard_gguf.owned_u32_arrays.clearRetainingCapacity();
             shard_gguf.owned_u64_arrays.clearRetainingCapacity();
             const shard_tensor_count = shard_gguf.tensor_count;
-            shard_gguf.deinit();
 
             self.file_size += sfsize;
             std.log.info("split GGUF: loaded shard {d}/{d} ({d} tensors)", .{ si, total, shard_tensor_count });
@@ -653,7 +650,7 @@ pub const GGUFFile = struct {
         var total: u64 = 0;
         var it = self.tensors.valueIterator();
         while (it.next()) |info| {
-            total = std.math.add(u64, total, @as(u64, @intCast(info.numElements()))) catch std.math.maxInt(u64);
+            total = std.math.add(u64, total, info.numElements()) catch std.math.maxInt(u64);
         }
         return total;
     }
@@ -747,7 +744,7 @@ pub const GGUFFile = struct {
     }
 
     fn readMetaValue(self: *GGUFFile, off: usize) !struct { val: MetaValue, len: usize } {
-        const vtype: MetaValueType = @fromBackingInt(@intCast(try self.readU32(off)));
+        const vtype: MetaValueType = @fromBackingInt(try self.readU32(off));
         var pos: usize = off + 4;
         switch (vtype) {
             .uint8 => {
@@ -782,7 +779,7 @@ pub const GGUFFile = struct {
             .float64 => return .{ .val = .{ .float64 = @bitCast(try self.readU64(pos)) }, .len = 12 },
             .array => {
                 const arr_pos = std.math.add(usize, pos, 4) catch return error.OffsetOutOfBounds;
-                const arr_type: MetaValueType = @fromBackingInt(@intCast(try self.readU32(pos)));
+                const arr_type: MetaValueType = @fromBackingInt(try self.readU32(pos));
                 const arr_len_u64 = try self.readU64(arr_pos);
                 if (arr_len_u64 > max_array_len) return error.ArrayTooLarge;
                 const arr_len: usize = std.math.cast(usize, arr_len_u64) orelse return error.ArrayTooLarge;
@@ -917,7 +914,7 @@ pub const GGUFFile = struct {
             var dims: [4]u64 = .{ 0, 0, 0, 0 };
             for (0..n_dims) |d| dims[d] = raw_dims[n_dims - 1 - d];
 
-            const ggml_type: GGMLType = @fromBackingInt(@intCast(try self.readU32(off)));
+            const ggml_type: GGMLType = @fromBackingInt(try self.readU32(off));
             off = std.math.add(usize, off, 4) catch return error.OffsetOutOfBounds;
 
             const tensor_offset = try self.readU64(off);
@@ -978,7 +975,7 @@ pub const GGUFFile = struct {
         if (n == 0) return;
         const page = std.heap.page_size_min;
         const addr = @intFromPtr(p);
-        const aligned = addr & ~(page - 1);
+        const aligned = std.mem.alignBackward(usize, addr, page);
         const extra = addr - aligned;
         const total = extra + n;
         const rounded = std.mem.alignForward(usize, total, page);

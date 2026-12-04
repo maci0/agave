@@ -24,6 +24,9 @@ pub fn defaultBudget(ctx_size: u32) u32 {
 
 /// SIMD vector width for f32 accumulation.
 const simd_width: usize = 8;
+/// Variance floor in the per-head z-score: an all-equal head gets a finite
+/// scale instead of 1 / 0.
+const zscore_var_eps: f32 = 1e-8;
 /// SIMD vector type for f32 dot-product accumulation.
 const V8 = @Vector(simd_width, f32);
 
@@ -90,7 +93,7 @@ pub fn selectVictims(
 ) usize {
     // If budget covers everything, keep all
     if (budget >= seq_len) {
-        for (0..seq_len) |i| keep[i] = true;
+        @memset(keep[0..seq_len], true);
         return seq_len;
     }
 
@@ -107,13 +110,9 @@ pub fn selectVictims(
     const middle_budget = budget -| protected;
 
     // Mark sinks and recent as kept, everything else initially evicted
-    for (0..seq_len) |i| {
-        if (i < effective_sink or i >= seq_len - effective_recent) {
-            keep[i] = true;
-        } else {
-            keep[i] = false;
-        }
-    }
+    @memset(keep[0..middle_start], true);
+    @memset(keep[middle_start..middle_end], false);
+    @memset(keep[middle_end..seq_len], true);
 
     // If no middle positions to keep, we're done
     if (middle_len == 0 or middle_budget == 0) {
@@ -122,7 +121,7 @@ pub fn selectVictims(
 
     // If budget covers all middle positions, keep them all
     if (middle_budget >= middle_len) {
-        for (middle_start..middle_end) |i| keep[i] = true;
+        @memset(keep[middle_start..middle_end], true);
         return protected + middle_len;
     }
 
@@ -147,12 +146,13 @@ pub fn selectVictims(
         for (middle_start..middle_end) |i| {
             if (scores[i] >= mid) count += 1;
         }
+        // No f32 strictly between lo and hi: the search cannot narrow further.
+        if (mid <= lo or mid >= hi) break;
         if (count > middle_budget) {
             lo = mid;
         } else {
             hi = mid;
         }
-        if (hi - lo < 1e-10) break;
     }
 
     // Keep everything at or above `hi` first, then fill the rest of the
@@ -340,7 +340,7 @@ pub fn scorePositionsTri(
             const d = head_scores[i] - mean;
             variance += d * d;
         }
-        const std_dev = @sqrt(variance / @as(f32, @floatFromInt(seq_len)) + 1e-8);
+        const std_dev = @sqrt(variance / @as(f32, @floatFromInt(seq_len)) + zscore_var_eps);
         const inv_std = 1.0 / std_dev;
         for (0..seq_len) |i| head_scores[i] = (head_scores[i] - mean) * inv_std;
     }
@@ -357,7 +357,7 @@ pub fn scorePositionsTri(
 
 /// Generate RoPE frequency table for calibration.
 /// ω_f = 1 / θ^(2f/d) for f = 0..d/2-1.
-pub fn ropeFrequencies(allocator: std.mem.Allocator, head_dim: usize, theta: f32) ![]f32 {
+pub fn ropeFrequencies(allocator: std.mem.Allocator, head_dim: usize, theta: f32) error{ InvalidHeadDim, InvalidRopeTheta, OutOfMemory }![]f32 {
     // theta comes from a .cal header field with no range check. A zero or
     // negative theta makes pow(theta, 2f/d) zero or NaN for every f > 0, so
     // 1.0 / that is inf or NaN and every tri score becomes NaN.

@@ -59,11 +59,14 @@ fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anyty
     seq_table.seq_len += cache.block_size;
 }
 
+/// Free the layer tables and the table array, then leave `seq_table` empty so
+/// a repeated `freeSeqTable` is a no-op instead of a double free.
 fn freeSeqTableImpl(allocator: Allocator, seq_table: *SeqBlockTable) void {
     for (seq_table.block_table) |layer_table| {
         if (layer_table.len > 0) allocator.free(layer_table);
     }
     allocator.free(seq_table.block_table);
+    seq_table.* = .{ .block_table = &.{} };
 }
 
 /// BlockAllocator manages SeqBlockTable creation and physical block allocation.
@@ -221,6 +224,13 @@ test "freeSeqTable returns blocks to free list" {
 
     // Should have freed 2 blocks per layer = 4 total (2 layers × 2 blocks)
     try std.testing.expectEqual(free_before + 4, free_after);
+
+    // The table is empty afterwards, so a second free is a no-op rather than
+    // a double free of the layer tables and the blocks.
+    try std.testing.expectEqual(@as(usize, 0), seq_table.block_table.len);
+    try std.testing.expectEqual(@as(usize, 0), seq_table.seq_len);
+    block_alloc.freeSeqTable(&seq_table);
+    try std.testing.expectEqual(free_after, paged.freeCount());
 }
 
 test "appendBlock until exhaustion returns OutOfBlocks" {
@@ -282,7 +292,7 @@ test "appendBlock leaves no freed block in a table when a later table allocation
     const allocator = std.testing.allocator;
     var paged = try PagedKvCache.init(allocator, 3, 32, 8, 8);
     defer paged.deinit();
-    var tiered = try TieredKvCache.init(allocator, 3, 32, 8, 0, 0, 8, null);
+    var tiered = try TieredKvCache.initIo(allocator, std.testing.io, 3, 32, 8, 0, 0, 8, null);
     defer tiered.deinit();
 
     // Every allocation index up to the last one an append makes.
@@ -397,7 +407,7 @@ test "setCachePtr updates pointer" {
 
 test "TieredBlockAllocator allocateSeqTable" {
     const allocator = std.testing.allocator;
-    var tiered = try TieredKvCache.init(allocator, 2, 4, 4, 2, 0, 16, null);
+    var tiered = try TieredKvCache.initIo(allocator, std.testing.io, 2, 4, 4, 2, 0, 16, null);
     defer tiered.deinit();
 
     var block_alloc = TieredBlockAllocator.init(&tiered, allocator);
@@ -463,7 +473,7 @@ test "fuzz: all block_allocator functions" {
             // ── TieredBlockAllocator ──
             {
                 // TieredBlockAllocator.init
-                var tiered = TieredKvCache.init(allocator, n_layers, 4, num_blocks, 0, 0, 8, null) catch return;
+                var tiered = TieredKvCache.initIo(allocator, std.testing.io, n_layers, 4, num_blocks, 0, 0, 8, null) catch return;
                 defer tiered.deinit();
 
                 var tba = TieredBlockAllocator.init(&tiered, allocator);
