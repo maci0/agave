@@ -1389,6 +1389,24 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     if (res.option("dir-steering-file")) |p| validateFileExists(p, "--dir-steering-file");
     if (res.option("expert-profile-in")) |p| validateFileExists(p, "--expert-profile-in");
 
+    // Build the constraint that takes effect (same precedence as the warning
+    // above) before the model loads: generation otherwise reports the parse
+    // error and then runs unconstrained.
+    if (!res.flag("json-output")) {
+        if (json_schema) |s| {
+            checkGrammar("--json-schema", grammar_mod.Grammar.fromJsonSchema(allocator, s));
+        } else if (grammar_string) |gs| {
+            checkGrammar("--grammar-string", grammar_mod.Grammar.parse(allocator, gs));
+        } else if (grammar_path) |p| {
+            const src = Io.Dir.cwd().readFileAlloc(g_io, p, allocator, .limited(grammar_mod.max_grammar_input_size)) catch |err| {
+                eprint("Error: could not read --grammar file '{s}': {s}\n", .{ p, @errorName(err) });
+                usageExit();
+            };
+            defer allocator.free(src);
+            checkGrammar("--grammar", grammar_mod.Grammar.parse(allocator, src));
+        }
+    }
+
     // JSON mode + interactive REPL would corrupt the JSON output stream.
     // --benchmark / --frontier-bench / --model-info / --serve don't need a prompt.
     if (json_mode and jsonNeedsPrompt(
@@ -1993,6 +2011,15 @@ fn countOrExit(s: ?[]const u8, comptime flag: []const u8, default: u32) u32 {
 }
 
 /// Check that a file path exists before expensive model loading.
+/// Exit with a usage error when a constrained-decoding grammar fails to build.
+fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!grammar_mod.Grammar) void {
+    var g = built catch |err| {
+        eprint("Error: " ++ flag ++ " is not a valid grammar: {s}\n", .{@errorName(err)});
+        usageExit();
+    };
+    g.deinit();
+}
+
 fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
     const file = Io.Dir.cwd().openFile(g_io, path, .{}) catch {
         eprint("Error: " ++ flag ++ " file not found: '{s}'\n", .{path});

@@ -29,7 +29,8 @@ const max_rule_name_len: usize = "root".len + "-NN".len * (max_schema_depth + 1)
 comptime {
     std.debug.assert(max_json_properties <= 100); // property index fits "-NN"
 }
-const max_grammar_input_size: usize = 64 * 1024;
+/// Largest GBNF source `Grammar.parse` accepts, in bytes.
+pub const max_grammar_input_size: usize = 64 * 1024;
 const max_rules: usize = 512;
 /// Maximum number of ranges in one `[...]` character class. Exceeding it is
 /// `error.GrammarTooLarge` rather than a silent drop, which would build a
@@ -94,6 +95,9 @@ pub const Grammar = struct {
     root_id: u32,
     rule_names: std.StringHashMap(u32),
 
+    /// Errors from building a grammar with `parse` or `fromJsonSchema`.
+    pub const Error = error{ OutOfMemory, GrammarTooLarge, TooManyRules, UndefinedRule, MissingRootRule };
+
     // Built-in grammars
     pub const json_grammar =
         \\root   ::= object | array
@@ -113,7 +117,7 @@ pub const Grammar = struct {
     /// Convert a JSON schema to GBNF grammar and parse it.
     /// Supports: object (with properties), string, number, integer, boolean,
     /// array (with items), enum, and nested schemas.
-    pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) !Grammar {
+    pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) Error!Grammar {
         if (schema_json.len > max_grammar_input_size) return error.GrammarTooLarge;
         var converter = SchemaConverter.init(allocator);
         defer converter.deinit();
@@ -125,7 +129,7 @@ pub const Grammar = struct {
     /// Parse a GBNF grammar string into a `Grammar`. The returned grammar owns all
     /// allocated rule data; call `deinit` to release it.
     /// Returns `error.GrammarTooLarge` if `input` exceeds `max_grammar_input_size`.
-    pub fn parse(allocator: std.mem.Allocator, input: []const u8) !Grammar {
+    pub fn parse(allocator: std.mem.Allocator, input: []const u8) Error!Grammar {
         if (input.len > max_grammar_input_size) return error.GrammarTooLarge;
         var parser = Parser.init(allocator, input);
         return parser.parseGrammar();
