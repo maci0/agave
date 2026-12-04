@@ -381,7 +381,7 @@ test "fuzz: CLI arg parser" {
 
             const args = std.process.Args{ .vector = argv[0..n_args] };
             // Invariant: parse must not crash on any argument combination
-            var result = cli.parse(std.testing.allocator, args, &specs);
+            var result = try cli.parse(std.testing.allocator, args, &specs);
             defer result.deinit();
 
             // All accessors must be safe on parsed result
@@ -1136,8 +1136,13 @@ test "fuzz: FP8 E4M3 GEMV no crash" {
             for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 50)))) / 10.0;
             var y: [1]f32 = .{0};
             gemv.gemvFP8_E4M3(&x, &block, &y, 1, 32);
-            // FP8 may produce NaN for special patterns but must not crash
-            try std.testing.expect(!std.math.isNan(y[0]) or std.math.isNan(y[0]));
+            // E4M3 has no infinity; only S.1111.111 is NaN. Without one, the
+            // dot product of finite weights and finite x stays finite.
+            const e4m3_nan_bits: u8 = 0x7F;
+            const has_nan = for (block) |b| {
+                if (b & e4m3_nan_bits == e4m3_nan_bits) break true;
+            } else false;
+            if (!has_nan) try std.testing.expect(std.math.isFinite(y[0]));
         }
     }.f, .{});
 }
@@ -1460,9 +1465,9 @@ test "fuzz: getScaleMinK4 no crash" {
             var sc: u8 = undefined;
             var m: u8 = undefined;
             quant.getScaleMinK4(j, &scales, &sc, &m);
-            // Both values must fit in u8 (always true by type, but verify non-crash)
-            try std.testing.expect(sc <= 255);
-            try std.testing.expect(m <= 255);
+            // Q4_K scales and mins are 6-bit fields.
+            try std.testing.expect(sc < 64);
+            try std.testing.expect(m < 64);
         }
     }.f, .{});
 }
@@ -2935,28 +2940,18 @@ test "fuzz: MetaValue asStr no crash" {
     }.f, .{});
 }
 
-test "fuzz: GGMLType blockSize + bytesPerBlock exhaustive" {
+test "GGMLType blockSize + bytesPerBlock cover every named tag" {
     const gguf = @import("format/gguf.zig");
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            // Test all valid enum values
-            const types = [_]gguf.GGMLType{
-                @fromBackingInt(@intCast(0)),  @fromBackingInt(@intCast(1)),  @fromBackingInt(@intCast(2)),
-                @fromBackingInt(@intCast(3)),  @fromBackingInt(@intCast(6)),  @fromBackingInt(@intCast(7)),
-                @fromBackingInt(@intCast(8)),  @fromBackingInt(@intCast(10)), @fromBackingInt(@intCast(12)),
-                @fromBackingInt(@intCast(14)), @fromBackingInt(@intCast(15)), @fromBackingInt(@intCast(16)),
-            };
-            const t = types[smith.indexWithHash(types.len, 0)];
-            const bs = t.blockSize();
-            const bpb = t.bytesPerBlock();
-            try std.testing.expect(bs > 0);
-            try std.testing.expect(bpb > 0);
-            // bytes per block should be at least 1 for any quantized type
-            const n_elements = @as(usize, smith.valueWithHash(u16, 1)) + 1;
-            const tensor_bytes = t.tensorBytes(n_elements);
-            _ = tensor_bytes;
-        }
-    }.f, .{});
+    const info = @typeInfo(gguf.GGMLType).@"enum";
+    inline for (info.field_values) |v| {
+        const t: gguf.GGMLType = @fromBackingInt(v);
+        const bs = t.blockSize();
+        const bpb = t.bytesPerBlock();
+        try std.testing.expect(bs > 0);
+        try std.testing.expect(bpb > 0);
+        // Whole blocks: three blocks of elements take three blocks of bytes.
+        try std.testing.expectEqual(3 * bpb, t.tensorBytes(3 * bs));
+    }
 }
 
 test "fuzz: GGUF dequantQ4_0 + dequantQ8_0 no crash" {

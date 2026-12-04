@@ -109,13 +109,14 @@ fn findByShort(specs: []const ArgSpec, ch: u8) ?*const ArgSpec {
 /// short options are treated as positionals to avoid breaking on model
 /// paths that start with `-` (rare but possible). Callers should reject
 /// letter-only shorts that look like typos (see rejectUnknownShortPositionals).
-pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []const ArgSpec) ParseResult {
+pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []const ArgSpec) std.mem.Allocator.Error!ParseResult {
     var result = ParseResult{
         .flags = std.StringHashMap(void).init(allocator),
         .options = std.StringHashMap([]const u8).init(allocator),
         .positionals = .empty,
         .allocator = allocator,
     };
+    errdefer result.deinit();
 
     var iter = args.iterate();
     _ = iter.skip(); // skip argv[0]
@@ -124,7 +125,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
 
     while (iter.next()) |arg| {
         if (past_double_dash) {
-            result.positionals.append(allocator, arg) catch @panic("out of memory");
+            try result.positionals.append(allocator, arg);
             continue;
         }
 
@@ -143,7 +144,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
                 const value = rest[eq_pos + 1 ..];
                 // Always store in options (not flags) so callers can detect and
                 // reject boolean --flag=value forms like --help=1.
-                result.options.put(name, value) catch @panic("out of memory");
+                try result.options.put(name, value);
                 continue;
             }
 
@@ -151,18 +152,18 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
             const name = rest;
             if (findByLong(specs, name)) |spec| {
                 if (spec.kind == .flag) {
-                    result.flags.put(name, {}) catch @panic("out of memory");
+                    try result.flags.put(name, {});
                 } else {
                     // Option: consume next arg as value
                     if (iter.next()) |val| {
-                        result.options.put(name, val) catch @panic("out of memory");
+                        try result.options.put(name, val);
                     } else {
                         result.missing_value = name;
                     }
                 }
             } else {
                 // Unknown long option: treat as flag (common for --help-like unknowns)
-                result.flags.put(name, {}) catch @panic("out of memory");
+                try result.flags.put(name, {});
             }
             continue;
         }
@@ -188,7 +189,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
                 }
             }
             if (!cluster_ok) {
-                result.positionals.append(allocator, arg) catch @panic("out of memory");
+                try result.positionals.append(allocator, arg);
                 continue;
             }
             var i: usize = 1;
@@ -196,15 +197,15 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
                 const ch = arg[i];
                 const spec = findByShort(specs, ch).?;
                 if (spec.kind == .flag) {
-                    result.flags.put(spec.long, {}) catch @panic("out of memory");
+                    try result.flags.put(spec.long, {});
                     i += 1;
                 } else {
                     // Option must be last in the cluster; attached rest or next argv.
                     const rest = arg[i + 1 ..];
                     if (rest.len > 0) {
-                        result.options.put(spec.long, rest) catch @panic("out of memory");
+                        try result.options.put(spec.long, rest);
                     } else if (iter.next()) |val| {
-                        result.options.put(spec.long, val) catch @panic("out of memory");
+                        try result.options.put(spec.long, val);
                     } else {
                         result.missing_value = spec.long;
                     }
@@ -215,7 +216,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
         }
 
         // Positional argument
-        result.positionals.append(allocator, arg) catch @panic("out of memory");
+        try result.positionals.append(allocator, arg);
     }
 
     return result;
@@ -232,7 +233,7 @@ test "flag parsing" {
     // POSIX Args.Vector is []const [*:0]const u8 (same construction as fuzz tests).
     const argv = [_][*:0]const u8{ "agave", "--help", "-V" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expect(r.flag("help"));
@@ -268,7 +269,7 @@ test "parse options equals form and double dash" {
 
     const argv = [_][*:0]const u8{ "agave", "--backend=metal", "-n", "128", "--", "--verbose", "model.gguf" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expectEqualStrings("metal", r.option("backend").?);
@@ -286,7 +287,7 @@ test "parse missing option value sets missing_value" {
 
     const argv = [_][*:0]const u8{ "agave", "--backend" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expectEqualStrings("backend", r.missing_value.?);
@@ -301,7 +302,7 @@ test "boolean flag with equals goes to options not flags" {
 
     const argv = [_][*:0]const u8{ "agave", "--quiet=true", "--help=1" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expect(!r.flag("quiet"));
@@ -319,7 +320,7 @@ test "short flag cluster and attached option value" {
 
     const argv = [_][*:0]const u8{ "agave", "-qV", "-n128", "model.gguf" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expect(r.flag("quiet"));
@@ -335,7 +336,7 @@ test "parse unknown short treated as positional" {
 
     const argv = [_][*:0]const u8{ "agave", "-x", "model.gguf" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expectEqualStrings("-x", r.positional(0).?);
@@ -350,7 +351,7 @@ test "unknown char mid-cluster does not partially set flags" {
 
     const argv = [_][*:0]const u8{ "agave", "-qZ", "model.gguf" };
     const args = std.process.Args{ .vector = &argv };
-    var r = parse(std.testing.allocator, args, &specs);
+    var r = try parse(std.testing.allocator, args, &specs);
     defer r.deinit();
 
     try std.testing.expect(!r.flag("quiet"));

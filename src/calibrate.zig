@@ -11,6 +11,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+/// The `.cal` f32 arrays are copied in native byte order and the format is
+/// little-endian; every supported target is. A big-endian port must byte-swap.
+const native_little_endian = @import("builtin").cpu.arch.endian() == .little;
 const backend_mod = @import("backend/backend.zig");
 const format_mod = @import("format/format.zig");
 const model_mod = @import("models/model.zig");
@@ -39,9 +42,6 @@ const Io = std.Io;
 
 const stderr_file = Io.File.stderr();
 const stdout_file = Io.File.stdout();
-
-/// Module-level Io instance, set by run() or readCalFile() from caller.
-var mod_io: Io = undefined;
 
 // ── Stderr helpers ───────────────────────────────────────────────────────────
 
@@ -490,8 +490,7 @@ const CalibrationResult = struct {
 ///               [n_layers * n_q_heads * n_bands] f32, q_center_phase
 ///               [n_layers * n_q_heads * n_bands] f32, q_expected_norm
 ///               [n_layers * n_q_heads * n_bands] f32, concentration
-fn writeCalFile(result: *const CalibrationResult, path: []const u8) !void {
-    const io = mod_io;
+fn writeCalFile(io: Io, result: *const CalibrationResult, path: []const u8) !void {
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Pid-qualified so a concurrent calibration of the same path cannot
     // truncate this tmp or rename its own bytes into the live file.
@@ -529,6 +528,8 @@ fn writeCalFile(result: *const CalibrationResult, path: []const u8) !void {
     try pwrite(file, io, &hdr_buf, &offset);
     std.mem.writeInt(u32, &hdr_buf, @bitCast(result.rope_theta), .little);
     try pwrite(file, io, &hdr_buf, &offset);
+
+    comptime std.debug.assert(native_little_endian); // f32 arrays go out in native order
 
     try pwrite(file, io, std.mem.sliceAsBytes(result.q_center_norm), &offset);
     try pwrite(file, io, std.mem.sliceAsBytes(result.q_center_phase), &offset);
@@ -602,6 +603,8 @@ pub fn readCalFile(allocator: Allocator, io: Io, path: []const u8) ![]kv_evict.T
 
     var q_center_norm = try allocator.alloc(f32, band_count);
     errdefer allocator.free(q_center_norm);
+    comptime std.debug.assert(native_little_endian); // f32 arrays come in native order
+
     const cn_n = try file.readPositionalAll(io, std.mem.sliceAsBytes(q_center_norm), data_offset);
     if (cn_n != array_bytes) return error.TruncatedFile;
 
@@ -650,7 +653,6 @@ pub fn readCalFile(allocator: Allocator, io: Io, path: []const u8) ![]kv_evict.T
 /// Parses arguments, loads the model format, runs calibration, and writes results.
 /// Returns exit code (0 = success, 1 = error).
 pub fn run(allocator: Allocator, process_args: std.process.Args, io: Io) u8 {
-    mod_io = io;
     var args_iter = process_args.iterate();
     clispec.skipThrough(&args_iter, "calibrate");
 
@@ -666,8 +668,8 @@ pub fn run(allocator: Allocator, process_args: std.process.Args, io: Io) u8 {
 
     // Detect format: directory -> SafeTensors, else -> GGUF
     const is_dir = blk: {
-        const dir = Io.Dir.cwd().openDir(mod_io, args.model_path, .{}) catch break :blk false;
-        dir.close(mod_io);
+        const dir = Io.Dir.cwd().openDir(io, args.model_path, .{}) catch break :blk false;
+        dir.close(io);
         break :blk true;
     };
 
@@ -774,7 +776,7 @@ pub fn run(allocator: Allocator, process_args: std.process.Args, io: Io) u8 {
     printSummary(&result);
 
     // Write output file
-    writeCalFile(&result, args.output) catch |e| {
+    writeCalFile(io, &result, args.output) catch |e| {
         eprint("Error: failed to write '{s}': {}\n", .{ args.output, e });
         return 1;
     };
@@ -873,7 +875,6 @@ test "fillRandomGaussian produces reasonable values" {
 
 test "writeCalFile and readCalFile roundtrip" {
     const allocator = std.testing.allocator;
-    mod_io = std.testing.io;
 
     // Create test calibration data
     const n_bands: usize = 2;
@@ -925,7 +926,7 @@ test "writeCalFile and readCalFile roundtrip" {
     // Write to a temp file with PID to avoid collisions in parallel runs
     var tmp_path_buf: [64]u8 = undefined;
     const tmp_path = std.mem.print(&tmp_path_buf, "test_cal_{d}.cal", .{std.c.getpid()}) catch unreachable;
-    writeCalFile(&result, tmp_path) catch |e| {
+    writeCalFile(std.testing.io, &result, tmp_path) catch |e| {
         std.debug.print("writeCalFile failed: {}\n", .{e});
         return error.TestFailed;
     };
@@ -1017,7 +1018,6 @@ test "calPathForModel names match what calibrate writes and what tri loads" {
 
 test "readCalFile rejects header with overflow-inducing dimensions" {
     const allocator = std.testing.allocator;
-    mod_io = std.testing.io;
 
     // Build a minimal .cal file with valid magic + version but n_layers * n_q_heads
     // that overflows usize when multiplied together.

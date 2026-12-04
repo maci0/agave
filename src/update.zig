@@ -21,7 +21,7 @@ pub const tool_name = "agave";
 const stdout_file = std.Io.File.stdout();
 const stderr_file = std.Io.File.stderr();
 
-const exec_mode: std.Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755)));
+const exec_mode: std.Io.File.Permissions = .fromMode(0o755);
 
 const max_api_bytes: usize = 10 * 1024 * 1024;
 const max_sidecar_bytes: usize = 64 * 1024;
@@ -343,36 +343,27 @@ fn fetchBody(
     // Goes through `request` rather than `fetch` so the socket is reachable
     // for the read timeout; `fetch` hides it and would leave this call able to
     // hang indefinitely.
-    const uri = std.Uri.parse(url) catch |err| return err;
-    var req = client.request(.GET, uri, .{
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{
         .headers = headers,
         .privileged_headers = priv_headers,
-    }) catch |err| return err;
+    });
     defer req.deinit();
     try req.sendBodiless();
     setFetchSocketTimeout(req, fetch_stall_timeout_sec);
 
     var redirect_buf: [8 * 1024]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch |err| return err;
+    var response = try req.receiveHead(&redirect_buf);
 
     const status_code = @backingInt(response.head.status);
     if (status_code >= 400) return error.HttpStatus;
 
     var transfer_buf: [64 * 1024]u8 = undefined;
     const reader = response.reader(&transfer_buf);
-    const cap = max_size + 1;
-    const buf = try gpa.alloc(u8, cap);
-    defer gpa.free(buf);
-    var writer: std.Io.Writer = .fixed(buf);
-    _ = reader.streamRemaining(&writer) catch |err| {
-        if (err == error.WriteFailed) return error.PayloadTooLarge;
-        return err;
+    return reader.allocRemaining(arena, .limited(max_size)) catch |err| switch (err) {
+        error.StreamTooLong => error.PayloadTooLarge,
+        else => |e| e,
     };
-
-    const data = buf[0..writer.end];
-    if (data.len > max_size) return error.PayloadTooLarge;
-
-    return try arena.dupe(u8, data);
 }
 
 /// Replace the running executable with `asset`. Returns its path, allocated

@@ -904,7 +904,10 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
 
 /// Parses command-line arguments into a `CliArgs` struct, returning `null` on `--help`/`--version` or invalid input.
 fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
-    var res = cli_mod.parse(allocator, init_args, &cli_specs);
+    var res = cli_mod.parse(allocator, init_args, &cli_specs) catch {
+        eprint("Error: out of memory parsing arguments\n", .{});
+        failureExit();
+    };
     defer res.deinit();
 
     if (res.flag("help")) {
@@ -3700,7 +3703,7 @@ fn initAndRun(
             // Matches llama.cpp which processes at native resolution.
             const target_size: u32 = if (ve.use_native_resolution) blk: {
                 const grid: u32 = ve.patch_size * 2;
-                const orig = image.getImageDimensions(allocator, g_io, image_path) catch break :blk ve.image_size;
+                const orig = image.getImageDimensions(g_io, image_path) catch break :blk ve.image_size;
                 const side = @max(orig.width, orig.height);
                 const rounded = (@divCeil(side, grid)) * grid;
                 if (rounded > ve.image_size) {
