@@ -417,9 +417,15 @@ const VkPhysicalDeviceProperties = extern struct {
     deviceType: c_int,
     deviceName: [256]u8,
     pipelineCacheUUID: [16]u8,
-    limits: [504]u8, // VkPhysicalDeviceLimits
+    limits: [504]u8 align(8), // VkPhysicalDeviceLimits, 8-aligned (holds VkDeviceSize) at offset 296
     sparseProperties: [20]u8, // VkPhysicalDeviceSparseProperties
 };
+
+/// sizeof(VkPhysicalDeviceProperties) on 64-bit targets; the driver writes this many bytes.
+const vk_physical_device_properties_size: usize = 824;
+comptime {
+    std.debug.assert(@sizeOf(VkPhysicalDeviceProperties) == vk_physical_device_properties_size);
+}
 
 // ── Vulkan function pointer types ───────────────────────────────
 
