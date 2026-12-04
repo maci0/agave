@@ -250,6 +250,13 @@ pub const Llama4Model = struct {
             errdefer self.block_allocator.freeSeqTable(&self.seq_table);
             try self.block_allocator.appendBlock(&self.seq_table);
         }
+        // The errdefers inside the branches above end with their blocks.
+        errdefer if (self.tiered_block_allocator) |*ta| {
+            ta.freeSeqTable(&self.seq_table);
+        } else {
+            self.block_allocator.freeSeqTable(&self.seq_table);
+            self.paged_cache.deinit();
+        };
 
         self.hidden = try allocator.alloc(f32, n_embd);
         errdefer allocator.free(self.hidden);
@@ -1551,4 +1558,18 @@ test "Llama4 init rejects an attention chunk that is not a whole number of KV bl
     const tm = try std.testing.allocator.create(TestLlama4);
     defer std.testing.allocator.destroy(tm);
     try std.testing.expectError(error.InvalidModelConfig, tm.init(paged_block_size + 1, 0));
+}
+
+fn initDeinitLlama4(allocator: Allocator, synth: *Synth, cpu_be: *backend_mod.CpuBackend) !void {
+    var m = try Llama4Model.init(allocator, synth.format(), .{ .cpu = cpu_be }, test_ctx, .f32, .f32, null);
+    m.block_allocator.setCachePtr(&m.paged_cache);
+    m.deinit();
+}
+
+test "Llama4 init frees everything when an allocation fails" {
+    const tm = try std.testing.allocator.create(TestLlama4);
+    defer std.testing.allocator.destroy(tm);
+    try tm.init(paged_block_size, 2);
+    defer tm.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initDeinitLlama4, .{ &tm.synth, &tm.cpu_be });
 }
