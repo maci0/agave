@@ -801,10 +801,7 @@ pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const
                     const gs = @as(*const f32, @ptrCast(@alignCast(gs_t.data_ptr))).*;
                     if (gs != 1.0 and gs != 0.0) {
                         const inv = 1.0 / gs;
-                        var yi: usize = 0;
-                        while (yi < n) : (yi += 1) {
-                            y[yi] *= inv;
-                        }
+                        for (y[0..n]) |*v| v.* *= inv;
                     }
                 }
             }
@@ -1074,7 +1071,6 @@ pub const ModelStorage = union(enum) {
         }
     }
 
-    /// Set the SSD streaming expert cache and optional activation profiler.
     /// Pre-madvise expert weights for ALL layers before speculative verification.
     /// Warms the page cache so verification forwards hit cached expert pages.
     pub fn prefetchAllLayers(self: *ModelStorage) void {
@@ -1088,6 +1084,9 @@ pub const ModelStorage = union(enum) {
         }
     }
 
+    /// Set the SSD streaming expert cache and optional activation profiler.
+    /// Both are borrowed and must outlive the model. No-op on models without
+    /// an `expert_cache` field.
     pub fn setExpertCache(self: *ModelStorage, cache: *@import("../expert_cache.zig").ExpertCache, profile: ?*@import("../expert_profile.zig").ExpertProfile) void {
         switch (self.*) {
             inline else => |*m| {
@@ -1282,12 +1281,15 @@ pub const ModelStorage = union(enum) {
         endFn: *const fn (*anyopaque) usize,
         readFn: *const fn (*anyopaque, pos: usize, dst: []f32) void,
 
+        /// First captured absolute position.
         pub fn begin(self: FeatureReader) usize {
             return self.beginFn(self.ptr);
         }
+        /// One past the last captured absolute position.
         pub fn end(self: FeatureReader) usize {
             return self.endFn(self.ptr);
         }
+        /// Write the captured features for `pos` (in [begin, end)) into `dst`.
         pub fn readAt(self: FeatureReader, pos: usize, dst: []f32) void {
             self.readFn(self.ptr, pos, dst);
         }
@@ -2505,13 +2507,9 @@ test "dispatchGemv HQQ path, CPU" {
     // scale: bf16 1.0 (0x3F80), zero: bf16 0.0 (0x0000)
     // x=[1,1,1,1] → y = (1+2+3+4)*1*1 = 10.0
     var w_q_data = [_]u8{ 0x21, 0x43 }; // nibbles: lo=1,hi=2 and lo=3,hi=4
-    const one_bf16: [2]u8 = .{ 0x80, 0x3F }; // 1.0 as little-endian bf16
-    const zero_bf16: [2]u8 = .{ 0x00, 0x00 }; // 0.0
     // scale and zero are [1] element tensors (one group)
     var scale_data = [_]u8{ 0x80, 0x3F }; // bf16 1.0
     var zero_data = [_]u8{ 0x00, 0x00 }; // bf16 0.0
-    _ = one_bf16;
-    _ = zero_bf16;
 
     var tensors = [_]MockFormat.NamedTensor{
         .{ .name = "blk.0.attn_q.W_q", .info = .{
