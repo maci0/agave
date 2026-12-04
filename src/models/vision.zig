@@ -312,6 +312,9 @@ pub const VisionEncoder = struct {
         // E2B/E4B SigLIP-2 omits these, image_mean=[0,0,0], image_std=[1,1,1].
         const has_standardization = has_std_tensors;
 
+        const pos_t = fmt.getTensor("v.position_embd.weight") orelse return error.MissingTensor;
+        try validatePosTable(pos_t, embd_dim, patches_per_side, n_patches, pos_embd_is_2d);
+
         // Pixel normalization parameters derived from image_mean/image_std metadata.
         // 26B/Gemma3 (mean=0.5, std=0.5): (pix/255 - 0.5)/0.5 = 2*pix/255 - 1 → [-1,1]
         // E2B/E4B (mean=0, std=1): (pix/255 - 0)/1 = pix/255 → [0,1]
@@ -768,7 +771,8 @@ pub const VisionEncoder = struct {
 
         if (self.pos_embd_is_2d) {
             // 2D position embedding: GGUF dims [embd_dim, max_positions, 2]
-            // GGUF memory layout is column-major (dim0=fastest varying):
+            // (TensorInfo order [2, max_positions, embd_dim], checked by
+            // validatePosTable). Memory layout, dim0 fastest varying:
             //   data[rc * max_pos * ed + pos * ed + d]
             // where rc=0 for row, rc=1 for col.
             // For each patch at grid (row, col):
@@ -789,19 +793,10 @@ pub const VisionEncoder = struct {
                 }
             }
         } else {
-            // 1D position embedding stored as a flattened table.
-            // GGUF: [embd_dim, n_pos] column-major-ish → pos[d * n_pos + p]
-            // HuggingFace: [n_pos, embd_dim] (or [1, n_pos, embd]) → pos[p * ed + d]
             const np: usize = self.n_patches;
-            const last = if (pos_t.n_dims > 0) pos_t.dims[pos_t.n_dims - 1] else 0;
-            const hf_row = last == ed;
-
-            var n_pos: usize = np;
-            if (hf_row) {
-                if (pos_t.n_dims >= 2) n_pos = @intCast(pos_t.dims[pos_t.n_dims - 2]);
-            } else if (pos_t.n_dims >= 2) {
-                n_pos = @intCast(pos_t.dims[1]);
-            }
+            const table = posTable1d(pos_t, ed, np);
+            const hf_row = table.hf_row;
+            const n_pos = table.n_pos;
 
             // Qwen3.5: nn.Embedding(num_position_embeddings, hidden) is a square
             // 2D grid. HF bilinear-resamples it onto the native patch grid with
@@ -1774,6 +1769,37 @@ fn isqrt(n: usize) usize {
     return s;
 }
 
+/// Layout of a 1D (Gemma3/Qwen) position table.
+/// GGUF: [embd_dim, n_pos] column-major-ish → pos[d * n_pos + p]
+/// HuggingFace: [n_pos, embd_dim] (or [1, n_pos, embd]) → pos[p * ed + d]
+/// A table with no row dimension is read as `np` rows.
+fn posTable1d(pos_t: TensorInfo, ed: usize, np: usize) struct { n_pos: usize, hf_row: bool } {
+    const last = if (pos_t.n_dims > 0) pos_t.dims[pos_t.n_dims - 1] else 0;
+    const hf_row = last == ed;
+    var n_pos: usize = np;
+    if (hf_row) {
+        if (pos_t.n_dims >= 2) n_pos = @intCast(pos_t.dims[pos_t.n_dims - 2]);
+    } else if (pos_t.n_dims >= 2) {
+        n_pos = @intCast(pos_t.dims[1]);
+    }
+    return .{ .n_pos = n_pos, .hf_row = hf_row };
+}
+
+/// Reject a position table that `addPositionEmbedding` would read past.
+/// 2D (Gemma 4): TensorInfo dims [2, max_pos, ed] with `max_pos >= pps`.
+/// 1D: at least one row and `n_pos * ed` elements, where `np` is the
+/// largest patch count the encoder runs.
+fn validatePosTable(pos_t: TensorInfo, ed: usize, pps: usize, np: usize, is_2d: bool) error{InvalidMetadata}!void {
+    if (is_2d) {
+        if (pos_t.n_dims != 3 or pos_t.dims[0] < 2 or pos_t.dims[1] < pps or pos_t.dims[2] != ed)
+            return error.InvalidMetadata;
+        return;
+    }
+    const n_pos = posTable1d(pos_t, ed, np).n_pos;
+    const need = std.math.mul(usize, n_pos, ed) catch return error.InvalidMetadata;
+    if (n_pos == 0 or pos_t.numElements() < need) return error.InvalidMetadata;
+}
+
 /// Map a merge-block-major token index to the original (row, col) on a
 /// `pps × pps` patch grid. Inverse of HF `get_vision_position_ids` packing:
 /// reshape (h/m, m, w/m, m) then transpose the inner merge axes.
@@ -2418,6 +2444,34 @@ test "vision init rejects a temporal patch size the patch weight does not hold" 
     // values the weight rows (and norm_buf) hold.
     tv.setMeta("clip.vision.temporal_patch_size", 2);
     try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision init rejects a position table smaller than the patch grid" {
+    const tv = try newTestQwenVit();
+    defer std.testing.allocator.destroy(tv);
+    // One row of embd values: encode would read grid*grid rows from it.
+    const pos = tv.tensor("v.position_embd.weight");
+    pos.n_dims = 1;
+    pos.dims = .{ TestQwenVit.embd, 0, 0, 0 };
+    try expectInitError(error.InvalidMetadata, tv);
+}
+
+test "vision validatePosTable checks the Gemma 4 2D table shape" {
+    const ed: usize = 8;
+    const pps: usize = 4;
+    const data = [_]u8{0};
+    var t: TensorInfo = .{ .name = "v.position_embd.weight", .n_dims = 3, .dims = .{ 2, pps, ed, 0 }, .dtype = .f32, .data_ptr = &data };
+    try validatePosTable(t, ed, pps, pps * pps, true);
+
+    t.dims = .{ 2, pps - 1, ed, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.dims = .{ 1, pps, ed, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.dims = .{ 2, pps, ed - 1, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
+    t.n_dims = 2;
+    t.dims = .{ pps, ed, 0, 0 };
+    try std.testing.expectError(error.InvalidMetadata, validatePosTable(t, ed, pps, pps * pps, true));
 }
 
 test "vision init rejects a Qwen head_dim not divisible by 4" {
