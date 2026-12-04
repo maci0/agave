@@ -375,8 +375,10 @@ fn fetchBody(
     return try arena.dupe(u8, data);
 }
 
-fn replaceExecutable(io: std.Io, gpa: std.mem.Allocator, asset: []const u8) ![]const u8 {
-    const exe = try std.process.executablePathAlloc(io, gpa);
+/// Replace the running executable with `asset`. Returns its path, allocated
+/// from `arena`, which the caller frees with the arena on every path.
+fn replaceExecutable(io: std.Io, arena: std.mem.Allocator, asset: []const u8) ![]const u8 {
+    const exe = try std.process.executablePathAlloc(io, arena);
     const base = std.Io.Dir.path.basename(exe);
     if (std.Io.Dir.path.dirname(exe)) |dir_path| {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
@@ -466,9 +468,10 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     };
 
     const token = config.getenv("GITHUB_TOKEN");
-    var bearer_buf: [256]u8 = undefined;
+    // Heap, not a fixed buffer: a token that did not fit was dropped and the
+    // requests went out unauthenticated.
     const bearer: ?[]const u8 = if (token) |t|
-        std.mem.print(&bearer_buf, "Bearer {s}", .{t}) catch null
+        arena.print("Bearer {s}", .{t}) catch return fail("out of memory", .{})
     else
         null;
 
@@ -541,7 +544,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
         .current => return 0,
     }
 
-    const exe = replaceExecutable(io, allocator, asset) catch |err| {
+    const exe = replaceExecutable(io, arena, asset) catch |err| {
         return fail("could not replace the binary ({s})", .{@errorName(err)});
     };
     const installed = formatInstalled(&line_buf, rel.tag, exe) catch
