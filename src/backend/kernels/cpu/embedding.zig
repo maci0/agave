@@ -133,10 +133,8 @@ pub fn embQ8_0(data: [*]const u8, tok: u32, out: [*]f32, dim: usize) void {
         const q = bp + 2;
         var i: usize = 0;
         while (i + 8 <= count) : (i += 8) {
-            var qv: V8 = undefined;
-            inline for (0..8) |j| {
-                qv[j] = @floatFromInt(@as(i8, @bitCast(q[i + j])));
-            }
+            const raw: @Vector(8, u8) = q[i..][0..8].*;
+            const qv: V8 = @floatFromInt(@as(@Vector(8, i16), @intCast(@as(@Vector(8, i8), @bitCast(raw)))));
             out[base + i ..][0..8].* = qv * sv;
         }
         while (i < count) : (i += 1) {

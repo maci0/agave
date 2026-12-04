@@ -18,13 +18,11 @@ pub const sparse_threshold: f32 = 0.005;
 pub inline fn isBlockSparse(x: [*]const f32, start: usize, len: usize) bool {
     if (sparse_threshold == 0) return false;
     const V8 = @Vector(8, f32);
-    const zero: V8 = @splat(0.0);
-    var max_v: V8 = zero;
+    var max_v: V8 = @splat(0.0);
     var i: usize = start;
     while (i + 8 <= start + len) : (i += 8) {
         const v: V8 = x[i..][0..8].*;
-        const abs_v = @select(f32, v > zero, v, zero - v);
-        max_v = @max(max_v, abs_v);
+        max_v = @max(max_v, @abs(v));
     }
     // Handle tail elements
     var tail_max: f32 = 0;

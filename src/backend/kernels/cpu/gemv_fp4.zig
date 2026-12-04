@@ -5,111 +5,16 @@
 const std = @import("std");
 const quant = @import("../../../ops/quant.zig");
 
-/// MXFP4: 32 values per block, 17 bytes (1 E8M0 scale + 16 nibble-packed bytes)
-/// 2-row batched to share x-vector cache reads.
-pub fn gemvMXFP4(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const bpb = quant.mxfp4_block_bytes;
-    const qk = quant.quant_block_elems;
-    const nb = (k + qk - 1) / qk;
-    const row_bytes = nb * bpb;
-
-    // Process 2 rows at a time for x-vector cache reuse.
-    var row: usize = 0;
-    while (row + 2 <= n) : (row += 2) {
-        var sum0: f32 = 0.0;
-        var sum1: f32 = 0.0;
-        const rp0 = w + row * row_bytes;
-        const rp1 = w + (row + 1) * row_bytes;
-        for (0..nb) |b| {
-            const bp0 = rp0 + b * bpb;
-            const bp1 = rp1 + b * bpb;
-            const d0 = quant.e8m0ToF32(bp0[0]);
-            const d1 = quant.e8m0ToF32(bp1[0]);
-            const bk = b * qk;
-            if (bk + qk - 1 < k) {
-                var block_sum0: f32 = 0.0;
-                var block_sum1: f32 = 0.0;
-                for (0..qk / 2) |j| {
-                    const byte0 = bp0[1 + j];
-                    const byte1 = bp1[1 + j];
-                    const xlo = x[bk + j];
-                    const xhi = x[bk + j + qk / 2];
-                    block_sum0 += xlo * quant.mxfp4Lookup(byte0 & 0x0F) +
-                        xhi * quant.mxfp4Lookup(byte0 >> 4);
-                    block_sum1 += xlo * quant.mxfp4Lookup(byte1 & 0x0F) +
-                        xhi * quant.mxfp4Lookup(byte1 >> 4);
-                }
-                sum0 += block_sum0 * d0;
-                sum1 += block_sum1 * d1;
-            } else {
-                for (0..qk / 2) |j| {
-                    const byte0 = bp0[1 + j];
-                    const byte1 = bp1[1 + j];
-                    const gi0 = bk + j;
-                    const gi1 = bk + j + qk / 2;
-                    if (gi0 < k) {
-                        const xv = x[gi0];
-                        sum0 += xv * quant.mxfp4Lookup(byte0 & 0x0F) * d0;
-                        sum1 += xv * quant.mxfp4Lookup(byte1 & 0x0F) * d1;
-                    }
-                    if (gi1 < k) {
-                        const xv = x[gi1];
-                        sum0 += xv * quant.mxfp4Lookup(byte0 >> 4) * d0;
-                        sum1 += xv * quant.mxfp4Lookup(byte1 >> 4) * d1;
-                    }
-                }
-            }
-        }
-        y[row] = sum0;
-        y[row + 1] = sum1;
-    }
-
-    // Remainder: single row
-    while (row < n) : (row += 1) {
-        var sum: f32 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nb) |b| {
-            const bp = rp + b * bpb;
-            const d = quant.e8m0ToF32(bp[0]);
-            const bk = b * qk;
-            if (bk + qk - 1 < k) {
-                var block_sum: f32 = 0.0;
-                for (0..qk / 2) |j| {
-                    const byte = bp[1 + j];
-                    block_sum += x[bk + j] * quant.mxfp4Lookup(byte & 0x0F) +
-                        x[bk + j + qk / 2] * quant.mxfp4Lookup(byte >> 4);
-                }
-                sum += block_sum * d;
-            } else {
-                for (0..qk / 2) |j| {
-                    const byte = bp[1 + j];
-                    const v0 = quant.mxfp4Lookup(byte & 0x0F);
-                    const v1 = quant.mxfp4Lookup(byte >> 4);
-                    const gi0 = bk + j;
-                    const gi1 = bk + j + qk / 2;
-                    if (gi0 < k) sum += x[gi0] * v0 * d;
-                    if (gi1 < k) sum += x[gi1] * v1 * d;
-                }
-            }
-        }
-        y[row] = sum;
-    }
-}
-
-/// SIMD-optimized MXFP4 GEMV. Processes 4 weight bytes (8 values) per vector iteration.
+/// MXFP4 GEMV: 32 values per block, 17 bytes (1 E8M0 scale + 16 nibble-packed
+/// bytes). Processes 4 weight bytes (8 values) per vector iteration.
 /// Uses @Vector(4, f32) with @mulAdd for FMA accumulation on NEON/SSE.
-/// ~2× faster than scalar version on Apple Silicon (M4 Pro measured).
-pub fn gemvMXFP4_V(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+pub fn gemvMXFP4(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
     const bpb = quant.mxfp4_block_bytes; // 17
     const qk: usize = quant.quant_block_elems; // 32
     const nb = (k + qk - 1) / qk;
     const row_bytes = nb * bpb;
     const half_qk = qk / 2; // 16
     const V4 = @Vector(4, f32);
-    const lut = comptime [16]f32{
-        0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    };
 
     for (0..n) |row| {
         var sum_v: V4 = @splat(0.0);
@@ -129,16 +34,16 @@ pub fn gemvMXFP4_V(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usiz
                 while (j + 4 <= half_qk) : (j += 4) {
                     // Lo nibbles: 4 weight values at positions bk+j..bk+j+3
                     const wlo: V4 = .{
-                        lut[bp[1 + j] & 0x0F],     lut[bp[1 + j + 1] & 0x0F],
-                        lut[bp[1 + j + 2] & 0x0F], lut[bp[1 + j + 3] & 0x0F],
+                        quant.mxfp4Lookup(bp[1 + j] & 0x0F),     quant.mxfp4Lookup(bp[1 + j + 1] & 0x0F),
+                        quant.mxfp4Lookup(bp[1 + j + 2] & 0x0F), quant.mxfp4Lookup(bp[1 + j + 3] & 0x0F),
                     };
                     const xlo: V4 = x[bk + j ..][0..4].*;
                     sum_v = @mulAdd(V4, xlo * wlo, dv, sum_v);
 
                     // Hi nibbles: 4 weight values at positions bk+half_qk+j..
                     const whi: V4 = .{
-                        lut[bp[1 + j] >> 4],     lut[bp[1 + j + 1] >> 4],
-                        lut[bp[1 + j + 2] >> 4], lut[bp[1 + j + 3] >> 4],
+                        quant.mxfp4Lookup(bp[1 + j] >> 4),     quant.mxfp4Lookup(bp[1 + j + 1] >> 4),
+                        quant.mxfp4Lookup(bp[1 + j + 2] >> 4), quant.mxfp4Lookup(bp[1 + j + 3] >> 4),
                     };
                     const xhi: V4 = x[bk + half_qk + j ..][0..4].*;
                     sum_v = @mulAdd(V4, xhi * whi, dv, sum_v);
@@ -149,8 +54,8 @@ pub fn gemvMXFP4_V(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usiz
                     const byte = bp[1 + j];
                     const gi0 = bk + j;
                     const gi1 = bk + j + half_qk;
-                    if (gi0 < k) sum_s += x[gi0] * lut[byte & 0x0F] * d;
-                    if (gi1 < k) sum_s += x[gi1] * lut[byte >> 4] * d;
+                    if (gi0 < k) sum_s += x[gi0] * quant.mxfp4Lookup(byte & 0x0F) * d;
+                    if (gi1 < k) sum_s += x[gi1] * quant.mxfp4Lookup(byte >> 4) * d;
                 }
             }
         }

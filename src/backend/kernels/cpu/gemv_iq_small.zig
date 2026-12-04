@@ -1155,4 +1155,3 @@ test "fuzz: all IQ2/IQ3 GEMV functions produce finite output" {
         }
     }.f, .{});
 }
-
