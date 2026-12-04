@@ -735,6 +735,17 @@ const Server = struct {
         self.cached_prompt_ids = &.{};
     }
 
+    /// Forget the conversation's KV state. Caller holds self.mutex. Without a
+    /// scheduler the server owns the one KV cache and wipes it. With one,
+    /// every sequence belongs to a scheduled request or a DirectKv claim, and
+    /// wiping the active sequence would corrupt that request, so only the
+    /// bookkeeping goes (the next chat turn re-prefills in any case).
+    fn resetConversationKv(self: *Server) void {
+        if (self.request_manager == null) self.model.resetCache();
+        self.kv_valid = false;
+        self.clearCachedPromptIds();
+    }
+
     /// Create a new conversation. Caller must hold self.mutex.
     /// The caller persists with `persistConversations` once the lock is free.
     fn createConv(self: *Server) ?*Conversation {
@@ -782,11 +793,7 @@ const Server = struct {
                 self.conversations.items[self.conversations.items.len - 1].id
             else
                 0;
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            self.model.resetCache();
-            self.kv_valid = false;
-            self.clearCachedPromptIds();
+            self.resetConversationKv();
         }
     }
 
@@ -4380,13 +4387,7 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
         {
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            g_server.model.resetCache();
-            g_server.kv_valid = false;
-            // KV wiped, drop prefix IDs or the next generate would setKvSeqLen
-            // onto empty slots and skip re-prefilling (garbled output).
-            g_server.clearCachedPromptIds();
+            g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
         g_server.persistConversations();
@@ -4399,11 +4400,7 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
         {
             g_server.mutex.lockUncancelable(g_server.io);
             defer g_server.mutex.unlock(g_server.io);
-            lockModelWithScheduler();
-            defer unlockModelWithScheduler();
-            g_server.model.resetCache();
-            g_server.kv_valid = false;
-            g_server.clearCachedPromptIds();
+            g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
         g_server.persistConversations();
@@ -10809,4 +10806,66 @@ test "anthropic input_json_delta splits long arguments across events" {
     }
     try std.testing.expectEqual(@as(usize, 3), events);
     try std.testing.expectEqualStrings(&args_buf, rebuilt[0..rebuilt_len]);
+}
+
+test "resetConversationKv wipes the KV only when no scheduler owns it" {
+    // /clear, /reset and deleteConv used to reset whichever KV sequence the
+    // scheduler had selected last, wiping a running request's cache.
+    const ResetCountingModel = struct {
+        resets: u32 = 0,
+        eos_token_id: u32 = 0,
+        vocab_size: u32 = 1,
+        n_layers: u32 = 1,
+        n_embd: u32 = 1,
+        n_head: u32 = 1,
+        n_head_kv: u32 = 1,
+        kv_seq_len: usize = 0,
+        logits_buf: []f32 = &.{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        be: struct {
+            pub fn setThreadContext(_: *@This()) void {}
+        } = .{},
+
+        pub fn forward(_: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
+            return 0;
+        }
+        pub fn prefill(_: *@This(), _: []const u32) @import("../models/model.zig").ForwardError!u32 {
+            return 0;
+        }
+        pub fn resetCache(self: *@This()) void {
+            self.resets += 1;
+        }
+        pub fn cancel(_: *@This()) void {}
+        pub fn getBlockTable(_: *@This()) []const u32 {
+            return &.{};
+        }
+    };
+    var mock: ResetCountingModel = .{};
+    var model = Model.from(ResetCountingModel, &mock);
+    var server = Server{
+        .model = &model,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+
+    server.kv_valid = true;
+    server.resetConversationKv();
+    try std.testing.expectEqual(@as(u32, 1), mock.resets);
+    try std.testing.expect(!server.kv_valid);
+
+    var rm: scheduler.RequestManager = undefined;
+    server.request_manager = &rm;
+    server.kv_valid = true;
+    server.resetConversationKv();
+    try std.testing.expectEqual(@as(u32, 1), mock.resets);
+    try std.testing.expect(!server.kv_valid);
 }
