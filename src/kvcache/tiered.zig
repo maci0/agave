@@ -368,11 +368,13 @@ pub const TieredKvCache = struct {
     ///
     /// Allocation state machine:
     /// 1. Try VRAM free list first (fastest tier)
-    /// 2. If VRAM exhausted AND VRAM usage >90%, demote coldest VRAM block to RAM
-    /// 3. Retry allocation from VRAM (now has 1 free block from demotion)
-    /// 4. Fallback to RAM tier if VRAM still unavailable
-    /// 5. Fallback to SSD tier (promote from SSD to RAM before use)
-    /// 6. Return error if all tiers exhausted
+    /// 2. If VRAM exhausted AND VRAM usage >90%, re-tag the coldest live VRAM
+    ///    block as RAM (counted in `demotions_vram_to_ram`), repeating until
+    ///    usage is under 90%. This frees no VRAM slot: the free list stays
+    ///    empty and the re-tagged block returns to the RAM free list when freed
+    /// 3. Fallback to RAM tier (the VRAM retry in step 1 cannot succeed)
+    /// 4. Fallback to SSD tier (promote from SSD to RAM before use)
+    /// 5. Return error if all tiers exhausted
     ///
     /// Automatically triggers demotion when VRAM usage exceeds 90% threshold.
     ///
@@ -411,7 +413,7 @@ pub const TieredKvCache = struct {
                     evicted,
                     @as(f32, @floatFromInt(vram_used)) / @as(f32, @floatFromInt(vram_total)) * 100.0,
                 });
-                continue; // retry, vram_used decreased, eventually falls below threshold
+                continue; // re-check: vram_used decreased, eventually falls below threshold
             }
             break; // no eviction possible, fall through to RAM/SSD
         }
