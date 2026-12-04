@@ -7899,6 +7899,14 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
 
         var itl = ItlTracker.init();
 
+        var s_stop_buf: [scheduler_stop_buf_size]u8 = undefined;
+        defer @memset(&s_stop_buf, 0);
+        var s_stop_len: usize = 0;
+        if (sampling.hasStop() and token_count > 0) {
+            var first_text_buf: [stream_decode_buf_size]u8 = undefined;
+            if (g_server.tokenizer.decodeOne(first_gen_token, &first_text_buf)) |ft| appendStopWindow(&s_stop_buf, &s_stop_len, ft);
+        }
+
         // Thinking budget state (Anthropic-style: limit reasoning token count).
         const think_budget = sampling.thinking_budget_tokens;
         var think_token_count: u32 = 0;
@@ -8010,15 +8018,13 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
                     break;
                 }
             }
-            // Stop sequence check (decode token, check trailing text)
+            // Stop sequence check against a rolling window of decoded text, so a
+            // stop sequence spanning several tokens still matches.
             if (sampling.hasStop()) {
                 var stop_text_buf: [stream_decode_buf_size]u8 = undefined;
-                const stext_opt = g_server.tokenizer.decodeOne(next, &stop_text_buf);
-                if (stext_opt != null and stext_opt.?.len > 0 and sampling.matchesStop(stext_opt.?)) {
-                    token_count += 1;
-                    break;
-                }
-                if (stext_opt == null) {
+                if (g_server.tokenizer.decodeOne(next, &stop_text_buf)) |stext| {
+                    appendStopWindow(&s_stop_buf, &s_stop_len, stext);
+                } else {
                     // Fallback for oversized tokens: allocating batch decode.
                     const stok = [1]u32{next};
                     const stext = g_server.tokenizer.decode(&stok) catch |err| blk: {
@@ -8026,10 +8032,11 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
                         break :blk null;
                     };
                     defer if (stext) |st| g_server.allocator.free(st);
-                    if (stext != null and stext.?.len > 0 and sampling.matchesStop(stext.?)) {
-                        token_count += 1;
-                        break;
-                    }
+                    if (stext) |st| appendStopWindow(&s_stop_buf, &s_stop_len, st);
+                }
+                if (sampling.matchesStop(s_stop_buf[0..s_stop_len])) {
+                    token_count += 1;
+                    break;
                 }
             }
             if (!streamChunkLogprobs(stream, &chunk_buf, tok, next, req_id, created, is_chat, lp, &chunk_hb)) {
