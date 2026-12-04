@@ -106,9 +106,14 @@ pub const NgramState = struct {
 /// Inspired by llama.cpp ngram-mod (PR #19164): a shared pool means concurrent
 /// requests on similar content benefit from each other's history for free.
 ///
-/// Thread-safety: guarded by a `std.atomic.Mutex` spinlock; critical sections are
-/// short (ring-buffer push or a linear scan of the history), so contention is
-/// negligible.
+/// Thread-safety: guarded by a `std.atomic.Mutex` spinlock around a
+/// ring-buffer push or a snapshot memcpy.
+///
+/// Not on a token hot path today: `--serve --spec-mode ngram` creates
+/// `global_pool` but server slots never speculate, so they only `clear` it,
+/// and the CLI speculative loop runs with `global_pool == null`. Before a
+/// server slot pushes per token, batch the pushes per round or replace the
+/// lock (AGENTS.md: no locks on the token path).
 pub const SharedNgramPool = struct {
     /// Maximum number of tokens in the shared pool ring buffer (~32 KB).
     /// Larger than the per-request history (2048 tokens, ~8 KB) so cross-request
@@ -135,7 +140,7 @@ pub const SharedNgramPool = struct {
         self.len = 0;
     }
 
-    /// Record a generated token into the shared pool (called by every server slot).
+    /// Record a generated token into the shared pool.
     pub fn push(self: *SharedNgramPool, token: u32) void {
         self.lock();
         defer self.unlock();
