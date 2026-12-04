@@ -392,8 +392,10 @@ pub const Transport = struct {
     }
 
     fn shmSend(self: *Transport, data: [*]const u8, byte_len: usize) TransportError!void {
+        // A runtime check, not an assert: ReleaseFast drops asserts, and the
+        // copy below would then run past the mapped region.
+        if (byte_len > shm_buf_size) return error.BufferTooLarge;
         const send = self.shm_send orelse return error.ShmNotConnected;
-        std.debug.assert(byte_len <= shm_buf_size);
         const hdr: *ShmHeader = @ptrCast(@alignCast(send));
         // Wait until the receiver consumed the previous message (bounded so a
         // peer crash cannot hang this rank).
@@ -405,8 +407,8 @@ pub const Transport = struct {
     }
 
     fn shmRecv(self: *Transport, data: [*]u8, byte_len: usize) TransportError!void {
+        if (byte_len > shm_buf_size) return error.BufferTooLarge;
         const recv = self.shm_recv orelse return error.ShmNotConnected;
-        std.debug.assert(byte_len <= shm_buf_size);
         const hdr: *ShmHeader = @ptrCast(@alignCast(recv));
         // Wait until the sender has data ready (bounded so a peer crash cannot
         // hang this rank).
@@ -532,7 +534,7 @@ pub const Transport = struct {
             self.ensureNcclComm();
             if (self.nccl_comm == null) {
                 // ensureNcclComm sets kind=.tcp on failure, fall through to TCP path
-                if (self.tcp_connected > 0) try self.tcpAllReduce(buf, n);
+                if (self.tcp_connected > 0) return self.tcpAllReduce(buf, n);
                 // No peer: returning here would leave buf un-reduced and report
                 // success, so the split silently disagrees with the other rank.
                 return error.NotConnected;
@@ -1014,4 +1016,41 @@ test "fuzz: all transport functions" {
             t.recvBufs(&rptrs, &rlens) catch {};
         }
     }.f, .{});
+}
+
+test "Transport.allReduceAdd reports success after the TCP fallback reduces" {
+    // An .nccl transport with no NCCL library never gets a communicator, so
+    // allReduceAdd falls back to TCP and must return the reduced sum.
+    const allocator = std.testing.allocator;
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    defer _ = c.close(fds[1]);
+    var t = try Transport.init(allocator, .nccl, 0, 2);
+    defer t.deinit();
+    t.tcp_fds[0] = fds[0];
+    t.tcp_connected = 1;
+
+    // Queue the peer's contribution so rank 0's send-then-recv completes on one thread.
+    const peer = [_]f32{ 10, 20, 30, 40 };
+    const peer_bytes = std.mem.asBytes(&peer);
+    try std.testing.expectEqual(@as(isize, peer_bytes.len), c.write(fds[1], peer_bytes, peer_bytes.len));
+
+    var buf = [_]f32{ 1, 2, 3, 4 };
+    try t.allReduceAdd(&buf, buf.len);
+    try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, &buf);
+
+    var sent: [4]f32 = undefined;
+    const sent_bytes = std.mem.asBytes(&sent);
+    try std.testing.expectEqual(@as(isize, sent_bytes.len), c.read(fds[1], sent_bytes, sent_bytes.len));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &sent);
+}
+
+test "Transport shm send and recv reject payloads larger than the region" {
+    const allocator = std.testing.allocator;
+    var t = try Transport.init(allocator, .shm, 0, 2);
+    defer t.deinit();
+    var dummy = [_]f32{0};
+    const too_many = shm_buf_size / @sizeOf(f32) + 1;
+    try std.testing.expectError(error.BufferTooLarge, t.sendBuf(&dummy, too_many));
+    try std.testing.expectError(error.BufferTooLarge, t.recvBuf(&dummy, too_many));
 }
