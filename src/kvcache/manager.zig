@@ -176,10 +176,10 @@ pub const PagedKvCache = struct {
 //
 // Radix tree (prefix trie) for KV cache sharing across requests.
 // Enables automatic longest-common-prefix detection, efficient prefix
-// lookup, and LRU tracking (SGLang-style). Built on top of PagedKvCache blocks.
+// lookup, and LRU tracking (SGLang-style). Nodes record the block ids of the
+// sequence that inserted them; the tree never allocates or frees blocks.
 //
-// Each node represents a prefix of token IDs. Matching prefixes share
-// the same physical cache blocks via reference counting.
+// Each node represents a prefix of token IDs.
 
 /// Maximum children per radix tree node. Token IDs are hashed into buckets.
 const radix_fanout = 256;
@@ -278,9 +278,6 @@ pub const RadixTree = struct {
     /// xxHash fast-path cache: maps hash(tokens) → (matched_len, node pointer).
     /// Avoids full tree walk for repeated prefix queries (e.g., same system prompt).
     hash_cache: std.AutoHashMap(u64, HashCacheEntry),
-    /// Block pool evicted nodes return their blocks to. Null when the tree is
-    /// only a prefix index and owns no physical blocks.
-    blocks: ?*PagedKvCache = null,
 
     const HashCacheEntry = struct { matched: usize, node: *RadixNode, query_len: usize, verify_hash: u64 };
     const hash_cache_max_entries: usize = 64;
@@ -601,17 +598,14 @@ pub const RadixTree = struct {
         return best;
     }
 
-    /// Drop the least recently used leaf, returning its blocks to `blocks`
-    /// when one is attached. Returns false when nothing could be evicted.
+    /// Drop the least recently used leaf. Returns false when nothing could be
+    /// evicted.
     ///
-    /// The tree is bounded at `radix_max_nodes`, and before this existed it
-    /// simply stopped caching once full: a long-lived server warmed up, hit
-    /// the cap, and every later prefix missed no matter how hot it was.
+    /// The tree is a prefix index and owns no blocks: the scheduler inserts
+    /// the block ids of a live model cache, which the model frees itself, so
+    /// eviction drops the node and never frees its `block_ids`.
     pub fn evictLru(self: *RadixTree) bool {
         const slot = self.lruLeaf() orelse return false;
-        if (self.blocks) |pool| {
-            for (slot.node.block_ids) |id| pool.freeBlock(id);
-        }
         slot.parent.children[slot.bucket] = null;
         self.destroyNode(slot.node);
         self.invalidateHashCache();
@@ -814,23 +808,25 @@ test "RadixTree eviction finds the coldest leaf past 64 pending interior nodes" 
     try std.testing.expectEqual(@as(usize, 2), tree.matchPrefix(&.{ coldest, 1, 2 }).matched);
 }
 
-test "RadixTree eviction returns blocks to the pool" {
+test "RadixTree eviction leaves the blocks with their owner" {
     const allocator = std.testing.allocator;
     var paged = try PagedKvCache.init(allocator, 2, 64, 8, 16);
     defer paged.deinit();
     var tree = try RadixTree.init(allocator);
     defer tree.deinit();
-    tree.blocks = &paged;
 
     const b0 = paged.allocBlock() orelse return error.TestUnexpectedResult;
     const b1 = paged.allocBlock() orelse return error.TestUnexpectedResult;
     const before = paged.freeCount();
     try tree.insert(&.{ 7, 8 }, &.{ b0, b1 });
 
-    // Evicting the node has to hand its blocks back, or the pool leaks a
-    // block per evicted prefix until it cannot serve a request.
+    // The blocks still belong to the sequence that inserted them; freeing
+    // them here would hand a live sequence's KV to the next allocation.
     try std.testing.expect(tree.evictLru());
-    try std.testing.expectEqual(before + 2, paged.freeCount());
+    try std.testing.expectEqual(before, paged.freeCount());
+    try std.testing.expectEqual(@as(u16, 1), paged.blocks[b0].ref_count);
+    paged.freeBlock(b0);
+    paged.freeBlock(b1);
 }
 
 test "RadixTree eviction never frees a node with children" {
