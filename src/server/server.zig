@@ -7573,13 +7573,6 @@ pub const ServerConfig = struct {
     image_start_token_id: u32,
     image_end_token_id: u32,
     io: Io,
-    /// Speculative decoding settings from the CLI. The server has no
-    /// speculative decoding (every request runs on the scheduler, or on a
-    /// constrained direct path); `run` reads `draft_model` only to warn that
-    /// it is unused, and ignores `spec_tokens` and `tree_budget`.
-    draft_model: ?*Model = null,
-    spec_tokens: u32 = 5,
-    tree_budget: u32 = 64,
     /// Seconds of inactivity before entering sleep mode (0 = disabled).
     /// Flag-only: sets `/health` `sleeping` (and the metrics gauge). Weights, KV,
     /// and prefix/ngram state stay resident; wake is automatic on the next request.
@@ -7695,11 +7688,6 @@ pub fn run(config: ServerConfig) !void {
     };
     defer if (server.html_gzip.len != 0) allocator.free(server.html_gzip);
     defer server.idem.deinit();
-
-    // The server has no speculative decoding (see ServerConfig.draft_model).
-    if (config.draft_model != null) {
-        std.log.warn("speculative decoding is not used by --serve: every request runs on the continuous-batching scheduler, which has none. The draft model stays loaded but idle.", .{});
-    }
 
     // Initialize continuous batching scheduler and background thread.
     // The scheduler owns the model forward loop; HTTP handlers enqueue
@@ -9172,9 +9160,6 @@ test "fuzz: all server functions" {
                 _ = @offsetOf(ServerConfig, "host");
                 _ = @offsetOf(ServerConfig, "ctx_size");
                 _ = @offsetOf(ServerConfig, "vision_encoder");
-                _ = @offsetOf(ServerConfig, "draft_model");
-                _ = @offsetOf(ServerConfig, "spec_tokens");
-                _ = @offsetOf(ServerConfig, "tree_budget");
                 _ = @offsetOf(ServerConfig, "rate_limit_rpm");
                 _ = @offsetOf(ServerConfig, "rate_limit_tpm");
             }

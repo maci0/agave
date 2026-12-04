@@ -1511,7 +1511,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         break :blk null;
     };
 
-    const parsed_cli: CliArgs = .{
+    var parsed_cli: CliArgs = .{
         .model_path = res.positional(0).?,
         .prompt = res.positional(1),
         .serve = res.flag("serve"),
@@ -1749,6 +1749,16 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             eprint("  {s}\n", .{spec_caps.howToProvide(p)});
             usageExit();
         }
+    }
+    // --serve has no speculative decoding (every request runs on the
+    // continuous-batching scheduler), so load no draft or scorer model.
+    if (parsed_cli.serve and (parsed_cli.spec_mode != .none or
+        parsed_cli.draft_model_path != null or parsed_cli.pflash_scorer_path != null))
+    {
+        eprint("Warning: --draft-model, --spec-mode and --pflash-scorer have no effect with --serve\n", .{});
+        parsed_cli.spec_mode = .none;
+        parsed_cli.draft_model_path = null;
+        parsed_cli.pflash_scorer_path = null;
     }
     return parsed_cli;
 }
@@ -4064,22 +4074,6 @@ fn initAndRun(
             eprint("Warning: DiffusionGemma in server mode uses autoregressive generation only\n", .{});
             eprint("         (block diffusion via --serve not yet implemented)\n", .{});
         }
-        // DFlash2 requires per-request capture/ingest plumbing the server
-        // scheduler does not provide yet; serve autoregressively instead.
-        if (cli.spec_mode == .dflash2) {
-            eprint("Warning: DFlash2 speculative decoding is CLI-only right now; server starts without speculation\n", .{});
-        }
-        // The server scheduler has no DDTree verify path, so it falls back to
-        // linear draft + verify. --tree-budget only feeds the CLI DDTree path.
-        if (cli.spec_mode == .ddtree) {
-            eprint("Warning: DDTree speculation is CLI-only right now; server uses linear draft + verify instead\n", .{});
-            eprint("         (--tree-budget has no effect in --serve mode)\n", .{});
-        }
-        // Initialize shared n-gram pool for cross-request history sharing.
-        // Server slots use this as a fallback when their own history has no match.
-        if (cli.spec_mode == .ngram) {
-            ngram_mod.global_pool = ngram_mod.SharedNgramPool{};
-        }
         var tok_if = tok.tokenizer();
         const ve_ptr: ?*VisionEncoder = if (vision_enc != null) &vision_enc.? else null;
         const srv_pad_id: u32 = if (img_tokens) |it| it.pad else 0;
@@ -4105,9 +4099,6 @@ fn initAndRun(
             .image_start_token_id = srv_start_id,
             .image_end_token_id = srv_end_id,
             .io = g_io,
-            .draft_model = if (cli.spec_mode == .dflash2) null else draft_ptr,
-            .spec_tokens = cli.spec_tokens,
-            .tree_budget = cli.tree_budget,
             .sleep_after_s = cli.sleep_after_s,
             .max_batch_size = cli.max_batch_size,
             .rate_limit_rpm = cli.rate_limit_rpm,
