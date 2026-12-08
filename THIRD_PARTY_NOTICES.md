@@ -94,8 +94,9 @@ Dependency sets that live in the tree but in no lockfile, so neither
 | `beautiful-mermaid==1.1.3` | MIT | `docs/render-diagrams.mjs` | `bun add -g` on the script's own header line, which is where the command a re-run has to type is written down. |
 | `@resvg/resvg-js==2.6.2` | MPL-2.0 | `docs/render-diagrams.mjs` | The same line: the layout engine emits SVG, and the committed PNG copies need a rasterizer. |
 | `torch==2.8.0+rocm6.4` | BSD-3-Clause | `research/kernels/tilelang/README.md` | Setup block: `uv pip install "torch==2.8.0+rocm6.4"` from the ROCm 6.4 index. The ROCm wheel cannot carry a `uv.lock` entry (the PyPI wheel would break ROCm hosts), so the README line is the pin `scripts/check-third-party-notices.py` reads. Research-only: nothing here ships. |
+| `mlx-lm==0.31.1` | MIT | `docs/DS4_BENCHMARK.md` | Setup block: `uv tool install mlx-lm==0.31.1` installs the MLX comparison engine into uv's tool environment, outside every lockfile, so the line itself is the pin `scripts/check-third-party-notices.py` reads. Documentation-only: nothing here ships. |
 
-`scripts/check-third-party-notices.py` reads all three header forms, so a pin that
+`scripts/check-third-party-notices.py` reads all four header forms, so a pin that
 drifts from the header carrying it, or a header that gains a package, fails the
 gate rather than only this file.
 

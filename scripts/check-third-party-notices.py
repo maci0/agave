@@ -24,6 +24,9 @@ package.json, bun.lock or any uv.lock, so nothing else can see them:
   from a hardware-specific index, so listing torch in that directory's
   pyproject.toml would pull the PyPI wheel and break ROCm hosts; the pin
   therefore lives only in the README setup command, outside every lockfile.
+- docs/DS4_BENCHMARK.md installs the MLX comparison engine with
+  `uv tool install mlx-lm==0.31.1`, into uv's tool environment. No lockfile
+  records that resolve either, so the pin lives only in the setup command.
 
 Neither ships in a release artifact, so the closure above cannot name them and
 the versioned `name@version` table is the wrong shape for them. They are
@@ -217,6 +220,14 @@ def global_bun_requirements(root: Path) -> set[str]:
 # (`uv pip install .`), which carries no specifier and yields nothing.
 MANUAL_PIP_INSTALL = re.compile(r'uv pip install "([^"\s]+)"')
 
+# The same class of hand install, into uv's isolated tool environment:
+#   uv tool install mlx-lm==0.31.1
+# (docs/DS4_BENCHMARK.md). Nothing resolves it against a lockfile either, so
+# it joins the same inventory. The specifier is read unquoted-or-quoted as
+# one token, pinned or floating, so a range is reported here and rejected by
+# scripts/check-pins.sh rather than passing unseen.
+UV_TOOL_INSTALL = re.compile(r"""uv tool install[ \t]+"?(?P<spec>[^\s"'`]+)""")
+
 
 def manual_requirements(root: Path) -> set[str]:
     """Every quoted pin a README setup block installs by hand."""
@@ -227,6 +238,7 @@ def manual_requirements(root: Path) -> set[str]:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             found.update(MANUAL_PIP_INSTALL.findall(text))
+            found.update(UV_TOOL_INSTALL.findall(text))
     return found
 
 
@@ -258,8 +270,8 @@ def main() -> int:
             + "\nremove them, or move them to the not-shipped section if they are build-only"
         )
 
-    # PEP 723 headers, `bun add -g` header lines and README `uv pip install`
-    # pins are all manifests a package.json cannot hold, so they share one
+    # PEP 723 headers, `bun add -g` header lines, README `uv pip install`
+    # pins and `uv tool install` lines are all manifests a package.json cannot hold, so they share one
     # inventory and one notices section: a package installed by none of the
     # headed forms is silently unaccounted for.
     inline = pep723_requirements(root) | global_bun_requirements(root) | manual_requirements(root)

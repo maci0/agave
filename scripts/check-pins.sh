@@ -868,11 +868,32 @@ while IFS= read -r bun_file; do
     done <<< "$bun_specs"
 done < <(grep -rl 'bun add -g ' scripts tools docs web src --include='*.mjs' --include='*.js' --include='*.ts' --include='*.tsx' 2>/dev/null | LC_ALL=C sort)
 
-if ((exact_pin_fail || pep723_fail || bun_global_fail)); then
+# A `uv tool install name==x.y.z` line in a doc setup block is the same
+# class of manifest: docs/DS4_BENCHMARK.md installs the MLX comparison
+# engine into uv's tool environment, outside every lockfile, so a range
+# there would follow PyPI on the day a reader re-runs it. Require the one
+# exact `name==version` form the notices script reads, in the markdown
+# trees that script scans. The ruff fallback lines in scripts/lint-python.sh
+# and scripts/doctor.sh carry the ruff.toml pin by construction
+# (`ruff==${PIN}`), so they are not scanned here: the pin has one owner.
+uv_tool_fail=0
+while IFS= read -r uv_file; do
+    uv_specs="$(grep -h 'uv tool install' "$uv_file" | sed 's/.*uv tool install[[:space:]][[:space:]]*//; s/[[:space:]]*$//; s/^"//; s/"$//' || true)"
+    [[ -n "$uv_specs" ]] || continue
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        if [[ ! "$spec" =~ ^[A-Za-z0-9._-]+==[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "check-pins: $uv_file (uv tool install): '$spec' does not pin one exact version" >&2
+            uv_tool_fail=1
+        fi
+    done <<< "$uv_specs"
+done < <(grep -rl 'uv tool install' research docs tools tests scripts --include='*.md' 2>/dev/null | LC_ALL=C sort)
+
+if ((exact_pin_fail || pep723_fail || bun_global_fail || uv_tool_fail)); then
     echo "check-pins: every third-party requirement must pin one exact version" >&2
     exit 1
 fi
-echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements, PEP 723 headers and bun add -g lines are exact"
+echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements, PEP 723 headers, bun add -g lines and uv tool install lines are exact"
 
 # Lifecycle scripts are install-time code execution. Bun runs none for a
 # dependency that is not named in package.json trustedDependencies, so the

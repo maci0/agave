@@ -59,6 +59,7 @@ FIXTURE_FILES = (
     "scripts/check-shader-artifacts.sh",
     "scripts/check-docker-image.sh",
     "docs/KERNELS.md",
+    "docs/DS4_BENCHMARK.md",
     "docs/render-diagrams.mjs",
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",
@@ -398,7 +399,17 @@ class CheckPinsBunGlobalPinTest(unittest.TestCase):
     def test_exact_bun_global_pins_pass(self) -> None:
         result = self.fixture.run()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("bun add -g lines are exact", result.stdout)
+        self.assertIn("bun add -g lines and uv tool install lines are exact", result.stdout)
+
+    def test_floating_uv_tool_spec_fails(self) -> None:
+        """A floating uv tool install resolves outside every lockfile."""
+        doc = self.root / "docs" / "DS4_BENCHMARK.md"
+        text = doc.read_text(encoding="utf-8")
+        doc.write_text(text.replace("mlx-lm==0.31.1", "mlx-lm>=0.31"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not pin one exact version", result.stderr)
+        self.assertIn("mlx-lm>=0.31", result.stderr)
 
     def test_floating_bun_global_spec_fails(self) -> None:
         render = self.root / "docs" / "render-diagrams.mjs"

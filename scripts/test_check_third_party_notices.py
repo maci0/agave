@@ -74,6 +74,14 @@ VIRTUAL_ENV=$PWD/.venv uv pip install "torch==2.8.0+rocm6.4" --index-url https:/
 
 README_WITHOUT_MANUAL_PIN = "## Setup\n\n```bash\nuv pip install .\n```\n"
 
+# The MLX setup block: a tool-environment install, pinned by the line itself.
+README_WITH_TOOL_PIN = """### MLX (when deepseek_v4 module is added)
+```bash
+uv tool install mlx-lm==0.31.1
+mlx_lm generate --model mlx-community/DeepSeek-V4-Flash-4bit -p "prompt"
+```
+"""
+
 
 class Pep723RequirementsTest(unittest.TestCase):
     """pep723_requirements() finds the header and ignores everything else."""
@@ -193,6 +201,17 @@ class ManualRequirementsTest(unittest.TestCase):
         found = self._requirements({"research/kernels/tilelang/README.md": ranged})
         self.assertEqual(found, {"torch>=2.8.0"})
 
+    def test_reads_the_uv_tool_pin_off_the_line(self) -> None:
+        found = self._requirements({"docs/DS4_BENCHMARK.md": README_WITH_TOOL_PIN})
+        self.assertEqual(found, {"mlx-lm==0.31.1"})
+
+    def test_a_floating_uv_tool_spec_is_reported_rather_than_accepted(self) -> None:
+        # A bare `uv tool install mlx-lm` follows PyPI; reporting it here is
+        # what lets check-pins.sh reject it, so it must not parse to empty.
+        ranged = README_WITH_TOOL_PIN.replace("mlx-lm==0.31.1", "mlx-lm>=0.31")
+        found = self._requirements({"docs/DS4_BENCHMARK.md": ranged})
+        self.assertEqual(found, {"mlx-lm>=0.31"})
+
 
 class ListedPep508Test(unittest.TestCase):
     """listed_pep508() reads notices entries without mixing in bundle entries."""
@@ -243,16 +262,20 @@ class RealTreeTest(unittest.TestCase):
     def test_the_inline_inventory_is_the_set_expected(self) -> None:
         # Pins the inventory to what the tree is expected to hold, so a new
         # inline dependency is a manifest diff here and not a silent arrival.
-        # All three header forms are in here: the Python headers carry
+        # All four header forms are in here: the Python headers carry
         # fonttools and numpy, the diagram renderer installs its two packages
-        # with `bun add -g`, and the tilelang README pins its ROCm torch.
+        # with `bun add -g`, the tilelang README pins its ROCm torch, and the
+        # DS4 benchmark doc installs mlx-lm with `uv tool install`.
         root = notices.find_root()
         self.assertEqual(notices.pep723_requirements(root), {"fonttools==4.66.0", "numpy==2.4.6"})
         self.assertEqual(
             notices.global_bun_requirements(root),
             {"beautiful-mermaid==1.1.3", "@resvg/resvg-js==2.6.2"},
         )
-        self.assertEqual(notices.manual_requirements(root), {"torch==2.8.0+rocm6.4"})
+        self.assertEqual(
+            notices.manual_requirements(root),
+            {"torch==2.8.0+rocm6.4", "mlx-lm==0.31.1"},
+        )
 
 
 if __name__ == "__main__":
