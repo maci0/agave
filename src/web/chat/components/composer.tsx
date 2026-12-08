@@ -54,7 +54,7 @@ const ImagePreview = ({ src, onRemove }: { src: string; onRemove: () => void }) 
         variant="destructiveSolid"
         className="absolute -end-2 -top-2"
       >
-        <CloseIcon className="size-4" aria-hidden="true" />
+        <CloseIcon className="size-5" aria-hidden="true" />
       </Button>
     </div>
   </div>

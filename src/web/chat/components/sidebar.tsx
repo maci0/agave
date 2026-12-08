@@ -76,7 +76,7 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
         title="Delete conversation"
         className="inline-flex size-11 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
       >
-        <DeleteIcon className="size-4" aria-hidden="true" />
+        <DeleteIcon className="size-5" aria-hidden="true" />
       </button>
     </li>
   );
