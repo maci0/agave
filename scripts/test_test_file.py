@@ -174,7 +174,7 @@ class TestRejections(unittest.TestCase):
         self.assert_rejected(needle="usage: scripts/test-file.sh")
 
     def test_path_outside_src_names_the_alternative(self) -> None:
-        self.assert_rejected("tests/models/test_gemma3.zig", needle="are their own root already")
+        self.assert_rejected("tests/models/test_gemma4.zig", needle="are their own root already")
 
     def test_path_outside_src_rejects_traversal(self) -> None:
         self.assert_rejected("../src/ops/widget.zig", needle="not a file directly under src/")

@@ -423,7 +423,8 @@ Contributor test loop (after `zig build` once, so `build_options` exists):
 zig build test                              # full unit suite
 zig build test -Dtest-filter=<substring>    # tests whose name contains it
 zig build test-file -- src/<file>.zig       # every test in one file, the edit-test loop
-python3 tests/harness.py --help             # e2e harness (needs `uv sync --frozen --directory tests` for rich)
+uv sync --frozen --directory tests          # once, installs rich for the e2e harness
+tests/.venv/bin/python tests/harness.py --dry-run  # e2e harness (`--help` works without rich, any real run needs it)
 ```
 
 ## CLI Options

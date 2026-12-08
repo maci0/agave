@@ -521,8 +521,14 @@ def check_docker_packaging() -> list[str]:
         'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md")',
         'b.installFile("man/agave.1", "share/man/man1/agave.1")',
         'b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service")',
-        'b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service")',
-        'b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer")',
+        (
+            'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
+            '"share/systemd/system/agave-conv-store-backup.service")'
+        ),
+        (
+            'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
+            '"share/systemd/system/agave-conv-store-backup.timer")'
+        ),
     ):
         if want not in build:
             errors.append(f"build.zig: prefix install must ship {want}")

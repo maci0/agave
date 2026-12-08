@@ -138,6 +138,17 @@ for tool in docker glslangValidator jq gh; do
     fi
 done
 
+# uv: not needed for `zig build ci` when the pinned ruff is already on PATH, but
+# it is the documented fallback that fetches that ruff (uvx, above) and the way
+# to install the e2e harness deps (uv sync --frozen --directory tests). Listed
+# without counting against the verdict, so a machine that is ready for the gate
+# still learns the harness will fail until uv lands.
+if command -v uv >/dev/null 2>&1; then
+    optional uv "$(uv --version 2>/dev/null | head -n1) (e2e harness deps via uv sync; pinned ruff fallback via uvx)"
+else
+    optional uv "absent (e2e harness needs it: uv sync --frozen --directory tests; https://docs.astral.sh/uv/)"
+fi
+
 if ((missing == 0)); then
     echo "RESULT: ready for \`zig build ci\`"
 else

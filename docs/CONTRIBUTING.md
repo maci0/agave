@@ -533,7 +533,7 @@ zig build test -Dsanitize-c=full --summary all \
 
 # Golden tests (need ./zig-out/bin/agave and weights under ./models; skipped if missing)
 zig build
-zig test -OReleaseSafe tests/models/test_gemma3.zig --test-filter CPU
+zig test -OReleaseSafe tests/models/test_gemma4.zig --test-filter CPU
 # One backend over every model: zig test takes a single root file, so loop.
 for f in tests/models/test_*.zig; do zig test -OReleaseSafe "$f" --test-filter CPU; done
 ```

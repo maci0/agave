@@ -178,8 +178,10 @@ class PackagingInstallTest(unittest.TestCase):
                 'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
                 'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
                 'b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");\n'
-                'b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service");\n'
-                'b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer");\n'
+                'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
+                '"share/systemd/system/agave-conv-store-backup.service");\n'
+                'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
+                '"share/systemd/system/agave-conv-store-backup.timer");\n'
             ),
             "LICENSE": "or (at your option) any later version.\n",
         }
