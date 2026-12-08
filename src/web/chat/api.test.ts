@@ -113,6 +113,23 @@ test('create mints a new key for each new conversation', async () => {
   expect(new Set(keys).size).toBe(2);
 });
 
+test('a retry reuses the caller key instead of minting a new one', async () => {
+  /* The first attempt may have landed server-side before its response was
+     lost. Reusing its key is what makes the ledger replay that outcome
+     instead of creating a second conversation, deleting a second time, or
+     re-clearing state advanced since the first clear. */
+  const seen = recordPosts();
+  await createConversation('retry-create');
+  await createConversation('retry-create');
+  await deleteConversation('7', 'retry-delete');
+  await deleteConversation('7', 'retry-delete');
+  await clearServerConversation('retry-clear');
+  await clearServerConversation('retry-clear');
+  expect(seen.map((entry) => entry.key)).toEqual([
+    'retry-create', 'retry-create', 'retry-delete', 'retry-delete', 'retry-clear', 'retry-clear',
+  ]);
+});
+
 test('a character split across two reads is assembled, not dropped', async () => {
   const frame = encoder.encode('data: {"t":"hi \u{1F600}!"}\n');
   const at = frame.indexOf(0xF0);

@@ -97,17 +97,27 @@ export const loadModels = async (): Promise<ModelRecord | null> => {
 
 export const loadConversations = (): Promise<Array<ConvRecord>> => getJson<Array<ConvRecord>>('/v1/conversations');
 
-export const createConversation = async (): Promise<void> => {
-  await postConversation('new', undefined, newRequestId());
+/** `requestId` is the idempotency key for one logical action: a retry after
+ *  a lost response reuses it so the ledger replays the first outcome instead
+ *  of creating a second conversation. Minted here only when the caller has
+ *  none to reuse. */
+export const createConversation = async (requestId?: string): Promise<void> => {
+  await postConversation('new', undefined, requestId ?? newRequestId());
 };
 
 export const selectConversation = (id: string): Promise<ConvMessages> => postConversation('select', id);
 
-export const deleteConversation = (id: string): Promise<ConvMessages> => postConversation('delete', id, newRequestId());
+/** `requestId` as for `createConversation`: a retry reuses the first key so
+ *  a delete whose response was lost replays its recorded outcome instead of
+ *  running against a row that is already gone. */
+export const deleteConversation = (id: string, requestId?: string): Promise<ConvMessages> =>
+  postConversation('delete', id, requestId ?? newRequestId());
 
-/** Clear the server-side conversation and KV cache. */
-export const clearServerConversation = async (): Promise<void> => {
-  const response = await fetch('/v1/chat', { method: 'POST', headers: { ...FORM_HEADERS, 'X-Request-Id': newRequestId() }, body: 'message=%2Fclear' });
+/** Clear the server-side conversation and KV cache. `requestId` as for
+ *  `createConversation`: a retry reuses the first key so a lost response
+ *  does not re-clear state advanced since the first clear ran. */
+export const clearServerConversation = async (requestId?: string): Promise<void> => {
+  const response = await fetch('/v1/chat', { method: 'POST', headers: { ...FORM_HEADERS, 'X-Request-Id': requestId ?? newRequestId() }, body: 'message=%2Fclear' });
   // A rejected clear is what the caller reports, so the status has to reach it.
   if (!response.ok) {throw new Error(httpErrorMessage(response.status));}
 };

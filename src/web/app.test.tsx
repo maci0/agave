@@ -915,3 +915,61 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   root.unmount();
   host.remove();
 });
+
+/** State for the create-retry stub below: the keys the create route saw,
+ *  how many of them to fail first, and how many Retry actions fired. */
+// SAFETY: the empty array needs its element type stated; the other fields infer from their literals.
+const createRetryState = { keys: [] as Array<string | null>, failuresLeft: 1, retriesSeen: 0 };
+
+/* The stub answers only the conversation routes the hook calls. It fails
+   the first create, then answers it, so the retry's key can be compared
+   against the first attempt's. */
+// SAFETY: the stub answers only the conversation routes this hook calls.
+const createRetryFetch = function (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url === '/v1/conversations' && init.method === 'POST') {
+    createRetryState.keys.push(new Headers(init.headers ?? {}).get('X-Request-Id'));
+    if (createRetryState.failuresLeft > 0) {
+      createRetryState.failuresLeft -= 1;
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    return Promise.resolve(Response.json({ ok: true, id: 9 }));
+  }
+  return conversationsFetch(input);
+} as typeof fetch;
+
+/** Fires the Retry action a failed action's toast carries, when it has one. */
+const createRetryPushToast = (_text: string, _level?: string, retry?: () => void): void => {
+  if (retry !== undefined) { createRetryState.retriesSeen += 1; retry(); }
+};
+
+test('a failed create retries under its first idempotency key', async () => {
+  const { createRoot } = await import('react-dom/client');
+  const { useBubbleLog, useConversations } = await import('./chat/hooks');
+  const host = mountHost();
+  const root = createRoot(host);
+  createRetryState.keys = [];
+  createRetryState.failuresLeft = 1;
+  createRetryState.retriesSeen = 0;
+  globalThis.fetch = createRetryFetch;
+  // SAFETY: The ref object is written only by the Probe below, which assigns the hook's startNew to it on every render, so it holds that function after the first mount.
+  const apiRef = { current: null as { startNew: () => void } | null };
+  const Probe = function Probe(): null {
+    const conv = useConversations({
+      log: useBubbleLog(),
+      announce: VOID,
+      pushToast: createRetryPushToast,
+    });
+    apiRef.current = { startNew: conv.startNew };
+    return null;
+  };
+  root.render(<Probe />);
+  await tick(4);
+  apiRef.current?.startNew();
+  expect(await waitFor(() => createRetryState.keys.length === 2)).toBe(true);
+  expect(createRetryState.retriesSeen).toBe(1);
+  expect(createRetryState.keys[0]).not.toBeNull();
+  expect(createRetryState.keys[1]).toBe(createRetryState.keys[0]);
+  root.unmount();
+  host.remove();
+});

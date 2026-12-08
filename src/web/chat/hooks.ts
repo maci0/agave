@@ -376,78 +376,100 @@ const conversationLabel = (conversations: Array<ConvRecord>, id: string): string
 };
 
 /** Selecting, creating, clearing and deleting a conversation. */
-const useConversationActions = ({ log, announce, pushToast, load, setLoading, conversationsRef }: ConversationsInput & { conversationsRef: { current: Array<ConvRecord> } }) => {
+type ConversationActionsInput = ConversationsInput & { conversationsRef: { current: Array<ConvRecord> } };
+
+const useOpenConversation = ({ announce, load, log, pushToast, setLoading }: ConversationActionsInput) => {
   const seq = useRef(0);
-  const open = useCallback((id: string) => {
+  return useCallback((id: string) => {
     seq.current += 1;
     const mine = seq.current;
     setLoading(true);
     announce('Loading conversation…');
-    void selectConversation(id).then(
-      (data) => {
-        if (mine !== seq.current) {return;}
-        setLoading(false);
-        log.replaceAll((data.messages ?? []).map((message) => (
-          { role: message.role === 'user' ? 'user' : 'assistant', text: message.content, phase: 'done' }
-        )));
-        void load();
-      },
-      () => {
-        if (mine !== seq.current) {return;}
-        setLoading(false);
-        pushToast('Failed to load conversation. Check that the server is running.', 'error', () => { open(id); });
-      },
-    );
+    const attempt = (conversationId: string): void => {
+      void selectConversation(conversationId).then(
+        (data) => {
+          if (mine !== seq.current) {return;}
+          setLoading(false);
+          log.replaceAll((data.messages ?? []).map((message) => (
+            { role: message.role === 'user' ? 'user' : 'assistant', text: message.content, phase: 'done' }
+          )));
+          void load();
+        },
+        () => {
+          if (mine !== seq.current) {return;}
+          setLoading(false);
+          pushToast('Failed to load conversation. Check that the server is running.', 'error', () => { attempt(conversationId); });
+        },
+      );
+    };
+    attempt(id);
   }, [announce, load, log, pushToast, setLoading]);
+};
 
-  const startNew = useCallback(() => {
+const useCreateConversation = ({ announce, conversationsRef, load, log, pushToast }: ConversationActionsInput) =>
+  useCallback((retryKey?: string) => {
     /* Creating another conversation while the active one is already empty
        only piles up blank rows the user has to delete one by one. Say so
        instead of minting a duplicate; an empty log with no active record
-       (before the first load lands) still creates one. */
+       (before the first load lands) still creates one. A retry skips this
+       guard: it replays the failed attempt, whose guard already passed. */
     const active = conversationsRef.current.find((conversation) => conversation.active === true);
-    if (active !== undefined && log.bubbles.length === 0) {
+    if (retryKey === undefined && active !== undefined && log.bubbles.length === 0) {
       pushToast('You are already in a new conversation.', 'info');
       return;
     }
-    void createConversation().then(
-      /* New empties the log and moves the sidebar selection, which is the
-         whole screen changing at once, so it announces and toasts like
-         every other finished action here. */
-      () => {
-        log.clear();
-        void load();
-        announce('New conversation started'); pushToast('New conversation started.', 'info');
-      },
-      () => { pushToast('Could not create a new conversation. Check that the server is running.'); },
-    );
+    const attempt = (requestId: string): void => {
+      void createConversation(requestId).then(
+        () => {
+          log.clear();
+          void load();
+          announce('New conversation started'); pushToast('New conversation started.', 'info');
+        },
+        () => { pushToast('Could not create a new conversation. Check that the server is running.', 'error', () => { attempt(requestId); }); },
+      );
+    };
+    attempt(retryKey ?? newRequestId());
   }, [announce, conversationsRef, load, log, pushToast]);
 
-  const clearAll = useCallback(() => {
-    /* The header key is disabled on an empty log; this guard stays for
-       the /clear slash path, which reaches here without the key. */
-    if (log.bubbles.length === 0) { return; }
-    if (globalThis.confirm('Clear this conversation?') === false) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
-    void clearServerConversation().then(
-      () => { log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
-      () => {
-        log.clear();
-        // Failure styling: every other failed action in the UI toasts in red.
-        pushToast('Could not clear on the server. The view was reset locally, but the conversation is still stored.');
-      },
-    );
+const useClearConversation = ({ announce, load, log, pushToast }: ConversationActionsInput) =>
+  useCallback((retryKey?: string) => {
+    if (retryKey === undefined) {
+      if (log.bubbles.length === 0) { return; }
+      if (globalThis.confirm('Clear this conversation?') === false) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
+    }
+    const attempt = (requestId: string): void => {
+      void clearServerConversation(requestId).then(
+        () => { log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
+        () => {
+          log.clear();
+          // Failure styling: every other failed action in the UI toasts in red.
+          pushToast('Could not clear on the server. The view was reset locally, but the conversation is still stored.', 'error', () => { attempt(requestId); });
+        },
+      );
+    };
+    attempt(retryKey ?? newRequestId());
   }, [announce, load, log, pushToast]);
 
-  const remove = useCallback((id: string): boolean => {
+const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: ConversationActionsInput) =>
+  useCallback((id: string, retryKey?: string): boolean => {
     const label = conversationLabel(conversationsRef.current, id);
-    if (!globalThis.confirm(`Delete "${label}"?`)) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
-    void deleteConversation(id).then(
-      (data) => { void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
-      () => { pushToast('Could not delete that conversation. Check that the server is running.'); },
-    );
+    if (retryKey === undefined && !globalThis.confirm(`Delete "${label}"?`)) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
+    const attempt = (requestId: string): void => {
+      void deleteConversation(id, requestId).then(
+        (data) => { void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
+        () => { pushToast('Could not delete that conversation. Check that the server is running.', 'error', () => { attempt(requestId); }); },
+      );
+    };
+    attempt(retryKey ?? newRequestId());
     return true;
-  }, [load, log, pushToast]);
+  }, [conversationsRef, load, log, pushToast]);
 
+/** The conversation actions, composed for `useConversations`. */
+const useConversationActions = (input: ConversationActionsInput) => {
+  const open = useOpenConversation(input);
+  const startNew = useCreateConversation(input);
+  const clearAll = useClearConversation(input);
+  const remove = useDeleteConversation(input);
   return { open, startNew, clearAll, remove };
 };
 
