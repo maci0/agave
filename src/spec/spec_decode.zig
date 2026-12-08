@@ -216,9 +216,7 @@ pub const SpecResult = struct {
 /// and trims the drafted block to the longest prefix with positive expected return
 /// under the single-request degenerate case of Algorithm 1 (flat SPS(B) assumption).
 ///
-/// Only the single-request path in `src/main.zig` runs DSpark; the server
-/// scheduler does not call into dspark.zig, so the hardware-aware scheduler there
-/// has no caller.
+/// Only the single-request path in `src/main.zig` runs DSpark.
 pub fn dsparkTrimDraft(state: *SpecState) void {
     const n = state.n_draft;
     if (n <= 1) return;

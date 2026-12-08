@@ -334,7 +334,7 @@ fn addStage(
 }
 
 // ── Per-layer offset table ───────────────────────────────────────
-// Must match megakernel.zig LayerOffsets: 20 fields x 8 bytes = 160 bytes.
+// Must match the megakernel LayerOffsets layout: 20 fields x 8 bytes = 160 bytes.
 // Laid out as a flat array of u64 values.
 
 /// Byte offset of attn_norm within a LayerOffsets struct (field 0).

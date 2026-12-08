@@ -283,8 +283,7 @@ The **Hardware-Aware Prefix Scheduler** (Algorithm 1) maximises system throughpu
 **Current agave implementation:**
 
 `--spec-mode dspark` drafts tokens via the existing draft model (any mode), then applies `dsparkTrimDraft()`, a single-request confidence trim using long-run per-position acceptance history as a survival-probability proxy. Tokens whose estimated prefix survival drops below 0.15 are dropped before verification.
-
-The `src/spec/dspark.zig` module provides the full Algorithm 1 scheduler (`scheduleVerification()`), Markov/RNN head inference, confidence head, and Sequential Temperature Scaling calibration, ready for trained DSpark checkpoints from the [DeepSpec repository](https://github.com/deepseek-ai/DeepSpec).
+{}
 
 **Training** (requires DeepSpec):
 Loss = `α_ce × L_ce + α_tv × L_tv + α_conf × L_conf` with position weights `exp(-(k-1)/γ)`. The TV loss (`‖p_draft − p_target‖₁`) directly maximises expected acceptance rate. The confidence loss trains `c_k` to predict the analytical acceptance rate `1 − ½‖p_d − p_t‖₁`.
@@ -337,8 +336,6 @@ src/spec/
 ├── caps.zig         , per-mode provider table (named wait if unsatisfied)
 ├── ddtree.zig       , DDTree: heap, tree build, compile, acceptance walk
 ├── pflash.zig       , PFlash: block scoring, adaptive selection, compressed prefill
-├── dspark.zig       , DSpark: SpsProfile, ConfidenceBlock, scheduleVerification (Alg 1)
-│                       MarkovHead, RnnHead, ConfidenceHead, calibrateSts (STS)
 ├── dflash2.zig      , DFlash2 block-diffusion draft kernels + path selector
 └── ngram.zig        , N-gram history + SharedNgramPool (server cross-request)
                         SuffixState (10k cache, dynamic k)

@@ -3858,10 +3858,9 @@ fn initAndRun(
         const prof_ptr = if (expert_profile_opt) |*ep| ep else null;
         mdl.setExpertCache(ec, prof_ptr);
     }
-    // PLE ngram SSD (Qwen4-Exp) is not wired up: the model has no
-    // `ngram_cache` field and its forward pass does not read the PLE ngram
-    // embedding, so there is nothing to page. --ssd-streaming covers MoE
-    // experts only. Adding the PLE path to the model comes first.
+    // PLE ngram SSD (Qwen4-Exp) is not wired up: its forward pass does not
+    // read the PLE ngram embedding, so there is nothing to page.
+    // --ssd-streaming covers MoE experts only.
 
     // ── MTP weight loading ──────────────────────────────────────
     const MtpWeights = model_mod.MtpWeights;
@@ -6113,7 +6112,6 @@ test {
     _ = @import("ops/paged_prefill.zig");
     _ = @import("ops/sparse_attn.zig");
     _ = @import("spec/pflash.zig");
-    _ = @import("spec/dspark.zig");
     _ = @import("spec/caps.zig");
     _ = @import("lora.zig");
     _ = @import("arch.zig");
@@ -6129,7 +6127,6 @@ test {
     _ = @import("eval.zig");
     _ = @import("expert_profile.zig");
     _ = @import("expert_cache.zig");
-    _ = @import("ngram_cache.zig");
     _ = @import("durable_file.zig");
     _ = @import("dynlib.zig");
     _ = @import("server/conv_store.zig");
@@ -6211,7 +6208,6 @@ test {
     _ = @import("spec/ddtree.zig");
     _ = @import("backend/kernels/cpu/sdpa_tree.zig");
     _ = @import("backend/mega_compose.zig");
-    _ = @import("backend/megakernel.zig");
     _ = @import("ops/gptq.zig");
     _ = @import("ops/awq.zig");
     _ = @import("ops/hqq.zig");

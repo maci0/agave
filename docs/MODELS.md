@@ -62,7 +62,7 @@ All autoregressive models support standard draft-verify, n-gram, suffix, lookahe
 
 The checkpoint itself is 48 layers, 2560 hidden, 24/2 heads head_dim 256 (irregular: 256*24=6144≠2560, so head_dim must come from metadata, never from `n_embd/n_head`), 512 experts top-10 640 + shared 640. NVFP4 is `modelopt` group 16 (`weight_packed/weight_scale/weight_global_scale`) via `fuseNvfp4Experts`; attention/BF16 stays in the ignore-list. Chat template is Qwen3.5 (`im_start`/`im_end`, eos 248046).
 
-Not implemented for this arch: the PLE ngram table (20M vocab, 128 shards `model-plefp8-*.safetensors`, FP8 E4M3), Gated Residual hyper-connections (4×320), the QSA sparse indexer, and MTP-1. The checkpoint carries the config and weights for all four; the forward pass ignores them. `NgramCache` (`src/ngram_cache.zig`) exists but is not wired to `--ssd-streaming`. For a Flash-Next model that *does* implement PLE and hyper-connections, use the split-GGUF `qwen4exp` arch above.
+Not implemented for this arch: the PLE ngram table (20M vocab, 128 shards `model-plefp8-*.safetensors`, FP8 E4M3), Gated Residual hyper-connections (4×320), the QSA sparse indexer, and MTP-1. The checkpoint carries the config and weights for all four; the forward pass ignores them. For a Flash-Next model that *does* implement PLE and hyper-connections, use the split-GGUF `qwen4exp` arch above.
 
 
 

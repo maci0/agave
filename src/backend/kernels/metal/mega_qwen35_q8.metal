@@ -48,7 +48,7 @@ struct MegaQwen35Params {
     uint ssm_dt_rank;    // num_v_heads
 };
 
-// Per-layer offsets into the weight buffer (matches megakernel.zig LayerOffsets)
+// Per-layer offsets into the weight buffer (megakernel LayerOffsets layout)
 struct MegaLayerOffsets {
     ulong attn_norm;
     ulong attn_q;

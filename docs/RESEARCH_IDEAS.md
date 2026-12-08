@@ -3,7 +3,7 @@
 **Status**: proposals, except where an item is marked **SHIPPED** and points at its canonical
 home. Nothing here is a decision or a shipped feature unless marked; an item ships only when
 `docs/TODO.md` says so. Expected gains are the papers' or the authors' numbers unless marked measured.
-**Last reviewed**: 2026-10-01 (item F, DSpark, reclassified SHIPPED: it is a live `--spec-mode dspark` in `src/spec/dspark.zig`; every other item re-checked and still a proposal).
+**Last reviewed**: 2026-10-01 (item F, DSpark, reclassified SHIPPED: it is a live `--spec-mode dspark` (`dsparkTrimDraft` in `src/spec/spec_decode.zig`); every other item re-checked and still a proposal).
 
 ## Priority 1: IMPLEMENT NOW
 
@@ -74,8 +74,8 @@ home. Nothing here is a decision or a shipped feature unless marked; an item shi
 **Paper:** "DSpark: Confidence-Scheduled Speculative Decoding"
 - Semi-autoregressive generation with Markov head
 - Confidence-scheduled verification length trimming
-- **SHIPPED** (no longer a proposal): selectable as `--spec-mode dspark`, implemented in
-  `src/spec/dspark.zig`. Tracked as Working in `docs/TODO.md`.
+- **SHIPPED** (no longer a proposal): selectable as `--spec-mode dspark`, implemented as
+  `dsparkTrimDraft` in `src/spec/spec_decode.zig`. Tracked as Working in `docs/TODO.md`.
 
 ### G. FlashMemory-DeepSeek-V4 (arXiv 2606.09079)
 **Paper:** "Lightning Index Ultra-Long Context via Lookahead Sparse Attention"

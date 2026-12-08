@@ -254,7 +254,6 @@ The composed megakernel (`mega_compose.zig`) generates an additional Metal pipel
 | File | Lines | Purpose |
 |------|-------|---------|
 | `src/backend/mega_compose.zig` | ~1,054 | Composable megakernel generator (ModelDesc, composeMSL) |
-| `src/backend/megakernel.zig` | n/a | Weight offset computation for fused FFN megakernels |
 | `src/backend/kernels/metal/mega_common.metal` | 752 | 18 composable building blocks |
 | `src/backend/kernels/metal/megakernel.metal` | n/a | 13 fused FFN kernels (Tier 1) |
 | `src/backend/kernels/metal/mega_*.metal` | n/a | 4 hand-written true megakernels (Tier 2) |

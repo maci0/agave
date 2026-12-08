@@ -56,7 +56,6 @@ agave/
 │   ├── eval.zig           # Token NLL scoring library (scoreCase; no --eval CLI yet)
 │   ├── expert_profile.zig # MoE expert activation profiler (--expert-profile-out / --expert-profile-in)
 │   ├── expert_cache.zig   # SSD expert LRU streaming cache (--ssd-streaming CLI)
-│   ├── ngram_cache.zig    # PLE ngram shard LRU (library; not yet wired to a CLI flag)
 │   ├── image_tokens.zig   # Multimodal image placeholder token IDs (shared by arch + chat_template)
 │   ├── test_exports.zig   # Test bridge re-exporting backend types for out-of-tree tests
 │   ├── test_stdout.zig    # Test-only fd-1 silencer for the server-mode test runner
@@ -113,7 +112,6 @@ agave/
 │   │   ├── webgpu.zig     # WebGPU: WGSL shaders, browser + native (wgpu/Dawn)
 │   │   ├── weight_budget.zig # Byte-budgeted weight cache (--vram-budget; default MRU eviction)
 │   │   ├── buffer_pool.zig # Exact-size free list recycling device buffers across evictions
-│   │   ├── megakernel.zig # Weight offset computation for fused FFN megakernels
 │   │   ├── mega_compose.zig # Composable megakernel generator (ModelDesc → MSL at runtime)
 │   │   ├── accelerate.zig # Apple Accelerate.framework BLAS bindings (AMX-accelerated SGEMM)
 │   │   ├── objc.zig       # Objective-C runtime bridge for Metal API
@@ -134,7 +132,6 @@ agave/
 │   │   ├── ddtree.zig     # DDTree tree construction (best-first heap, compile, walk)
 │   │   ├── ngram.zig      # N-gram / suffix / lookahead (history-based, no draft model)
 │   │   ├── pflash.zig     # PFlash speculative prefill (block scoring, alpha threshold)
-│   │   ├── dspark.zig     # DSpark confidence-scheduled verification (trim + SPS)
 │   │   └── dflash2.zig    # DFlash2 pure algorithm kernels (block draft + path selector)
 │   ├── devices/
 │   │   └── discovery.zig  # Local GPU/CPU enumeration (--list-devices, --device N; Metal via backend.listMetalDevices)
@@ -396,7 +393,6 @@ Agave supports speculative decoding modes via `--spec-mode` (including `auto`, `
 | `ddtree.zig` | DDTree tree construction: best-first heap, compile, acceptance walk |
 | `ngram.zig` | N-gram, SharedNgramPool (server cross-request), SuffixState (10k cache), LookaheadState (Jacobi) |
 | `pflash.zig` | PFlash speculative prefill: block scoring, alpha-threshold selection, compressed prefill |
-| `dspark.zig` | DSpark: confidence-scheduled verification, hardware-aware prefix scheduler, Markov/RNN sequential head, SPS profiling |
 | `dflash2.zig` | DFlash2 block-diffusion draft kernels (parallel block + candidate path selector); model wrapper is `src/models/dflash2.zig` |
 
 | Backend Kernel | Description |
@@ -426,7 +422,7 @@ Agave supports speculative decoding modes via `--spec-mode` (including `auto`, `
 
 EAGLE uses `get_hidden_state` + `eagle_forward` vtable methods on the target model to extract last residual hidden state and feed it to the draft model. FR-Spec (`--spec-token-map`) restricts draft logits to a frequency-ranked token subset.
 
-DSpark (Cheng et al., 2026) applies confidence-scheduled verification on top of any existing drafter. After drafting, `dsparkTrimDraft()` uses per-position acceptance history as a survival-probability proxy and trims the verification block to tokens with positive expected return. In server mode, the full `scheduleVerification()` (Algorithm 1) jointly optimises all concurrent requests against a pre-profiled `SpsProfile` throughput curve. The `dspark.zig` module also implements the Markov head (`B(x_{k-1},·) = W1[x_{k-1}]W2`, low-rank V×V), RNN head (gated recurrent sequential stage), and confidence head (`c_k = σ(w^T [h_k; W1[x_{k-1}]])`), ready for inference when a trained DSpark checkpoint is loaded.
+DSpark (Cheng et al., 2026) applies confidence-scheduled verification on top of any existing drafter. After drafting, `dsparkTrimDraft()` in `spec_decode.zig` uses per-position acceptance history as a survival-probability proxy and trims the verification block to tokens with positive expected return.
 
 ### Block Sparse Attention (`src/ops/sparse_attn.zig`)
 
