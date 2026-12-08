@@ -120,7 +120,9 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
     // Recv timeout matches the beacon interval so each empty poll waits ~500ms,
     // not 1s (which previously doubled the advertised 30s discovery window).
     const tv = msToTimeval(beacon_interval_ms);
-    _ = c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv)));
+    if (c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("discovery: could not set the {d}ms receive timeout on the rank 0 socket; each poll can block indefinitely", .{beacon_interval_ms});
+    }
 
     // Broadcast address
     var bcast_addr: posix.sockaddr.in = .{
@@ -390,7 +392,9 @@ fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16) ?[4]u8 {
     }
 
     const tv = msToTimeval(discovery_timeout_ms);
-    _ = c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv)));
+    if (c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("discovery: could not set the {d}ms receive timeout on the worker socket; each poll can block indefinitely", .{discovery_timeout_ms});
+    }
 
     std.log.info("discovery: listening for rank 0 beacon on UDP port {d}...", .{port + 1});
 

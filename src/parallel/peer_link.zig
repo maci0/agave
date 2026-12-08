@@ -197,8 +197,15 @@ fn setPeerSocketTimeout(fd: std.posix.fd_t, timeout_ms: i32) void {
         .sec = @intCast(@divTrunc(ms, 1000)),
         .usec = @intCast(@mod(ms, 1000) * std.time.us_per_ms),
     };
-    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv)));
-    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv)));
+    // A failed setsockopt leaves the handshake untimed: warn, do not fail the
+    // connection that connectPeer/acceptPeer already established (same rule
+    // as transport.zig setTcpTransferTimeout).
+    if (std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("peer link: could not set {d}ms receive timeout; a stalled handshake can block indefinitely", .{ms});
+    }
+    if (std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("peer link: could not set {d}ms send timeout; a stalled handshake can block indefinitely", .{ms});
+    }
 }
 
 /// Send exactly `len` bytes on `fd`, reporting a short or failed write.
