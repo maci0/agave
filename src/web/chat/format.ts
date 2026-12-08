@@ -104,7 +104,7 @@ export const truncateAnnounce = (text: string, maxChars: number): string => {
  *  so `Number('٥١٢')` is NaN: a field typed on a keyboard in another script
  *  fails to parse, and a clamped field silently becomes its minimum. */
 const DIGIT_ZERO_BY_SCRIPT: ReadonlyArray<number> = [
-  0x30, 0x660, 0x6F0, 0xFF10, 0xE50, 0xFE50, 0x1_04A0,
+  0x30, 0x660, 0x6F0, 0xFF10, 0xE50, 0xFE50, 0x1_04A0, 0x1040, 0x966, 0x9E6, 0xAE6, 0xA66, 0xB66, 0xC66, 0xCE6, 0xD66, 0xBE6, 0xED0, 0xF20, 0x17E0, 0x1810, 0x1946, 0x1C50, 0xA900, 0x1_E950,
 ];
 
 /** Translate every digit in `text` to its ASCII counterpart, leaving all other
@@ -121,10 +121,12 @@ export const asciiDigits = (text: string): string => {
   return out;
 };
 
-/** Spaces a reader types as a thousands separator, U+00A0 and U+202F
- *  included. Stripped before the decimal mark is located, so a space cannot be
- *  mistaken for one. */
-const stripSpaces = (text: string): string => text.replaceAll(/[\s  ]/gu, '');
+/** Grouping, space and bidi marks stripped before the decimal mark is located:
+ *  spaces (U+00A0, U+202F included), Arabic thousands U+066C, Swiss apostrophe,
+ *  and the bidi marks Intl puts around RTL negatives. Arabic decimal U+066B
+ *  becomes ASCII. Exported so callers canonicalize the same way. */
+export const stripSeparators = (text: string): string =>
+  text.replaceAll('\u066B', '.').replaceAll(/[\s\u00A0\u202F\u066C']/gu, '').replaceAll(/[\u061C\u2066-\u2069\u200E\u200F\uFEFF]/gu, '');
 
 /** A whole-number side carries only grouping marks, and each sits in front of a
  *  whole group: three digits under the western rule, two where another group
@@ -178,7 +180,7 @@ const splitAtDecimal = (text: string): Split => {
  *  here rather than a rounding step: "512.0" must not read as 5120 on a field
  *  that asks for a whole number. */
 export const parseLocaleInt = (raw: string): number => {
-  const split = splitAtDecimal(stripSpaces(asciiDigits(raw)));
+  const split = splitAtDecimal(stripSeparators(asciiDigits(raw)));
   if (!split.ok || split.fraction !== '') {return Number.NaN;}
   return /^[+-]?\d+$/u.test(split.whole) ? Math.trunc(Number(split.whole)) : Number.NaN;
 };
@@ -190,7 +192,7 @@ export const parseLocaleInt = (raw: string): number => {
  *  is kept apart from the digits, so a leading mark ("-,5") still parses while
  *  stray text ("1a024") does not. */
 export const parseLocaleNumber = (raw: string): number => {
-  const spaced = stripSpaces(asciiDigits(raw).replaceAll('٫', '.'));
+  const spaced = stripSeparators(asciiDigits(raw));
   const split = splitAtDecimal(spaced);
   if (!split.ok) {return Number.NaN;}
   let sign = '';
@@ -242,7 +244,7 @@ const RTL_SCRIPTS = new Set(['adlm', 'arab', 'hebr', 'mand', 'mend', 'nkoo', 'ro
 /** A four-letter script subtag out of a BCP 47 tag: the one no region code
  *  collides with. It may come last or carry a region and a variant after it,
  *  as in `az-Arab`, `az-Arab-IR` and `ar-Arab-IR-EG`. */
-const SCRIPT_SUBTAG = /-(?<script>[a-z]{4})(?:-[a-z0-9]{2,3})*(?:-[a-z0-9]{4,8})*(?:-[a-z0-9]{4,8})*\b/u;
+const SCRIPT_SUBTAG = /[-_](?<script>[a-z]{4})(?:[-_][a-z0-9]{2,3})*(?:[-_][a-z0-9]{4,8})*(?:[-_][a-z0-9]{4,8})*\b/u;
 
 /** Writing direction for a BCP 47 language tag: `rtl` or `ltr`.
  *

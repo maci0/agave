@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { fmtBytes, fmtTokensPerSecond, localDateYmd, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
+import { fmtBytes, fmtInt, fmtNum, fmtTokensPerSecond, localDateYmd, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
 
 /** One user-perceived character spread over several code points. Truncating
  *  mid-cluster announces a lone ZWJ or half a flag, so each of these must come
@@ -123,6 +123,20 @@ test('a decimal mark on a whole-number field is a rejection', () => {
   expect(Number.isNaN(parseLocaleInt('1,,024'))).toBe(true);
 });
 
+test('formatter output in other digit scripts parses back to the same value', () => {
+  // What the settings range line writes is what the field must accept:
+  // Ar-EG/fa-IR group with U+066C and write Arabic-Indic digits, my-MM writes
+  // Myanmar digits, de-CH groups with an apostrophe, and an Arabic negative
+  // Carries a leading bidi mark. Before: every one rounded to NaN (minimum).
+  for (const locale of ['ar-EG', 'fa-IR', 'my-MM', 'hi-IN-u-nu-deva', 'bn-BD', 'de-CH']) {
+    expect(parseLocaleInt(fmtInt(1_234_567, locale))).toBe(1_234_567);
+  }
+  expect(parseLocaleNumber(fmtNum(1024.5, 1, 'ar-EG'))).toBe(1024.5);
+  expect(parseLocaleNumber(fmtNum(-0.5, 1, 'ar-EG'))).toBe(-0.5);
+  expect(parseLocaleInt('१०२४')).toBe(1024);
+  expect(parseLocaleInt('১০২৪')).toBe(1024);
+});
+
 test('a decimal reads the same whichever mark the locale writes', () => {
   for (const raw of ['0.7', '0,7', '٠,٧', ARABIC_DECIMAL]) {
     expect(parseLocaleNumber(raw)).toBeCloseTo(0.7, 10);
@@ -190,6 +204,10 @@ test('a script subtag decides over the language prefix', () => {
   expect(writingDirection('ff-Latn')).toBe('ltr');
   /* A script the list does not name is LTR, not a guess at RTL. */
   expect(writingDirection('en-Latn')).toBe('ltr');
+  /* Underscore separators (fa_AF style) carry the script the same way. */
+  expect(writingDirection('az_Arab')).toBe('rtl');
+  expect(writingDirection('az_Latn')).toBe('ltr');
+  expect(writingDirection('ff_Adlm')).toBe('rtl');
 });
 
 test('localDateYmd is the local calendar date, zero-padded', () => {

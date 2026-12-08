@@ -7,7 +7,7 @@
  *  forgotten on another.
  */
 
-import { asciiDigits, parseLocaleInt, parseLocaleNumber } from './format';
+import { asciiDigits, parseLocaleInt, parseLocaleNumber, stripSeparators } from './format';
 import type { Sampling } from './types';
 
 /** Key the system prompt used before it moved to sessionStorage. */
@@ -59,7 +59,7 @@ export const isMaxTokensValid = (raw: string): boolean => {
      the canonical digits the parser read, which is what lets the same value
      written in another digit script, or with the locale's grouping marks, stay
      valid instead of reading as stray text. */
-  return String(parsed) === asciiDigits(raw).replaceAll(/[\s ,٬،]/gu, '');
+  return String(parsed) === stripSeparators(asciiDigits(raw)).replaceAll(/[.,]/gu, '');
 };
 
 /** The stored max-tokens field, normalized on the way out. A stored value can
