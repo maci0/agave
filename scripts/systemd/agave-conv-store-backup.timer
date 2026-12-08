@@ -5,8 +5,12 @@
 Description=Hourly Agave conversation store backup
 
 [Timer]
-# Off the hour, where every other timer on the host fires.
-OnCalendar=*-*-* *:17:00
+# Off the hour, where every other timer on the host fires. UTC is explicit:
+# an unqualified calendar trigger uses the host zone, so across a fall-back
+# transition systemd skips the repeated wall-clock hour and the next run is
+# two absolute hours later. Hourly backup cadence is an elapsed-time promise,
+# not a local wall-clock promise, and UTC has no DST gaps or repeats.
+OnCalendar=*-*-* *:17:00 UTC
 RandomizedDelaySec=10m
 # A missed run (host off, laptop asleep) runs on the next boot. Without this
 # the gap is silent until the next hourly tick.

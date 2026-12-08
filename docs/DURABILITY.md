@@ -213,7 +213,10 @@ is idempotent and safe to run while the server is serving.
 `agave-conv-store-backup.timer` are that schedule for a systemd host: an
 hourly run that also runs `check` and retries a failed run, with
 `Persistent=true` so a host that was off at :17 backs up at the next boot
-instead of waiting for the next hour. Edit `User=` and `AGAVE_BACKUP_DIR` in
+instead of waiting for the next hour. The calendar trigger is UTC-qualified
+because the hourly cadence is elapsed time; an unqualified trigger would use
+the host zone and skip the repeated wall-clock hour at a fall-back transition,
+leaving a two-hour absolute gap. Edit `User=` and `AGAVE_BACKUP_DIR` in
 the service before enabling it, and create the account and the directory it
 names (`useradd --system` for the user, `install -d -o <user> -g <user> -m 0700`
 for the destination). A missing one fails the unit at start, not at the first
