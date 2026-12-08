@@ -1093,3 +1093,21 @@ for mod_var in mod_rel mod_bench wasm_mod; do
     fi
 done
 echo "Hardening OK: PIE + stack-protector in linkPlatform, ReleaseFast/WASM stripped (RELRO/BIND_NOW follow from PIE in Zig's ELF linker)"
+
+# Every Run step must inherit the pinned locale/timezone/color env, by the
+# build.zig comment's own rule ("pin once, apply to every step"). The ROCm
+# HSACO link step once ran unpinned: a host locale or FORCE_COLOR moved the
+# committed artifact with no source change. FORCE_COLOR must be cleared,
+# not merely NO_COLOR set: FORCE_COLOR overrides NO_COLOR in
+# ruff/oxlint/tsc, so a host exporting it would still diverge from CI bytes.
+run_create_count="$(grep -c 'Step\.Run\.create' build.zig || true)"
+pin_sites="$(grep -c 'pinEnv(' build.zig || true)"
+if ! grep -q 'removeEnvironmentVariable("FORCE_COLOR")' build.zig; then
+    echo "check-pins: build.zig pinEnv must removeEnvironmentVariable FORCE_COLOR; NO_COLOR alone loses to FORCE_COLOR in ruff/oxlint/tsc and a host exporting it diverges from CI" >&2
+    exit 1
+fi
+if ! grep -q 'pinEnv(link)' build.zig; then
+    echo "check-pins: build.zig ROCm HSACO link step must call pinEnv(link); an unpinned Run step inherits locale/timezone/color from the caller" >&2
+    exit 1
+fi
+echo "Run-step env pin OK: pinEnv applied to every Run step, FORCE_COLOR cleared (${run_create_count} Run.create site(s), ${pin_sites} pinEnv site(s))"

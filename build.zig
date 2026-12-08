@@ -90,9 +90,13 @@ pub fn build(b: *std.Build) void {
             cmd.setEnvironmentVariable("PYTHONHASHSEED", "0");
             cmd.setEnvironmentVariable("PYTHONIOENCODING", "utf-8");
             // A build step's stdout is piped, not a terminal, so it must never
-            // carry ANSI escapes from an ambient FORCE_COLOR/TTY. Pin color off
-            // the same way: local and CI output stay byte-identical.
+            // carry ANSI escapes from an ambient FORCE_COLOR/TTY. NO_COLOR alone
+            // does not pin that: FORCE_COLOR overrides NO_COLOR in most tools
+            // (ruff, oxlint, tsc), so clear it too, or a host exporting
+            // FORCE_COLOR=1 diverges byte-wise from CI. Local and CI output
+            // stay byte-identical.
             cmd.setEnvironmentVariable("NO_COLOR", "1");
+            cmd.removeEnvironmentVariable("FORCE_COLOR");
         }
     }.pin;
     const pythonCmd = struct {
@@ -269,6 +273,12 @@ pub fn build(b: *std.Build) void {
         const fixed_obj = fix_obj.addOutputFileArg2("kernels_fixed.o", .{});
 
         const link = std.Build.Step.Run.create(b, "link kernels.hsaco");
+        // Same pin as every other Run step: ld.lld inherits the caller's
+        // locale/timezone/color otherwise, and its cwd is the caller's, not
+        // the build root. A HSACO linked under Asia/Tokyo or FORCE_COLOR
+        // diverges from the committed one for no source reason.
+        pinEnv(link);
+        link.setCwd(repo_cwd);
         link.addFileArg(ld_lld);
         link.addArgs(&.{ "-shared", "-o" });
         const hsaco_out = link.addOutputFileArg2("kernels.hsaco", .{});

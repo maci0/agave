@@ -754,5 +754,39 @@ class CheckPinsStripTest(unittest.TestCase):
         self.assertIn("mod_rel must keep .strip = true", result.stderr)
 
 
+class CheckPinsRunEnvTest(unittest.TestCase):
+    """pinEnv must clear FORCE_COLOR and reach the HSACO link step."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_run_step_env_pin_present_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Run-step env pin OK", result.stdout)
+
+    def test_force_color_not_cleared_fails(self) -> None:
+        build = self.root / "build.zig"
+        text = build.read_text(encoding="utf-8")
+        text = text.replace('cmd.removeEnvironmentVariable("FORCE_COLOR");', "")
+        build.write_text(text, encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FORCE_COLOR", result.stderr)
+
+    def test_hsaco_link_unpinned_fails(self) -> None:
+        build = self.root / "build.zig"
+        text = build.read_text(encoding="utf-8")
+        text = text.replace("pinEnv(link);", "")
+        build.write_text(text, encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pinEnv(link)", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
