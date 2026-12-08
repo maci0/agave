@@ -59,11 +59,19 @@ fi
 # still exits 0 -- a typo would silently drop a check and the run would report
 # a false pass. --list-optional is the authoritative list, so every name is
 # checked against it before the gate reports anything as clean.
+#
+# useless-use-of-cat left the optional list in ShellCheck 0.10: SC2002 is a
+# core check there, so naming it under -o would fail the --list-optional
+# validation below and block the gate on every 0.10+ runner. On 0.9.0 it is
+# still optional and off by default, so it is appended to the -o list only
+# when this release knows it by that name; on 0.10+ the core check runs
+# unconditionally and nothing is lost.
 readonly -a optional_checks=(
     require-double-brackets
     check-unassigned-uppercase
     deprecate-which
-    useless-use-of-cat
+    avoid-nullary-conditions
+    quote-safe-variables
 )
 known_optional_checks="$(shellcheck --list-optional | sed -n 's/^name:[[:space:]]*//p')"
 for check_name in "${optional_checks[@]}"; do
@@ -73,6 +81,9 @@ for check_name in "${optional_checks[@]}"; do
         exit 1
     fi
 done
+if grep -qx -- "useless-use-of-cat" <<<"$known_optional_checks"; then
+    optional_checks+=(useless-use-of-cat)
+fi
 
 scripts=(scripts/*.sh)
 if [[ ! -e "${scripts[0]}" ]]; then
@@ -101,6 +112,10 @@ fi
 # each is made to propagate status; until then it is a documented skip, not a
 # silent one.
 #
-# require-variable-braces and avoid-negated-conditions stay off as pure style.
+# require-variable-braces and add-default-case stay off as pure style: the
+# former fires on every unbraced expansion, the latter on case statements that
+# are exhaustive by construction. avoid-nullary-conditions and
+# quote-safe-variables report zero findings in this tree (verified with
+# `shellcheck -o <name> scripts/*.sh`), so they gate new code at no cost.
 shellcheck -x -o "$(IFS=,; echo "${optional_checks[*]}")" "${scripts[@]}"
 echo "lint-shell: ${#scripts[@]} script(s) clean"

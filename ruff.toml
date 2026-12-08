@@ -53,6 +53,22 @@ select = [
     "G",    # flake8-logging-format
     "PLE",  # pylint errors
     "PLW",  # pylint warnings: unchecked subprocess exit, loop-var reuse, globals
+    # PLR0402 (manual-from-import): `import x.y` then reaching through `x.y`
+    # hides the name this file actually uses. Clean today (`--select PLR0402`
+    # reports zero), so it gates new code instead of adding noise.
+    "PLR0402",
+    # RET504/507/508 (unnecessary assignment before return, return-in-else,
+    # partial-branch return). Clean today; catching them at merge time keeps
+    # a dead local from surviving as a stale copy of the returned value.
+    "RET504",
+    "RET507",
+    "RET508",
+    # NPY (numpy naming/usage) and PD (pandas usage): the reference kernels
+    # are numpy/pandas heavy, and both whole categories report zero findings
+    # today. Wrong-API calls (deprecated aliases, chained assignment) are
+    # defects the current set cannot see.
+    "NPY",
+    "PD",
     # flake8-pyi, whole group. Typing correctness is the only type checking
     # this auxiliary tree has, so a wrong annotation is the one defect no
     # other rule catches: PYI034 (`__enter__` returning the class rather than
