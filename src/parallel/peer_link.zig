@@ -69,7 +69,10 @@ pub fn parsePeerAddr(peers_str: []const u8, fallback_port: u16) ?PeerAddr {
 pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, kind: TransportMod.TransportKind, port_base: u16, be_union: anytype) ?*TransportMod.Transport {
     const t = allocator.create(TransportMod.Transport) catch return null;
     var transport_ok = false;
-    defer if (!transport_ok) allocator.destroy(t);
+    defer if (!transport_ok) {
+        t.deinit();
+        allocator.destroy(t);
+    };
     t.* = TransportMod.Transport.init(allocator, kind, rank, world_size) catch return null;
 
     var effective_kind = kind;

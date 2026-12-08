@@ -3069,7 +3069,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
         if (rejectBadImage(stream, body, false, false, request_start, method, path)) return;
         const fallback_str = fallback_raw orelse "";
-        const fallback_content = json.jsonUnescape(g_server.allocator, fallback_str) catch @constCast(fallback_str);
+        const fallback_content = json.jsonUnescape(g_server.allocator, fallback_str) catch |err| {
+            std.log.err("req={d} chat fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str.len, extracted == null, err });
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode message content");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (fallback_content.ptr != fallback_str.ptr) wipeFree(g_server.allocator, fallback_content);
 
         // Inject tool definitions into system prompt
@@ -3270,7 +3276,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
-        const prompt = json.jsonUnescape(g_server.allocator, prompt_raw) catch @constCast(prompt_raw);
+        const prompt = json.jsonUnescape(g_server.allocator, prompt_raw) catch |err| {
+            std.log.err("req={d} prompt unescape failed ({d} bytes input): {}", .{ log_request_id, prompt_raw.len, err });
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode prompt");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (prompt.ptr != prompt_raw.ptr) wipeFree(g_server.allocator, prompt);
         const max_tokens = extractMaxGenTokens(body, &.{"max_tokens"});
         var sampling_c = json.SamplingParams{};
@@ -3516,7 +3528,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             return;
         };
         const text = input_text;
-        const unescaped = json.jsonUnescape(g_server.allocator, text) catch @constCast(text);
+        const unescaped = json.jsonUnescape(g_server.allocator, text) catch |err| {
+            std.log.err("req={d} tokenize input unescape failed ({d} bytes input): {}", .{ log_request_id, text.len, err });
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode input");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (unescaped.ptr != text.ptr) wipeFree(g_server.allocator, unescaped);
         const token_ids = g_server.tokenizer.encode(unescaped) catch |err| {
             std.log.err("req={d} tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, unescaped.len, err });
@@ -3749,7 +3767,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
-        const input = json.jsonUnescape(g_server.allocator, input_raw) catch @constCast(input_raw);
+        const input = json.jsonUnescape(g_server.allocator, input_raw) catch |err| {
+            std.log.err("req={d} responses input unescape failed ({d} bytes input): {}", .{ log_request_id, input_raw.len, err });
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode input");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (input.ptr != input_raw.ptr) wipeFree(g_server.allocator, input);
         const max_tokens = extractMaxGenTokens(body, &.{ "max_output_tokens", "max_tokens", "max_completion_tokens" });
         var sampling_r = json.SamplingParams{};
@@ -3914,7 +3938,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
         if (rejectBadImage(stream, body, false, true, request_start, method, path)) return;
         const fallback_str_m = fallback_raw_m orelse "";
-        const fallback_content_m = json.jsonUnescape(g_server.allocator, fallback_str_m) catch @constCast(fallback_str_m);
+        const fallback_content_m = json.jsonUnescape(g_server.allocator, fallback_str_m) catch |err| {
+            std.log.err("req={d} anthropic fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str_m.len, extracted_m == null, err });
+            sendAnthropicError(stream, "500", "api_error", "Failed to decode message content");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (fallback_content_m.ptr != fallback_str_m.ptr) wipeFree(g_server.allocator, fallback_content_m);
 
         // Format with full conversation context when available. Fail closed
@@ -5277,10 +5307,15 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
             std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
             break :blk null;
         };
-    } else if (sampling.grammar_string) |gs| {
+    } else if (sampling.grammar_string) |gs| grammar_blk: {
         // JSON-unescape the grammar string: extractField returns raw JSON content
         // with escape sequences intact (e.g., \" for literal quotes in GBNF).
-        const unescaped_gs = json.jsonUnescape(g_server.allocator, gs) catch gs;
+        // On OOM keep grammar_storage null; the fail-closed check below
+        // returns a grammar error instead of parsing escape-laden raw.
+        const unescaped_gs = json.jsonUnescape(g_server.allocator, gs) catch |err| {
+            std.log.err("req={d} grammar unescape failed ({d} bytes input): {}", .{ log_request_id, gs.len, err });
+            break :grammar_blk;
+        };
         defer if (unescaped_gs.ptr != gs.ptr) g_server.allocator.free(@constCast(unescaped_gs));
         grammar_storage = grammar_mod.Grammar.parse(g_server.allocator, unescaped_gs) catch |err| blk: {
             std.log.err("req={d} grammar parse failed: {}", .{ log_request_id, err });
@@ -5305,7 +5340,9 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         if (use_grammar) {
             if (grammar_storage) |*g| {
                 if (grammar_state_storage) |*gs| {
-                    g.maskLogits(gs, first_logits, vocab_texts) catch |e| switch (e) {};
+                    g.maskLogits(gs, first_logits, vocab_texts) catch |e| {
+                        std.log.err("req={d} grammar maskLogits failed on first token: {} (output unconstrained for this step)", .{ log_request_id, e });
+                    };
                 }
             }
         }
@@ -5420,7 +5457,9 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         if (use_grammar) {
             if (grammar_storage) |*g| {
                 if (grammar_state_storage) |*gs| {
-                    g.maskLogits(gs, logits, vocab_texts) catch |e| switch (e) {};
+                    g.maskLogits(gs, logits, vocab_texts) catch |e| {
+                        std.log.err("req={d} grammar maskLogits failed: {} (output unconstrained for this step)", .{ log_request_id, e });
+                    };
                     next = math_ops.argmax(logits);
                 }
             }
@@ -6345,7 +6384,10 @@ fn resolveAnthropicToolInput(allocator: Allocator, tc_json: []const u8, call_idx
         return .{ .obj = "{}" };
     }
     const s = json.extractField(tc_json, "arguments") orelse return .{ .obj = "{}" };
-    const unescaped = json.jsonUnescape(allocator, s) catch s;
+    const unescaped = json.jsonUnescape(allocator, s) catch |err| {
+        std.log.warn("req={d} tool call {d}: arguments unescape failed ({d} bytes input): {}, substituting {{}}", .{ log_request_id, call_idx, s.len, err });
+        return .{ .obj = "{}" };
+    };
     if (unescaped.ptr == s.ptr) {
         // No allocation happened (nothing to unescape); borrow the input slice.
         const trimmed_borrowed = std.mem.trim(u8, unescaped, " \t\r\n");
@@ -7521,8 +7563,11 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
             std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
             break :blk null;
         };
-    } else if (sampling.grammar_string) |gs| {
-        const unescaped_gs_s = json.jsonUnescape(g_server.allocator, gs) catch gs;
+    } else if (sampling.grammar_string) |gs| grammar_blk_s: {
+        const unescaped_gs_s = json.jsonUnescape(g_server.allocator, gs) catch |err| {
+            std.log.err("req={d} grammar unescape failed ({d} bytes input): {}", .{ log_request_id, gs.len, err });
+            break :grammar_blk_s;
+        };
         defer if (unescaped_gs_s.ptr != gs.ptr) g_server.allocator.free(@constCast(unescaped_gs_s));
         s_grammar = grammar_mod.Grammar.parse(g_server.allocator, unescaped_gs_s) catch |err| blk: {
             std.log.err("req={d} grammar parse failed: {}", .{ log_request_id, err });
@@ -7576,7 +7621,9 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         if (s_grammar) |*g| {
             if (s_grammar_state) |*gs| {
                 const s_first_logits = model.getLogits();
-                g.maskLogits(gs, s_first_logits, s_vocab_texts) catch |e| switch (e) {};
+                g.maskLogits(gs, s_first_logits, s_vocab_texts) catch |e| {
+                    std.log.err("req={d} grammar maskLogits failed on first streamed token: {} (output unconstrained for this step)", .{ log_request_id, e });
+                };
                 first_gen_token = math_ops.argmax(s_first_logits);
             }
         }
@@ -7705,7 +7752,9 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         if (use_grammar_s) {
             if (s_grammar) |*g| {
                 if (s_grammar_state) |*gs| {
-                    g.maskLogits(gs, s_logits, s_vocab_texts) catch |e| switch (e) {};
+                    g.maskLogits(gs, s_logits, s_vocab_texts) catch |e| {
+                        std.log.err("req={d} grammar maskLogits failed: {} (output unconstrained for this step)", .{ log_request_id, e });
+                    };
                     next = math_ops.argmax(s_logits);
                 }
             }

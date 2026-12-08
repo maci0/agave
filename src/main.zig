@@ -5958,7 +5958,7 @@ fn generateAndPrintInner(
         // Grammar masking for first token
         if (grammar_state) |*gs| {
             if (!gs.isComplete()) {
-                gs.grammar.maskLogits(gs, first_logits, tok.id_to_token.items) catch |e| switch (e) {};
+                gs.grammar.maskLogits(gs, first_logits, tok.id_to_token.items) catch |e| eprint("Warning: grammar masking failed on first token: {} (output unconstrained for this step)\n", .{e});
             }
         }
         // JSON mode: force first token to start with {
@@ -6086,7 +6086,7 @@ fn generateAndPrintInner(
         const has_grammar = if (grammar_state) |*gs| !gs.isComplete() else false;
         if (has_grammar) {
             const vocab_texts = tok.id_to_token.items;
-            grammar_state.?.grammar.maskLogits(&grammar_state.?, logits, vocab_texts) catch |e| switch (e) {};
+            grammar_state.?.grammar.maskLogits(&grammar_state.?, logits, vocab_texts) catch |e| eprint("Warning: grammar masking failed at token {d}: {} (output unconstrained for this step)\n", .{ gi, e });
         }
         if (cli.mirostat_mode >= 2 and use_sampling) {
             next = math_ops.sampleMirostat(logits, cli.mirostat_tau, cli.mirostat_eta, &cli_mirostat_mu, cli.temperature, prng.random());
