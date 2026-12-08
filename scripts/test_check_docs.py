@@ -365,5 +365,46 @@ class EmDashTest(unittest.TestCase):
         self.assertEqual(self._errors({"vendor/a.md": "x — y\n", ".scratch/b.md": "x — y\n"}), [])
 
 
+class HttpRoutesDocumentedTest(unittest.TestCase):
+    """Every `known_endpoints` route must be named in docs/API.md."""
+
+    SERVER = (
+        "const known_endpoints = [_]KnownEndpoint{\n"
+        '    .{ .path = "/v1/widgets", .allow = "GET, OPTIONS", .msg = "Use GET." },\n'
+        '    .{ .path = "/", .allow = "GET, OPTIONS", .msg = "Use GET." },\n'
+        "};\n"
+    )
+
+    def _errors(self, api: str, server: str | None = None) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "server").mkdir(parents=True)
+            (root / "src" / "server" / "server.zig").write_text(
+                self.SERVER if server is None else server, encoding="utf-8"
+            )
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "API.md").write_text(api, encoding="utf-8")
+            with patch.object(check_docs, "ROOT", root):
+                return check_docs.check_http_routes_documented()
+
+    def test_documented_routes_report_nothing(self) -> None:
+        self.assertEqual(self._errors("`GET /` serves the UI. Route `/v1/widgets` lists widgets.\n"), [])
+
+    def test_undocumented_route_is_reported(self) -> None:
+        errors = self._errors("`GET /` serves the UI.\n")
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("/v1/widgets", errors[0])
+
+    def test_missing_table_is_reported(self) -> None:
+        errors = self._errors("anything\n", server="const x = 1;\n")
+        self.assertTrue(any("known_endpoints" in e for e in errors), errors)
+
+    def test_root_path_needs_a_whole_token_mention(self) -> None:
+        # `/v1/widgets` contains `/`, so a bare substring check would pass
+        # the root route on the widget mention alone.
+        errors = self._errors("Route `/v1/widgets` lists widgets.\n")
+        self.assertTrue(any("missing route / " in e for e in errors), errors)
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False).result.wasSuccessful())

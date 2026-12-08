@@ -482,6 +482,34 @@ def check_cli_flags_in_readme() -> list[str]:
     return errors
 
 
+def check_http_routes_documented() -> list[str]:
+    """Every route in `known_endpoints` must be named in docs/API.md.
+
+    `known_endpoints` is the server's route table (auth policy, `Allow`
+    header, Anthropic-envelope routing all key off it), so a route added
+    there is public API whether or not anyone documents it. `/social-card.png`
+    shipped documented only because a later pass remembered; gating the
+    table against the API doc makes the next route document itself in the
+    same change or fail here. The root `/` is named by backticked `GET /`
+    style prose, so match it as a whole token rather than a substring.
+    """
+    server = (ROOT / "src" / "server" / "server.zig").read_text(encoding="utf-8", errors="replace")
+    table = re.search(r"const known_endpoints = \[_\]KnownEndpoint\{(.*?)^};", server, re.S | re.M)
+    if not table:
+        return ["src/server/server.zig: could not find known_endpoints table"]
+    paths = re.findall(r'\.path = "([^"]+)"', table.group(1))
+    if not paths:
+        return ["src/server/server.zig: known_endpoints table has no .path entries"]
+
+    api = (ROOT / "docs" / "API.md").read_text(encoding="utf-8", errors="replace")
+    errors: list[str] = []
+    for path in paths:
+        mentioned = path in api if path != "/" else re.search(r"`(?:GET|POST) /`", api) is not None or " `GET /`" in api
+        if not mentioned:
+            errors.append(f"docs/API.md: missing route {path} (declared in src/server/server.zig known_endpoints)")
+    return errors
+
+
 def check_model_enable_flags() -> list[str]:
     """Model -Denable-* flags must be documented and passable through Docker."""
     build = (ROOT / "build.zig").read_text(encoding="utf-8", errors="replace")
@@ -921,6 +949,7 @@ def main() -> int:
     errors.extend(check_kernel_constants())
     errors.extend(check_version_consistency())
     errors.extend(check_cli_flags_in_readme())
+    errors.extend(check_http_routes_documented())
     errors.extend(check_model_enable_flags())
     errors.extend(check_debian_snapshot_pin())
     errors.extend(check_docker_packaging())
