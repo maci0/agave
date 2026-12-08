@@ -19,6 +19,19 @@ if ! command -v java >/dev/null 2>&1; then
     echo "check-w3c: java not on PATH (vnu needs a Java 11+ runtime)" >&2
     exit 1
 fi
+# A present-but-too-old runtime passes the presence check above and then
+# fails inside vnu with an unsupported-class-version error. Enforce the
+# same 11+ floor scripts/doctor.sh reports, so the failure names the
+# requirement here instead of surfacing as a vnu crash.
+java_ver="$(java -version 2>&1 | grep -o 'version "[0-9][0-9]*' | grep -o '[0-9][0-9]*' | head -n1 || true)"
+if [[ -z "$java_ver" ]]; then
+    echo "check-w3c: could not parse java version (vnu needs Java 11+)" >&2
+    exit 1
+fi
+if ((10#$java_ver < 11)); then
+    echo "check-w3c: java $java_ver is older than 11 (vnu needs Java 11+)" >&2
+    exit 1
+fi
 
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT

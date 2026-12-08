@@ -12,7 +12,7 @@
 # `self-hosted`: that is the only form that can reach a checkout with
 # ./models, and it keeps a dispatch from silently landing on a hosted
 # runner that will fail by design.
-set -uo pipefail
+set -euo pipefail
 export LC_ALL=C TZ=UTC
 
 input="${RUNNER_INPUT:-}"

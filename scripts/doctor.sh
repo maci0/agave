@@ -83,7 +83,12 @@ fi
 
 # Static shell analysis. lint-shell.sh owns the 0.9.0 floor its two optional
 # checks arrived in; below it the gate fails, so doctor must not call it ok.
-shellcheck_floor="0.9.0"
+# Read the floor from lint-shell.sh rather than respelling it here, so a bump
+# there cannot leave this probe reporting a stale requirement.
+shellcheck_floor="$(sed -n 's/^readonly shellcheck_floor=//p' scripts/lint-shell.sh | head -n1)"
+if [[ -z "$shellcheck_floor" ]]; then
+    gap shellcheck "could not parse shellcheck_floor from scripts/lint-shell.sh (lint-shell owns the floor)"
+else
 if command -v shellcheck >/dev/null 2>&1; then
     sc_ver="$(shellcheck --version | sed -n '2s/^version: //p')"
     # Field-wise dotted compare, same shape as lint-shell.sh's version_lt.
@@ -103,6 +108,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     fi
 else
     gap shellcheck "not on PATH (zig build lint-shell needs $shellcheck_floor+)"
+fi
 fi
 
 # ruff, resolved the way lint-python.sh resolves it: a PATH ruff already at
