@@ -276,9 +276,18 @@ pub const Request = struct {
 /// would allow 121s). Exclusive at the exact deadline (1000ms with a 1s
 /// limit is not yet timed out; 1001ms is).
 fn requestTimedOut(enqueued_at: i64, now: i64, timeout_sec: u32) bool {
-    const elapsed_ms = now - enqueued_at;
-    const timeout_ms = @as(i64, timeout_sec) * std.time.ms_per_s;
-    return elapsed_ms > timeout_ms;
+    // `timeout_sec` is u32: `@as(i64, timeout_sec) * 1000` overflows i64 (panic
+    // in safe modes, wrap in release) for timeouts above ~292 years of seconds,
+    // which a config value can reach. Compare in seconds + remainder instead:
+    // elapsed > timeout_sec*1000  <=>  elapsed_sec > timeout_sec, or equal
+    // seconds with a nonzero millisecond remainder past the deadline.
+    const elapsed_ms = now -% enqueued_at;
+    if (elapsed_ms < 0) return false;
+    const elapsed_sec = @divFloor(elapsed_ms, @as(i64, std.time.ms_per_s));
+    const elapsed_ms_rem = @mod(elapsed_ms, @as(i64, std.time.ms_per_s));
+    const timeout_sec_i64: i64 = timeout_sec;
+    if (elapsed_sec != timeout_sec_i64) return elapsed_sec > timeout_sec_i64;
+    return elapsed_ms_rem > 0;
 }
 
 /// Mark `req` cancelled when it has exceeded `timeout_sec` since enqueue.
@@ -1542,6 +1551,10 @@ test "requestTimedOut fires one millisecond after the second limit" {
     try std.testing.expect(!requestTimedOut(0, 120_000, 120));
     try std.testing.expect(requestTimedOut(0, 120_001, 120));
     try std.testing.expect(!requestTimedOut(5000, 4000, 1));
+    // u32-max timeout: `timeout_sec * 1000` would overflow i64; the deadline
+    // is ~4.29e12 ms out, so any reachable `now` is still before it.
+    try std.testing.expect(!requestTimedOut(0, 4_000_000_000_000, std.math.maxInt(u32)));
+    try std.testing.expect(requestTimedOut(0, std.math.maxInt(i64), std.math.maxInt(u32)));
 }
 
 test "elapsedSeconds clamps negative to zero" {

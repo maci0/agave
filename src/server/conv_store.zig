@@ -38,6 +38,13 @@ const Message = @import("../chat_template.zig").Message;
 const Role = @import("../chat_template.zig").Role;
 const config = @import("../config.zig");
 
+/// Close a descriptor. `posix.system` is std.c under libc and the raw
+/// syscall without it; a close failure leaves nothing to recover. Same
+/// helper as `durable_file.zig` / `gguf.zig` / `safetensors.zig`.
+fn closeFd(fd: std.posix.fd_t) void {
+    _ = std.posix.system.close(fd);
+}
+
 /// Current on-disk schema. Bump when the envelope is no longer readable.
 pub const format_version: u32 = 1;
 /// Refuse to load a store larger than this (protects against a huge corrupt file).
@@ -400,7 +407,8 @@ fn castId(raw: usize) !u32 {
 /// lost tail were complete, because the next save would then rewrite the file
 /// without it.
 fn scanObject(arr: []const u8, idx: *usize) ![]const u8 {
-    std.debug.assert(idx.* < arr.len and arr[idx.*] == '{');
+    std.debug.assert(idx.* < arr.len);
+    std.debug.assert(arr[idx.*] == '{');
     const start = idx.* + 1;
     var depth: usize = 1;
     var i = start;
@@ -574,7 +582,7 @@ fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
         if (err == error.FileNotFound) return error.FileNotFound;
         return err;
     };
-    defer _ = std.posix.system.close(fd);
+    defer closeFd(fd);
 
     const fsize: usize = blk: {
         if (comptime @import("builtin").os.tag == .linux) {

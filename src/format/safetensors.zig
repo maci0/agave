@@ -2296,83 +2296,13 @@ fn dupeString(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) 
     return copy;
 }
 
+const json_mod = @import("../server/json.zig");
+
 /// Duplicate a JSON string value, unescaping \\, \", \n, \t, \r, \b, \f, \/, and \uXXXX.
+/// Delegates to the server JSON unescaper so lone/invalid surrogates decode
+/// identically everywhere (U+FFFD), instead of a second copy emitting '?'.
 fn dupeUnescaped(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
-    // Fast path: no backslashes means no escapes
-    if (std.mem.findScalar(u8, s, '\\') == null) {
-        return dupeString(allocator, owned, s);
-    }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == '\\' and i + 1 < s.len) {
-            i += 1;
-            switch (s[i]) {
-                '"' => try buf.append(allocator, '"'),
-                '\\' => try buf.append(allocator, '\\'),
-                '/' => try buf.append(allocator, '/'),
-                'n' => try buf.append(allocator, '\n'),
-                't' => try buf.append(allocator, '\t'),
-                'r' => try buf.append(allocator, '\r'),
-                'b' => try buf.append(allocator, 0x08),
-                'f' => try buf.append(allocator, 0x0C),
-                'u' => {
-                    // \uXXXX, parse 4 hex digits as a UTF-16 code unit
-                    if (i + 4 < s.len) {
-                        const hex = s[i + 1 .. i + 5];
-                        const cp = std.fmt.parseInt(u16, hex, 16) catch {
-                            try buf.append(allocator, '\\');
-                            try buf.append(allocator, 'u');
-                            i += 1;
-                            continue;
-                        };
-                        i += 4; // skip hex digits (the +1 below advances past last)
-
-                        // Handle UTF-16 surrogate pairs (\uD800-\uDBFF followed by \uDC00-\uDFFF)
-                        var codepoint: u21 = cp;
-                        if (cp >= 0xD800 and cp <= 0xDBFF) {
-                            if (i + 6 < s.len and s[i + 1] == '\\' and s[i + 2] == 'u') {
-                                const low = std.fmt.parseInt(u16, s[i + 3 .. i + 7], 16) catch 0;
-                                if (low >= 0xDC00 and low <= 0xDFFF) {
-                                    codepoint = 0x10000 + (@as(u21, cp - 0xD800) << 10) + (low - 0xDC00);
-                                    i += 6; // skip \uXXXX low surrogate
-                                } else {
-                                    try buf.append(allocator, '?');
-                                    i += 1;
-                                    continue;
-                                }
-                            } else {
-                                try buf.append(allocator, '?');
-                                i += 1;
-                                continue;
-                            }
-                        }
-
-                        // Encode as UTF-8
-                        var utf8_buf: [4]u8 = undefined;
-                        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch {
-                            try buf.append(allocator, '?');
-                            i += 1;
-                            continue;
-                        };
-                        try buf.appendSlice(allocator, utf8_buf[0..len]);
-                    } else {
-                        try buf.append(allocator, '\\');
-                        try buf.append(allocator, 'u');
-                    }
-                },
-                else => {
-                    try buf.append(allocator, '\\');
-                    try buf.append(allocator, s[i]);
-                },
-            }
-        } else {
-            try buf.append(allocator, s[i]);
-        }
-        i += 1;
-    }
-    const result = try allocator.dupe(u8, buf.items);
+    const result = try json_mod.jsonUnescapeOwned(allocator, s);
     errdefer allocator.free(result);
     try owned.append(allocator, result);
     return result;
@@ -3469,9 +3399,10 @@ test "dupeUnescaped lone high surrogate" {
         owned.deinit(allocator);
     }
 
-    // Lone high surrogate with no low surrogate following → '?'
+    // Lone high surrogate with no low surrogate following → U+FFFD (EF BF BD),
+    // matching `server/json.zig` `jsonUnescapeInto`.
     const result = try dupeUnescaped(allocator, &owned, "\\uD83Dhello");
-    try std.testing.expectEqual(@as(u8, '?'), result[0]);
+    try std.testing.expectEqualSlices(u8, "\xEF\xBF\xBDhello", result);
 }
 
 test "dupeUnescaped basic escapes" {

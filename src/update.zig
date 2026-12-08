@@ -10,7 +10,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const durable = @import("durable_file.zig");
-const display_mod = @import("display.zig");
 const clispec = @import("clispec.zig");
 
 const version = @import("build_options").version;
