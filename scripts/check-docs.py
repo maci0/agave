@@ -619,6 +619,30 @@ def check_ci_runner_pins() -> list[str]:
 # check_docs_workflow_paths reads docs-check.yml itself, so editing
 # golden_tests.yml to a floating runner tag, or docs-check.yml to drop a
 # path, was the one edit this gate could not see.
+#
+# The glob entries below name reads that are not single files, so the
+# workflow paths must carry the same glob or the covered() test passes on a
+# literal that never fires:
+# - "**/*.md" : check_em_dashes rglobs every markdown file outside SKIP_DIRS
+#   except vendor, so an em dash in tools/README.md or benchmarks/README.md
+#   was only checked when some other docs-path file changed in the same push.
+# - "scripts/*.py", "tools/*.py", "tests/*.py" (as directory globs in the
+#   workflow): pep723_requirements rglobs those trees for a `# /// script`
+#   header, so adding fonttools to scripts/perf-gate.py changed the inline
+#   inventory without triggering the notices gate.
+# - "docs/*.mjs" etc: global_bun_requirements scans docs/, scripts/, tools/,
+#   web/, src/ for `bun add -g` lines; docs/render-diagrams.mjs is covered by
+#   docs/** but a new such line in scripts/ was not.
+# - "vendor/react/package.json", "vendor/react-dom/package.json": the shim
+#   manifests production_closure follows via local_package; a dependency
+#   added there changes the shipped closure.
+# - ".github/actions/setup-zig/action.yml": check_ci_runner_pins scans only
+#   workflows, but this composite action is part of the gate configuration
+#   (it reads .zigversion itself); ci.yml path-ignored markdown does not
+#   cover it either, and a broken setup would otherwise only fail a full
+#   push run rather than the docs PR that touched it.
+# The workflow must list every glob below verbatim (or a wider pattern that
+# covered() accepts); keep the two lists in step when a check learns a read.
 DOCS_CHECK_PATH_INPUTS = (
     "README.md",
     "CHANGELOG.md",
@@ -648,6 +672,17 @@ DOCS_CHECK_PATH_INPUTS = (
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",
     ".github/workflows/golden_tests.yml",
+    ".github/actions/setup-zig/action.yml",
+    "vendor/react/package.json",
+    "vendor/react-dom/package.json",
+    "docs/render-diagrams.mjs",
+    # Glob reads: listed as representative instances so covered() checks the
+    # workflow carries a pattern that matches the whole read set. The
+    # workflow entries are the globs themselves; covered() expands `**` and
+    # `/*` but not a trailing `/**` on a file, so instances are used here.
+    "tools/README.md",
+    "scripts/perf-gate.py",
+    "scripts/xctrace_report.py",
 )
 
 
@@ -669,20 +704,27 @@ def check_docs_workflow_paths() -> list[str]:
 
     def covered(rel: str) -> bool:
         for pat in patterns:
-            if pat.endswith("/**"):
+            if pat.startswith("**/"):
+                # `**/*.md` matches at any depth, the form ci.yml uses to
+                # ignore markdown. Without this branch a workflow carrying
+                # that pattern still reports every markdown input uncovered.
+                if fnmatch.fnmatch(rel.rpartition("/")[2], pat[3:]):
+                    return True
+            elif pat.endswith("/**"):
                 if rel.startswith(pat[:-2]):
                     return True
-            elif pat.endswith("/*"):
+            elif pat.endswith("/*") or ("*" in pat.rpartition("/")[2] and "/" in pat):
                 # GitHub path filters: `*` matches within one path segment and
                 # never crosses `/`, which fnmatch's `*` does. Compare the
                 # directory part with the pattern's, and the last segment on
-                # its own, so a `*` cannot swallow a `/`.
-                dir_pattern = pat[:-2]
+                # its own, so a `*` cannot swallow a `/`. Covers `scripts/*`
+                # and `scripts/*.py` alike.
+                dir_pattern, _, file_pattern = pat.rpartition("/")
                 dir_actual, _, name = rel.rpartition("/")
                 if (
                     (dir_pattern == dir_actual or fnmatch.fnmatch(dir_actual, dir_pattern))
                     and name
-                    and fnmatch.fnmatch(name, "*")
+                    and fnmatch.fnmatch(name, file_pattern)
                 ):
                     return True
             elif pat == rel:

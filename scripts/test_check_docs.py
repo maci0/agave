@@ -241,6 +241,22 @@ class DocsWorkflowPathsTest(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("src/main.zig", errors[0])
 
+    def test_double_star_md_covers_markdown_at_any_depth(self) -> None:
+        patterns = [
+            p for p in check_docs.DOCS_CHECK_PATH_INPUTS if p not in {"README.md", "tools/README.md"}
+        ] + ["**/*.md"]
+        self.assertEqual(self._errors(patterns), [])
+
+    def test_extension_glob_covers_matching_suffix_only(self) -> None:
+        patterns = [
+            p
+            for p in check_docs.DOCS_CHECK_PATH_INPUTS
+            if p not in {"scripts/perf-gate.py", "scripts/check-shader-artifacts.sh"}
+        ] + ["scripts/*.py"]
+        errors = self._errors(patterns)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("scripts/check-shader-artifacts.sh", errors[0])
+
     def test_missing_workflow_file_is_reported(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,

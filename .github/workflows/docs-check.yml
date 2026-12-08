@@ -32,6 +32,17 @@ on:
       - '.dockerignore'
       - '.env.example'
       - 'LICENSE'
+      # Wider reads (DOCS_CHECK_PATH_INPUTS): check_em_dashes scans every
+      # markdown file, the notices gate scans PEP 723 headers under
+      # scripts/tools/tests and follows the two shim manifests, and
+      # setup-zig is part of this gate's configuration.
+      - '**/*.md'
+      - 'scripts/*.py'
+      - 'tools/**'
+      - 'tests/*.py'
+      - 'vendor/react/package.json'
+      - 'vendor/react-dom/package.json'
+      - '.github/actions/setup-zig/action.yml'
   pull_request:
     branches: [ main ]
     paths:
@@ -63,6 +74,13 @@ on:
       - '.dockerignore'
       - '.env.example'
       - 'LICENSE'
+      - '**/*.md'
+      - 'scripts/*.py'
+      - 'tools/**'
+      - 'tests/*.py'
+      - 'vendor/react/package.json'
+      - 'vendor/react-dom/package.json'
+      - '.github/actions/setup-zig/action.yml'
   workflow_dispatch:
 
 permissions:
