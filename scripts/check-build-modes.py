@@ -106,7 +106,7 @@ def violations_for(path: Path, rel: str) -> list[str]:
             # Cut at the next command separator so the window cannot reach
             # past this invocation into a following one.
             cut = len(window)
-            for sep in (";", "|", "&&"):
+            for sep in (";", "&", "|", "&&", "||"):
                 pos = window.find(sep)
                 if pos != -1:
                     cut = min(cut, pos)
@@ -117,11 +117,15 @@ def violations_for(path: Path, rel: str) -> list[str]:
                     f"to Debug; use -OReleaseSafe (or zig build test): {snippet}"
                 )
                 break
-        if any(flag in line for flag in TIMING_FLAGS) and DEBUG_BINARY in line:
-            errors.append(
-                f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "
-                f"not the shipped ReleaseFast agave: {snippet}"
-            )
+        # Judge timing per command: a debug binary in one `;`-separated
+        # command must not condemn a shipped-binary timing run in the next.
+        for command in re.split(r"[;|&]|\|\||&&", line):
+            if any(flag in command for flag in TIMING_FLAGS) and DEBUG_BINARY in command:
+                errors.append(
+                    f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "
+                    f"not the shipped ReleaseFast agave: {snippet}"
+                )
+                break
         if DEBUG_BINARY in line and "agave-bench" in line:
             errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
     return errors

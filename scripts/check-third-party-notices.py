@@ -63,9 +63,38 @@ def find_root() -> Path:
 
 
 def strip_jsonc(text: str) -> str:
-    """Drop // and /* */ comments so json.loads accepts package.json."""
-    without_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return re.sub(r"^\s*//.*$", "", without_block, flags=re.MULTILINE)
+    """Drop // and /* */ comments so json.loads accepts package.json.
+
+    String literals are copied verbatim: a value holding comment markers
+    is data, not a comment, and deleting it would corrupt the manifest.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            j = i + 1
+            while j < len(text):
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = len(text) if end == -1 else end + 2
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def read_lock(root: Path) -> dict[str, dict[str, dict[str, str]]]:

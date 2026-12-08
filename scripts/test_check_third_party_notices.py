@@ -241,6 +241,16 @@ class ListedPep508Test(unittest.TestCase):
             self.assertEqual(notices.listed_pep508(path), {"@resvg/resvg-js==2.6.2"})
 
 
+class StripJsoncTest(unittest.TestCase):
+    def test_block_comment_markers_inside_strings_survive(self) -> None:
+        text = '{"description": "/*keep*/", "dependencies": {}}'
+        self.assertEqual(notices.json.loads(notices.strip_jsonc(text))["description"], "/*keep*/")
+
+    def test_real_comments_are_still_dropped(self) -> None:
+        text = "// lead\n" + '{"a": 1}' + " /* trail */"
+        self.assertEqual(notices.json.loads(notices.strip_jsonc(text)), {"a": 1})
+
+
 class RealTreeTest(unittest.TestCase):
     """The tree as committed: what the headers require is what the file records."""
 

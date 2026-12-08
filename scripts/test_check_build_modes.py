@@ -54,6 +54,20 @@ class TestZigTestMode(unittest.TestCase):
         self.assertEqual([], errs)
 
 
+class TestMultiCommandLine(unittest.TestCase):
+    def test_bare_test_before_ampersand_is_flagged(self) -> None:
+        errs = violations_for("x.sh", "zig test a.zig & zig test -OReleaseSafe b.zig\n")
+        self.assertTrue(any("defaults" in e for e in errs), errs)
+
+    def test_timing_flag_in_later_command_is_not_debug(self) -> None:
+        errs = violations_for("x.sh", "echo agave-debug; ./zig-out/bin/agave m.gguf --profile\n")
+        self.assertEqual([], errs)
+
+    def test_debug_without_timing_in_later_command_passes(self) -> None:
+        errs = violations_for("x.sh", "./zig-out/bin/agave-debug m.gguf; ./zig-out/bin/agave m.gguf --profile\n")
+        self.assertEqual([], errs)
+
+
 class TestTimingBinary(unittest.TestCase):
     def test_profile_on_debug_binary_is_flagged(self) -> None:
         errs = violations_for("x.sh", "./zig-out/bin/agave-debug model.gguf --profile\n")
