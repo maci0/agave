@@ -4,7 +4,7 @@ Claims in this file are checked against source by the threat-model pass. If one
 disagrees with the code, the code wins; see the docs-vs-code check at the end of
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#4-mitigations-map).
 
-- **Last reviewed:** 2026-12-08 (follow-up: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`)
+- **Last reviewed:** 2026-12-08 (follow-up after `46058b19`/`d01df811`: HTTP port collision with distributed ports noted; compose and peer-discovery anchors re-verified; binary hardening claims now in threat model). Prior: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`
 
 ## Supported versions
 
@@ -56,9 +56,12 @@ trust domain. See T4, T9 in
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 
 `docker-compose.yml` publishes the API port on 127.0.0.1 by default
-(`docker-compose.yml:31-32`) and requires `AGAVE_API_KEY` (`:36`). The
+(`docker-compose.yml:32`) and requires `AGAVE_API_KEY` (`:36`). The
 distributed ports are not published by compose; a raw `docker run` of the
-image does not get that isolation.
+image does not get that isolation. Nothing reserves 49454-49456 against
+`--port`/`AGAVE_PORT` (`src/main.zig:171,173,175,177`, port parse `:1340`):
+setting the HTTP port to a distributed port collides at bind on a
+TP/PP/disagg host instead of being refused up front.
 
 ## Operator notes
 
