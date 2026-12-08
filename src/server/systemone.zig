@@ -587,3 +587,48 @@ test "parseRequest owns every slice and unescapes keys" {
         try std.testing.expect(p < body_lo or p >= body_hi);
     }
 }
+
+test "fuzz: parseRequest over hostile /v1/systemone bodies" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            const a = std.testing.allocator;
+            var frag: [128]u8 = undefined;
+            smith.bytesWithHash(&frag, 0);
+            const frag_len = smith.indexWithHash(frag.len + 1, 1);
+            for (frag[0..frag_len]) |*b| {
+                if (b.* < 0x20 or b.* == '"' or b.* == '\\') b.* = 'x';
+            }
+            const kinds = [_][]const u8{ "noul", "choice", "score", "bogus" };
+            const kind = kinds[smith.indexWithHash(kinds.len, 2)];
+            const criteria: []const u8 = switch (smith.indexWithHash(3, 3)) {
+                0 => "{\"a\":\"x\",\"b\":\"y\"}",
+                1 => "[\"lo\",{\"label\":\"hi\",\"description\":\"d\"}]",
+                else => frag[0..frag_len],
+            };
+            var body: [512]u8 = undefined;
+            var bw = std.Io.Writer.fixed(&body);
+            bw.writeAll("{\"state\":\"") catch return;
+            bw.writeAll(frag[0..@min(frag_len, 32)]) catch return;
+            bw.writeAll("\",\"questions\":{\"q") catch return;
+            bw.writeAll(frag[0..@min(frag_len, 8)]) catch return;
+            bw.writeAll("\":{\"type\":\"") catch return;
+            bw.writeAll(kind) catch return;
+            bw.writeAll("\",\"instructions\":\"go\",\"criteria\":") catch return;
+            bw.writeAll(criteria) catch return;
+            bw.writeAll("}}}") catch return;
+            const input = if (smith.valueWithHash(u8, 4) & 1 == 0) bw.buffered() else frag[0..frag_len];
+            var req = parseRequest(a, input) catch return;
+            defer req.deinit();
+            try std.testing.expect(req.questions.len >= 1 and req.questions.len <= max_questions);
+            for (req.questions) |q| {
+                try std.testing.expect(q.name.len <= max_name_len);
+                try std.testing.expect(q.labelCount() <= max_choices);
+                var prompt: [2048]u8 = undefined;
+                if (renderPrompt(&prompt, req.state, q)) |p| {
+                    try std.testing.expect(p.len > 0);
+                    try std.testing.expect(std.mem.find(u8, p, req.state) != null);
+                }
+            }
+        }
+    }.f, .{});
+}

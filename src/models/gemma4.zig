@@ -3451,6 +3451,44 @@ test "Gemma4 exportKvPrefix rejects positions beyond capacity" {
     try std.testing.expectEqual(dst.len, m.exportKvPrefix(&dst, cap));
 }
 
+test "fuzz: importKvPrefix over hostile KV blobs" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            const allocator = std.testing.allocator;
+            const cap: usize = 4;
+            const kvd: usize = 2;
+            const keys = try allocator.alloc(f32, cap * kvd);
+            defer allocator.free(keys);
+            const vals = try allocator.alloc(f32, cap * kvd);
+            defer allocator.free(vals);
+            @memset(keys, 0);
+            @memset(vals, 0);
+            var layer_tables: [2][1][]f32 = undefined;
+            var cpu_be: backend_mod.CpuBackend = .{};
+            var m = kvOnlyModel(keys, vals, &layer_tables, &cpu_be);
+            m.kv_seq_len = 0;
+            var blob: [prefix_header.Header.size + cap * kvd * @sizeOf(f32) * 2]u8 = undefined;
+            @memset(&blob, 0);
+            if (smith.valueWithHash(u8, 0) & 1 == 0) {
+                _ = prefix_header.write(&blob, m.prefixHeader(cap));
+                smith.bytesWithHash(blob[prefix_header.Header.size..], 1);
+            } else {
+                smith.bytesWithHash(&blob, 2);
+            }
+            const blob_len = smith.indexWithHash(blob.len + 1, 3);
+            const n_tokens = smith.indexWithHash(cap + 3, 4);
+            const before_kv = m.kv_seq_len;
+            const ok = m.importKvPrefix(blob[0..blob_len], n_tokens);
+            if (ok) {
+                try std.testing.expectEqual(n_tokens, m.kv_seq_len);
+                try std.testing.expect(n_tokens <= cap);
+            } else {
+                try std.testing.expectEqual(before_kv, m.kv_seq_len);
+            }
+        }
+    }.f, .{});
+}
+
 test "fuzz: all gemma4 functions" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
