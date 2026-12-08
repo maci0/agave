@@ -860,19 +860,47 @@ echo "Action pins OK: every external action in .github/workflows and .github/act
 # enforced them, so a new workflow copied from a tutorial would ship the
 # defaults silently. Scan every workflow file, same loop as the action
 # pins above, so a new file is covered without extending a list.
+#
+# Presence of `contents: read` alone is not the gate: a top-level block
+# gains `contents: write` beside it and every presence test still passes.
+# The read grant must be the only top-level grant (plus the scalar
+# `permissions: read-all` spelling, which grants nothing more), and the
+# one job-level widening this tree needs is named below so a second
+# `*: write` grant added anywhere cannot pass by the same omission.
+# Grants not listed for the docker-build job fail closed here.
 gha_perm_fail=0
 for wf in .github/workflows/*.yml; do
     [[ -e "$wf" ]] || continue
     if ! grep -q '^permissions:' "$wf"; then
         echo "check-pins: $wf has no top-level permissions: block; default token scope is repository-configured and may be writable" >&2
         gha_perm_fail=1
+    elif grep -q '^permissions: read-all' "$wf"; then
+        : # read-all grants read everywhere and nothing more; nothing to forbid
     elif ! grep -q '^permissions:$' "$wf"; then
-        echo "check-pins: $wf top-level permissions must be the block form with contents: read" >&2
+        echo "check-pins: $wf top-level permissions must be the block form with contents: read (or read-all)" >&2
         gha_perm_fail=1
     elif ! sed -n '/^permissions:/,/^[^[:space:]]/p' "$wf" | grep -q '^[[:space:]]*contents: read'; then
         echo "check-pins: $wf top-level permissions must grant contents: read" >&2
         gha_perm_fail=1
+    elif sed -n '/^permissions:/,/^[^[:space:]]/p' "$wf" | grep -qE '^[[:space:]]*[a-z-]+:[[:space:]]*(write|none)'; then
+        extra_perm="$(sed -n '/^permissions:/,/^[^[:space:]]/p' "$wf" | grep -E '^[[:space:]]*[a-z-]+:[[:space:]]*(write|none)' | head -n1 | sed 's/^[[:space:]]*//')"
+        echo "check-pins: $wf top-level permissions grant more than contents: read ($extra_perm); a write grant beside the read grant passed every presence test" >&2
+        gha_perm_fail=1
     fi
+    # Job-level blocks indent wider than the top level. The only one this
+    # tree grants is ci.yml docker-build's actions: write (GHA build cache
+    # export), beside contents: read. Any other write grant, and any job
+    # block in any other workflow, fails here.
+    while IFS= read -r job_perm; do
+        [[ -n "$job_perm" ]] || continue
+        case "$wf:$job_perm" in
+        .github/workflows/ci.yml:actions:write) ;;
+        *)
+            echo "check-pins: $wf job-level permission '$job_perm' is not the one allowed grant (ci.yml docker-build actions: write)" >&2
+            gha_perm_fail=1
+            ;;
+        esac
+    done <<<"$(grep -E '^[[:space:]]{6,}[a-z-]+: write' "$wf" | sed 's/^[[:space:]]*//;s/: write$/:write/' | LC_ALL=C sort -u || true)"
     while IFS= read -r checkout_line; do
         [[ -n "$checkout_line" ]] || continue
         checkout_lineno="$(printf '%s' "$checkout_line" | cut -d: -f1)"
@@ -886,6 +914,34 @@ if ((gha_perm_fail)); then
     exit 1
 fi
 echo "Workflow token scope OK: every workflow is contents: read and every checkout sets persist-credentials: false"
+
+# Network fetches that can hang must carry their own bound. The CI installs
+# already do (ci.yml shellcheck fetch, install-vulkan-sdk.sh key fetch):
+# --retry with --connect-timeout and --max-time, so a stalled host fails in
+# seconds instead of holding the job to its timeout. fetch-changelogs.sh's
+# changelog curl carried none of it, so a manual refresh could wait on a
+# dead host indefinitely. Requiring the flags on every curl line in scripts/
+# (the one shell tree lint-shell gates) keeps a future fetch from dropping
+# them unnoticed; the workflow inline fetch is checked beside them.
+fetch_bounds_fail=0
+for fetch_file in scripts/*.sh .github/workflows/ci.yml; do
+    [[ -e "$fetch_file" ]] || continue
+    while IFS= read -r curl_line; do
+        [[ -n "$curl_line" ]] || continue
+        curl_lineno="$(printf '%s' "$curl_line" | cut -d: -f1)"
+        context="$(sed -n "${curl_lineno},$((curl_lineno + 2))p" "$fetch_file")"
+        if ! grep -q -- '--max-time' <<<"$context" || ! grep -q -- '--connect-timeout' <<<"$context"; then
+            echo "check-pins: $fetch_file:$curl_lineno curl without --connect-timeout/--max-time (bounded fetches only; a hung host holds the step)" >&2
+            fetch_bounds_fail=1
+        fi
+    # Executable fetches only: an echo example or a comment naming curl is
+    # not a fetch, and neither is this grep's own pattern line.
+    done <<<"$(grep -nE '(^|[;&|[:space:]!])curl[[:space:]]+-' "$fetch_file" | grep -vE ':[[:space:]]*(#|echo |grep )' || true)"
+done
+if ((fetch_bounds_fail)); then
+    exit 1
+fi
+echo "Network fetch bounds OK: every curl in scripts/ and ci.yml carries --connect-timeout and --max-time"
 
 # Every third-party requirement names one version. A range ("torch>=2.10",
 # "oxlint@^1.57.0", "~1.2") resolves to a different tree on every resolve, so

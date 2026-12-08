@@ -619,6 +619,84 @@ class CheckPinsWorkflowTokenScopeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("persist-credentials: false", result.stderr)
 
+    def test_write_grant_beside_read_grant_at_top_level_fails(self) -> None:
+        """Presence of `contents: read` alone passed: a `contents: write`
+        beside it widened every job's token with no red check."""
+        docs = self.root / ".github/workflows/docs-check.yml"
+        text = docs.read_text(encoding="utf-8")
+        docs.write_text(
+            text.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n"), encoding="utf-8"
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("top-level permissions", result.stderr)
+
+    def test_extra_top_level_write_grant_fails(self) -> None:
+        """`contents: read` plus `packages: write` still contains the read
+        grant the presence test looked for; the block must hold nothing else."""
+        docs = self.root / ".github/workflows/docs-check.yml"
+        text = docs.read_text(encoding="utf-8")
+        docs.write_text(
+            text.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  packages: write\n"),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("grant more than contents: read", result.stderr)
+        self.assertIn("packages: write", result.stderr)
+
+    def test_unlisted_job_level_write_grant_fails(self) -> None:
+        """Only ci.yml docker-build's actions: write is granted. A second
+        job-level write grant anywhere else widened that job's token past
+        the named exception."""
+        golden = self.root / ".github/workflows/golden_tests.yml"
+        text = golden.read_text(encoding="utf-8")
+        golden.write_text(
+            text.replace(
+                "  golden-tests:\n",
+                "  golden-tests:\n    permissions:\n      contents: read\n      packages: write\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("job-level permission 'packages:write'", result.stderr)
+
+
+class CheckPinsFetchTimeoutTest(unittest.TestCase):
+    """Every curl in scripts/ carries retry and a time bound."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        # fetch-changelogs.sh is not in FIXTURE_FILES (check-pins does not
+        # read it today); stage it beside the checker so this case can
+        # mutate the copy the gate reads.
+        self.fixture = CheckPinsFixture(self.root)
+        shutil.copy2(REPO / "scripts" / "fetch-changelogs.sh", self.root / "scripts" / "fetch-changelogs.sh")
+
+    def test_bounded_fetch_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Network fetch bounds OK", result.stdout)
+
+    def test_unbounded_curl_fails(self) -> None:
+        """Dropping --max-time/--connect-timeout leaves a hung host holding
+        the refresh (or CI step) until the job timeout."""
+        script = self.root / "scripts" / "fetch-changelogs.sh"
+        text = script.read_text(encoding="utf-8")
+        script.write_text(
+            text.replace("--connect-timeout 10 --max-time 60 ", ""),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("curl", result.stderr)
+        self.assertIn("--max-time", result.stderr)
+
 
 class CheckPinsGlslangPinTest(unittest.TestCase):
     """The glslangValidator pin and docs/KERNELS.md restatement agree."""

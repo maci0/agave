@@ -75,7 +75,9 @@ Source: https://github.com/$repo/releases"
 fetch_url() {
     local name="$1" url="$2"
     echo "  $name ($url)"
-    if ! curl -fsSL "$url" -o "$STAGE/${name}.body" 2>>"$STAGE/${name}.err"; then
+    # Bounded like the CI fetches (scripts/install-vulkan-sdk.sh): a hung
+    # changelog host otherwise holds this manual refresh indefinitely.
+    if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 60 "$url" -o "$STAGE/${name}.body" 2>>"$STAGE/${name}.err"; then
         echo "    ! $url: $(head -n1 "$STAGE/${name}.err" 2>/dev/null)" >&2
     fi
     publish "$name" <<<"# $name, Changelog (fetched $DATE)
