@@ -628,9 +628,13 @@
   }
 
   /* Secondary actions stay out of the way until their row, or the enclosing
-     `group` (a message), is hovered or focused, and are always visible where hover does not exist. */
+     `group` (a message), is hovered or focused, and are always visible where hover does not exist.
+     `pointer-events: none` while hidden: opacity alone leaves an invisible
+     44px button clickable at the spot where it will appear, so a pointer
+     user can activate Copy without ever seeing it (WCAG 2.4.7 spillover). */
   .agave-reveal {
     opacity: 0;
+    pointer-events: none;
     transition: opacity 0.15s;
   }
 
@@ -640,12 +644,14 @@
   .group:focus-within .agave-reveal,
   .agave-reveal:focus-visible {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
 @media (hover: none) {
   .agave-reveal {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -719,5 +725,29 @@
      the page without a pointer. There is no hover to bring them back. */
   .agave-reveal {
     opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-contrast: more) {
+  /* One step up the existing ramp per text token, in each scheme: the base
+     steps already clear 4.5:1, so this buys margin for readers who asked the
+     OS for more, without inventing colors outside the reviewed sets. */
+  :root {
+    --color-faint: #aba39b;
+    --color-muted-foreground: #ebe3db;
+    --color-border: #8a837c;
+    --color-input: #8a837c;
+    --color-border-strong: #ebe3db;
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root {
+      --color-faint: #5f5750;
+      --color-muted-foreground: #2a2522;
+      --color-border: #6b625b;
+      --color-input: #6b625b;
+      --color-border-strong: #2a2522;
+    }
   }
 }
