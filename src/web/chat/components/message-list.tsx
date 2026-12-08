@@ -211,7 +211,7 @@ return (
     id="chat"
     ref={ref}
     role="log"
-    aria-label="Chat messages"
+    aria-label="Conversation"
     aria-live="off"
     aria-busy={props.streaming}
     tabIndex={0}

@@ -312,7 +312,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
       id="chat"
       ref={logRef}
       role="log"
-      aria-label="Chat messages"
+      aria-label="Conversation"
       aria-live="off"
       aria-busy={sending}
       tabIndex={0}
@@ -532,7 +532,7 @@ const Shell = () => {
       <SkipLink href="#prompt">Skip to message input</SkipLink>
       <ShellHeader busy={busy} hasMessages={chat.messages.length > 0} onClear={function () { chat.clearChat(loader.focusPrompt); }} />
       <ModelBar loader={loader} />
-      <main aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
+      <main aria-label="Conversation" className="flex min-h-0 flex-1 flex-col">
         {/* Plain text, no live region. This line names a state on every
             render, and a live region on it read "Load a GGUF model to begin"
             over whatever the reader was on, then each download tick on top of

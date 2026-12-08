@@ -44,7 +44,7 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
   onSelect: (id: string) => void;
   onDelete: (id: string) => boolean;
 }) => {
-  const label = conversation.title ?? 'New chat';
+  const label = conversation.title ?? 'Untitled conversation';
   /* The active row is the one the user is in. Selecting it again is a no-op,
      and a disabled copy says so instead of loading the same log back. */
   const isActive = conversation.active === true;
@@ -58,7 +58,7 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
       <button
         type="button"
         onClick={function () { onSelect(conversation.id); }}
-        aria-label={label.trim() === '' ? 'New chat' : label}
+        aria-label={label.trim() === '' ? 'Untitled conversation' : label}
         aria-current={isActive ? 'true' : undefined}
         disabled={streaming || isActive}
         title={isActive ? 'Current conversation' : undefined}
@@ -125,7 +125,7 @@ const ConversationList = ({ conversations, loadError, streaming, onSelect, onDel
 export const Sidebar = (props: SidebarProps) => (
   <div className="flex h-full w-full flex-col bg-card">
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-divider px-3 py-3">
-      <h2 id="sidebar-heading" className="font-mono text-xs font-medium text-faint">Chats</h2>
+      <h2 id="sidebar-heading" className="font-mono text-xs font-medium text-faint">Conversations</h2>
       <div className="flex shrink-0 items-center gap-1.5">
         <Button type="button" variant="primaryOutline" size="sm" onClick={props.onNew} disabled={props.streaming} aria-label="New conversation">
           <NewIcon className="size-4" aria-hidden="true" />

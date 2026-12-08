@@ -372,7 +372,7 @@ type ConversationsInput = {
 const conversationLabel = (conversations: Array<ConvRecord>, id: string): string => {
   const target = conversations.find((conversation) => conversation.id === id);
   const title = target?.title?.trim();
-  return title === '' || title === undefined ? 'New chat' : title;
+  return title === '' || title === undefined ? 'Untitled conversation' : title;
 };
 
 /** Selecting, creating, clearing and deleting a conversation. */

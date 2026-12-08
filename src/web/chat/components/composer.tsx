@@ -244,7 +244,7 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
   const onStrayDrop = useCallback((event: globalThis.DragEvent) => {
     event.preventDefault();
     if (event.type === 'dragover') {return;}
-    if (event.target instanceof Element && event.target.closest('form[aria-label="Chat"]') !== null) {return;}
+    if (event.target instanceof Element && event.target.closest('form[aria-label="Conversation"]') !== null) {return;}
     if (event.dataTransfer?.types.includes('Files') === true) {
       props.onDropRejected(props.vision
         ? 'Drop the image on the message box below.'
@@ -311,7 +311,7 @@ export const Composer = (props: ComposerProps) => {
 
   return (
     <form
-      aria-label="Chat"
+      aria-label="Conversation"
       onSubmit={form.onSubmit}
       onDragOver={function (event) {
         event.preventDefault();
