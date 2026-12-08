@@ -12,6 +12,12 @@ on:
       # path-filter order, so it has to stay after the '**/*.md' it overrides.
       - '!THIRD_PARTY_NOTICES.md'
       - 'docs/**'
+      # docs/KERNELS.md restates the glslangValidator pin from
+      # scripts/check-shader-artifacts.sh and fmt-check's check-pins greps it,
+      # so a pin bump that leaves the restatement stale must be red here too.
+      # Re-inclusion after the '**/*.md' and 'docs/**' it overrides, same
+      # ordering rule as the notices negation above.
+      - '!docs/KERNELS.md'
       - 'LICENSE'
       - '.planning/**'
   pull_request:
@@ -20,6 +26,7 @@ on:
       - '**/*.md'
       - '!THIRD_PARTY_NOTICES.md'
       - 'docs/**'
+      - '!docs/KERNELS.md'
       - 'LICENSE'
       - '.planning/**'
   workflow_dispatch:

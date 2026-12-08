@@ -758,11 +758,13 @@ def check_ci_runner_pins() -> list[str]:
 #   mermaid blocks: deleting a diagram PNG was invisible outside docs/**.
 # - docs/brand/README.md links scripts/build-brand.ts (check_links resolves
 #   it), and check_links resolves every non-md link target in docs/, so a
-#   deleted or renamed target file must trigger this gate: "src/**",
-#   "web/**", "tools/**" and "research/**" carry that today. The filter has
-#   no "scripts/**" (only per-extension scripts globs), so a linked scripts/
-#   target with another extension stays uncovered until its extension glob
-#   is added here.
+#   deleted or renamed target file must trigger this gate. The filter carries
+#   the whole "scripts/**" tree now (both triggers): per-extension globs
+#   alone left other extensions uncovered, and check_links targets are not
+#   extension-bound (a linked scripts/ target with another extension stayed
+#   invisible until its glob was added). The whole-tree entry is pinned by
+#   the scripts/conv-store-backup.sh and scripts/systemd/* instances below,
+#   not by extension instances alone.
 # - "docs/*.mjs" etc: global_bun_requirements scans docs/, scripts/, tools/,
 #   web/, src/ for `bun add -g` lines; docs/render-diagrams.mjs is covered by
 #   docs/** but a new such line in scripts/ was not.
@@ -854,6 +856,12 @@ DOCS_CHECK_PATH_INPUTS = (
     "web/agave.ts",
     "scripts/conv-store-backup.sh",
     "scripts/build-brand.ts",
+    # Non-code scripts/ reads: the systemd unit contents are pinned by
+    # check_docker_packaging's build.zig install lines, and check_links
+    # resolves docs targets under scripts/ regardless of extension. These
+    # instances pin the whole scripts tree, not only per-extension globs.
+    "scripts/systemd/agave.service",
+    "scripts/systemd/agave-backup-alert@.service",
     # tests/ line-ref targets (LINE_REF_RE admits tests/...:(line) citations):
     # a zig instance pins "tests/**", not only the .py globs.
     "tests/sdpa_oracle.zig",
