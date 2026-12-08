@@ -17,9 +17,13 @@ actually run and fails on:
     seed and virtual clock.
 
 Entries whose model file is missing are reported as skipped, never as passes:
-a gate that silently measures nothing reads like a healthy gate. Exit code 2
-means the gate could not run at all (no binary, malformed baselines), 1 means
-a real regression, 0 means every runnable entry held.
+a gate that silently measures nothing reads like a healthy gate. A run that
+generated no tokens, or returned no decode throughput, is refused as a failed
+entry rather than measured at zero. Exit code 2 means the gate could not run
+at all (no binary, malformed baselines), 1 means a real regression or a failed
+entry, 0 means every runnable entry held. `--update-baselines` still exits 1
+when any entry failed, so a partially poisoned recording cannot read as a
+success.
 """
 
 from __future__ import annotations
@@ -147,7 +151,18 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> float:
     best = 0.0
     for _ in range(BENCHMARK_REPEATS):
         measured = run_benchmark(binary, entry, root)
-        best = max(best, float(measured.get("decode_tps", 0.0)))
+        tokens = measured.get("decode_tokens")
+        if tokens is None or float(tokens) <= 0:
+            raise GateError(
+                f"{entry['name']}: benchmark generated no decode tokens "
+                f"(decode_tokens={tokens!r}); refusing to measure an empty run"
+            )
+        tps_raw = measured.get("decode_tps")
+        if tps_raw is None:
+            raise GateError(f"{entry['name']}: benchmark output has no decode_tps; refusing to measure it as 0.0")
+        best = max(best, float(tps_raw))
+    if best <= 0.0:
+        raise GateError(f"{entry['name']}: benchmark reported decode_tps {best}; refusing to measure an empty run")
     return best
 
 
@@ -234,6 +249,12 @@ def main() -> int:
                 entry["decode_tps"] = round(measured[entry["name"]], 1)
         baselines_path.write_text(json.dumps({"entries": entries}, indent=2) + "\n")
         print(f"perf-gate: wrote {len(measured)} measured baselines to {BASELINES}")
+        for note in skipped:
+            print(f"perf-gate: skipped {note}")
+        for failure in failures:
+            print(f"perf-gate: FAIL {failure}", file=sys.stderr)
+        if failures:
+            return 1
         return 0
 
     for note in skipped:

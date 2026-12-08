@@ -66,14 +66,18 @@ class CheckEntry(unittest.TestCase):
         "determinism": False,
     }
 
+    def helper(self, tps: float) -> dict[str, float]:
+        # Shape of `agave --benchmark --json` (src/main.zig runBenchmark).
+        return {"decode_tps": tps, "decode_tokens": 512}
+
     def test_within_tolerance_passes(self) -> None:
-        with patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 96.0}):
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(96.0)):
             _, tps, failures = perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
         self.assertEqual(tps, 96.0)
         self.assertEqual(failures, [])
 
     def test_regression_past_tolerance_fails(self) -> None:
-        with patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 90.0}):
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(90.0)):
             _, _, failures = perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
         self.assertEqual(len(failures), 1)
         self.assertIn("10.0% under", failures[0])
@@ -81,7 +85,7 @@ class CheckEntry(unittest.TestCase):
     def test_entry_without_a_baseline_only_reports(self) -> None:
         entry = dict(self.ENTRY)
         del entry["decode_tps"]
-        with patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 1.0}):
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(1.0)):
             _, tps, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertEqual(tps, 1.0)
         self.assertEqual(failures, [])
@@ -89,17 +93,38 @@ class CheckEntry(unittest.TestCase):
     def test_nondeterministic_generation_fails(self) -> None:
         entry = dict(self.ENTRY, determinism=True)
         with (
-            patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 100.0}),
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
             patch.object(perf_gate, "run_greedy", side_effect=["one", "two"]),
         ):
             _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertEqual(len(failures), 1)
         self.assertIn("differs between two runs", failures[0])
 
+    def test_zero_token_run_is_refused(self) -> None:
+        # EOG on the first token makes gen_count 0 and decode_tps 0.0; with no
+        # baseline that used to pass, and `--update-baselines` wrote a 0.0
+        # floor every later run passes against.
+        entry = dict(self.ENTRY)
+        del entry["decode_tps"]
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 0.0, "decode_tokens": 0}),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("no decode tokens", str(caught.exception))
+
+    def test_missing_decode_tps_is_refused(self) -> None:
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value={"decode_tokens": 512}),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
+        self.assertIn("no decode_tps", str(caught.exception))
+
     def test_identical_generation_passes(self) -> None:
         entry = dict(self.ENTRY, determinism=True)
         with (
-            patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 100.0}),
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
             patch.object(perf_gate, "run_greedy", side_effect=["same", "same"]),
         ):
             _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
@@ -126,6 +151,28 @@ class MainSkips(unittest.TestCase):
                 patch("sys.argv", ["perf-gate.py"]),
             ):
                 self.assertEqual(perf_gate.main(), 0)
+
+
+class MainUpdateBaselines(unittest.TestCase):
+    def test_update_baselines_exits_1_when_an_entry_failed(self) -> None:
+        # Recording must not read as success when an entry failed: a partial
+        # write at exit 0 looks like a verified baseline set.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build.zig.zon").write_text("")
+            (root / "benchmarks").mkdir()
+            path = root / "benchmarks" / "baselines.json"
+            path.write_text(json.dumps({"entries": [{"name": "e", "model": "m.gguf", "backend": "cpu"}]}))
+            (root / "m.gguf").write_text("")
+            binary = root / perf_gate.BINARY
+            binary.parent.mkdir(parents=True)
+            binary.write_text("")
+            with (
+                patch.object(perf_gate, "find_root", return_value=root),
+                patch.object(perf_gate, "check_entry", side_effect=perf_gate.GateError("boom")),
+                patch("sys.argv", ["perf-gate.py", "--update-baselines"]),
+            ):
+                self.assertEqual(perf_gate.main(), 1)
 
 
 if __name__ == "__main__":
