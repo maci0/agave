@@ -231,7 +231,12 @@ pub const DFlash2Model = struct {
             defer ids.deinit(allocator);
             var it = std.mem.tokenizeScalar(u8, ids_str, ',');
             while (it.next()) |tok| {
-                const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch continue;
+                // Skipping a malformed entry shifts every later id; the count
+                // check below then blames a wrong length, not the bad token.
+                const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch |err| {
+                    std.log.err("dflash2: target_layer_ids entry '{s}' is not a valid layer id: {s}", .{ tok, @errorName(err) });
+                    return error.MissingTensor;
+                };
                 try ids.append(allocator, id);
             }
             if (ids.items.len != self.n_layers) {

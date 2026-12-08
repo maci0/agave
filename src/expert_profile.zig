@@ -152,7 +152,10 @@ pub const ExpertProfile = struct {
         defer allocator.free(data);
         var got: usize = 0;
         while (got < fsize) {
-            const n = std.posix.read(fd, data[got..]) catch break;
+            const n = std.posix.read(fd, data[got..]) catch |err| {
+                std.log.warn("expert profile: read failed for {s} after {d}/{d} bytes: {}", .{ path, got, fsize, err });
+                break;
+            };
             if (n == 0) break;
             got += n;
         }

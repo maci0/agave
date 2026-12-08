@@ -3729,7 +3729,12 @@ fn initAndRun(
             // Matches llama.cpp which processes at native resolution.
             const target_size: u32 = if (ve.use_native_resolution) blk: {
                 const grid: u32 = ve.patch_size * 2;
-                const orig = image.getImageDimensions(g_io, image_path) catch break :blk ve.image_size;
+                const orig = image.getImageDimensions(g_io, image_path) catch |err| {
+                    // Fall back to the default size, but say so: a wrong size
+                    // otherwise looks like a model or vision bug.
+                    std.log.warn("could not read dimensions of image '{s}' ({}); using default vision size {d}", .{ image_path, err, ve.image_size });
+                    break :blk ve.image_size;
+                };
                 const side = @max(orig.width, orig.height);
                 const rounded = (@divCeil(side, grid)) * grid;
                 if (rounded > ve.image_size) {

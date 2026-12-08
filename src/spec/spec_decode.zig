@@ -249,7 +249,12 @@ pub fn draftMtp(state: *SpecState, model: *Model, last_token: u32) u32 {
     const effective_k = @min(state.k, max_depth);
     var prev_tok = last_token;
     while (n < effective_k and n < max_draft_tokens) {
-        const tok = model.mtpForward(prev_tok, n) catch break;
+        const tok = model.mtpForward(prev_tok, n) catch |err| {
+            // Truncated draft is safe (verify covers only n tokens), but a
+            // persistently failing MTP head would silently disable the mode.
+            std.log.warn("spec mtp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         state.draft_tokens[n] = tok;
         prev_tok = tok; // Chain: each draft uses the previous draft token
         n += 1;
@@ -369,7 +374,10 @@ pub fn draftEagle(state: *SpecState, target_model: Model, draft_model: Model, la
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         // Draft step: use context hidden from the previous (target or draft) forward pass.
-        tok = draft_model.eagleForward(tok, context_hidden) catch break;
+        tok = draft_model.eagleForward(tok, context_hidden) catch |err| {
+            std.log.warn("spec eagle: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         state.draft_tokens[n] = tok;
         n += 1;
         // For subsequent draft steps, condition on the DRAFT model's own hidden state.
@@ -387,7 +395,10 @@ pub fn draftEagleWithLogits(state: *SpecState, target_model: Model, draft_model:
     var tok = last_token;
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
-        _ = draft_model.eagleForward(tok, context_hidden) catch break;
+        _ = draft_model.eagleForward(tok, context_hidden) catch |err| {
+            std.log.warn("spec eagle: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         tok = saveDraftStep(state, draft_model, n);
         n += 1;
         context_hidden = draft_model.getHiddenState();
@@ -414,7 +425,10 @@ pub fn draftMlpSpeculator(state: *SpecState, target_model: Model, draft_model: M
     var tok = last_token;
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
-        tok = draft_model.eagleForward(tok, target_hidden) catch break;
+        tok = draft_model.eagleForward(tok, target_hidden) catch |err| {
+            std.log.warn("spec mlp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         state.draft_tokens[n] = tok;
         n += 1;
     }
@@ -428,7 +442,10 @@ pub fn draftMlpSpeculatorWithLogits(state: *SpecState, target_model: Model, draf
     var tok = last_token;
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
-        _ = draft_model.eagleForward(tok, target_hidden) catch break;
+        _ = draft_model.eagleForward(tok, target_hidden) catch |err| {
+            std.log.warn("spec mlp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         tok = saveDraftStep(state, draft_model, n);
         n += 1;
     }
@@ -478,7 +495,10 @@ pub fn draft(state: *SpecState, draft_model: *Model, last_token: u32) u32 {
     var tok = last_token;
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
-        tok = draft_model.forward(tok) catch break;
+        tok = draft_model.forward(tok) catch |err| {
+            std.log.warn("spec draft: stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         state.draft_tokens[n] = tok;
         n += 1;
     }
@@ -553,7 +573,10 @@ pub fn draftWithLogits(state: *SpecState, draft_model: *Model, last_token: u32) 
     var tok = last_token;
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
-        _ = draft_model.forward(tok) catch break;
+        _ = draft_model.forward(tok) catch |err| {
+            std.log.warn("spec draft: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            break;
+        };
         tok = saveDraftStep(state, draft_model.*, n);
         n += 1;
     }
@@ -787,7 +810,10 @@ pub fn verifyDDTree(
             }
         }
 
-        target_model.forwardTree(aug_ids[0..total], aug_pos[0..total], &aug_masks, total) catch break :batch;
+        target_model.forwardTree(aug_ids[0..total], aug_pos[0..total], &aug_masks, total) catch |err| {
+            std.log.warn("spec ddtree: forwardTree failed, falling back to single decode: {s}", .{@errorName(err)});
+            break :batch;
+        };
 
         var accepted: u32 = 0;
         var current_parent: i32 = -1;

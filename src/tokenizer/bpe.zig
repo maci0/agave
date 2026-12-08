@@ -577,7 +577,10 @@ pub const BpeTokenizer = struct {
 
             const a = left.piece;
             const b = right.piece;
-            const merged_len = std.math.add(usize, a.len, b.len) catch break;
+            const merged_len = std.math.add(usize, a.len, b.len) catch |err| {
+                std.log.warn("bpe: merge length overflow at token {d}: {}; stopping merges", .{ item.left, err });
+                break;
+            };
             const merged = try self.allocator.alloc(u8, merged_len);
             @memcpy(merged[0..a.len], a);
             @memcpy(merged[a.len..], b);
@@ -1084,7 +1087,10 @@ pub const BpeTokenizer = struct {
             const tok = self.id_to_token.items[id];
             // Handle <0xNN> hex-byte tokens, emit raw byte
             if (tok.len == 6 and tok[0] == '<' and tok[1] == '0' and tok[2] == 'x' and tok[5] == '>') {
-                const byte = std.fmt.parseUnsigned(u8, tok[3..5], 16) catch {
+                const byte = std.fmt.parseUnsigned(u8, tok[3..5], 16) catch |err| {
+                    // Malformed byte token from a corrupt vocab: emitting its
+                    // literal text makes corrupt output look like model text.
+                    std.log.warn("bpe: malformed byte token '{s}' in vocab ({}); emitting it literally", .{ tok, err });
                     try result.appendSlice(self.allocator, tok);
                     continue;
                 };
