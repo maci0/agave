@@ -2491,7 +2491,10 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
     var full_prompt = std.ArrayList(u32).empty;
     defer full_prompt.deinit(allocator);
     while (full_prompt.items.len < max_ctx) {
-        full_prompt.appendSlice(allocator, filler_ids) catch break;
+        full_prompt.appendSlice(allocator, filler_ids) catch |err| {
+            eprint("frontier-bench: out of memory building prompt: {}\n", .{err});
+            return;
+        };
     }
     const prompt = full_prompt.items[0..@min(full_prompt.items.len, max_ctx)];
 
@@ -2521,7 +2524,13 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
 
         // Export KV snapshot before probe (64 MB should cover most models at frontier sizes).
         const kv_export_cap: usize = 64 * 1024 * 1024;
-        const kv_snapshot_buf = allocator.alloc(u8, kv_export_cap) catch null;
+        const kv_snapshot_buf = allocator.alloc(u8, kv_export_cap) catch blk: {
+            // Without a snapshot the probe tokens stay in the KV cache and
+            // corrupt every later frontier's prefill; say so instead of
+            // reporting those numbers as if they were clean.
+            eprint("frontier-bench: warning: KV snapshot allocation failed at ctx={d}; later frontiers are measured on probe-polluted state\n", .{ctx_len});
+            break :blk null;
+        };
         defer if (kv_snapshot_buf) |s| allocator.free(s);
         const kv_snap_len: usize = if (kv_snapshot_buf) |buf| model.exportKvPrefix(buf, cursor) else 0;
 
@@ -2541,7 +2550,9 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
 
         // Restore KV state to the snapshot so the next frontier continues cleanly.
         if (kv_snapshot_buf) |s| {
-            if (kv_snap_len > 0) _ = model.importKvPrefix(s[0..kv_snap_len], cursor);
+            if (kv_snap_len > 0 and !model.importKvPrefix(s[0..kv_snap_len], cursor)) {
+                eprint("frontier-bench: warning: KV snapshot restore failed at ctx={d}; later frontiers are measured on probe-polluted state\n", .{ctx_len});
+            }
         }
 
         const pf_us: i64 = elapsedUs(ts0, ts1);
@@ -4492,7 +4503,12 @@ fn initAndRun(
 
                 if (effective_prompt) |prompt| {
                     const tmpl = arch.chatTemplateForLayers(minfo.n_layers);
-                    const formatted = tmpl.format(allocator, null, prompt) catch prompt;
+                    // Fail closed: generating from the raw prompt would skip
+                    // role framing and control-token stripping silently.
+                    const formatted = tmpl.format(allocator, null, prompt) catch |err| {
+                        eprint("Error: chat template formatting failed for disaggregated prefill: {}\n", .{err});
+                        break :disagg_blk;
+                    };
                     defer if (formatted.ptr != prompt.ptr) allocator.free(@constCast(formatted));
                     const tok_iface = tok.tokenizer();
                     const token_ids = tok_iface.encode(formatted) catch |err| {
@@ -4778,6 +4794,7 @@ fn runRepl(
         }
         history.append(allocator, .{ .role = .user, .content = user_content }) catch {
             allocator.free(user_content);
+            eprint("Error: out of memory storing user message\n", .{});
             continue;
         };
 
@@ -4811,6 +4828,7 @@ fn runRepl(
             const trimmed_resp = std.mem.trimEnd(u8, text, " \t\r\n");
             if (trimmed_resp.len > 0) {
                 const resp_content = allocator.dupe(u8, trimmed_resp) catch {
+                    eprint("Error: out of memory storing assistant response\n", .{});
                     allocator.free(text);
                     continue;
                 };
@@ -4821,6 +4839,7 @@ fn runRepl(
                     allocator.free(old_content);
                 }
                 history.append(allocator, .{ .role = .assistant, .content = resp_content }) catch {
+                    eprint("Error: out of memory storing assistant response\n", .{});
                     allocator.free(resp_content);
                 };
             }
@@ -4845,8 +4864,13 @@ fn generateDiffusion(
     show_stats: bool,
 ) void {
     const template = arch.chatTemplateForLayers(model.nLayers());
-    const formatted = template.format(allocator, cli.system_prompt, prompt) catch @as([]const u8, prompt);
-    defer if (formatted.ptr != prompt.ptr) allocator.free(formatted);
+    // Fail closed: generating from the raw prompt would skip role framing
+    // and control-token stripping silently.
+    const formatted = template.format(allocator, cli.system_prompt, prompt) catch |err| {
+        eprint("Error: chat template formatting failed: {}\n", .{err});
+        return;
+    };
+    defer allocator.free(formatted);
 
     const token_ids = switch (tok_kind) {
         .spm => tok.encodeSpm(formatted),
@@ -5076,7 +5100,12 @@ fn generateSpeculative(
 ) void {
     const emit = emitGeneratedTokens(cli);
     const template = arch.chatTemplateForLayers(target.nLayers());
-    const formatted = template.format(allocator, cli.system_prompt, prompt) catch @as([]const u8, prompt);
+    // Fail closed: generating from the raw prompt would skip role framing
+    // and control-token stripping silently.
+    const formatted = template.format(allocator, cli.system_prompt, prompt) catch |err| {
+        eprint("Error: chat template formatting failed: {}\n", .{err});
+        return;
+    };
     defer if (formatted.ptr != prompt.ptr) allocator.free(formatted);
 
     const token_ids = switch (tok_kind) {
@@ -5098,7 +5127,11 @@ fn generateSpeculative(
     defer if (prefill_buf) |ids| allocator.free(ids);
     const prefill_toks: []const u32 = blk: {
         if (tok.bos_token_id > 0 and token_ids.len > 0) {
-            var all = allocator.alloc(u32, token_ids.len + 1) catch break :blk token_ids;
+            // Fail closed: prefilling without BOS silently changes the prompt.
+            var all = allocator.alloc(u32, token_ids.len + 1) catch {
+                eprint("Error: out of memory for prefill buffer\n", .{});
+                return;
+            };
             all[0] = tok.bos_token_id;
             @memcpy(all[1..], token_ids);
             prefill_buf = all;
@@ -5686,11 +5719,15 @@ fn generateAndPrintInner(
     img_tokens: ?arch_mod.ImageTokens,
     n_visual_tokens: u32,
 ) ?[]u8 {
-    const formatted = if (format_prompt)
-        template.format(allocator, cli.system_prompt, prompt) catch @as([]const u8, prompt)
-    else
-        prompt;
-    defer if (format_prompt and formatted.ptr != prompt.ptr) allocator.free(formatted);
+    const formatted = if (format_prompt) fmt: {
+        // Fail closed: generating from the raw prompt would skip role
+        // framing and control-token stripping silently.
+        break :fmt template.format(allocator, cli.system_prompt, prompt) catch |err| {
+            eprint("Error: chat template formatting failed: {}\n", .{err});
+            return null;
+        };
+    } else prompt;
+    defer if (format_prompt) allocator.free(formatted);
     if (g_debug) dbg("formatted prompt ({d} bytes)", .{formatted.len});
 
     const text_token_ids = switch (tok_kind) {
@@ -5758,9 +5795,10 @@ fn generateAndPrintInner(
 
     const prefill_toks: []const u32 = blk: {
         if (tok.bos_token_id > 0 and !skip_bos and token_ids.len > 0) {
+            // Fail closed: prefilling without BOS silently changes the prompt.
             var all = allocator.alloc(u32, token_ids.len + 1) catch {
                 eprint("Error: out of memory for prefill buffer\n", .{});
-                break :blk token_ids;
+                return null;
             };
             all[0] = tok.bos_token_id;
             @memcpy(all[1..], token_ids);
