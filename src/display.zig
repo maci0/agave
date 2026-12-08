@@ -321,6 +321,22 @@ fn truncateToWidth(s: []const u8, max_cols: usize) []const u8 {
 /// Invalid UTF-8 bytes become '?' one at a time, so the result is always
 /// valid UTF-8 and never splits a trailing character at the buffer limit.
 fn sanitizeMetadata(buf: *[max_meta_len]u8, s: []const u8) []const u8 {
+    return sanitizeInto(buf, s);
+}
+
+/// Sanitize a user-supplied path for a log or error line: same control and
+/// invalid-UTF-8 replacement as `sanitizeMetadata`, sized for a full path.
+/// A path from argv can carry terminal escapes (a file named with a CSI
+/// sequence), and a log line interpolating it raw would execute them on the
+/// operator's terminal (CWE-117). Returns a slice of `buf`.
+pub fn sanitizePathForLog(buf: *[max_path_log_len]u8, s: []const u8) []const u8 {
+    return sanitizeInto(buf, s);
+}
+
+/// Maximum length of a sanitized path in a log line.
+pub const max_path_log_len: usize = 1024;
+
+fn sanitizeInto(buf: []u8, s: []const u8) []const u8 {
     var i: usize = 0;
     var out: usize = 0;
     while (i < s.len) {
@@ -1157,6 +1173,13 @@ test "sanitizeMetadata does not split a trailing UTF-8 character" {
     const result = sanitizeMetadata(&buf, input);
     try std.testing.expect(std.unicode.utf8ValidateSlice(result));
     try std.testing.expectEqual(@as(usize, 255), result.len);
+}
+
+test "sanitizePathForLog strips escapes from a path" {
+    var buf: [max_path_log_len]u8 = undefined;
+    const result = sanitizePathForLog(&buf, "/tmp/a\x1b[31m\xc2\x9bb\xff.png");
+    try std.testing.expectEqualStrings("/tmp/a?[31m?b?.png", result);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result));
 }
 
 test "sanitizeMetadata replaces C1 controls and invalid bytes" {

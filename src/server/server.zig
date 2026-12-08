@@ -1513,14 +1513,18 @@ fn wipeFreeTokens(allocator: Allocator, ids: []u32) void {
 /// is what makes the C1 range reachable: its UTF-8 form (C2 80-C2 9F) is two
 /// ordinary-looking bytes, so a byte filter passes it and the terminal reads it
 /// as CSI. Prevents log injection via terminal escape sequences (CWE-117).
+/// A `?` ends the copied text: query strings are never logged, so a caller
+/// that passes a raw request-target rather than the split path still cannot
+/// leak a query value (which may carry a token) into the log.
 ///
 /// Clips on a character boundary, so a path longer than `buf` never leaves half
 /// a character in the log. The output is always valid UTF-8.
 fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
+    const bounded = if (std.mem.indexOfScalar(u8, input, '?')) |q| input[0..q] else input;
     var i: usize = 0;
     var out: usize = 0;
-    while (i < input.len) {
-        const seq_len = utf8SequenceLen(input, i) orelse {
+    while (i < bounded.len) {
+        const seq_len = utf8SequenceLen(bounded, i) orelse {
             if (out < buf.len) {
                 buf[out] = '?';
                 out += 1;
@@ -1528,7 +1532,7 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
             i += 1;
             continue;
         };
-        var cp_it = std.unicode.Utf8View.initUnchecked(input[i..][0..seq_len]).iterator();
+        var cp_it = std.unicode.Utf8View.initUnchecked(bounded[i..][0..seq_len]).iterator();
         const cp = cp_it.nextCodepoint().?;
         const is_control = (cp < 0x20 and cp != ' ') or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
         if (out + seq_len > buf.len) break; // clip: never '?' past the cap
@@ -1536,7 +1540,7 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
             buf[out] = '?';
             out += 1;
         } else {
-            @memcpy(buf[out..][0..seq_len], input[i..][0..seq_len]);
+            @memcpy(buf[out..][0..seq_len], bounded[i..][0..seq_len]);
             out += seq_len;
         }
         i += seq_len;
@@ -10279,6 +10283,16 @@ test "sanitizeForLog keeps printable multibyte text intact" {
     var buf: [64]u8 = undefined;
     const s = sanitizeForLog("/模型/🌵", &buf);
     try std.testing.expectEqualStrings("/模型/🌵", s);
+}
+
+test "sanitizeForLog drops the query string" {
+    var buf: [64]u8 = undefined;
+    // A caller passing a raw request-target must not leak query values
+    // (tokens, prompts) into the access log.
+    const s = sanitizeForLog("/v1/chat?api_key=secret&prompt=hi", &buf);
+    try std.testing.expectEqualStrings("/v1/chat", s);
+    const bare = sanitizeForLog("?only=query", &buf);
+    try std.testing.expectEqualStrings("", bare);
 }
 
 /// True when `part` points inside `whole` (both are borrowed from one buffer).

@@ -2905,7 +2905,8 @@ pub fn main(init: std.process.Init) !void {
     var fmt: Format = undefined;
     if (is_dir) {
         st_dir = SafeTensorsDir.open(allocator, cli.model_path) catch |e| {
-            eprint("Error: failed to open safetensors dir '{s}': {}\n", .{ cli.model_path, e });
+            var mpath_buf: [display_mod.max_path_log_len]u8 = undefined;
+            eprint("Error: failed to open safetensors dir '{s}': {}\n", .{ display_mod.sanitizePathForLog(&mpath_buf, cli.model_path), e });
             if (e == error.FileNotFound or e == error.NotDir)
                 eprint("  Directory does not exist or is not a valid SafeTensors directory.\n", .{})
             else if (e == error.OutOfMemory)
@@ -2917,9 +2918,11 @@ pub fn main(init: std.process.Init) !void {
     } else {
         gguf_file = GGUFFile.open(allocator, cli.model_path) catch |e| {
             if (e == error.FileNotFound) {
-                eprint("Error: '{s}' does not exist. Check the path and try again.\n", .{cli.model_path});
+                var mpath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                eprint("Error: '{s}' does not exist. Check the path and try again.\n", .{display_mod.sanitizePathForLog(&mpath_buf, cli.model_path)});
             } else {
-                eprint("Error: failed to open '{s}': {}\n", .{ cli.model_path, e });
+                var mpath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                eprint("Error: failed to open '{s}': {}\n", .{ display_mod.sanitizePathForLog(&mpath_buf, cli.model_path), e });
             }
             if (e == error.FileNotFound) {
                 if (std.mem.findScalar(u8, cli.model_path, '/') == null and
@@ -4040,7 +4043,8 @@ fn initAndRun(
                 const orig = image.getImageDimensions(g_io, image_path) catch |err| {
                     // Fall back to the default size, but say so: a wrong size
                     // otherwise looks like a model or vision bug.
-                    std.log.warn("could not read dimensions of image '{s}' ({}); using default vision size {d}", .{ image_path, err, ve.image_size });
+                    var ipath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                    std.log.warn("could not read dimensions of image '{s}' ({}); using default vision size {d}", .{ display_mod.sanitizePathForLog(&ipath_buf, image_path), err, ve.image_size });
                     break :blk ve.image_size;
                 };
                 const side = @max(orig.width, orig.height);
@@ -4052,7 +4056,8 @@ fn initAndRun(
                 break :blk rounded;
             } else ve.image_size;
             const img_pixels = loadImage(allocator, image_path, target_size) catch |err| {
-                eprint("Error: failed to load image '{s}': {}\n", .{ image_path, err });
+                var ipath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                eprint("Error: failed to load image '{s}': {}\n", .{ display_mod.sanitizePathForLog(&ipath_buf, image_path), err });
                 return false;
             };
             defer allocator.free(img_pixels);
@@ -4220,14 +4225,16 @@ fn initAndRun(
                     const img_pixels = loadImage(allocator, frame_path, ve.image_size) catch |err| {
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = frame_path;
-                        std.log.warn("video: skipping frame '{s}': {s}", .{ frame_path, @errorName(err) });
+                        var fpath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                        std.log.warn("video: skipping frame '{s}': {s}", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), @errorName(err) });
                         continue;
                     };
                     defer allocator.free(img_pixels);
                     const tokens = ve.encode(img_pixels) catch |err| {
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = frame_path;
-                        std.log.warn("video: skipping frame '{s}': vision encode failed ({s})", .{ frame_path, @errorName(err) });
+                        var fpath_buf: [display_mod.max_path_log_len]u8 = undefined;
+                        std.log.warn("video: skipping frame '{s}': vision encode failed ({s})", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), @errorName(err) });
                         continue;
                     };
                     all_visual_tokens.appendSlice(allocator, tokens) catch {
@@ -4237,8 +4244,9 @@ fn initAndRun(
                     frame_count += 1;
                 }
                 if (skipped_frames > 0) {
+                    var fskip_buf: [display_mod.max_path_log_len]u8 = undefined;
                     eprint("Warning: {d} of {d} extracted frames were skipped (first: '{s}'); the video is encoded from the remaining frames only\n", .{
-                        skipped_frames, frame_names.items.len, first_skip,
+                        skipped_frames, frame_names.items.len, display_mod.sanitizePathForLog(&fskip_buf, first_skip),
                     });
                 }
             }
