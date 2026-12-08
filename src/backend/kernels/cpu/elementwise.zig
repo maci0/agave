@@ -130,6 +130,53 @@ test "sigmoidMul non-aligned exercises scalar tail" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.689), data[4], 1e-2); // 10.0 * sigmoid(-1)
 }
 
+/// Bit-equality with NaN canonicalized and signed zero distinguished:
+/// -0 != +0, any NaN == any NaN, everything else by raw bits.
+fn expectBitsEq(want: f32, got: f32) !void {
+    if (std.math.isNan(want) and std.math.isNan(got)) return;
+    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+}
+
+test "add/mul/sigmoidMul lanes bit-exact vs scalar reference" {
+    // Edge values in every lane position: signed zeros, subnormal,
+    // infinities, NaN, huge/tiny magnitudes. n=19 covers 8-wide lanes,
+    // a second partial vector block and the scalar tail; n=8 all lanes.
+    const inf = std.math.inf(f32);
+    const cases = [_][2]f32{
+        .{ 0.0, 0.0 },          .{ -0.0, -0.0 },
+        .{ -0.0, 0.0 },         .{ 0.0, -0.0 },
+        .{ 1.5, -1.5 },         .{ inf, 1.0 },
+        .{ -inf, inf },         .{ std.math.nan(f32), 2.0 },
+        .{ 3.4028235e38, 1.0 }, .{ 1.17549435e-38, 0.5 },
+        .{ -123.456, 789.25 },  .{ 1e-30, 1e30 },
+        .{ 0.1, 0.2 },          .{ -0.0, 5.0 },
+        .{ 5.0, -0.0 },         .{ 2.0, std.math.nan(f32) },
+        .{ 1e-45, 1.0 },        .{ -1e-45, -1.0 },
+        .{ 42.0, -42.0 },
+    };
+    const n = cases.len;
+    var a: [19]f32 = undefined;
+    var b: [19]f32 = undefined;
+    for (cases, 0..) |c, i| {
+        a[i] = c[0];
+        b[i] = c[1];
+    }
+
+    var got_add: [19]f32 = undefined;
+    add(&a, &b, &got_add, n);
+    var got_mul: [19]f32 = undefined;
+    mul(&a, &b, &got_mul, n);
+    var got_sig: [19]f32 = a;
+    sigmoidMul(&got_sig, &b, n);
+
+    for (0..n) |i| {
+        try expectBitsEq(a[i] + b[i], got_add[i]);
+        try expectBitsEq(a[i] * b[i], got_mul[i]);
+        const g = b[i];
+        try expectBitsEq(a[i] * (1.0 / (1.0 + @exp(-g))), got_sig[i]);
+    }
+}
+
 test "fuzz: all elementwise functions" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {

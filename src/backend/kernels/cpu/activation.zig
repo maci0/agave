@@ -290,6 +290,62 @@ test "geluMul non-aligned size exercises scalar tail" {
     for (0..5) |i| try std.testing.expectApproxEqAbs(ref_out[i], fused_out[i], 1e-5);
 }
 
+/// Bit-equality with NaN canonicalized and signed zero distinguished.
+fn expectBitsEq(want: f32, got: f32) !void {
+    if (std.math.isNan(want) and std.math.isNan(got)) return;
+    try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+}
+
+test "silu/siluMul lanes bit-exact vs scalar reference" {
+    // n=19: 16-wide dual-vector block, 8-wide block, scalar tail.
+    // Edges: signed zeros, infinities, NaN, clamp-free extremes.
+    const inf = std.math.inf(f32);
+    const xs = [_]f32{
+        0.0,               -0.0,  1.0,    -1.0,         10.0,
+        -10.0,             100.0, -100.0, inf,          -inf,
+        std.math.nan(f32), 1e-30, -1e-30, 3.4028235e38, -3.4028235e38,
+        0.5,               -0.5,  88.0,   -88.0,
+    };
+    const n = xs.len;
+    var ys: [19]f32 = undefined;
+    for (0..n) |i| ys[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 9)) * 0.5;
+
+    var got_silu: [19]f32 = undefined;
+    silu(&xs, &got_silu, n);
+    var got_mul: [19]f32 = undefined;
+    siluMul(&xs, &ys, &got_mul, n);
+
+    for (0..n) |i| {
+        const x = xs[i];
+        const ref = x / (1.0 + @exp(-x));
+        try expectBitsEq(ref, got_silu[i]);
+        try expectBitsEq(ref * ys[i], got_mul[i]);
+    }
+}
+
+test "clampedSiluMul lanes bit-exact vs scalar reference on edges" {
+    // Same edge inputs as silu, but clamped first; NaN survives clamp
+    // via @max/@min propagation and must match scalar @min/@max bits.
+    const inf = std.math.inf(f32);
+    const gate = [_]f32{
+        0.0,    -0.0,  1.0,  -1.0,              100.0,
+        -100.0, inf,   -inf, std.math.nan(f32), 10.0,
+        -10.0,  0.5,   -0.5, 3.4028235e38,      -3.4028235e38,
+        88.0,   -88.0, 2.0,  -2.0,
+    };
+    const n = gate.len;
+    var up: [19]f32 = undefined;
+    for (0..n) |i| up[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 9)) * 0.25;
+
+    var got: [19]f32 = undefined;
+    clampedSiluMul(&gate, &up, &got, n);
+    for (0..n) |i| {
+        const g = @min(gelu_clamp_hi, @max(gelu_clamp_lo, gate[i]));
+        const u = @min(gelu_clamp_hi, @max(gelu_clamp_lo, up[i]));
+        try expectBitsEq((g / (1.0 + @exp(-g))) * u, got[i]);
+    }
+}
+
 test "fuzz: all activation functions" {
     const Smith = std.testing.Smith;
     try std.testing.fuzz({}, struct {
