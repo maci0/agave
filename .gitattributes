@@ -13,3 +13,4 @@ Dockerfile text eol=lf
 *.hsaco binary
 *.wasm binary
 *.bin binary
+*.br binary
