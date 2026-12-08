@@ -495,7 +495,21 @@ pub fn applyXtc(logits: []f32, xtc_probability: f32, xtc_threshold: f32, rng: st
     const neg_inf = -std.math.inf(f32);
 
     const max_val = simdMaxF32(logits);
-    const log_threshold = max_val + @log(xtc_threshold);
+    if (!std.math.isFinite(max_val)) return;
+    // Threshold on normalized softmax probability, not ratio to the max:
+    // p_i >= threshold  <=>  logit_i >= logsumexp + log(threshold). The
+    // ratio-to-max form treated the max token as probability 1.0, so a flat
+    // distribution (each p well below threshold) masked every token but one.
+    const max_v: V8 = @splat(max_val);
+    var sum_v: V8 = @splat(@as(f32, 0.0));
+    var si: usize = 0;
+    while (si + 8 <= n) : (si += 8) {
+        sum_v += @exp(@as(V8, logits[si..][0..8].*) - max_v);
+    }
+    var sum_exp = @reduce(.Add, sum_v);
+    while (si < n) : (si += 1) sum_exp += @exp(logits[si] - max_val);
+    if (!(sum_exp > 0) or !std.math.isFinite(sum_exp)) return;
+    const log_threshold = max_val + @log(sum_exp) + @log(xtc_threshold);
 
     // Single pass: mask all above-threshold tokens except the last one.
     // When a new above-threshold token is found, mask the previous one.
@@ -1615,6 +1629,36 @@ test "applyXtc excludes top tokens" {
     try std.testing.expectEqual(@as(f32, 9.0), logits[1]);
     try std.testing.expectEqual(@as(f32, 1.0), logits[2]);
     try std.testing.expectEqual(@as(f32, 0.5), logits[3]);
+}
+
+test "applyXtc flat distribution below threshold is a no-op" {
+    // 100 equal logits: each probability is 0.01, below the 0.1 threshold,
+    // so no token exceeds the threshold and none may be masked. The old
+    // ratio-to-max test marked every token above threshold (all equal to
+    // the max) and masked all but the last.
+    var logits: [100]f32 = @splat(0.0);
+    var prng = std.Random.Xoshiro256.init(42);
+    applyXtc(&logits, 1.0, 0.1, prng.random());
+    for (logits) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+}
+
+test "applyXtc masks by normalized probability, not ratio to max" {
+    // Logits [0, 0, -10]: probabilities ~0.5, 0.5, ~0.00002. At threshold
+    // 0.6 no token exceeds it (0.5 < 0.6), so nothing is masked, even
+    // though token 0 is the max and ratio-to-max would treat it as 1.0.
+    var logits = [_]f32{ 0.0, 0.0, -10.0 };
+    var prng = std.Random.Xoshiro256.init(42);
+    applyXtc(&logits, 1.0, 0.6, prng.random());
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 0.0, 0.0, -10.0 }, &logits);
+
+    // At threshold 0.1 both leading tokens exceed it, so the first is
+    // masked and the last above-threshold token (index 1) is kept.
+    var logits2 = [_]f32{ 0.0, 0.0, -10.0 };
+    var prng2 = std.Random.Xoshiro256.init(42);
+    applyXtc(&logits2, 1.0, 0.1, prng2.random());
+    try std.testing.expectEqual(-std.math.inf(f32), logits2[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), logits2[1]);
+    try std.testing.expectEqual(@as(f32, -10.0), logits2[2]);
 }
 
 test "applyXtc no-op at probability 0" {
