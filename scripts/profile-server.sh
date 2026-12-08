@@ -30,6 +30,38 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$ROOT/.scratch"
 
 TARGET="${1:-agave}"   # PID or process name
+
+# Attach-by-name (or by PID) can land on agave-debug (ReleaseSafe), whose
+# profile does not predict the shipped ReleaseFast agave. The header below
+# already states the comment above as intent; make it visible per run by
+# naming the target's executable path when it can be resolved, so a trace
+# taken from the wrong binary is recognisable from its log alone. A name
+# that resolves to agave-debug is refused outright below, before recording.
+target_exe=""
+if [[ "$TARGET" =~ ^[0-9]+$ ]]; then
+    target_exe="$(ps -p "$TARGET" -o comm= 2>/dev/null | sed 's/^ *//;s/ *$//' || true)"
+    if [[ -z "$target_exe" ]]; then
+        target_exe="$(lsof -p "$TARGET" 2>/dev/null | grep -m1 ' txt ' | awk '{print $NF}' || true)"
+    fi
+else
+    case "$TARGET" in
+        *agave-debug*)
+            echo "profile-server: '$TARGET' names agave-debug (ReleaseSafe); its profile does not predict the shipped ReleaseFast agave. Attach to the shipped agave PID instead." >&2
+            exit 1
+            ;;
+    esac
+    target_exe="$(pgrep -f "$TARGET" 2>/dev/null | head -n1 || true)"
+    if [[ -n "$target_exe" ]]; then
+        target_exe="$(ps -p "$target_exe" -o comm= 2>/dev/null | sed 's/^ *//;s/ *$//' || true)"
+    fi
+fi
+case "$target_exe" in
+    *agave-debug*)
+        echo "profile-server: target $TARGET is $target_exe (ReleaseSafe agave-debug); refusing to record a profile that does not predict the shipped ReleaseFast agave. Attach to the shipped agave PID instead." >&2
+        exit 1
+        ;;
+esac
+
 DURATION="${2:-30}"
 OUTPUT="${3:-$ROOT/.scratch/agave-server-$(date +%Y%m%d_%H%M%S)-$$.trace}"
 HOT_N="${4:-25}"
@@ -42,7 +74,7 @@ fi
 
 echo "=================================================="
 echo "agave server profiling (attach mode)"
-echo "  Target   : $TARGET"
+echo "  Target   : $TARGET${target_exe:+ (executable: $target_exe)}"
 echo "  Duration : ${DURATION}s"
 echo "  Output   : $OUTPUT"
 echo "=================================================="

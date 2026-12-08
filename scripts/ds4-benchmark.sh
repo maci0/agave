@@ -8,6 +8,22 @@ set -euo pipefail
 export LC_ALL=C TZ=UTC
 
 AGAVE="${DS4_AGAVE:-./zig-out/bin/agave}"
+# This script prints tok/s, so a non-shipped build would record figures it
+# cannot predict (agave-debug is ReleaseSafe). Probe the binary's own
+# build_mode (agave --output json --version) instead of trusting its name:
+# a renamed or copied binary still answers for its compile mode. Refuse
+# rather than warn, because the tok/s lines are the output a reader copies
+# into a report and a stderr warning is easy to lose.
+if [[ -x "$AGAVE" ]]; then
+    mode_line="$("$AGAVE" --output json --version 2>/dev/null || true)"
+    if [[ "$mode_line" != *'"build_mode":"ReleaseFast"'* ]]; then
+        echo "ds4-benchmark: $AGAVE is not a ReleaseFast build (${mode_line:-no build_mode reported}); refusing to record tok/s from it. Build with \`zig build\` and measure zig-out/bin/agave." >&2
+        exit 1
+    fi
+else
+    echo "ds4-benchmark: $AGAVE not found or not executable; run \`zig build\` first." >&2
+    exit 1
+fi
 # Mirror `agave pull` (src/pull.zig hfCacheDir + src/config.zig cacheDir):
 # HF_HOME wins, then absolute XDG_CACHE_HOME, then ~/Library/Caches on
 # macOS, else ~/.cache. The old "${HOME:-}/.cache/huggingface" default
