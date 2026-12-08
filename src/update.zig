@@ -327,12 +327,63 @@ pub fn assetUrl(rel: Release, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Wipe control codepoints (except a trailing newline) from a status line
+/// so an argv or env value echoed in an error cannot inject terminal
+/// escapes or forge log lines (CWE-117). Mirrors pull.zig sanitizeDisplay
+/// semantics without allocating.
+fn wipeControls(bytes: []const u8, buf: []u8) []const u8 {
+    var tail: usize = 0;
+    while (tail < bytes.len and bytes[bytes.len - 1 - tail] == '\n') tail += 1;
+    const body = bytes[0 .. bytes.len - tail];
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(body[i]) catch {
+            if (out < buf.len) {
+                buf[out] = '?';
+                out += 1;
+            }
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > body.len or !std.unicode.utf8ValidateSlice(body[i..][0..seq_len])) {
+            if (out < buf.len) {
+                buf[out] = '?';
+                out += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (out + seq_len > buf.len) break;
+        var it = std.unicode.Utf8View.initUnchecked(body[i..][0..seq_len]).iterator();
+        const cp = it.nextCodepoint().?;
+        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) {
+            buf[out] = '?';
+            out += 1;
+        } else {
+            @memcpy(buf[out..][0..seq_len], body[i..][0..seq_len]);
+            out += seq_len;
+        }
+        i += seq_len;
+    }
+    if (out + tail <= buf.len) {
+        @memcpy(buf[out..][0..tail], body[body.len..][0..0]);
+        @memcpy(buf[out..][0..tail], bytes[bytes.len - tail ..]);
+        out += tail;
+    }
+    return buf[0..out];
+}
+
 fn writeErr(bytes: []const u8) void {
-    _ = std.posix.system.write(stderr_file.handle, bytes.ptr, bytes.len);
+    var buf: [1024]u8 = undefined;
+    const clean = wipeControls(bytes, &buf);
+    _ = std.posix.system.write(stderr_file.handle, clean.ptr, clean.len);
 }
 
 fn writeOut(bytes: []const u8) void {
-    _ = std.posix.system.write(stdout_file.handle, bytes.ptr, bytes.len);
+    var buf: [1024]u8 = undefined;
+    const clean = wipeControls(bytes, &buf);
+    _ = std.posix.system.write(stdout_file.handle, clean.ptr, clean.len);
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) u8 {

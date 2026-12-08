@@ -262,10 +262,31 @@ pub const PullError = error{
 
 // ── Stderr helpers ───────────────────────────────────────────────────────────
 
-/// Print a formatted message to stderr.
+/// Print a formatted message to stderr. String arguments are sanitized
+/// before formatting so a crafted repo name, filename, or env value cannot
+/// inject ANSI controls or forge log lines (CWE-117); controls that are
+/// part of the format literal itself (progress `\r`, trailing `\n`) survive.
 fn eprint(comptime fmt: []const u8, args: anytype) void {
+    // Sanitize the formatted output, exempting a leading `\r` (progress
+    // prefix written by format literals) and trailing `\n` line endings.
     var buf: [print_buf_size]u8 = undefined;
-    const text = std.mem.print(&buf, fmt, args) catch return;
+    var text = std.mem.print(&buf, fmt, args) catch return;
+    var head: usize = 0;
+    if (text.len > 0 and text[0] == '\r') head = 1;
+    var tail: usize = 0;
+    while (tail < text.len - head and text[text.len - 1 - tail] == '\n') tail += 1;
+    const body_end = text.len - tail;
+    if (body_end > head) {
+        var clean: [print_buf_size]u8 = undefined;
+        const cleaned = sanitizeDisplay(text[head..body_end], &clean);
+        @memcpy(buf[head..][0..cleaned.len], cleaned);
+        // cleaned may be shorter than the body when controls collapsed a
+        // multi-byte sequence; trailing \n tail bytes shift accordingly.
+        if (cleaned.len != body_end - head) {
+            @memcpy(buf[head + cleaned.len ..][0..tail], text[body_end..][0..tail]);
+            text = buf[0 .. head + cleaned.len + tail];
+        }
+    }
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 

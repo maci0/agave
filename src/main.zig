@@ -285,7 +285,25 @@ fn print(comptime fmt: []const u8, args: anytype) void {
 fn eprint(comptime fmt: []const u8, args: anytype) void {
     var buf: [print_buf_size]u8 = undefined;
     const text = std.mem.print(&buf, fmt, args) catch return;
-    _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
+    // Wipe controls from interpolated argv/env values (CWE-117), keeping
+    // literal progress controls: a leading `\r` or `\x1b[K` erase prefix
+    // and trailing `\n` line endings written by format literals.
+    var head: usize = 0;
+    if (text.len > 0 and text[0] == '\r') head = 1;
+    var tail: usize = 0;
+    while (tail < text.len - head and text[text.len - 1 - tail] == '\n') tail += 1;
+    const body_end = text.len - tail;
+    var clean_buf: [print_buf_size]u8 = undefined;
+    @memcpy(clean_buf[0..head], text[0..head]);
+    const avail = print_buf_size - head;
+    const cap: usize = @min(display_mod.max_path_log_len, avail);
+    var path_buf: [display_mod.max_path_log_len]u8 = undefined;
+    const cleaned_full = display_mod.sanitizePathForLog(&path_buf, text[head..body_end]);
+    const cleaned = cleaned_full[0..@min(cleaned_full.len, cap)];
+    @memcpy(clean_buf[head..][0..cleaned.len], cleaned);
+    const clean_len = cleaned.len;
+    @memcpy(clean_buf[head + clean_len ..][0..tail], text[body_end..][0..tail]);
+    _ = std.posix.system.write(stderr_file.handle, clean_buf[0 .. head + clean_len + tail].ptr, head + clean_len + tail);
 }
 
 /// Rank 1+ of a TP/PP pair still runs the decode loop (NCCL lockstep) but must
