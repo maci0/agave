@@ -104,7 +104,7 @@ const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
     onDragLeave={loader.onDragLeave}
     onDrop={loader.onDrop}
     className={cn(
-      'relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-50',
+      'relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-60',
       loader.dragOver ? 'border-primary text-primary' : 'border-border text-faint',
     )}
   >
@@ -542,6 +542,10 @@ const root = document.querySelector('#root');
 if (root === null) { throw new Error('missing #root'); }
 /* The shell stylesheet uses logical properties throughout, so this attribute
    is the whole of its right-to-left support. Set before the first render so
-   the panel starts on the reader's own side instead of flipping after paint. */
+   the panel starts on the reader's own side instead of flipping after paint.
+   `lang` rides along from the same source: the static page declares `en`, and
+   a reader whose browser is Arabic would otherwise get an Arabic layout read
+   in an English voice (WCAG 3.1.1). */
+document.documentElement.lang = navigator.language;
 document.documentElement.dir = writingDirection(navigator.language);
 createRoot(root).render(<Shell />);

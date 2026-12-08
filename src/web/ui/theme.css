@@ -184,7 +184,11 @@
       --color-accent-foreground: #2a2522;
       --color-destructive: #a8322a;
       --color-destructive-foreground: #8c1d18;
-      --color-success: #5a7a48;
+      /* One step darker than the paper set's green: #5a7a48 measures 3.93:1
+         on --color-muted, below 1.4.3 wherever the token carries text (the
+         hint-chip mark is decorative, but the token is the text-green step).
+         #4f6f3f measures 4.61:1 on --color-muted, 4.99:1 on --color-card. */
+      --color-success: #4f6f3f;
       --color-ring: #8a531c;
       --color-syntax-base: #2a2522;
       --color-syntax-comment: #6b625b;
@@ -349,8 +353,9 @@
   }
 
   /* The language label and the copy key are the only controls the markdown
-     pipeline adds, and they are the only things inside a pre. 24px is the
-     WCAG 2.2 AA minimum target (SC 2.5.8); the padding takes the box to 32px. */
+     pipeline adds, and they are the only things inside a pre. The key is a
+     44px target (SC 2.5.8's floor is 24px; a key inside scrolling prose meets
+     packed targets, where the platform guidance is 44px). */
   .agave-prose .code-lang {
     position: absolute;
     top: 4px;
@@ -369,8 +374,11 @@
     top: 4px;
     inset-inline-end: 8px;
     display: inline-flex;
-    min-height: 24px;
-    min-width: 24px;
+    /* 44px, not the 24px floor: this key sits inside scrolling prose, where a
+       24px target is a mis-tap away from selecting text (SC 2.5.8 is the
+       floor, the platform guidance is 44px for targets in content). */
+    min-height: 44px;
+    min-width: 44px;
     align-items: center;
     justify-content: center;
     padding: 2px 8px;
@@ -616,6 +624,14 @@
 @media (forced-colors: active) {
   .mark {
     background: CanvasText;
+  }
+
+  /* The faint placeholder sits below the forced palette's floor in high
+     contrast themes, so the field reads as unlabeled until typed into. The
+     label and hint carry the name; this keeps the prompt itself legible. */
+  input::placeholder,
+  textarea::placeholder {
+    color: GrayText;
   }
 
   /* The hover-revealed row actions (copy, regenerate, delete) start at opacity

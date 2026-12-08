@@ -274,7 +274,11 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     const retryKey = regenerateKey(turn, log.bubbles);
     log.dropLastAssistant();
     turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate', retryKey);
-  }, [log, settings.sampling, turn]);
+    /* The key that was pressed unmounts with the dropped reply, so focus
+       falls to the body unless it is moved here (WCAG 2.4.3): the composer
+       field, which stays editable mid-turn, is where the reader goes next. */
+    focusComposer();
+  }, [focusComposer, log, settings.sampling, turn]);
 
   const exportConversation = useExportConversation({ log, pushToast });
 
@@ -414,6 +418,12 @@ if (root === null) { throw new Error('missing #root'); }
 /* Every layout rule in the tree is a CSS logical property, so mirroring the
    page for a right-to-left reader is this attribute and nothing else. Set
    before the first render so the sidebar, the message bubbles and the composer
-   start on the reader's own side instead of flipping after paint. */
+   start on the reader's own side instead of flipping after paint. `lang`
+   rides along from the same source: the static page declares `en`, and a
+   reader whose browser is Arabic would otherwise get an Arabic layout read
+   in an English voice (WCAG 3.1.1). Responses in another language carry
+   their own `dir="auto"` and read in the document voice, which is the
+   reader's chosen one. */
+document.documentElement.lang = navigator.language;
 document.documentElement.dir = writingDirection(navigator.language);
 createRoot(root).render(<ChatApp />);

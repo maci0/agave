@@ -559,6 +559,27 @@ test('Enter in the system prompt starts a new line instead of leaving the field'
   host.remove();
 });
 
+test('a focus token during a turn lands in the message field, not on the body', async () => {
+  /* Regenerate unmounts the key that was pressed, so the hook moves focus to
+     the composer (WCAG 2.4.3). The field stays editable mid-turn, so the
+     token must land there even while streaming, not drop to <body> and
+     restart the tab order from the top. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} streaming />);
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+  await tick(2);
+  root.render(<Composer {...COMPOSER_PROPS} streaming focusToken={1} />);
+  await tick(4);
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
+  expect(field.disabled).toBe(false);
+  expect(document.activeElement).toBe(field);
+  root.unmount();
+  host.remove();
+});
+
 test('the model badge names the model in text a reader can hear', async () => {
   /* The badge is a span, whose generic role takes no accessible name, so the
      aria-label it carried was dropped and the badge reached a screen reader

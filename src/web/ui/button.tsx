@@ -10,10 +10,15 @@ import { cn } from './cn';
  * action style: an amber outline over a 10% amber wash that fills solid on
  * hover; `ghost` is bordered chrome and `plain` the borderless toolbar key;
  * `solid` is the send key; `floating` sits over the transcript.
+ *
+ * The disabled wash is 60%, not 40%: an inactive component is exempt from
+ * 1.4.3, but these keys carry their reason in their name ("Nothing to
+ * clear. Clear conversation"), and at 40% that text composites to under
+ * 2:1 in the light scheme. 60% keeps the affordance legible.
  */
 const buttonVariants = cva(
   'inline-flex items-center justify-center gap-2 rounded-lg border font-mono font-medium whitespace-nowrap ' +
-    'transition-colors duration-fast disabled:pointer-events-none disabled:opacity-40 ' +
+    'transition-colors duration-fast disabled:pointer-events-none disabled:opacity-60 ' +
     'aria-invalid:border-destructive',
   {
     variants: {
