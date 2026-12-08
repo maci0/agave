@@ -313,8 +313,9 @@ fn fail(comptime fmt: []const u8, args: anytype) u8 {
 /// download stall bound in `pull.zig`; it never fires while bytes keep arriving.
 const fetch_stall_timeout_sec: i64 = 60;
 
-/// Apply SO_RCVTIMEO to the socket backing `req` so the body read cannot block
-/// forever. Advisory: a socket that cannot take the option (an already-released connection) warns and
+/// Apply SO_RCVTIMEO and SO_SNDTIMEO to the socket backing `req` so the body
+/// read and the request-head write cannot block forever. Advisory: a socket
+/// that cannot take the option (an already-released connection) warns and
 /// leaves the read untimed rather than failing the request.
 fn setFetchSocketTimeout(req: std.http.Client.Request, seconds: i64) void {
     const conn = req.connection orelse {
@@ -330,6 +331,16 @@ fn setFetchSocketTimeout(req: std.http.Client.Request, seconds: i64) void {
     ) catch |err| {
         var buf: [256]u8 = undefined;
         const line = std.mem.print(&buf, "Warning: could not set the {d}s read timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set read timeout\n";
+        writeErr(line);
+    };
+    std.posix.setsockopt(
+        conn.stream_reader.stream.socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDTIMEO,
+        std.mem.asBytes(&timeout),
+    ) catch |err| {
+        var buf: [256]u8 = undefined;
+        const line = std.mem.print(&buf, "Warning: could not set the {d}s write timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set write timeout\n";
         writeErr(line);
     };
 }

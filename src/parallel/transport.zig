@@ -37,6 +37,30 @@ const tcp_connect_timeout_ms: i32 = 5000;
 /// accept(2) has no kernel-level bound, so the listener is polled first:
 /// without this, rank 0 waits forever when the other rank never starts.
 const tcp_accept_timeout_ms: i32 = 300_000;
+/// Per-gap stall bound for bulk TCP peer transfers (allReduce, KV handoff,
+/// point-to-point). SO_RCVTIMEO/SO_SNDTIMEO bound the gap between progress,
+/// not the total transfer, so a large KV payload is never cut short while
+/// bytes keep flowing; a peer that stops delivering mid-transfer fails into
+/// the caller's error path instead of hanging the forward pass forever.
+/// Matches the SHM wait budget (5s of no progress).
+const tcp_transfer_stall_ms: i32 = 5_000;
+
+/// Install the bulk-transfer stall bound on a freshly connected peer socket.
+/// A failed setsockopt leaves the transfer untimed: warn, do not fail the
+/// connection that connectPeer/acceptPeer already established.
+fn setTcpTransferTimeout(fd: c_int) void {
+    const ms = tcp_transfer_stall_ms;
+    const tv: std.c.timeval = .{
+        .sec = @intCast(@divTrunc(ms, 1000)),
+        .usec = @intCast(@mod(ms, 1000) * std.time.us_per_ms),
+    };
+    if (c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("transport: could not set TCP receive timeout on peer socket; a stalled peer transfer can block indefinitely", .{});
+    }
+    if (c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
+        std.log.warn("transport: could not set TCP send timeout on peer socket; a stalled peer transfer can block indefinitely", .{});
+    }
+}
 
 const builtin = @import("builtin");
 const sim_clock = @import("../sim_clock.zig");
@@ -300,6 +324,7 @@ pub const Transport = struct {
         // Restore blocking mode for data transfer.
         if (c.fcntl(fd, c.F.SETFL, old_fl) < 0) return error.ConnectFailed;
 
+        setTcpTransferTimeout(fd);
         self.tcp_fds[self.tcp_connected] = fd;
         self.tcp_connected += 1;
     }
@@ -318,6 +343,7 @@ pub const Transport = struct {
         var addr_len: c.socklen_t = @sizeOf(@TypeOf(addr));
         const fd = c.accept(listen_fd, @ptrCast(&addr), &addr_len);
         if (fd < 0) return error.AcceptFailed;
+        setTcpTransferTimeout(fd);
         self.tcp_fds[self.tcp_connected] = fd;
         self.tcp_connected += 1;
     }

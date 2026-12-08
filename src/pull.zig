@@ -1164,10 +1164,15 @@ const download_stall_timeout_sec: i64 = 60;
 /// fails fast instead of hanging `agave pull` with no output forever.
 const api_stall_timeout_sec: i64 = 60;
 
-/// Set SO_RCVTIMEO on the socket backing `req`, so the body read loop cannot
-/// block forever on a connection that stopped delivering. Advisory: a socket
-/// that cannot take the option (an already-released connection) warns and
-/// leaves the read untimed rather than failing the request.
+/// Set SO_RCVTIMEO and SO_SNDTIMEO on the socket backing `req`, so the body
+/// read loop and the request-head write cannot block forever on a connection
+/// that stopped delivering or accepting. SO_RCVTIMEO bounds the gap between
+/// reads; SO_SNDTIMEO bounds a stalled write of the request head (small, but
+/// a peer that fills its receive window and never reads would otherwise hang
+/// `sendBodiless` forever before the read timeout is ever installed).
+/// Advisory: a socket that cannot take the option (an already-released
+/// connection) warns and leaves the read untimed rather than failing the
+/// request.
 fn setSocketReadTimeout(req: std.http.Client.Request, seconds: i64) void {
     const conn = req.connection orelse {
         eprint("Warning: connection already released, no read timeout set\n", .{});
@@ -1181,6 +1186,14 @@ fn setSocketReadTimeout(req: std.http.Client.Request, seconds: i64) void {
         std.mem.asBytes(&timeout),
     ) catch |err| {
         eprint("Warning: could not set the {d}s download read timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err });
+    };
+    std.posix.setsockopt(
+        conn.stream_reader.stream.socket.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDTIMEO,
+        std.mem.asBytes(&timeout),
+    ) catch |err| {
+        eprint("Warning: could not set the {d}s download write timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err });
     };
 }
 
