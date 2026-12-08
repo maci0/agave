@@ -1273,13 +1273,18 @@ pub const WebGpuBackend = struct {
     /// A lookup is one row. There is nothing to parallelise and no reason to
     /// move a vocab table to the device for it, which is the same call Metal
     /// makes.
-    pub fn embLookup(_: *WebGpuBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+    pub fn embLookup(self: *WebGpuBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
         const row_dtype: DType = switch (table.dtype) {
             .f32 => .f32,
             .q8_0 => .q8_0,
             .bf16 => .bf16,
             .f16 => .f16,
-            else => @panic("WebGPU embLookup: unsupported dtype"),
+            else => {
+                self.sync();
+                var cpu = CpuBackend{};
+                cpu.embLookup(table, token_id, output, dim);
+                return;
+            },
         };
         const bpe = backend_mod.weightBytes(row_dtype, 1, dim);
         const row_offset = @as(usize, token_id) * bpe;

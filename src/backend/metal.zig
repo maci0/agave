@@ -3050,7 +3050,14 @@ pub const MetalBackend = struct {
             .q4_k => self.pipe_gemm_q4_k,
             .q6_k => self.pipe_gemm_q6_k,
             .q5_k => self.pipe_gemm_q5_k,
-            else => @panic("Metal GEMM: unsupported dtype, add GPU kernel"),
+            else => {
+                self.beginBatch();
+                for (0..n_tok) |t| {
+                    self.gemv(x + t * n_in, w, y + t * n_out, n_out, n_in);
+                }
+                self.endBatch();
+                return;
+            },
         };
 
         const w_bytes = weightBytes(w.dtype, n_out, n_in);
