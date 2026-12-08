@@ -126,6 +126,16 @@ services:
     cap_drop:
       - ALL
     read_only: true
+    # Same bounds as the agave service: an unbounded one-shot must not be
+    # able to fill the host disk with logs or starve the server of memory.
+    mem_limit: 1g
+    pids_limit: 256
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     tmpfs:
       - /tmp:size=64m,mode=1777
       - /home/agave:size=64m,uid=10001,gid=10001,mode=0755
