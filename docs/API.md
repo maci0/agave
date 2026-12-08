@@ -33,10 +33,10 @@ See [Versioning & Releases](CONTRIBUTING.md#versioning--releases).
 | `AGAVE_PORT` | Listen port (default: `49453`). Empty/whitespace is unset. `--port` wins when both are set. |
 | `HF_TOKEN` | Hugging Face token for private model downloads (`agave pull`). Empty/whitespace is unset. |
 | `HF_ENDPOINT` | Hugging Face API base URL for `agave pull` (default `https://huggingface.co`). Must start with `http://` or `https://`; a trailing `/` is trimmed. Use it for a mirror or an air-gapped gateway. Empty/whitespace is unset. |
-| `HF_HOME` | Hugging Face cache directory (default: `~/.cache/huggingface`) |
+| `HF_HOME` | Hugging Face cache directory (default: `<cache>/huggingface`, see `XDG_CACHE_HOME`/`HOME` below) |
 | `GITHUB_TOKEN` | GitHub token used by `agave update` to avoid API rate limits when checking for or installing a release. Empty/whitespace is unset; `update` runs unauthenticated without it. |
-| `XDG_CACHE_HOME` | Base cache directory when `HF_HOME` is not set. Also the conversation store location (`$XDG_CACHE_HOME/agave/conversations.json`) and the base for extracted video frames. |
-| `HOME` | Fallback base directory when `XDG_CACHE_HOME` is unset (`$HOME/.cache`) |
+| `XDG_CACHE_HOME` | Base cache directory when `HF_HOME` is not set, absolute only (a relative value is ignored). Also the conversation store location (`$XDG_CACHE_HOME/agave/conversations.json`) and the base for extracted video frames. |
+| `HOME` | Fallback base directory when `XDG_CACHE_HOME` is unset or relative (`$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS) |
 | `TMPDIR` | Base directory for extracted video frames, taking precedence over `XDG_CACHE_HOME` and `HOME` |
 | `AGAVE_VISION_DEBUG` | Dump vision encoder intermediate buffers when set to `1` (`0` disables, any other value warns and stays off) |
 | `AGAVE_DF2_DEBUG` | Dump DFlash2 speculation-round traces when set to `1` (`0` disables, any other value warns and stays off) |
@@ -337,7 +337,8 @@ OpenAI `user` request field is ignored (often an email or username). Message
 text is zeroed in RAM on delete/clear.
 
 **Durability:** the web-UI conversation list is written to
-`$XDG_CACHE_HOME/agave/conversations.json` (fallback `~/.cache/agave/conversations.json`;
+`$XDG_CACHE_HOME/agave/conversations.json` when `XDG_CACHE_HOME` is absolute
+(fallback `~/Library/Caches/agave/conversations.json` on macOS, `~/.cache/agave/conversations.json` elsewhere;
 override with `--conv-store PATH`, disable with `--no-conv-store`). Saves use a sibling
 `.tmp.<pid>` file (`.<counter>` under `--sim-clock-ms`), `fsync`, and rename, so
 a crash cannot truncate the live file and a second server on the same path
@@ -826,7 +827,7 @@ error for a 400, 401, 403, or 413.
 | Status | When |
 |--------|------|
 | `400 Bad Request` | Malformed JSON, missing required fields, invalid parameter values |
-| `401 Unauthorized` | Missing or invalid `Authorization: Bearer <key>` or `X-API-Key` when `--api-key` is set. Checked before routing, so an unknown path answers `401` rather than `404` or `405` when the key is wrong; `/health`, `/ready` (reduced body) and `/favicon.ico` are exempt |
+| `401 Unauthorized` | Missing or invalid `Authorization: Bearer <key>` or `X-API-Key` when `--api-key` is set. Checked before routing, so an unknown path answers `401` rather than `404` or `405` when the key is wrong; `/health`, `/ready` (reduced body), `/favicon.ico` and `/social-card.png` are exempt |
 | `403 Forbidden` | Cross-origin request, or non-loopback `Host`, when no `--api-key` is configured |
 | `404 Not Found` | Unknown endpoint, or conversation not found |
 | `405 Method Not Allowed` | Known endpoint with wrong HTTP method (includes `Allow` header) |
