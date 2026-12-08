@@ -250,7 +250,7 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
             return null; // exit 0
         }
         if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            print("agave-bench " ++ display_mod.version ++ "\n", .{});
+            print("agave-bench " ++ display_mod.version ++ " (" ++ display_mod.build_mode ++ ")\n", .{});
             return null; // exit 0
         }
         if (n_args < all_args.len) {
@@ -1165,8 +1165,8 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
     const dev = escapeJsonString(bench_device_name, &dev_buf);
     const drv = escapeJsonString(bench_driver_version, &drv_buf);
     print(
-        "{{\"mode\":\"kernel\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
-        .{ kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },
+        "{{\"mode\":\"kernel\",\"build_mode\":\"{s}\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
+        .{ display_mod.build_mode, kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },
     );
 }
 
@@ -2453,8 +2453,8 @@ fn runE2eInference(
         0.0;
 
     print(
-        "{{\"mode\":\"e2e\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
-        .{ model_name, quant, be_name, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
+        "{{\"mode\":\"e2e\",\"build_mode\":\"{s}\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
+        .{ display_mod.build_mode, model_name, quant, be_name, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
     );
     return true;
 }
@@ -2468,6 +2468,13 @@ pub fn main(init: std.process.Init) u8 {
     const allocator = init.gpa;
 
     const cli = parseCli(init.minimal.args) orelse return 0;
+
+    // This binary exists to produce timing figures. Outside the shipped
+    // mode (ReleaseFast) those figures do not predict `agave`, so say so
+    // on stderr where a person (or a log) sees it; stdout stays pure JSON.
+    if (!display_mod.isShippedMode()) {
+        eprint("Warning: agave-bench built {s}, not ReleaseFast; timings will not match the shipped agave\n", .{display_mod.build_mode});
+    }
 
     // E2E mode: load model and run end-to-end inference benchmark
     if (cli.mode == .e2e) {

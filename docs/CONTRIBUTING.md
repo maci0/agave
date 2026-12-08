@@ -11,8 +11,10 @@ Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](
 ```bash
 zig build doctor     # what this machine is missing for `zig build ci`, before the gate finds it
 zig version          # must print 0.17.1
-zig build            # agave (ReleaseFast) + agave-debug (ReleaseSafe)
-zig build test       # unit tests
+zig build            # agave (ReleaseFast) only; agave-debug and agave-bench are opt-in (see below)
+zig build test       # unit tests (ReleaseSafe, so asserts fire)
+zig build test-fast  # main suite in ReleaseFast (shipped mode; asserts are no-ops there)
+zig build debug      # agave-debug (ReleaseSafe) on demand
 zig build --help     # all steps
 ```
 
@@ -477,7 +479,9 @@ zig build fmt
 # Run all tests (includes leak detection via std.testing.allocator)
 zig build test
 
-# Full build (needed after changing backend/model interfaces: test target doesn't build agave-bench)
+# Full build (needed after changing backend/model interfaces: the test
+# target compiles the suite, not the shipped binary; agave-debug and
+# agave-bench are opt-in via `zig build debug` / `zig build bench`)
 zig build
 
 # Run only tests whose name contains a substring (repeatable flag to AND filters)

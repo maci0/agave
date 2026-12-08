@@ -15,6 +15,27 @@ const erase_line = "\x1b[K";
 /// Single source of truth: `build.zig.zon` `.version`, injected via `build_options`.
 pub const version = @import("build_options").version;
 
+/// Build mode of this binary (`@import("builtin").mode`), named the way
+/// `zig build` spells it. A timing figure is meaningless without it: the
+/// shipped `agave` is ReleaseFast, `agave-debug` is ReleaseSafe, and a
+/// figure recorded from either was previously indistinguishable from the
+/// other in version output and benchmark JSON. `builtin.mode` is a
+/// compile-time constant, so this costs nothing at runtime.
+pub const build_mode: []const u8 = switch (@import("builtin").mode) {
+    .debug => "Debug",
+    .safe => "ReleaseSafe",
+    .fast => "ReleaseFast",
+    .small => "ReleaseSmall",
+};
+
+/// True only for the shipped optimization mode. Timing paths
+/// (`--benchmark`, `--frontier-bench`, `agave-bench`) warn when this is
+/// false, because a figure from any other mode does not predict the
+/// shipped binary and must not be read as if it did.
+pub fn isShippedMode() bool {
+    return @import("builtin").mode == .fast;
+}
+
 /// Brand emoji for version/banner output (🌵).
 pub const cactus = "\xf0\x9f\x8c\xb5";
 
@@ -68,11 +89,13 @@ fn getenvNoColor() ?[]const u8 {
 }
 
 /// Print version to stdout. Cactus emoji only when `decorate` is true.
+/// The build mode rides along (`agave 0.16.1 (ReleaseFast)`) so a version
+/// line copied into a bench log, bug report or baseline names its mode.
 pub fn printVersionWith(decorate: bool) void {
     const text = if (decorate)
-        cactus ++ " agave " ++ version ++ "\n"
+        cactus ++ " agave " ++ version ++ " (" ++ build_mode ++ ")\n"
     else
-        "agave " ++ version ++ "\n";
+        "agave " ++ version ++ " (" ++ build_mode ++ ")\n";
     writeStdout(text);
 }
 
@@ -1207,6 +1230,20 @@ test "versionDecorate respects TTY, TERM=dumb, and NO_COLOR" {
     try std.testing.expect(!versionDecorate(true, "dumb", null));
     try std.testing.expect(!versionDecorate(true, "xterm", "1"));
     try std.testing.expect(!versionDecorate(true, "xterm", "true"));
+}
+
+test "build_mode names the compile mode and only ReleaseFast is shipped" {
+    // A timing figure must be able to name its mode, and the shipped-mode
+    // predicate must agree with the name: ReleaseFast is the only mode
+    // `agave` ships in, so any other spelling is a non-shipped build.
+    const expected: []const u8 = switch (@import("builtin").mode) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
+    try std.testing.expectEqualStrings(expected, build_mode);
+    try std.testing.expect(isShippedMode() == std.mem.eql(u8, build_mode, "ReleaseFast"));
 }
 
 test "fuzz: all display functions" {

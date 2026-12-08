@@ -1346,6 +1346,16 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     if (res.flag("benchmark") and n_positionals > 1 and !res.flag("serve"))
         eprint("Warning: --benchmark uses a fixed prompt; your prompt will be ignored\n", .{});
 
+    // A timing figure from a non-shipped build does not predict the shipped
+    // agave (ReleaseFast): safety checks and unoptimized codegen change
+    // both the work done and its speed. Warn where the figure is produced
+    // so it cannot be recorded as a shipped-mode result by oversight. The
+    // JSON records carry `build_mode` alongside the numbers (see
+    // runBenchmark/runFrontierBench), and --version prints it too.
+    if ((res.flag("benchmark") or res.flag("frontier-bench") or res.flag("profile")) and !display_mod.isShippedMode()) {
+        eprint("Warning: this binary is built {s}, not ReleaseFast; timing figures will not match the shipped agave\n", .{display_mod.build_mode});
+    }
+
     // Warn about --allow-cpu-fallback: not wired into GPU backends yet (they fail closed).
     if (res.flag("allow-cpu-fallback"))
         eprint("Warning: --allow-cpu-fallback is not implemented; GPU backends fail closed on missing kernels\n", .{});
@@ -2175,9 +2185,9 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     var buf: [1024]u8 = undefined;
     const msg = if (cli.json)
         std.mem.print(&buf,
-            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"device_name":"{s}","driver_version":"{s}","clock_level":"unpinned"}}
+            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"device_name":"{s}","driver_version":"{s}","build_mode":"{s}","clock_level":"unpinned"}}
             \\
-        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name), jsonEscaped(bench_driver_version) })
+        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name), jsonEscaped(bench_driver_version), display_mod.build_mode })
     else
         std.mem.print(&buf,
             \\
@@ -2300,7 +2310,7 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
 
         var buf: [256]u8 = undefined;
         if (cli.json) {
-            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1}}}", .{ ctx_len, slice.len, pf_tps, dec_tps }) catch continue;
+            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"build_mode\":\"{s}\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, display_mod.build_mode }) catch continue;
             if (emitted > 0) _ = std.posix.system.write(stdout_file.handle, ",", 1);
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
             emitted += 1;

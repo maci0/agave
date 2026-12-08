@@ -162,10 +162,12 @@ pub fn writeError(args: std.process.Args, kind: []const u8, message: []const u8)
 }
 
 /// Prints the version as JSON or text, following the selected output mode.
+/// The JSON form carries `build_mode` beside the version so a recorded
+/// version line names its compile mode, matching the text form.
 pub fn printVersionCommand(args: std.process.Args) void {
     if (wantsJson(args)) {
-        var buf: [80]u8 = undefined;
-        const line = std.mem.print(&buf, "{{\"version\":\"{s}\"}}\n", .{display.version}) catch return;
+        var buf: [128]u8 = undefined;
+        const line = std.mem.print(&buf, "{{\"version\":\"{s}\",\"build_mode\":\"{s}\"}}\n", .{ display.version, display.build_mode }) catch return;
         writeStdout(line);
         return;
     }

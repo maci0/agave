@@ -7,16 +7,18 @@ Zig LLM inference engine. No C/C++ ML libraries. Kernels, quants, and models are
 ## Commands
 
 ```bash
-zig build                          # agave (ReleaseFast, stripped) + agave-debug (ReleaseSafe) + agave-bench
+zig build                          # agave (ReleaseFast, stripped) only; agave-debug (ReleaseSafe) and agave-bench are opt-in (`zig build debug` / `zig build bench`, or -Denable-debug=true / -Denable-bench=true)
 zig build doctor                   # report whether this machine can run `zig build ci`, and name what is missing
 zig build test                     # unit tests at ReleaseSafe so asserts fire
+zig build test-fast                # the main src/ suite again at ReleaseFast (shipped mode: asserts are no-ops there, so it catches release-only breakage `test` cannot see). Not in `check`; run before a release. -Dtest-filter applies.
 zig build test -Dsanitize-c=full   # the same unit tests under ASan+UBSan (CI sanitize job). `trap` = UBSan only. Off by default, so release binaries are unchanged.
 zig build ci                        # full local CI gate: check + lint-web (incl. check-web) + lint-shell + lint-python
-zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
+zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + test-collection check + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
 zig build check-pins               # Zig/Docker reproducibility pins, uv.lock freshness, and exact third-party version pins agree (CI fmt-check job)
 zig build check-reproducible       # build twice from different paths and byte-compare the binaries (CI reproducible-build job; compiles the engine twice)
 zig build docs-check               # docs link and count hygiene (scripts/check-docs.py)
 zig build check-third-party        # THIRD_PARTY_NOTICES.md covers every package bundled into the committed web artifacts (CI fmt-check job)
+zig build check-test-collection    # every test-bearing file under src/ is reachable from a test root (scripts/check-test-collection.py; part of `zig build check`)
 zig build conv-store-backup-test   # conversation store backup + restore self-test (docs/DURABILITY.md)
 zig build lint-web                 # oxlint + tsc + UI smoke test + W3C (vnu) + ignorePatterns ratchet (CI lint-web; needs bun 1.4.2, Java)
 zig build lint-shell               # shellcheck on scripts/*.sh (CI lint-shell)
@@ -36,8 +38,8 @@ zig build run -- model.gguf "hi"   # run the ReleaseFast binary without installi
 ./zig-out/bin/agave model.gguf --backend cpu|webgpu|vulkan|cuda|rocm|metal
 zig build -Denable-<model>=false   # one per model; the flag slugs are not the display names, see Build
 zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu
-zig build -Denable-debug=false     # skip agave-debug
-zig build -Denable-bench=false     # skip installing agave-bench
+zig build -Denable-debug=true      # also install agave-debug (off by default; `zig build debug` builds it on demand)
+zig build -Denable-bench=true      # also install agave-bench (off by default; `zig build bench` builds it on demand)
 zig build test -Dtest-filter=<str> # only tests whose name contains <str>. Repeat to AND filters. A filter matching no `test "..."` name aborts the build (an empty match would otherwise exit 0).
 zig build test-file -- src/<file>.zig # every test in ONE file: the edit-test loop (scripts/test-file.sh). `zig test <src file>` dies with "import of file outside module path", so this bridges into src/ and cleans up after itself. Trailing args assert a test name exists; they do not filter.
 zig build wasm                     # browser WASM module into zig-out/web/ (agave.wasm + the index.html, style.css, agave.js, shell.js the page loads), not src/web/. Compile only, see Gotchas.

@@ -578,8 +578,8 @@ zig build -Dtarget=aarch64-linux-gnu -Denable-metal=false
 | `enable-cuda` | bool | true | CUDA backend (runtime dlopen) |
 | `enable-rocm` | bool | true | ROCm backend (runtime dlopen) |
 | `enable-webgpu` | bool | true | WebGPU backend (runtime dlopen, WGSL) |
-| `enable-debug` | bool | true | Build the `agave-debug` (ReleaseSafe) binary |
-| `enable-bench` | bool | true | Install the `agave-bench` micro-benchmark binary |
+| `enable-debug` | bool | false | Also install the `agave-debug` (ReleaseSafe) binary on the default target (`zig build debug` builds it on demand) |
+| `enable-bench` | bool | false | Also install the `agave-bench` micro-benchmark binary on the default target (`zig build bench` builds it on demand) |
 | `cuda-sm` | enum | sm_120 | CUDA SM target for `zig build ptx` (sm_50..sm_121) |
 | `rocm-arch` | enum | gfx1100 | ROCm GFX target for `zig build amdgcn` (gfx90a..gfx1151) |
 

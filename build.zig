@@ -30,8 +30,13 @@ pub fn build(b: *std.Build) void {
     const enable_metal = b.option(bool, "enable-metal", "Enable Metal backend (default: true)") orelse true;
     const enable_cuda = b.option(bool, "enable-cuda", "Enable CUDA backend (default: true)") orelse true;
     const enable_rocm = b.option(bool, "enable-rocm", "Enable ROCm backend (default: true)") orelse true;
-    const enable_debug_binary = b.option(bool, "enable-debug", "Build agave-debug binary (default: true)") orelse true;
-    const enable_bench = b.option(bool, "enable-bench", "Install agave-bench binary (default: true)") orelse true;
+    // Off by default: neither binary is on the install path every plain
+    // `zig build` pays for. agave-debug is a profiling/REPL aid and
+    // agave-bench a measurement tool; both still compile on demand through
+    // their named steps below, so moving them off the default install
+    // cannot let them rot unseen (the `bench`/`debug` steps install them).
+    const enable_debug_binary = b.option(bool, "enable-debug", "Install agave-debug binary on the default target (default: false; `zig build debug` always builds it)") orelse false;
+    const enable_bench = b.option(bool, "enable-bench", "Install agave-bench binary on the default target (default: false; `zig build bench` always builds it)") orelse false;
 
     const enable_vulkan = b.option(bool, "enable-vulkan", "Enable Vulkan backend (default: true)") orelse true;
     const enable_webgpu = b.option(bool, "enable-webgpu", "Enable WebGPU backend via wgpu-native (default: true)") orelse true;
@@ -302,7 +307,7 @@ pub fn build(b: *std.Build) void {
     b.installFile("LICENSE", "share/doc/agave/copyright");
     b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");
 
-    // ── Debug executable (also built by default) ─────────────────
+    // ── Debug executable (opt-in install; `zig build debug` step) ───
     // ReleaseSafe keeps every safety check a Debug build has while linking
     // against modern system crt1.o (GCC 16 emits .sframe sections that
     // break Debug-mode linking).
@@ -316,6 +321,13 @@ pub fn build(b: *std.Build) void {
     const exe_dbg = b.addExecutable(.{ .name = "agave-debug", .root_module = mod_dbg });
     linkPlatform(mod_dbg, exe_dbg, target, link_metal, .off);
     if (enable_debug_binary) b.installArtifact(exe_dbg);
+    // Named step: builds and installs agave-debug on demand (profiling
+    // symbols, checked REPL) without paying for it on every plain build.
+    // Installs through its own InstallArtifact step, disjoint from the
+    // phony install step, so `zig build debug` never drags the whole
+    // default install (man page, notices) with it.
+    const install_dbg = b.addInstallArtifact(exe_dbg, .{});
+    b.step("debug", "Build agave-debug (ReleaseSafe)").dependOn(&install_dbg.step);
 
     // ── Run step (uses the optimized binary) ─────────────────────
     const run_cmd = b.addRunArtifact(exe_rel);
@@ -391,6 +403,31 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .root_module = mod_test, .test_runner = fuzz_test_runner, .filters = test_filters });
         linkPlatform(mod_test, t, target, link_metal, sanitize_c);
         test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    // Shipped-mode suite: the main src/ root again at ReleaseFast, the mode
+    // `agave` ships in. `zig build test` never runs there, because
+    // ReleaseFast no-ops std.debug.assert, overflow checks and unreachable
+    // guards, so a bug that only exists without safety checks (a release-
+    // only panic, a miscompile, a limit only the optimized build meets)
+    // was tested nowhere. This step is deliberately NOT part of `test` or
+    // `check`: asserts that the ReleaseSafe suite relies on are no-ops
+    // here by design, and folding it in would pay a second full compile
+    // on every gate. Run it before a release:
+    //     zig build test-fast
+    // -Dtest-filter applies here too, so one test can be re-run in the
+    // shipped mode from the edit loop.
+    {
+        const test_fast_step = b.step("test-fast", "Run main suite in ReleaseFast (shipped mode; asserts are no-ops there)");
+        const mod_test_fast = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
+        mod_test_fast.addImport("build_options", backend_options.createModule());
+        const t = b.addTest(.{ .root_module = mod_test_fast, .test_runner = fuzz_test_runner, .filters = test_filters });
+        linkPlatform(mod_test_fast, t, target, link_metal, .off);
+        test_fast_step.dependOn(&b.addRunArtifact(t).step);
     }
 
     // SDPA oracle self-tests (validates ground-truth reference for GPU tests)
@@ -522,8 +559,15 @@ pub fn build(b: *std.Build) void {
     linkPlatform(mod_bench, exe_bench, target, link_metal, .off);
     if (enable_bench) b.installArtifact(exe_bench);
 
+    // `zig build bench` installs agave-bench through a step disjoint from
+    // the phony install step, then runs it, so the bench loop never pays
+    // for the default install (agave, man page, notices) and the binary
+    // still lands in zig-out/bin for the documented direct invocations.
+    // `validate` below also compiles exe_bench via addRunArtifact, so the
+    // binary cannot rot off the default target.
+    const install_bench = b.addInstallArtifact(exe_bench, .{});
     const bench_run = b.addRunArtifact(exe_bench);
-    bench_run.step.dependOn(b.getInstallStep());
+    bench_run.step.dependOn(&install_bench.step);
     bench_run.addPassthruArgs();
     b.step("bench", "Run micro-benchmarks (ReleaseFast)").dependOn(&bench_run.step);
 
@@ -678,6 +722,18 @@ pub fn build(b: *std.Build) void {
         third_party_cmd.has_side_effects = true;
         third_party_step.dependOn(&third_party_cmd.step);
 
+        // Zig collects tests by import, so a test-bearing file nobody
+        // imports runs nowhere and passes silently. This walks the import
+        // graph from every test root build.zig declares and fails on any
+        // such file, so a dropped import (or a new file added without one)
+        // cannot quietly retire a suite module's tests.
+        const test_collection_cmd = pythonCmd(b, python3, "check-test-collection");
+        test_collection_cmd.addArg("scripts/check-test-collection.py");
+        test_collection_cmd.setCwd(repo_cwd);
+        test_collection_cmd.has_side_effects = true;
+        const test_collection_step = b.step("check-test-collection", "Every test-bearing file under src/ is collected by a test root");
+        test_collection_step.dependOn(&test_collection_cmd.step);
+
         const lint_web_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-web.sh" });
         lint_web_cmd.setCwd(repo_cwd);
         lint_web_cmd.has_side_effects = true;
@@ -773,6 +829,7 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(docs_check_step);
         check_step.dependOn(check_pins_step);
         check_step.dependOn(third_party_step);
+        check_step.dependOn(test_collection_step);
         check_step.dependOn(test_step);
         check_step.dependOn(test_python_step);
         check_step.dependOn(conv_backup_step);
