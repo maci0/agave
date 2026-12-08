@@ -67,7 +67,7 @@ def main() -> int:
     if arch is None:
         print("error: no general.architecture", file=sys.stderr)
         return 2
-    arch = arch.decode()
+    arch = arch.decode("utf-8")
 
     # Rewrite: ffn_{gate,up,down}.weight -> _exps with `experts` stacked copies,
     # plus an f32 router per layer. The expert dimension is appended, matching
@@ -80,7 +80,7 @@ def main() -> int:
 
     layers_seen = set()
     for t in tensors:
-        name = t["name"].decode()
+        name = t["name"].decode("utf-8")
         parts = name.split(".")
         is_ffn = (
             len(parts) == 4

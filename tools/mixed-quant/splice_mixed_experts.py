@@ -66,7 +66,7 @@ def splice(base: Gguf, donor: Gguf, layers: set[int]):
     donor_tensors = donor.by_name()
     tensors, payloads, spliced = [], [], []
     for t in base.tensors:
-        name = t["name"].decode()
+        name = t["name"].decode("utf-8")
         match = LAYER_RE.search(name)
         layer = int(match.group(1)) if match else None
         source, dt = base, None

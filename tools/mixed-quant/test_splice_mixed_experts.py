@@ -57,7 +57,7 @@ class SpliceTest(unittest.TestCase):
         tensors, payloads, spliced = splice(load(self.base), load(self.donor), {1})
         out = self.dir / "mixed.gguf"
         out.write_bytes(write_gguf(3, load(self.base).kv, tensors, payloads, 32))
-        by_name = {t["name"].decode(): t for t in Gguf(out.read_bytes(), out).tensors}
+        by_name = {t["name"].decode("utf-8"): t for t in Gguf(out.read_bytes(), out).tensors}
         result = Gguf(out.read_bytes(), out)
 
         self.assertEqual([name for name, *_ in spliced], ["blk.1.ffn_gate_exps.weight"])

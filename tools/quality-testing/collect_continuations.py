@@ -67,10 +67,10 @@ def collect_one(endpoint, model, prompt, api_key, max_tokens):
     )
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:  # noqa: S310 - checked above
-            data = json.loads(resp.read().decode())
+            data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         with e:
-            detail = e.read().decode(errors="replace")
+            detail = e.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {e.code}: {detail}") from e
 
     choice = data["choices"][0]

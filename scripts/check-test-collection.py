@@ -89,7 +89,7 @@ def reachable() -> set[str]:
         path = ROOT / rel
         if not path.is_file():
             continue
-        for target in IMPORT_RE.findall(path.read_text(errors="replace")):
+        for target in IMPORT_RE.findall(path.read_text(encoding="utf-8", errors="replace")):
             nxt = resolve(path, target)
             if nxt is not None and nxt not in seen:
                 stack.append(nxt)
@@ -97,7 +97,7 @@ def reachable() -> set[str]:
 
 
 def test_count(path: Path) -> int:
-    return len(TEST_RE.findall(path.read_text(errors="replace")))
+    return len(TEST_RE.findall(path.read_text(encoding="utf-8", errors="replace")))
 
 
 def main() -> int:

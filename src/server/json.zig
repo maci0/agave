@@ -1474,12 +1474,29 @@ pub fn jsonUnescape(allocator: Allocator, input: []const u8) ![]u8 {
 
 /// Unescape a JSON string and return an owned copy (always allocated).
 /// Caller must always free the result.
+/// A leading U+FEFF (UTF-8 BOM, or a \uFEFF escape) is dropped, matching the
+/// CLI prompt path in main.zig: a BOM-writing client would otherwise have
+/// U+FEFF tokenized as content and persisted in the conversation store.
 pub fn jsonUnescapeOwned(allocator: Allocator, input: []const u8) ![]u8 {
     const unescaped = try jsonUnescape(allocator, input);
-    if (unescaped.ptr == input.ptr) {
-        return try allocator.dupe(u8, input);
+    const stripped = if (std.mem.startsWith(u8, unescaped, "\xef\xbb\xbf"))
+        unescaped["\xef\xbb\xbf".len..]
+    else
+        unescaped;
+    if (stripped.len == unescaped.len) {
+        // No BOM stripped. jsonUnescape returns the input unchanged (borrowed)
+        // when nothing needed decoding, so dupe; otherwise it is owned.
+        if (unescaped.ptr == input.ptr) return try allocator.dupe(u8, stripped);
+        return unescaped;
     }
-    return unescaped;
+    // BOM stripped: copy the kept tail. Free the decoded buffer only when
+    // jsonUnescape owned it; a borrowed input must not be freed.
+    const kept = allocator.dupe(u8, stripped) catch |err| {
+        if (unescaped.ptr != input.ptr) allocator.free(unescaped);
+        return err;
+    };
+    if (unescaped.ptr != input.ptr) allocator.free(unescaped);
+    return kept;
 }
 
 /// Escape a string for safe embedding in HTML (`<`, `>`, `&`, `"`).
@@ -1636,6 +1653,23 @@ test "jsonUnescapeOwned always allocates" {
     try std.testing.expectEqualStrings("hello", owned);
     // Must be a different allocation
     try std.testing.expect(owned.ptr != "hello".ptr);
+}
+
+test "jsonUnescapeOwned strips a leading BOM" {
+    const allocator = std.testing.allocator;
+
+    const raw = try jsonUnescapeOwned(allocator, "\xef\xbb\xbfhello");
+    defer allocator.free(raw);
+    try std.testing.expectEqualStrings("hello", raw);
+
+    const escaped = try jsonUnescapeOwned(allocator, "\\uFEFFhello");
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("hello", escaped);
+
+    // A BOM mid-string is content, not a marker.
+    const mid = try jsonUnescapeOwned(allocator, "a\xef\xbb\xbfb");
+    defer allocator.free(mid);
+    try std.testing.expectEqualStrings("a\xef\xbb\xbfb", mid);
 }
 
 test "extractFormFloat parses valid floats" {

@@ -163,7 +163,8 @@ class Gguf:
             ttype = r.u32()
             self.tensors.append({"name": name, "dims": dims, "type": ttype, "offset": r.u64()})
             if ttype not in GGML_TYPES:
-                raise ValueError(f"{path}: tensor {name.decode()} has unsupported ggml type {ttype}")
+                decoded = name.decode("utf-8", errors="replace")
+                raise ValueError(f"{path}: tensor {decoded} has unsupported ggml type {ttype}")
 
         self.alignment = DEFAULT_ALIGNMENT
         for key, _t, v in self.kv:

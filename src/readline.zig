@@ -269,7 +269,19 @@ pub const LineEditor = struct {
             return;
         }
         if (key.matches(Key.backspace, .{})) {
-            if (search_len.* > 0) search_len.* -= 1;
+            if (search_len.* > 0) {
+                // Delete one grapheme cluster, as TextInput does: subtracting
+                // one byte strands a dangling combining mark or half a flag
+                // in the query, where it writes invalid UTF-8 to the terminal
+                // and can never match history.
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < search_len.*) {
+                    start = i;
+                    i = term.nextCluster(search_buf[0..search_len.*], i).end;
+                }
+                search_len.* = start;
+            }
             search_match.* = self.searchBack(search_buf[0..search_len.*], null);
             self.showSearch(search_buf[0..search_len.*], search_match.*);
             return;
