@@ -1122,7 +1122,7 @@ pub fn urlDecode(allocator: Allocator, input: []const u8) ![]u8 {
         if (input[i] == '+') {
             result.appendAssumeCapacity(' ');
             i += 1;
-        } else if (input[i] == '%' and i + 2 < input.len) {
+        } else if (input[i] == '%' and i + 2 <= input.len - 1) {
             const hi = hexVal(input[i + 1]);
             const lo = hexVal(input[i + 2]);
             if (hi != null and lo != null) {
@@ -1234,6 +1234,24 @@ fn jsonEscapeStep(src: []const u8, i: usize) struct { out: []const u8, n: usize 
     return .{ .out = src[i .. i + seq_len], .n = seq_len };
 }
 
+/// Bounded JSON escape into a fixed buffer, for callers with no allocator
+/// in scope (benchmark telemetry). Whole steps only: a step that does not
+/// fit is dropped whole, so output never ends mid-escape or mid-character.
+/// Control bytes become `\u00XX` and invalid UTF-8 becomes U+FFFD. Returns
+/// the filled prefix of `buf`.
+pub fn jsonEscapeBounded(src: []const u8, buf: []u8) []const u8 {
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        const step = jsonEscapeStep(src, i);
+        if (pos + step.out.len > buf.len) break;
+        @memcpy(buf[pos..][0..step.out.len], step.out);
+        pos += step.out.len;
+        i += step.n;
+    }
+    return buf[0..pos];
+}
+
 fn jsonEscapeChar(c: u8) ?[]const u8 {
     return switch (c) {
         '"' => "\\\"",
@@ -1317,6 +1335,10 @@ pub fn jsonEscape(allocator: Allocator, input: []const u8) ![]u8 {
 /// Escape `src` for safe embedding in JSON into `dst` without allocating.
 /// Returns the escaped slice within `dst`, or null when it would not fit
 /// (escaped output can be up to 6× the input length for control chars).
+/// Truncation is all-or-nothing like `jsonEscape`: `dst` gets a valid
+/// prefix only when the whole escaped form fits, never a cut that could
+/// split a multi-byte sequence or a `\u00XX` escape (callers treat null
+/// as "use the allocating path").
 pub fn jsonEscapeInto(dst: []u8, src: []const u8) ?[]const u8 {
     var pos: usize = 0;
     var i: usize = 0;
@@ -2403,6 +2425,18 @@ test "urlDecode replaces malformed multi-byte sequences" {
     try std.testing.expectEqualStrings("\xef\xbf\xbd(a\xef\xbf\xbd\xef\xbf\xbdb\xef\xbf\xbd\xef\xbf\xbd", decoded);
 }
 
+test "urlDecode decodes a trailing escape at end of input" {
+    const allocator = std.testing.allocator;
+    // "%41" is the whole input: the last hex pair ends at end of input.
+    const decoded = try urlDecode(allocator, "%41");
+    defer allocator.free(decoded);
+    try std.testing.expectEqualStrings("A", decoded);
+    // An incomplete trailing escape stays literal.
+    const short = try urlDecode(allocator, "a%4");
+    defer allocator.free(short);
+    try std.testing.expectEqualStrings("a%4", short);
+}
+
 test "urlDecode passthrough" {
     const allocator = std.testing.allocator;
     const decoded = try urlDecode(allocator, "plain");
@@ -2439,6 +2473,17 @@ test "htmlEscape no-op for plain text" {
     // No escaping needed, returns input pointer, no allocation
     try std.testing.expect(escaped.ptr == input.ptr);
     try std.testing.expectEqualStrings("hello world", escaped);
+}
+
+test "jsonEscapeBounded escapes controls and clips whole steps" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd\\u0001", jsonEscapeBounded("a\"b\\c\nd\x01", &buf));
+    try std.testing.expectEqualStrings("ok\xef\xbf\xbd", jsonEscapeBounded("ok\xff", &buf));
+    // Cut inside a multi-byte char or an escape: dropped whole.
+    var cut: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("ab", jsonEscapeBounded("ab\xc3\xa9", &cut));
+    var cut_escape: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("a", jsonEscapeBounded("a\n", &cut_escape));
 }
 
 test "jsonEscapeInto escapes without allocating" {

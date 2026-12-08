@@ -1170,25 +1170,13 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
     );
 }
 
-/// Copies `src` into `buf` escaping `"` and `\` for a JSON string (no
-/// surrounding quotes added); input longer than the buffer is truncated
-/// at a whole escape.
+/// Copies `src` into `buf` escaped for a JSON string (no surrounding
+/// quotes added); input longer than the buffer is truncated at a whole
+/// escape. Delegates to the one escaper (`server/json.zig`
+/// `jsonEscapeBounded`) so controls and invalid UTF-8 are neutralized
+/// exactly as on the server path, not copied raw onto a JSON line.
 fn escapeJsonString(src: []const u8, buf: []u8) []const u8 {
-    var n: usize = 0;
-    for (src) |c| {
-        if (c == '"' or c == '\\') {
-            if (n + 2 > buf.len) break;
-            buf[n] = '\\';
-            n += 1;
-            buf[n] = c;
-            n += 1;
-        } else {
-            if (n + 1 > buf.len) break;
-            buf[n] = c;
-            n += 1;
-        }
-    }
-    return buf[0..n];
+    return @import("server/json.zig").jsonEscapeBounded(src, buf);
 }
 
 // ── Kernel dispatch ──────────────────────────────────────────────
@@ -2504,6 +2492,12 @@ test "escapeJsonString escapes quotes and backslashes" {
     try std.testing.expectEqualStrings("", escapeJsonString("", &buf));
     var tiny: [3]u8 = undefined;
     try std.testing.expectEqualStrings("abc", escapeJsonString("abcd", &tiny));
+    // Controls and invalid UTF-8 are neutralized like the server escaper,
+    // and a cut buffer never ends mid-character or mid-escape.
+    try std.testing.expectEqualStrings("a\\nb\\u0001", escapeJsonString("a\nb\x01", &buf));
+    try std.testing.expectEqualStrings("ok\xef\xbf\xbd", escapeJsonString("ok\xff", &buf));
+    var cut: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("aa", escapeJsonString("aa\xc3\xa9", &cut));
 }
 
 test "parseKeyValue exact match" {

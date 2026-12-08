@@ -2313,26 +2313,15 @@ fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
 var bench_device_name: []const u8 = "";
 var bench_driver_version: []const u8 = "";
 
-/// Escapes `"` and `\\` in `src` for embedding in a JSON string, writing
-/// into `buf` (truncating at a whole escape); returns the filled slice.
+/// Escapes `src` for embedding in a JSON string, writing into `buf`
+/// (truncating at a whole escape); returns the filled slice. Controls and
+/// invalid UTF-8 are neutralized exactly as in `server/json.zig`
+/// (`jsonEscapeBounded`): a driver string with a raw newline must not
+/// split the JSON line, and a cut buffer must not end mid-character.
 /// Callers pass a distinct buffer per field: two calls sharing one buffer
 /// would leave both format arguments pointing at the second field's text.
 fn jsonEscaped(src: []const u8, buf: []u8) []const u8 {
-    var n: usize = 0;
-    for (src) |c| {
-        if (c == '"' or c == '\\') {
-            if (n + 2 > buf.len) break;
-            buf[n] = '\\';
-            n += 1;
-            buf[n] = c;
-            n += 1;
-        } else {
-            if (n + 1 > buf.len) break;
-            buf[n] = c;
-            n += 1;
-        }
-    }
-    return buf[0..n];
+    return @import("server/json.zig").jsonEscapeBounded(src, buf);
 }
 
 /// Built-in benchmark: prefill a short prompt, decode N tokens, report stats.

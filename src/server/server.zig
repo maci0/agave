@@ -104,7 +104,8 @@ fn estimateKvExportBytes(model: Model, n_tokens: usize) usize {
     const with_header = std.math.add(usize, raw, prefix_header.Header.size) catch return kv_export_max_bytes;
     return @min(if (raw == 0) kv_export_max_bytes else with_header, kv_export_max_bytes);
 }
-const conv_title_max_len = conv_store.max_title_len;
+/// Title cap in UTF-8 bytes (see `conv_store.max_title_len`).
+const conv_title_max_bytes = conv_store.max_title_len;
 const conv_list_buf_size: usize = 8192;
 const conv_msgs_buf_size: usize = 65536;
 const http_buf_size: usize = 1024 * 1024;
@@ -513,7 +514,7 @@ const fnv1a_prime: u64 = 1099511628211;
 /// A single conversation with its message history.
 const Conversation = struct {
     id: u32,
-    title_buf: [conv_title_max_len]u8 = undefined,
+    title_buf: [conv_title_max_bytes]u8 = undefined,
     title_len: u8 = 0,
     messages: std.ArrayList(Message) = .empty,
 
@@ -521,13 +522,13 @@ const Conversation = struct {
         return self.title_buf[0..self.title_len];
     }
 
-    /// Clip `text` to `conv_title_max_len` bytes on a character boundary and
+    /// Clip `text` to `conv_title_max_bytes` on a character boundary and
     /// copy it into `title_buf`. `term.utf8BytePrefix` is the one place that
     /// walks back to a UTF-8 sequence boundary; the store load path uses the
     /// same helper, so a title clipped here and one clipped on load agree.
     fn setTitle(self: *Conversation, text: []const u8) void {
         @memset(&self.title_buf, 0);
-        const prefix = term.utf8BytePrefix(text, conv_title_max_len);
+        const prefix = term.utf8BytePrefix(text, conv_title_max_bytes);
         const safe_len: u8 = @intCast(prefix.len);
         @memcpy(self.title_buf[0..safe_len], prefix);
         self.title_len = safe_len;
@@ -1458,11 +1459,10 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
         var cp_it = std.unicode.Utf8View.initUnchecked(input[i..][0..seq_len]).iterator();
         const cp = cp_it.nextCodepoint().?;
         const is_control = (cp < 0x20 and cp != ' ') or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
-        if (is_control or out + seq_len > buf.len) {
-            if (out < buf.len) {
-                buf[out] = '?';
-                out += 1;
-            }
+        if (out + seq_len > buf.len) break; // clip: never '?' past the cap
+        if (is_control) {
+            buf[out] = '?';
+            out += 1;
         } else {
             @memcpy(buf[out..][0..seq_len], input[i..][0..seq_len]);
             out += seq_len;
@@ -9920,8 +9920,10 @@ test "sanitizeForLog replaces C1 controls and invalid UTF-8" {
 test "sanitizeForLog clips on a character boundary" {
     var buf: [3]u8 = undefined;
     // "aaé" is 4 bytes; a 3-byte cap would leave half of the é behind.
+    // The é is dropped whole, not replaced: '?' past the cap only ever
+    // marked a real bad byte, never a character that merely did not fit.
     const s = sanitizeForLog("aa\xc3\xa9", &buf);
-    try std.testing.expectEqualStrings("aa?", s);
+    try std.testing.expectEqualStrings("aa", s);
     try std.testing.expect(std.unicode.utf8ValidateSlice(s));
 }
 
