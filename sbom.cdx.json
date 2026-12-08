@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:2fc7b431-2815-5c92-cc14-7ee920570f72",
+  "serialNumber": "urn:uuid:9b7dc373-01d3-d4b8-f8ca-f718fa9a79b6",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -9,15 +9,15 @@
       {
         "vendor": "agave",
         "name": "generate-sbom",
-        "version": "0.16.1"
+        "version": "0.17.0"
       }
     ],
     "component": {
       "type": "application",
-      "bom-ref": "pkg:agave/agave@0.16.1",
+      "bom-ref": "pkg:agave/agave@0.17.0",
       "name": "agave",
-      "version": "0.16.1",
-      "purl": "pkg:agave/agave@0.16.1"
+      "version": "0.17.0",
+      "purl": "pkg:agave/agave@0.17.0"
     }
   },
   "components": [
@@ -39,10 +39,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:githubactions/astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2",
+      "bom-ref": "pkg:githubactions/astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
       "name": "astral-sh/setup-uv",
-      "version": "68559e99cc807c1eb7e9238fd43a15bba460eec2",
-      "purl": "pkg:githubactions/astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2",
+      "version": "36300bab3f61b84e19f32b6bd26b7897f3c7e951",
+      "purl": "pkg:githubactions/astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
       "scope": "required"
     },
     {
