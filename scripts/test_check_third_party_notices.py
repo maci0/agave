@@ -195,10 +195,11 @@ class RealTreeTest(unittest.TestCase):
     def test_the_inline_inventory_is_the_set_expected(self) -> None:
         # Pins the inventory to what the tree is expected to hold, so a new
         # inline dependency is a manifest diff here and not a silent arrival.
-        # Both header forms are in here: the Python one carries fonttools, and
-        # the diagram renderer installs its two packages with `bun add -g`.
+        # Both header forms are in here: the Python headers carry fonttools
+        # and numpy, and the diagram renderer installs its two packages
+        # with `bun add -g`.
         root = notices.find_root()
-        self.assertEqual(notices.pep723_requirements(root), {"fonttools==4.66.0"})
+        self.assertEqual(notices.pep723_requirements(root), {"fonttools==4.66.0", "numpy==2.4.6"})
         self.assertEqual(
             notices.global_bun_requirements(root),
             {"beautiful-mermaid==1.1.3", "@resvg/resvg-js==2.6.2"},

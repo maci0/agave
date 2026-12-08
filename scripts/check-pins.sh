@@ -692,7 +692,7 @@ check_exact_pins "pyproject dependencies" < <(
 # other check here can see it, because the requirement is not in a pyproject.toml
 # and not in any uv.lock. The header is the only manifest such a script has, so
 # it is the only place the pin can be enforced; scripts/brand-glyphs.py
-# (fonttools) is the one file that names a requirement today.
+# (fonttools) and the two numpy scripts under research/ and tools/ name one.
 #
 # A `# dependencies = []` header is fine and carries no token, so the three
 # stdlib-only scripts are skipped by the same parse. The list is read as a
@@ -724,10 +724,30 @@ while IFS= read -r pep723_file; do
             pep723_fail=1
         fi
     done <<< "$pep723_specs"
-done < <(find scripts tools tests -name '*.py' -not -path '*/.venv/*' -exec grep -l '^# /// script' {} + | LC_ALL=C sort)
+done < <(find scripts tools tests research -name '*.py' -not -path '*/.venv/*' -exec grep -l '^# /// script' {} + | LC_ALL=C sort)
 
 if ((exact_pin_fail || pep723_fail)); then
     echo "check-pins: every third-party requirement must pin one exact version" >&2
     exit 1
 fi
 echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements and PEP 723 headers are exact"
+
+# Lifecycle scripts are install-time code execution. Bun runs none for a
+# dependency that is not named in package.json trustedDependencies, so the
+# allowlist is empty today: vnu-jar ships its jar in the tarball and
+# @parcel/watcher ships prebuilt binaries (its install script only builds
+# from source when npm_config_build_from_source=true). Adding a name here is
+# granting that package arbitrary code execution on every install, so it
+# needs a recorded reason in the same change, not a silent manifest edit.
+# The key must exist: without it a differently configured machine default
+# would decide which install scripts run.
+if ! sed -n '/"trustedDependencies"/,/^[[:space:]]*]/p' package.json | grep -q '"trustedDependencies"'; then
+    echo "check-pins: package.json has no trustedDependencies allowlist; Bun defaults would decide which install scripts run" >&2
+    exit 1
+fi
+trusted_specs="$(sed -n '/"trustedDependencies"/,/^[[:space:]]*]/p' package.json | sed -n 's/^[[:space:]]*"\([^"]*\)"[[:space:]]*,\{0,1\}$/\1/p')"
+if [[ -n "$trusted_specs" ]]; then
+    echo "check-pins: package.json trustedDependencies is not empty ($trusted_specs); a lifecycle script grant needs a recorded reason" >&2
+    exit 1
+fi
+echo "Install-script allowlist OK: package.json trustedDependencies is empty, no dependency lifecycle script runs on install"

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy==2.4.6"]
+# ///
 """Gemma 3 layer-0 reference implementation for debugging.
 
 Reads a GGUF file, dequantizes weights, and runs the BOS token through
@@ -9,7 +13,8 @@ where values diverge.
 Usage:
     python3 research/gemma3_ref.py models/lmstudio-community/gemma-3-12b-it-GGUF/gemma-3-12b-it-Q8_0.gguf
 
-Requires: numpy (pinned in research/kernels/pyproject.toml)
+Requires: numpy==2.4.6, also pinned in research/kernels/pyproject.toml.
+The PEP 723 header above makes uv run reproduce it.
 """
 
 import struct

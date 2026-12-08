@@ -319,13 +319,13 @@ git clone https://github.com/antirez/ds4.git && cd ds4 && make
 
 ### llama.cpp (when DS V4 support is added)
 ```bash
-brew install llama.cpp
+brew install llama.cpp@b10360
 llama-cli -m model.gguf -ngl 99 -c 512 -p "prompt" -n 32 --temp 0
 ```
 
 ### MLX (when deepseek_v4 module is added)
 ```bash
-uv tool install mlx-lm
+uv tool install mlx-lm==0.31.1
 mlx_lm generate --model mlx-community/DeepSeek-V4-Flash-4bit -p "prompt" --max-tokens 32
 ```
 

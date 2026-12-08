@@ -40,5 +40,7 @@
   },
   "patchedDependencies": {
     "@rikalabs/oxlint-standards@0.8.1": "vendor/patches/@rikalabs%2Foxlint-standards@0.8.1.patch"
-  }
+  },
+  "trustedDependencies": [],
+  "//trustedDependencies": "Empty on purpose: Bun runs no lifecycle script for any dependency until a name is listed here, so a new or bumped package cannot execute install code unreviewed. vnu-jar ships its jar in the tarball (postinstall only fetches a fallback JRE), and @parcel/watcher ships prebuilt binaries (its install script is a no-op without npm_config_build_from_source), so nothing in the pinned tree needs one."
 }

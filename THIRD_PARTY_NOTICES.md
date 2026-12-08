@@ -84,12 +84,13 @@ The Python trees are harnesses, not shipped code: `rich` for
 `research/kernels/`. They run in a developer or CI environment and are not part
 of any distributed artifact.
 
-Two dependency sets live in the tree but in no manifest, so neither
-`package.json` nor any `uv.lock` records them. Both are build-time only:
+Dependency sets that live in the tree but in no lockfile, so neither
+`package.json` nor any `uv.lock` records them. All are build-time only:
 
 | Requirement | License | Used by | Why it is not a lockfile entry |
 | --- | --- | --- | --- |
 | `fonttools==4.66.0` | MIT | `scripts/brand-glyphs.py` | PEP 723 header: `uv run` on the file builds its own environment from it. Nothing else references it, so a project-level entry would be an orphan. |
+| `numpy==2.4.6` | BSD-3-Clause | `research/gemma3_ref.py`, `tools/dir-steering/build_direction.py` | PEP 723 header on each script, pinned to the same version `research/kernels/pyproject.toml` locks. `uv run` on the file builds its own environment from it. |
 | `beautiful-mermaid==1.1.3` | MIT | `docs/render-diagrams.mjs` | `bun add -g` on the script's own header line, which is where the command a re-run has to type is written down. |
 | `@resvg/resvg-js==2.6.2` | MPL-2.0 | `docs/render-diagrams.mjs` | The same line: the layout engine emits SVG, and the committed PNG copies need a rasterizer. |
 

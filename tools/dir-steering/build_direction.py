@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy==2.4.6"]
+# ///
 """Build a directional steering vector from paired prompt sets.
 
 Captures activations from two sets of prompts (target vs contrast),
@@ -24,7 +28,8 @@ Each prompt file has one prompt per line. Prompts should be paired:
 line N in good-file and line N in bad-file ask for the same information
 but in the target vs contrast style.
 
-Requires: numpy (pinned in research/kernels/pyproject.toml)
+Requires: numpy==2.4.6, also pinned in research/kernels/pyproject.toml.
+The PEP 723 header above makes uv run reproduce it.
 """
 
 import argparse

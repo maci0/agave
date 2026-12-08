@@ -174,7 +174,7 @@ GLOBAL_BUN_ADD = re.compile(r"bun add -g (?P<specs>[^\n*]+)")
 def pep723_requirements(root: Path) -> set[str]:
     """Every inline requirement a PEP 723 script in the tree carries."""
     found: set[str] = set()
-    for base in ("scripts", "tools", "tests"):
+    for base in ("scripts", "tools", "tests", "research"):
         for path in sorted((root / base).rglob("*.py")):
             if ".venv" in path.parts:
                 continue
