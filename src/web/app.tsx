@@ -181,7 +181,7 @@ const useFocusToken = () => {
 
 /** The chrome around the conversation: the About dialog, the mobile drawer, the
  *  viewport breakpoint, and the Escape ladder that closes one layer at a time. */
-const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration: () => void) => {
+const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration: () => void, pendingConfirm: ReturnType<typeof useConversations>['pendingConfirm'], cancelPending: () => void) => {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isDrawer, setIsDrawer] = useState(false);
@@ -203,10 +203,11 @@ const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration
   const onEscapeKey = useCallback((event: KeyboardEvent) => {
     if (event.key !== 'Escape') {return;}
     if (aboutOpen) { setAboutOpen(false); }
+    else if (pendingConfirm !== null) { cancelPending(); }
     else if (drawerOpen) { setDrawerOpen(false); }
     else if (settingsOpen) { closeSettings(); }
     else { stopGeneration(); }
-  }, [aboutOpen, closeSettings, drawerOpen, settingsOpen, stopGeneration]);
+  }, [aboutOpen, cancelPending, closeSettings, drawerOpen, pendingConfirm, settingsOpen, stopGeneration]);
 
   useEffect(() => {
     document.addEventListener('keydown', onEscapeKey);
@@ -272,7 +273,7 @@ const useExportConversation = ({ log, pushToast }: {
   const markdown = log.bubbles.filter((bubble) => bubble.local !== true).map((bubble) =>
     `## ${bubble.role === 'user' ? 'User' : 'Assistant'}\n\n${bubble.text.trim()}\n\n`
   ).join('');
-  if (log.bubbles.length === 0) { pushToast('Nothing to export.', 'info'); return; }
+  if (markdown.trim() === '') { pushToast('Nothing to export yet. Send a message first.', 'info'); return; }
   const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }));
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -339,13 +340,17 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     if (text === '/help') { reply(HELP_TEXT); return; }
     if (text === '/stats') { settings.toggleStats(); reply(`Statistics ${settings.showStats ? 'disabled' : 'enabled'}.`); return; }
     if (text === '/model') { reply(`Model: **${model.modelName || 'unknown'}**`); return; }
-    /* `clearAll` asks before it clears and reports nothing when the reader
-       declines, returning false the way `remove` does for a declined delete.
-       Only a clear that actually ran may drop the log above, the command
-       bubble included: declining left "/clear" and every turn it was typed
-       after standing in the transcript as if it had run. */
+    /* `requestClear` arms the in-page question and runs nothing yet. The
+       "/clear" bubble staged above stays while the question is pending;
+       confirming drops the whole log with it, and declining drops just the
+       command bubble (`convs.cancelPending`), so neither answer leaves it
+       standing as if the command had run. With nothing to clear there is
+       no question: the toast names that, and the staged bubble is dropped
+       here for the same reason. */
     if (text === '/reset' || text === '/clear') {
-      if (convs.clearAll()) { log.clear(); focusComposer(); }
+      if (convs.requestClear(true)) { return; }
+      log.dropLastUser();
+      focusComposer();
       return;
     }
     if (text === '/context' || text === '/ctx') { reportContext(reply, model); return; }
@@ -433,10 +438,10 @@ const ChatHeader = ({ model, convs, turn, chrome, focusComposer, exportConversat
     onRetryModel={model.retry}
     onExport={exportConversation}
     onNew={function () { convs.startNew(); focusComposer(); }}
-    /* Focus follows a clear that actually ran, matching the slash path: a
-       declined confirmation must not move the reader out of the button
-       they pressed. The log itself clears inside `clearAll`. */
-    onClear={function () { if (convs.clearAll()) { focusComposer(); } }}
+    /* Arming only asks: the confirm bar over the transcript takes focus
+       and runs the clear on its own press. The log itself clears inside
+       `convs.confirmPending`. */
+    onClear={function () { convs.requestClear(); }}
     onAbout={function () { chrome.setAboutOpen(true); }}
     sidebarOpen={chrome.drawerOpen}
     onOpenSidebar={function () { chrome.setDrawerOpen(true); }}
@@ -444,7 +449,7 @@ const ChatHeader = ({ model, convs, turn, chrome, focusComposer, exportConversat
 );
 
 /** The transcript, with the log's own state folded in. */
-const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dismissToast }: {
+const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dismissToast, focusComposer, onAfterConfirm }: {
   log: ReturnType<typeof useBubbleLog>;
   toasts: Array<Toast>;
   settings: ReturnType<typeof useSettings>;
@@ -453,6 +458,8 @@ const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dis
   convs: ReturnType<typeof useConversations>;
   commands: ReturnType<typeof useChatCommands> & { announce: Announce };
   dismissToast: (id: number) => void;
+  focusComposer: () => void;
+  onAfterConfirm?: (() => void) | undefined;
 }) => (
   <MessageList
     bubbles={log.bubbles}
@@ -466,6 +473,9 @@ const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dis
     onRendered={function (_id, rendered) { commands.announce(`Agave responded: ${rendered}`); }}
     onRunCommand={commands.runSlash}
     onDismissToast={dismissToast}
+    pendingConfirm={convs.pendingConfirm}
+    onConfirmPending={function () { convs.confirmPending(); onAfterConfirm?.(); focusComposer(); }}
+    onCancelPending={function () { convs.cancelPending(); focusComposer(); }}
   />
 );
 
@@ -473,7 +483,7 @@ const ChatApp = () => {
   const { announcement, announce } = useAnnouncer();
   const { focusToken, focusComposer } = useFocusToken();
   const { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings, activeId } = useChatState(announce, focusComposer);
-  const chrome = useShellChrome(settings, turn.stop);
+  const chrome = useShellChrome(settings, turn.stop, convs.pendingConfirm, convs.cancelPending);
   const commands = { ...useChatCommands({ log, model, convs, image, turn, settings, announce, pushToast, focusComposer }), announce };
   /* Below the drawer breakpoint the sidebar is a modal sheet: selecting,
      creating or deleting a conversation must close it, otherwise the chat
@@ -484,16 +494,20 @@ const ChatApp = () => {
     loadError: convs.loadError,
     streaming: turn.streaming,
     onSelect (id) { convs.open(id); closeDrawer(); focusComposer(); },
-    onDelete (id) { const ran = convs.remove(id); if (ran) { closeDrawer(); focusComposer(); } return ran; },
+    /* Arming a delete asks in the page; the drawer stays open so the row
+       the reader pressed is still in front of them when the question
+       appears. Confirming closes the drawer (`onAfterConfirm` on the log
+       panel); cancelling leaves it open where the row is. */
+    onDelete (id) { convs.requestDelete(id); return true; },
     onNew () { convs.startNew(); closeDrawer(); focusComposer(); },
     onRetryLoad () { void convs.load(); },
   };
 
   return (
     <ChatShell
-      header={<ChatHeader model={model} convs={convs} turn={turn} chrome={chrome} focusComposer={focusComposer} exportConversation={commands.exportConversation} exportEmpty={log.bubbles.length === 0} clearEmpty={log.bubbles.length === 0} />}
+      header={<ChatHeader model={model} convs={convs} turn={turn} chrome={chrome} focusComposer={focusComposer} exportConversation={commands.exportConversation} exportEmpty={!log.bubbles.some((bubble) => bubble.local !== true)} clearEmpty={log.bubbles.length === 0} />}
       sidebar={<ConversationPanel isDrawer={chrome.isDrawer} drawerOpen={chrome.drawerOpen} onDrawerChange={chrome.setDrawerOpen} sidebarProps={sidebarProps} />}
-      log={<ChatLogPanel log={log} toasts={toasts} settings={settings} model={model} turn={turn} convs={convs} commands={commands} dismissToast={dismissToast} />}
+      log={<ChatLogPanel log={log} toasts={toasts} settings={settings} model={model} turn={turn} convs={convs} commands={commands} dismissToast={dismissToast} focusComposer={focusComposer} onAfterConfirm={closeDrawer} />}
       composer={<Composer settings={settings} turn={turn} model={model} image={image} submit={commands.submitMessage} focusToken={focusToken} reject={pushToast} draftKey={activeId} />}
       announcement={announcement}
       about={<AboutDialog

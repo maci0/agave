@@ -153,17 +153,43 @@ export type LogApi = {
   patch: (id: number, change: Partial<Bubble>) => void;
   clear: () => void;
   dropLastAssistant: () => void;
+  /** Drop the newest user bubble (a staged `/clear` the reader declined). */
+  dropLastUser: () => void;
   schedulePaint: (id: number, content: string) => void;
   flushNow: (id: number, content: string, change: Partial<Bubble>) => void;
   lastAssistantId: number | null;
 };
 
+/** The streaming paint queue: a burst of tokens costs one repaint per
+ *  window (`STREAM_FLUSH_MS`), not one per token. `flushNow` cancels the
+ *  pending paint so a finished or failed turn never repaints over itself. */
+const useStreamPaint = (
+  patch: (id: number, change: Partial<Bubble>) => void,
+  flushTimer: { current: Timer | null },
+  pendingText: { current: string },
+) => {
+  const schedulePaint = useCallback((id: number, content: string) => {
+    pendingText.current = content;
+    if (flushTimer.current !== null) {return;}
+    flushTimer.current = setTimeout(() => {
+      flushTimer.current = null;
+      const next = pendingText.current;
+      pendingText.current = '';
+      patch(id, { text: next, phase: 'streaming' });
+    }, STREAM_FLUSH_MS);
+  }, [flushTimer, patch, pendingText]);
+
+  const flushNow = useCallback((id: number, content: string, change: Partial<Bubble>) => {
+    if (flushTimer.current !== null) { clearTimeout(flushTimer.current); flushTimer.current = null; }
+    pendingText.current = '';
+    patch(id, { text: content, ...change });
+  }, [flushTimer, patch, pendingText]);
+
+  return { schedulePaint, flushNow };
+};
+
 /** The bubbles in the log, and the streaming paint queue. */
 export const useBubbleLog = (): LogApi => {
-  /* Arm the intent-triggered markdown fetch once, at transcript mount: the
-     listeners are one-shot, so a remount re-arming them costs registrations
-     that remove themselves on the first event. No bytes move until the
-     reader presses a key or moves a pointer (markdown.ts). */
   useEffect(() => { warmMarkdownOnIntent(); }, []);
   const [bubbles, setBubbles] = useState<Array<Bubble>>([]);
   const nextId = useRef(1);
@@ -176,16 +202,13 @@ export const useBubbleLog = (): LogApi => {
     return { ...bubble, id };
   }, []);
 
-  const append = useCallback((bubble: Bubble) => {
-    setBubbles((previous) => [...previous, bubble]);
-  }, []);
+  const append = useCallback((bubble: Bubble) => { setBubbles((previous) => [...previous, bubble]); }, []);
 
   const addTurn = useCallback((bubble: Omit<Bubble, 'id'>): number => {
-    const id = nextId.current;
-    nextId.current += 1;
+    const { id } = allocate(bubble);
     setBubbles((previous) => [...previous, { ...bubble, id }]);
     return id;
-  }, []);
+  }, [allocate]);
 
   const replaceAll = useCallback((next: ReadonlyArray<Omit<Bubble, 'id'>>) => {
     nextId.current = 1;
@@ -193,39 +216,25 @@ export const useBubbleLog = (): LogApi => {
   }, [allocate]);
 
   const patch = useCallback((id: number, change: Partial<Bubble>) => {
-    setBubbles((previous) =>
-      previous.map((bubble) => bubble.id === id ? { ...bubble, ...change } : bubble)
-    );
+    setBubbles((previous) => previous.map((bubble) => bubble.id === id ? { ...bubble, ...change } : bubble));
   }, []);
 
   const clear = useCallback(() => { setBubbles([]); }, []);
 
-  const dropLastAssistant = useCallback(() => {
+  const dropLastWhere = useCallback((keep: (bubble: Bubble) => boolean) => {
     setBubbles((previous) => {
-      const index = previous.map((bubble) => bubble.role === 'assistant' && bubble.local !== true).lastIndexOf(true);
+      const index = previous.map((bubble) => keep(bubble)).lastIndexOf(true);
       return index === -1 ? previous : previous.filter((_bubble, at) => at !== index);
     });
   }, []);
+  const dropLastAssistant = useCallback(() => {
+    dropLastWhere((bubble) => bubble.role === 'assistant' && bubble.local !== true);
+  }, [dropLastWhere]);
+  const dropLastUser = useCallback(() => {
+    dropLastWhere((bubble) => bubble.role === 'user');
+  }, [dropLastWhere]);
 
-  /** Queue a streaming paint. The timer arms once and then repaints at a fixed
-   *  cadence with whatever text has arrived, so a burst of tokens costs one
-   *  render per window rather than one per token. */
-  const schedulePaint = useCallback((id: number, content: string) => {
-    pendingText.current = content;
-    if (flushTimer.current !== null) {return;}
-    flushTimer.current = setTimeout(() => {
-      flushTimer.current = null;
-      const next = pendingText.current;
-      pendingText.current = '';
-      patch(id, { text: next, phase: 'streaming' });
-    }, STREAM_FLUSH_MS);
-  }, [patch]);
-
-  const flushNow = useCallback((id: number, content: string, change: Partial<Bubble>) => {
-    if (flushTimer.current !== null) { clearTimeout(flushTimer.current); flushTimer.current = null; }
-    pendingText.current = '';
-    patch(id, { text: content, ...change });
-  }, [patch]);
+  const { schedulePaint, flushNow } = useStreamPaint(patch, flushTimer, pendingText);
 
   const lastAssistantId = useMemo(() => {
     for (let index = bubbles.length - 1; index >= 0; index -= 1) {
@@ -235,7 +244,7 @@ export const useBubbleLog = (): LogApi => {
     return null;
   }, [bubbles]);
 
-  return { bubbles, allocate, addTurn, append, replaceAll, patch, clear, dropLastAssistant, schedulePaint, flushNow, lastAssistantId };
+  return { bubbles, allocate, addTurn, append, replaceAll, patch, clear, dropLastAssistant, dropLastUser, schedulePaint, flushNow, lastAssistantId };
 };
 
 /** How a turn ended. `error` is the message already written into the failed
@@ -453,15 +462,23 @@ const useCreateConversation = ({ announce, conversationsRef, load, log, pushToas
     attempt(retryKey ?? newRequestId());
   }, [announce, conversationsRef, load, log, pushToast]);
 
-/* Returns whether the clear ran, so a caller that staged bubbles before
-   asking (the `/clear` command) can tell a declined confirmation from a
-   finished one the way `remove` already does for a declined delete. */
+/** A destructive action the reader armed but has not confirmed yet. The
+ *  question renders in the page (see chat/components/confirm-bar.tsx): a
+ *  native `confirm()` loses the reader's place, cannot be styled to match,
+ *  and in an embedded frame often returns false without ever showing, so
+ *  Clear/Delete read as dead keys. The WASM shell made this move first
+ *  (`web/shell.tsx` ShellHeader); both surfaces now ask the same way. */
+export type PendingConfirm =
+  | { kind: 'clear'; fromSlash?: boolean }
+  | { kind: 'delete'; id: string; label: string };
+
+type ConfirmSetter = (next: PendingConfirm | null | ((pending: PendingConfirm | null) => PendingConfirm | null)) => void;
+
+/* The clear itself, once confirmed (or replayed by a Retry toast under its
+   original idempotency key). */
 const useClearConversation = ({ activeIdRef, announce, load, log, pushToast }: ConversationActionsInput) =>
   useCallback((retryKey?: string): boolean => {
-    if (retryKey === undefined) {
-      if (log.bubbles.length === 0) { pushToast('Nothing to clear.', 'info'); return false; }
-      if (globalThis.confirm('Clear this conversation?') === false) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
-    }
+    if (retryKey === undefined && log.bubbles.length === 0) { pushToast('Nothing to clear.', 'info'); return false; }
     const attempt = (requestId: string): void => {
       void clearServerConversation(requestId).then(
         () => { clearDraft(activeIdRef.current); log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
@@ -479,7 +496,6 @@ const useClearConversation = ({ activeIdRef, announce, load, log, pushToast }: C
 const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: ConversationActionsInput) =>
   useCallback((id: string, retryKey?: string): boolean => {
     const label = conversationLabel(conversationsRef.current, id);
-    if (retryKey === undefined && !globalThis.confirm(`Delete "${label}"?`)) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     const attempt = (requestId: string): void => {
       void deleteConversation(id, requestId).then(
         (data) => { clearDraft(id); void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
@@ -490,13 +506,64 @@ const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: Conve
     return true;
   }, [conversationsRef, load, log, pushToast]);
 
-/** The conversation actions, composed for `useConversations`. */
+/** The arming half of clear/delete: record what was asked, run nothing.
+ *  Returns whether a question is now pending, so callers that staged UI
+ *  before asking (the `/clear` bubble) can tell "asked" from "nothing to
+ *  ask" the way an executed clear used to answer. */
+const useConversationConfirms = (
+  input: ConversationActionsInput,
+  setPending: ConfirmSetter,
+  runClear: (retryKey?: string) => boolean,
+  runDelete: (id: string, retryKey?: string) => boolean,
+) => {
+  const requestClear = useCallback((fromSlash = false): boolean => {
+    if (input.log.bubbles.length === 0) { input.pushToast('Nothing to clear.', 'info'); return false; }
+    setPending(fromSlash ? { kind: 'clear', fromSlash: true } : { kind: 'clear' });
+    return true;
+  }, [input.log.bubbles.length, input.pushToast, setPending]);
+
+  const requestDelete = useCallback((id: string): void => {
+    setPending({ kind: 'delete', id, label: conversationLabel(input.conversationsRef.current, id) });
+  }, [input.conversationsRef, setPending]);
+
+  /* Cancelling a `/clear` question must also drop the command bubble the
+     slash path staged before asking, or it stands in the transcript as if
+     the command had run. */
+  const cancelPending = useCallback(() => {
+    setPending((pending) => {
+      if (pending?.kind === 'clear' && pending.fromSlash === true) { input.log.dropLastUser(); }
+      return null;
+    });
+  }, [input.log, setPending]);
+
+  return { requestClear, requestDelete, cancelPending, runClear, runDelete };
+};
+
+/** The conversation actions, composed for `useConversations`. The pending
+ *  question lives here so every control (header, sidebar, slash command)
+ *  arms the same one and the single confirm bar answers it. */
 const useConversationActions = (input: ConversationActionsInput) => {
   const open = useOpenConversation(input);
   const startNew = useCreateConversation(input);
-  const clearAll = useClearConversation(input);
-  const remove = useDeleteConversation(input);
-  return { open, startNew, clearAll, remove };
+  const runClear = useClearConversation(input);
+  const runDelete = useDeleteConversation(input);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const { requestClear, requestDelete, cancelPending } = useConversationConfirms(input, setPendingConfirm, runClear, runDelete);
+
+  /* Answering the question runs the action it named. A pending clear armed
+     from `/clear` already staged its command bubble, so confirming drops
+     the log anyway (the bubble goes with it). */
+  const confirmPending = useCallback((): boolean => {
+    setPendingConfirm((pending) => {
+      if (pending === null) { return null; }
+      if (pending.kind === 'clear') { runClear(); }
+      else { runDelete(pending.id); }
+      return null;
+    });
+    return true;
+  }, [runClear, runDelete]);
+
+  return { open, startNew, clearAll: runClear, remove: runDelete, pendingConfirm, requestClear, requestDelete, confirmPending, cancelPending };
 };
 
 /** The conversation list, and the actions that mutate it. */

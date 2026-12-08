@@ -6,6 +6,8 @@ import type { Bubble, Toast } from '../types';
 import { EmptyState } from '../../ui/empty-state';
 import { HintAction, HintChip } from '../../ui/hint-chip';
 import { cn } from '../../ui/cn';
+import type { PendingConfirm } from '../hooks';
+import { ConfirmBar } from './confirm-bar';
 
 const TOAST_INFO_MS = 5000;
 const TOAST_ERROR_MS = 12_000;
@@ -94,6 +96,10 @@ onRegenerate: () => void;
 onRendered: (id: number, rendered: string) => void;
 onRunCommand: (command: string) => void;
 onDismissToast: (id: number) => void;
+/** A destructive question the reader armed; rendered over the transcript. */
+pendingConfirm?: PendingConfirm | null | undefined;
+onConfirmPending?: (() => void) | undefined;
+onCancelPending?: (() => void) | undefined;
 /** Reports whether the log is still within a thumb of the newest content. */
 onScroll?: (nearBottom: boolean) => void;
 };
@@ -160,16 +166,22 @@ const JumpToLatest = ({ onClick }: { onClick: () => void }) => (
  *  announced through `announce()` with the failure text, so the region only
  *  has to add the message the reader can dismiss, not interrupt whatever they
  *  are on. */
-const LogOverlay = ({ toasts, showJump, onJump, onDismiss }: {
+const LogOverlay = ({ toasts, showJump, onJump, onDismiss, pendingConfirm, onConfirmPending, onCancelPending }: {
   toasts: Array<Toast>;
   showJump: boolean;
   onJump: () => void;
   onDismiss: (id: number) => void;
+  pendingConfirm?: PendingConfirm | null | undefined;
+  onConfirmPending?: (() => void) | undefined;
+  onCancelPending?: (() => void) | undefined;
 }) => (
   /* The overlay is a layout box, not a hit target: it sits over the newest
      turn's copy/regenerate row, so events fall through except on the jump
      key and the toasts themselves. */
   <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 p-4">
+    {pendingConfirm ? (
+      <ConfirmBar pending={pendingConfirm} onConfirm={function () { onConfirmPending?.(); }} onCancel={function () { onCancelPending?.(); }} />
+    ) : null}
     {showJump ? <div className="pointer-events-auto"><JumpToLatest onClick={onJump} /></div> : null}
     <div
       className="pointer-events-auto flex w-full flex-col gap-2 empty:hidden"
@@ -245,7 +257,7 @@ return (
     <Transcript {...props} />
   </div>
   <p id="chat-scroll-hint" className="sr-only">Scrollable chat history. Use the Jump to latest button to return to the newest message.</p>
-  <LogOverlay toasts={props.toasts} showJump={showJump} onJump={jumpToLatest} onDismiss={props.onDismissToast} />
+  <LogOverlay toasts={props.toasts} showJump={showJump} onJump={jumpToLatest} onDismiss={props.onDismissToast} pendingConfirm={props.pendingConfirm} onConfirmPending={props.onConfirmPending} onCancelPending={props.onCancelPending} />
   </div>
 );
 });

@@ -1280,10 +1280,10 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   root.render(<Probe />);
   await tick(4);
   /* Declining nothing must run nothing, and the caller staging bubbles
-     before asking (the `/clear` command) reads exactly this: a false return
-     means the log above keeps standing as the reader left it. The command
-     itself is still feedback: typing /clear with nothing to clear used to
-     land silently on an empty transcript. */
+     before asking (the `/clear` command) reads exactly this: `clearAll`
+     (the executed clear) returns false on an empty log, and `requestClear`
+     arms no question. The command itself is still feedback: typing /clear
+     with nothing to clear used to land silently on an empty transcript. */
   expect(apiRef.current?.clearAll()).toBe(false);
   expect(calls).toBe(0);
   expect(announced).toBe(0);
@@ -1306,40 +1306,60 @@ test('a declined clear leaves the log standing and posts nothing', async () => {
   /* The `/clear` command stages its own bubble before `runSlash` asks, so
      the refusal had to reach the caller: with no signal back the declined
      command stayed in the transcript as if it had run, and the only way
-     back was to delete the conversation. */
+     back was to delete the conversation. The question is now in-page:
+     `requestClear` only arms it, `cancelPending` stands it down, and only
+     `confirmPending` posts. A native dialog is never asked for. */
   const { createRoot } = await import('react-dom/client');
   const { useBubbleLog, useConversations } = await import('./chat/hooks');
   const host = mountHost();
   const root = createRoot(host);
   clearPosts = 0;
-  globalThis.confirm = function () { return false; };
+  let nativeAsked = 0;
+  globalThis.confirm = function () { nativeAsked += 1; return true; };
   // SAFETY: the stub answers only the routes this hook calls.
   globalThis.fetch = clearFetch;
-  // SAFETY: The ref object is written only by the Probe below, which assigns the hook's log and clearAll to it on every render, so they hold the current values after the first mount.
-  const apiRef = { current: null as { log: ReturnType<typeof useBubbleLog>; clearAll: () => boolean } | null };
+  // SAFETY: The ref object is written only by the Probe below, which assigns the hook's log and confirm controls to it on every render, so they hold the current values after the first mount.
+  const apiRef = { current: null as { log: ReturnType<typeof useBubbleLog>; pendingConfirm: ReturnType<typeof useConversations>['pendingConfirm']; requestClear: ReturnType<typeof useConversations>['requestClear']; confirmPending: ReturnType<typeof useConversations>['confirmPending']; cancelPending: ReturnType<typeof useConversations>['cancelPending'] } | null };
   const Probe = function Probe(): null {
     const log = useBubbleLog();
     const conv = useConversations({ log, announce: VOID, pushToast: VOID });
-    apiRef.current = { log, clearAll: conv.clearAll };
+    apiRef.current = { log, pendingConfirm: conv.pendingConfirm, requestClear: conv.requestClear, confirmPending: conv.confirmPending, cancelPending: conv.cancelPending };
     return null;
   };
   root.render(<Probe />);
   await tick(4);
   const live = () => present(apiRef.current, 'conversations probe');
   live().log.append(live().log.allocate({ role: 'assistant', text: 'kept', phase: 'done' }));
+  live().log.append(live().log.allocate({ role: 'user', text: '/clear', phase: 'done' }));
   await tick(4);
-  expect(live().log.bubbles).toHaveLength(1);
+  expect(live().log.bubbles).toHaveLength(2);
 
-  expect(live().clearAll()).toBe(false);
+  /* Arming posts nothing and leaves the staged command bubble standing
+     while the question is pending. */
+  expect(live().requestClear(true)).toBe(true);
   await tick(4);
-  expect(live().log.bubbles).toHaveLength(1);
+  expect(live().pendingConfirm).toEqual({ kind: 'clear', fromSlash: true });
+  expect(live().log.bubbles).toHaveLength(2);
+  expect(clearPosts).toBe(0);
+  expect(nativeAsked).toBe(0);
+
+  /* Declining drops only the staged "/clear" bubble: the turns it was
+     typed after keep standing, exactly as the reader left them. */
+  live().cancelPending();
+  await tick(4);
+  expect(live().pendingConfirm).toBeNull();
+  expect(live().log.bubbles.map((bubble) => bubble.text)).toEqual(['kept']);
   expect(clearPosts).toBe(0);
 
-  /* An accepted clear runs, and reports that it ran, so the slash path can
-     drop the command bubble it staged. */
-  globalThis.confirm = function () { return true; };
-  expect(live().clearAll()).toBe(true);
+  /* Confirming runs the clear the question named. */
+  expect(live().requestClear()).toBe(true);
+  await tick(4);
+  expect(live().confirmPending()).toBe(true);
   expect(await waitFor(() => clearPosts === 1)).toBe(true);
+  await tick(4);
+  expect(live().pendingConfirm).toBeNull();
+  expect(live().log.bubbles).toHaveLength(0);
+  expect(nativeAsked).toBe(0);
   root.unmount();
   host.remove();
 });

@@ -116,6 +116,7 @@ const stubLog = (flushed: Array<string>): LogApi => {
     patch () { flushed.push('patch'); },
     clear () { flushed.push('clear'); },
     dropLastAssistant () { flushed.push('dropLastAssistant'); },
+    dropLastUser () { flushed.push('dropLastUser'); },
     schedulePaint () { flushed.push('schedulePaint'); },
     flushNow (_id, content) { flushed.push(content); },
     lastAssistantId: null,
