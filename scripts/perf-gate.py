@@ -63,8 +63,13 @@ KEY_FIELDS = ("device_name", "driver_version", "clock_level")
 # `--backend` value in an entry -> `backend_name` a run must answer with.
 # `BackendState.init` falls back to CPU when a requested GPU backend is
 # unavailable, so without this check a GPU entry silently gates (and, with
-# --update-baselines, records) CPU speed under a GPU name. "auto" may
-# answer with any concrete backend, CPU included.
+# --update-baselines, records) CPU speed under a GPU name. An `auto`
+# entry passes whatever agreement its repeats reached: the repeats must
+# still all answer with one concrete backend (`best_decode_tps` refuses a
+# mixture), but an `auto` entry records no expected name, so an `auto`
+# baseline recorded on a GPU would silently gate a later CPU fallback
+# run. Entries that pin a backend get the exact-name check; prefer a
+# concrete backend in an entry over `auto` for that reason.
 BACKEND_NAME_BY_CHOICE = {
     "cpu": "CPU",
     "metal": "Metal",
@@ -271,7 +276,26 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         )
     requested = str(entry.get("backend", ""))
     expected = BACKEND_NAME_BY_CHOICE.get(requested)
-    if expected is not None and backends != {expected}:
+    if requested == "auto":
+        # "auto" has no expected name: the repeats must still agree on one
+        # concrete backend (the `modes`/`run_keys` checks above do not
+        # cover it, so enforce it here).
+        if len(backends) != 1 or None in backends:
+            raise GateError(
+                f"{entry['name']}: requested backend 'auto' answered with "
+                f"backend_name {sorted(repr(b) for b in backends)!r}; "
+                "refusing to take a best across different backends"
+            )
+    elif expected is None:
+        # An unknown backend name has no expected answering name, so it can
+        # never prove the run answered the requested backend; gating it
+        # would trust the CPU fallback blindly (see `load_baselines`).
+        raise GateError(
+            f"{entry['name']}: requested backend {requested!r} is not a known backend "
+            f"(known: {sorted(BACKEND_NAME_BY_CHOICE)} plus 'auto'); refusing to gate or record "
+            "a figure whose answering backend cannot be verified"
+        )
+    elif backends != {expected}:
         raise GateError(
             f"{entry['name']}: requested backend {requested!r} but benchmark answered "
             f"backend_name {sorted(repr(b) for b in backends)!r}, expected {expected!r}; "
@@ -373,6 +397,15 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
     if entry.get("determinism", True):
         first = run_greedy(binary, entry, root)
         second = run_greedy(binary, entry, root)
+        # Two empty runs agree trivially, so an empty-output determinism
+        # check proves nothing: a generation that did no work (immediate
+        # EOG, empty prompt) would pass as deterministic. Refuse it
+        # instead, the same way `best_decode_tps` refuses a zero-token run.
+        if not first.strip():
+            raise GateError(
+                f"{entry['name']}: greedy generation produced no output; "
+                "refusing to judge determinism on an empty run"
+            )
         if first != second:
             failures.append(f"{entry['name']}: greedy generation differs between two runs at seed {DETERMINISM_SEED}")
     # A stored baseline is a shipped-mode figure; refuse to gate it (or,

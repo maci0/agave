@@ -368,6 +368,25 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
         std.process.exit(2);
     }
 
+    // A zero dimension is an empty workload: the timed loop runs nothing
+    // and reports a near-zero time a reader takes for a fast kernel.
+    // SDPA keeps 0 as its own default selector (handled above); every
+    // other kernel, and e2e token counts, must name positive work.
+    if (result.mode == .e2e) {
+        if (result.n == 0) {
+            eprint("Error: --n must be at least 1 in e2e mode\n", .{});
+            std.process.exit(2);
+        }
+    } else if (result.kernel) |kern| switch (kern) {
+        .sdpa, .sdpa_f16, .sdpa_turbo4, .sdpa_turbo3, .sdpa_turbo2 => {},
+        else => {
+            if (result.n == 0 or result.k == 0) {
+                eprint("Error: --n and --k must be at least 1 for kernel '{s}'\n", .{@tagName(kern)});
+                std.process.exit(2);
+            }
+        },
+    };
+
     return result;
 }
 
@@ -750,7 +769,15 @@ fn validateVsCpu(
     kernel_name: []const u8,
     be_name: []const u8,
 ) void {
-    if (std.mem.eql(u8, be_name, "CPU")) return; // comparing CPU to itself proves nothing
+    if (std.mem.eql(u8, be_name, "CPU")) {
+        // Comparing CPU to itself proves nothing, but a `--validate` run
+        // that reaches here was asked to check a GPU kernel: silently
+        // returning leaves `zig build validate` green on a CPU-fallback
+        // run. Fail the run instead of passing it.
+        validation_failed = true;
+        eprint("{{\"validate\":\"{s}\",\"error\":\"no GPU backend answered\",\"backend\":\"{s}\"}}\n", .{ kernel_name, be_name });
+        return;
+    }
 
     // One clean run per backend from the same refilled inputs, not the state the
     // timed loop left behind: an in-place kernel (softmax, rope, l2Norm) has been
@@ -759,6 +786,9 @@ fn validateVsCpu(
     refillFn(ctx);
     runFn(ctx);
     const gpu = allocator.dupe(f32, out) catch {
+        // No comparison ran, so `zig build validate` must not read this as
+        // a pass: mark the run failed like the `bad` branch below.
+        validation_failed = true;
         eprint("{{\"validate\":\"{s}\",\"error\":\"out of memory\"}}\n", .{kernel_name});
         return;
     };
@@ -788,7 +818,15 @@ fn validateVsCpu(
             worst = i;
         }
     }
-    const bad = n_nonfinite > 0 or max_rel > validate_tolerance;
+    // A reference element that is not finite means the CPU run produced
+    // garbage the comparison cannot judge: `rel` is NaN there and NaN
+    // never exceeds the tolerance, so a CPU NaN would read as a pass.
+    // Count it as a failure the same way a backend NaN is.
+    var n_ref_nonfinite: usize = 0;
+    for (out) |ref| {
+        if (!std.math.isFinite(ref)) n_ref_nonfinite += 1;
+    }
+    const bad = n_nonfinite > 0 or n_ref_nonfinite > 0 or max_rel > validate_tolerance;
     if (bad) validation_failed = true;
     eprint(
         "{{\"validate\":\"{s}\",\"backend\":\"{s}\",\"max_rel_err\":{d:.6},\"worst_index\":{d},\"non_finite\":{d},\"tolerance\":{d:.3},\"pass\":{s}}}\n",
@@ -2435,6 +2473,14 @@ fn runE2eInference(
         }
     }
     const gen_ns = gen_timer.read();
+
+    // Zero generated tokens means the timed region did no generation work
+    // (immediate EOG, empty prompt): a 0.0 tok/s line reads as a success
+    // a consumer records as a floor, so refuse it like the decode gate.
+    if (token_count == 0) {
+        eprint("Error: e2e generated no tokens; refusing to report an empty run as success\n", .{});
+        return false;
+    }
 
     // ── Emit JSON result ─────────────────────────────────────────
     const prefill_ms_f = @as(f64, @floatFromInt(prefill_ns)) / 1e6;

@@ -2437,20 +2437,30 @@ const max_frontiers = 16;
 /// `--frontier-ctx` when the flag is absent.
 const default_frontier_ctx = "512,2048,8192";
 
-/// Parse a `--frontier-ctx` list into `buf`, sorted ascending: the benchmark
-/// prefills incrementally, so each frontier extends the previous one.
-/// Errors: InvalidFrontier for an entry that is not a positive integer,
-/// TooManyFrontiers past `max_frontiers`.
+/// Parse a `--frontier-ctx` list into `buf`, sorted ascending and deduped:
+/// the benchmark prefills incrementally, so each frontier extends the
+/// previous one, and a repeated length has nothing left to prefill.
+/// Empty entries (a trailing or doubled comma) are dropped, not parsed
+/// as zero. Errors: InvalidFrontier for an entry that is not a positive
+/// integer, TooManyFrontiers past `max_frontiers` distinct lengths.
 fn parseFrontierCtx(list: []const u8, buf: *[max_frontiers]u32) error{ InvalidFrontier, TooManyFrontiers }![]u32 {
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, list, ',');
     while (it.next()) |s| {
-        if (n == buf.len) return error.TooManyFrontiers;
-        const v = std.fmt.parseInt(u32, std.mem.trim(u8, s, " "), 10) catch return error.InvalidFrontier;
+        const trimmed = std.mem.trim(u8, s, " ");
+        if (trimmed.len == 0) continue;
+        const v = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidFrontier;
         if (v == 0) return error.InvalidFrontier;
+        var dup = false;
+        for (buf[0..n]) |existing| {
+            if (existing == v) dup = true;
+        }
+        if (dup) continue;
+        if (n == buf.len) return error.TooManyFrontiers;
         buf[n] = v;
         n += 1;
     }
+    if (n == 0) return error.InvalidFrontier;
     std.mem.sort(u32, buf[0..n], {}, std.sort.asc(u32));
     return buf[0..n];
 }
@@ -2458,7 +2468,7 @@ fn parseFrontierCtx(list: []const u8, buf: *[max_frontiers]u32) error{ InvalidFr
 /// Frontier benchmark (ds4-bench style): snapshot KV at each context frontier,
 /// measure prefill and generation throughput separately per length.
 /// Mirrors ds4's approach: greedy probe at each frontier, restore state, continue.
-fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) void {
+fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) bool {
     var frontiers_buf: [max_frontiers]u32 = undefined;
     // parseCli already rejected a list this fails on.
     const frontiers = parseFrontierCtx(cli.frontier_ctx, &frontiers_buf) catch unreachable;
@@ -2472,19 +2482,19 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
     const filler = "The quick brown fox jumps over the lazy dog. ";
     const filler_ids = tok_if.encode(filler) catch {
         eprint("frontier-bench: encode failed\n", .{});
-        return;
+        return false;
     };
     defer allocator.free(filler_ids);
     if (filler_ids.len == 0) {
         eprint("frontier-bench: empty filler token list\n", .{});
-        return;
+        return false;
     }
     var full_prompt = std.ArrayList(u32).empty;
     defer full_prompt.deinit(allocator);
     while (full_prompt.items.len < max_ctx) {
         full_prompt.appendSlice(allocator, filler_ids) catch |err| {
             eprint("frontier-bench: out of memory building prompt: {}\n", .{err});
-            return;
+            return false;
         };
     }
     const prompt = full_prompt.items[0..@min(full_prompt.items.len, max_ctx)];
@@ -2566,13 +2576,16 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         }
     }
     if (cli.json) _ = std.posix.system.write(stdout_file.handle, "]\n", 2);
-    // A frontier that never reached the loop body (duplicate context, prompt
-    // truncated by OOM, prefill failure) emits nothing, so a reader counting
-    // JSON elements against `--frontier-ctx` would silently miss a case.
-    // Warn on stderr only: stdout stays a valid JSON array.
+    // Fewer results than cases means a frontier never reached the timed
+    // work (duplicate context, prompt truncated by OOM, prefill failure):
+    // a reader counting JSON elements against `--frontier-ctx` would
+    // silently miss a case, so fail the run instead of warning. Stdout
+    // stays a valid JSON array of what did run.
     if (emitted < n_frontiers) {
-        eprint("frontier-bench: warning: {d} of {d} requested frontiers produced a result\n", .{ emitted, n_frontiers });
+        eprint("frontier-bench: {d} of {d} requested frontiers produced a result; refusing the run as incomplete\n", .{ emitted, n_frontiers });
+        return false;
     }
+    return true;
 }
 
 /// Target architectures listed in `--help`. DFlash2 is a drafter (`--draft-model`), not a target.
@@ -4393,8 +4406,7 @@ fn initAndRun(
         bench_device_name = bench_info.device_name;
         bench_driver_version = bench_info.driver_version;
         bench_backend_name = minfo.be_name;
-        runFrontierBench(&model_if, &tok, allocator, cli, eog);
-        return true;
+        return runFrontierBench(&model_if, &tok, allocator, cli, eog);
     }
 
     if (cli.benchmark) {
@@ -6500,6 +6512,10 @@ test "parseFrontierCtx sorts valid lists and rejects bad or excess entries" {
     try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx("512,0", &buf));
     try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx("", &buf));
     try std.testing.expectError(error.TooManyFrontiers, parseFrontierCtx("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17", &buf));
+    // Duplicates collapse and empty entries drop: a repeated length has
+    // nothing left to prefill, so keeping it would emit a skipped case.
+    try std.testing.expectEqualSlices(u32, &.{ 512, 2048 }, try parseFrontierCtx("512,512,2048,", &buf));
+    try std.testing.expectError(error.InvalidFrontier, parseFrontierCtx(" , ", &buf));
 }
 
 test "isEogToken" {

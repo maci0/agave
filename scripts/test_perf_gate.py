@@ -333,6 +333,30 @@ class CheckEntry(unittest.TestCase):
             _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertEqual(failures, [])
 
+    def test_empty_greedy_generation_is_refused(self) -> None:
+        # Two empty runs agree trivially, so an empty-output determinism
+        # check proves nothing: a generation that did no work would pass.
+        entry = dict(self.ENTRY, determinism=True)
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
+            patch.object(perf_gate, "run_greedy", return_value=""),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("no output", str(caught.exception))
+
+    def test_unknown_backend_is_refused(self) -> None:
+        # An unknown backend name has no expected answering name, so the
+        # mismatch check could never fire and a silent CPU fallback would
+        # gate blindly under the entry's name.
+        entry = dict(self.ENTRY, backend="gould")
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("not a known backend", str(caught.exception))
+
     def test_repeats_with_differing_token_counts_are_refused(self) -> None:
         # Best-of across different decode_tokens compares different amounts
         # of work: a short run (early EOG) wins best and records a baseline
