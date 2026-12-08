@@ -72,6 +72,15 @@ const MetaValue = union(enum) {
     bool_val: bool,
 };
 
+/// Narrow a config.json `f64` to `f32`, or null when it is not finite or
+/// overflows `f32`. config.json is untrusted, so a crafted `1e300` rope
+/// theta must not surface downstream as Inf through `@floatCast`.
+fn metaFloatAsF32(f: f64) ?f32 {
+    if (!std.math.isFinite(f)) return null;
+    const narrowed: f32 = @floatCast(f);
+    return if (std.math.isFinite(narrowed)) narrowed else null;
+}
+
 /// Convert a `config.json` float to a u32 dimension, or null when it is not a
 /// whole number in range. config.json is untrusted input and `parseConfigJson`
 /// stores `"num_hidden_layers": 8.5` as `.float`; `@intFromFloat` on a
@@ -566,7 +575,7 @@ pub const SafeTensorsDir = struct {
         const v = self.config_meta.get(key) orelse
             lookupMetaAllTranslations(&self.config_meta, key) orelse return null;
         return switch (v) {
-            .float => |f| @floatCast(f),
+            .float => |f| metaFloatAsF32(f),
             .uint => |u| @floatFromInt(u),
             else => null,
         };
@@ -4600,6 +4609,13 @@ test "fuzz: all safetensors functions" {
             }
         }
     }.f, .{});
+}
+
+test "metaFloatAsF32 rejects non-finite and f32-overflowing config values" {
+    try std.testing.expectEqual(@as(?f32, 0.5), metaFloatAsF32(0.5));
+    try std.testing.expectEqual(@as(?f32, null), metaFloatAsF32(1e300));
+    try std.testing.expectEqual(@as(?f32, null), metaFloatAsF32(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(?f32, null), metaFloatAsF32(std.math.nan(f64)));
 }
 
 test "metaFloatAsU32 rejects non-integral and out-of-range config dimensions" {

@@ -218,8 +218,12 @@ pub const MetaValue = union(enum) {
     /// Attempts to extract an f32 value, casting from f64 if needed.
     pub fn asF32(self: MetaValue) ?f32 {
         return switch (self) {
-            .float32 => |v| v,
-            .float64 => |v| @floatCast(v),
+            .float32 => |v| if (std.math.isFinite(v)) v else null,
+            .float64 => |v| blk: {
+                if (!std.math.isFinite(v)) break :blk null;
+                const narrowed: f32 = @floatCast(v);
+                break :blk if (std.math.isFinite(narrowed)) narrowed else null;
+            },
             else => null,
         };
     }
@@ -1534,6 +1538,11 @@ test "MetaValue asF32 type coercion" {
     // Types that never convert
     try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .uint32 = 42 }).asF32());
     try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .string = "3.14" }).asF32());
+    // A crafted GGUF can carry a float64 beyond f32 range: narrowing
+    // must not surface as Inf dimension/theta downstream.
+    try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .float64 = 1e300 }).asF32());
+    try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .float64 = std.math.inf(f64) }).asF32());
+    try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .float32 = std.math.nan(f32) }).asF32());
 }
 
 test "MetaValue asStr and asBool null cases" {

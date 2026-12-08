@@ -1112,6 +1112,17 @@ fn percentDone(done: u64, total: u64) u8 {
     return @intCast(@min((@as(u128, done) * 100) / @as(u128, total), 100));
 }
 
+/// Seconds remaining at the measured speed, saturating at `maxInt(u64)`.
+/// A stalled trickle (speed near zero) makes the quotient exceed u64
+/// range, where `@intFromFloat` is UB in ReleaseFast; saturate instead.
+/// Returns 0 when there is nothing left or no measurable speed.
+fn etaSeconds(remaining_bytes: u64, speed_mbps: f64) u64 {
+    if (remaining_bytes == 0 or !(speed_mbps > 0) or !std.math.isFinite(speed_mbps)) return 0;
+    const secs = @floor(@as(f64, @floatFromInt(remaining_bytes)) / (speed_mbps * bytes_per_mb));
+    if (!(secs >= 0) or secs >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+    return @intFromFloat(secs);
+}
+
 /// Build a progress bar string for a given percentage.
 ///
 /// Returns a slice like `[===============>               ]` representing
@@ -1452,10 +1463,7 @@ fn downloadFileOnce(
                 const bar = progressBar(&bar_buf, pct);
 
                 const remaining_bytes = if (total_size > downloaded) total_size - downloaded else 0;
-                const eta_secs: u64 = if (speed_mbps > 0.0)
-                    @intFromFloat(@floor(@as(f64, @floatFromInt(remaining_bytes)) / (speed_mbps * bytes_per_mb)))
-                else
-                    0;
+                const eta_secs: u64 = etaSeconds(remaining_bytes, speed_mbps);
 
                 const downloaded_mb = @as(f64, @floatFromInt(downloaded)) / bytes_per_mb;
                 const total_mb = @as(f64, @floatFromInt(total_size)) / bytes_per_mb;
@@ -1939,6 +1947,15 @@ test "percentDone clamps and does not wrap" {
     try std.testing.expectEqual(@as(u8, 100), percentDone(101, 100));
     try std.testing.expectEqual(@as(u8, 100), percentDone(std.math.maxInt(u64), std.math.maxInt(u64)));
     try std.testing.expectEqual(@as(u8, 33), percentDone(1, 3));
+}
+
+test "etaSeconds saturates instead of overflowing" {
+    try std.testing.expectEqual(@as(u64, 0), etaSeconds(0, 10.0));
+    try std.testing.expectEqual(@as(u64, 0), etaSeconds(100, 0));
+    try std.testing.expectEqual(@as(u64, 0), etaSeconds(100, std.math.nan(f64)));
+    try std.testing.expectEqual(@as(u64, 1), etaSeconds(@as(u64, @intFromFloat(bytes_per_mb)), 1.0));
+    // A near-zero speed over a huge remainder exceeds u64 seconds: saturate.
+    try std.testing.expectEqual(std.math.maxInt(u64), etaSeconds(std.math.maxInt(u64), 1e-300));
 }
 
 test "progressBar 0 percent" {

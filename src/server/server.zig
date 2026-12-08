@@ -261,7 +261,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
         if (sleep_after_s == 0) continue;
         const last_ms = g_server.last_request_ms.load(.acquire);
         const now_ms = milliTimestamp();
-        const idle_s: u32 = @intCast(@max(0, @divFloor(now_ms - last_ms, 1000)));
+        const idle_s: u32 = idleSeconds(now_ms, last_ms);
         if (!g_server.sleeping.load(.acquire) and idle_s >= sleep_after_s) {
             // Only enter sleep when truly idle: last_request_ms alone is wrong for
             // long-running generations that outlast sleep_after_s. Re-check
@@ -276,7 +276,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
                 {
                     const last_locked = g_server.last_request_ms.load(.acquire);
                     const now_locked = milliTimestamp();
-                    const idle_locked: u32 = @intCast(@max(0, @divFloor(now_locked - last_locked, 1000)));
+                    const idle_locked: u32 = idleSeconds(now_locked, last_locked);
                     if (idle_locked >= sleep_after_s) {
                         g_server.sleeping.store(true, .release);
                         entered_sleep = true;
@@ -1309,6 +1309,18 @@ fn slog(comptime fmt: []const u8, args: anytype) void {
         return;
     };
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
+}
+
+/// Idle seconds between two millisecond timestamps, saturating at
+/// `maxInt(u32)`. A monotonic clock stepped/reset far forward (or a
+/// `last_request_ms` left at 0) makes `now - last` exceed u32 seconds;
+/// `@intCast` would panic in safe builds, so saturate (the sleeper only
+/// compares against a small threshold). Negative gaps clamp to 0.
+fn idleSeconds(now_ms: i64, last_ms: i64) u32 {
+    const idle = @divFloor(@as(i128, now_ms) - @as(i128, last_ms), 1000);
+    if (idle <= 0) return 0;
+    if (idle >= @as(i128, std.math.maxInt(u32))) return std.math.maxInt(u32);
+    return @intCast(idle);
 }
 
 fn elapsedMs(start: i64) u64 {
@@ -8235,6 +8247,13 @@ test "writeStreamedContent emits empty delta with finish reason" {
     try std.testing.expectEqual(@as(usize, 1), frames.items.len);
     try std.testing.expect(std.mem.find(u8, frames.items[0], "\"content\":\"\"") != null);
     try std.testing.expect(std.mem.find(u8, frames.items[0], "\"finish_reason\":\"stop\"") != null);
+}
+
+test "idleSeconds saturates and clamps negative gaps" {
+    try std.testing.expectEqual(@as(u32, 0), idleSeconds(1000, 1000));
+    try std.testing.expectEqual(@as(u32, 0), idleSeconds(0, 5000));
+    try std.testing.expectEqual(@as(u32, 1), idleSeconds(2500, 1000));
+    try std.testing.expectEqual(std.math.maxInt(u32), idleSeconds(std.math.maxInt(i64), 0));
 }
 
 test "getTimeComponents wraps pre-epoch timestamps" {
