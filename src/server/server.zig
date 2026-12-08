@@ -9686,8 +9686,7 @@ test "auth chokepoint denies every protected route" {
                 // Sitting behind the chokepoint costs exactly these two: the
                 // no-content favicon stub and the static, state-free social
                 // card an og:image preview fetches.
-                try std.testing.expect(
-                    std.mem.eql(u8, ep.path, "/favicon.ico") or std.mem.eql(u8, ep.path, "/social-card.png"));
+                try std.testing.expect(std.mem.eql(u8, ep.path, "/favicon.ico") or std.mem.eql(u8, ep.path, "/social-card.png"));
                 try std.testing.expect(authorizedForPath(&server, ep.path, bad));
             },
         }

@@ -40,7 +40,7 @@ them must rely on network-level isolation. See T1 in
 
 Peer discovery has **no port of its own**: it reuses the parallel group's
 TCP data-port base. `discoverPeer` (`src/parallel/peer_discovery.zig:65`)
-takes that same base from `src/main.zig` (`:3370`, `:3396`); rank 0 binds
+takes that same base from `src/main.zig` (`:3375`, `:3401`); rank 0 binds
 UDP `port` on all interfaces (`discoverAsRank0` `src/parallel/peer_discovery.zig:102`; workers use `discoverAsWorker` `:377`) while broadcasting the beacon to UDP `port + 1`
 (`:127`). For tensor parallelism
 that is UDP 49454/49455; for pipeline parallelism, UDP 49455/49456. A
@@ -101,7 +101,7 @@ writes over the binary:
   (`nextAllowedToolCall` `src/server/server.zig:1998`). No key is involved
   in that, and holding the key does not reduce it. The server does stop
   the obvious versions: the tags are stripped from prompt text before the
-  model sees it (`collectControlTokens` `src/chat_template.zig:418`), only a tool the request
+  model sees it (`collectControlTokens` `src/chat_template.zig:422`), only a tool the request
   declared survives the parse (`toolCallNameAllowed`
   `src/server/server.zig:1952`), and one turn returns at most 32 calls
   (`max_tool_calls_per_response` `src/server/server.zig:121`). What remains is
