@@ -17,7 +17,10 @@ EXPECTED_FP="03F5D621A3710FA95A93D89BAA8452080E383F7E"
 # another local user) pre-plant the file, and curl -o would follow it.
 KEY_TMP="$(mktemp)"
 trap 'rm -f "$KEY_TMP"' EXIT
-curl -fsSL "$KEY_URL" -o "$KEY_TMP"
+# --retry/--max-time: a hung packages.lunarg.com otherwise holds the
+# golden-tests Vulkan leg until its 45-minute job timeout instead of
+# failing in seconds.
+curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 60 "$KEY_URL" -o "$KEY_TMP"
 FP="$(gpg --show-keys --with-colons "$KEY_TMP" | awk -F: '/^fpr:/ {print $10; exit}')"
 if [[ "$FP" != "$EXPECTED_FP" ]]; then
     echo "::error::LunarG apt key fingerprint mismatch: got $FP expected $EXPECTED_FP"

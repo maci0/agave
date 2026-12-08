@@ -280,7 +280,13 @@ jobs:
           restore-keys: zig-${{ steps.zig.outputs.version }}-cross-${{ matrix.target }}-
 
       - name: Build for target
-        run: bash scripts/build-cross-target.sh "${{ matrix.target }}"
+        # Env indirection, not ${{ }} interpolation in the shell body, same
+        # rule as the ci-pass and golden-tests jobs: matrix values come from
+        # this file today, and a future matrix entry must not need a
+        # re-audit of what it can splice into a run: line.
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/build-cross-target.sh "$TARGET"
 
       # Building the musl targets only proved they compile. The CPU-only musl
       # configuration is a documented claim (README "Static musl builds": Alpine,
@@ -292,7 +298,9 @@ jobs:
       # segfaulted there instead of skipping.
       - name: Test on static musl target
         if: matrix.target == 'x86_64-linux-musl'
-        run: bash scripts/build-cross-target.sh --test "${{ matrix.target }}"
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/build-cross-target.sh --test "$TARGET"
 
       # Print the skip instead of leaving an absent step to guess at: the
       # other four targets compile only, by design, and the log should say so.
