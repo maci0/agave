@@ -659,7 +659,7 @@ This interleaving is necessary because the vision encoder uses full (non-causal)
 1. **Batch independent ops:** Use `beginBatch()` / `endBatch()` to suppress intermediate barriers
 2. **Minimize syncs:** Only sync when CPU needs GPU data
 3. **Fuse kernels:** Combine sequential ops (e.g., `addRmsNorm`) to reduce dispatches
-4. **Megakernel pipelines:** The `--megakernel` flag enables a three-tier fusion system. **Tier 1** (fused FFN) combines gate GEMV + up GEMV + activation into a single dispatch (3->1 per FFN layer) via 11 kernels in `megakernel.metal` (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, MLX_Q4} + GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}). **Tier 2** (true megakernels) executes entire transformer layers in a single dispatch using 18 composable building blocks in `mega_common.metal` with atomic counter grid sync (`mega_grid_sync`). **Tier 3** (composed megakernels) auto-generates model-specific MSL at runtime via `mega_compose.zig`: the `composeMSL()` function produces MSL source from a `ModelDesc` struct, then `compileComposedMegakernel()` compiles it via `newLibraryWithSource`. This enables megakernel support for new models without writing any shader code -- just a `ModelDesc` definition. The Metal backend compiles **88 MSL pipelines** total (72 standard ops + 11 fused FFN + 5 true megakernels = 88 at init; +1 runtime-composed when `--megakernel` auto-composes). See [Chapter 13](13-batched-dispatch-and-fusion.md) for details.
+4. **Megakernel pipelines:** The `--megakernel` flag enables a three-tier fusion system. **Tier 1** (fused FFN) combines gate GEMV + up GEMV + activation into a single dispatch (3->1 per FFN layer) via 11 dispatched kernels in `megakernel.metal` (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0} + GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}; the file also compiles an undispatched SiLU MLX_Q4 kernel and 2 gated-off clamped-SiLU kernels). **Tier 2** (true megakernels) executes entire transformer layers in a single dispatch using 18 composable building blocks in `mega_common.metal` with atomic counter grid sync (`mega_grid_sync`). **Tier 3** (composed megakernels) auto-generates model-specific MSL at runtime via `mega_compose.zig`: the `composeMSL()` function produces MSL source from a `ModelDesc` struct, then `compileComposedMegakernel()` compiles it via `newLibraryWithSource`. This enables megakernel support for new models without writing any shader code -- just a `ModelDesc` definition. The Metal backend compiles **94 pipelines** at init (`n_pipelines` in `src/backend/metal.zig`; this includes 13 fused FFN kernels and 1 DS4 turbo SDPA kernel, and excludes any runtime-composed megakernel pipeline). See [Chapter 13](13-batched-dispatch-and-fusion.md) for details.
 
 ```mermaid
 flowchart TD
@@ -671,10 +671,10 @@ flowchart TD
     classDef optional  fill:#d2bcb6,stroke:#a97f75,color:#3d2520
 
     Flag["--megakernel flag\nenables fusion system"]:::setup
-    T1Desc["3 dispatches → 1 dispatch per FFN layer\ngate GEMV + up GEMV + activation fused\n11 kernels: SiLU×6 dtypes + GELU×5 dtypes\nDtypes: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, MLX_Q4"]:::sync
-    T2Desc["Entire transformer layer = 1 dispatch\n18 composable building blocks\nAtomic counter grid sync (mega_grid_sync)\n5 pre-compiled megakernel pipelines"]:::setup
+    T1Desc["3 dispatches → 1 dispatch per FFN layer\ngate GEMV + up GEMV + activation fused\n11 dispatched kernels:\nSiLU×5 + GELU×5 dtypes (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0);\nSiLU MLX_Q4 compiles but is not dispatched"]:::sync
+    T2Desc["Entire transformer layer = 1 dispatch\n18 composable building blocks\nAtomic counter grid sync (mega_grid_sync)\n4 pre-compiled megakernel pipelines"]:::setup
     T3Desc["MSL source generated at runtime\nfrom ModelDesc struct definition\ncomposeMSL() → compileComposedMegakernel()\nnewLibraryWithSource() JIT compilation\nNew models: zero shader code needed"]:::optional
-    Total["88 total MSL pipelines compiled at init\n(72 standard ops + 11 Tier 1 + 5 Tier 2\n+1 Tier 3 runtime-composed)"]:::migration
+    Total["94 pipelines compiled at init (n_pipelines)\nTier 2: 4 hand-written megakernels\nTier 3 composed pipeline is runtime-only"]:::migration
     Benefit["Reduced dispatch overhead\nImproved GPU utilization\nLower CPU encoding cost per token"]:::success
 
     Flag --> T1

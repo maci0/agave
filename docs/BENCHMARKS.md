@@ -39,7 +39,7 @@ The megakernel system has three tiers (see [MEGAKERNEL.md](MEGAKERNEL.md)); meas
 
 ### Tier 1: Fused FFN
 
-Fuses gate+up GEMV + activation into a single GPU dispatch per FFN layer, reducing dispatch count by ~48 per token (24 layers x 2 saved dispatches). 11 Metal MSL kernels cover SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, MLX_Q4} and GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}. CUDA has 5 kernels (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K} + GELU x {Q8_0}). ROCm has 0 fused FFN kernels (uses Tier 2 megakernels instead).
+Fuses gate+up GEMV + activation into a single GPU dispatch per FFN layer, reducing dispatch count by ~48 per token (24 layers x 2 saved dispatches). The 11 dispatched Metal kernels cover SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0} and GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}; `megakernel.metal` also compiles an SiLU MLX_Q4 kernel that no forward path dispatches, plus 2 clamped-SiLU kernels gated off in DS4 (13 compiled total, see MEGAKERNEL.md). CUDA has 5 kernels (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K} + GELU x {Q8_0}). ROCm has 0 fused FFN kernels and `--megakernel` rejects ROCm outright, so its Tier 2 file is never dispatched through that flag.
 
 | Model | Quant | Standard | Megakernel | Delta | Notes |
 |-------|-------|----------|------------|-------|-------|

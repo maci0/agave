@@ -11,9 +11,10 @@
 //! takes ownership of that buffer and releases it in `agave_free`.
 //! Uses CPU backend only (no GPU in WASM freestanding).
 //!
-//! NOTE: Full forward pass is blocked by a Zig 0.16 + LLVM 21 wasm32
-//! codegen bug (Invalid cast in SIMD vector lowering). Model init,
-//! GGUF parsing, and tokenization work. Inference requires Zig update.
+//! NOTE: Full forward pass is blocked by a Zig wasm32 codegen bug
+//! (invalid cast in SIMD vector lowering, first hit on Zig 0.16 +
+//! LLVM 21; whether Zig 0.17 + LLVM 22 still miscompiles it is
+//! untested). Model init, GGUF parsing, and tokenization work.
 
 const std = @import("std");
 

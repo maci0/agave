@@ -2,7 +2,7 @@
 
 Bugs, performance issues, and future work. Detailed designs inline.
 
-**Last updated**: 2026-10-20
+**Last updated**: 2026-12-08
 
 ---
 
@@ -46,10 +46,10 @@ and Vulkan (gfx1100) despite full kernel coverage.
 
 | Backend | Status | Notes |
 |---------|:------:|-------|
-| Metal | Complete | 104 pipelines, GPTQ, paged SDPA, 10 DS4 kernels |
-| CUDA | Complete | 61 kernels, fused FFN, 3 megakernels |
-| Vulkan | Complete | ~49 shaders, deferred dispatch |
-| WebGPU | Complete | ~48 shaders, lazy readback |
+| Metal | Complete | 94 pipelines, GPTQ, paged SDPA, 1 DS4 kernel |
+| CUDA | Complete | 63 kernels, fused FFN, 3 megakernels |
+| Vulkan | Complete | 49 shaders, deferred dispatch |
+| WebGPU | Complete | 47 shaders, lazy readback |
 | ROCm | Complete | 49 kernels, GPTQ, 1 megakernel |
 
 ---
@@ -228,7 +228,7 @@ Items 26, 27, 28, 29, 30 and 32 shipped and moved to Done above.
 | CUDA fused FFN megakernels | Done |
 | GPTQ SafeTensors support | Working |
 | Native FP4 on Blackwell SM121 | Working |
-| WebGPU Phase 2 WASM | Blocked by Zig 0.16 codegen bug |
+| WebGPU Phase 2 WASM | Blocked by Zig wasm32 codegen bug (first hit on 0.16 + LLVM 21; whether 0.17 + LLVM 22 still miscompiles is untested) |
 
 ---
 
@@ -251,7 +251,7 @@ UMA platforms (Apple Silicon, GB10) already optimal via zero-copy mmap. Discrete
 
 ## Pre-Sharded Weights
 
-Not built. The subcommands today are `pull`, `calibrate`, `update`, and `help`; there is no `agave shard`.
+Not built. The subcommands today are `pull`, `calibrate`, `update`, `schema`, `version`, and `help`; there is no `agave shard`.
 
 Planned: an `agave shard` subcommand splitting GGUF by TP degree → `model-tp0.gguf`, `model-tp1.gguf`. Zero init-time sharding, peak memory = shard size. Auto-detect via GGUF metadata.
 

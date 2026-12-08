@@ -39,6 +39,7 @@ Fuses gate GEMV + up GEMV + activation into a single dispatch per FFN layer. Sav
 | `fused_ffn_gate_up_gelu_q5_k` | GELU | Q5_K | Gemma 4 |
 | `fused_ffn_gate_up_gelu_q6_k` | GELU | Q6_K | Gemma 4 |
 | `fused_ffn_gate_up_gelu_q4_0` | GELU | Q4_0 | Gemma 4 |
+| `fused_ffn_gate_up_silu_mlx_q4` | SiLU | MLX_Q4 | Compiled; no model forward path dispatches it (the `--megakernel` gate admits only Qwen 3.5/Gemma 4, and DS4 fused FFN is off, see below) |
 | `fused_ffn_gate_up_clamped_silu_q2_k` | clamped SiLU | Q2_K | DeepSeek V4 (compiled, not dispatched, see below) |
 | `fused_ffn_gate_up_clamped_silu_mxfp4` | clamped SiLU | MXFP4 | DeepSeek V4 (compiled, not dispatched, see below) |
 
@@ -243,8 +244,8 @@ Helper constructors simplify common patterns:
 
 | Backend | Pipelines/Kernels | Megakernel Files | Composed |
 |---------|:-----------------:|:----------------:|:--------:|
-| Metal | 104 | 6 (4 true + megakernel.metal + mega_common.metal) | Yes (runtime MSL) |
-| CUDA | 61 | 7 (3 scaffolds + 4 fused FFN) | No |
+| Metal | 94 | 6 (4 true + megakernel.metal + mega_common.metal) | Yes (runtime MSL) |
+| CUDA | 63 | 7 (3 scaffolds + 4 fused FFN) | No |
 | ROCm | 49 | 1 (Qwen 3.5 Q8_0 scaffold) | No |
 
 The composed megakernel (`mega_compose.zig`) generates an additional Metal pipeline at runtime via `compileComposedMegakernel()`. This pipeline is not counted in the static file totals above.

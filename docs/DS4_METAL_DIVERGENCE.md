@@ -1,7 +1,7 @@
 # DeepSeek V4 Metal: Output Divergence Fix and the CPU Path That Resolved It
 
-**Status**: accepted outcome (bit-identical Metal vs CPU) still holds. Current `Ds4Model` routes rms/SDPA/HC through a dedicated `CpuBackend` on every selected backend; Metal GEMV also stays on that CPU path (`gemvBackend` is GPU only for Vulkan/WebGPU/CUDA). The ten kernels below still compile into Metal pipelines. MoE/top-k Metal kernels listed in earlier drafts were removed.
-**Last verified**: 2026-10-01 (`computeBackend`/`gemvBackend` routing, the ten `makePipeline` calls in `metal.zig`, the `ds4*.metal` kernel inventory, and the `use_fused = false` gate in `Ds4Model.ffnLayer` checked against source; the throughput table is from the run recorded below).
+**Status**: accepted outcome (bit-identical Metal vs CPU) still holds. Current `Ds4Model` routes rms/SDPA/HC through a dedicated `CpuBackend` on every selected backend; Metal GEMV also stays on that CPU path (`gemvBackend` is GPU only for Vulkan/WebGPU/CUDA). The one kernel below still compiles into a Metal pipeline. MoE/top-k Metal kernels listed in earlier drafts were removed.
+**Last verified**: 2026-10-01 (`computeBackend`/`gemvBackend` routing, the single `makePipeline` call for `sdpa_fa2_turbo_hd512` in `metal.zig`, the `ds4.metal` kernel inventory, and the `use_fused = false` gate in `Ds4Model.ffnLayer` checked against source; the throughput table is from the run recorded below).
 
 ## Result
 
@@ -53,7 +53,7 @@ This ensures:
 
 ## What Was Built
 
-### 10 DS4 Metal Compute Kernels
+### 1 DS4 Metal Compute Kernel
 
 Canonical inventory: [KERNELS.md](KERNELS.md) (DeepSeek V4 Metal Kernels). `ds4_topk_routing`, `ds4_moe_gate_up_mxfp4`, `ds4_moe_down_mxfp4`, and `ds4_rms_norm_noweight` were removed.
 
@@ -107,7 +107,7 @@ Forward Pass (--backend metal, MLX-Q SafeTensors):
   self.be = Metal Backend (used only for init, not in hot path)
 ```
 
-All 10 kernels compile into Metal pipelines and `MetalBackend` carries a dispatch wrapper for each, but no model forward path calls them: `Ds4Model` references none of the `ds4*` entry points, so the DS4 hot path runs through `self.cpu` (`computeBackend()`) plus `gemvBackend()` only. The full-GPU path described above is the design target, not current behavior.
+The one kernel compiles into a Metal pipeline (1 of the 94 in `n_pipelines`) and `MetalBackend.sdpaInner` dispatches it when the KV/head-dim matches, but the DS4 hot path does not reach it: `Ds4Model` routes SDPA through its dedicated `CpuBackend` (`computeBackend()`), so the kernel serves other models that call `MetalBackend.sdpa` with turbo KV at hd=512, not DS4 itself.
 
 ---
 
