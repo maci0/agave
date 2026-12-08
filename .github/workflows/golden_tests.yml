@@ -25,6 +25,10 @@ concurrency:
 env:
   LC_ALL: C
   TZ: UTC
+  # Same epoch ci.yml and the Dockerfile pin: this workflow runs `zig build`,
+  # so an unpinned epoch leaves its binaries timestamped from the wall clock
+  # and disagrees with a rebuild of the same source elsewhere.
+  SOURCE_DATE_EPOCH: "1795392000"
 
 jobs:
   golden-tests:

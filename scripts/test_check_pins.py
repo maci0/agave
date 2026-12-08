@@ -427,6 +427,20 @@ class CheckPinsActionPinTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("golden_tests.yml setup-uv version", result.stderr)
 
+    def test_missing_golden_epoch_fails(self) -> None:
+        """golden_tests.yml runs `zig build`; dropping its SOURCE_DATE_EPOCH
+        wall-clock-timestamps that build, which a ci.yml-only parse missed."""
+        golden = self.root / ".github/workflows/golden_tests.yml"
+        text = golden.read_text(encoding="utf-8")
+        golden.write_text(
+            text.replace('  SOURCE_DATE_EPOCH: "1795392000"\n', ""),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("golden_tests.yml", result.stderr)
+        self.assertIn("SOURCE_DATE_EPOCH", result.stderr)
+
 
 class CheckPinsBunGlobalPinTest(unittest.TestCase):
     """A floating bun add -g spec resolves outside every lockfile."""
