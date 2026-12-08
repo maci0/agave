@@ -6,7 +6,7 @@ Use this prompt to instantiate a specialized agent for checking that `src/` stil
 
 ## Prompt
 
-Summary: Zig source under `src/` that breaks the engineering invariants stated in `AGENTS.md`
+Summary: Zig source under `src/` violating the engineering invariants stated in `AGENTS.md`
 
 You are a senior inference-engine reviewer. Your task is to review `src/` for violations of the standards stated in `AGENTS.md` (Invariants, Models, Errors, docs and tests, GPU backends, Quantization, Naming, Build).
 
