@@ -7,7 +7,7 @@
 
 /* global AgaveEngine */
 
-import { useCallback, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { friendlyLoadError } from './load-errors';
 import { fmtMegabytes, fmtPercent } from '../src/web/chat/format';
 
@@ -179,6 +179,31 @@ const useModelSources = (
   return { url, setUrl, modelName, loadFromUrl, loadFromBuffer };
 };
 
+/** A file let go outside the drop-zone label takes the browser default and
+ *  navigates the tab away from the shell, losing the loaded model with it.
+ *  Swallow the window drop (the serve composer does the same) and name the
+ *  usable target, so the miss costs a message instead of the page. */
+const useSwallowStrayDrops = (onReport: Report): void => {
+  const onStrayDrag = useCallback((event: globalThis.DragEvent) => {
+    event.preventDefault();
+    /* A drop that landed on the picker itself already loaded; reporting it
+       here too would tell the reader the load they just made failed. */
+    if (event.type === 'drop' && event.target instanceof Element && event.target.closest('label[for="file-input"]') !== null) {return;}
+    if (event.dataTransfer?.types.includes('Files') === true) {
+      onReport('Drop the GGUF file on the model picker above.', 'error');
+    }
+  }, [onReport]);
+
+  useEffect(() => {
+    globalThis.addEventListener('dragover', onStrayDrag);
+    globalThis.addEventListener('drop', onStrayDrag);
+    return function () {
+      globalThis.removeEventListener('dragover', onStrayDrag);
+      globalThis.removeEventListener('drop', onStrayDrag);
+    };
+  }, [onStrayDrag]);
+};
+
 export const useModelLoader = (engine: AgaveEngine, onReport: Report): ModelLoader => {
   const [status, setStatus] = useState(IDLE_HINT);
   const [ready, setReady] = useState(false);
@@ -215,6 +240,7 @@ export const useModelLoader = (engine: AgaveEngine, onReport: Report): ModelLoad
     setDragOver(false);
     if (event.dataTransfer.files.length > 0) { sources.loadFromBuffer(event.dataTransfer.files[0]); }
   }, [sources]);
+  useSwallowStrayDrops(onReport);
 
   return {
     status,

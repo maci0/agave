@@ -432,6 +432,33 @@ test('the slider takes its radius from the pill token, not the framework default
   host.remove();
 });
 
+test('Enter in the system prompt starts a new line instead of leaving the field', async () => {
+  /* The system prompt is a multiline textarea: Enter blurring out of it read
+     as the field rejecting the keystroke, and a two-line prompt could not be
+     typed at all. A textarea Enter inserts its newline by default; only a
+     form submit has to be stopped. */
+  const { createRoot } = await import('react-dom/client');
+  const { SettingsPanel } = await import('./chat/components/settings-panel');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(
+    <SettingsPanel
+      // oxlint-disable-next-line @rikalabs/no-hardcoded-secrets -- a decode bound, not a credential
+      sampling={{ temperature: 0.7, topP: 0.95, maxTokens: '512', system: '' }}
+      onChange={VOID}
+      onClearSystem={VOID}
+    />,
+  );
+  await tick(2);
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'system prompt field');
+  field.focus();
+  const notPrevented = field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  expect(notPrevented).toBe(true);
+  expect(document.activeElement).toBe(field);
+  root.unmount();
+  host.remove();
+});
+
 test('the served stylesheet gives a think block label a fill token, not an edge token', () => {
   /* The summary row painted its hover background with --color-border, which the
      brand guide reserves for control edges. As a fill it put --color-faint text

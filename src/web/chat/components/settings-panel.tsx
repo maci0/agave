@@ -139,15 +139,11 @@ const SystemPromptField = ({ sampling, onChange, onClear }: {
         value={sampling.system}
         className="min-h-10 max-h-30 resize-y"
         onChange={function (event) { onChange({ ...sampling, system: event.target.value }); }}
-        onKeyDown={function (event) {
-          /* Enter here edits the prompt (a newline); it must not send the
-             draft. The form's submit guard also drops panel submits, but
-             this stops the newline from being eaten by the composer. */
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            event.currentTarget.blur();
-          }
-        }}
+        /* No Enter handler: a textarea Enter inserts its newline by default,
+           and Enter in a textarea never submits the form, so the draft cannot
+           be spent from here. The composer's submit guard drops panel submits
+           as the last line. Blurring on Enter instead ate the newline the
+           keystroke asked for and left the field. */
       />
     </div>
   );

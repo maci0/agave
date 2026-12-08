@@ -370,7 +370,7 @@ type ComposerProps = {
 const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: ComposerProps) => {
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => { focus(); }, [focus]);
-  let hint = 'Enter to send · Shift+Enter new line';
+  let hint = 'Enter to send';
   if (!ready) { hint = 'Load a model first'; } else if (busy) { hint = 'Busy — wait for the current turn'; }
   return (
     <>
@@ -397,7 +397,7 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
             onKeyDown={function (event) {
               // Ignore Enter during IME composition (CJK input).
               // There, Enter confirms the conversion; it must not send.
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 onSend();
               }

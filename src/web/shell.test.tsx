@@ -223,6 +223,41 @@ test('a loaded model survives the re-render a prompt triggers', async () => {
   expect(engines[0]?.downloads).toBe(1);
 }, 30_000);
 
+test('a file dropped outside the drop zone is swallowed and says where GGUF files go', async () => {
+  /* Only the drop-zone label handled the drop, so a file let go anywhere
+     else on the page took the browser default and navigated the tab away
+     from the shell. The serve composer swallows every drop for the same
+     reason and reports the usable target instead. */
+  stubEngineHost();
+  await mountShell();
+  // SAFETY: the stub carries exactly the dataTransfer shape the window handler reads.
+  // oxlint-disable-next-line @rikalabs/no-pass-through-intermediate-vars -- the same event is stubbed, dispatched, then asserted on
+  const event = new Event('drop', { bubbles: true, cancelable: true }) as Event & { dataTransfer: { files: Array<File>; types: Array<string> } };
+  Object.defineProperty(event, 'dataTransfer', {
+    value: { files: [new File(['x'], 'model.gguf')], types: ['Files'] },
+  });
+  globalThis.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  expect(await transcriptHolds('Drop the GGUF file on the model picker above')).toBe(true);
+}, 30_000);
+
+test('the composer hint does not promise a new line the single-line field cannot take', async () => {
+  /* The hint read "Shift+Enter new line" over a one-line input, where
+     Shift+Enter does nothing: the reader following it got no second line
+     and no feedback. The serve composer is a textarea and can promise it;
+     this field cannot. */
+  stubEngineHost();
+  await mountShell();
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+  const hint = present(document.querySelector('#input-hint'), 'input hint');
+  expect(hint.textContent).toContain('Enter to send');
+  expect(hint.textContent).not.toContain('Shift+Enter');
+  expect(hint.textContent).not.toContain('new line');
+}, 30_000);
+
 test('the file picker is reachable by keyboard and carries a name', async () => {
   /* The drop zone hid its input with `display: none`, which is not focusable
      at all: the label took clicks and drops, and a keyboard user had no route
