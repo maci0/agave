@@ -171,6 +171,9 @@ pub const BpeTokenizer = struct {
     /// Dense longest-first copy of `special_tokens` for encode scans. Avoids
     /// hashing and iterator overhead at every `'<'` / `'['` in the prompt.
     special_list: std.ArrayList(SpecialTok) = .empty,
+    /// Special-token ids sorted ascending, for O(log n) `isSpecialId`.
+    /// Built by `sortSpecialList` after loading.
+    special_ids_sorted: std.ArrayList(u32) = .empty,
     spm_trie: SpmTrie = .{},
     merge_map: std.StringHashMap(u32),
     byte_to_unicode: [256][]const u8 = @splat(&.{}),
@@ -234,11 +237,29 @@ pub const BpeTokenizer = struct {
     /// markers such as <|im_start|> or <start_of_turn>). Consults the loaded
     /// special-token table rather than assuming specials occupy the top of the
     /// ID range, which does not hold for every vocab (e.g. Gemma's
-    /// <start_of_turn> sits at 105). Init-path cost only: linear scan over the
-    /// special-token set.
+    /// <start_of_turn> sits at 105). Binary search over the sorted special
+    /// ids: called once per prompt token when seeding suffix matching, so
+    /// O(log n) replaces a linear scan per token.
     pub fn isSpecialId(self: *const BpeTokenizer, id: u32) bool {
-        for (self.special_list.items) |st| {
-            if (st.id == id) return true;
+        const ids = self.special_ids_sorted.items;
+        var lo: usize = 0;
+        var hi: usize = ids.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ids[mid] < id) {
+                lo = mid + 1;
+            } else if (ids[mid] > id) {
+                hi = mid;
+            } else {
+                return true;
+            }
+        }
+        // Fall back to the unsorted list if the sorted index was not built
+        // (specials registered after load, tests that skip both loaders).
+        if (ids.len == 0) {
+            for (self.special_list.items) |st| {
+                if (st.id == id) return true;
+            }
         }
         return false;
     }
@@ -312,6 +333,7 @@ pub const BpeTokenizer = struct {
         self.id_to_token.deinit(self.allocator);
         self.special_tokens.deinit();
         self.special_list.deinit(self.allocator);
+        self.special_ids_sorted.deinit(self.allocator);
         self.spm_trie.deinit(self.allocator);
         self.merge_map.deinit();
         self.unicode_to_byte.deinit();
@@ -344,12 +366,19 @@ pub const BpeTokenizer = struct {
     }
 
     /// Longest-first order so the first match at a position is the longest.
+    /// Also rebuilds the sorted-id index for `isSpecialId`. Allocation
+    /// failure here leaves older ids in place and `isSpecialId` falls back
+    /// to a scan; loading must not fail over an optimization index.
     fn sortSpecialList(self: *BpeTokenizer) void {
         std.mem.sort(SpecialTok, self.special_list.items, {}, struct {
             fn less(_: void, a: SpecialTok, b: SpecialTok) bool {
                 return a.text.len > b.text.len;
             }
         }.less);
+        self.special_ids_sorted.clearRetainingCapacity();
+        self.special_ids_sorted.ensureTotalCapacity(self.allocator, self.special_list.items.len) catch return;
+        for (self.special_list.items) |st| self.special_ids_sorted.appendAssumeCapacity(st.id);
+        std.mem.sort(u32, self.special_ids_sorted.items, {}, std.sort.asc(u32));
     }
 
     /// Longest special token starting at `pos`, or null. `special_list` is
@@ -996,7 +1025,11 @@ pub const BpeTokenizer = struct {
 
             // Limit greedy match to not cross a special token boundary.
             // Jump to each '<' / '[' via indexOfAny (SIMD-accelerated).
-            var max_reach: usize = text.len - start;
+            // Only the next `max_spm_token_len` bytes can be consumed by one
+            // token (both trie lookups below cap at that length), so check
+            // specials only in that window: scanning to end of text at every
+            // position made a run of '<' with no match O(n^2).
+            var max_reach: usize = @min(text.len - start, max_spm_token_len);
             {
                 var scan: usize = start + 1;
                 const scan_end = start + max_reach;
@@ -1201,6 +1234,27 @@ test "BpeTokenizer decode out of range token" {
     const decoded = try tok.decodeSpm(&.{999});
     defer allocator.free(decoded);
     try std.testing.expectEqual(@as(usize, 0), decoded.len);
+}
+
+test "SPM encode does not cross a special token inside the match window" {
+    const allocator = std.testing.allocator;
+    var tok = BpeTokenizer.init(allocator);
+    defer tok.deinit();
+    // "ab" is a vocab token, but a special starting inside it must bound
+    // the greedy match: "a<special>" encodes as "a" + special, not "ab".
+    const vocab = [_][]const u8{ "a", "ab", "<pad>", "<unk>" };
+    try tok.loadFromGGUFSpm(&vocab, 0);
+    const ids = try tok.encodeSpmNoDummy("a<pad>");
+    defer allocator.free(ids);
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
+    try std.testing.expectEqual(@as(u32, 0), ids[0]);
+    try std.testing.expectEqual(@as(u32, 2), ids[1]);
+    // A long run of unmatched '<' still encodes one byte at a time.
+    var buf: [512]u8 = undefined;
+    @memset(&buf, '<');
+    const many = try tok.encodeSpmNoDummy(&buf);
+    defer allocator.free(many);
+    try std.testing.expectEqual(@as(usize, 512), many.len);
 }
 
 test "BpeTokenizer interface via VTable" {
