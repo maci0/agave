@@ -99,6 +99,7 @@ fn enumerateCpu(list: *DeviceList) void {
     if (comptime builtin.target.os.tag != .freestanding) {
         const backend_mod = @import("../backend/backend.zig");
         dev.total_mem = backend_mod.detectSystemMem();
+        dev.avail_mem = backend_mod.detectAvailMem();
     }
     list.add(dev);
 }
