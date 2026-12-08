@@ -42,7 +42,9 @@ on:
       - '**/*.md'
       - 'scripts/*.py'
       - 'tools/**'
-      - 'tests/*.py'
+      - 'tests/**'
+      - 'benchmarks/**'
+      - 'man/**'
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'
@@ -51,6 +53,9 @@ on:
       # resolves non-md targets under src/web/scripts/tools/research,
       # pep723_requirements rglobs scripts/tools/tests/research recursively,
       # and global_bun_requirements scans web/src/scripts recursively.
+      # tests/** covers LINE_REF_RE tests/ citations (tests/sdpa_oracle.zig)
+      # and the notices gate's tests/ rglobs; benchmarks/** and man/** cover
+      # check_links targets and build.zig's man/agave.1 install source.
       - 'src/**'
       - 'web/**'
       - 'research/**'
@@ -103,7 +108,9 @@ on:
       - '**/*.md'
       - 'scripts/*.py'
       - 'tools/**'
-      - 'tests/*.py'
+      - 'tests/**'
+      - 'benchmarks/**'
+      - 'man/**'
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'

@@ -649,10 +649,33 @@ def check_ci_runner_pins() -> list[str]:
 # - docs/brand/README.md links scripts/build-brand.ts (check_links resolves
 #   it), and check_links resolves every non-md link target in docs/, so a
 #   deleted or renamed target file must trigger this gate: "src/**",
-#   "web/**", "scripts/**", "tools/**" and "research/**" carry that.
+#   "web/**", "tools/**" and "research/**" carry that today. The filter has
+#   no "scripts/**" (only per-extension scripts globs), so a linked scripts/
+#   target with another extension stays uncovered until its extension glob
+#   is added here.
 # - "docs/*.mjs" etc: global_bun_requirements scans docs/, scripts/, tools/,
 #   web/, src/ for `bun add -g` lines; docs/render-diagrams.mjs is covered by
 #   docs/** but a new such line in scripts/ was not.
+# - "tools/**" (whole tree, both triggers): check_links resolves link targets
+#   into tools/ (docs pages cite tools/dir-steering and friends), the notices
+#   gate rglobs tools/ for PEP 723 headers, manual README pins and bun-add
+#   lines, and its markdown rides the "**/*.md" glob. The filter carried the
+#   whole tree on both triggers but named it only beside the markdown-era
+#   entries, so nothing pinned tools/ code (tools/oxlint rules ship in the
+#   lint-web config) against a future narrowing to the .py globs alone.
+# - "tests/**" (whole tree, both triggers): LINE_REF_RE admits tests/ targets
+#   from SECURITY.md and docs/THREAT_MODEL.md, and the notices gate rglobs
+#   tests/ for PEP 723 headers and manual pins. The filter carried only
+#   "tests/*.py"/"tests/**/*.py", so deleting tests/sdpa_oracle.zig, which a
+#   THREAT_MODEL citation resolves against, ran no docs check.
+# - "benchmarks/**", "man/**": check_links resolves docs targets into
+#   benchmarks/ (docs/BENCHMARKS.md cites benchmarks/README.md), and
+#   check_docker_packaging pins build.zig's "man/agave.1" install line, whose
+#   source file the filter did not cover at all.
+# - ".github/workflows/**" (whole tree): check_ci_runner_pins scans every
+#   *.yml under workflows/, so a new workflow file on a floating runner tag
+#   was the one edit this gate could not see; the filter named the three
+#   files that existed.
 # - "vendor/react/package.json", "vendor/react-dom/package.json": the shim
 #   manifests production_closure follows via local_package; a dependency
 #   added there changes the shipped closure.
@@ -698,6 +721,7 @@ DOCS_CHECK_PATH_INPUTS = (
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",
     ".github/workflows/golden_tests.yml",
+    ".github/workflows/new-workflow.yml",
     ".github/actions/setup-zig/action.yml",
     "vendor/react/package.json",
     "vendor/react-dom/package.json",
@@ -707,6 +731,7 @@ DOCS_CHECK_PATH_INPUTS = (
     # workflow entries are the globs themselves; covered() expands `**` and
     # `/*` but not a trailing `/**` on a file, so instances are used here.
     "tools/README.md",
+    "tools/oxlint/anti-slop/rules/no-chained-type-assertions.ts",
     "scripts/perf-gate.py",
     "scripts/xctrace_report.py",
     # check_doc_line_refs targets (SECURITY.md, docs/THREAT_MODEL.md):
@@ -718,6 +743,14 @@ DOCS_CHECK_PATH_INPUTS = (
     "web/agave.ts",
     "scripts/conv-store-backup.sh",
     "scripts/build-brand.ts",
+    # tests/ line-ref targets (LINE_REF_RE admits tests/...:(line) citations):
+    # a zig instance pins "tests/**", not only the .py globs.
+    "tests/sdpa_oracle.zig",
+    # check_links targets already under the trees above: instances pinning
+    # "benchmarks/**" and "man/**" (man/agave.1 is build.zig's install source;
+    # benchmarks/README.md is cited from docs/BENCHMARKS.md).
+    "benchmarks/baselines.json",
+    "man/agave.1",
     # pep723_requirements rglobs recursively: nested instances.
     "research/gemma3_ref.py",
     "tools/dir-steering/build_direction.py",
@@ -739,11 +772,29 @@ def check_docs_workflow_paths() -> list[str]:
     if not workflow.is_file():
         return [".github/workflows/docs-check.yml: missing"]
     text = workflow.read_text(encoding="utf-8", errors="replace")
-    patterns = re.findall(r"^\s+- '([^']+)'$", text, re.M)
-    if not patterns:
+    all_patterns = re.findall(r"^\s+- '([^']+)'$", text, re.M)
+    if not all_patterns:
         return [".github/workflows/docs-check.yml: no path filters found"]
 
-    def covered(rel: str) -> bool:
+    # Each trigger filters independently: a path carried only on push (the
+    # old "tools/**" markdown-era pattern) still never runs this gate on a
+    # pull_request that touches it, so coverage must hold per trigger, not
+    # in the union. Sections run to the next top-level key.
+    trigger_patterns: list[tuple[str, list[str]]] = []
+    for trigger in ("push", "pull_request"):
+        marker = re.search(rf"^  {trigger}:\n", text, re.M)
+        if marker is None:
+            continue
+        rest = text[marker.end() :]
+        nxt = re.search(r"^  \S", rest, re.M)
+        section = rest[: nxt.start()] if nxt else rest
+        pats = re.findall(r"^\s+- '([^']+)'$", section, re.M)
+        if pats:
+            trigger_patterns.append((trigger, pats))
+    if not trigger_patterns:
+        trigger_patterns = [("push", all_patterns)]
+
+    def covered(rel: str, patterns: list[str]) -> bool:
         for pat in patterns:
             if pat.startswith("**/"):
                 # `**/*.md` matches at any depth, the form ci.yml uses to
@@ -773,10 +824,11 @@ def check_docs_workflow_paths() -> list[str]:
         return False
 
     return [
-        f".github/workflows/docs-check.yml: paths filter does not cover {rel} "
+        f".github/workflows/docs-check.yml: {trigger} paths filter does not cover {rel} "
         "(this script reads it, so its checks would not run on that PR)"
         for rel in DOCS_CHECK_PATH_INPUTS
-        if not covered(rel)
+        for trigger, patterns in trigger_patterns
+        if not covered(rel, patterns)
     ]
 
 

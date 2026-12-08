@@ -270,6 +270,24 @@ class DocsWorkflowPathsTest(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("scripts/check-shader-artifacts.sh", errors[0])
 
+    def test_push_only_coverage_is_reported_for_pull_request(self) -> None:
+        # A pattern carried on push only (the old tools/** shape) still never
+        # runs this gate on a PR touching the file, so per-trigger coverage
+        # must hold, not union coverage.
+        push = "".join(f"      - '{p}'\n" for p in check_docs.DOCS_CHECK_PATH_INPUTS)
+        pr = "".join(f"      - '{p}'\n" for p in check_docs.DOCS_CHECK_PATH_INPUTS if p != "package.json")
+        workflow = f"on:\n  push:\n    paths:\n{push}  pull_request:\n    paths:\n{pr}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".github" / "workflows" / "docs-check.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text(workflow, encoding="utf-8")
+            with patch.object(check_docs, "ROOT", root):
+                errors = check_docs.check_docs_workflow_paths()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("pull_request", errors[0])
+        self.assertIn("package.json", errors[0])
+
     def test_missing_workflow_file_is_reported(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
