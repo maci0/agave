@@ -1449,9 +1449,12 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     // Validate port range (1-65535, u16 parse already enforces upper bound).
     // CLI --port wins over AGAVE_PORT. Empty AGAVE_PORT is unset (Compose `${VAR:-}`).
+    // Without --serve the port is never used: a stale or mistyped AGAVE_PORT
+    // in a sourced environment must not kill one-shot inference that only
+    // warns "has no effect without --serve" below.
     const port_cli = res.option("port");
     const port_env = config.nonemptyEnv(g_environ.get("AGAVE_PORT"));
-    const port_raw = port_cli orelse port_env;
+    const port_raw = if (res.flag("serve")) port_cli orelse port_env else port_cli;
     const port_label: []const u8 = if (port_cli != null) "--port" else "AGAVE_PORT";
     const parsed_port: u16 = blk: {
         const p = parseUintLabel(u16, port_raw, port_label) orelse break :blk default_port;
@@ -1709,9 +1712,12 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     // Resolve bind address before auth checks so loopback uses the parsed octets
     // (entire 127.0.0.0/8), not only the string forms "127.0.0.1"/"localhost".
-    // CLI --host wins over AGAVE_HOST. Empty AGAVE_HOST is unset.
+    // CLI --host wins over AGAVE_HOST. Empty AGAVE_HOST is unset. Without
+    // --serve AGAVE_HOST is never read (same rule as AGAVE_PORT above): a
+    // stale value in a sourced environment warns below, it does not fail.
     const bind_host: [4]u8 = blk: {
-        const host_str = res.option("host") orelse config.nonemptyEnv(g_environ.get("AGAVE_HOST")) orelse break :blk [4]u8{ 127, 0, 0, 1 };
+        const host_env = if (res.flag("serve")) config.nonemptyEnv(g_environ.get("AGAVE_HOST")) else null;
+        const host_str = res.option("host") orelse host_env orelse break :blk [4]u8{ 127, 0, 0, 1 };
         if (std.mem.eql(u8, host_str, "0.0.0.0") or std.mem.eql(u8, host_str, "0")) break :blk [4]u8{ 0, 0, 0, 0 };
         if (std.mem.eql(u8, host_str, "127.0.0.1") or std.mem.eql(u8, host_str, "localhost")) break :blk [4]u8{ 127, 0, 0, 1 };
         var parts: [4]u8 = undefined;

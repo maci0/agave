@@ -36,7 +36,7 @@ See [Versioning & Releases](CONTRIBUTING.md#versioning--releases).
 | `HF_HOME` | Hugging Face cache directory (default: `<cache>/huggingface`, see `XDG_CACHE_HOME`/`HOME` below). Absolute only; a relative value is rejected at startup. |
 | `GITHUB_TOKEN` | GitHub token used by `agave update` to avoid API rate limits when checking for or installing a release. Empty/whitespace is unset; `update` runs unauthenticated without it. |
 | `XDG_CACHE_HOME` | Base cache directory when `HF_HOME` is not set, absolute only (a relative value is ignored). Also the conversation store location (`$XDG_CACHE_HOME/agave/conversations.json`) and the base for extracted video frames. |
-| `HOME` | Fallback base directory when `XDG_CACHE_HOME` is unset or relative (`$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS) |
+| `HOME` | Fallback base directory when `XDG_CACHE_HOME` is unset or relative (`$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS). `USERPROFILE` is the fallback when `HOME` is unset (Windows-hosted shell). |
 | `TMPDIR` | Base directory for extracted video frames, taking precedence over `XDG_CACHE_HOME` and `HOME`. Absolute only; a relative value is ignored. |
 | `AGAVE_VISION_DEBUG` | Dump vision encoder intermediate buffers when set to `1` (`0` disables, any other value warns and stays off) |
 | `AGAVE_DF2_DEBUG` | Dump DFlash2 speculation-round traces when set to `1` (`0` disables, any other value warns and stays off) |
