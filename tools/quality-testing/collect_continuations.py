@@ -100,7 +100,7 @@ def load_results(path):
     results = {}
     if not path.exists():
         return results
-    for raw_line in path.read_text().splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -150,7 +150,7 @@ def main() -> int:
         print("Error: set --api-key or API_KEY env var", file=sys.stderr)
         sys.exit(2)
 
-    prompts = Path(args.prompts).read_text().strip().split("\n")
+    prompts = Path(args.prompts).read_text(encoding="utf-8-sig").strip().split("\n")
     out_path = Path(args.out)
     # Prompt order is the ledger's order, so a resumed file reads like one
     # uninterrupted run.

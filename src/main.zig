@@ -1812,9 +1812,14 @@ fn preferredSecret(env_val: ?[]const u8, cli_val: ?[]const u8) ?[]const u8 {
     return config.nonemptyEnv(env_val) orelse cli_val;
 }
 
+/// UTF-8 BOM (EF BB BF), stripped at text ingestion: a piped or CLI prompt
+/// from a BOM-writing editor would otherwise tokenize U+FEFF as content.
+const utf8_bom = "\xef\xbb\xbf";
+
 /// Trimmed prompt, or null when absent/whitespace-only (empty piped stdin is not a prompt).
 fn nonemptyPrompt(s: ?[]const u8) ?[]const u8 {
-    const v = s orelse return null;
+    var v = s orelse return null;
+    if (std.mem.startsWith(u8, v, utf8_bom)) v = v[utf8_bom.len..];
     const t = std.mem.trim(u8, v, " \t\r\n");
     return if (t.len == 0) null else t;
 }
@@ -6229,6 +6234,8 @@ test "nonemptyPrompt treats whitespace as absent" {
     try std.testing.expect(nonemptyPrompt("") == null);
     try std.testing.expect(nonemptyPrompt("  \n\t") == null);
     try std.testing.expectEqualStrings("hi", nonemptyPrompt("  hi  ").?);
+    try std.testing.expectEqualStrings("hi", nonemptyPrompt("\xef\xbb\xbfhi").?);
+    try std.testing.expect(nonemptyPrompt("\xef\xbb\xbf") == null);
 }
 
 test "jsonNeedsPrompt skips exit-early flags" {

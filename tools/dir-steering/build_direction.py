@@ -65,8 +65,8 @@ def main():
     parser.add_argument("--n-embd", type=int, required=True, help="Embedding dimension")
     args = parser.parse_args()
 
-    good_prompts = Path(args.good_file).read_text().strip().split("\n")
-    bad_prompts = Path(args.bad_file).read_text().strip().split("\n")
+    good_prompts = Path(args.good_file).read_text(encoding="utf-8-sig").strip().split("\n")
+    bad_prompts = Path(args.bad_file).read_text(encoding="utf-8-sig").strip().split("\n")
 
     if len(good_prompts) != len(bad_prompts):
         print(f"Error: good ({len(good_prompts)}) and bad ({len(bad_prompts)}) prompt counts differ", file=sys.stderr)

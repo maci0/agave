@@ -79,7 +79,7 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as err:
         raise GateError(f"{path}: malformed JSON: {err}") from err
     entries = data.get("entries")

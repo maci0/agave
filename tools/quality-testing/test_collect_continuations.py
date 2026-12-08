@@ -100,14 +100,14 @@ class ResumeTests(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(cc, "collect_one", fake):
                 cc.main()
             self.assertEqual(calls, ["2+2?", "capital of France?"])
-            first = out.read_text()
+            first = out.read_text(encoding="utf-8-sig")
 
             # Second run: nothing new to bill, output unchanged.
             with patch.object(sys, "argv", argv), patch.object(cc, "collect_one", fake):
                 cc.main()
             self.assertEqual(calls, ["2+2?", "capital of France?"])
-            self.assertEqual(out.read_text(), first)
-            self.assertEqual(len(out.read_text().strip().splitlines()), 2)
+            self.assertEqual(out.read_text(encoding="utf-8-sig"), first)
+            self.assertEqual(len(out.read_text(encoding="utf-8-sig").strip().splitlines()), 2)
 
     def test_error_record_is_retried_and_replaced_not_duplicated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +142,7 @@ class ResumeTests(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(cc, "collect_one", fake):
                 cc.main()
             self.assertEqual(calls, ["q"])
-            lines = out.read_text().strip().splitlines()
+            lines = out.read_text(encoding="utf-8-sig").strip().splitlines()
             self.assertEqual(len(lines), 1)
             self.assertIn("continuation", json.loads(lines[0]))
 

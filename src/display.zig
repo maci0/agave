@@ -292,14 +292,45 @@ fn truncateToWidth(s: []const u8, max_cols: usize) []const u8 {
 }
 
 /// Strip control characters (including ANSI escapes) from untrusted metadata.
-/// Replaces bytes 0x00-0x1F and 0x7F with '?' to prevent terminal injection
-/// via crafted GGUF model metadata (CWE-150).
+/// Replaces C0 controls, DEL, and the C1 range (U+0080..U+009F, whose UTF-8
+/// form is two ordinary-looking bytes a byte filter passes) with '?' to
+/// prevent terminal injection via crafted GGUF model metadata (CWE-150).
+/// Invalid UTF-8 bytes become '?' one at a time, so the result is always
+/// valid UTF-8 and never splits a trailing character at the buffer limit.
 fn sanitizeMetadata(buf: *[max_meta_len]u8, s: []const u8) []const u8 {
-    const prefix = term.utf8BytePrefix(s, buf.len);
-    for (prefix, 0..) |c, i| {
-        buf[i] = if (c < 0x20 or c == 0x7F) '?' else c;
+    var i: usize = 0;
+    var out: usize = 0;
+    while (i < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
+            if (out < buf.len) {
+                buf[out] = '?';
+                out += 1;
+            }
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > s.len or !std.unicode.utf8ValidateSlice(s[i..][0..seq_len])) {
+            if (out < buf.len) {
+                buf[out] = '?';
+                out += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (out + seq_len > buf.len) break;
+        var it = std.unicode.Utf8View.initUnchecked(s[i..][0..seq_len]).iterator();
+        const cp = it.nextCodepoint().?;
+        const is_control = cp < 0x20 or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
+        if (is_control) {
+            buf[out] = '?';
+            out += 1;
+        } else {
+            @memcpy(buf[out..][0..seq_len], s[i..][0..seq_len]);
+            out += seq_len;
+        }
+        i += seq_len;
     }
-    return buf[0..prefix.len];
+    return buf[0..out];
 }
 
 // ── Display Struct ───────────────────────────────────────────────
@@ -1100,6 +1131,15 @@ test "sanitizeMetadata does not split a trailing UTF-8 character" {
     const result = sanitizeMetadata(&buf, input);
     try std.testing.expect(std.unicode.utf8ValidateSlice(result));
     try std.testing.expectEqual(@as(usize, 255), result.len);
+}
+
+test "sanitizeMetadata replaces C1 controls and invalid bytes" {
+    var buf: [max_meta_len]u8 = undefined;
+    // U+0085 (NEL, C2 85) and U+009B (CSI, C2 9B) must not reach the terminal;
+    // a lone 0xFF is not valid UTF-8 and becomes '?'. Output stays valid UTF-8.
+    const result = sanitizeMetadata(&buf, "a\xc2\x85b\xc2\x9bc\xffd");
+    try std.testing.expectEqualStrings("a?b?c?d", result);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result));
 }
 
 test "version is non-empty semver-shaped product string" {

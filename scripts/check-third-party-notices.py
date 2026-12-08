@@ -62,7 +62,7 @@ def strip_jsonc(text: str) -> str:
 
 def read_lock(root: Path) -> dict[str, dict[str, dict[str, str]]]:
     """Map package name -> version -> its dependency names, from bun.lock."""
-    body = (root / "bun.lock").read_text()
+    body = (root / "bun.lock").read_text(encoding="utf-8-sig")
     packages: dict[str, dict[str, dict[str, str]]] = {}
     for match in PACKAGE_ENTRY.finditer(body):
         key = match.group("name").strip('"')
@@ -102,7 +102,7 @@ def local_package(root: Path, spec: str) -> Path | None:
 
 def production_closure(root: Path) -> set[str]:
     """Every third-party name@version reachable from package.json dependencies."""
-    manifest = json.loads(strip_jsonc((root / "package.json").read_text()))
+    manifest = json.loads(strip_jsonc((root / "package.json").read_text(encoding="utf-8-sig")))
     lock = read_lock(root)
 
     deps: list[tuple[str, str]] = list(manifest["dependencies"].items())
@@ -116,7 +116,7 @@ def production_closure(root: Path) -> set[str]:
         name, spec = queue.pop()
         shim = local_package(root, spec)
         if shim is not None:
-            inner = json.loads(strip_jsonc((shim / "package.json").read_text()))
+            inner = json.loads(strip_jsonc((shim / "package.json").read_text(encoding="utf-8-sig")))
             queue.extend(inner.get("dependencies", {}).items())
             continue
         versions = lock.get(name)
@@ -136,7 +136,7 @@ PACKAGE_REF = re.compile(r"`(?P<name>@?[\w.-]+(?:/[\w.-]+)*)@(?P<version>\d[^\s`
 
 def listed_entries(notices: Path) -> set[str]:
     """name@version pairs listed in the notices file."""
-    return {match.group(0).strip("`") for match in PACKAGE_REF.finditer(notices.read_text())}
+    return {match.group(0).strip("`") for match in PACKAGE_REF.finditer(notices.read_text(encoding="utf-8-sig"))}
 
 
 # A PEP 508 reference (`name==version`), the form an inline requirement takes in
@@ -150,7 +150,7 @@ PEP508_REF = re.compile(r"`(?P<name>@?[\w.-]+(?:/[\w.-]+)*)==(?P<version>[^\s`]+
 
 def listed_pep508(notices: Path) -> set[str]:
     """name==version pairs listed in the notices file."""
-    return {match.group(0).strip("`") for match in PEP508_REF.finditer(notices.read_text())}
+    return {match.group(0).strip("`") for match in PEP508_REF.finditer(notices.read_text(encoding="utf-8-sig"))}
 
 
 # `# dependencies = ["fonttools==4.66.0", ...]` in a PEP 723 header. The list

@@ -601,35 +601,43 @@ pub const TextInput = struct {
         }
     }
 
+    /// Byte offset where the grapheme cluster ending `fh` starts. Walks
+    /// clusters forward from 0 so the cursor only ever lands on a cluster
+    /// boundary: a codepoint walk would strand it inside a combining
+    /// sequence (e + U+0301), between the regional indicators of a flag, or
+    /// inside a ZWJ emoji chain.
+    fn prevClusterStart(fh: []const u8) usize {
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < fh.len) {
+            start = i;
+            i = nextCluster(fh, i).end;
+        }
+        return start;
+    }
+
     fn cursorLeft(self: *TextInput) void {
         const fh = self.buf.firstHalf();
         if (fh.len == 0) return;
-        // Walk back over one UTF-8 character
-        var pos = fh.len - 1;
-        while (pos > 0 and (fh[pos] & 0xC0) == 0x80) pos -= 1;
-        self.buf.moveGapLeft(fh.len - pos);
+        self.buf.moveGapLeft(fh.len - prevClusterStart(fh));
     }
 
     fn cursorRight(self: *TextInput) void {
         const sh = self.buf.secondHalf();
         if (sh.len == 0) return;
-        const len = std.unicode.utf8ByteSequenceLength(sh[0]) catch 1;
-        self.buf.moveGapRight(@min(len, sh.len));
+        self.buf.moveGapRight(nextCluster(sh, 0).end);
     }
 
     fn deleteBeforeCursor(self: *TextInput) void {
         const fh = self.buf.firstHalf();
         if (fh.len == 0) return;
-        var pos = fh.len - 1;
-        while (pos > 0 and (fh[pos] & 0xC0) == 0x80) pos -= 1;
-        self.buf.growGapLeft(fh.len - pos);
+        self.buf.growGapLeft(fh.len - prevClusterStart(fh));
     }
 
     fn deleteAfterCursor(self: *TextInput) void {
         const sh = self.buf.secondHalf();
         if (sh.len == 0) return;
-        const len = std.unicode.utf8ByteSequenceLength(sh[0]) catch 1;
-        self.buf.growGapRight(@min(len, sh.len));
+        self.buf.growGapRight(nextCluster(sh, 0).end);
     }
 
     /// The underlying gap buffer, exposed for readline.zig which accesses
@@ -948,6 +956,26 @@ test "text input update" {
     try input.update(.{ .key_press = .{ .codepoint = Key.backspace } });
     try std.testing.expectEqual(@as(usize, 4), input.buf.realLength());
     try std.testing.expectEqualStrings("hell", input.buf.firstHalf());
+}
+
+test "text input edits by grapheme cluster, not codepoint" {
+    var input = TextInput.init(std.testing.allocator);
+    defer input.deinit();
+
+    // e + combining acute (U+0301), flag (RI pair), ZWJ family: each is one
+    // cluster, so one Backspace removes the whole thing and Left from the
+    // end lands before it, never inside it.
+    const clusters = [_][]const u8{ "e\xcc\x81", "\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5", "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7" };
+    for (clusters) |cluster| {
+        input.clearRetainingCapacity();
+        try input.insertSliceAtCursor(cluster);
+        try input.update(.{ .key_press = .{ .codepoint = Key.left } });
+        try std.testing.expectEqual(@as(usize, 0), input.buf.firstHalf().len);
+        try input.update(.{ .key_press = .{ .codepoint = Key.right } });
+        try std.testing.expectEqualStrings(cluster, input.buf.firstHalf());
+        try input.update(.{ .key_press = .{ .codepoint = Key.backspace } });
+        try std.testing.expectEqual(@as(usize, 0), input.buf.realLength());
+    }
 }
 
 test "displayWidth control characters" {
