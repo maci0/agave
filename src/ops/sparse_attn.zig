@@ -293,30 +293,44 @@ test "sdpaHeadSparse matches dense for small seq" {
 }
 
 test "sdpaHeadSparse skips masked blocks" {
-    // seq_len=16 with block_size=8 → 2 blocks, window=0, global=1
-    // Block 1 only attends to block 0 (global), not itself (except via global-is-self)
-    // Actually block 1 IS qi=1: it attends global(0) + window blocks
-    // With window=0 and n_global=1: block 1 attends only block 0
+    // Query sits in block 3 of 4 (block_size=4, seq_len=16). With
+    // n_global=1 and window=0 it attends the global block 0 and its own
+    // block 3; blocks 1 and 2 must get exactly zero weight. Distinct
+    // per-position values make a mask-ignoring kernel visible: uniform
+    // values would return the same number attended or not. Constant keys
+    // give equal scores over attended positions, so the output is the
+    // mean of the attended values alone: positions 0..3 and 12..15 with
+    // values (t+1)^2 give (1+4+9+16+169+196+225+256)/8 = 109.5, not the
+    // dense mean 93.5. Dropping the global block leaves only block 3,
+    // mean 212.5, and dropping both leaves a zero output, so the same
+    // assertion catches each break. Squared values are needed because
+    // any linear value scheme is symmetric here and both means coincide.
     const nh: usize = 1;
     const nkv: usize = 1;
     const hd: usize = 4;
-    const sl: usize = 8; // exactly 1 block
+    const sl: usize = 16;
     const scale: f32 = 0.5;
 
     const q: [hd]f32 = @splat(1.0);
     const keys: [(sl * nkv * hd)]f32 = @splat(0.1);
-    const values: [(sl * nkv * hd)]f32 = @splat(1.0);
+    var values: [(sl * nkv * hd)]f32 = undefined;
+    for (0..sl) |t| {
+        for (0..hd) |d| values[t * hd + d] = @floatFromInt((t + 1) * (t + 1));
+    }
     var out: [hd]f32 = @splat(0.0);
 
     const allocator = std.testing.allocator;
     const pattern = BlockSparsePattern{ .block_size = 4, .n_global = 1, .window = 0 };
     var mask = try buildMask(allocator, pattern, sl);
     defer mask.deinit(allocator);
+    try std.testing.expect(mask.get(3, 0));
+    try std.testing.expect(!mask.get(3, 1));
+    try std.testing.expect(!mask.get(3, 2));
+    try std.testing.expect(mask.get(3, 3));
 
     sdpaHeadsSparse(&q, &keys, &values, &out, nh, nkv, hd, sl, scale, &mask);
 
-    // Output should be finite and nonzero (some blocks attended)
-    for (out) |v| try std.testing.expect(std.math.isFinite(v));
+    for (out) |v| try std.testing.expectApproxEqAbs(@as(f32, 109.5), v, 1e-3);
 }
 
 test "fuzz: all sparse_attn functions" {

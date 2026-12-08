@@ -466,8 +466,22 @@ test "triScore returns finite value with mock calibration" {
     };
     const k = [_]f32{ 1.0, 0.0, 0.5, 0.5 };
     const score = triScore(&k, 4, 100, 50, cal);
+    // Pin the value, not just finiteness: an isFinite/nonzero check passes
+    // with any wrong sign, offset, or norm weight, including the trig and
+    // norm components swapped. Reference computed from the documented
+    // formula: per band ||k_f|| and atan2 phase, trig averaged over
+    // offsets {1,2,...,2^15} added to the (1-R) norm component.
     try std.testing.expect(std.math.isFinite(score));
-    try std.testing.expect(score != 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9899014), score, 1e-4);
+
+    // Zero K vector: every band norm is 0, so both components vanish.
+    var cal_norm_only = cal;
+    cal_norm_only.q_center_norm = &[_]f32{ 0.0, 0.0 };
+    const zero_k = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), triScore(&zero_k, 4, 100, 50, cal), 1e-6);
+    // Trig silenced (center norm 0): only the norm component remains,
+    // (1-0.8)*1*1 + (1-0.2)*1*sqrt(0.5).
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7656854), triScore(&k, 4, 100, 50, cal_norm_only), 1e-5);
 }
 
 test "ropeFrequencies produces decreasing values" {

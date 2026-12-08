@@ -89,6 +89,19 @@ test "TpGroup, struct layout and field types" {
     try std.testing.expect(@sizeOf(TpGroup) <= 64);
 }
 
+test "TpGroup forward fails closed above degree 1 without touching ranks" {
+    // forward()'s only guard: degree > 1 must return TpIncomplete before
+    // any rank is read, since there is no all-reduce yet. Ranks is left
+    // undefined here on purpose: reaching ranks[0] would read garbage.
+    // The old struct-layout tests only probed the signature, so deleting
+    // this guard passed the whole suite while silently running rank 0.
+    var group: TpGroup = undefined;
+    group.degree = 2;
+    try std.testing.expectError(error.TpIncomplete, group.forward(7));
+    group.degree = 4;
+    try std.testing.expectError(error.TpIncomplete, group.forward(7));
+}
+
 test "TpGroup, degree field" {
     // Verify the degree field exists and is settable.
     const allocator = std.testing.allocator;

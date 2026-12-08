@@ -53,8 +53,16 @@ class LoadBaselines(unittest.TestCase):
             self.assertIn("backend", str(caught.exception))
 
     def test_committed_baselines_parse(self) -> None:
+        # Assert on the parsed result, not just absence of exception: the
+        # committed file ships empty ({"entries": []}), and a loader that
+        # silently returned [] for a malformed file would pass this while
+        # the gate measured nothing. The shape check keeps that visible.
         root = Path(__file__).resolve().parent.parent
-        perf_gate.load_baselines(root / perf_gate.BASELINES)
+        entries = perf_gate.load_baselines(root / perf_gate.BASELINES)
+        self.assertIsInstance(entries, list)
+        self.assertEqual(entries, [])
+        committed = json.loads((root / perf_gate.BASELINES).read_text(encoding="utf-8-sig"))
+        self.assertEqual(committed, {"entries": entries})
 
     def test_non_object_entry_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

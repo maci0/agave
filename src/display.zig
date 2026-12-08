@@ -1166,8 +1166,27 @@ test "sanitizeMetadata replaces C1 controls and invalid bytes" {
 }
 
 test "version is non-empty semver-shaped product string" {
+    // Full MAJOR.MINOR.PATCH shape, not just a dot somewhere: "...." and
+    // "x.y" both passed the old len+dot check while printing garbage in
+    // --version and benchmark JSON. Numeric components only, with an
+    // optional -prerelease and +build suffix per SemVer.
     try std.testing.expect(version.len >= 5);
-    try std.testing.expect(std.mem.findScalar(u8, version, '.') != null);
+    var it = std.mem.splitScalar(u8, version, '.');
+    const major = it.next() orelse return error.TestUnexpectedResult;
+    const minor = it.next() orelse return error.TestUnexpectedResult;
+    const patch_and_rest = it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(it.next() == null);
+    try std.testing.expect(major.len > 0);
+    try std.testing.expect(minor.len > 0);
+    try std.testing.expect(patch_and_rest.len > 0);
+    for (major) |c| try std.testing.expect(std.ascii.isDigit(c));
+    for (minor) |c| try std.testing.expect(std.ascii.isDigit(c));
+    var patch_end: usize = 0;
+    while (patch_end < patch_and_rest.len and std.ascii.isDigit(patch_and_rest[patch_end])) : (patch_end += 1) {}
+    try std.testing.expect(patch_end > 0);
+    if (patch_end < patch_and_rest.len) {
+        try std.testing.expect(patch_and_rest[patch_end] == '-' or patch_and_rest[patch_end] == '+');
+    }
 }
 
 test "Display.init" {
