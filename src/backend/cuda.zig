@@ -968,7 +968,9 @@ pub const CudaBackend = struct {
                 var dptr: CUdeviceptr = 0;
                 if (getDevPtr(&dptr, @ptrCast(ptr), 0) == CUDA_SUCCESS) {
                     self.buf_cache.put(addr, .{ .dptr = dptr, .size = size, .is_registered = true }) catch |err| {
-                        std.log.warn("weight cache put failed (UMA zero-copy, size={d}): {}", .{ size, err });
+                        std.log.warn("weight cache put failed (UMA zero-copy, size={d}): {}; budget entry dropped", .{ size, err });
+                        if (self.weight_budget) |*wb| _ = wb.remove(addr);
+                        return self.uploadToDevice(@ptrCast(ptr), size);
                     };
                     return dptr;
                 }
@@ -985,7 +987,10 @@ pub const CudaBackend = struct {
             break :blk reused;
         } else self.uploadToDevice(@ptrCast(ptr), size);
         self.buf_cache.put(addr, .{ .dptr = dptr, .size = size, .is_registered = false }) catch |err| {
-            std.log.warn("weight cache put failed (upload, size={d}): {}", .{ size, err });
+            std.log.warn("weight cache put failed (upload, size={d}): {}; buffer freed, budget entry dropped", .{ size, err });
+            self.releaseWeightBuffer(dptr, size);
+            if (self.weight_budget) |*wb| _ = wb.remove(addr);
+            return self.uploadToDevice(@ptrCast(ptr), size);
         };
         return dptr;
     }
@@ -1118,7 +1123,9 @@ pub const CudaBackend = struct {
         // New buffer: allocate, upload, cache as clean
         const dptr = self.uploadToDevice(@ptrCast(ptr), size);
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .clean }) catch |err| {
-            std.log.warn("activation cache put failed (read, size={d}): {}", .{ size, err });
+            std.log.warn("activation cache put failed (read, size={d}): {}; buffer freed", .{ size, err });
+            _ = self.cuMemFree(dptr);
+            return self.uploadToDevice(@ptrCast(ptr), size);
         };
         return dptr;
     }
@@ -1142,7 +1149,11 @@ pub const CudaBackend = struct {
         const dptr = self.allocAct(size);
         if (dptr == 0) @panic("cuMemAlloc(output) failed");
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("activation cache put failed (output, size={d}): {}", .{ size, err });
+            std.log.warn("activation cache put failed (output, size={d}): {}; buffer freed", .{ size, err });
+            _ = self.cuMemFree(dptr);
+            const retry = self.allocAct(size);
+            if (retry == 0) @panic("cuMemAlloc(output) failed");
+            return retry;
         };
         return dptr;
     }
@@ -1171,7 +1182,9 @@ pub const CudaBackend = struct {
         // New: allocate, upload (need current data for read), mark dirty
         const dptr = self.uploadToDevice(@ptrCast(ptr), size);
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("activation cache put failed (in-place, size={d}): {}", .{ size, err });
+            std.log.warn("activation cache put failed (in-place, size={d}): {}; buffer freed", .{ size, err });
+            _ = self.cuMemFree(dptr);
+            return self.uploadToDevice(@ptrCast(ptr), size);
         };
         return dptr;
     }

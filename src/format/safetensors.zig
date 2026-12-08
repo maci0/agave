@@ -421,7 +421,10 @@ pub const SafeTensorsDir = struct {
                 break;
             }
         }
-        const plan = if (n_layers == 0) null else format_mod.buildPrefetchPlan(self.allocator, getTensorImpl, self, n_layers) catch null;
+        const plan = if (n_layers == 0) null else format_mod.buildPrefetchPlan(self.allocator, getTensorImpl, self, n_layers) catch |err| blk: {
+            std.log.warn("SafeTensors prefetch plan build failed ({s}): layer prefetch disabled", .{@errorName(err)});
+            break :blk null;
+        };
         self.prefetch_plan = plan orelse {
             self.prefetch_plan_unavailable = true;
             return &format_mod.empty_prefetch_plan;

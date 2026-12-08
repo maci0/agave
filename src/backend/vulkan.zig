@@ -1413,8 +1413,13 @@ pub const VulkanBackend = struct {
         }
         const buf = self.createBuffer(size);
         self.uploadBuffer(buf.mem, @ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .clean }) catch |err|
-            std.log.warn("Vulkan activation cache insert failed: {}", .{err});
+        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .clean }) catch |err| {
+            std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
+            self.destroyBuffer(buf);
+            const retry = self.createBuffer(size);
+            self.uploadBuffer(retry.mem, @ptrCast(ptr), size);
+            return retry;
+        };
         return buf;
     }
 
@@ -1431,8 +1436,11 @@ pub const VulkanBackend = struct {
         }
         if (self.findContainingAct(addr, size, true, false)) |sub| return sub;
         const buf = self.createBuffer(size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err|
-            std.log.warn("Vulkan activation cache insert failed: {}", .{err});
+        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err| {
+            std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
+            self.destroyBuffer(buf);
+            return self.createBuffer(size);
+        };
         return buf;
     }
 
@@ -1455,8 +1463,13 @@ pub const VulkanBackend = struct {
         if (self.findContainingAct(addr, size, true, true)) |sub| return sub;
         const buf = self.createBuffer(size);
         self.uploadBuffer(buf.mem, @ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err|
-            std.log.warn("Vulkan activation cache insert failed: {}", .{err});
+        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err| {
+            std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
+            self.destroyBuffer(buf);
+            const retry = self.createBuffer(size);
+            self.uploadBuffer(retry.mem, @ptrCast(ptr), size);
+            return retry;
+        };
         return buf;
     }
 
@@ -1776,7 +1789,12 @@ pub const VulkanBackend = struct {
         const buf = self.acquireWeightBuffer(size);
         self.uploadBuffer(buf.mem, ptr, size);
         self.buf_cache.put(addr, .{ .vk_buf = buf, .size = size }) catch |err| {
-            std.log.warn("cache put failed: {}", .{err});
+            std.log.warn("Vulkan buf_cache put failed: {}; buffer freed, budget entry dropped", .{err});
+            self.releaseWeightBuffer(buf, size);
+            if (self.weight_budget) |*wb| _ = wb.remove(addr);
+            const retry = self.acquireWeightBuffer(size);
+            self.uploadBuffer(retry.mem, ptr, size);
+            return retry;
         };
         return buf;
     }

@@ -6108,7 +6108,10 @@ fn resolveOpenAiToolArguments(allocator: Allocator, tc_json: []const u8) Resolve
     // Not an object literal: a JSON string holding one is unwrapped, anything
     // else (bare scalar, absent field) substitutes {}.
     const s = json.extractField(tc_json, "arguments") orelse return .{ .obj = "{}" };
-    const unescaped = json.jsonUnescape(allocator, s) catch return .{ .obj = "{}" };
+    const unescaped = json.jsonUnescape(allocator, s) catch |err| {
+        std.log.warn("req={d} tool call arguments unescape failed ({s}), substituting {{}}", .{ log_request_id, @errorName(err) });
+        return .{ .obj = "{}" };
+    };
     if (unescaped.ptr == s.ptr) {
         const trimmed_borrowed = std.mem.trim(u8, unescaped, " \t\r\n");
         if (isCompleteJsonObject(trimmed_borrowed)) return .{ .obj = trimmed_borrowed };

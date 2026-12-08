@@ -508,7 +508,10 @@ pub const RocmBackend = struct {
         }
         const dptr = self.uploadToDevice(ptr, size);
         self.buf_cache.put(addr, .{ .dptr = dptr, .size = size }) catch |err| {
-            std.log.warn("ROCm buf_cache put failed: {}", .{err});
+            std.log.warn("ROCm buf_cache put failed: {}; buffer freed, budget entry dropped", .{err});
+            self.releaseWeightBuffer(dptr, size);
+            if (self.weight_budget) |*wb| _ = wb.remove(addr);
+            return self.uploadToDevice(ptr, size);
         };
         return dptr;
     }
@@ -631,7 +634,9 @@ pub const RocmBackend = struct {
         }
         const dptr = self.uploadToDevice(@ptrCast(ptr), size);
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .clean }) catch |err| {
-            std.log.warn("ROCm act_cache put failed: {}", .{err});
+            std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
+            self.releaseWeightBuffer(dptr, size);
+            return self.uploadToDevice(@ptrCast(ptr), size);
         };
         return dptr;
     }
@@ -650,7 +655,9 @@ pub const RocmBackend = struct {
         if (self.findContaining(addr, size, true, false)) |dptr| return dptr;
         const dptr = self.deviceAlloc(size);
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("ROCm act_cache put failed: {}", .{err});
+            std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
+            _ = self.hipFree(@ptrFromInt(dptr));
+            return self.deviceAlloc(size);
         };
         return dptr;
     }
@@ -675,7 +682,9 @@ pub const RocmBackend = struct {
         if (self.findContaining(addr, size, true, true)) |dptr| return dptr;
         const dptr = self.uploadToDevice(@ptrCast(ptr), size);
         self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("ROCm act_cache put failed: {}", .{err});
+            std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
+            self.releaseWeightBuffer(dptr, size);
+            return self.uploadToDevice(@ptrCast(ptr), size);
         };
         return dptr;
     }

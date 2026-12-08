@@ -2778,8 +2778,14 @@ pub const Ds4Model = struct {
                         if (@intFromPtr(stp[eid]) == 0) continue;
                     }
                     if (@intFromPtr(tbl[eid]) == 0) continue; // NULL weight row
-                    ranges.append(self.allocator, .{ .ptr = tbl[eid], .len = w_size }) catch continue;
-                    if (s_tbl) |stp| ranges.append(self.allocator, .{ .ptr = stp[eid], .len = s_size }) catch continue;
+                    ranges.append(self.allocator, .{ .ptr = tbl[eid], .len = w_size }) catch |err| {
+                        std.log.warn("DS4 prefaultLocalExperts: range list append failed ({s}), expert {d} skipped", .{ @errorName(err), eid });
+                        break;
+                    };
+                    if (s_tbl) |stp| ranges.append(self.allocator, .{ .ptr = stp[eid], .len = s_size }) catch |err| {
+                        std.log.warn("DS4 prefaultLocalExperts: scale range append failed ({s}), expert {d} skipped", .{ @errorName(err), eid });
+                        break;
+                    };
                 }
             }
         }

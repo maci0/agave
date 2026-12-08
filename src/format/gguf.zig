@@ -670,7 +670,8 @@ pub const GGUFFile = struct {
             self.prefetch_plan_unavailable = true;
             return &fmt.empty_prefetch_plan;
         };
-        const plan = fmt.buildPrefetchPlan(self.allocator, getTensorByPtr, self, n_layers) catch {
+        const plan = fmt.buildPrefetchPlan(self.allocator, getTensorByPtr, self, n_layers) catch |err| {
+            std.log.warn("GGUF prefetch plan build failed ({s}): layer prefetch disabled", .{@errorName(err)});
             self.prefetch_plan_unavailable = true;
             return &fmt.empty_prefetch_plan;
         };
