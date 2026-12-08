@@ -236,11 +236,12 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         tps_raw = measured.get("decode_tps")
         if tps_raw is None:
             raise GateError(f"{entry['name']}: benchmark output has no decode_tps; refusing to measure it as 0.0")
+        # bool is an int subclass and float(True) is 1.0; a JSON true must
+        # not read as a timing (same guard as decode_tokens above).
+        if isinstance(tps_raw, bool):
+            raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not a number; refusing it")
         try:
-            tps_raw_value = tps_raw
-            if isinstance(tps_raw_value, bool):
-                raise TypeError("bool is not a timing")
-            tps = float(tps_raw_value)
+            tps = float(tps_raw)
         except (TypeError, ValueError) as err:
             raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not a number; refusing it") from err
         if not math.isfinite(tps):

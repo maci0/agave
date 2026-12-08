@@ -7,8 +7,9 @@
 Validates relative links, `path:line` claims in the security docs, mermaid vs
 diagram asset counts, backend kernel count claims against source constants,
 product SemVer / Zig version alignment across build.zig.zon, CHANGELOG, API
-docs, README, SECURITY, and .zigversion, and Docker image packaging (Debian
-pin, OCI license, LICENSE shipment).
+docs, README, SECURITY, man/agave.1 (.TH header), sbom.cdx.json (product
+component), and .zigversion, and Docker image packaging (Debian pin, OCI
+license, LICENSE shipment).
 """
 
 from __future__ import annotations
@@ -240,6 +241,8 @@ def check_version_consistency() -> list[str]:
     errors.extend(_check_release_tags(changelog, product))
     errors.extend(_check_release_section_matches_manifest(changelog, product))
     errors.extend(_check_bump_matches_breaking(changelog))
+    errors.extend(_check_manpage_header(product))
+    errors.extend(_check_sbom_product_version(product))
     return errors
 
 
@@ -313,6 +316,73 @@ def _check_bump_matches_breaking(changelog: str) -> list[str]:
                     f"({prev_parts[0]}.{int(prev_parts[1]) + 1}.0) or drop the Breaking heading"
                 )
         prev = version
+    return errors
+
+
+def _check_manpage_header(product: str) -> list[str]:
+    """man/agave.1 `.TH` header must stamp the product SemVer.
+
+    `scripts/gen-manpage.sh` renders the header from build.zig.zon, and the
+    drift test in src/main.zig pins it in the Zig suite, but `zig build check`
+    (which runs this script) does not run that suite: a version bump in
+    build.zig.zon without regenerating the man page shipped a page labeled
+    with the previous release while every other guard passed.
+    """
+    path = ROOT / "man" / "agave.1"
+    if not path.exists():
+        return ["man/agave.1: missing (its .TH header stamps the product version)"]
+    needle = f'.TH AGAVE 1 "" "agave {product}"'
+    if needle not in path.read_text(encoding="utf-8", errors="replace"):
+        return [
+            (
+                f"man/agave.1: .TH header must carry {needle!r} (match build.zig.zon .version); "
+                "rerun `bash scripts/gen-manpage.sh`"
+            )
+        ]
+    return []
+
+
+def _check_sbom_product_version(product: str) -> list[str]:
+    """sbom.cdx.json product component must carry the product SemVer.
+
+    `scripts/generate-sbom.py` stamps the component, bom-ref and purl from
+    build.zig.zon and `zig build check-sbom` byte-compares the regeneration,
+    so this is a second, independent pin: it fails in the docs gate (which
+    runs on every markdown PR) if either file was hand-edited or the SBOM
+    was regenerated from a stale manifest, instead of only in the fmt-check
+    job that owns check-sbom.
+    """
+    path = ROOT / "sbom.cdx.json"
+    if not path.exists():
+        return ["sbom.cdx.json: missing (its product component stamps the product version)"]
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        return [f"sbom.cdx.json: invalid JSON ({exc}); regenerate with `zig build build-sbom`"]
+    errors: list[str] = []
+    metadata = doc.get("metadata") or {}
+    component = metadata.get("component") or {}
+    if component.get("version") != product:
+        errors.append(
+            f"sbom.cdx.json: metadata.component.version is {component.get('version')!r}, "
+            f"expected {product!r} (match build.zig.zon .version); regenerate with `zig build build-sbom`"
+        )
+    for field in ("bom-ref", "purl"):
+        expected = f"pkg:agave/agave@{product}"
+        if component.get(field) != expected:
+            errors.append(
+                f"sbom.cdx.json: metadata.component.{field} is {component.get(field)!r}, "
+                f"expected {expected!r} (match build.zig.zon .version)"
+            )
+    tools = metadata.get("tools") or []
+    tool_versions = [
+        tool.get("version") for tool in tools if isinstance(tool, dict) and tool.get("name") == "generate-sbom"
+    ]
+    if tool_versions and tool_versions[0] != product:
+        errors.append(
+            f"sbom.cdx.json: metadata.tools generate-sbom version is {tool_versions[0]!r}, "
+            f"expected {product!r} (match build.zig.zon .version)"
+        )
     return errors
 
 
@@ -757,6 +827,8 @@ DOCS_CHECK_PATH_INPUTS = (
     # benchmarks/README.md is cited from docs/BENCHMARKS.md).
     "benchmarks/baselines.json",
     "man/agave.1",
+    # _check_sbom_product_version reads the committed SBOM product stamp.
+    "sbom.cdx.json",
     # pep723_requirements rglobs recursively: nested instances.
     "research/gemma3_ref.py",
     "tools/dir-steering/build_direction.py",

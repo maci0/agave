@@ -8,6 +8,7 @@ product version in any guarded file is reported.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,21 @@ FILES: dict[str, str] = {
     "README.md": f"product version `{PRODUCT}`\n",
     "SECURITY.md": f"Product version is **{PRODUCT}**\n",
     "docs/DOCUMENTATION.md": f"product version {PRODUCT}\n",
+    "man/agave.1": f'.TH AGAVE 1 "" "agave {PRODUCT}"\n',
+    "sbom.cdx.json": json.dumps(
+        {
+            "metadata": {
+                "tools": [{"vendor": "agave", "name": "generate-sbom", "version": PRODUCT}],
+                "component": {
+                    "bom-ref": f"pkg:agave/agave@{PRODUCT}",
+                    "name": "agave",
+                    "version": PRODUCT,
+                    "purl": f"pkg:agave/agave@{PRODUCT}",
+                },
+            }
+        }
+    )
+    + "\n",
 }
 
 
@@ -147,6 +163,22 @@ class VersionConsistencyTest(unittest.TestCase):
     def test_matching_section_is_accepted(self) -> None:
         errors = self._errors({"CHANGELOG.md": self._changelog("### Breaking\n- A flag was removed.\n", prev="9.8.0")})
         self.assertEqual(errors, [])
+
+    def test_stale_manpage_header_is_reported(self) -> None:
+        errors = self._errors({"man/agave.1": '.TH AGAVE 1 "" "agave 0.1.0"\n'})
+        self.assertTrue(any("man/agave.1" in e and ".TH" in e for e in errors), errors)
+
+    def test_stale_sbom_product_version_is_reported(self) -> None:
+        sbom = json.loads(FILES["sbom.cdx.json"])
+        sbom["metadata"]["component"]["version"] = "0.1.0"
+        errors = self._errors({"sbom.cdx.json": json.dumps(sbom) + "\n"})
+        self.assertTrue(any("sbom.cdx.json" in e and "metadata.component.version" in e for e in errors), errors)
+
+    def test_stale_sbom_purl_is_reported(self) -> None:
+        sbom = json.loads(FILES["sbom.cdx.json"])
+        sbom["metadata"]["component"]["purl"] = "pkg:agave/agave@0.1.0"
+        errors = self._errors({"sbom.cdx.json": json.dumps(sbom) + "\n"})
+        self.assertTrue(any("sbom.cdx.json" in e and "purl" in e for e in errors), errors)
 
     @staticmethod
     def _changelog(section: str, prev: str) -> str:

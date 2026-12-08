@@ -75,14 +75,16 @@ class LoadBaselines(unittest.TestCase):
         # the type check a boolean baseline gates against a 1 tok/s floor.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
-            path.write_text(json.dumps({"entries": [{"name": "e", "model": "m.gguf", "backend": "cpu", "decode_tps": True}]}))
+            entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "decode_tps": True}]
+            path.write_text(json.dumps({"entries": entries}))
             with self.assertRaises(perf_gate.GateError):
                 perf_gate.load_baselines(path)
 
     def test_string_args_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
-            path.write_text(json.dumps({"entries": [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": "--foo"}]}))
+            entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": "--foo"}]
+            path.write_text(json.dumps({"entries": entries}))
             with self.assertRaises(perf_gate.GateError):
                 perf_gate.load_baselines(path)
 

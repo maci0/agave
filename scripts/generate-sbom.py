@@ -173,8 +173,7 @@ def main() -> int:
         actual = json.dumps(build_sbom(root), indent=2) + "\n"
         if actual != expected:
             print(
-                "generate-sbom: sbom.cdx.json is stale; "
-                "regenerate with `zig build build-sbom`",
+                "generate-sbom: sbom.cdx.json is stale; regenerate with `zig build build-sbom`",
                 file=sys.stderr,
             )
             return 1
