@@ -66,15 +66,21 @@ ExecStart=/usr/local/bin/conv-store-backup.sh backup
 # the same invocation. ExecStartPost would run alongside ExecStart, before
 # `backup` exits: against a stale tier `check` fails the unit on a backup
 # that has just succeeded, and against a fresh one it checks the previous
-# copy. A nonzero exit from either half is the alert.
+# copy. A nonzero exit from any half is the alert.
 ExecStart=/usr/local/bin/conv-store-backup.sh check
-# A nonzero exit from either ExecStart is the alert (journal: this unit's
-# failure). OnFailure= is left unset deliberately: no mail/pager target is
-# named in this repo, and inventing one would be a guess. Wire it to the
-# host's alert unit (for example OnFailure=agave-backup-alert@%n.service)
-# at install time so a stopped backup pages instead of only journaling.
+# Restore drill, run as the third half: `check` verifies the newest copy in
+# place, but only `drill` installs it at a store path and verifies the
+# installed result, which is the path a real restore takes. The scratch
+# store lives under the backup dir and the live store is never touched.
+ExecStart=/usr/local/bin/conv-store-backup.sh drill
+# A nonzero exit from any ExecStart is the alert. OnFailure= below
+# instantiates agave-backup-alert@.service (shipped alongside this unit):
+# by default that logs a greppable journal line naming this unit. Override
+# its ExecStart with a drop-in to page or mail the host's real target; no
+# address or webhook is named here because none exists in this repo.
 Restart=on-failure
 RestartSec=5min
+OnFailure=agave-backup-alert@%n.service
 
 # The script reads the store and writes the backup tier. Nothing else.
 NoNewPrivileges=true

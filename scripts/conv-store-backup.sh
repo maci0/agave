@@ -28,6 +28,7 @@
 #   scripts/conv-store-backup.sh restore FILE         # verify, snapshot, install
 #   scripts/conv-store-backup.sh check                # tier is fresh, loadable,
 #                                                    # and on its own filesystem
+#   scripts/conv-store-backup.sh drill                # restore newest backup to scratch, verify, discard
 #   scripts/conv-store-backup.sh --store PATH backup  # store is not at the default path
 #   scripts/conv-store-backup.sh --self-test          # exercise all of the above
 #
@@ -790,6 +791,35 @@ do_restore() (
     note "restart the server (docker compose restart agave) to load it; a store it cannot parse is quarantined, not dropped"
 )
 
+# Restore drill: prove the newest backup installs and verifies at a live
+# path, without touching the live store. `check` proves a copy verifies in
+# place; it never exercises copy_atomic into a store path, the permission
+# tightening, or the post-install verify that `restore` runs. A drill that
+# only re-verified in place would pass while every real restore failed.
+# The scratch store is a sibling tmp dir under the backup dir, removed on
+# exit; the live store is never read for writing and never overwritten.
+do_drill() {
+    local dir newest scratch
+    dir="$(backup_dir)"
+    [[ -d "$dir" ]] || die "no backup dir at $dir (the backup job has never run, or AGAVE_BACKUP_DIR moved)"
+    newest="$(list_backups "$dir" "$DATED_RE" | head -1)"
+    [[ -n "$newest" ]] || die "no dated backup in $dir to drill (the backup job has never produced one)"
+    verify_store "$newest"
+    scratch="$(mktemp -d "$dir/.drill.XXXXXX")" || die "cannot create drill scratch dir in $dir"
+    # shellcheck disable=SC2064
+    trap 'rm -rf -- "$scratch"' EXIT
+    local target="$scratch/conversations.json"
+    copy_atomic "$newest" "$target"
+    verify_store "$target" || die "drill: restored copy at $target does not verify; a real restore would fail the same way"
+    cmp -s -- "$newest" "$target" || die "drill: restored copy differs from $newest"
+    if [[ "$(mode_of "$target")" != "600" ]]; then
+        die "drill: restored copy mode is $(mode_of "$target"), expected 600"
+    fi
+    note "drill passed: $newest restores, verifies, and lands owner-only at a scratch store path (live store untouched)"
+    rm -rf -- "$scratch"
+    trap - EXIT
+}
+
 # Is the backup tier still a recovery path? A backup job that stopped running
 # looks exactly like a backup job that has nothing to do, so freshness and
 # loadability of the newest copy are checked rather than assumed. Run this on
@@ -1370,6 +1400,34 @@ do_self_test() {
         status=1
     fi
 
+    # Restore drill: the newest backup must install at a scratch store path
+    # and verify there, and the live store must be byte-identical afterwards.
+    local live_before live_after
+    live_before="$(cat -- "$tmp/cache/agave/conversations.json")"
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_drill >/dev/null || {
+        echo "conv-store-backup: self-test FAILED: drill rejected a fresh, loadable backup" >&2
+        status=1
+    }
+    live_after="$(cat -- "$tmp/cache/agave/conversations.json")"
+    [[ "$live_before" == "$live_after" ]] || {
+        echo "conv-store-backup: self-test FAILED: drill changed the live store" >&2
+        status=1
+    }
+    if (AGAVE_BACKUP_DIR="$tmp/nowhere" XDG_CACHE_HOME="$tmp/cache" do_drill) >/dev/null 2>&1; then
+        echo "conv-store-backup: self-test FAILED: drill passed with no backup dir" >&2
+        status=1
+    fi
+    local drill_leftovers
+    drill_leftovers=''
+    local drill_candidate
+    for drill_candidate in "$tmp/backups"/.drill.*; do
+        [[ -e "$drill_candidate" ]] && drill_leftovers="$drill_candidate"
+    done
+    [[ -z "$drill_leftovers" ]] || {
+        echo "conv-store-backup: self-test FAILED: drill left scratch behind in the tier" >&2
+        status=1
+    }
+
     # A retention value of 0 or below prunes the whole tier, so the guard
     # rejects it before do_backup can run. It lives at load time, so exercise
     # it by re-entering the script rather than calling do_backup here.
@@ -1421,7 +1479,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
     fi
     return "$status"
 }
@@ -1438,7 +1496,7 @@ main() {
                 # `--store backup` is a missing value, not a store literally
                 # named "backup" that silently swallows the command.
                 case "$2" in
-                    path | backup | verify | restore | check | --self-test)
+                    path | backup | verify | restore | check | drill | --self-test)
                         die "--store needs a path, got the command '$2': scripts/conv-store-backup.sh --store PATH backup"
                         ;;
                 esac
@@ -1463,10 +1521,11 @@ main() {
             ;;
         restore) do_restore "${2:-}" ;;
         check) do_check ;;
+        drill) do_drill ;;
         --self-test) do_self_test ;;
         -h | --help | '') usage ;;
         *)
-            die "unknown command '$1' (path, backup, verify, restore, check, --self-test)"
+            die "unknown command '$1' (path, backup, verify, restore, check, drill, --self-test)"
             ;;
     esac
 }

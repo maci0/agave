@@ -214,6 +214,8 @@ class PackagingInstallTest(unittest.TestCase):
                 '"share/systemd/system/agave-conv-store-backup.service");\n'
                 'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
                 '"share/systemd/system/agave-conv-store-backup.timer");\n'
+                'b.installFile("scripts/systemd/agave-backup-alert@.service", '
+                '"share/systemd/system/agave-backup-alert@.service");\n'
             ),
             "LICENSE": "or (at your option) any later version.\n",
         }

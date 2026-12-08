@@ -1,0 +1,21 @@
+# Alert target for a failed Agave conversation-store backup. Referenced by
+# OnFailure= in agave-conv-store-backup.service as
+# agave-backup-alert@agave-conv-store-backup.service (systemd substitutes %i
+# with the failed unit name). Without this unit a stopped backup job only
+# journals: nothing pages, mails, or otherwise leaves the host.
+#
+# This template does the one thing every host can do without inventing a
+# pager: log a greppable line to the journal at error priority on a unit
+# whose name says why it ran. Wire delivery to the host's real alerting by
+# overriding ExecStart at install time (for example a locally created
+# drop-in under /etc/systemd/system/agave-backup-alert@.service.d/), or by
+# replacing this unit with one that calls the site mail/webhook command.
+# The unit deliberately names no mail address, webhook URL, or pager
+# service: none exists in this repository, and inventing one would either
+# fail or silently swallow the alert. See docs/DURABILITY.md.
+[Unit]
+Description=Agave conversation-store backup failed (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t agave-conv-store-backup -p daemon.err "conversation-store backup failed: %i did not complete; run 'systemctl status %i' and see docs/DURABILITY.md"

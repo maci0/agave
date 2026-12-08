@@ -340,6 +340,8 @@ pub fn build(b: *std.Build) void {
     b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");
     b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service");
     b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer");
+    // OnFailure= target of the backup service: without it a stopped backup only journals.
+    b.installFile("scripts/systemd/agave-backup-alert@.service", "share/systemd/system/agave-backup-alert@.service");
 
     // ── Debug executable (opt-in install; `zig build debug` step) ───
     // ReleaseSafe keeps every safety check a Debug build has while linking

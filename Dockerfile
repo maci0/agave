@@ -236,6 +236,7 @@ COPY --link --chmod=0755 scripts/conv-store-backup.sh /usr/local/bin/conv-store-
 COPY --link --chmod=0644 scripts/systemd/agave.service /usr/share/systemd/system/agave.service
 COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.service /usr/share/systemd/system/agave-conv-store-backup.service
 COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.timer /usr/share/systemd/system/agave-conv-store-backup.timer
+COPY --link --chmod=0644 scripts/systemd/agave-backup-alert@.service /usr/share/systemd/system/agave-backup-alert@.service
 
 # Writable workdir for non-root runtime (logs, temp files, bind-mount targets).
 WORKDIR /home/agave

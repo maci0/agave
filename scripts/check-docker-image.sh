@@ -64,7 +64,7 @@ echo "Man page ok: /usr/share/man/man1/agave.1"
 # The systemd units ship in the image at the same paths the prefix install
 # uses under share/systemd/system/, so `docker cp` extraction and a host
 # prefix install deliver identical files.
-for unit in agave.service agave-conv-store-backup.service agave-conv-store-backup.timer; do
+for unit in agave.service agave-conv-store-backup.service agave-conv-store-backup.timer agave-backup-alert@.service; do
     if ! docker run --rm --entrypoint test "$image" -s "/usr/share/systemd/system/$unit"; then
         echo "::error::Runtime image missing systemd unit at /usr/share/systemd/system/$unit"
         exit 1

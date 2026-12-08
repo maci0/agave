@@ -629,6 +629,10 @@ def check_docker_packaging() -> list[str]:
             'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
             '"share/systemd/system/agave-conv-store-backup.timer")'
         ),
+        (
+            'b.installFile("scripts/systemd/agave-backup-alert@.service", '
+            '"share/systemd/system/agave-backup-alert@.service")'
+        ),
     ):
         if want not in build:
             errors.append(f"build.zig: prefix install must ship {want}")
@@ -823,6 +827,7 @@ DOCS_CHECK_PATH_INPUTS = (
     "scripts/systemd/agave.service",
     "scripts/systemd/agave-conv-store-backup.service",
     "scripts/systemd/agave-conv-store-backup.timer",
+    "scripts/systemd/agave-backup-alert@.service",
     "bun.lock",
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",

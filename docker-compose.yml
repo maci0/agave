@@ -36,7 +36,7 @@ services:
       AGAVE_API_KEY: ${AGAVE_API_KEY:?Set AGAVE_API_KEY in .env (see .env.example)}
       # Optional; empty is treated as unset (HF_TOKEN, HF_ENDPOINT, NO_COLOR,
       # AGAVE_VISION_DEBUG, AGAVE_DF2_DEBUG). Compose-only vars
-      # (AGAVE_HOST_BIND, AGAVE_MODELS_DIR, AGAVE_CACHE_DIR, AGAVE_MODEL)
+      # (AGAVE_HOST_BIND, AGAVE_MODELS_DIR, AGAVE_CACHE_DIR, AGAVE_MODEL, AGAVE_BACKUP_DIR_HOST)
       # are consumed here, not forwarded. HF_HOME and XDG_CACHE_HOME stay
       # out: the named volume replaces ~/.cache, and image HOME is set below.
       HF_TOKEN: ${HF_TOKEN:-}
@@ -57,7 +57,8 @@ services:
       #   docker run --rm --entrypoint conv-store-backup.sh \
       #     -v agave-cache:/home/agave/.cache:ro -v "$PWD/backups:/backups" \
       #     -e AGAVE_BACKUP_DIR=/backups agave:local backup
-      # and schedule the same command with `check` to alert on a stopped job.
+      # or `docker compose --profile backup run --rm backup` (backup, check,
+      # and drill), scheduled hourly on the host with a nonzero exit alerting.
       - ${AGAVE_CACHE_DIR:-agave-cache}:/home/agave/.cache
     # ENTRYPOINT is already: agave --host 0.0.0.0
     command: ["${AGAVE_MODEL:-/models/model.gguf}", "--serve"]
@@ -100,6 +101,34 @@ services:
       timeout: 5s
       retries: 3
       start_period: 120s
+
+  # One-shot conversation-store backup. Profile-gated so plain
+  # `docker compose up` never starts it. Run hourly from host cron (or any
+  # scheduler) and alert on nonzero exit:
+  #   docker compose --profile backup run --rm backup
+  # which runs backup, check, and drill in sequence. The backup dir is a
+  # host bind mount (AGAVE_BACKUP_DIR_HOST, default ./backups): it must be a
+  # different filesystem from the cache volume, and the script refuses a
+  # tier on the store's own filesystem. See docs/DURABILITY.md.
+  backup:
+    image: agave:local
+    profiles: ["backup"]
+    user: "10001:10001"
+    entrypoint: ["sh", "-c", "conv-store-backup.sh backup && conv-store-backup.sh check && conv-store-backup.sh drill"]
+    environment:
+      HOME: /home/agave
+      AGAVE_BACKUP_DIR: /backups
+    volumes:
+      - ${AGAVE_CACHE_DIR:-agave-cache}:/home/agave/.cache:ro
+      - ${AGAVE_BACKUP_DIR_HOST:-./backups}:/backups
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /home/agave:size=64m,uid=10001,gid=10001,mode=0755
 
 volumes:
   agave-cache:

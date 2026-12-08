@@ -306,6 +306,32 @@ Schedule it next to the backup and alert on a nonzero exit; a monthly `check`
 against a daily backup is the minimum, since `AGAVE_MAX_AGE_HOURS` has to
 exceed the real backup interval to be meaningful.
 
+`check` verifies the newest copy in place. It does not prove a restore works:
+the install step (copy to a store path, tighten permissions, verify the
+installed result) is what a real restore runs, and `drill` exercises exactly
+that against a scratch store under the backup dir, then deletes it. The live
+store is never touched, so `drill` is safe to run on a schedule. Run it
+hourly next to `check` (the shipped systemd unit does), or at least monthly
+against a daily backup.
+
+```bash
+scripts/conv-store-backup.sh drill
+```
+
+A failed `drill` fails the backup unit the same way a failed `check` does:
+no page, no restore, and verification by job exit code alone. That is the
+difference between a backup and a hypothesis about one.
+
+The shipped systemd unit (`agave-conv-store-backup.service`) runs `backup`,
+`check`, and `drill` as three sequential `ExecStart` lines and names
+`OnFailure=agave-backup-alert@%n.service`. The alert template unit
+(`scripts/systemd/agave-backup-alert@.service`, installed next to the backup
+units) logs a greppable error line to the journal naming the failed unit.
+That is the floor, not delivery: override its `ExecStart` with a drop-in
+calling the host mail or webhook command so a stopped backup reaches a
+person. No address or webhook is named in this repository because none
+exists here to name.
+
 ```cron
 # Hourly backup, freshness checked every run: a nonzero exit is the alert.
 # Pin CRON_TZ=UTC: an unpinned hourly entry follows the host zone, so across a
@@ -319,6 +345,7 @@ exceed the real backup interval to be meaningful.
 CRON_TZ=UTC
 17 * * * * AGAVE_BACKUP_DIR=/mnt/backup/agave $HOME/agave/scripts/conv-store-backup.sh backup
 23 * * * * AGAVE_BACKUP_DIR=/mnt/backup/agave $HOME/agave/scripts/conv-store-backup.sh check
+29 * * * * AGAVE_BACKUP_DIR=/mnt/backup/agave $HOME/agave/scripts/conv-store-backup.sh drill
 ```
 
 For the compose deployment the store is inside the `agave-cache` volume. The
@@ -335,6 +362,15 @@ docker run --rm --entrypoint conv-store-backup.sh \
   -e AGAVE_BACKUP_DIR=/backups \
   agave:local backup
 ```
+
+Or through compose, which runs `backup`, `check`, and `drill` in sequence:
+
+```bash
+docker compose --profile backup run --rm backup
+```
+
+Schedule that hourly on the host (cron above) and alert on a nonzero exit.
+Without a schedule the compose deployment has a backup command, not backups.
 
 `backups/` at the repo root is gitignored: the tier is plaintext prompt
 history, and a `git add -A` must not reach it.
