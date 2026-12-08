@@ -9,7 +9,10 @@ dependencies = [
     "gguf==0.19.0",
 ]
 # torch is installed from a hardware-specific index (see README). Listing it
-# here would pull the PyPI CUDA/CPU wheel and break ROCm hosts.
+# here would pull the PyPI CUDA/CPU wheel and break ROCm hosts. It still
+# reaches uv.lock transitively through tilelang (which requires torch), so
+# `uv sync` gets the PyPI wheel; the README's ROCm install replaces it on
+# ROCm hosts.
 
 [tool.uv]
 # Isolated experiment; nothing here ships in the binary.

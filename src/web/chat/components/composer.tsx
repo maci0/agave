@@ -344,11 +344,11 @@ const useDraftText = (draftKey: string) => {
        which `writeDraft` removes too), so equality is the signal without
        a second store. */
     const outgoingStored = readDraft(outgoing);
-    if (outgoingStored !== text) {
+    if (outgoingStored === text) {
+      writeDraft(outgoing, text);
+    } else {
       droppedKeysRef.current.add(outgoing);
       clearDraft(outgoing);
-    } else {
-      writeDraft(outgoing, text);
     }
     draftKeyRef.current = draftKey;
     setText(readDraft(draftKey));

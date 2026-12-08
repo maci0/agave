@@ -9,7 +9,8 @@
 #
 # Usage:
 #   scripts/release-checksum.sh create FILE...   # write FILE.sha256 beside each FILE
-#   scripts/release-checksum.sh verify DIR       # check every sidecar in DIR
+#   scripts/release-checksum.sh sbom DIR         # write DIR/agave.cdx.json from in-tree manifests
+#   scripts/release-checksum.sh verify DIR       # check every sidecar in DIR, and require the SBOM when a binary is present
 #
 # Exit 0: every sidecar written, or every sidecar in DIR matches and every
 # `agave-*` binary in DIR has one. Exit 1 otherwise, naming what failed.
@@ -17,7 +18,7 @@ set -euo pipefail
 export LC_ALL=C TZ=UTC
 
 usage() {
-    echo "usage: $0 create FILE... | $0 verify DIR" >&2
+    echo "usage: $0 create FILE... | $0 sbom DIR | $0 verify DIR" >&2
     exit 2
 }
 
@@ -57,6 +58,21 @@ write_sidecar() {
     ( cd -- "$(dirname -- "$file")" && "${hash_tool[@]}" "$(basename -- "$file")" ) >"$file.sha256"
 }
 
+# The SBOM is generated from the in-tree manifests by the same script that
+# gates THIRD_PARTY_NOTICES.md, so it cannot disagree with the notices check.
+# It is scoped to the shipped web bundle closure; the Zig engine has no
+# third-party dependencies (build.zig.zon declares none).
+write_sbom() {
+    local dir=$1
+    if [[ ! -d "$dir" ]]; then
+        echo "release-checksum: $dir is not a directory" >&2
+        exit 1
+    fi
+    local root
+    root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+    python3 "$root/scripts/check-third-party-notices.py" --sbom >"$dir/agave.cdx.json"
+}
+
 verify_dir() {
     local dir=$1 file failures=0 checked=0
     if [[ ! -d "$dir" ]]; then
@@ -93,6 +109,12 @@ verify_dir() {
             failures=$((failures + 1))
         fi
     done
+    # A release directory holding binaries must also hold the SBOM, so a
+    # publish that skipped the sbom step cannot look verified.
+    if [[ "${#binaries[@]}" -gt 0 && ! -f "$dir/agave.cdx.json" ]]; then
+        echo "release-checksum: $dir holds binaries but no agave.cdx.json; run 'release-checksum.sh sbom $dir'" >&2
+        failures=$((failures + 1))
+    fi
     if [[ "$failures" -ne 0 ]]; then
         echo "release-checksum: $failures problem(s) in $dir; refusing to publish" >&2
         exit 1
@@ -106,6 +128,12 @@ fi
 mode=$1
 shift
 case "$mode" in
+    sbom)
+        if [[ "$#" -ne 1 ]]; then
+            usage
+        fi
+        write_sbom "$1"
+        ;;
     create)
         if [[ "$#" -lt 1 ]]; then
             usage

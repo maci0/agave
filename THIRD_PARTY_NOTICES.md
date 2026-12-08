@@ -122,3 +122,13 @@ After a dependency bump, run `zig build check-third-party`. It names every
 package that ships without an entry; add each with its upstream license and URL
 in the same change. The reverse check also fires, so an entry for a package
 that has left the bundle is removed rather than left to drift.
+
+## SBOM
+
+`python3 scripts/check-third-party-notices.py --sbom` prints the same shipped
+closure as a CycloneDX 1.6 document on stdout, with each component's license
+identifier and upstream URL from the table above. It is built only from
+`package.json`, `bun.lock`, and this file, so it generates offline and cannot
+disagree with the notices check. Attach it to a release alongside the
+`scripts/release-checksum.sh` sidecars so consumers and vulnerability
+scanners can inventory what shipped without parsing this file.

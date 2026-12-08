@@ -242,8 +242,53 @@ def manual_requirements(root: Path) -> set[str]:
     return found
 
 
+def sbom(root: Path) -> dict:
+    """CycloneDX inventory of every shipped package, from the same closure.
+
+    Consumers and vulnerability scanners need a machine-readable list of what
+    shipped; THIRD_PARTY_NOTICES.md is the human copy and this is the same
+    set in CycloneDX form, so the two cannot disagree. Built only from
+    package.json and bun.lock already in-tree, so generation works offline.
+    License identifiers and upstream URLs come from the notices table.
+    """
+    notices = root / "THIRD_PARTY_NOTICES.md"
+    text = notices.read_text(encoding="utf-8-sig")
+    licenses: dict[str, str] = {}
+    upstreams: dict[str, str] = {}
+    for row in re.finditer(
+        r"^\| `(?P<ref>[^`]+)` \| (?P<license>[^|]+?) \| <(?P<url>[^>]+)> \|",
+        text,
+        re.MULTILINE,
+    ):
+        name = row.group("ref").rsplit("@", 1)[0]
+        licenses[name] = row.group("license").strip()
+        upstreams[name] = row.group("url").strip()
+    components = []
+    for ref in sorted(production_closure(root)):
+        name, _, version = ref.rpartition("@")
+        component: dict = {
+            "type": "library",
+            "name": name,
+            "version": version,
+            "bom-ref": f"pkg:npm/{name}@{version}",
+            "licenses": [{"license": {"id": licenses[name]}}],
+        }
+        if name in upstreams:
+            component["externalReferences"] = [{"type": "vcs", "url": upstreams[name]}]
+        components.append(component)
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "components": components,
+    }
+
+
 def main() -> int:
     root = find_root()
+    if "--sbom" in sys.argv[1:]:
+        print(json.dumps(sbom(root), indent=2))
+        return 0
     notices = root / "THIRD_PARTY_NOTICES.md"
     if not notices.is_file():
         sys.exit(

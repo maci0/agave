@@ -277,6 +277,18 @@ class RealTreeTest(unittest.TestCase):
             {"torch==2.8.0+rocm6.4", "mlx-lm==0.31.1"},
         )
 
+    def test_sbom_matches_the_shipped_closure(self) -> None:
+        # The SBOM is the same closure as the notices table, in CycloneDX
+        # form, so a scanner sees exactly what the notices file lists.
+        root = notices.find_root()
+        doc = notices.sbom(root)
+        self.assertEqual(doc["bomFormat"], "CycloneDX")
+        refs = {f"{c['name']}@{c['version']}" for c in doc["components"]}
+        self.assertEqual(refs, notices.production_closure(root))
+        by_name = {c["name"]: c for c in doc["components"]}
+        self.assertEqual(by_name["class-variance-authority"]["licenses"][0]["license"]["id"], "Apache-2.0")
+        self.assertEqual(by_name["preact"]["licenses"][0]["license"]["id"], "MIT")
+
 
 if __name__ == "__main__":
     unittest.main()
