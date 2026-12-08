@@ -48,8 +48,10 @@ pub const TcpStream = struct {
 pub const cors_max_age_seconds = "86400";
 
 /// Characters unsafe for direct embedding in JSON string values or HTML contexts.
+/// DEL (0x7F) counts with the C0 controls: raw DEL in a name is valid JSON
+/// but never legitimate display text, and log sanitizers replace it too.
 pub fn isUnsafeJsonChar(c: u8) bool {
-    return c == '"' or c == '\\' or c < 0x20 or c == '<' or c == '>' or c == '&';
+    return c == '"' or c == '\\' or c < 0x20 or c == 0x7F or c == '<' or c == '>' or c == '&';
 }
 
 /// CORS allow-origin headers. Always empty: the embedded UI is same-origin

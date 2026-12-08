@@ -320,7 +320,9 @@ pub fn nextCluster(s: []const u8, i: usize) Cluster {
 
 /// Longest prefix of `s` with byte length ≤ `max_bytes` that does not split a
 /// UTF-8 sequence. Invalid trailing bytes that cannot complete a character are
-/// dropped. Used by display truncation and metadata sanitization.
+/// dropped, and an invalid interior byte ends the prefix before it: a cut
+/// after `a\xffb` must not return the invalid bytes as a valid title string.
+/// Used by display truncation and metadata sanitization.
 pub fn utf8BytePrefix(s: []const u8, max_bytes: usize) []const u8 {
     const cap = @min(s.len, max_bytes);
     var len: usize = cap;
@@ -349,6 +351,16 @@ pub fn utf8BytePrefix(s: []const u8, max_bytes: usize) []const u8 {
         }
         // Continuation byte (10xxxxxx): walk back to the lead.
         len -= 1;
+    }
+    // The backward walk above only inspects the cut point. An invalid byte
+    // before it (bad lead, overlong form) would still be inside s[0..len].
+    // Scan forward and stop before the first invalid sequence.
+    var i: usize = 0;
+    while (i < len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return s[0..i];
+        if (i + seq_len > len) return s[0..i];
+        if (!std.unicode.utf8ValidateSlice(s[i..][0..seq_len])) return s[0..i];
+        i += seq_len;
     }
     return s[0..len];
 }
@@ -1034,6 +1046,9 @@ test "utf8BytePrefix does not split multi-byte characters" {
     try std.testing.expectEqualStrings("ab", utf8BytePrefix("ab\xc1\x80", 4));
     try std.testing.expectEqualStrings("ab", utf8BytePrefix("ab\xed\xa0\x80", 5));
     try std.testing.expectEqualStrings("ab", utf8BytePrefix("ab\xf5\x80\x80\x80", 6));
+    // Interior invalid byte before an ASCII cut: prefix ends before it.
+    try std.testing.expectEqualStrings("a", utf8BytePrefix("a\xffb", 3));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8BytePrefix("a\xffb", 3)));
 }
 
 test "displayWidth ZWJ emoji sequence is one glyph" {

@@ -1175,35 +1175,43 @@ fn hexVal(c: u8) ?u8 {
 
 // ── JSON / HTML escaping ────────────────────────────────────────
 
-/// Generic character escaper: for each byte, `escape_fn` returns a replacement
-/// string or null (pass through). Used by jsonEscape and htmlEscape.
-/// IMPORTANT: When no escaping is needed, returns a cast of `input` (no allocation).
+/// Escape one byte for HTML: `escape_fn` replacement, or null (pass through).
+/// Callers must compare `result.ptr != input.ptr` before freeing the result.
+fn htmlEscapeStep(src: []const u8, i: usize, comptime escape_fn: fn (u8) ?[]const u8) struct { out: []const u8, n: usize } {
+    const c = src[i];
+    if (escape_fn(c)) |rep| return .{ .out = rep, .n = 1 };
+    // Responses declare charset=utf-8 (sendHtml), so invalid UTF-8 must not
+    // pass through raw: mirror jsonEscapeStep and emit U+FFFD per bad byte.
+    const seq_len = std.unicode.utf8ByteSequenceLength(c) catch
+        return .{ .out = utf8_replacement, .n = 1 };
+    if (i + seq_len > src.len)
+        return .{ .out = utf8_replacement, .n = 1 };
+    if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len]))
+        return .{ .out = utf8_replacement, .n = 1 };
+    return .{ .out = src[i .. i + seq_len], .n = seq_len };
+}
+
+/// HTML-escape `input`, replacing invalid UTF-8 with U+FFFD.
+/// Returns the input pointer unchanged (no allocation) when no escaping is needed.
 /// Callers must compare `result.ptr != input.ptr` before freeing the result.
 fn escapeWith(allocator: Allocator, input: []const u8, comptime escape_fn: fn (u8) ?[]const u8) ![]u8 {
-    // First pass: count output size to avoid reallocations
     var out_len: usize = 0;
-    var needs_escape = false;
-    for (input) |c| {
-        if (escape_fn(c)) |replacement| {
-            out_len += replacement.len;
-            needs_escape = true;
-        } else {
-            out_len += 1;
-        }
+    var i: usize = 0;
+    while (i < input.len) {
+        const step = htmlEscapeStep(input, i, escape_fn);
+        out_len += step.out.len;
+        i += step.n;
     }
-    if (!needs_escape) return @constCast(input);
+    if (out_len == input.len) return @constCast(input);
 
-    // Second pass: write directly into pre-sized buffer
     const buf = try allocator.alloc(u8, out_len);
     var pos: usize = 0;
-    for (input) |c| {
-        if (escape_fn(c)) |replacement| {
-            @memcpy(buf[pos..][0..replacement.len], replacement);
-            pos += replacement.len;
-        } else {
-            buf[pos] = c;
-            pos += 1;
-        }
+    i = 0;
+    while (i < input.len) {
+        const step = htmlEscapeStep(input, i, escape_fn);
+        @memcpy(buf[pos..][0..step.out.len], step.out);
+        pos += step.out.len;
+        i += step.n;
     }
     return buf;
 }
@@ -2404,6 +2412,21 @@ test "htmlEscape special chars" {
     const escaped = try htmlEscape(allocator, "<b>\"hi\"&</b>");
     defer allocator.free(escaped);
     try std.testing.expectEqualStrings("&lt;b&gt;&quot;hi&quot;&amp;&lt;/b&gt;", escaped);
+}
+
+test "htmlEscape replaces invalid UTF-8 with U+FFFD" {
+    const allocator = std.testing.allocator;
+    // Responses declare charset=utf-8, so raw invalid bytes would emit
+    // ill-formed HTML. Mirrors the jsonEscape policy above.
+    const src = "ok\xff\xc3\x28<";
+    const esc = try htmlEscape(allocator, src);
+    defer if (esc.ptr != src.ptr) allocator.free(esc);
+    try std.testing.expectEqualStrings("ok\xef\xbf\xbd\xef\xbf\xbd(&lt;", esc);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(esc));
+    // Valid non-ASCII passes through without allocation.
+    const cafe = "caf\xc3\xa9 \xf0\x9f\x8c\xb5";
+    const cafe_esc = try htmlEscape(allocator, cafe);
+    try std.testing.expect(cafe_esc.ptr == cafe.ptr);
 }
 
 test "htmlEscape no-op for plain text" {

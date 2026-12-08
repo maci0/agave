@@ -7752,17 +7752,44 @@ pub fn run(config: ServerConfig) !void {
     var model_name_buf: ?[]u8 = null;
     defer if (model_name_buf) |b| allocator.free(b);
     const safe_model_name: []const u8 = blk: {
-        for (model_name) |c| {
-            if (http.isUnsafeJsonChar(c)) {
-                const buf = try allocator.alloc(u8, model_name.len);
-                for (buf, model_name) |*d, sc| {
-                    d.* = if (http.isUnsafeJsonChar(sc)) '_' else sc;
-                }
-                model_name_buf = buf;
-                break :blk buf;
-            }
+        // Walk codepoints, not bytes: a byte-wise pass copies invalid UTF-8
+        // (bad lead, truncated tail) raw into every JSON embed below.
+        // Invalid bytes and JSON-breaking chars become '_', one per byte,
+        // so valid multibyte text (café, CJK) survives at clamped byte length.
+        var needs_sanitize = false;
+        var mi: usize = 0;
+        while (mi < model_name.len) {
+            const seq_len = utf8SequenceLen(model_name, mi) orelse {
+                needs_sanitize = true;
+                mi += 1;
+                continue;
+            };
+            if (seq_len == 1 and http.isUnsafeJsonChar(model_name[mi])) needs_sanitize = true;
+            mi += seq_len;
         }
-        break :blk model_name;
+        if (!needs_sanitize) break :blk model_name;
+        const buf = try allocator.alloc(u8, model_name.len);
+        errdefer allocator.free(buf);
+        mi = 0;
+        var di: usize = 0;
+        while (mi < model_name.len) {
+            const seq_len = utf8SequenceLen(model_name, mi) orelse {
+                buf[di] = '_';
+                di += 1;
+                mi += 1;
+                continue;
+            };
+            if (seq_len == 1 and http.isUnsafeJsonChar(model_name[mi])) {
+                buf[di] = '_';
+                di += 1;
+            } else {
+                @memcpy(buf[di..][0..seq_len], model_name[mi..][0..seq_len]);
+                di += seq_len;
+            }
+            mi += seq_len;
+        }
+        model_name_buf = buf;
+        break :blk buf[0..di];
     };
 
     // Stack-allocate the Server struct. This is safe because run() blocks
