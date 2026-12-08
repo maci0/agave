@@ -330,10 +330,12 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
 /** The product line, and the control that clears the transcript.
  *  Disabled on an empty transcript, matching the serve UI's clear key: an
  *  enabled clear that silently does nothing (or asks to confirm nothing)
- *  is the dead end the serve UI already names. `disabled` while busy but
- *  always mounted: removing it on clear shifted the header layout and made
- *  the remaining controls jump. */
-const ShellHeader = ({ ready, busy, hasMessages, onClear }: { ready: boolean; busy: boolean; hasMessages: boolean; onClear: () => void }) => (
+ *  is the dead end the serve UI already names. A failed model load leaves
+ *  a transcript the reader still needs to clear, so `ready` must not join
+ *  the disabled reasons. `disabled` while busy but always mounted:
+ *  removing it on clear shifted the header layout and made the remaining
+ *  controls jump. */
+const ShellHeader = ({ busy, hasMessages, onClear }: { busy: boolean; hasMessages: boolean; onClear: () => void }) => (
   <header className="flex items-center justify-between gap-4 border-b border-divider bg-card px-gutter py-4 max-drawer:flex-wrap max-drawer:px-4 max-drawer:py-3">
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
       {/* No `tracking-tight`: the lockup's wordmark is outlined Adwaita Mono
@@ -351,7 +353,7 @@ const ShellHeader = ({ ready, busy, hasMessages, onClear }: { ready: boolean; bu
           onClick={onClear}
           title={hasMessages ? 'Clear conversation' : 'Nothing to clear'}
           aria-label={hasMessages ? 'Clear conversation' : 'Nothing to clear. Clear conversation'}
-          disabled={!ready || busy || !hasMessages}
+          disabled={busy || !hasMessages}
         >
             Clear
           </Button>
@@ -491,7 +493,7 @@ const Shell = () => {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
       <SkipLink href="#prompt">Skip to message input</SkipLink>
-      <ShellHeader ready={loader.ready} busy={busy} hasMessages={chat.messages.length > 0} onClear={function () { chat.clearChat(loader.focusPrompt); }} />
+      <ShellHeader busy={busy} hasMessages={chat.messages.length > 0} onClear={function () { chat.clearChat(loader.focusPrompt); }} />
       <ModelBar loader={loader} />
       <main aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
         {/* Plain text, no live region. This line names a state on every

@@ -354,6 +354,7 @@ const COMPOSER_PROPS: ComposerProps = {
   settingsOpen: false,
   onToggleSettings() { VOID(); },
   focusToken: 0,
+  draftKey: 'test-chat',
 };
 
 test('the send key wears the solid variant the two surfaces share', async () => {
@@ -400,6 +401,90 @@ test('a streaming turn swaps the send key for the stop key', async () => {
      not lost text. Enter still refuses the send (see the submit guard). */
   const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
   expect(field.disabled).toBe(false);
+  root.unmount();
+  host.remove();
+});
+
+test('a file dropped outside the composer is swallowed and says where images go', async () => {
+  /* Only the composer form handled the drop, so a file let go over the
+     transcript took the browser default and navigated the tab away from
+     the conversation. The WASM shell swallows the window drop for the
+     same reason and reports the usable target instead. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const rejected: Array<string> = [];
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} vision onDropRejected={function (message) { rejected.push(message); }} />);
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+  await tick();
+
+  // SAFETY: the stub carries exactly the dataTransfer shape the window handler reads.
+  // oxlint-disable-next-line @rikalabs/no-pass-through-intermediate-vars -- the same event is stubbed, dispatched, then asserted on
+  const event = new Event('drop', { bubbles: true, cancelable: true }) as Event & { dataTransfer: { files: Array<File>; types: Array<string> } };
+  Object.defineProperty(event, 'dataTransfer', {
+    value: { files: [new File(['x'], 'photo.png', { type: 'image/png' })], types: ['Files'] },
+  });
+  globalThis.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  expect(rejected).toEqual(['Drop the image on the message box below.']);
+  root.unmount();
+  host.remove();
+});
+
+test('a slash command held with an image survives the refused submit', async () => {
+  /* The app refuses a slash command that carries an image and toasts to
+     remove it or send as a message. The composer cleared the field on
+     submit regardless, so obeying the toast left no command to send and
+     only the image preview stayed: the refusal read as a no-op. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} vision pendingImage="data:image/png;base64,x" />);
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
+  // oxlint-disable-next-line typescript-eslint/unbound-method -- `.call` below binds the node, which is the point
+  const nativeSetter = present(Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set, 'textarea value setter');
+  // SAFETY: the descriptor is the DOM value setter of a textarea.
+  nativeSetter.call(field, '/clear');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  const form = present(host.querySelector<HTMLFormElement>('form'), 'composer form');
+  form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(field.value).toBe('/clear');
+  expect(host.querySelector('img')).not.toBeNull();
+  root.unmount();
+  host.remove();
+});
+
+test('a draft stays with its own conversation when switching chats', async () => {
+  /* The composer held one text state across switches, so a half-written
+     message for chat A was sitting in the field, ready to send, in chat B. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-a" />);
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+  await tick();
+
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
+  // oxlint-disable-next-line typescript-eslint/unbound-method -- `.call` below binds the node, which is the point
+  const nativeSetter = present(Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set, 'textarea value setter');
+  // SAFETY: the descriptor is the DOM value setter of a textarea.
+  nativeSetter.call(field, 'for chat a');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-b" />);
+  expect(await waitFor(() => field.value === '')).toBe(true);
+
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-a" />);
+  expect(await waitFor(() => field.value === 'for chat a')).toBe(true);
   root.unmount();
   host.remove();
 });

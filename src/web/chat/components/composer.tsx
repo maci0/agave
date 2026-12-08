@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject, type Syntheti
 import { Button } from '../../ui/button';
 import { SettingsPanel } from './settings-panel';
 import { fmtTokensPerSecond } from '../format';
+import { readDraft, writeDraft } from '../storage';
 import { cn } from '../../ui/cn';
 import type { Sampling } from '../types';
 
@@ -30,6 +31,8 @@ export type ComposerProps = {
   onToggleSettings: () => void;
   /** Bumped by the app to pull focus back to the composer after a turn. */
   focusToken: number;
+  /** Active conversation id, so a draft stays with its own chat. */
+  draftKey: string;
 };
 
 /** The attached image, with the control that removes it. */
@@ -232,6 +235,30 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
     area.current?.focus();
   }, [props.focusToken]);
 
+  /* A file let go outside this form takes the browser default and navigates
+     the tab away from the conversation. Swallow the window drop (the WASM
+     shell does the same) and name the usable target, so the miss costs a
+     message instead of the page. */
+  const onStrayDrop = useCallback((event: globalThis.DragEvent) => {
+    event.preventDefault();
+    if (event.type === 'dragover') {return;}
+    if (event.target instanceof Element && event.target.closest('form[aria-label="Chat"]') !== null) {return;}
+    if (event.dataTransfer?.types.includes('Files') === true) {
+      props.onDropRejected(props.vision
+        ? 'Drop the image on the message box below.'
+        : 'This model cannot view images. Send the file as text instead.');
+    }
+  }, [props]);
+
+  useEffect(() => {
+    globalThis.addEventListener('dragover', onStrayDrop);
+    globalThis.addEventListener('drop', onStrayDrop);
+    return function () {
+      globalThis.removeEventListener('dragover', onStrayDrop);
+      globalThis.removeEventListener('drop', onStrayDrop);
+    };
+  }, [onStrayDrop]);
+
   /* While a turn runs the draft stays editable, so typing ahead is kept
      as the next message rather than lost when the field re-enables. */
   const onSubmit = useCallback((event: SyntheticEvent<HTMLFormElement>) => {
@@ -248,6 +275,11 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
     if (event.target instanceof HTMLFormElement && event.target.contains(document.activeElement)
       && document.activeElement?.closest('#settings-panel') !== null) {return;}
     if (!text.trim() && props.pendingImage === null) {return;}
+    /* The app refuses a slash command that carries an image and tells the
+       reader to remove it or send it as a message. Clearing here would
+       delete the command they were told to keep, and the image preview
+       would still show, so the refusal reads as a no-op. Keep both. */
+    if (props.pendingImage !== null && text.trim().startsWith('/')) {return;}
     props.onSubmit(text.trim(), props.pendingImage);
     setText('');
   }, [props, setText, text]);
@@ -255,9 +287,24 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
   return { dragOver, setDragOver, area, fileInput, onSubmit };
 };
 
+/** The field text, stashed per conversation. Switching chats swaps in that
+ *  chat's own draft; the outgoing text is kept, so nothing rides along. */
+const useDraftText = (draftKey: string) => {
+  const [text, setText] = useState(() => readDraft(draftKey));
+  const draftKeyRef = useRef(draftKey);
+  useEffect(() => {
+    if (draftKeyRef.current === draftKey) {return;}
+    writeDraft(draftKeyRef.current, text);
+    draftKeyRef.current = draftKey;
+    setText(readDraft(draftKey));
+  }, [draftKey, text]);
+  const onText = useCallback((next: string) => { setText(next); writeDraft(draftKeyRef.current, next); }, [setText]);
+  return { text, onText };
+};
+
 export const Composer = (props: ComposerProps) => {
-  const [text, setText] = useState('');
-  const form = useComposerForm(props, text, setText);
+  const { text, onText } = useDraftText(props.draftKey);
+  const form = useComposerForm(props, text, onText);
   const canSend = Boolean(text.trim() || props.pendingImage) && !props.streaming;
 
   return (
@@ -307,7 +354,7 @@ export const Composer = (props: ComposerProps) => {
       <InputRow
         {...props}
         text={text}
-        onText={setText}
+        onText={onText}
         canSend={canSend}
         area={form.area}
         fileInput={form.fileInput}

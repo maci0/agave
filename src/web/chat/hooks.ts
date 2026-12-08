@@ -367,6 +367,14 @@ type ConversationsInput = {
   setLoading: (loading: boolean) => void;
 };
 
+/** The name a confirmation shows for one conversation, falling back to the
+ *  label the sidebar row itself uses. */
+const conversationLabel = (conversations: Array<ConvRecord>, id: string): string => {
+  const target = conversations.find((conversation) => conversation.id === id);
+  const title = target?.title?.trim();
+  return title === '' || title === undefined ? 'New chat' : title;
+};
+
 /** Selecting, creating, clearing and deleting a conversation. */
 const useConversationActions = ({ log, announce, pushToast, load, setLoading, conversationsRef }: ConversationsInput & { conversationsRef: { current: Array<ConvRecord> } }) => {
   const seq = useRef(0);
@@ -404,14 +412,12 @@ const useConversationActions = ({ log, announce, pushToast, load, setLoading, co
     }
     void createConversation().then(
       /* New empties the log and moves the sidebar selection, which is the
-         whole screen changing at once. The live region says it for a screen
-         reader; sighted readers got nothing back, while every other finished
-         action here toasts. Same pattern, so New toasts too. */
+         whole screen changing at once, so it announces and toasts like
+         every other finished action here. */
       () => {
         log.clear();
         void load();
-        announce('New conversation started');
-        pushToast('New conversation started.', 'info');
+        announce('New conversation started'); pushToast('New conversation started.', 'info');
       },
       () => { pushToast('Could not create a new conversation. Check that the server is running.'); },
     );
@@ -423,7 +429,7 @@ const useConversationActions = ({ log, announce, pushToast, load, setLoading, co
     if (log.bubbles.length === 0) { return; }
     if (globalThis.confirm('Clear this conversation?') === false) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     void clearServerConversation().then(
-      () => { log.clear(); void load(); announce('Conversation cleared'); },
+      () => { log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
       () => {
         log.clear();
         // Failure styling: every other failed action in the UI toasts in red.
@@ -432,12 +438,14 @@ const useConversationActions = ({ log, announce, pushToast, load, setLoading, co
     );
   }, [announce, load, log, pushToast]);
 
-  const remove = useCallback((id: string) => {
-    if (!globalThis.confirm('Delete this conversation?')) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
+  const remove = useCallback((id: string): boolean => {
+    const label = conversationLabel(conversationsRef.current, id);
+    if (!globalThis.confirm(`Delete "${label}"?`)) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     void deleteConversation(id).then(
-      (data) => { void load(); if (data.cleared === true) { log.clear(); } },
+      (data) => { void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
       () => { pushToast('Could not delete that conversation. Check that the server is running.'); },
     );
+    return true;
   }, [load, log, pushToast]);
 
   return { open, startNew, clearAll, remove };

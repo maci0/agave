@@ -251,7 +251,10 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    URL.revokeObjectURL(url);
+    /* Revoking in the same tick can cancel the download some browsers
+       only start after the click returns. Defer one tick: the URL stays
+       valid long enough to be fetched, then it is freed. */
+    globalThis.setTimeout(() => { URL.revokeObjectURL(url); }, 0);
     pushToast('Conversation exported.', 'info');
   }, [log.bubbles, pushToast]);
 
@@ -259,7 +262,7 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
 };
 
 /** The composer form, with the sampling and turn state folded in. */
-const Composer = ({ settings, turn, model, image, submit, focusToken, reject }: {
+const Composer = ({ settings, turn, model, image, submit, focusToken, reject, draftKey }: {
   settings: ReturnType<typeof useSettings>;
   turn: ReturnType<typeof useChatTurn>;
   model: ReturnType<typeof useModelInfo>;
@@ -267,6 +270,7 @@ const Composer = ({ settings, turn, model, image, submit, focusToken, reject }: 
   submit: (text: string, image: string | null) => void;
   focusToken: number;
   reject: PushToast;
+  draftKey: string;
 }) => (
   <ComposerForm
     sampling={settings.sampling}
@@ -284,6 +288,7 @@ const Composer = ({ settings, turn, model, image, submit, focusToken, reject }: 
     settingsOpen={settings.open}
     onToggleSettings={settings.togglePanel}
     focusToken={focusToken}
+    draftKey={draftKey}
   />
 );
 
@@ -356,7 +361,7 @@ const ChatApp = () => {
     loadError: convs.loadError,
     streaming: turn.streaming,
     onSelect (id) { convs.open(id); closeDrawer(); focusComposer(); },
-    onDelete (id) { convs.remove(id); closeDrawer(); focusComposer(); },
+    onDelete (id) { const ran = convs.remove(id); if (ran) { closeDrawer(); focusComposer(); } return ran; },
     onNew () { convs.startNew(); closeDrawer(); focusComposer(); },
     onRetryLoad () { void convs.load(); },
   };
@@ -366,7 +371,7 @@ const ChatApp = () => {
       header={<ChatHeader model={model} convs={convs} turn={turn} chrome={chrome} focusComposer={focusComposer} exportConversation={commands.exportConversation} exportEmpty={log.bubbles.length === 0} clearEmpty={log.bubbles.length === 0} />}
       sidebar={<ConversationPanel isDrawer={chrome.isDrawer} drawerOpen={chrome.drawerOpen} onDrawerChange={chrome.setDrawerOpen} sidebarProps={sidebarProps} />}
       log={<ChatLogPanel log={log} toasts={toasts} settings={settings} model={model} turn={turn} convs={convs} commands={commands} dismissToast={dismissToast} />}
-      composer={<Composer settings={settings} turn={turn} model={model} image={image} submit={commands.submitMessage} focusToken={focusToken} reject={pushToast} />}
+      composer={<Composer settings={settings} turn={turn} model={model} image={image} submit={commands.submitMessage} focusToken={focusToken} reject={pushToast} draftKey={convs.conversations?.find((conversation) => conversation.active === true)?.id ?? 'new'} />}
       announcement={announcement}
       about={<AboutDialog
         open={chrome.aboutOpen}

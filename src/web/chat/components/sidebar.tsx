@@ -10,7 +10,8 @@ export type SidebarProps = {
   /** A turn is in flight: the mutating actions wait for it. */
   streaming: boolean;
   onSelect: (id: string) => void;
-  onDelete: (id: string) => void;
+  /** True only when the deletion ran; a cancelled confirmation is false. */
+  onDelete: (id: string) => boolean;
   onNew: () => void;
   onRetryLoad: () => void;
   /** Hide the drawer-only close control. */
@@ -39,7 +40,7 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
   conversation: ConvRecord;
   streaming: boolean;
   onSelect: (id: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => boolean;
 }) => {
   const label = conversation.title ?? 'New chat';
   /* The active row is the one the user is in. Selecting it again is a no-op,

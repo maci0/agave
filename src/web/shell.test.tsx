@@ -221,6 +221,8 @@ test('a loaded model survives the re-render a prompt triggers', async () => {
   expect(engines[0]?.prompted).toEqual(['hi']);
   /* One download for the one load: a rebuilt engine would fetch the model again. */
   expect(engines[0]?.downloads).toBe(1);
+  /* Clear stays enabled once the transcript holds anything. */
+  expect(present(document.querySelector<HTMLButtonElement>('button[aria-label="Clear conversation"]'), 'clear key').disabled).toBe(false);
 }, 30_000);
 
 test('a file dropped outside the drop zone is swallowed and says where GGUF files go', async () => {

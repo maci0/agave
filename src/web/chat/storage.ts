@@ -109,6 +109,18 @@ export const clearStoredSystemPrompt = (): void => {
   localStorage.removeItem(SYSTEM_PROMPT_KEY);
 };
 
+/** Tab-scoped drafts, one key per conversation. A draft typed in one chat
+ *  must not ride into the next: sending it there posts to the wrong thread
+ *  with no sign anything was carried over. */
+const draftStorageKey = (key: string): string => `agave_draft:${key}`;
+
+export const readDraft = (key: string): string => sessionStorage.getItem(draftStorageKey(key)) ?? '';
+
+export const writeDraft = (key: string, text: string): void => {
+  if (text === '') { sessionStorage.removeItem(draftStorageKey(key)); return; }
+  sessionStorage.setItem(draftStorageKey(key), text);
+};
+
 export const readShowStats = (): boolean => localStorage.getItem(SHOW_STATS_KEY) === '1';
 
 export const writeShowStats = (on: boolean): void => {
