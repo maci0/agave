@@ -53,6 +53,25 @@ for gen in "${ptx_built[@]}"; do
         drift=$((drift + 1))
     fi
 done
+# Reverse direction: a committed .ptx the build no longer emits is orphaned
+# (its .zig source or kernel_files entry was deleted, or it was committed by
+# hand). Iterating only built files left drift at 0 for orphans, so a stale
+# artifact shipped embedded-or-not while the gate reported clean. The one
+# known orphan is named in AGENTS.md (fused_ffn_q8_0_sm120.ptx, no source);
+# allowlist it explicitly so removing it later is a deliberate deletion.
+shopt -s nullglob
+committed_ptx=("$CUDA_DIR"/*.ptx)
+shopt -u nullglob
+for committed in "${committed_ptx[@]}"; do
+    name="$(basename "$committed")"
+    if [[ "$name" == "fused_ffn_q8_0_sm120.ptx" ]]; then
+        continue
+    fi
+    if [[ ! -f "$SCRATCH/ptx-out/ptx/$name" ]]; then
+        echo "ORPHAN: src/backend/kernels/cuda/$name is committed but no longer built (deleted source/kernel_files entry, or hand-committed); delete it or add it to build.zig kernel_files and AGENTS.md"
+        drift=$((drift + 1))
+    fi
+done
 [[ $drift -eq 0 ]] && echo "OK: all committed PTX match a fresh build"
 
 if $PTX_ONLY; then
@@ -63,13 +82,26 @@ fi
 
 echo
 echo "== Vulkan SPIR-V (glslangValidator -V --target-env vulkan1.1)"
+# Pinned glslangValidator version: SPIR-V word 2 (generator) embeds the
+# compiler, so an unpinned tool makes every byte-compare false drift (or,
+# if diffs are ignored, a silent pass). The committed .spv files carry
+# generator word 0x0008000b (Khronos glslang, generator 8, tool version
+# 11). Bump the pin and regenerate together (docs/KERNELS.md). Checked
+# against the --version banner because it names the release the words
+# came from (major matching the generator word; exact patch still shows
+# as byte drift); set GLSLANG_VERSION=skip only to diagnose a known
+# mismatch locally. CI must not set it.
+GLSLANG_PIN="${GLSLANG_VERSION:-11}"
 if ! command -v glslangValidator >/dev/null 2>&1; then
     # Fail closed, like the PTX leg above fails when zig is missing. A SKIP
     # here left drift at 0, so a full (non --ptx-only) run exited 0 having
     # checked no committed .spv at all: stale SPIR-V shipped silently on any
     # machine without the SDK. CI runs --ptx-only, which never reaches this
     # leg; a local full run must install the tool or fail loudly.
-    echo "error: glslangValidator not found in PATH (apt/vulkan-sdk, brew install glslang)" >&2
+    echo "error: glslangValidator not found in PATH (pinned ${GLSLANG_PIN}; see docs/KERNELS.md for the install form)" >&2
+    exit 1
+elif [[ "$GLSLANG_PIN" != "skip" ]] && ! glslangValidator --version 2>&1 | grep -Eq "^Glslang Version: ${GLSLANG_PIN}(\.| |$)"; then
+    echo "error: glslangValidator $(glslangValidator --version 2>&1 | head -n1) != pinned major ${GLSLANG_PIN}; SPIR-V byte-compare is only exact for the release that produced the committed set (set GLSLANG_VERSION=skip to diagnose locally)" >&2
     exit 1
 elif compgen -G "$VK_DIR/*.comp" >/dev/null; then
     for comp in "$VK_DIR"/*.comp; do

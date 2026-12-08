@@ -56,7 +56,9 @@ FIXTURE_FILES = (
     "scripts/lint-python.sh",
     "scripts/product-version.sh",
     "scripts/check-reproducible.sh",
+    "scripts/check-shader-artifacts.sh",
     "scripts/check-docker-image.sh",
+    "docs/KERNELS.md",
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",
     ".github/workflows/golden_tests.yml",
@@ -380,6 +382,33 @@ class CheckPinsActionPinTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("golden_tests.yml setup-uv version", result.stderr)
+
+
+class CheckPinsGlslangPinTest(unittest.TestCase):
+    """The glslangValidator pin and docs/KERNELS.md restatement agree."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_pin_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Glslang pin OK", result.stdout)
+
+    def test_drifted_docs_pin_fails(self) -> None:
+        """Bumping GLSLANG_PIN without the docs restatement left the
+        documented install form naming a different release than the
+        checker enforces."""
+        kernels = self.root / "docs/KERNELS.md"
+        text = kernels.read_text(encoding="utf-8")
+        kernels.write_text(text.replace("default 11,", "default 12,"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("glslangValidator pin", result.stderr)
 
 
 class CheckPinsReproFlagsTest(unittest.TestCase):

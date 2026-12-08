@@ -637,6 +637,25 @@ if ((uv_pins_found == 0)); then
 fi
 echo "Uv pin OK: $uv_pin (setup-uv in every workflow job)"
 
+# glslangValidator pin for the committed SPIR-V set. SPIR-V word 2 embeds
+# the generator, so the byte-compare in check-shader-artifacts.sh is only
+# exact for the release that produced the committed .spv files (generator
+# word 0x0008000b, tool version 11). The pin lives in that script as
+# GLSLANG_PIN; docs/KERNELS.md restates it. Reconcile both here so a pin
+# bump cannot leave the checker refusing the tool that regenerated the
+# artifacts (or the docs naming a different release).
+# shellcheck disable=SC2016  # the sed pattern below is literal, not a shell expansion
+glslang_pin="$(sed -n 's/^GLSLANG_PIN="\${GLSLANG_VERSION:-\([^}]*\)}".*/\1/p' scripts/check-shader-artifacts.sh | head -n1)"
+if [[ -z "$glslang_pin" ]]; then
+    echo "check-pins: could not parse GLSLANG_PIN default from scripts/check-shader-artifacts.sh" >&2
+    exit 1
+fi
+if ! grep -q "glslangValidator (GLSLANG_PIN in the script, default ${glslang_pin}" docs/KERNELS.md; then
+    echo "check-pins: docs/KERNELS.md glslangValidator pin != scripts/check-shader-artifacts.sh GLSLANG_PIN (${glslang_pin}); bump both in the same change" >&2
+    exit 1
+fi
+echo "Glslang pin OK: $glslang_pin (scripts/check-shader-artifacts.sh, docs/KERNELS.md)"
+
 # Every external action is pinned to a full commit SHA, not a tag or branch.
 # A tag is mutable upstream, so a `uses: actions/checkout@v7` step runs
 # whatever the tag points at on the day, and a retag or a compromised release

@@ -12,13 +12,16 @@
 #   source directory   a copy under a shorter, differently named path
 #   install prefix     --prefix, into a different scratch dir
 #   local cache dir    --cache-dir, so nothing is shared through zig-out
+#   global cache dir   ZIG_GLOBAL_CACHE_DIR, so build B cannot relink
+#                      build A's objects out of ~/.cache/zig
 #   SOURCE_DATE_EPOCH  a different value
 #   TZ / LC_ALL        a different timezone and locale
 #
-# Both builds share the global Zig cache (~/.cache/zig), which is
-# content-addressed: the second build re-links from cached objects instead of
-# recompiling the engine twice. So this gate measures path, time, locale and
-# install layout, not codegen determinism from a cold cache.
+# Each build gets its own --cache-dir and ZIG_GLOBAL_CACHE_DIR under $SCRATCH,
+# so neither reuses the other's (or the developer's ~/.cache/zig) objects.
+# Sharing the global cache made build B a relink of build A's objects, so
+# codegen nondeterminism from a cold cache (uninitialized memory, hash-seed
+# iteration) passed silently while path/time/locale leaks still failed.
 #
 # The flags are the CPU-only, one-model set CI's docker-build job ships
 # (Gemma4 on, every other model off, qwen4exp off included), so the gate
@@ -97,12 +100,12 @@ done < <(ls -A "$ROOT")
 tar -C "$ROOT" -cf - -- "${copy_roots[@]}" | tar -C "$SRC_B" -xf -
 
 echo "== Build A: $ROOT"
-SOURCE_DATE_EPOCH=1600000000 TZ=UTC LC_ALL=C \
+SOURCE_DATE_EPOCH=1600000000 TZ=UTC LC_ALL=C ZIG_GLOBAL_CACHE_DIR="$SCRATCH/global-a" \
     zig build --build-file "$ROOT/build.zig" --cache-dir "$SCRATCH/cache-a" \
     --prefix "$SCRATCH/out-a" "${BUILD_FLAGS[@]}"
 
 echo "== Build B: $SRC_B (different path, SOURCE_DATE_EPOCH=1700000000, TZ=Asia/Tokyo, LC_ALL=en_US.UTF-8)"
-SOURCE_DATE_EPOCH=1700000000 TZ=Asia/Tokyo LC_ALL=en_US.UTF-8 \
+SOURCE_DATE_EPOCH=1700000000 TZ=Asia/Tokyo LC_ALL=en_US.UTF-8 ZIG_GLOBAL_CACHE_DIR="$SCRATCH/global-b" \
     zig build --build-file "$SRC_B/build.zig" --cache-dir "$SCRATCH/cache-b" \
     --prefix "$SCRATCH/out-b" "${BUILD_FLAGS[@]}"
 
