@@ -212,19 +212,39 @@ if [[ -n "$flag_diff" ]]; then
     echo "check-pins: update both files in the same change" >&2
     exit 1
 fi
-# check-reproducible.sh spells the same backends as -Denable-<slug>=false,
-# one quoted array element per line with kebab-case slugs, so fold both sides
-# to one spelling and compare the four dlopen backends. Those decide whether
-# the build is musl or glibc: a GPU backend left on here builds and measures a
-# glibc binary, while CI's docker-build job disables all four and ships the
-# static musl one. Its model list is deliberately different (it keeps
-# qwen4exp), so only the backends are compared.
+# check-reproducible.sh spells the same flags as -Denable-<slug>=false, one
+# quoted array element per line with kebab-case slugs, so fold both sides to
+# one spelling and compare every flag it spells out: the four dlopen backends
+# (a backend left on here builds a glibc binary while CI's docker-build job
+# ships the static musl one) and every model it disables (a model omitted
+# here, as qwen4exp once was, compiles into the reproducibility gate while
+# the shipped image disables it, so the gate measures a binary nothing
+# ships). A model flag the gate deliberately keeps on must stay out of
+# BUILD_FLAGS and say so where that list is defined, not pass by omission.
 backend_re='^ENABLE_(CUDA|VULKAN|ROCM|WEBGPU)='
 compose_backends="$(printf '%s\n' "$compose_build_flags" | grep -E "$backend_re" | LC_ALL=C sort)"
 ci_backends="$(printf '%s\n' "$ci_build_flags" | grep -E "$backend_re" | LC_ALL=C sort)"
 repro_backends="$(
-    sed -n 's/^[[:space:]]*-Denable-\([a-z]*\)=false.*$/\1=false/p' scripts/check-reproducible.sh |
+    sed -n 's/^[[:space:]]*-Denable-\([a-z][a-z0-9-]*\)=false.*$/\1=false/p' scripts/check-reproducible.sh |
         awk 'BEGIN { FS = "=" } $1 ~ /^(cuda|vulkan|rocm|webgpu)$/ { print "ENABLE_" toupper($1) "=" $2 }' |
+        LC_ALL=C sort
+)"
+# Every `-Denable-<slug>=false` the gate spells, folded to the build-arg
+# spelling (upper case, dashes to underscores: qwen4-exp is ENABLE_QWEN4_EXP,
+# qwen4exp is ENABLE_QWEN4EXP). Each must be a `false` in ci.yml's arg list:
+# the gate disabling a model the image keeps, or keeping one the image
+# disables by leaving it unspelled while ci.yml spells it `false`, would
+# measure a different binary than the one that ships. The sed pattern above
+# now carries digits, so qwen4exp is not silently dropped from the parse.
+# `=true` spellings fold too (the gate keeps gemma4 on, as the shipped image
+# does): a `=false`-only parse would drop ENABLE_GEMMA4=true and let the two
+# model sets drift by omission. ENABLE_METAL and ENABLE_BENCH are exempt from
+# the include check below: ci.yml omits METAL (macOS-only, Dockerfile default
+# off) and BENCH (never built into the image), while the gate spells both
+# `=false` explicitly, which is the same build.
+repro_flags="$(
+    sed -n 's/^[[:space:]]*-Denable-\([a-z][a-z0-9-]*\)=\(true\|false\).*/\1=\2/p' scripts/check-reproducible.sh |
+        awk 'BEGIN { FS = "=" } { slug = toupper($1); gsub(/-/, "_", slug); print "ENABLE_" slug "=" $2 }' |
         LC_ALL=C sort
 )"
 if [[ -z "$compose_backends" || -z "$ci_backends" || -z "$repro_backends" ]]; then
@@ -242,6 +262,27 @@ backend_mismatch() {
 }
 backend_mismatch "docker-compose.yml" "$compose_backends"
 backend_mismatch "check-reproducible.sh" "$repro_backends"
+# The gate must not disable anything ci.yml keeps enabled (and vice versa:
+# the model list ci.yml disables that the gate spells out must match, or the
+# two builds measure different model sets). Every repro flag must appear in
+# ci.yml with the same value, and every model flag ci.yml disables must be
+# spelled by the gate too, unless the gate's header documents keeping it on.
+repro_extra="$(comm -23 <(printf '%s\n' "$repro_flags") <(printf '%s\n' "$ci_build_flags") | grep -vE '^ENABLE_(METAL|BENCH)=' || true)"
+model_re='^ENABLE_(QWEN35|QWEN4EXP|QWEN4_EXP|GEMMA4|DIFFUSION_GEMMA|DEEPSEEK4|LLAMA4|DFLASH2)='
+ci_models="$(printf '%s\n' "$ci_build_flags" | grep -E "$model_re" | LC_ALL=C sort)"
+repro_models="$(printf '%s\n' "$repro_flags" | grep -E "$model_re" | LC_ALL=C sort)"
+model_gap="$(comm -3 <(printf '%s\n' "$ci_models") <(printf '%s\n' "$repro_models"))"
+if [[ -n "$repro_extra" || -n "$model_gap" ]]; then
+    echo "check-pins: -Denable-* mismatch between scripts/check-reproducible.sh and ci.yml docker-build" >&2
+    if [[ -n "$repro_extra" ]]; then
+        printf '%s\n' "$repro_extra" | sed 's/^/  only in check-reproducible.sh: /' >&2
+    fi
+    if [[ -n "$model_gap" ]]; then
+        printf '%s\n' "$model_gap" | sed 's/^\t/  only in ci.yml: /;s/^\([^ ]\)/  only in check-reproducible.sh: \1/' >&2
+    fi
+    echo "check-pins: the reproducibility gate must build the same model/backend set ci.yml ships; update scripts/check-reproducible.sh BUILD_FLAGS (and its header if a model is deliberately kept on) in the same change" >&2
+    exit 1
+fi
 echo "Image build flags OK: $(printf '%s\n' "$ci_build_flags" | wc -l | tr -d ' ') -Denable-* flag(s) agree (docker-compose.yml, ci.yml, check-reproducible.sh)"
 
 # Comparing the three build-arg lists to each other only proves they agree; it

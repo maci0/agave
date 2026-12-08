@@ -45,20 +45,24 @@ jobs:
             runner: ubuntu-24.04
             cache-suffix: vulkan
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # Reject a dispatch that names no self-hosted runner before it occupies
-      # one: `runs-on` takes the input verbatim, so a typo such as
-      # `runner=ubuntn-24.04` or a hosted label with no weights queued for
-      # 45 minutes and failed only at the models check, indistinguishable
+      # one for the full run: `runs-on` takes the input verbatim, so a typo
+      # such as `runner=ubuntn-24.04` or a hosted label with no weights queued
+      # for 45 minutes and failed only at the models check, indistinguishable
       # from a runner that genuinely has no checkout. Empty is valid (the
       # hosted matrix legs). Script in scripts/ so lint-shell analyses it.
+      # Checkout must come first: on a clean (self-hosted) runner there is no
+      # scripts/validate-golden-runner.sh before it, so the check itself
+      # failed with "No such file or directory" (exit 127) on every dispatch
+      # and never validated anything.
       - name: Validate runner input
         env:
           RUNNER_INPUT: ${{ inputs.runner }}
         run: bash scripts/validate-golden-runner.sh
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
 
       - uses: ./.github/actions/setup-zig
         id: zig

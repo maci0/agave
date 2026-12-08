@@ -382,5 +382,31 @@ class CheckPinsActionPinTest(unittest.TestCase):
         self.assertIn("golden_tests.yml setup-uv version", result.stderr)
 
 
+class CheckPinsReproFlagsTest(unittest.TestCase):
+    """The reproducibility gate must build the same model set CI ships."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_missing_qwen4exp_flag_fails(self) -> None:
+        """Dropping -Denable-qwen4exp=false from BUILD_FLAGS left the gate
+        compiling a model the shipped image disables, and the old
+        backends-only comparison never saw it (its sed also dropped the
+        digit-bearing slug)."""
+        repro = self.root / "scripts/check-reproducible.sh"
+        text = repro.read_text(encoding="utf-8")
+        repro.write_text(
+            "".join(line for line in text.splitlines(keepends=True) if "enable-qwen4exp" not in line),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ENABLE_QWEN4EXP=false", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

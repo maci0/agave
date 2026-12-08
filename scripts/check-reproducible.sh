@@ -20,8 +20,11 @@
 # recompiling the engine twice. So this gate measures path, time, locale and
 # install layout, not codegen determinism from a cold cache.
 #
-# The flags are the CPU-only, one-model set CI's docker-build job uses, so the
-# gate fits a normal CI budget. Artifacts that are conditionally @embedFile'd
+# The flags are the CPU-only, one-model set CI's docker-build job ships
+# (Gemma4 on, every other model off, qwen4exp off included), so the gate
+# measures the binary that ships and fits a normal CI budget.
+# scripts/check-pins.sh fails if this list and ci.yml's build-args diverge.
+# Artifacts that are conditionally @embedFile'd
 # away by those flags are covered by their own rebuild-and-compare gates
 # (scripts/check-shader-artifacts.sh, scripts/check-web-artifacts.sh).
 #
@@ -53,8 +56,9 @@ BUILD_FLAGS=(
     -Denable-debug=false
     -Denable-bench=false
     -Denable-qwen35=false
+    -Denable-qwen4exp=false
     -Denable-qwen4-exp=false
-    -Denable-gemma4=false
+    -Denable-gemma4=true
     -Denable-diffusion-gemma=false
     -Denable-deepseek4=false
     -Denable-llama4=false
