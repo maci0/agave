@@ -308,7 +308,7 @@ acc += scale * q_dot + bias * x_sum      # apply scale/bias once
 
 **Recommended for:**
 
-- Apple Silicon users with MLX-quantized models (Gemma3 QAT, GLM-4)
+- Apple Silicon users with MLX-quantized models (for example, Gemma 4 MLX 4-bit)
 - Quality-sensitive workloads (affine has less quantization error than Q4_0)
 
 **Not recommended for:**

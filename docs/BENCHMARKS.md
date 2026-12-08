@@ -20,7 +20,7 @@ Single-token autoregressive generation (batch=1). This is the primary metric for
 | Qwen3.5 9B | MLX-4bit | 5.5 GB | n/a | 24.9† | n/a | n/a |
 | Gemma 4 E2B | Q4_K_M | n/a | n/a | 21.8† | n/a | n/a |
 | Gemma 4 26B-A4B | Q4_K_M | n/a | n/a | 4.2† | n/a | n/a |
-| Gemma 3 12B | Q8_0 | 11.6 GB | 18.7 | 22.3 | 6.3 | **1.19x** |
+| Gemma 3 12B (historic, arch removed) | Q8_0 | 11.6 GB | 18.7 | 22.3 | 6.3 | **1.19x** |
 
 †Updated 2026-05-26 with sparse GEMV + Accelerate.framework
 

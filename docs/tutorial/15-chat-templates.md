@@ -47,7 +47,7 @@ flowchart LR
     Model["Model forward()"]:::success
     EOGNames["EOG token names\n&lt;|im_end|&gt;, &lt;eos&gt;"]:::setup
     TokLookup["Tokenizer special\ntoken map"]:::sync
-    EOGIDs["EOG token IDs\n[151643, 151645]"]:::migration
+    EOGIDs["EOG token IDs\n(resolved per model vocab)"]:::migration
     GenLoop["Generation loop\n(stop check)"]:::success
 
     Messages --> Template
@@ -74,9 +74,9 @@ flowchart LR
 formatPrompt(user_msg):
     return "<|im_start|>user\n" + user_msg + "<|im_end|>\n<|im_start|>assistant\n"
 
-# hardcoded end-of-generation check
+# hardcoded end-of-generation check (bad pattern: IDs are per-model)
 isEOG(token_id):
-    return token_id == 151643 or token_id == 151645   # <|im_end|>, <|endoftext|>
+    return token_id == 248046 or token_id == 248044   # <|im_end|>, <|endoftext|> in Qwen3.5
 ```
 
 **Problems:**
@@ -366,7 +366,7 @@ flowchart LR
 
     TmplNames["Template EOG names\n&lt;|im_end|&gt;, &lt;|endoftext|&gt;"]:::setup
     Lookup["Tokenizer special\ntoken map\n(from GGUF / tokenizer.json)"]:::sync
-    EOGSet["Resolved EOG IDs\n[151643, 151645]"]:::migration
+    EOGSet["Resolved EOG IDs\n(per model vocab)"]:::migration
     Skip["skip\n(token absent in this vocab)"]:::optional
     GenLoop["Token generation loop"]:::sync
     Emit["emit token, continue"]:::sync

@@ -175,7 +175,7 @@ flowchart LR
     classDef danger    fill:#e8c3c3,stroke:#c05c5c,color:#4a1c1c
     classDef optional  fill:#d2bcb6,stroke:#a97f75,color:#3d2520
 
-    Model["Model code\nllama4.zig / gemma3.zig"]:::setup
+    Model["Model code\nllama4.zig / gemma4.zig"]:::setup
     Dispatcher["Backend dispatcher\nbackend.zig"]:::migration
     CPU["CpuBackend\ngemvQ4_0 / gemvBF16"]:::sync
     Metal["MetalBackend\nMSL compute shader"]:::sync

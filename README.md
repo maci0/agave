@@ -41,14 +41,15 @@ on. Use llama.cpp if you want maximum model coverage today.
 ## It Works
 
 ```console
-$ ./zig-out/bin/agave qwen2.5-1.5b-instruct-q4k.gguf --backend cpu -n 60 --seed 42 \
+$ ./zig-out/bin/agave Qwen3.5-0.8B-Q4_K_M.gguf --backend cpu -n 60 --seed 42 \
     "Explain what a KV cache is, in two sentences."
-agave qwen2.5-1.5b-instruct · Qwen 3.5/3.8 · Q4_K · 1.0GB · CPU
+agave Qwen3.5-0.8B · Qwen 3.5/3.8 · Q4_K · 0.5GB · CPU
 system: Linux 7.2.0-1-cachyos (x86_64) · CPU · AMD Ryzen 9 9950X 16-Core Processor · 32 threads
-loading 1.0 GB... done (39ms)
+loading 0.5 GB... done (39ms)
 recipe: CPU generic
 context: 2048 (model supports 32768, use --ctx-size to increase)
-loaded: GGUF v3 · 339 tensors · bpe tokenizer · 151K vocab · eos=151645 bos=151643 · qwen35 template
+loaded: GGUF v3 · 339 tensors ·
+  bpe tokenizer · 248K vocab · eos=248046 (+3 eog) bos=0 · qwen35 template
 
 A KV cache is a type of data storage system that stores key-value pairs, allowing for quick retrieval of data.
 
@@ -61,7 +62,7 @@ A KV cache is a type of data storage system that stores key-value pairs, allowin
 - **6 Backends**: CPU (SIMD-optimized, Accelerate.framework on macOS), Metal GPU (Apple Silicon), Vulkan, CUDA, ROCm, WebGPU, individually toggleable at build time
 - **Compile-Time Model Selection**: Disable unused model architectures to reduce binary size
 - **2 Formats**: GGUF, SafeTensors (multi-shard, MLX quantized, NVFP4)
-- **20+ Quantization Types**: F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0, TQ1_0, IQ4_XS, IQ4_NL, FP8 E4M3, FP8 E5M2, NVFP4, MXFP4, MLX 4/6/8-bit, GPTQ
+- **20+ Quantization Types**: F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0, TQ1_0, TQ2_0, IQ1/IQ2/IQ3 families, IQ4_XS, IQ4_NL, FP8 E4M3, FP8 E5M2, NVFP4, MXFP4, MLX 4/6/8-bit, GPTQ, AWQ, HQQ
 - **19 KV Cache Quantization Types**: F32, F16, Q8_0, INT8, FP8, NVFP4, NVFP4-MLA, TurboQuant 2/3/4-bit, PlanarQuant 2/3/4-bit, IsoQuant 2/3/4-bit, RotorQuant 2/3/4-bit, with asymmetric K/V support and paged SDPA
 - **Tiered KV Cache**: VRAM + RAM + SSD offloading with async prefetch, on unified-memory backends only (`--kv-tiers vram+ram+ssd`). Attention over mixed tiers runs one partial per tier and combines them with FlashAttention-2 online softmax correction, which is exact. A partition whose tiers interleave instead of splitting into a demoted prefix and a resident suffix falls back to a full-sequence CPU pass, also exact
 - **Chat Templates**: Data-driven per-architecture prompt formatting (ChatML, Gemma 4, Qwen 3.5, DeepSeek V4, Llama 4)
@@ -107,7 +108,7 @@ zig build
 ./zig-out/bin/agave model.gguf --backend cpu
 
 # SafeTensors directory (MLX models)
-./zig-out/bin/agave models/mlx-community/gemma-3-4b-it-qat-4bit
+./zig-out/bin/agave models/mlx-community/gemma-4-e4b-it-4bit
 
 # TurboQuant KV cache (2/3/4-bit quantization for longer contexts)
 ./zig-out/bin/agave model.gguf --kv-type turbo4
@@ -267,7 +268,7 @@ await agave.init(); // or agave.init(wasmBytes) / agave.init(url, abortSignal)
 await agave.loadModel('https://example.com/model.gguf');
 try {
   const report = await agave.generate('What is 2+2?', { maxTokens: 100 });
-// "[qwen2.5-1.5b] Tokenized 12 tokens from prompt. ..." (see the note below)
+// "[qwen3.5-0.8b] Tokenized 12 tokens from prompt. ..." (see the note below)
 } catch (e) {
   if (e instanceof AgaveError && e.code === 'no_model') {
     // load a model, then retry

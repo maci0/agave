@@ -27,12 +27,13 @@ zig build                                          # Build (ReleaseFast + Debug)
 
 ```
 agave/
-├── build.zig              # Build config (ReleaseFast default + Debug)
+├── build.zig              # Build config (ReleaseFast `agave` only; `zig build debug`/`bench` opt-in)
 ├── build.zig.zon          # Package metadata (zero external dependencies)
 ├── tsconfig.json          # Single TS program covering both web surfaces (src/web chat UI, web/ WASM shell)
 ├── src/
 │   ├── main.zig           # CLI: arg parsing, format detection, model init, REPL, recipe application
 │   ├── cli.zig            # Self-contained CLI argument parser (zero deps)
+│   ├── clispec.zig        # CLI Spec 0.4 document (`agave schema`/`version`, no model loaded)
 │   ├── arch.zig           # Architecture enum, detection, chat template mapping
 │   ├── pull.zig           # Model download from HuggingFace Hub (agave pull <org/repo>)
 │   ├── update.zig         # Release check + SHA-256-verified binary replacement (agave update)
@@ -47,6 +48,7 @@ agave/
 │   │   ├── rate_limiter.zig # Token bucket rate limiter
 │   │   ├── json.zig        # JSON field extraction, encoding, and form-parsing
 │   │   ├── idempotency.zig # Bounded replay ledger for mutating chat routes (X-Request-Id)
+│   │   └── systemone.zig  # `POST /v1/systemone`: single-logit decision reads (noul/choice/score)
 │   ├── display.zig        # Rich CLI output (banner, stats, progress)
 │   ├── chat_template.zig  # Data-driven chat prompt templates (ChatML, Gemma 4, Qwen35, DeepSeek V4, Llama 4)
 │   ├── recipe.zig         # Optional preset configs per model/hardware/quant combo
@@ -101,6 +103,7 @@ agave/
 │   │   ├── awq.zig        # AWQ INT4 GEMV kernel (column-major, GEMM-order nibble interleave)
 │   │   ├── hqq.zig        # HQQ 4-bit GEMV kernel (uint8 2-nibble, float meta.scale/meta.zero)
 │   │   ├── kv_evict.zig   # KV eviction: norm-based scoring, cache compaction
+│   │   ├── paged_prefill.zig # Batched causal prefill attention over a paged KV cache (f32 KV, CPU)
 │   │   └── split_attention.zig # Split-attention: CPU-GPU KV cache offloading
 │   ├── backend/
 │   │   ├── backend.zig    # Backend interface (gemv, rmsNorm, softmax, ...)
@@ -141,6 +144,8 @@ agave/
 │   │   ├── block_allocator.zig # Block allocation for paged KV cache
 │   │   ├── tiered.zig     # Tiered KV cache (VRAM + RAM + SSD)
 │   │   ├── prefetch.zig   # Async block prefetching for tiered cache
+│   │   ├── prefix_header.zig # Self-describing header on an exported KV prefix (geometry + RoPE, mismatch refused)
+│   │   └── window.zig     # Slot placement for a sliding-window KV cache (contiguous compaction, no ring wrap)
 │   ├── web/
 │   │   ├── app.tsx        # Chat UI entry (Preact; SSE streaming, conversation management)
 │   │   ├── app.test.tsx   # Chat UI tests (bun test)

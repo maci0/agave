@@ -19,7 +19,7 @@ The **recipe system** provides **proven defaults** for specific scenarios while 
 default_temperature = 0.6
 default_ctx = 4096
 
-# in gemma3.zig
+# in gemma4.zig
 default_temperature = 0.7
 default_ctx = 8192
 
