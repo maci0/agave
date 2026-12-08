@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
+const durable = @import("durable_file.zig");
 const display_mod = @import("display.zig");
 const clispec = @import("clispec.zig");
 const test_stdout = @import("test_stdout.zig");
@@ -224,7 +225,23 @@ pub fn replaceVerified(
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, asset);
+    // std's Atomic.replace closes and renames without fsyncing either the
+    // file or its parent directory, so a crash right after a reported
+    // successful update can leave a zero-length or vanished binary. Flush
+    // both before this call (and its caller) reports the new build in place.
+    try durable.syncFd(af.file.handle);
     try af.replace(io);
+    // `target` is relative to `dir`, not necessarily to the cwd, and
+    // `dir.handle` is an `Io`-managed handle (fsync on it returns EBADF),
+    // so open the directory itself and sync that fd.
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding) {
+        const dfd = try std.posix.openat(dir.handle, ".", .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+        }, 0);
+        defer _ = std.posix.system.close(dfd);
+        try durable.syncFd(dfd);
+    }
 }
 
 /// A tag safe to print on a status line: no control bytes or escape, so a

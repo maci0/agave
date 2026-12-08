@@ -261,11 +261,10 @@ compare against and is not a failure.
 
 `check` also reads the snapshot tier instead of only counting it, and names
 each quarantined, overflow, pre-deletion, or pre-restore copy that does not
-verify, so an alert can key on `WARNING` or on the `N of them not verifying`
-count. It does not fail the run for one: like `backup`, it keeps the file,
-because that copy
-is the only one there is and reporting a green check over an unreadable one is
-the failure this is guarding against, while failing would only hide it.
+verify. It fails the run when one does not verify, because the alert keys on
+a nonzero exit and a green exit over an unreadable only-copy is the silent
+failure this command exists to catch; the file itself is kept, like `backup`
+keeps a non-verifying sidecar, because that copy is the only one there is.
 
 Schedule it next to the backup and alert on a nonzero exit; a monthly `check`
 against a daily backup is the minimum, since `AGAVE_MAX_AGE_HOURS` has to

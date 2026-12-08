@@ -685,9 +685,12 @@ do_check() {
     # without reading them makes `check` report a recovery path for a tier
     # whose only remaining copy of something is unreadable, which is the same
     # failure `check` exists to catch for the dated tier. Each one that fails
-    # is named and does not fail the run, for the reason `backup` keeps a
-    # non-verifying sidecar: the copy is still the only one there is, and
-    # refusing to say so would hide it. An alert can grep for these lines.
+    # is named and counted, and the run fails at the end if any did: `check`
+    # is the scheduled alert (docs/DURABILITY.md keys the alert on a nonzero
+    # exit), so a green exit over an unreadable only-copy is exactly the
+    # silent failure this command exists to prevent. The file itself is
+    # kept, for the reason `backup` keeps a non-verifying sidecar: it is
+    # still the only one there is.
     #
     # Each verify runs in a subshell because verify_store ends in `die`, which
     # exits: called directly it would take the whole check down on the first
@@ -702,6 +705,8 @@ do_check() {
     done < <(list_backups "$dir" "$SNAPSHOT_RE")
     snapshots="$(list_backups "$dir" "$SNAPSHOT_RE" | wc -l)"
     note "newest backup $newest is $(( age_seconds / HOUR_SECONDS ))h old; $(( age_seconds % HOUR_SECONDS / 60 ))m; $snapshots quarantined/overflow/pre-deletion/pre-restore copies on file, $snap_bad of them not verifying"
+    (( snap_bad == 0 )) ||
+        die "$snap_bad quarantined/overflow/pre-deletion/pre-restore cop(y/ies) in $dir do not verify; each is the only copy of the state it holds, so inspect by hand before trusting the tier (files kept, nothing deleted)"
 }
 
 do_self_test() {
@@ -977,15 +982,15 @@ do_self_test() {
     # `check` has to read the snapshot tier, not just count it. A quarantined
     # store the server could not parse is the only copy of that file, so a tier
     # holding one that does not verify is not a recovery path for it. The run
-    # stays green and names the file: refusing to say so would hide the only
-    # copy there is, which is the same reason `backup` keeps a non-verifying
-    # sidecar instead of dropping it.
+    # fails (the scheduled alert keys on a nonzero exit) and names the file;
+    # the file itself is kept, which is the same reason `backup` keeps a
+    # non-verifying sidecar instead of dropping it.
     printf '%s' '{"version":1,' >"$tmp/backups/conversations-corrupt-20260101T000000Z.json"
     local check_out
-    check_out="$(AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_check 2>&1)" || {
-        echo "conv-store-backup: self-test FAILED: check failed on an unreadable quarantined store" >&2
+    if check_out="$(AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_check 2>&1)"; then
+        echo "conv-store-backup: self-test FAILED: check passed on an unreadable quarantined store" >&2
         status=1
-    }
+    fi
     if [[ "$check_out" != *"conversations-corrupt-20260101T000000Z.json"* ||
         "$check_out" != *"1 of them not verifying"* ]]; then
         echo "conv-store-backup: self-test FAILED: check did not report the unreadable quarantined store" >&2
