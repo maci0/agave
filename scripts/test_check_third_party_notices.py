@@ -3,9 +3,10 @@
 
 The bundle closure is recomputed from package.json and bun.lock and compared
 against THIRD_PARTY_NOTICES.md, so a package that ships without an entry fails
-the gate. Two dependency sets sit outside both files: the inline requirements
-of a PEP 723 header, and the packages a header installs with `bun add -g`.
-These tests cover both, which had no check at all before: a range or a
+the gate. Three dependency sets sit outside both files: the inline requirements
+of a PEP 723 header, the packages a header installs with `bun add -g`, and a
+quoted pin a README setup block installs by hand (`uv pip install "torch==..."`).
+These tests cover all three, which had no check at all before: a range or a
 missing notices entry passed silently, so the parses are pinned here.
 """
 
@@ -57,6 +58,21 @@ import { Resvg } from '@resvg/resvg-js';
 """
 
 SCRIPT_WITHOUT_GLOBAL_ADD = "// no installs here\n"
+
+# The tilelang README setup block: the local project installs unquoted and
+# yields nothing; the ROCm torch pin is quoted because it carries a `+local`
+# version and an explicit index.
+README_WITH_MANUAL_PIN = """## Setup
+
+```bash
+cd research/kernels/tilelang
+uv venv --python 3.12 .venv
+VIRTUAL_ENV=$PWD/.venv uv pip install .
+VIRTUAL_ENV=$PWD/.venv uv pip install "torch==2.8.0+rocm6.4" --index-url https://download.pytorch.org/whl/rocm6.4
+```
+"""
+
+README_WITHOUT_MANUAL_PIN = "## Setup\n\n```bash\nuv pip install .\n```\n"
 
 
 class Pep723RequirementsTest(unittest.TestCase):
@@ -150,6 +166,34 @@ class GlobalBunRequirementsTest(unittest.TestCase):
         self.assertEqual(found, {"beautiful-mermaid==1.1.3", "@resvg/resvg-js==2.6.2"})
 
 
+class ManualRequirementsTest(unittest.TestCase):
+    """manual_requirements() reads the quoted pins a README setup block carries."""
+
+    def _requirements(self, files: dict[str, str]) -> set[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            return notices.manual_requirements(root)
+
+    def test_reads_the_rocm_torch_pin_off_the_line(self) -> None:
+        found = self._requirements({"research/kernels/tilelang/README.md": README_WITH_MANUAL_PIN})
+        self.assertEqual(found, {"torch==2.8.0+rocm6.4"})
+
+    def test_an_unquoted_local_install_yields_nothing(self) -> None:
+        # `uv pip install .` installs the project itself; reading its `.` as a
+        # requirement would put a phantom entry in the inventory.
+        found = self._requirements({"research/kernels/tilelang/README.md": README_WITHOUT_MANUAL_PIN})
+        self.assertEqual(found, set())
+
+    def test_a_range_is_reported_rather_than_accepted(self) -> None:
+        ranged = README_WITH_MANUAL_PIN.replace("torch==2.8.0+rocm6.4", "torch>=2.8.0")
+        found = self._requirements({"research/kernels/tilelang/README.md": ranged})
+        self.assertEqual(found, {"torch>=2.8.0"})
+
+
 class ListedPep508Test(unittest.TestCase):
     """listed_pep508() reads notices entries without mixing in bundle entries."""
 
@@ -183,7 +227,11 @@ class RealTreeTest(unittest.TestCase):
 
     def test_repo_headers_match_the_notices_entries(self) -> None:
         root = notices.find_root()
-        required = notices.pep723_requirements(root) | notices.global_bun_requirements(root)
+        required = (
+            notices.pep723_requirements(root)
+            | notices.global_bun_requirements(root)
+            | notices.manual_requirements(root)
+        )
         listed = notices.listed_pep508(root / "THIRD_PARTY_NOTICES.md")
         self.assertEqual(required - listed, set(), "inline requirement missing from THIRD_PARTY_NOTICES.md")
         self.assertEqual(
@@ -195,15 +243,16 @@ class RealTreeTest(unittest.TestCase):
     def test_the_inline_inventory_is_the_set_expected(self) -> None:
         # Pins the inventory to what the tree is expected to hold, so a new
         # inline dependency is a manifest diff here and not a silent arrival.
-        # Both header forms are in here: the Python headers carry fonttools
-        # and numpy, and the diagram renderer installs its two packages
-        # with `bun add -g`.
+        # All three header forms are in here: the Python headers carry
+        # fonttools and numpy, the diagram renderer installs its two packages
+        # with `bun add -g`, and the tilelang README pins its ROCm torch.
         root = notices.find_root()
         self.assertEqual(notices.pep723_requirements(root), {"fonttools==4.66.0", "numpy==2.4.6"})
         self.assertEqual(
             notices.global_bun_requirements(root),
             {"beautiful-mermaid==1.1.3", "@resvg/resvg-js==2.6.2"},
         )
+        self.assertEqual(notices.manual_requirements(root), {"torch==2.8.0+rocm6.4"})
 
 
 if __name__ == "__main__":

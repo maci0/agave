@@ -19,6 +19,11 @@ package.json, bun.lock or any uv.lock, so nothing else can see them:
   against PyPI with no lockfile in between.
 - docs/render-diagrams.mjs pins its two renderer packages in its header and
   installs them with `bun add -g`, so no manifest holds them.
+- research/kernels/tilelang/README.md installs a ROCm torch build with
+  `uv pip install "torch==2.8.0+rocm6.4" --index-url ...`. That build comes
+  from a hardware-specific index, so listing torch in that directory's
+  pyproject.toml would pull the PyPI wheel and break ROCm hosts; the pin
+  therefore lives only in the README setup command, outside every lockfile.
 
 Neither ships in a release artifact, so the closure above cannot name them and
 the versioned `name@version` table is the wrong shape for them. They are
@@ -204,6 +209,27 @@ def global_bun_requirements(root: Path) -> set[str]:
     return found
 
 
+# A manual install pin in a README setup block:
+#   uv pip install "torch==2.8.0+rocm6.4" --index-url https://...
+# Only a quoted `name==version` specifier counts, so prose that mentions a
+# package and a version separately is not mistaken for an install pin. The
+# first `uv pip install` in the tilelang README installs the local project
+# (`uv pip install .`), which carries no specifier and yields nothing.
+MANUAL_PIP_INSTALL = re.compile(r'uv pip install "([^"\s]+)"')
+
+
+def manual_requirements(root: Path) -> set[str]:
+    """Every quoted pin a README setup block installs by hand."""
+    found: set[str] = set()
+    for base in ("research", "docs", "tools", "tests", "scripts"):
+        for path in sorted((root / base).rglob("*.md")):
+            if ".venv" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            found.update(MANUAL_PIP_INSTALL.findall(text))
+    return found
+
+
 def main() -> int:
     root = find_root()
     notices = root / "THIRD_PARTY_NOTICES.md"
@@ -232,10 +258,11 @@ def main() -> int:
             + "\nremove them, or move them to the not-shipped section if they are build-only"
         )
 
-    # PEP 723 headers and `bun add -g` header lines are both manifests a
-    # package.json cannot hold, so they share one inventory and one notices
-    # section: a renderer installed by neither is silently unaccounted for.
-    inline = pep723_requirements(root) | global_bun_requirements(root)
+    # PEP 723 headers, `bun add -g` header lines and README `uv pip install`
+    # pins are all manifests a package.json cannot hold, so they share one
+    # inventory and one notices section: a package installed by none of the
+    # headed forms is silently unaccounted for.
+    inline = pep723_requirements(root) | global_bun_requirements(root) | manual_requirements(root)
     listed_inline = listed_pep508(notices)
     unlisted_inline = sorted(inline - listed_inline)
     if unlisted_inline:

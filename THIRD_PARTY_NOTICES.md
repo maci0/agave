@@ -93,8 +93,9 @@ Dependency sets that live in the tree but in no lockfile, so neither
 | `numpy==2.4.6` | BSD-3-Clause | `research/gemma3_ref.py`, `tools/dir-steering/build_direction.py` | PEP 723 header on each script, pinned to the same version `research/kernels/pyproject.toml` locks. `uv run` on the file builds its own environment from it. |
 | `beautiful-mermaid==1.1.3` | MIT | `docs/render-diagrams.mjs` | `bun add -g` on the script's own header line, which is where the command a re-run has to type is written down. |
 | `@resvg/resvg-js==2.6.2` | MPL-2.0 | `docs/render-diagrams.mjs` | The same line: the layout engine emits SVG, and the committed PNG copies need a rasterizer. |
+| `torch==2.8.0+rocm6.4` | BSD-3-Clause | `research/kernels/tilelang/README.md` | Setup block: `uv pip install "torch==2.8.0+rocm6.4"` from the ROCm 6.4 index. The ROCm wheel cannot carry a `uv.lock` entry (the PyPI wheel would break ROCm hosts), so the README line is the pin `scripts/check-third-party-notices.py` reads. Research-only: nothing here ships. |
 
-`scripts/check-third-party-notices.py` reads both header forms, so a pin that
+`scripts/check-third-party-notices.py` reads all three header forms, so a pin that
 drifts from the header carrying it, or a header that gains a package, fails the
 gate rather than only this file.
 
