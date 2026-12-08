@@ -164,13 +164,17 @@ const useChatState = (announce: Announce, focusComposer: () => void) => {
   const settings = useSettings(announce);
   const log = useBubbleLog();
   const convs = useConversations({ log, announce, pushToast });
-  const image = useImageAttachment({ vision: model.vision, visionKnown: model.visionKnown, announce, pushToast });
+  /* The active conversation id, read the way the composer reads it for its
+     draft key below: an attachment staged for one chat must not survive
+     into the next. */
+  const activeId = convs.conversations?.find((conversation) => conversation.active === true)?.id ?? 'new';
+  const image = useImageAttachment({ vision: model.vision, visionKnown: model.visionKnown, announce, pushToast, draftKey: activeId });
   const turn = useChatTurn({
     log,
     announce,
     onTurnEnd () { void model.refresh(); void convs.load(); focusComposer(); },
   });
-  return { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings };
+  return { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings, activeId };
 };
 
 /* Retry of a failed regenerate reuses its key: the first attempt already
@@ -180,6 +184,31 @@ const regenerateKey = (turn: ReturnType<typeof useChatTurn>, bubbles: ReturnType
   const last = bubbles.at(-1);
   return failedId !== null && last?.role === 'assistant' && last.phase === 'error' ? failedId : undefined;
 };
+
+/** The markdown export, the log downloaded as `agave-chat-<date>.md`. Defined
+ *  after its caller here only because lint reads const order top-down; the
+ *  call above runs after module init either way. */
+const useExportConversation = ({ log, pushToast }: {
+  log: ReturnType<typeof useBubbleLog>;
+  pushToast: PushToast;
+}) => useCallback(() => {
+  const markdown = log.bubbles.map((bubble) =>
+    `## ${bubble.role === 'user' ? 'User' : 'Assistant'}\n\n${bubble.text.trim()}\n\n`
+  ).join('');
+  if (log.bubbles.length === 0) { pushToast('Nothing to export.', 'info'); return; }
+  const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `agave-chat-${localDateYmd()}.md`;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  /* Revoking in the same tick can cancel the download some browsers
+     only start after the click returns. Defer one tick: the URL stays
+     valid long enough to be fetched, then it is freed. */
+  globalThis.setTimeout(() => { URL.revokeObjectURL(url); }, 0);
+  pushToast('Conversation exported.', 'info');
+}, [log.bubbles, pushToast]);
 
 /** Everything the reader can do from the log or the composer: send, retry,
  *  export, and the client-side slash commands. */
@@ -201,7 +230,15 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     if (text === '/help') { reply(HELP_TEXT); return; }
     if (text === '/stats') { settings.toggleStats(); reply(`Statistics ${settings.showStats ? 'disabled' : 'enabled'}.`); return; }
     if (text === '/model') { reply(`Model: **${model.modelName || 'unknown'}**`); return; }
-    if (text === '/reset' || text === '/clear') { convs.clearAll(); focusComposer(); return; }
+    /* `clearAll` asks before it clears and reports nothing when the reader
+       declines, returning false the way `remove` does for a declined delete.
+       Only a clear that actually ran may drop the log above, the command
+       bubble included: declining left "/clear" and every turn it was typed
+       after standing in the transcript as if it had run. */
+    if (text === '/reset' || text === '/clear') {
+      if (convs.clearAll()) { log.clear(); focusComposer(); }
+      return;
+    }
     if (text === '/context' || text === '/ctx') { reportContext(reply, model); return; }
     /* Unknown command: give feedback like the REPL does, rather than
        silently sending the "/..." text to the model as a message. */
@@ -239,27 +276,11 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate', retryKey);
   }, [log, settings.sampling, turn]);
 
-  const exportConversation = useCallback(() => {
-    const markdown = log.bubbles.map((bubble) =>
-      `## ${bubble.role === 'user' ? 'User' : 'Assistant'}\n\n${bubble.text.trim()}\n\n`
-    ).join('');
-    if (log.bubbles.length === 0) { pushToast('Nothing to export.', 'info'); return; }
-    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }));
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `agave-chat-${localDateYmd()}.md`;
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    /* Revoking in the same tick can cancel the download some browsers
-       only start after the click returns. Defer one tick: the URL stays
-       valid long enough to be fetched, then it is freed. */
-    globalThis.setTimeout(() => { URL.revokeObjectURL(url); }, 0);
-    pushToast('Conversation exported.', 'info');
-  }, [log.bubbles, pushToast]);
+  const exportConversation = useExportConversation({ log, pushToast });
 
   return { runSlash, submitMessage, regenerate, exportConversation };
 };
+
 
 /** The composer form, with the sampling and turn state folded in. */
 const Composer = ({ settings, turn, model, image, submit, focusToken, reject, draftKey }: {
@@ -313,7 +334,10 @@ const ChatHeader = ({ model, convs, turn, chrome, focusComposer, exportConversat
     onRetryModel={model.retry}
     onExport={exportConversation}
     onNew={function () { convs.startNew(); focusComposer(); }}
-    onClear={function () { convs.clearAll(); focusComposer(); }}
+    /* Focus follows a clear that actually ran, matching the slash path: a
+       declined confirmation must not move the reader out of the button
+       they pressed. The log itself clears inside `clearAll`. */
+    onClear={function () { if (convs.clearAll()) { focusComposer(); } }}
     onAbout={function () { chrome.setAboutOpen(true); }}
     sidebarOpen={chrome.drawerOpen}
     onOpenSidebar={function () { chrome.setDrawerOpen(true); }}
@@ -349,7 +373,7 @@ const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dis
 const ChatApp = () => {
   const { announcement, announce } = useAnnouncer();
   const { focusToken, focusComposer } = useFocusToken();
-  const { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings } = useChatState(announce, focusComposer);
+  const { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings, activeId } = useChatState(announce, focusComposer);
   const chrome = useShellChrome(settings, turn.stop);
   const commands = { ...useChatCommands({ log, model, convs, image, turn, settings, announce, pushToast, focusComposer }), announce };
   /* Below the drawer breakpoint the sidebar is a modal sheet: selecting,
@@ -371,7 +395,7 @@ const ChatApp = () => {
       header={<ChatHeader model={model} convs={convs} turn={turn} chrome={chrome} focusComposer={focusComposer} exportConversation={commands.exportConversation} exportEmpty={log.bubbles.length === 0} clearEmpty={log.bubbles.length === 0} />}
       sidebar={<ConversationPanel isDrawer={chrome.isDrawer} drawerOpen={chrome.drawerOpen} onDrawerChange={chrome.setDrawerOpen} sidebarProps={sidebarProps} />}
       log={<ChatLogPanel log={log} toasts={toasts} settings={settings} model={model} turn={turn} convs={convs} commands={commands} dismissToast={dismissToast} />}
-      composer={<Composer settings={settings} turn={turn} model={model} image={image} submit={commands.submitMessage} focusToken={focusToken} reject={pushToast} draftKey={convs.conversations?.find((conversation) => conversation.active === true)?.id ?? 'new'} />}
+      composer={<Composer settings={settings} turn={turn} model={model} image={image} submit={commands.submitMessage} focusToken={focusToken} reject={pushToast} draftKey={activeId} />}
       announcement={announcement}
       about={<AboutDialog
         open={chrome.aboutOpen}

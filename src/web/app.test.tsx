@@ -901,7 +901,7 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   // SAFETY: the stub answers only the one route this hook calls.
   globalThis.fetch = conversationsFetch as typeof fetch;
   // SAFETY: The ref object is written only by the Probe below, which assigns the hook's clearAll to it on every render, so it holds that function after the first mount.
-  const apiRef = { current: null as { clearAll: () => void } | null };
+  const apiRef = { current: null as { clearAll: () => boolean } | null };
   const Probe = function Probe(): null {
     const conv = useConversations({ log: useBubbleLog(), announce () { announced += 1; }, pushToast: VOID });
     apiRef.current = { clearAll: conv.clearAll };
@@ -909,9 +909,98 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   };
   root.render(<Probe />);
   await tick(4);
-  apiRef.current?.clearAll();
+  /* Declining nothing must run nothing, and the caller staging bubbles
+     before asking (the `/clear` command) reads exactly this: a false return
+     means the log above keeps standing as the reader left it. */
+  expect(apiRef.current?.clearAll()).toBe(false);
   expect(calls).toBe(0);
   expect(announced).toBe(0);
+  root.unmount();
+  host.remove();
+});
+
+/** Answers `POST /v1/chat` (the clear route) the way the server does, and
+ *  counts how often it saw one. */
+let clearPosts = 0;
+// SAFETY: the stub answers only the routes this hook calls.
+const clearFetch = function (input: RequestInfo | URL): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url === '/v1/chat') { clearPosts += 1; return Promise.resolve(new Response('ok')); }
+  return conversationsFetch(input);
+} as typeof fetch;
+
+test('a declined clear leaves the log standing and posts nothing', async () => {
+  /* The `/clear` command stages its own bubble before `runSlash` asks, so
+     the refusal had to reach the caller: with no signal back the declined
+     command stayed in the transcript as if it had run, and the only way
+     back was to delete the conversation. */
+  const { createRoot } = await import('react-dom/client');
+  const { useBubbleLog, useConversations } = await import('./chat/hooks');
+  const host = mountHost();
+  const root = createRoot(host);
+  clearPosts = 0;
+  globalThis.confirm = function () { return false; };
+  // SAFETY: the stub answers only the routes this hook calls.
+  globalThis.fetch = clearFetch;
+  // SAFETY: The ref object is written only by the Probe below, which assigns the hook's log and clearAll to it on every render, so they hold the current values after the first mount.
+  const apiRef = { current: null as { log: ReturnType<typeof useBubbleLog>; clearAll: () => boolean } | null };
+  const Probe = function Probe(): null {
+    const log = useBubbleLog();
+    const conv = useConversations({ log, announce: VOID, pushToast: VOID });
+    apiRef.current = { log, clearAll: conv.clearAll };
+    return null;
+  };
+  root.render(<Probe />);
+  await tick(4);
+  const live = () => present(apiRef.current, 'conversations probe');
+  live().log.append(live().log.allocate({ role: 'assistant', text: 'kept', phase: 'done' }));
+  await tick(4);
+  expect(live().log.bubbles).toHaveLength(1);
+
+  expect(live().clearAll()).toBe(false);
+  await tick(4);
+  expect(live().log.bubbles).toHaveLength(1);
+  expect(clearPosts).toBe(0);
+
+  /* An accepted clear runs, and reports that it ran, so the slash path can
+     drop the command bubble it staged. */
+  globalThis.confirm = function () { return true; };
+  expect(live().clearAll()).toBe(true);
+  expect(await waitFor(() => clearPosts === 1)).toBe(true);
+  root.unmount();
+  host.remove();
+});
+
+test('an image staged for one chat does not follow the reader into the next', async () => {
+  /* The draft text already switches with the conversation; the attachment
+     did not, so a photo staged in chat A was sitting attached in chat B,
+     one Enter away from sending into the wrong thread. */
+  const { createRoot } = await import('react-dom/client');
+  const { useImageAttachment } = await import('./chat/hooks');
+  const host = mountHost();
+  const root = createRoot(host);
+  let announcedDeletes = 0;
+  // SAFETY: The ref object is written only by the Probe below, which assigns the hook to it on every render, so it holds the current values after the first mount.
+  const apiRef = { current: null as { pending: string | null; attach: (file: File, label: string) => void } | null };
+  const Probe = function Probe({ keyName }: { keyName: string }): null {
+    const image = useImageAttachment({
+      vision: true,
+      visionKnown: true,
+      announce (text) { if (text === 'Image removed') { announcedDeletes += 1; } }, // oxlint-disable-line vitest/no-conditional-in-test -- counting only the removal announce is the assertion
+      pushToast: VOID,
+      draftKey: keyName,
+    });
+    apiRef.current = { pending: image.pending, attach: image.attach };
+    return null;
+  };
+  root.render(<Probe keyName="chat-a" />);
+  await tick(4);
+  present(apiRef.current, 'image probe').attach(new File(['x'], 'photo.png', { type: 'image/png' }), 'attached');
+  expect(await waitFor(() => present(apiRef.current, 'image probe').pending !== null)).toBe(true);
+
+  root.render(<Probe keyName="chat-b" />);
+  expect(await waitFor(() => present(apiRef.current, 'image probe').pending === null)).toBe(true);
+  expect(announcedDeletes).toBe(1);
   root.unmount();
   host.remove();
 });

@@ -133,6 +133,11 @@ const useModelSources = (
   const [modelName, setModelName] = useState<string | null>(null);
 
   const loadFromUrl = useCallback(() => {
+    /* The same in-flight guard as the file path: the Load key disables while
+       a load runs, but once a model is loaded the panel can collapse around
+       a started reload, and Enter in the reopened field would otherwise
+       start a second download over the first. */
+    if (abortRef.current !== null) { failUrl('Wait for the current model load to finish, or cancel it first.'); return; }
     const target = url.trim();
     if (!target) { failUrl('Enter a model URL first'); return; }
     if (!isHttpUrl(target)) { failUrl('Enter a valid http(s) URL to a GGUF file'); return; }
@@ -161,6 +166,16 @@ const useModelSources = (
   }, [engine, failUrl, initAndLoad, state, url]);
 
   const loadFromBuffer = useCallback((file: File) => {
+    /* A load is already running: the URL field, the Load key and the file
+       input all disable while it does, but a drop carries no such gate, and
+       `initAndLoad` mints a fresh controller over the old one, so the first
+       download lost its Cancel handle and the second load's bytes reached
+       `loadModel` under the first's status line. Name the wait instead of
+       starting a second load the reader cannot cancel. */
+    if (abortRef.current !== null) {
+      onReport('Wait for the current model load to finish, or cancel it first.', 'error');
+      return;
+    }
     if (file.name && !isGgufName(file.name)) {
       onReport('This is not a GGUF model file. Choose a file ending in .gguf.', 'error');
       return;

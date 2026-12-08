@@ -165,8 +165,21 @@ const useFocusOnPanelClose = (editing: boolean, setEditing: (next: boolean) => v
 };
 
 /** The expanded half of the model bar, split out so ModelBar itself stays
- *  under the per-function line budget now that the cancel key rides along. */
-const ModelBarExpanded = ({ loader, closePanel }: { loader: ModelLoader; closePanel: () => void }) => (
+ *  under the per-function line budget now that the cancel key rides along.
+ *  The effect puts focus in the URL field when the panel opens: the reader
+ *  pressed Change model to replace the model, and leaving focus on that key
+ *  (now unmounted) dropped it on the body, so the next thing they typed went
+ *  nowhere. It lands on the field the press was for. An effect rather than
+ *  the `autoFocus` attribute, which only fires on the host element's own
+ *  mount: the field mounts inside this branch on every open, so both would
+ *  work, but the effect also covers a panel that opens already busy, where
+ *  the attribute's focus is dropped with the disabled field. */
+const ModelBarExpanded = ({ loader, closePanel }: { loader: ModelLoader; closePanel: () => void }) => {
+  /* By id, the way `useFocusOnPanelClose` finds the key that reopens this
+     panel: `Input` spreads its props onto the element, so a ref prop never
+     reaches the DOM node under the Preact shim. */
+  useEffect(() => { document.querySelector<HTMLInputElement>('#model-url')?.focus(); }, []);
+  return (
   <div
     role="region"
     aria-label="Model loading"
@@ -212,7 +225,8 @@ const ModelBarExpanded = ({ loader, closePanel }: { loader: ModelLoader; closePa
     ) : null}
     <UrlError message={loader.urlError} />
   </div>
-);
+  );
+};
 
 const ModelBar = ({ loader }: { loader: ModelLoader }) => {
   const [editing, setEditing] = useState(false);

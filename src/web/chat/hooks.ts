@@ -431,11 +431,14 @@ const useCreateConversation = ({ announce, conversationsRef, load, log, pushToas
     attempt(retryKey ?? newRequestId());
   }, [announce, conversationsRef, load, log, pushToast]);
 
+/* Returns whether the clear ran, so a caller that staged bubbles before
+   asking (the `/clear` command) can tell a declined confirmation from a
+   finished one the way `remove` already does for a declined delete. */
 const useClearConversation = ({ announce, load, log, pushToast }: ConversationActionsInput) =>
-  useCallback((retryKey?: string) => {
+  useCallback((retryKey?: string): boolean => {
     if (retryKey === undefined) {
-      if (log.bubbles.length === 0) { return; }
-      if (globalThis.confirm('Clear this conversation?') === false) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
+      if (log.bubbles.length === 0) { return false; }
+      if (globalThis.confirm('Clear this conversation?') === false) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     }
     const attempt = (requestId: string): void => {
       void clearServerConversation(requestId).then(
@@ -448,6 +451,7 @@ const useClearConversation = ({ announce, load, log, pushToast }: ConversationAc
       );
     };
     attempt(retryKey ?? newRequestId());
+    return true;
   }, [announce, load, log, pushToast]);
 
 const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: ConversationActionsInput) =>
@@ -549,13 +553,19 @@ export const useSettings = (announce: Announce) => {
   return { sampling, change, showStats, toggleStats, open, togglePanel, clearSystem };
 };
 
-export const useImageAttachment = ({ vision, visionKnown, announce, pushToast }: {
+export const useImageAttachment = ({ vision, visionKnown, announce, pushToast, draftKey }: {
   vision: boolean;
   visionKnown: boolean;
   announce: Announce;
   pushToast: PushToast;
+  /** The conversation the attachment belongs to, as the composer's draft
+   *  key does for its text. An image staged in one chat and sent in another
+   *  reads as part of that other chat's turn, so switching chats drops it
+   *  the way the draft switches with the chat. */
+  draftKey: string;
 }) => {
   const [pending, setPending] = useState<string | null>(null);
+  const [pendingKey, setPendingKey] = useState(draftKey);
 
   useEffect(() => {
     if (visionKnown && !vision && pending !== null) {
@@ -563,6 +573,16 @@ export const useImageAttachment = ({ vision, visionKnown, announce, pushToast }:
       pushToast('This model cannot view images.');
     }
   }, [pending, pushToast, vision, visionKnown]);
+
+  useEffect(() => {
+    if (pendingKey !== draftKey) {
+      setPendingKey(draftKey);
+      /* Announced like a manual remove: the preview vanishing silently
+         reads as a failed attach, not a dropped one. */
+      if (pending !== null) { announce('Image removed'); }
+      setPending(null);
+    }
+  }, [announce, draftKey, pending, pendingKey]);
 
   const attach = useCallback((file: File, label: string) => {
     if (visionKnown && !vision) { pushToast('This model cannot view images.'); return; }

@@ -347,6 +347,64 @@ test('closing the model panel puts focus back on the key that reopens it', async
   expect(await waitFor(changeModelHasFocus)).toBe(true);
 }, 30_000);
 
+test('opening Change model puts focus in the URL field the press was for', async () => {
+  /* The press unmounts the key that had focus, and nothing took it: focus
+     fell to the body, so the URL the reader went to type was typed into
+     nowhere. Done already returned focus on close; opening is the other
+     half of the same move. */
+  stubEngineHost();
+  await mountShell();
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+
+  clickButtonLabelled('Change model');
+  expect(await waitFor(() => document.querySelector<HTMLInputElement>('#model-url') !== null)).toBe(true);
+  /* Poll for the property itself: the load's completion timer focuses
+     `#prompt` a tick after the load lands, and a click that races it reads
+     that focus instead. The field this press was for is the one that must
+     end up focused. */
+  expect(await waitFor(() => document.activeElement === document.querySelector('#model-url'))).toBe(true);
+}, 30_000);
+
+test('a file dropped while a load runs is refused, not loaded over it', async () => {
+  /* The file input and the Load key disable during a download, but a drop
+     carries no such gate: it minted a second load over the first, orphaning
+     the first download's cancel handle and writing the second model's name
+     under the first's status. The refusal names the wait instead. */
+  /* Hold the download open: the stub resolves on the microtask queue, so a
+     load started and finished inside one poll interval and the window this
+     guards never opened. */
+  engines.length = 0;
+  const gated = new StubEngine();
+  gated.releaseInit = null;
+  // oxlint-disable-next-line eslint/object-shorthand -- the shell calls `new AgaveEngine()`, which a method shorthand cannot be
+  Object.assign(globalThis, { AgaveEngine: function () { return gated; } });
+  gated.gated = true;
+  await mountShell();
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await waitFor(() => document.querySelector('button[aria-label="Cancel model load"]') !== null)).toBe(true);
+
+  /* Drive the file path the change handler uses: happy-dom's Preact never
+     delivers a synthetic `drop` to the label, so the window-level stray
+     handler is all a dispatched drop reaches. The guard sits in
+     `loadFromBuffer`, which the change handler calls directly. */
+  Object.defineProperty(present(document.querySelector<HTMLInputElement>('#file-input'), 'file input'), 'files', { value: [new File(['x'], 'second.gguf')], configurable: true });
+  present(document.querySelector<HTMLInputElement>('#file-input'), 'file input').dispatchEvent(new Event('change', { bubbles: true }));
+  await settle(30);
+
+  expect(await transcriptHolds('Wait for the current model load to finish')).toBe(true);
+
+  /* Let the load already running finish: it still lands, one download. */
+  const release = (): void => { present(gated.releaseInit, 'init() latch')(); };
+  release();
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+  expect(gated.downloads).toBe(1);
+}, 30_000);
+
 test('a failed model load is announced from a region that was already there', async () => {
   /* A `role="alert"` element that appears already holding its text is the case
      assistive tech stays silent about, and a failed load leaves focus on the
