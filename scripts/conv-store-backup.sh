@@ -32,6 +32,8 @@
 #   scripts/conv-store-backup.sh --self-test          # exercise all of the above
 #
 # Environment:
+#   AGAVE_STORE        store path when the server used --conv-store PATH and
+#                      the scheduling unit cannot pass --store
 #   AGAVE_BACKUP_DIR   backup destination (default: $HOME/.agave-backups)
 #   AGAVE_KEEP         dated backups to keep, oldest pruned first (default: 14)
 #   AGAVE_KEEP_SNAPSHOT quarantined, overflow, pre-deletion, and pre-restore
@@ -74,7 +76,7 @@ HOUR_SECONDS=3600
 # what conv_store.defaultPath does. A server run with `--conv-store PATH` puts
 # its store somewhere this resolution cannot see, so without the override the
 # script would back up (or find nothing at) a path the operator never writes.
-STORE_OVERRIDE=""
+STORE_OVERRIDE="${AGAVE_STORE:-}"
 
 # The header comment, minus the shebang. Bounded by the first non-comment line
 # rather than a line number, so adding a line to the header cannot silently
@@ -281,15 +283,19 @@ assert_separate_fs() {
     [[ -n "$live_dev" && -n "$backup_dev" ]] ||
         die "cannot determine the filesystem of '$live_dir' or '$backup' (df -P); set AGAVE_ALLOW_SAME_FS=1 to skip the check"
     [[ "$live_dev" != "$backup_dev" ]] && return 0
+    [[ "$(mount_of "$live_dir")" != "$(mount_of "$backup")" ]] && return 0
     die "backup dir $backup and the store's directory $live_dir are on the same filesystem ($live_dev): the backup would not survive loss of that filesystem. Point AGAVE_BACKUP_DIR elsewhere, or set AGAVE_ALLOW_SAME_FS=1 if you accept that"
 }
 
-# `df -P` device of the filesystem holding $1. Two directories under one
-# filesystem, not one disk: a partition per directory is a different device and
-# is not detected, so a shared host disk with two mount points still slips
-# through. docs/DURABILITY.md records the limit.
+# `df -P`, field 1 is the device, field 6 `Mounted on`; the same row. A
+# store on one device under two mount points (a Docker named volume, a bind
+# mount onto the same filesystem) reads as two devices with one mount.
 device_of() {
     df -P -- "$1" 2>/dev/null | awk 'NR == 2 { print $1 }'
+}
+
+mount_of() {
+    df -P -- "$1" 2>/dev/null | awk 'NR == 2 { print $6 }'
 }
 
 # Structural check: the server only needs a non-empty object carrying the
@@ -460,6 +466,16 @@ copy_atomic() {
     sync -- "$(dirname -- "$dest")" || die "could not flush the directory holding $dest"
 }
 
+# True when this kind already carries these bytes in the tier.
+tier_has_identical() {
+    local dir="$1" suffix="$2" source="$3" f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        cmp -s -- "$source" "$f" && return 0
+    done < <(list_backups "$dir" "^conversations-${suffix}-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?\.json$")
+    return 1
+}
+
 do_backup() (
     local live dest dir
     live="$(live_store_path)" || die "neither XDG_CACHE_HOME nor HOME is set; pass --store PATH"
@@ -499,6 +515,14 @@ do_backup() (
             # suffix already lives, so both stay inside SNAPSHOT_RE.
             [[ -n "$index" ]] && sidecar_copy="${sidecar_copy%.json}-$index.json"
             [[ -e "$sidecar_copy" ]] && sidecar_copy="${sidecar_copy%.json}-$$.json"
+            # An unchanged sidecar is copied once. The tier is one count
+            # across kinds, so an hourly re-copy of a sidecar the server
+            # leaves beside the live store crowds out the last tier copy
+            # of a sidecar the operator has since removed there.
+            if tier_has_identical "$dir" "$suffix" "$sidecar"; then
+                note "sidecar $sidecar unchanged since its tier copy; kept the existing copy"
+                continue
+            fi
             copy_atomic "$sidecar" "$sidecar_copy"
             verify_store "$sidecar_copy" ||
                 note "kept $sidecar_copy even though it does not verify; it is the only copy"
@@ -611,7 +635,10 @@ do_restore() (
     # interleave writes into the same tmp and publish a corrupt store. The
     # backup tier lock serializes it (do_backup holds it the same way).
     # Snapshot the outgoing store before overwriting it: a restore of the wrong
-    # file must be undoable without going back to the backup tier.
+    # file must be undoable without going back to the backup tier. Stop the
+    # server first: it holds the store in memory and the next save overwrites
+    # the restored file.
+    note "stop the server before restoring, or it overwrites $live on its next save"
     local dir
     dir="$(backup_dir)"
     mkdir -p -- "$dir" || die "cannot create $dir"
@@ -901,13 +928,33 @@ do_self_test() {
     # The numbered slot too: the server keeps the first deletion at
     # `.deleted` and the next at `.deleted.1`, and each holds different
     # history, so both have to travel.
-    cp -- "$store" "$tmp/cache/agave/conversations.json.deleted.1"
+    printf '%s' '{"version":1,"active_id":0,"next_id":9,"conversations":[]}' >"$tmp/cache/agave/conversations.json.deleted.1"
     AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup >/dev/null
     rm -f -- "$tmp/cache/agave/conversations.json.deleted.1"
     [[ "$(find "$tmp/backups" -name 'conversations-deleted-*.json' | wc -l)" -ge 2 ]] || {
         echo "conv-store-backup: self-test FAILED: the pre-deletion sidecars were not both backed up" >&2
         status=1
     }
+    # An unchanged sidecar is not re-copied hourly: the still-present kinds
+    # would crowd the shared snapshot tier and push out the only tier copy
+    # of one the operator has since removed beside the live store.
+    printf '%s' '{"version":1,"active_id":0,"next_id":41,"conversations":[]}' >"$tmp/cache/agave/conversations.json.corrupt"
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup >/dev/null || {
+        echo "conv-store-backup: self-test FAILED: backup with a new quarantined store failed" >&2
+        status=1
+    }
+    local corrupt_before corrupt_after
+    corrupt_before="$(find "$tmp/backups" -name 'conversations-corrupt-*.json' | wc -l | tr -d ' ')"
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup >/dev/null || {
+        echo "conv-store-backup: self-test FAILED: repeat backup with an unchanged sidecar failed" >&2
+        status=1
+    }
+    corrupt_after="$(find "$tmp/backups" -name 'conversations-corrupt-*.json' | wc -l | tr -d ' ')"
+    if [[ "$corrupt_after" -gt "$corrupt_before" ]]; then
+        echo "conv-store-backup: self-test FAILED: unchanged quarantined store was copied again ($corrupt_before -> $corrupt_after)" >&2
+        status=1
+    fi
+    rm -f -- "$tmp/cache/agave/conversations.json.corrupt"
 
     # The snapshot tier rotates too, and every copy it drops is state the live
     # path does not hold: a quarantined store is the only remaining copy of a
@@ -1010,6 +1057,23 @@ do_self_test() {
         echo "conv-store-backup: self-test FAILED: accepted a backup dir on the store's filesystem" >&2
         status=1
     fi
+    # One device under two mounts is one filesystem: the compare is the
+    # mount from `df -P`, not only the device. A Docker named volume and a
+    # host bind mount onto one device must not read as two filesystems.
+    local alt_mount="" alt_dir=""
+    for alt_dir in /dev/shm /run/shm; do
+        [[ -d "$alt_dir" && -w "$alt_dir" ]] || continue
+        [[ "$(device_of "$alt_dir")" == "$(device_of "$tmp/cache")" ]] || continue
+        [[ "$(mount_of "$alt_dir")" != "$(mount_of "$tmp/cache")" ]] || continue
+        alt_mount="$alt_dir"
+        break
+    done
+    if [[ -n "$alt_mount" ]]; then
+        if ( AGAVE_ALLOW_SAME_FS=0 assert_separate_fs "$tmp/cache/agave" "$alt_mount" ) >/dev/null 2>&1; then
+            echo "conv-store-backup: self-test FAILED: accepted a different mount on the store's device as a separate filesystem" >&2
+            status=1
+        fi
+    fi
 
     # A server started with `--conv-store PATH` writes outside the resolved
     # default, so the override is the only way that store gets protected. It
@@ -1042,6 +1106,16 @@ do_self_test() {
         echo "conv-store-backup: self-test FAILED: --store with no path was accepted" >&2
         status=1
     fi
+    # The scheduling unit cannot pass --store, so AGAVE_STORE names the
+    # relocated store for it; --store still wins when both are set.
+    [[ "$(AGAVE_STORE="$tmp/moved/store.json" "$self_path" path)" == "$tmp/moved/store.json" ]] || {
+        echo "conv-store-backup: self-test FAILED: AGAVE_STORE did not name the relocated store" >&2
+        status=1
+    }
+    [[ "$(AGAVE_STORE="$tmp/store.json" "$self_path" --store "$tmp/moved/store.json" path)" == "$tmp/moved/store.json" ]] || {
+        echo "conv-store-backup: self-test FAILED: --store did not win over AGAVE_STORE" >&2
+        status=1
+    }
 
     # Freshness: a backup job that stopped running is only visible if `check`
     # is asked, so exercise the passing case, a missing tier, and a stale copy.

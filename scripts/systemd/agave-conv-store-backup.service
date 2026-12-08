@@ -48,6 +48,10 @@ User=agave
 # Must be a different filesystem than the conversation store's directory, or
 # `backup` refuses to run. `df -P` decides.
 Environment=AGAVE_BACKUP_DIR=/var/backups/agave
+# Uncomment only when the server runs with `--conv-store PATH`: without it
+# this unit backs up (or fails on) the default path and the relocated store
+# has no protection at all.
+#Environment=AGAVE_STORE=/srv/agave/conversations.json
 ExecStart=/usr/local/bin/conv-store-backup.sh backup
 # Freshness and loadability of the newest copy, run as the second half of
 # the same invocation. ExecStartPost would run alongside ExecStart, before

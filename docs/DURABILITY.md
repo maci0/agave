@@ -21,6 +21,7 @@ macOS, else `$HOME/.cache/agave/`. In the compose image that is
 | Hub model blobs | `<cache>/huggingface/` | yes, `agave pull` re-downloads | Bandwidth and time only |
 | Hub model symlinks | `<cache>/agave/models/{org}/{repo}` | yes, `agave pull` recreates them | A convenience path, nothing else |
 | Vulkan pipeline cache | `<cache>/agave/vk_pipeline_cache.bin` | yes, rebuilt on first run | One slower startup |
+| SSD KV spill (`--kv-tiers vram+ram+ssd`) | `--kv-ssd-path` (caller-supplied, relative) | yes, cache only | Prompt-derived KV blocks, deleted on cache close. Not conversation state, never backed up |
 | Expert profile | caller-supplied path | yes | Profile re-recorded |
 | TriAttention calibration | `<model>.cal`, next to the model | yes, `agave calibrate <model.gguf>` | Re-measured at full cost, and it is not in the cache dir, so the backup tier never covered it |
 | Sampling settings and stats toggle | browser `localStorage`, keys `agave_*` | yes, re-set in the UI | Defaults, so losing it costs nothing. The backup script cannot reach it: it is per-browser state on the client, not a file the server writes |
@@ -158,7 +159,9 @@ told, which the environment-based resolution above cannot see. Pass
 deployment; the flag goes before the command and wins over
 `XDG_CACHE_HOME`. Without it the job either backs up a path nothing writes or
 fails on a missing file, and a store the operator moved is the one kind of
-state here with no protection at all.
+state here with no protection at all. A scheduling unit that cannot pass
+`--store` sets `AGAVE_STORE=PATH` instead (the systemd template below
+carries it commented out); `--store` still wins when both are set.
 
 Retention has two tiers, because the kinds of file in the backup
 directory are not interchangeable:
@@ -174,7 +177,10 @@ dropped, a pre-deletion store is the only copy of a conversation the API erased,
 and a pre-restore snapshot is the only undo for a restore installed by mistake.
 The snapshot tier is a single count, so set `AGAVE_KEEP_SNAPSHOT` above the
 number of snapshot kinds you expect to keep at once (four, if all four kinds are
-present at the same time).
+present at the same time). An unchanged sidecar is copied once: the server
+leaves it beside the live store, so re-copying it every run filled the tier
+with identical bytes and pushed the only tier copy of a sidecar the operator
+had since removed there out by rotation.
 
 Pruning matches the exact names above, so it never deletes a file this script
 did not create.
@@ -200,11 +206,15 @@ Destination is `AGAVE_BACKUP_DIR`, default `$HOME/.agave-backups`. **Set it to
 a different filesystem than the cache directory.** A backup on the same disk
 protects against a bad save, not against losing the disk, which is the case
 that matters, so `backup` refuses to run when both resolve to the same
-filesystem (`df -P` device) and names the device, and `check` reaches the same
-conclusion from the same test. `AGAVE_ALLOW_SAME_FS=1` overrides both
+filesystem (`df -P` device and mount) and names the device, and `check` reaches the same
+conclusion from the same test. The mount compare is what keeps a Docker
+named volume (one device, its own mount point) and a host bind mount onto
+that same device from reading as two filesystems. `AGAVE_ALLOW_SAME_FS=1` overrides both
 refusals when that tradeoff is deliberate, for instance while testing. The
 check is filesystem-level, not disk-level: two directories on different
 partitions of one disk pass it and do not survive losing the disk.
+`restore` makes no such check: it installs at the live path wherever the
+tier was read from.
 
 Put it on a schedule (cron, systemd timer, whatever the host runs). The script
 is idempotent and safe to run while the server is serving.
@@ -315,7 +325,10 @@ docker compose restart agave
 
 Add `--store PATH` to `restore` when the server was started with
 `--conv-store PATH`; without it the restore installs the backup at the
-default path and leaves the relocated store untouched.
+default path and leaves the relocated store untouched. Stop the server
+first (`docker compose stop agave`, or however it runs): it holds the store
+in memory, and a restore installed under it is overwritten by its next
+save.
 
 `restore` verifies the backup before touching anything, refuses a file that is
 truncated, unbalanced, over the load cap, or written in a different envelope
