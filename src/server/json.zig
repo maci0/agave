@@ -179,9 +179,12 @@ fn isJsonNumberChar(c: u8) bool {
 }
 
 /// Index just past a JSON number starting at `start`, capped at `max_json_number_chars`.
-fn scanJsonNumberEnd(json: []const u8, start: usize) usize {
+/// Returns null when the number continues past the cap: parsing the capped
+/// prefix would silently return a different value (1e00...01 reads as 1).
+fn scanJsonNumberEnd(json: []const u8, start: usize) ?usize {
     var end = start;
     while (end < json.len and end - start < max_json_number_chars and isJsonNumberChar(json[end])) : (end += 1) {}
+    if (end < json.len and end - start == max_json_number_chars and isJsonNumberChar(json[end])) return null;
     return end;
 }
 
@@ -194,7 +197,7 @@ pub fn extractIntField(json: []const u8, field: []const u8) ?usize {
     const needle = quoteFieldKey(&buf, field) orelse return null;
     var search_start: usize = 0;
     while (findFieldValuePos(json, needle, &search_start)) |val_pos| {
-        const end = scanJsonNumberEnd(json, val_pos);
+        const end = scanJsonNumberEnd(json, val_pos) orelse continue;
         if (end == val_pos) continue;
         const raw = json[val_pos..end];
         if (std.fmt.parseInt(usize, raw, 10)) |v| return v else |_| {}
@@ -215,7 +218,7 @@ pub fn extractFloatField(json: []const u8, field: []const u8) ?f32 {
     const needle = quoteFieldKey(&buf, field) orelse return null;
     var search_start: usize = 0;
     while (findFieldValuePos(json, needle, &search_start)) |val_pos| {
-        const end = scanJsonNumberEnd(json, val_pos);
+        const end = scanJsonNumberEnd(json, val_pos) orelse continue;
         if (end == val_pos) continue;
         const v = std.fmt.parseFloat(f32, json[val_pos..end]) catch continue;
         if (!std.math.isFinite(v)) continue;
@@ -1561,6 +1564,16 @@ test "extractFloatField skips false matches" {
     try std.testing.expect(@abs(result.? - 0.7) < 0.001);
 }
 
+test "extractBoolField ignores escaped key inside string value" {
+    // The escaped \"stream\": true inside the note value is string content,
+    // not a key. The real "stream" key is false, so the answer must be false.
+    const json = "{\"note\": \"see \\\"stream\\\": true\", \"stream\": false}";
+    try std.testing.expect(!extractBoolField(json, "stream"));
+    // And the mirror: false inside the note must not hide a real true.
+    const json2 = "{\"note\": \"see \\\"stream\\\": false\", \"stream\": true}";
+    try std.testing.expect(extractBoolField(json2, "stream"));
+}
+
 test "extractBoolField with spaces around colon" {
     const json = "{\"stream\" : true}";
     try std.testing.expect(extractBoolField(json, "stream"));
@@ -1778,6 +1791,30 @@ test "extractIntField accepts whole JSON numbers including scientific" {
     // Fractional values must not truncate ({\"n\": 1.5} used to parse as 1)
     try std.testing.expect(extractIntField("{\"n\": 1.5}", "n") == null);
     try std.testing.expect(extractIntField("{\"n\": 1e999}", "n") == null);
+}
+
+test "extractIntField does not truncate a number past the scan cap" {
+    // 33-char valid JSON number: 1e followed by 30 zeros and a 1 is 10.
+    // Scanning only the first 32 chars reads 1e00...0 = 1 instead.
+    var body_buf: [48]u8 = undefined;
+    var pos: usize = 0;
+    for ("{\"n\": 1e") |c| {
+        body_buf[pos] = c;
+        pos += 1;
+    }
+    for (0..30) |_| {
+        body_buf[pos] = '0';
+        pos += 1;
+    }
+    body_buf[pos] = '1';
+    pos += 1;
+    body_buf[pos] = '}';
+    pos += 1;
+    const body = body_buf[0..pos];
+    const got = extractIntField(body, "n");
+    // Either the exact value or refusal is acceptable; the truncated
+    // prefix value 1 is not.
+    if (got) |v| try std.testing.expectEqual(@as(usize, 10), v);
 }
 
 test "formatFiniteF32 rejects Inf and NaN" {

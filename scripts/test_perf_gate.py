@@ -113,6 +113,18 @@ class CheckEntry(unittest.TestCase):
             perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertIn("no decode tokens", str(caught.exception))
 
+    def test_zero_baseline_is_refused(self) -> None:
+        # A recorded baseline of 0 makes the floor 0, so any measured run
+        # passes no matter how slow. That is the poisoned recording the
+        # zero-token refusal exists to keep out, arriving from the other side.
+        entry = dict(self.ENTRY, decode_tps=0.0)
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(50.0)),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("baseline", str(caught.exception))
+
     def test_missing_decode_tps_is_refused(self) -> None:
         with (
             patch.object(perf_gate, "run_benchmark", return_value={"decode_tokens": 512}),

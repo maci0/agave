@@ -206,9 +206,17 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
             baseline_tps = float(baseline)
         except (TypeError, ValueError):
             baseline_tps = math.nan
-        if not math.isfinite(baseline_tps) or baseline_tps <= 0.0:
-            failures.append(f"{entry['name']}: stored baseline decode_tps {baseline!r} is not a positive finite number; refusing to gate against it")
+        if not math.isfinite(baseline_tps):
+            failures.append(
+                f"{entry['name']}: stored baseline decode_tps {baseline!r} "
+                "is not a positive finite number; refusing to gate against it"
+            )
             baseline = None
+        elif baseline_tps <= 0.0:
+            raise GateError(
+                f"{entry['name']}: baseline decode_tps {baseline!r} is not positive; "
+                "refusing to gate against a zero floor that any run passes"
+            )
         else:
             floor = baseline_tps * (1.0 - tolerance / 100.0)
             if decode_tps < floor:
