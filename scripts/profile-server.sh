@@ -75,7 +75,7 @@ xctrace export \
     2>/dev/null || true
 
 if [[ -s "$TMP_XML" ]]; then
-    uv run "$ROOT/scripts/xctrace_report.py" hot "$TMP_XML" --top "$HOT_N"
+    uv run --script "$ROOT/scripts/xctrace_report.py" hot "$TMP_XML" --top "$HOT_N"
 else
     # An empty export is a failed capture, not a quiet profile: exiting 0
     # here let a wrapper read success from a trace with no samples.

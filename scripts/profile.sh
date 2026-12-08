@@ -131,7 +131,7 @@ if [[ "$TEMPLATE" == "Time Profiler" || "$TEMPLATE" == "CPU Profiler" ]]; then
         2>/dev/null || true
 
     if [[ -s "$TMP_XML" ]]; then
-        uv run "$ROOT/scripts/xctrace_report.py" hot "$TMP_XML" --top "$HOT_N"
+        uv run --script "$ROOT/scripts/xctrace_report.py" hot "$TMP_XML" --top "$HOT_N"
     else
         # Empty export from a recorded trace is a failed capture, not an
         # idle program; fail closed like profile-gpu.sh does.
@@ -147,7 +147,7 @@ elif [[ "$TEMPLATE" == "Metal System Trace" ]]; then
         --output "$TMP_XML" \
         2>/dev/null || true
     if [[ -s "$TMP_XML" ]]; then
-        uv run "$ROOT/scripts/xctrace_report.py" labels "$TMP_XML"
+        uv run --script "$ROOT/scripts/xctrace_report.py" labels "$TMP_XML"
     else
         echo "profile: no GPU data exported from '$TRACE_FILE' (empty capture is a failure, not an idle GPU)" >&2
         exit 1

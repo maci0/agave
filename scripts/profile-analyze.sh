@@ -48,7 +48,7 @@ xctrace export \
 
 [[ ! -s "$TMP" ]] && { echo "profile-analyze: no time-profile data exported from '$TRACE' (empty capture is a failure, not a result)" >&2; exit 1; }
 
-uv run "$ROOT/scripts/xctrace_report.py" hot "$TMP" --top "$HOT_N" --filter "$FILTER"
+uv run --script "$ROOT/scripts/xctrace_report.py" hot "$TMP" --top "$HOT_N" --filter "$FILTER"
 
 echo ""
 echo "Full analysis: open '$TRACE'"

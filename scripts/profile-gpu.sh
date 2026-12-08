@@ -64,4 +64,4 @@ xctrace export --input "$OUTPUT" \
     exit 1
 }
 
-uv run "$ROOT/scripts/xctrace_report.py" gpu "$TMP_G" "$OUTPUT"
+uv run --script "$ROOT/scripts/xctrace_report.py" gpu "$TMP_G" "$OUTPUT"

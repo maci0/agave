@@ -122,6 +122,20 @@ if [[ "$epoch" != "$expected_epoch" ]]; then
 fi
 echo "Debian snapshot day OK: $from_day (SOURCE_DATE_EPOCH=$epoch)"
 
+# CI release builds (cross-compile matrix) must carry the same epoch: the
+# workflow env pins it, and a bump of the Dockerfile day must move both, or
+# the host-built and image-built binaries disagree on any timestamp.
+ci_epoch="$(sed -n 's/^[[:space:]]*SOURCE_DATE_EPOCH:[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' .github/workflows/ci.yml | head -n1)"
+if [[ -z "$ci_epoch" ]]; then
+    echo "check-pins: could not parse SOURCE_DATE_EPOCH from .github/workflows/ci.yml env; pin it there to the Dockerfile epoch ($epoch)" >&2
+    exit 1
+fi
+if [[ "$ci_epoch" != "$epoch" ]]; then
+    echo "check-pins: .github/workflows/ci.yml SOURCE_DATE_EPOCH ($ci_epoch) != Dockerfile SOURCE_DATE_EPOCH ($epoch)" >&2
+    exit 1
+fi
+echo "CI SOURCE_DATE_EPOCH OK: $ci_epoch (.github/workflows/ci.yml env matches Dockerfile)"
+
 # Apt sources must be HTTPS in both stages. The snapshot day pins which
 # packages apt resolves, but an http:// source has no TLS: a network attacker
 # (or a hostile mirror redirect) between builder and snapshot.debian.org can

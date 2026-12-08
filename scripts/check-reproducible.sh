@@ -84,19 +84,27 @@ mkdir -p "$SRC_B"
 # `--exclude=./models` against `./src/models` as well, so the exclude form
 # silently dropped every model source and the copy failed to build. Naming the
 # roots to copy is anchored on both bsdtar and GNU tar.
+# .git/ and .agave-cache/ are also skipped: they hold the full history and
+# the plaintext conversation store. A plain `cp -r`-style copy of build B's
+# tree is state a previous build left behind (zig-out, caches, scratch
+# outputs), so name only the inputs a build reads: the tracked sources. That
+# keeps a developer-local file from changing build B, and keeps the gate a
+# test of the checked-in tree rather than of whatever else is in the root.
 copy_roots=()
-while IFS= read -r entry; do
+while IFS= read -r entry || [[ -n "$entry" ]]; do
     case "$entry" in
-        .git | .zig-cache | zig-out | zig-out-linux | node_modules | models | .agave-cache | .venv) continue ;;
-        # These names reach tar as positional arguments. A dash-leading entry
-        # would be read as a flag, so refuse rather than smuggle one in.
+        "") continue ;;
         -*)
             echo "error: refusing to copy build root entry with a leading dash: $entry" >&2
             exit 1
             ;;
     esac
     copy_roots+=("$entry")
-done < <(ls -A "$ROOT")
+done < <(git -C "$ROOT" ls-files 2>/dev/null)
+if [[ "${#copy_roots[@]}" -eq 0 ]]; then
+    echo "error: git ls-files returned no tracked files under $ROOT; refusing to build B from a copy that may not match the source" >&2
+    exit 1
+fi
 tar -C "$ROOT" -cf - -- "${copy_roots[@]}" | tar -C "$SRC_B" -xf -
 
 echo "== Build A: $ROOT"

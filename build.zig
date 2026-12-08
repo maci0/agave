@@ -89,6 +89,10 @@ pub fn build(b: *std.Build) void {
             cmd.setEnvironmentVariable("TZ", "UTC");
             cmd.setEnvironmentVariable("PYTHONHASHSEED", "0");
             cmd.setEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+            // A build step's stdout is piped, not a terminal, so it must never
+            // carry ANSI escapes from an ambient FORCE_COLOR/TTY. Pin color off
+            // the same way: local and CI output stay byte-identical.
+            cmd.setEnvironmentVariable("NO_COLOR", "1");
         }
     }.pin;
     const pythonCmd = struct {
