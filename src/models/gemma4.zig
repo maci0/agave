@@ -2521,12 +2521,11 @@ pub const Gemma4Model = struct {
         self.perf.end(.rms_norm, t0);
 
         // ── Router: operates on hidden (residual), with its own norm+scale ──
-        // Step 1: RMS-norm the residual (plain, no learned weights)
         var t = self.perf.start();
         self.be.sync(); // Need to read hidden on CPU for router norm
         rmsNormPlain(self.router_input.ptr, self.hidden.ptr, e, self.rms_eps);
 
-        // Step 2: Scale by 1/sqrt(n_embd).
+        // Scale by 1/sqrt(n_embd).
         // Note: ffn_gate_inp.scale in GGUF may be a quantization companion tensor,
         // not the architectural router scale. Only apply if it's the right shape
         // (n_embd elements = architectural scale, not quantization block scales).
@@ -2548,13 +2547,11 @@ pub const Gemma4Model = struct {
             math_ops.simdScaleF32(self.router_input.ptr, inv_sqrt_embd, e);
         }
 
-        // Step 3: Project to expert logits
         const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
         self.doGemv(self.router_input.ptr, rw, self.router_buf.ptr, n_exp, e);
         self.be.sync();
         self.perf.end(.gemv_ffn, t);
 
-        // Step 4: Softmax + top-k selection (stack-allocated, no heap)
         softmaxInPlace(self.router_buf[0..n_exp]);
 
         var top_experts: [max_active_experts]usize = undefined;
@@ -2915,7 +2912,6 @@ pub const Gemma4Model = struct {
         const total_ple_dim: usize = nl * pd;
         const e: usize = self.n_embd;
 
-        // Step 1: Token identity lookup, per_layer_token_embd.weight [total_ple_dim, vocab]
         const ple_embd_t = self.fmt.getTensor("per_layer_token_embd.weight") orelse @panic(ple_tensor_panic);
         // Embedding lookup: extract row `tok` of size total_ple_dim
         self.be.embLookup(.{ .data = ple_embd_t.data_ptr, .dtype = ple_embd_t.dtype }, tok, self.ple_combined.ptr, total_ple_dim);
@@ -2925,7 +2921,6 @@ pub const Gemma4Model = struct {
         const emb_scale = self.ple_embd_scale;
         for (self.ple_combined[0..total_ple_dim]) |*v| v.* *= emb_scale;
 
-        // Step 2: Context projection, per_layer_model_proj @ hidden
         const proj_t = self.fmt.getTensor("per_layer_model_proj.weight") orelse @panic(ple_tensor_panic);
         // Use attn_out as temp (max_qkv_dim >= total_ple_dim for these models).
         const ctx_proj = self.attn_out[0..total_ple_dim];
@@ -2950,7 +2945,6 @@ pub const Gemma4Model = struct {
             }
         }
 
-        // Step 3: Combine (context_projection + token_identity) * 1/sqrt(2)
         for (0..total_ple_dim) |i| {
             self.ple_combined[i] = (self.ple_combined[i] + ctx_proj[i]) * ple_combination_scale;
         }

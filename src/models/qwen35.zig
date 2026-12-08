@@ -1873,7 +1873,6 @@ pub const Qwen35Model = struct {
                 }
 
                 // Local TP: dual-rank sequential + local all-reduce
-                // Step 1: Pre-MLP norm (shared)
                 {
                     const nt = self.perf.start();
                     if (self.has_post_attn_norm) {
@@ -1891,7 +1890,6 @@ pub const Qwen35Model = struct {
                 // Save normed hidden2 for rank 1
                 @memcpy(self.scores_buf[0..e], self.hidden2[0..e]);
 
-                // Step 2: Rank 0 FFN compute
                 self.tp_rank = 0;
                 try self.ffnCompute(l);
                 self.be.sync();
@@ -1901,12 +1899,10 @@ pub const Qwen35Model = struct {
                 @memcpy(self.hidden2[0..e], self.scores_buf[0..e]);
                 self.be.invalidateActivation(self.hidden2.ptr);
 
-                // Step 3: Rank 1 FFN compute
                 self.tp_rank = 1;
                 try self.ffnCompute(l);
                 self.be.sync();
 
-                // Step 4: All-reduce: hidden2 += rank0_partial
                 for (0..e) |i| self.hidden2[i] += self.attn_out[i];
                 self.be.invalidateActivation(self.hidden2.ptr);
                 self.tp_rank = 0;

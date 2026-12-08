@@ -1741,10 +1741,8 @@ pub const Ds4Model = struct {
 
         if (!skip_gpu) {
             const ql: usize = self.q_lora_rank;
-            // Step 1: Project q_compressed → indexer queries [inh * ihd] via W^IUQ
             const wiq = try self.layerTensorReq(li, "attn_indexer_q_b.weight");
             self.doGemv(self.q_compressed.ptr, wiq, self.lid_query.ptr, inh * ihd, ql);
-            // Step 2: Project hidden → per-head weights [inh] via W^w.
             // Optional: heads weigh equally without it.
             if (self.layerTensor(li, "attn_indexer_proj.weight")) |ww| {
                 self.doGemv(self.hidden.ptr, ww, self.lid_head_w.ptr, inh, self.n_embd);
@@ -1754,7 +1752,6 @@ pub const Ds4Model = struct {
             self.be.sync();
         }
 
-        // Step 3: Multi-head ReLU scoring: I_{s} = Σ_h w_h · ReLU(q_h · K^IComp_s)
         // Head-outer loop: keeps qh in registers across all groups (better locality).
         // Uses @mulAdd for FMA in dot product inner loop.
         const V8 = @Vector(8, f32);
@@ -1775,7 +1772,6 @@ pub const Ds4Model = struct {
             }
         }
 
-        // Step 4: Top-k selection (partial sort)
         const n_sel = @min(itk, n_groups);
         topKIndices(self.lid_scores[0..n_groups], self.lid_topk_ids[0..n_sel]);
     }

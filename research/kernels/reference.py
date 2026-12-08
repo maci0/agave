@@ -12,13 +12,11 @@ import math
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
-    """RMS normalization: x / sqrt(mean(x^2) + eps) * weight"""
     rms = torch.sqrt(torch.mean(x * x) + eps)
     return (x / rms) * weight
 
 
 def silu(x: torch.Tensor) -> torch.Tensor:
-    """SiLU activation: x * sigmoid(x)"""
     return x * torch.sigmoid(x)
 
 
@@ -54,11 +52,9 @@ def rope(
     for h in range(n_heads):
         base = h * head_dim
         for i in range(half):
-            # Q
             r, im = q[base + i].item(), q[base + i + half].item()
             q_out[base + i] = r * cos_vals[i] - im * sin_vals[i]
             q_out[base + i + half] = r * sin_vals[i] + im * cos_vals[i]
-            # K
             r, im = k[base + i].item(), k[base + i + half].item()
             k_out[base + i] = r * cos_vals[i] - im * sin_vals[i]
             k_out[base + i + half] = r * sin_vals[i] + im * cos_vals[i]
@@ -162,7 +158,6 @@ def sdpa_online(
 
 
 def gemv_f32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Matrix-vector multiply: y = W @ x"""
     return w @ x
 
 
@@ -174,53 +169,40 @@ def swiglu_fused(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor) -> t
 
 
 def argmax(x: torch.Tensor) -> int:
-    """Index of maximum element."""
     return torch.argmax(x).item()
 
 
-# ============================================================================
 # Elementwise & Math Operations
-# ============================================================================
 
 
 def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Vector add: out = a + b"""
     return a + b
 
 
 def mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Vector multiply: out = a * b"""
     return a * b
 
 
 def sigmoid(x: torch.Tensor) -> torch.Tensor:
-    """Sigmoid: 1 / (1 + exp(-x))"""
     return torch.sigmoid(x)
 
 
 def softplus(x: torch.Tensor) -> torch.Tensor:
-    """Softplus: log(1 + exp(x)), numerically stable"""
     return F.softplus(x)
 
 
-# ============================================================================
 # Normalization Operations
-# ============================================================================
 
 
 def softmax(x: torch.Tensor) -> torch.Tensor:
-    """Softmax: exp(x - max) / sum(exp(x - max))"""
     return F.softmax(x, dim=0)
 
 
 def l2_norm(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-    """L2 normalization: x / sqrt(sum(x^2) + eps)"""
     return x / torch.sqrt(torch.sum(x * x) + eps)
 
 
-# ============================================================================
 # Embedding
-# ============================================================================
 
 
 def embedding_lookup(table: torch.Tensor, idx: int) -> torch.Tensor:
@@ -228,9 +210,7 @@ def embedding_lookup(table: torch.Tensor, idx: int) -> torch.Tensor:
     return table[idx].clone()
 
 
-# ============================================================================
 # SSM Operations
-# ============================================================================
 
 
 def conv1d_causal(x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -243,7 +223,6 @@ def conv1d_causal(x: torch.Tensor, weight: torch.Tensor, state: torch.Tensor) ->
 
     Implementation: shift state left, append x at end, dot product with weight.
     """
-    weight.shape[0]
     n_ch = weight.shape[1]
 
     new_state = state.clone()
@@ -276,18 +255,13 @@ def deltanet_recurrence(
     Update: S' = S + beta * (v - S @ k) outer k
     Output: o = S' @ q
     """
-    # Compute error: v - S @ k
     error = v - state @ k
-    # Outer product update: S += beta * error @ k^T
     new_state = state + beta * torch.outer(error, k)
-    # Output
     output = new_state @ q
     return output, new_state
 
 
-# ============================================================================
 # MoE Routing
-# ============================================================================
 
 
 def moe_routing_topk(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -299,7 +273,6 @@ def moe_routing_topk(logits: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.
     """
     probs = F.softmax(logits, dim=0)
     topk_vals, topk_idx = torch.topk(probs, k)
-    # Renormalize weights to sum to 1
     topk_weights = topk_vals / topk_vals.sum()
     return topk_idx, topk_weights
 
@@ -313,9 +286,7 @@ def moe_routing_sigmoid(logits: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(logits)
 
 
-# ============================================================================
 # Quantization (Dequantization)
-# ============================================================================
 
 
 def fp8_e4m3_dequant(data: torch.Tensor) -> torch.Tensor:
@@ -333,10 +304,8 @@ def fp8_e4m3_dequant(data: torch.Tensor) -> torch.Tensor:
         exp = (bits >> 3) & 0xF
         mantissa = bits & 0x7
         if exp == 0:
-            # Subnormal
             result[i] = sign * (mantissa / 8.0) * (2.0**-6)
         elif exp == 15:
-            # NaN (E4M3 has no inf)
             result[i] = float("nan") if mantissa != 0 else sign * 448.0
         else:
             result[i] = sign * (1.0 + mantissa / 8.0) * (2.0 ** (exp - 7))
@@ -358,7 +327,6 @@ def fp8_e5m2_dequant(data: torch.Tensor) -> torch.Tensor:
         exp = (bits >> 2) & 0x1F
         mantissa = bits & 0x3
         if exp == 0:
-            # Subnormal
             result[i] = sign * (mantissa / 4.0) * (2.0**-14)
         elif exp == 31:
             result[i] = float("inf") * sign if mantissa == 0 else float("nan")
@@ -377,7 +345,6 @@ def nvfp4_dequant(data: torch.Tensor, scales: torch.Tensor, tensor_scale: float 
 
     E2M1 nibble format: 1 sign, 2 exponent, 1 mantissa.
     """
-    # E2M1 lookup table (4 bits → f32)
     e2m1_table = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
 
     n_bytes = data.shape[0]
@@ -396,9 +363,7 @@ def nvfp4_dequant(data: torch.Tensor, scales: torch.Tensor, tensor_scale: float 
     return result
 
 
-# ============================================================================
 # Paged Attention
-# ============================================================================
 
 
 def paged_sdpa(
@@ -430,7 +395,6 @@ def paged_sdpa(
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
 
-    n_kv_heads * head_dim
     hpg = n_heads // n_kv_heads
     output = torch.zeros(n_heads * head_dim)
 

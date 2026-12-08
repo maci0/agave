@@ -365,8 +365,7 @@ pub fn dflash2HybridNgram(
 /// Qwen35, Llama4, DeepSeek4, and Qwen4Exp all do);
 /// otherwise this falls back to the post-norm getHiddenState().
 pub fn draftEagle(state: *SpecState, target_model: Model, draft_model: Model, last_token: u32, pre_norm: bool) u32 {
-    // Step 0: get target model's hidden state from the PREVIOUS target forward pass.
-    // The caller is responsible for having called target.forward() before this.
+    // Caller must have run target.forward() first; hidden state is from that pass.
     var context_hidden = if (pre_norm) target_model.getPreNormHiddenState() else target_model.getHiddenState();
 
     var tok = last_token;
