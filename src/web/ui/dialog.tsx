@@ -27,11 +27,15 @@ type DialogContentProps = ComponentProps<typeof Content> & {
   hideClose?: boolean;
 };
 
-/** The centered card. Only top and left are pinned: `inset-1/2` would also
- *  pin bottom and right at 50%, which collapses the box to zero height. */
+/** The centered card. Only top and the inline-start edge are pinned:
+ *  `inset-1/2` would also pin the inline-end and bottom edges at 50%, which
+ *  collapses the box to zero height. The inline-start pin keeps the card
+ *  centered in an RTL page too: `left-1/2` with a physical `-translate-x-1/2`
+ *  still centers, but `start-1/2` resolves to `right` there, so the shift
+ *  must follow it (`translate-x` has no logical twin, hence the RTL flip). */
 /* Width is the --container-dialog token; the 85dvh cap has no token of its own. */
 const centerClass =
-  'top-1/2 left-1/2 w-dialog max-h-[85dvh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg p-7';
+  'top-1/2 start-1/2 w-dialog max-h-[85dvh] -translate-x-1/2 -translate-y-1/2 rtl:translate-x-1/2 overflow-y-auto rounded-lg p-7';
 
 const overlayClass =
   'fixed inset-0 z-40 bg-scrim transition-opacity duration-fast data-[state=closed]:opacity-0 data-[state=open]:opacity-100';

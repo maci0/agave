@@ -13,6 +13,19 @@
   var default_max_tokens = 100;
   var max_tokens_cap = 4096;
   var max_prompt_bytes = 256 * 1024;
+  var fmtBytes = (bytes) => bytes.toLocaleString(undefined, {
+    style: "unit",
+    unit: "byte",
+    unitDisplay: "long",
+    maximumFractionDigits: 0
+  });
+  var fmtMegabytes = (bytes) => (bytes / 1e6).toLocaleString(undefined, {
+    style: "unit",
+    unit: "megabyte",
+    unitDisplay: "short",
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1
+  });
   var output_buf_size = 16384;
   var default_wasm_url = "agave.wasm";
   var wasm_err = {
@@ -270,7 +283,7 @@
       }
       this.#ctx = newCtx;
       this.#init_message = initMessage;
-      console.log(`Model loaded: ${(data.byteLength / 1024 / 1024).toFixed(1)} MB, ${this.#init_message}`);
+      console.log(`Model loaded: ${fmtMegabytes(data.byteLength)}, ${this.#init_message}`);
     }
     async generate(prompt, options = {}) {
       if (!this.#wasm) {
@@ -289,7 +302,7 @@
       const encoder = new TextEncoder;
       const promptBytes = encoder.encode(prompt);
       if (promptBytes.length > max_prompt_bytes) {
-        throw new AgaveError("invalid_argument", `Prompt exceeds the ${max_prompt_bytes}-byte limit`);
+        throw new AgaveError("invalid_argument", `Prompt exceeds the ${fmtBytes(max_prompt_bytes)} limit`);
       }
       let promptPtr = 0;
       try {

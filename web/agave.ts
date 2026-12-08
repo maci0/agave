@@ -100,6 +100,29 @@ const max_tokens_cap = 4096;
  * buffer and the WASM allocation a caller can force to a known size. */
 const max_prompt_bytes = 256 * 1024;
 
+/* Locale byte/megabyte labels, matching `fmtBytes`/`fmtMegabytes` in
+ * `src/web/chat/format.ts`. Inlined rather than imported: this SDK is a
+ * standalone script (`moduleDetection: legacy`) that installs `AgaveEngine`
+ * on `globalThis` for the shell, and an import would turn it into a module
+ * and drop that global. `toLocaleString` with a unit style supplies the
+ * grouping, decimal mark, and unit spacing the reader's locale writes, so
+ * no caller pastes on " MB" or "-byte". */
+const fmtBytes = (bytes: number): string =>
+  bytes.toLocaleString(undefined, {
+    style: 'unit',
+    unit: 'byte',
+    unitDisplay: 'long',
+    maximumFractionDigits: 0,
+  });
+const fmtMegabytes = (bytes: number): string =>
+  (bytes / 1_000_000).toLocaleString(undefined, {
+    style: 'unit',
+    unit: 'megabyte',
+    unitDisplay: 'short',
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+
 /** Scratch buffer for `agave_get_output` (matches `max_output_bytes` in wasm_entry). */
 const output_buf_size = 16_384;
 
@@ -463,7 +486,7 @@ class AgaveEngine {
     this.#init_message = initMessage;
 
     // oxlint-disable-next-line no-console -- engine diagnostics for WASM debugging
-    console.log(`Model loaded: ${(data.byteLength / 1024 / 1024).toFixed(1)} MB, ${this.#init_message}`);
+    console.log(`Model loaded: ${fmtMegabytes(data.byteLength)}, ${this.#init_message}`);
   }
 
   /**
@@ -503,7 +526,7 @@ class AgaveEngine {
     if (promptBytes.length > max_prompt_bytes) {
       throw new AgaveError(
         'invalid_argument',
-        `Prompt exceeds the ${max_prompt_bytes}-byte limit`,
+        `Prompt exceeds the ${fmtBytes(max_prompt_bytes)} limit`,
       );
     }
 
