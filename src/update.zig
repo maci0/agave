@@ -409,8 +409,10 @@ fn fetchBody(
         .privileged_headers = priv_headers,
     });
     defer req.deinit();
-    try req.sendBodiless();
+    // Timeout before sendBodiless/receiveHead: a peer that accepts then never
+    // reads or responds would otherwise block untimed.
     setFetchSocketTimeout(req, fetch_stall_timeout_sec);
+    try req.sendBodiless();
 
     var redirect_buf: [8 * 1024]u8 = undefined;
     var response = try req.receiveHead(&redirect_buf);

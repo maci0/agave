@@ -873,11 +873,14 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
         return PullError.HttpRequestFailed;
     };
     defer req.deinit();
+    // Timeout before sendBodiless: a peer that accepts then never reads would
+    // otherwise block the request-head write untimed, and receiveHead below
+    // can hang while the server withholds the status line.
+    setSocketReadTimeout(req, api_stall_timeout_sec);
     req.sendBodiless() catch |err| {
         eprint("Error: HTTP request failed: {}\n", .{err});
         return PullError.HttpRequestFailed;
     };
-    setSocketReadTimeout(req, api_stall_timeout_sec);
 
     // Cap the listing body while reading. Checking length after
     // `toOwnedSlice` still allocated the full payload (CWE-400).
@@ -1334,6 +1337,8 @@ fn downloadFileOnce(
     };
     defer req.deinit();
 
+    // Timeout before sendBodiless/receiveHead for the same reason as httpGet.
+    setSocketReadTimeout(req, download_stall_timeout_sec);
     req.sendBodiless() catch |err| {
         eprint("Error: download request failed: {}\n", .{err});
         return PullError.HttpRequestFailed;

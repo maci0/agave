@@ -574,9 +574,14 @@ fn writeCalFile(io: Io, result: *const CalibrationResult, path: []const u8) !voi
     try writeF32Le(file, io, result.concentration, &offset);
 
     // Crash-safe publish: fsync tmp, close, rename over the live .cal, fsync dir.
+    // Raw close checked like durable_file.closeFdChecked: `Io.File.close`
+    // returns void and drops its error, but a close failure on a write handle
+    // can mean buffered bytes never reached disk, so the rename must not
+    // publish a truncated .cal. fd_open cleared first so the errdefer does
+    // not close a released descriptor again.
     try durable.syncFd(file.handle);
-    file.close(io);
     fd_open = false;
+    if (std.c.close(file.handle) != 0) return error.CloseFailed;
     try Io.Dir.rename(Io.Dir.cwd(), tmp_path, Io.Dir.cwd(), path, io);
     try durable.syncParent(path);
 }
