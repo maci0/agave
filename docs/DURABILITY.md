@@ -220,6 +220,35 @@ partitions of one disk pass it and do not survive losing the disk.
 `restore` makes no such check: it installs at the live path wherever the
 tier was read from.
 
+A different filesystem on the same host is still the same failure domain:
+losing the host, the account, or the disk loses the live store and its
+tier together, and the backup unit runs as the server user, so that
+credential can delete both. Copy the tier off the host on a schedule the
+host does not control the destination of. This repository provisions no
+such destination; the operator supplies one (a second host, an object
+store the backup user cannot delete from, a removable disk kept
+elsewhere) and copies with whatever client that destination already
+has. Copying the whole tier is enough, because `restore` reads any file
+that verifies and `check` verifies the copies it finds:
+
+```bash
+# Example only: replace the destination with the operator's own. Run from
+# the host scheduler, not from inside the backup unit, so a compromised
+# server user cannot reach the destination credentials.
+rsync -a --delete --chmod=F600,D700 "$AGAVE_BACKUP_DIR"/ backup@second-host:/srv/agave-backups/
+```
+
+`--delete` mirrors the tier, including rotation: a pruned dated copy
+leaves the off-host tier too, so the off-host RPO for a deleted
+conversation is still bounded by `AGAVE_KEEP` on the tier that was copied.
+Without `--delete` the off-host copy keeps pruned points in time and
+grows without bound. Either way the destination account must not be
+writable by the server user that runs `backup`; a copy the same
+credential can delete is a second copy, not a second failure domain.
+Restore from the off-host tier by pointing `AGAVE_BACKUP_DIR` at it and
+running `verify` before `restore` (Restore below); the tier layout is
+the same.
+
 Put it on a schedule (cron, systemd timer, whatever the host runs). The script
 is idempotent and safe to run while the server is serving.
 
@@ -472,6 +501,7 @@ zig build conv-store-backup-test     # backup, verify, reject-truncated,
                                     # per-kind snapshot retention,
                                     # slot+collision snapshot names,
                                     # stale tmp cleanup,
+                                    # stale drill scratch cleanup,
                                     # check verifies every dated copy
 scripts/conv-store-backup.sh --self-test   # same, standalone
 ```

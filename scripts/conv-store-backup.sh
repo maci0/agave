@@ -129,8 +129,11 @@ fi
 if [[ ! "$KEEP_SNAPSHOT" =~ ^[1-9][0-9]*$ ]]; then
     die "AGAVE_KEEP_SNAPSHOT must be a positive integer, got '${KEEP_SNAPSHOT}'"
 fi
-if [[ ! "$MAX_AGE_HOURS" =~ ^[0-9]+$ ]]; then
-    die "AGAVE_MAX_AGE_HOURS must be a non-negative integer, got '${MAX_AGE_HOURS}'"
+# Positive like KEEP: 0 makes max_age_seconds 0, so `check` fails every
+# backup older than a second. That reads as a stopped job on a healthy tier
+# and trains the operator to ignore the alert this command exists to raise.
+if [[ ! "$MAX_AGE_HOURS" =~ ^[1-9][0-9]*$ ]]; then
+    die "AGAVE_MAX_AGE_HOURS must be a positive integer, got '${MAX_AGE_HOURS}'"
 fi
 # Only 1 permits a same-filesystem backup_dir (assert_separate_fs). A value
 # like AGAVE_ALLOW_SAME_FS=true silently keeps the refusal on, so reject
@@ -685,6 +688,32 @@ clean_stale_tmps() {
         [[ -f "$stale" ]] || continue
         rm -f -- "$stale" || die "cannot remove stale backup tmp $stale"
         note "removed stale backup tmp $stale left by a killed run"
+    done
+    # A killed drill strands its whole scratch dir the same way: the EXIT
+    # trap never fires on SIGKILL, so `.drill.*` holding a full verified
+    # copy of the newest backup survived every later run, matched no tier
+    # name, and sat in the tier uncounted by `check` and unpruned by
+    # `backup` forever. Also a directory, so the file loop above misses it.
+    # do_drill takes no tier lock, hence the age guard below.
+    local stale_dir
+    for stale_dir in "$dir"/.drill.*; do
+        [[ -d "$stale_dir" && ! -L "$stale_dir" ]] || continue
+        # A drill stopped but not killed (SIGSTOP, debugger, wedged host)
+        # still holds its scratch dir and has not finished. Deleting it
+        # mid-drill fails that drill's copy_atomic rename and reports a
+        # restore-path failure that is really this cleanup. Only remove
+        # scratch older than ORPHAN_TMP_MIN_AGE_SEC, the same in-flight
+        # guard backup applies to server tmps beside the live store: a
+        # younger dir may be a slow drill still copying a large store.
+        local stale_mtime stale_age_sec
+        stale_mtime="$(mtime_of "$stale_dir")" || continue
+        stale_age_sec=$(( $(date -u +%s) - ${stale_mtime%%.*} ))
+        if (( stale_age_sec < ORPHAN_TMP_MIN_AGE_SEC )); then
+            note "kept recent drill scratch $stale_dir (${stale_age_sec}s old); it may be a drill in flight, not a leftover"
+            continue
+        fi
+        rm -rf -- "$stale_dir" || die "cannot remove stale drill scratch $stale_dir"
+        note "removed stale drill scratch $stale_dir left by a killed drill"
     done
 }
 
@@ -1244,6 +1273,26 @@ do_self_test() {
         echo "self-test FAILED: backup left a stale tmp copy in the tier" >&2
         status=1
     }
+    # A killed drill strands its scratch dir the same way (the EXIT trap
+    # never fires on SIGKILL): a full copy of the newest backup in no tier,
+    # so the next backup must remove an aged one and keep a fresh one that
+    # may still be a drill in flight.
+    mkdir -p -- "$tmp/backups/.drill.stale" "$tmp/backups/.drill.fresh"
+    printf '%s' '{"version":1,"active_id":0,"next_id":1,"conversations":[]}' \
+        >"$tmp/backups/.drill.stale/conversations.json"
+    printf '%s' '{"version":1,"active_id":0,"next_id":1,"conversations":[]}' \
+        >"$tmp/backups/.drill.fresh/conversations.json"
+    touch -t "$(backdated_stamp 2)" -- "$tmp/backups/.drill.stale" "$tmp/backups/.drill.stale/conversations.json"
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup >/dev/null
+    [[ ! -e "$tmp/backups/.drill.stale" ]] || {
+        echo "self-test FAILED: backup left a killed drill's scratch in the tier" >&2
+        status=1
+    }
+    [[ -e "$tmp/backups/.drill.fresh/conversations.json" ]] || {
+        echo "self-test FAILED: backup removed a fresh drill scratch that may be in flight" >&2
+        status=1
+    }
+    rm -rf -- "$tmp/backups/.drill.fresh"
 
     # The snapshot tier rotates too, and every copy it drops is state the live
     # path does not hold: a quarantined store is the only remaining copy of a
@@ -1491,7 +1540,7 @@ do_self_test() {
             status=1
         fi
     done
-    for bad_age in -1 abc '26h'; do
+    for bad_age in 0 -1 abc '26h'; do
         if AGAVE_MAX_AGE_HOURS="$bad_age" "$self_path" path >/dev/null 2>&1; then
             echo "conv-store-backup: self-test FAILED: accepted AGAVE_MAX_AGE_HOURS='$bad_age'" >&2
             status=1
@@ -1533,7 +1582,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, oversize-live-still-copies-sidecars, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, oversize-live-still-copies-sidecars, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, stale-drill-scratch-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
     fi
     return "$status"
 }
