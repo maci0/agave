@@ -604,6 +604,25 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
+        # Exact pin (scripts/lint-shell.sh owns it, check-pins reconciles):
+        # relying on the runner image left findings gated by image version.
+        # Asset names are shellcheck's own (linux.<arch>), not RUNNER_ARCH
+        # spellings; checksum the tarball before extracting it.
+        run: |
+          case "$(uname -m)" in
+            x86_64) sc_arch=linux.x86_64; sc_sha=6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87 ;;
+            aarch64|arm64) sc_arch=linux.aarch64; sc_sha=324a7e89de8fa2aed0d0c28f3dab59cf84c6d74264022c00c22af665ed1a09bb ;;
+            *) echo "lint-shell CI: unsupported arch $(uname -m)" >&2; exit 1 ;;
+          esac
+          mkdir -p "${RUNNER_TEMP}/shellcheck"
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 120 \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.${sc_arch}.tar.xz" \
+            -o "${RUNNER_TEMP}/shellcheck.tar.xz"
+          echo "${sc_sha}  ${RUNNER_TEMP}/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "${RUNNER_TEMP}/shellcheck.tar.xz" -C "${RUNNER_TEMP}/shellcheck" --strip-components=1
+          echo "${RUNNER_TEMP}/shellcheck" >> "$GITHUB_PATH"
+
+      - name: lint shell scripts
         run: bash scripts/lint-shell.sh
 
   # The stdlib unittest suites under scripts/ and tools/. They need no model

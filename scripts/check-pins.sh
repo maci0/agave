@@ -633,6 +633,7 @@ fi
 # longer allows, and `uv sync --frozen` then installs what the lock says rather
 # than what the manifest pins. `uv lock --check` re-resolves from the lock, so
 # it needs no network.
+uv_pin="0.12.20"
 if ! command -v uv >/dev/null 2>&1; then
     # Fail closed. Skipping here made `zig build check` green without ever
     # checking a lockfile on any machine without uv, and the fmt-check job
@@ -640,9 +641,17 @@ if ! command -v uv >/dev/null 2>&1; then
     # silently. fmt-check now installs the pinned uv (setup-uv, version
     # checked below against ci.yml); a local run without uv fails naming the
     # install, exactly like lint-shell.sh fails without shellcheck.
-    echo "check-pins: uv not on PATH; install uv and rerun (the uv.lock freshness check needs it)" >&2
+    echo "check-pins: uv not on PATH; install uv ${uv_pin} and rerun (the uv.lock freshness check needs it)" >&2
     exit 1
 else
+    # Exact local pin, same rule lint-web applies to bun: a newer uv resolves
+    # the same pyproject to different lock contents than the pinned CI uv
+    # wrote, so `uv lock --check` passing locally proved nothing about CI.
+    uv_got="$(uv --version 2>/dev/null | sed -n 's/^uv \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+    if [[ "$uv_got" != "$uv_pin" ]]; then
+        echo "check-pins: uv ${uv_got:-unknown} != the uv pin (${uv_pin}); install uv ${uv_pin} (CI setup-uv installs it) and rerun" >&2
+        exit 1
+    fi
     # `uv lock --check` also wants a writable cache, and the failure it reports
     # for an unwritable one looks exactly like a stale lock. A sandbox or a
     # container running as a different user cannot open $HOME/.cache/uv, so the
@@ -677,8 +686,8 @@ fi
 # spelling appearing later (a new job's setup-uv in ci.yml, docs-check.yml or
 # golden_tests.yml) is checked by the same loop over .github/workflows/*.yml,
 # not by adding a cell to a table someone must remember to extend. Parsing
-# ci.yml alone left a setup-uv added to another workflow unchecked.
-uv_pin="0.12.20"
+# ci.yml alone left a setup-uv added to another workflow unchecked. uv_pin is
+# defined above the local uv version gate and reused here.
 uv_pins_found=0
 for wf in .github/workflows/*.yml; do
     [[ -e "$wf" ]] || continue
@@ -1110,4 +1119,20 @@ if ! grep -q 'pinEnv(link)' build.zig; then
     echo "check-pins: build.zig ROCm HSACO link step must call pinEnv(link); an unpinned Run step inherits locale/timezone/color from the caller" >&2
     exit 1
 fi
-echo "Run-step env pin OK: pinEnv applied to every Run step, FORCE_COLOR cleared (${run_create_count} Run.create site(s), ${pin_sites} pinEnv site(s))"
+printf '%s\n' "Run-step env pin OK: pinEnv applied to every Run step, FORCE_COLOR cleared (${run_create_count} Run.create site(s), ${pin_sites} pinEnv site(s))"
+
+# ShellCheck is an exact pin in lint-shell.sh and an install step in ci.yml:
+# omitting the install left the lint-shell job on whatever runner image
+# shipped, so findings gated merges by runner version, not by this tree.
+# lint-shell.sh owns the pin; reconciling the workflow spelling here keeps a
+# version bump from editing one and not the other.
+shellcheck_pin="$(sed -n 's/^readonly shellcheck_pin=\([^[:space:]]*\).*/\1/p' scripts/lint-shell.sh | head -n1)"
+if [[ -z "$shellcheck_pin" ]]; then
+    echo "check-pins: could not parse shellcheck_pin from scripts/lint-shell.sh; pin it there and rerun" >&2
+    exit 1
+fi
+if ! grep -q "releases/download/v${shellcheck_pin}/shellcheck-v${shellcheck_pin}" .github/workflows/ci.yml; then
+    echo "check-pins: ci.yml shellcheck install != the shellcheck pin (${shellcheck_pin} in scripts/lint-shell.sh); bump both in the same change" >&2
+    exit 1
+fi
+echo "ShellCheck pin OK: ${shellcheck_pin} (scripts/lint-shell.sh, ci.yml lint-shell install)"

@@ -55,6 +55,7 @@ FIXTURE_FILES = (
     "ruff.toml",
     ".nvmrc",
     "scripts/lint-web.sh",
+    "scripts/lint-shell.sh",
     "scripts/lint-python.sh",
     "scripts/product-version.sh",
     "scripts/check-reproducible.sh",
@@ -122,17 +123,25 @@ class CheckPinsFixture:
         self.rewrite_patch_manifest()
 
         # uv stands in as a stub: `uv lock --check` needs a writable cache and
-        # the network, and none of these cases assert on it. An empty stub that
-        # answers 0 keeps the script's own "is uv on PATH" branch taken and the
-        # rest of the script reachable.
+        # the network, and none of these cases assert on it. The stub answers
+        # the pinned version for `--version` (check-pins enforces it locally)
+        # and 0 for everything else, keeping the script's freshness branch
+        # reachable. Cases that need a wrong version rewrite it via set_uv_version.
         self._stub_uv()
 
-    def _stub_uv(self) -> None:
+    def _stub_uv(self, version: str = "0.12.20") -> None:
         stub_dir = self.root / "stub-bin"
         stub_dir.mkdir(exist_ok=True)
         uv = stub_dir / "uv"
-        uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        uv.write_text(
+            f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "uv {version} (x86_64-unknown-linux-gnu)"; fi\nexit 0\n',
+            encoding="utf-8",
+        )
         uv.chmod(0o755)
+
+    def set_uv_version(self, version: str) -> None:
+        """Restub uv at a wrong version: the local-pin gate must fire."""
+        self._stub_uv(version)
 
     # -- patch manifest ----------------------------------------------------
 
@@ -332,7 +341,8 @@ class CheckPinsNodeFloorTest(unittest.TestCase):
 
 
 class CheckPinsUvPinTest(unittest.TestCase):
-    """Every setup-uv version in ci.yml is one pin, checked like the bun pin."""
+    """Every setup-uv version in ci.yml is one pin, checked like the bun pin,
+    and the uv on PATH locally must be that pin."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -359,6 +369,44 @@ class CheckPinsUvPinTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("setup-uv version", result.stderr)
+
+    def test_wrong_local_uv_fails(self) -> None:
+        """A host uv newer than the pin resolved locks CI would not write,
+        and `uv lock --check` passed locally while CI differed."""
+        self.fixture.set_uv_version("0.13.13")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("uv 0.13.13 != the uv pin (0.12.20)", result.stderr)
+
+
+class CheckPinsShellcheckPinTest(unittest.TestCase):
+    """The lint-shell job installs the shellcheck pin lint-shell.sh owns."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_pin_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ShellCheck pin OK", result.stdout)
+
+    def test_drifted_ci_shellcheck_fails(self) -> None:
+        """Dropping/bumping only the CI install left findings gated by the
+        runner image version while local runs stayed pinned, silently."""
+        ci = self.root / ".github/workflows/ci.yml"
+        text = ci.read_text(encoding="utf-8")
+        self.assertIn("releases/download/v0.10.0/shellcheck-v0.10.0", text)
+        ci.write_text(
+            text.replace("releases/download/v0.10.0/shellcheck-v0.10.0", "releases/download/v0.9.0/shellcheck-v0.9.0"),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ci.yml shellcheck install", result.stderr)
 
 
 class CheckPinsPythonPinTest(unittest.TestCase):

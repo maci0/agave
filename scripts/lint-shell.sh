@@ -7,8 +7,9 @@ export LC_ALL=C TZ=UTC
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+readonly shellcheck_pin=0.10.0
 if ! command -v shellcheck >/dev/null 2>&1; then
-    echo "lint-shell: shellcheck not found. Install ShellCheck, then rerun this script." >&2
+    echo "lint-shell: shellcheck ${shellcheck_pin} not found. Install ShellCheck ${shellcheck_pin}, then rerun this script." >&2
     exit 1
 fi
 
@@ -16,11 +17,11 @@ fi
 # can be told apart by tool version.
 shellcheck --version | sed -n '2p'
 
-# Floor, not a pin: the two optional checks named below arrived in 0.9.0, and
-# the tool only warns on an unknown -o code, so an older release would run
-# with them off and still report the script set as clean. Same reason
-# ruff.toml pins ruff exactly; here any release at or past the floor carries
-# the checks, so a newer one is fine and a newer CI runner is not a surprise.
+# Exact pin, same rule ruff.toml applies: findings that gate merges depend on
+# the analyzer version, and a floor let a host or runner bump silently change
+# which checks ran (0.10 promotes useless-use-of-cat from optional to core,
+# so the -o list below already reads differently across releases). CI
+# installs this pin; a local run on any other release fails here.
 readonly shellcheck_floor=0.9.0
 shellcheck_version="$(shellcheck --version | sed -n '2s/^version: //p')"
 
@@ -51,6 +52,10 @@ version_lt() {
 if version_lt "$shellcheck_version" "$shellcheck_floor"; then
     echo "lint-shell: shellcheck $shellcheck_version is older than the $shellcheck_floor floor;" >&2
     echo "  it would report a false pass on the optional checks named below." >&2
+    exit 1
+fi
+if [[ "$shellcheck_version" != "$shellcheck_pin" ]]; then
+    echo "lint-shell: shellcheck $shellcheck_version != the pin ($shellcheck_pin); install ShellCheck $shellcheck_pin and rerun" >&2
     exit 1
 fi
 

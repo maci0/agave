@@ -102,34 +102,21 @@ else
     gap java "not on PATH (zig build lint-web runs vnu, which needs Java ${java_floor}+)"
 fi
 
-# Static shell analysis. lint-shell.sh owns the 0.9.0 floor its two optional
-# checks arrived in; below it the gate fails, so doctor must not call it ok.
-# Read the floor from lint-shell.sh rather than respelling it here, so a bump
-# there cannot leave this probe reporting a stale requirement.
-shellcheck_floor="$(sed -n 's/^readonly shellcheck_floor=//p' scripts/lint-shell.sh | head -n1)"
-if [[ -z "$shellcheck_floor" ]]; then
-    gap shellcheck "could not parse shellcheck_floor from scripts/lint-shell.sh (lint-shell owns the floor)"
-else
-if command -v shellcheck >/dev/null 2>&1; then
+# Static shell analysis. lint-shell.sh owns the exact shellcheck pin; a
+# different release reports different findings, so doctor counts it a gap.
+# Read the pin from lint-shell.sh rather than respelling it here.
+shellcheck_pin="$(sed -n 's/^readonly shellcheck_pin=//p' scripts/lint-shell.sh | head -n1)"
+if [[ -z "$shellcheck_pin" ]]; then
+    gap shellcheck "could not parse shellcheck_pin from scripts/lint-shell.sh (lint-shell owns the pin)"
+elif command -v shellcheck >/dev/null 2>&1; then
     sc_ver="$(shellcheck --version | sed -n '2s/^version: //p')"
-    # Field-wise dotted compare, same shape as lint-shell.sh's version_lt.
-    sc_old=0
-    IFS='.' read -r -a sc_parts <<<"$sc_ver"
-    IFS='.' read -r -a sc_floor_parts <<<"$shellcheck_floor"
-    for i in 0 1 2; do
-        l="${sc_parts[i]:-0}"; l="${l%%[^0-9]*}"; l="${l:-0}"
-        r="${sc_floor_parts[i]:-0}"
-        if ((10#$l < 10#$r)); then sc_old=1; break; fi
-        if ((10#$l > 10#$r)); then break; fi
-    done
-    if ((sc_old)); then
-        gap shellcheck "found $sc_ver, need $shellcheck_floor+ (zig build lint-shell)"
+    if [[ "$sc_ver" == "$shellcheck_pin" ]]; then
+        ok shellcheck "$sc_ver (pin $shellcheck_pin enforced by lint-shell)"
     else
-        ok shellcheck "$sc_ver (floor $shellcheck_floor enforced by lint-shell)"
+        gap shellcheck "found $sc_ver, need $shellcheck_pin (zig build lint-shell)"
     fi
 else
-    gap shellcheck "not on PATH (zig build lint-shell needs $shellcheck_floor+)"
-fi
+    gap shellcheck "not on PATH (zig build lint-shell needs $shellcheck_pin)"
 fi
 
 # ruff, resolved the way lint-python.sh resolves it: a PATH ruff already at
@@ -159,15 +146,19 @@ done
 # (it runs `uv lock --check` on the committed uv.locks; skipping would let a
 # stale lock ship green). This was listed optional/n/a, so doctor printed
 # "ready for `zig build ci`" on machines where the gate then died at
-# check-pins. The pin is read from check-pins.sh, which owns it; presence is
-# the gate (check-pins accepts any uv on PATH), so a different local version
-# is reported, not counted missing. uvx (above) is a separate concern: the
-# ruff fallback needs it, check-pins needs the uv binary either way.
+# check-pins. The pin is read from check-pins.sh, which owns it; check-pins
+# now enforces that exact version locally (a newer uv resolves locks CI's
+# pinned uv would not), so doctor counts a wrong version as a gap.
 uv_pin="$(sed -n 's/^uv_pin="\([^"]*\)".*/\1/p' scripts/check-pins.sh | head -n1)"
 if [[ -z "$uv_pin" ]]; then
     gap uv "could not parse uv_pin from scripts/check-pins.sh (check-pins owns the pin)"
 elif command -v uv >/dev/null 2>&1; then
-    ok uv "$(uv --version 2>/dev/null | head -n1) (zig build check: check-pins uv.lock freshness; pin ${uv_pin})"
+    uv_got="$(uv --version 2>/dev/null | sed -n 's/^uv \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+    if [[ "$uv_got" == "$uv_pin" ]]; then
+        ok uv "$(uv --version 2>/dev/null | head -n1) (zig build check: check-pins uv.lock freshness; pin ${uv_pin})"
+    else
+        gap uv "found '${uv_got:-unknown}', need ${uv_pin} (check-pins enforces the pin locally; install that uv)"
+    fi
 else
     gap uv "not on PATH (zig build check needs it: check-pins.sh runs uv lock --check; pin ${uv_pin}; https://docs.astral.sh/uv/)"
 fi
