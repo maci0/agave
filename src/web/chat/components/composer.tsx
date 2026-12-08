@@ -315,7 +315,10 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
        reader to remove it or send it as a message. Clearing here would
        delete the command they were told to keep, and the image preview
        would still show, so the refusal reads as a no-op. Keep both. */
-    if (props.pendingImage !== null && text.trim().startsWith('/')) {return;}
+    if (props.pendingImage !== null && text.trim().startsWith('/')) {
+      props.onDropRejected('Slash commands do not send images. Remove the image or send it as a message.');
+      return;
+    }
     props.onSubmit(text.trim(), props.pendingImage);
     setText('');
   }, [props, setText, text]);
@@ -401,7 +404,7 @@ export const Composer = (props: ComposerProps) => {
       )}
 
       {props.settingsOpen ? (
-        <SettingsPanel sampling={props.sampling} onChange={props.onSamplingChange} onClearSystem={props.onClearSystem} />
+        <SettingsPanel sampling={props.sampling} onChange={props.onSamplingChange} onClearSystem={props.onClearSystem} onClose={props.onToggleSettings} />
       ) : null}
 
       <InputRow

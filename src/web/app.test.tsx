@@ -483,7 +483,8 @@ test('a slash command held with an image survives the refused submit', async () 
   const { Composer } = await import('./chat/components/composer');
   const host = mountHost();
   const root = createRoot(host);
-  root.render(<Composer {...COMPOSER_PROPS} vision pendingImage="data:image/png;base64,x" />);
+  const rejected: Array<string> = [];
+  root.render(<Composer {...COMPOSER_PROPS} vision pendingImage="data:image/png;base64,x" onDropRejected={function (message) { rejected.push(message); }} />);
   expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
 
   const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
@@ -499,6 +500,10 @@ test('a slash command held with an image survives the refused submit', async () 
   await tick();
   expect(field.value).toBe('/clear');
   expect(host.querySelector('img')).not.toBeNull();
+  /* The refusal must reach the reader at submit time, not only if the app
+     layer happens to see the same submit: the composer is where the command
+     and the image meet, and a silent return reads as a dead Send key. */
+  expect(rejected).toEqual(['Slash commands do not send images. Remove the image or send it as a message.']);
   root.unmount();
   host.remove();
 });
@@ -587,6 +592,31 @@ test('the slider takes its radius from the pill token, not the framework default
   expect(classes).toContain('[&::-moz-range-thumb]:rounded-pill');
   /* No thumb fell back to the framework default. */
   expect(classes.filter((name) => name.endsWith('thumb]:rounded-full'))).toHaveLength(0);
+  root.unmount();
+  host.remove();
+});
+
+test('the open settings panel carries its own way back', async () => {
+  /* The gear key below the panel was the only route back, past three
+     sliders and a textarea: a reader who opened the panel had to hunt
+     below the thing they were looking at to close it. The panel now
+     closes from its own corner, through the same toggle the gear uses,
+     so the two routes cannot disagree about state. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  let toggles = 0;
+  root.render(
+    <Composer
+      {...COMPOSER_PROPS}
+      settingsOpen
+      onToggleSettings={function () { toggles += 1; }}
+    />,
+  );
+  expect(await waitFor(() => host.querySelector('button[aria-label="Close sampling settings"]') !== null)).toBe(true);
+  present(host.querySelector<HTMLButtonElement>('button[aria-label="Close sampling settings"]'), 'settings close key').click();
+  expect(toggles).toBe(1);
   root.unmount();
   host.remove();
 });
@@ -1153,13 +1183,14 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   const root = createRoot(host);
   let calls = 0;
   let announced = 0;
+  const toasts: Array<string> = [];
   globalThis.confirm = function () { calls += 1; return true; };
   // SAFETY: the stub answers only the one route this hook calls.
   globalThis.fetch = conversationsFetch as typeof fetch;
   // SAFETY: The ref object is written only by the Probe below, which assigns the hook's clearAll to it on every render, so it holds that function after the first mount.
   const apiRef = { current: null as { clearAll: () => boolean } | null };
   const Probe = function Probe(): null {
-    const conv = useConversations({ log: useBubbleLog(), announce () { announced += 1; }, pushToast: VOID });
+    const conv = useConversations({ log: useBubbleLog(), announce () { announced += 1; }, pushToast(text: string) { toasts.push(text); } });
     apiRef.current = { clearAll: conv.clearAll };
     return null;
   };
@@ -1167,10 +1198,13 @@ test('clearing an empty log asks for no confirmation and clears nothing', async 
   await tick(4);
   /* Declining nothing must run nothing, and the caller staging bubbles
      before asking (the `/clear` command) reads exactly this: a false return
-     means the log above keeps standing as the reader left it. */
+     means the log above keeps standing as the reader left it. The command
+     itself is still feedback: typing /clear with nothing to clear used to
+     land silently on an empty transcript. */
   expect(apiRef.current?.clearAll()).toBe(false);
   expect(calls).toBe(0);
   expect(announced).toBe(0);
+  expect(toasts).toEqual(['Nothing to clear.']);
   root.unmount();
   host.remove();
 });

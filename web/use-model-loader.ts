@@ -219,11 +219,19 @@ const useModelSources = (
       return;
     }
     void initAndLoad(async (engineReady: () => Promise<void>, signal: AbortSignal) => {
-      if (signal.aborted) { throw new DOMException('Aborted', 'AbortError'); }
+      signal.throwIfAborted();
       state.setStatus(`Reading ${file.name} (${fmtMegabytes(file.size)})…`);
       const modelBytes = await file.arrayBuffer();
+      /* Cancel is offered for the whole load, file path included: without
+         this check a Cancel pressed during the read (or while the engine
+         handshake is still in flight) was ignored and the model loaded
+         anyway, so the key lied about the one job it has. The URL path
+         gets this from its abortable fetch; a local read has no signal
+         of its own, so the checkpoints are where the cancel lands. */
+      signal.throwIfAborted();
       if (!isGgufBuffer(modelBytes)) { throw new Error('This file is not a valid GGUF model.'); }
       await engineReady();
+      signal.throwIfAborted();
       await engine.loadModel(modelBytes);
       setModelName(file.name);
       if (ignored.length > 0) { onReport(ignoredModelsMessage(ignored), 'info'); }

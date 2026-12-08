@@ -469,3 +469,28 @@ test('a prompt past the engine cap is refused before it reads as sent', async ()
   expect(engines[0]?.prompted).toEqual([]);
   expect(transcriptText()).not.toContain('x'.repeat(256 * 1024 + 1));
 }, 30_000);
+
+test('cancelling a file load before the engine lands keeps the model out', async () => {
+  /* The URL path honours Cancel through its abortable fetch; the file path
+     read the whole model and loaded it anyway, so the Cancel key lied on
+     exactly the path a dropped file takes. Hold the engine handshake open,
+     start the file load, cancel during the wait, then release the engine:
+     the load must report the cancel and never call loadModel. */
+  engines.length = 0;
+  const gated = new StubEngine();
+  // oxlint-disable-next-line eslint/object-shorthand -- the shell calls `new AgaveEngine()`, which a method shorthand cannot be
+  Object.assign(globalThis, { AgaveEngine: function () { return gated; } });
+  gated.gated = true;
+  await mountShell();
+
+  const fileInput = present(document.querySelector<HTMLInputElement>('#file-input'), 'file input');
+  const ggufFile = new File([new Uint8Array(GGUF)], 'model.gguf');
+  Object.defineProperty(fileInput, 'files', { value: [ggufFile], configurable: true });
+  fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+  expect(await waitFor(() => document.querySelector('button[aria-label="Cancel model load"]') !== null)).toBe(true);
+
+  present(document.querySelector<HTMLButtonElement>('button[aria-label="Cancel model load"]'), 'cancel key').click();
+  present(gated.releaseInit, 'init() latch')();
+  expect(await transcriptHolds('Model load cancelled.')).toBe(true);
+  expect(gated.hasModel).toBe(false);
+}, 30_000);

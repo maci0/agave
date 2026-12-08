@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { CloseIcon } from '../../ui/icons';
 import { Button } from '../../ui/button';
 import { Input } from '../../ui/input';
 import { Label } from '../../ui/label';
@@ -15,6 +16,9 @@ type SettingsPanelProps = {
   sampling: Sampling;
   onChange: (next: Sampling) => void;
   onClearSystem: () => void;
+  /** Closes the panel from inside it, so the way back is where the reader
+      already is; the gear key below stays the other route. */
+  onClose?: () => void;
 };
 
 const SettingSlider = ({
@@ -156,12 +160,25 @@ const SystemPromptField = ({ sampling, onChange, onClear }: {
   );
 };
 
-export const SettingsPanel = ({ sampling, onChange, onClearSystem }: SettingsPanelProps) => (
+export const SettingsPanel = ({ sampling, onChange, onClearSystem, onClose }: SettingsPanelProps) => (
   <fieldset
     id="settings-panel"
-    className="mx-auto mb-3 agave-measure rounded-lg border border-divider bg-popover p-4"
+    className="relative mx-auto mb-3 agave-measure rounded-lg border border-divider bg-popover p-4"
   >
     <legend className="font-mono text-xs font-medium text-faint">Sampling settings</legend>
+    {onClose === undefined ? null : (
+      <Button
+        type="button"
+        variant="plain"
+        size="iconSm"
+        onClick={onClose}
+        title="Close sampling settings"
+        aria-label="Close sampling settings"
+        className="absolute end-2 top-2"
+      >
+        <CloseIcon className="size-5" aria-hidden="true" />
+      </Button>
+    )}
     <div className="mb-3 grid grid-cols-3 gap-4 max-drawer:grid-cols-1">
       <SettingSlider
         label="Temperature"

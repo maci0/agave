@@ -451,7 +451,7 @@ const useCreateConversation = ({ announce, conversationsRef, load, log, pushToas
 const useClearConversation = ({ activeIdRef, announce, load, log, pushToast }: ConversationActionsInput) =>
   useCallback((retryKey?: string): boolean => {
     if (retryKey === undefined) {
-      if (log.bubbles.length === 0) { return false; }
+      if (log.bubbles.length === 0) { pushToast('Nothing to clear.', 'info'); return false; }
       if (globalThis.confirm('Clear this conversation?') === false) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     }
     const attempt = (requestId: string): void => {
