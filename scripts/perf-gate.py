@@ -60,6 +60,19 @@ RUN_TIMEOUT_S = 900
 # `clock_level` stays "unpinned" until a run holds clocks fixed; nothing
 # here pins them. Older entries without these fields still load and gate.
 KEY_FIELDS = ("device_name", "driver_version", "clock_level")
+# `--backend` value in an entry -> `backend_name` a run must answer with.
+# `BackendState.init` falls back to CPU when a requested GPU backend is
+# unavailable, so without this check a GPU entry silently gates (and, with
+# --update-baselines, records) CPU speed under a GPU name. "auto" may
+# answer with any concrete backend, CPU included.
+BACKEND_NAME_BY_CHOICE = {
+    "cpu": "CPU",
+    "metal": "Metal",
+    "vulkan": "Vulkan",
+    "cuda": "CUDA",
+    "rocm": "ROCm",
+    "webgpu": "WebGPU",
+}
 
 
 def find_root() -> Path:
@@ -158,8 +171,11 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
     last_measured: dict[str, float] = {}
     run_keys: set[tuple[Any, Any, Any]] = set()
     modes: set[Any] = set()
+    token_counts: set[float] = set()
+    backends: set[Any] = set()
     for _ in range(BENCHMARK_REPEATS):
         measured = run_benchmark(binary, entry, root)
+        backends.add(measured.get("backend_name"))
         run_keys.add(
             (
                 measured.get("device_name") if isinstance(measured.get("device_name"), str) else None,
@@ -175,11 +191,18 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
                 "(build with `zig build` and measure zig-out/bin/agave)"
             )
         tokens = measured.get("decode_tokens")
-        if tokens is None or float(tokens) <= 0:
+        try:
+            token_count = float(tokens) if tokens is not None else 0.0
+        except (TypeError, ValueError) as err:
+            raise GateError(
+                f"{entry['name']}: benchmark decode_tokens {tokens!r} is not a number; refusing it"
+            ) from err
+        if not math.isfinite(token_count) or token_count <= 0:
             raise GateError(
                 f"{entry['name']}: benchmark generated no decode tokens "
                 f"(decode_tokens={tokens!r}); refusing to measure an empty run"
             )
+        token_counts.add(token_count)
         tps_raw = measured.get("decode_tps")
         if tps_raw is None:
             raise GateError(f"{entry['name']}: benchmark output has no decode_tps; refusing to measure it as 0.0")
@@ -202,6 +225,20 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         raise GateError(
             f"{entry['name']}: repeats answered build_modes {sorted(repr(m) for m in modes)!r}; "
             "refusing to take a best across build modes"
+        )
+    if len(token_counts) > 1:
+        raise GateError(
+            f"{entry['name']}: repeats generated differing decode_tokens {sorted(token_counts)!r}; "
+            "refusing to take a best across different amounts of work"
+        )
+    requested = str(entry.get("backend", ""))
+    expected = BACKEND_NAME_BY_CHOICE.get(requested)
+    if expected is not None and backends != {expected}:
+        raise GateError(
+            f"{entry['name']}: requested backend {requested!r} but benchmark answered "
+            f"backend_name {sorted(repr(b) for b in backends)!r}, expected {expected!r}; "
+            "refusing to gate or record a figure from another backend "
+            "(an unavailable GPU backend falls back to CPU)"
         )
     return best, last_measured
 
@@ -315,6 +352,15 @@ def main() -> int:
         help=f"percent below baseline that still passes (default {DEFAULT_TOLERANCE_PCT})",
     )
     args = parser.parse_args()
+    # A tolerance at or past 100 (or non-finite) makes the floor zero or
+    # negative, so every run passes; a negative one fails exact matches.
+    # Refuse both instead of gating against a meaningless floor.
+    if not math.isfinite(args.tolerance) or not 0.0 <= args.tolerance < 100.0:
+        print(
+            f"perf-gate: --tolerance {args.tolerance!r} is not in [0, 100); refusing to gate",
+            file=sys.stderr,
+        )
+        return 2
 
     root = find_root()
     binary = root / BINARY

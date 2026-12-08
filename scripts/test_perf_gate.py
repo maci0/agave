@@ -68,7 +68,7 @@ class CheckEntry(unittest.TestCase):
 
     def helper(self, tps: float) -> dict[str, float]:
         # Shape of `agave --benchmark --json` (src/main.zig runBenchmark).
-        return {"decode_tps": tps, "decode_tokens": 512, "build_mode": "ReleaseFast"}
+        return {"decode_tps": tps, "decode_tokens": 512, "build_mode": "ReleaseFast", "backend_name": "CPU"}
 
     def test_within_tolerance_passes(self) -> None:
         with patch.object(perf_gate, "run_benchmark", return_value=self.helper(96.0)):
@@ -228,13 +228,62 @@ class CheckEntry(unittest.TestCase):
 
     def test_missing_build_mode_is_refused(self) -> None:
         entry = dict(self.ENTRY)
-        run = {"decode_tps": 100.0, "decode_tokens": 512}
+        run = {"decode_tps": 100.0, "decode_tokens": 512, "backend_name": "CPU"}
         with (
             patch.object(perf_gate, "run_benchmark", return_value=run),
             self.assertRaises(perf_gate.GateError) as caught,
         ):
             perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertIn("not 'ReleaseFast'", str(caught.exception))
+
+    def test_gpu_entry_answered_by_cpu_is_refused(self) -> None:
+        # An unavailable GPU backend falls back to CPU in BackendState.init.
+        # Recording that CPU figure as the GPU baseline poisons every later
+        # GPU verdict, so a mismatched backend_name is refused, not gated.
+        entry = dict(self.ENTRY, backend="metal")
+        run = dict(self.helper(100.0))
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("requested backend 'metal'", str(caught.exception))
+        self.assertIn("'CPU'", str(caught.exception))
+
+    def test_missing_backend_name_is_refused(self) -> None:
+        # An older binary without backend_name cannot prove it ran the
+        # requested backend; gating it would trust the fallback blindly.
+        entry = dict(self.ENTRY, backend="metal")
+        run = {"decode_tps": 100.0, "decode_tokens": 512, "build_mode": "ReleaseFast"}
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("backend_name", str(caught.exception))
+
+    def test_auto_backend_may_answer_any_concrete_backend(self) -> None:
+        entry = dict(self.ENTRY, backend="auto")
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)):
+            _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertEqual(failures, [])
+
+    def test_repeats_with_differing_token_counts_are_refused(self) -> None:
+        # Best-of across different decode_tokens compares different amounts
+        # of work: a short run (early EOG) wins best and records a baseline
+        # no full run can match, or hides a regression behind fewer tokens.
+        entry = dict(self.ENTRY)
+        runs = [
+            dict(self.helper(100.0), decode_tokens=512),
+            dict(self.helper(100.0), decode_tokens=10),
+            dict(self.helper(100.0), decode_tokens=512),
+        ]
+        with (
+            patch.object(perf_gate, "run_benchmark", side_effect=runs),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("differing decode_tokens", str(caught.exception))
 
     def test_identical_generation_passes(self) -> None:
         entry = dict(self.ENTRY, determinism=True)

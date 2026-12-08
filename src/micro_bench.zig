@@ -593,9 +593,11 @@ fn collectTiming(
         runFn(ctx);
     }
 
-    // Collect samples
+    // Collect samples. `iters == 0` would leave `n == 0` and read
+    // `samples[0]` undefined below; clamp to one sample so the function
+    // itself (not only CLI parsing) never reports garbage for no work.
     var samples: [max_samples]u64 = undefined;
-    const n = @min(iters, max_samples);
+    const n = @min(@max(iters, 1), max_samples);
     var timer = NanoTimer.start();
 
     for (0..n) |i| {

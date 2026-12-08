@@ -2347,6 +2347,11 @@ fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
 /// Set from `Backend.backendInfo()` at the call site; empty when unknown.
 var bench_device_name: []const u8 = "";
 var bench_driver_version: []const u8 = "";
+/// Backend that actually answered (`BackendState.name`), not the requested
+/// one: an unavailable GPU backend falls back to CPU in `BackendState.init`,
+/// and the JSON must name the CPU run so a gate never records CPU speed as
+/// a GPU baseline. Empty when unset.
+var bench_backend_name: []const u8 = "";
 
 /// Escapes `src` for embedding in a JSON string, writing into `buf`
 /// (truncating at a whole escape); returns the filled slice. Controls and
@@ -2360,12 +2365,12 @@ fn jsonEscaped(src: []const u8, buf: []u8) []const u8 {
 }
 
 /// Built-in benchmark: prefill a short prompt, decode N tokens, report stats.
-fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) void {
+fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) bool {
     const bench_prompt = "The quick brown fox jumps over the lazy dog. Once upon a time";
     var tok_if = tok_state.*.tokenizer();
     const token_ids = tok_if.encode(bench_prompt) catch {
         eprint("Benchmark: tokenizer encode failed\n", .{});
-        return;
+        return false;
     };
     defer allocator.free(token_ids);
     const n_prompt = token_ids.len;
@@ -2375,7 +2380,7 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     const ts_start = sim_clock.monoNano();
     _ = model.prefill(token_ids) catch {
         eprint("Benchmark: prefill failed\n", .{});
-        return;
+        return false;
     };
     const ts_prefill = sim_clock.monoNano();
 
@@ -2403,11 +2408,12 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     var buf: [1024]u8 = undefined;
     var dev_buf: [512]u8 = undefined;
     var drv_buf: [512]u8 = undefined;
+    var be_buf: [64]u8 = undefined;
     const msg = if (cli.json)
         std.mem.print(&buf,
-            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"device_name":"{s}","driver_version":"{s}","build_mode":"{s}","clock_level":"unpinned"}}
+            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"backend_name":"{s}","device_name":"{s}","driver_version":"{s}","build_mode":"{s}","clock_level":"unpinned"}}
             \\
-        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode })
+        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode })
     else
         std.mem.print(&buf,
             \\
@@ -2418,6 +2424,15 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
             \\
         , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms });
     if (msg) |m| _ = std.posix.system.write(stdout_file.handle, m.ptr, m.len) else |_| {}
+    // Zero decode tokens means the timed region did no decode work (first
+    // token already EOG, or the first forward failed). Reporting that as a
+    // successful 0.0 tok/s lets a consumer record or gate a floor any later
+    // run passes; the gate already refuses it, so exit non-zero here too.
+    if (gen_count == 0) {
+        eprint("Benchmark: generated no decode tokens; refusing to report a successful empty run\n", .{});
+        return false;
+    }
+    return true;
 }
 
 /// Most context lengths `--frontier-ctx` takes.
@@ -2531,8 +2546,9 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         var buf: [1024]u8 = undefined;
         var dev_buf: [512]u8 = undefined;
         var drv_buf: [512]u8 = undefined;
+        var be_buf: [64]u8 = undefined;
         if (cli.json) {
-            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch continue;
+            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch continue;
             if (emitted > 0) _ = std.posix.system.write(stdout_file.handle, ",", 1);
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
             emitted += 1;
@@ -2542,6 +2558,13 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         }
     }
     if (cli.json) _ = std.posix.system.write(stdout_file.handle, "]\n", 2);
+    // A frontier that never reached the loop body (duplicate context, prompt
+    // truncated by OOM, prefill failure) emits nothing, so a reader counting
+    // JSON elements against `--frontier-ctx` would silently miss a case.
+    // Warn on stderr only: stdout stays a valid JSON array.
+    if (emitted < n_frontiers) {
+        eprint("frontier-bench: warning: {d} of {d} requested frontiers produced a result\n", .{ emitted, n_frontiers });
+    }
 }
 
 /// Target architectures listed in `--help`. DFlash2 is a drafter (`--draft-model`), not a target.
@@ -4361,6 +4384,7 @@ fn initAndRun(
         const bench_info = be.backendInfo();
         bench_device_name = bench_info.device_name;
         bench_driver_version = bench_info.driver_version;
+        bench_backend_name = minfo.be_name;
         runFrontierBench(&model_if, &tok, allocator, cli, eog);
         return true;
     }
@@ -4369,8 +4393,8 @@ fn initAndRun(
         const bench_info = be.backendInfo();
         bench_device_name = bench_info.device_name;
         bench_driver_version = bench_info.driver_version;
-        runBenchmark(&model_if, &tok, allocator, cli, eog);
-        return true;
+        bench_backend_name = minfo.be_name;
+        return runBenchmark(&model_if, &tok, allocator, cli, eog);
     }
 
     if (cli.serve) {
