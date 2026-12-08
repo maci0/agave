@@ -283,7 +283,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
     // next save writes back only what loaded, so the dropped tail is destroyed
     // on the first save after this load. Keep the original bytes beside the
     // live path until then.
-    if (result.truncated) preserveOverflow(path, data);
+    if (result.truncated) preserveOverflow(allocator, path, data);
     return result.snap;
 }
 
@@ -303,7 +303,10 @@ fn restrictToOwner(path: []const u8) void {
 /// Write the full bytes of a store that `parse` capped to `{path}.overflow`.
 /// Best-effort: the copy is a second chance, and the live file is still intact
 /// at this point, so a failure here costs the sidecar, not the store.
-fn preserveOverflow(path: []const u8, data: []const u8) void {
+fn preserveOverflow(allocator: Allocator, path: []const u8, data: []const u8) void {
+    // Restart before first save re-runs load on identical truncated bytes;
+    // a repeat must not burn next bounded slot on bytes already kept.
+    if (sidecarBytesAlreadyKept(allocator, path, ".overflow", data)) return;
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".overflow") orelse {
         std.log.err("conversation store: store at {s} exceeds the load caps and no free {s}.overflow[.n] name is left ({d} kept); the part past the caps is lost on the next save", .{ path, path, max_sidecar_copies });
@@ -358,7 +361,7 @@ pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void
     // already kept; taking the next slot would burn one of the bounded copies
     // on identical history and eventually leave a later, different deletion
     // with no slot. Treat the repeat as the no-op it is.
-    if (snapshotAlreadyKept(allocator, path, data)) return;
+    if (sidecarBytesAlreadyKept(allocator, path, ".deleted", data)) return;
 
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".deleted") orelse blk: {
@@ -712,21 +715,20 @@ fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
 /// Every kept copy of the live-store bytes `data` already reserves: true when
 /// snapshotting `data` again would add no recovery information. A path that
 /// does not fit the buffer is reported as kept (`true`): `freeSidecarPath`
-/// will then also fail to name a slot, and `snapshotBeforeDelete` logs that
-/// failure loudly. Returning `false` here instead would claim "not kept" and
-/// let the caller burn the next slot on bytes that are already preserved —
-/// the failure looks like progress while a later, different deletion loses
-/// its last copy.
-fn snapshotAlreadyKept(allocator: Allocator, path: []const u8, data: []const u8) bool {
+/// will then also fail to name a slot, and callers log that failure loudly.
+/// Returning `false` here instead would claim "not kept" and let the caller
+/// burn the next slot on bytes that are already preserved: the failure looks
+/// like progress while a later, different event loses its last copy.
+fn sidecarBytesAlreadyKept(allocator: Allocator, path: []const u8, suffix: []const u8, data: []const u8) bool {
     var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const first = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch return true;
+    const first = std.mem.print(&first_buf, "{s}{s}", .{ path, suffix }) catch return true;
     if (readFile(allocator, first)) |kept| {
         defer allocator.free(kept);
         if (std.mem.eql(u8, kept, data)) return true;
     } else |_| {}
     var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (1..max_sidecar_copies) |n| {
-        const candidate = std.mem.print(&numbered, "{s}.deleted.{d}", .{ path, n }) catch continue;
+        const candidate = std.mem.print(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch continue;
         if (readFile(allocator, candidate)) |kept| {
             defer allocator.free(kept);
             if (std.mem.eql(u8, kept, data)) return true;
@@ -952,6 +954,36 @@ test "load keeps conversation ids unique and preserves the dropped record" {
 
     // The dropped record has to survive the next save somewhere.
     const kept = try readFile(allocator, testPathSuffix(&suf_buf, path, ".overflow"));
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings(raw, kept);
+}
+
+test "load run twice on a capped store keeps one overflow copy" {
+    const allocator = std.testing.allocator;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "capped-twice.json");
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first_copy = std.mem.print(&first_buf, "{s}.overflow", .{path}) catch unreachable;
+    const second_copy = std.mem.print(&second_buf, "{s}.overflow.1", .{path}) catch unreachable;
+    defer deleteTestPath(path);
+    defer deleteTestPath(first_copy);
+    defer deleteTestPath(second_copy);
+    const raw =
+        \\{"version":1,"active_id":2,"next_id":3,"conversations":[
+        \\{"id":2,"title":"first","messages":[]},
+        \\{"id":2,"title":"second","messages":[]}]}
+    ;
+    try durable.replacePrivate(path, raw);
+    deleteTestPath(first_copy);
+    deleteTestPath(second_copy);
+    var snap1 = try load(allocator, path);
+    defer snap1.deinit();
+    var snap2 = try load(allocator, path);
+    defer snap2.deinit();
+    try std.testing.expect(sidecarExists(first_copy));
+    try std.testing.expect(!sidecarExists(second_copy));
+    const kept = try readFile(allocator, first_copy);
     defer allocator.free(kept);
     try std.testing.expectEqualStrings(raw, kept);
 }

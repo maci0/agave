@@ -4299,7 +4299,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // Handle REPL-style commands in the chat interface. `/clear` and
         // `/reset` run through the replay ledger like the turn they
         // finalize: their snapshot sidecar copy is bounded (one copy per
-        // distinct store bytes, `snapshotAlreadyKept` skips an identical
+        // distinct store bytes, `sidecarBytesAlreadyKept` skips an identical
         // repeat), so a retry after a lost response does not exhaust the
         // 8-slot set. `/model` and `/help` are read-only queries and stay
         // outside the ledger.
