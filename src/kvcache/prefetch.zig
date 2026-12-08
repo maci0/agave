@@ -78,18 +78,19 @@ pub const Prefetcher = struct {
         // Probe tier state WITHOUT holding the ring mutex. promoteFromSsd may hold
         // tier_lock across SSD I/O; nesting ring mutex → tier_lock would stall the
         // worker's dequeue path (and any other prefetchNext) for the full I/O wait.
+        // One tier_lock for the whole window: needsPromotion is a pure read of
+        // tier/ref_count, so the hold is a few loads, never removal or I/O.
         var to_queue: [prefetch_count]u32 = undefined;
         var n_queue: usize = 0;
-        for (block_ids[start_idx..end]) |block_id| {
-            if (block_id >= self.cache.blocks.len) continue;
-            const needs = blk: {
-                self.cache.lockTier();
-                defer self.cache.unlockTier();
-                break :blk self.cache.needsPromotion(block_id);
-            };
-            if (needs) {
-                to_queue[n_queue] = block_id;
-                n_queue += 1;
+        {
+            self.cache.lockTier();
+            defer self.cache.unlockTier();
+            for (block_ids[start_idx..end]) |block_id| {
+                if (block_id >= self.cache.blocks.len) continue;
+                if (self.cache.needsPromotion(block_id)) {
+                    to_queue[n_queue] = block_id;
+                    n_queue += 1;
+                }
             }
         }
         if (n_queue == 0) return;

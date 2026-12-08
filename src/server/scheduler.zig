@@ -399,6 +399,11 @@ pub const RequestManager = struct {
     /// Dirty flag: set when enqueue adds a new request, cleared after sort.
     /// Avoids re-sorting an already-sorted waiting queue every 1ms step.
     queue_dirty: bool = false,
+    /// Set when step() admits or removes a running request (either order
+    /// change is still one sort per drained batch, not one per token step).
+    /// Cleared by the id sort in step(). Written and read only by the
+    /// scheduler thread.
+    running_dirty: bool = false,
     /// True when the last `step` ran a forward pass. Written and read only
     /// by the scheduler thread; runSchedulerLoop sleeps after idle steps only.
     ran_forward: bool = false,
@@ -636,11 +641,13 @@ pub const RequestManager = struct {
                 if (req.is_finished.load(.acquire)) {
                     self.releaseKvSlot(req);
                     _ = self.running.swapRemove(i);
+                    self.running_dirty = true;
                     self.completed_total += 1;
                     req.scheduler_done.store(true, .release);
                 } else if (req.is_cancelled.load(.acquire)) {
                     self.releaseKvSlot(req);
                     _ = self.running.swapRemove(i);
+                    self.running_dirty = true;
                     self.cancelled_total += 1;
                     req.scheduler_done.store(true, .release);
                 } else {
@@ -719,6 +726,7 @@ pub const RequestManager = struct {
                         };
                         return err;
                     };
+                    self.running_dirty = true;
                     // Record how long this request waited in the queue
                     const queue_ms: u64 = @intCast(@max(now - candidate.enqueued_at, 0));
                     self.metrics.recordQueueTime(queue_ms);
@@ -819,13 +827,17 @@ pub const RequestManager = struct {
             self.model_mutex.lockUncancelable(self.io);
             defer self.model_mutex.unlock(self.io);
 
-            if (self.running.items.len > 1) {
+            // Only admissions and removals above change `running` order
+            // (append at enqueue-admission, swapRemove at drain); a step
+            // that changes neither leaves the previous sort intact.
+            if (self.running_dirty and self.running.items.len > 1) {
                 std.mem.sort(*Request, self.running.items, {}, struct {
                     fn lessThan(_: void, a: *Request, b: *Request) bool {
                         return a.id < b.id;
                     }
                 }.lessThan);
             }
+            self.running_dirty = false;
 
             // Handler threads must not write Model.image_embeddings: they race
             // this forward loop. The model keeps one image and one visual

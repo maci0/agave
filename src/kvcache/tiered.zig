@@ -720,7 +720,21 @@ pub const TieredKvCache = struct {
     /// Batch promote multiple blocks to VRAM under one lock acquisition.
     /// The per-block VRAM budget check and eviction run once per block, but the
     /// lock is taken and released once for the whole batch.
+    ///
+    /// Steady state (every block already on VRAM, the common case once a
+    /// table is promoted) returns without the lock, the per-block loop, or
+    /// the access restamp `promoteToVramInner` does on a real promotion:
+    /// the scheduler calls this per request per decode step, so that lock
+    /// spin pre-empts the prefetcher lookahead every token. A block demoted
+    /// after the probe is still promoted on the next step's call.
     pub fn batchPromoteToVram(self: *TieredKvCache, block_ids: []const u32) PromoteError!void {
+        var all_resident = true;
+        for (block_ids) |bid| {
+            if (!self.needsPromotion(bid)) continue;
+            all_resident = false;
+            break;
+        }
+        if (all_resident) return;
         self.lockTier();
         defer self.unlockTier();
         for (block_ids) |bid| try self.promoteToVramInner(bid);
@@ -943,6 +957,34 @@ test "TieredKvCache access_count increments on promote" {
     try cache.promoteToVram(b2);
     try std.testing.expectEqual(BlockTier.vram, cache.meta[b2].tier);
     try std.testing.expectEqual(@as(u32, 1), cache.meta[b2].access_count);
+}
+
+test "TieredKvCache batchPromoteToVram all-resident is a no-op" {
+    const allocator = std.testing.allocator;
+    var cache = try TieredKvCache.initIo(allocator, std.testing.io, 1, 2, 2, 1, 0, 16, null);
+    defer cache.deinit();
+
+    // allocBlock serves VRAM first, so both blocks are resident already.
+    const b0 = try cache.allocBlock();
+    const b1 = try cache.allocBlock();
+    // Stamp far past so any restamp on the fast path would be visible.
+    cache.meta[b0].last_access_ms = -9_000;
+    cache.meta[b1].last_access_ms = -9_000;
+    const counts0 = cache.meta[b0].access_count;
+    const counts1 = cache.meta[b1].access_count;
+    const vram_before = cache.vram_used.load(.monotonic);
+    const ram_before = cache.ram_used.load(.monotonic);
+
+    try cache.batchPromoteToVram(&.{ b0, b1 });
+
+    try std.testing.expectEqual(BlockTier.vram, cache.meta[b0].tier);
+    try std.testing.expectEqual(BlockTier.vram, cache.meta[b1].tier);
+    try std.testing.expectEqual(counts0, cache.meta[b0].access_count);
+    try std.testing.expectEqual(counts1, cache.meta[b1].access_count);
+    try std.testing.expectEqual(@as(i64, -9_000), cache.meta[b0].last_access_ms);
+    try std.testing.expectEqual(@as(i64, -9_000), cache.meta[b1].last_access_ms);
+    try std.testing.expectEqual(vram_before, cache.vram_used.load(.monotonic));
+    try std.testing.expectEqual(ram_before, cache.ram_used.load(.monotonic));
 }
 
 test "TieredKvCache batchPromoteToVram empty list" {
