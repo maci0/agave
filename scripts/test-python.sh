@@ -10,7 +10,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "test-python: python3 not found (Python 3.11+)." >&2
+    echo "test-python: python3 not found (Python $(tr -d '[:space:]' < .python-version)+)." >&2
+    exit 1
+fi
+
+# Fail closed below the .python-version floor with a named reason, instead of
+# a mid-suite ImportError (e.g. datetime.UTC). CI reaches this via the runner
+# python3; the floor is the pin file, same as doctor.sh reads.
+py_floor="$(tr -d '[:space:]' < .python-version)"
+if ! PY_FLOOR="$py_floor" python3 -c 'import os,sys; f=tuple(map(int,os.environ["PY_FLOOR"].split(".")[:2])); sys.exit(0 if sys.version_info[:2] >= f else 1)'; then
+    echo "test-python: python3 $(python3 -c 'import sys; print(sys.version.split()[0])') is older than ${py_floor} (.python-version)" >&2
     exit 1
 fi
 

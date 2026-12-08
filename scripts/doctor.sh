@@ -34,16 +34,20 @@ else
 fi
 
 # Python, for scripts/check-docs.py, check-third-party-notices.py and the
-# unit suites. The same 3.11 floor check-docs.py enforces on itself.
+# unit suites. Floor read from .python-version (single source of truth, the
+# same file pyenv/uv honor locally); check-docs.py states the same floor as
+# its earliest-failure guard. A bump of .python-version moves this probe and
+# test-python.sh together instead of leaving a stale 3.11 literal here.
+py_floor="$(tr -d '[:space:]' < .python-version)"
 if command -v python3 >/dev/null 2>&1; then
-    py_ok="$(python3 -c 'import sys; print(sys.version_info >= (3, 11))' 2>/dev/null || echo False)"
+    py_ok="$(PY_FLOOR="$py_floor" python3 -c 'import os,sys; f=tuple(map(int,os.environ["PY_FLOOR"].split(".")[:2])); print(sys.version_info[:2] >= f)' 2>/dev/null || echo False)"
     if [[ "$py_ok" == "True" ]]; then
-        ok python3 "$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))') (need 3.11+)"
+        ok python3 "$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))') (need ${py_floor}+)"
     else
-        gap python3 "$(python3 -c 'import sys; print(sys.version.split()[0])') is older than 3.11"
+        gap python3 "$(python3 -c 'import sys; print(sys.version.split()[0])') is older than ${py_floor} (.python-version)"
     fi
 else
-    gap python3 "not on PATH (zig build check needs 3.11+)"
+    gap python3 "not on PATH (zig build check needs Python ${py_floor}+)"
 fi
 
 # bun, at the pin lint-web.sh refuses to run against, plus the installed deps
@@ -137,5 +141,5 @@ done
 if ((missing == 0)); then
     echo "RESULT: ready for \`zig build ci\`"
 else
-    echo "RESULT: ${missing} tool(s) missing; \`zig build check\` alone needs only Zig and Python 3.11+"
+    echo "RESULT: ${missing} tool(s) missing; \`zig build check\` alone needs only Zig and Python ${py_floor}+"
 fi

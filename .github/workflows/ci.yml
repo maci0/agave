@@ -307,7 +307,10 @@ jobs:
           path: |
             .zig-cache
             ~/.cache/zig
-          key: zig-${{ steps.zig.outputs.version }}-wasm-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
+          # web/ carries the shell files install_wasm copies beside agave.wasm
+          # (build.zig wasm_step); omitting it restores a stale shell after a
+          # web-only edit and the servability check passes on the old files.
+          key: zig-${{ steps.zig.outputs.version }}-wasm-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'web/**') }}
           restore-keys: zig-${{ steps.zig.outputs.version }}-wasm-
 
       - name: Build agave.wasm
@@ -342,7 +345,10 @@ jobs:
           path: |
             .zig-cache
             ~/.cache/zig
-          key: zig-${{ steps.zig.outputs.version }}-ptx-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
+          # check-shader-artifacts.sh drives `zig build ptx`, whose fixup reads
+          # src/backend/kernels/cuda/fix_kernel_alias.py (already under src/**);
+          # the script itself is an input to the verdict, so include it too.
+          key: zig-${{ steps.zig.outputs.version }}-ptx-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'scripts/check-shader-artifacts.sh') }}
           restore-keys: zig-${{ steps.zig.outputs.version }}-ptx-
 
       - name: Compare committed PTX against fresh build
@@ -513,15 +519,13 @@ jobs:
       - uses: ./.github/actions/setup-zig
         id: zig
 
-      - name: Cache Zig build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
-          key: zig-${{ steps.zig.outputs.version }}-repro-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
-          restore-keys: zig-${{ steps.zig.outputs.version }}-repro-
-
+      # No actions/cache here, deliberately: check-reproducible.sh builds each
+      # copy with its own --cache-dir and ZIG_GLOBAL_CACHE_DIR under a scratch
+      # dir, so a restored .zig-cache/~/.cache/zig is never read by either
+      # build and would only poison the verdict. A warm cache from another
+      # job's restore-keys could relink build A's objects into build B and
+      # hide path/time leaks (the exact failure the script's header guards).
+      # Cold builders are the point of this gate; keep it hermetic.
       - name: Build twice and byte-compare
         run: scripts/check-reproducible.sh
 
@@ -584,8 +588,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The runner's system python3 is 3.12, above the 3.11 floor the suites
-      # are written for, so no setup-python step (and no unpinned action) here.
+      # No setup-python here: its action SHA is not pinned in this tree's
+      # allowlist, and adding one unverified would break check-pins' every-
+      # action-SHA rule. The runner's floating python3 (3.12 today) is instead
+      # bounded by test-python.sh itself, which fails closed unless it meets
+      # the .python-version floor, so runner drift below the floor goes red
+      # here rather than passing on a stale interpreter. Pinning the runner
+      # interpreter exactly needs a reviewed setup-python SHA; until then the
+      # floor guard is the hermeticity bound this job can enforce.
       - name: unittest
         run: bash scripts/test-python.sh
 
