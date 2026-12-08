@@ -6168,7 +6168,14 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
             var stop_buf: [64]u8 = undefined;
             const block_stop = std.mem.print(&stop_buf,
                 \\{{"type":"content_block_stop","index":{d}}}
-            , .{call_idx}) catch continue;
+            , .{call_idx}) catch {
+                // content_block_start is already on the wire: skipping the stop
+                // leaves the block open and the stream malformed. This print
+                // cannot fail (call_idx is a small u32 in a 64-byte buffer),
+                // so an overflow here means the format drifted; fail closed.
+                std.log.err("req={d} anthropic content_block_stop format overflow for call {d}", .{ log_request_id, call_idx });
+                return 500;
+            };
             if (!sseWriteEvent(stream, "content_block_stop", block_stop)) return stream_status_client_gone;
             call_idx += 1;
         }
@@ -7158,7 +7165,12 @@ fn formatLogprobs(buf: []u8, tok: *Tokenizer, token_text: []const u8, info: Logp
     for (0..info.count) |i| {
         const top_decoded = decodeTokenText(tok, info.top_ids[i]) orelse continue;
         defer g_server.allocator.free(top_decoded);
-        const top_escaped = json.jsonEscape(g_server.allocator, top_decoded) catch continue;
+        const top_escaped = json.jsonEscape(g_server.allocator, top_decoded) catch {
+            // OOM mid-list: `continue` would emit a truncated top_logprobs
+            // array that reads as a complete answer. Fail closed like the
+            // overflow returns below and in the sibling streamChunk paths.
+            return "";
+        };
         defer if (top_escaped.ptr != top_decoded.ptr) g_server.allocator.free(top_escaped);
         const prefix: []const u8 = if (i > 0) "," else "";
         var top_lp_buf: [32]u8 = undefined;

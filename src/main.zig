@@ -3888,7 +3888,10 @@ fn initAndRun(
                                     if (fmt.getTensor(name)) |t| {
                                         const stride = t.dataByteLen() / @as(usize, n_exp);
                                         const range = t.data_ptr + eid * stride;
-                                        if (!ec.pinExpert(range, stride)) continue;
+                                        if (!ec.pinExpert(range, stride)) {
+                                            eprint("Warning: ssd-streaming: could not mlock expert {d} of layer {d} (wire limit, pin table, or mlock failure); it will fault in on demand\n", .{ eid, li });
+                                            continue;
+                                        }
                                         pin_count += 1;
                                         // Only AFTER pinExpert has prefaulted and wired the
                                         // range: registering a cold mapping makes the driver
@@ -3928,7 +3931,11 @@ fn initAndRun(
                 var buf: [128]u8 = undefined;
                 const name = std.mem.print(&buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
                 if (fmt.getTensor(name)) |t| {
-                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) auto_pin += 1;
+                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) {
+                        auto_pin += 1;
+                    } else {
+                        eprint("Warning: ssd-streaming: could not mlock shared weight '{s}' of layer {d}; it will fault in on demand\n", .{ name, li });
+                    }
                 }
             }
             // Pin router gate (small, always read for expert routing)
@@ -3936,7 +3943,11 @@ fn initAndRun(
                 var buf: [128]u8 = undefined;
                 const name = std.mem.print(&buf, "blk.{d}.ffn_gate_inp.weight", .{li}) catch continue;
                 if (fmt.getTensor(name)) |t| {
-                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) auto_pin += 1;
+                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) {
+                        auto_pin += 1;
+                    } else {
+                        eprint("Warning: ssd-streaming: could not mlock router gate '{s}' of layer {d}; it will fault in on demand\n", .{ name, li });
+                    }
                 }
             }
         }

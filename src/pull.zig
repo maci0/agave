@@ -2678,7 +2678,9 @@ test "fuzz: GGUF shard filename parse and rebuild" {
                 // Every shard in 1..=total parses back to the same count and
                 // ends at the same digit width, so no shard is skipped.
                 for (2..@as(usize, total) + 1) |idx| {
-                    const rebuilt = buildShardFilename(allocator, name, @intCast(idx), total) catch continue;
+                    // buildShardFilename only fails on OOM here (the name already
+                    // parsed): a skip would leave the loop bound unproven.
+                    const rebuilt = try buildShardFilename(allocator, name, @intCast(idx), total);
                     defer allocator.free(rebuilt);
                     try std.testing.expectEqual(total, try detectGgufShardCount(rebuilt));
                     try std.testing.expect(std.mem.endsWith(u8, rebuilt, ".gguf"));

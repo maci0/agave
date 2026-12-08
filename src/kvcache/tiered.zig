@@ -1234,22 +1234,25 @@ test "fuzz: all tiered functions" {
                 }
             }
 
-            // promoteToVram, promote any RAM blocks
+            // promoteToVram, promote any RAM blocks. No SSD tier is configured
+            // and RAM-to-VRAM promotion allocates nothing, so the only errors
+            // left are eviction failures from counter drift: propagate them
+            // instead of swallowing the invariant break this fuzz exists to catch.
             for (alloc_ids[0..alloc_count]) |bid| {
                 if (cache.meta[bid].tier == .ram) {
-                    cache.promoteToVram(bid) catch {};
+                    try cache.promoteToVram(bid);
                 }
             }
 
             // batchPromoteToVram, empty and non-empty
-            cache.batchPromoteToVram(&[_]u32{}) catch {};
+            try cache.batchPromoteToVram(&[_]u32{});
             if (alloc_count > 0) {
-                cache.batchPromoteToVram(alloc_ids[0..alloc_count]) catch {};
+                try cache.batchPromoteToVram(alloc_ids[0..alloc_count]);
             }
 
-            // promoteFromSsd, no SSD tier so should be no-op or error
+            // promoteFromSsd on a non-SSD block is a no-op (early return).
             if (alloc_count > 0) {
-                cache.promoteFromSsd(alloc_ids[0]) catch {};
+                try cache.promoteFromSsd(alloc_ids[0]);
             }
 
             // freeBlock
