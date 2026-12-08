@@ -41,17 +41,6 @@ pub const SpsProfile = struct {
         if (idx >= self.sps.len) return self.sps[self.sps.len - 1];
         return self.sps[idx];
     }
-
-    /// Build a synthetic profile assuming throughput ∝ 1/B (compute-bound).
-    /// baseline_sps: steps/sec at batch size 1.
-    pub fn syntheticComputeBound(allocator: std.mem.Allocator, max_batch: usize, baseline_sps: f32) std.mem.Allocator.Error!SpsProfile {
-        const sps = try allocator.alloc(f32, max_batch);
-        for (sps, 0..) |*s, i| {
-            // throughput degrades sub-linearly: model as baseline / sqrt(B+1)
-            s.* = baseline_sps / @sqrt(@as(f32, @floatFromInt(i + 1)));
-        }
-        return .{ .sps = sps };
-    }
 };
 
 /// Per-position confidence score for a single request in a batch.
@@ -462,12 +451,4 @@ test "scheduleVerification admits every position when survivals tie" {
     var scratch: [8 * max_block]Candidate = undefined;
     scheduleVerification(&blocks, profile, &result, &scratch);
     for (result.lengths[0..blocks.len]) |len| try std.testing.expectEqual(@as(u32, max_block), len);
-}
-
-test "SpsProfile synthetic compute bound decreases with batch" {
-    const alloc = std.testing.allocator;
-    const prof = try SpsProfile.syntheticComputeBound(alloc, 8, 100.0);
-    defer alloc.free(prof.sps);
-    try std.testing.expect(prof.stepsPerSec(1) > prof.stepsPerSec(4));
-    try std.testing.expect(prof.stepsPerSec(4) > prof.stepsPerSec(8));
 }

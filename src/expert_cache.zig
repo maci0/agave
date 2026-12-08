@@ -279,21 +279,6 @@ pub const ExpertCache = struct {
         });
     }
 
-    /// Prefetch the K most-recently-used experts for a given layer.
-    /// Called speculatively after the current layer completes to overlap SSD reads
-    /// with CPU weighted accumulation. Some prefetched experts may not be selected
-    /// by the next layer's router, but the cost of a wasted madvise is negligible
-    /// compared to a cache miss on a needed expert.
-    pub fn prefetchTopResidents(self: *ExpertCache, layer: u32, base_ptr: [*]const u8, expert_bytes: usize, k: u32) void {
-        var ids: [max_prefetch_k]u32 = undefined;
-        const out = ids[0..@min(k, max_prefetch_k)];
-        const found = self.getTopResidents(layer, out);
-        for (0..found) |i| {
-            const offset = std.math.mul(usize, @as(usize, out[i]), expert_bytes) catch continue;
-            backend_mod.hostPrefault(base_ptr + offset, expert_bytes);
-        }
-    }
-
     const max_prefetch_k = 8;
 
     /// Return the top-k most recently used expert IDs for a given layer.

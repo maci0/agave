@@ -231,7 +231,7 @@ The composable megakernel generator (`src/backend/mega_compose.zig`) auto-genera
 - `ModelDesc.qwenHybrid(n, interval)` -- DeltaNet + attention hybrid (Qwen 3.5)
 - Custom: populate `layer_types` array directly for mixed architectures (DeepSeek V4 with MLA + hyper connections + MoE)
 
-**Model-specific Metal kernels:** Models with unique inter-layer operations can add dedicated MSL kernels (e.g., `ds4.metal` + `ds4_fused.metal` for DeepSeek V4). Use `comptime @hasDecl` to dispatch to model-specific Metal functions and fall back to CPU for non-Metal backends.
+**Model-specific Metal kernels:** Models with unique inter-layer operations can add dedicated MSL kernels (e.g., `ds4.metal` for DeepSeek V4). Use `comptime @hasDecl` to dispatch to model-specific Metal functions and fall back to CPU for non-Metal backends.
 
 **Dedicated CpuBackend bypass:** DeepSeek V4 Flash keeps a model-owned `CpuBackend` for CSA/HCA, LID, HC mixing, rmsNorm, and q8_0 SDPA (those ops read host f32). Vulkan and WebGPU dispatch MLX-Q attention GEMV and MXFP4 expert GEMV through native shaders, then download so the CPU path sees fresh activations. Metal/CUDA/ROCm still route the full hot path through the dedicated CpuBackend. See `deepseek4.zig` `computeBackend()` / `gemvBackend()`.
 

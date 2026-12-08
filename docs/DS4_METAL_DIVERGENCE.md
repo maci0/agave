@@ -59,22 +59,12 @@ Canonical inventory: [KERNELS.md](KERNELS.md) (DeepSeek V4 Metal Kernels). `ds4_
 
 | Kernel | File | Purpose |
 |--------|------|---------|
-| `ds4_hc_weights` | ds4.metal | HC mixing: RMS + GEMV + sigmoid + sinkhorn |
-| `ds4_hc_pre_mix` | ds4.metal | Weighted sum of HC streams |
-| `ds4_hc_post` | ds4.metal | HC state update |
-| `ds4_hc_head_weights` | ds4.metal | Output head merge |
-| `ds4_emb_broadcast` | ds4.metal | Embedding → HC streams |
-| `ds4_rope_table` | ds4.metal | RoPE with precomputed cos/sin table |
-| `ds4_inv_rope_table` | ds4.metal | Inverse RoPE |
-| `ds4_weighted_accum` | ds4.metal | Expert output accumulation |
 | `sdpa_fa2_turbo_hd512` | ds4.metal | FlashAttention-2 for turbo/Q8_0 hd=512 |
-| `ds4_fused_attn_proj` | ds4_fused.metal | Megakernel: 6-stage fused attention |
 
 ### Metal Backend Infrastructure
 
 - `gemvMlxQGpu` / `gemvMxfp4StGpu`, GPU-native GEMV with `getWeightBufRef` (makeBuffer copy)
 - `getWeightBufRef`: copies weight data to Metal-managed memory for mmap safety
-- `ds4FusedAttnProj`: dispatch function for fused attention megakernel
 - Zero-cost `sync()` fast path (skip when no GPU work pending)
 - Conditional sync in `gemvMlxQ`/`gemvMxfp4St` CPU fallback
 - CPU thresholds for rmsNorm (≤8192), clampedSiluMul (≤16384), SDPA (≤8192)

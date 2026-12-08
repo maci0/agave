@@ -158,7 +158,7 @@ Two things to carry forward rather than relearn:
 | GGUF MoE expert stride fix (dims[1]*dims[2]) | n/a |
 | LoRA adapter loading (`--lora <path>`, load-time merge, all quant formats) | llama.cpp |
 | Sparse GEMV (skip near-zero FFN activations, ~40% sparsity measured; CPU +21%, Metal +12%) | PowerInfer/TurboSparse |
-| DeepSeek V4 Flash 0731 full support (HC, MLA, CSA/HCA, LID, hash routing; 10 Metal kernels in `ds4.metal` + `ds4_fused.metal`; dedicated CpuBackend bypass gives bit-identical `--backend cpu` / `--backend metal` output at 10.7-21.2 tok/s with suffix speculation, see [DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md)) | n/a |
+| DeepSeek V4 Flash 0731 full support (HC, MLA, CSA/HCA, LID, hash routing; 1 Metal kernel in `ds4.metal` (turbo SDPA hd=512); dedicated CpuBackend bypass gives bit-identical `--backend cpu` / `--backend metal` output at 10.7-21.2 tok/s with suffix speculation, see [DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md)) | n/a |
 | AWQ column-major INT4 GEMV kernel (+ nibble order fix, all 6 backends) | n/a |
 | TQ1_0 ternary GEMV kernel (BitNet 1.58-bit, {-1,0,1}, 5 trits/byte, all 6 backends) | n/a |
 | TQ2_0 ternary GEMV kernel (2-bit ternary, faster on AVX2, all 6 backends) | n/a |

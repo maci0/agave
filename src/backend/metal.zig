@@ -37,8 +37,7 @@ const msl_source = @embedFile("kernels/metal/common.metal") ++
     @embedFile("kernels/metal/mega_gemma_q4k.metal") ++
     @embedFile("kernels/metal/mega_gemma_q8.metal") ++
     @embedFile("kernels/metal/mega_qwen35_q4k.metal") ++
-    @embedFile("kernels/metal/ds4.metal") ++
-    @embedFile("kernels/metal/ds4_fused.metal");
+    @embedFile("kernels/metal/ds4.metal");
 
 const page_size = std.heap.page_size_min;
 
@@ -109,8 +108,7 @@ const sdpa_max_seq_len: usize = 65536;
 const sdpa_max_head_dim: usize = 512;
 /// Largest head dim the block_size=16 `sdpa_fa2` kernels take; above it, `sdpa_fa2_hd512`.
 const sdpa_fa2_max_head_dim: usize = 256;
-/// Bytes in `MetalBackend.scratch_buf`: 4 f32 slots, the most any user indexes
-/// (ds4_fused_attn_proj keeps its grid-sync counter in slot 2).
+/// Bytes in `MetalBackend.scratch_buf`: 4 f32 slots, the most any user indexes.
 const scratch_buf_bytes: usize = 4 * @sizeOf(f32);
 /// Number of output rows processed per threadgroup in Q4_0 GEMV (must match q4_0_nr in gemv.metal).
 const q4_0_nr: usize = 4;
@@ -278,20 +276,10 @@ pub const MetalBackend = struct {
     pipe_fused_ffn_clamped_silu_q2_k: objc.id,
     pipe_fused_ffn_clamped_silu_mxfp4: objc.id,
     // DS4 hyper-connection and turbo hd512 pipelines
-    pipe_ds4_hc_weights: objc.id,
-    pipe_ds4_hc_pre_mix: objc.id,
-    pipe_ds4_hc_post: objc.id,
-    pipe_ds4_emb_broadcast: objc.id,
-    pipe_ds4_rope_table: objc.id,
-    pipe_ds4_inv_rope_table: objc.id,
-    pipe_ds4_weighted_accum: objc.id,
     pipe_ds4_sdpa_turbo_hd512: objc.id,
-    pipe_ds4_hc_head_weights: objc.id,
-    pipe_ds4_fused_attn_proj: objc.id,
     /// Scratch buffer for multi-pass reductions, `scratch_buf_bytes` long.
     /// Softmax (3-pass): max at byte 0, sum at byte 4. l2Norm (2-pass):
-    /// sum-of-squares at byte 0. ds4_fused_attn_proj: sum-of-squares at
-    /// float 0, grid-sync atomic counter at float 2 (byte 8).
+    /// sum-of-squares at byte 0.
     scratch_buf: objc.id,
     /// Persistent command buffer for batching multiple dispatches.
     /// Created lazily on first encode, committed and cleared on flush().
@@ -506,16 +494,7 @@ pub const MetalBackend = struct {
             .pipe_fused_ffn_gelu_q5_k = undefined,
             .pipe_fused_ffn_clamped_silu_q2_k = undefined,
             .pipe_fused_ffn_clamped_silu_mxfp4 = undefined,
-            .pipe_ds4_hc_weights = undefined,
-            .pipe_ds4_hc_pre_mix = undefined,
-            .pipe_ds4_hc_post = undefined,
-            .pipe_ds4_emb_broadcast = undefined,
-            .pipe_ds4_rope_table = undefined,
-            .pipe_ds4_inv_rope_table = undefined,
-            .pipe_ds4_weighted_accum = undefined,
             .pipe_ds4_sdpa_turbo_hd512 = undefined,
-            .pipe_ds4_hc_head_weights = undefined,
-            .pipe_ds4_fused_attn_proj = undefined,
             .scratch_buf = scratch_buf,
             .active_cmd = null,
             .buf_cache = std.AutoHashMap(usize, BufferInfo).init(allocator),
@@ -624,16 +603,7 @@ pub const MetalBackend = struct {
         self.pipe_fused_ffn_gelu_q5_k = built.add(try self.makePipeline("fused_ffn_gate_up_gelu_q5_k"));
         self.pipe_fused_ffn_clamped_silu_q2_k = built.add(try self.makePipeline("fused_ffn_gate_up_clamped_silu_q2_k"));
         self.pipe_fused_ffn_clamped_silu_mxfp4 = built.add(try self.makePipeline("fused_ffn_gate_up_clamped_silu_mxfp4"));
-        self.pipe_ds4_hc_weights = built.add(try self.makePipeline("ds4_hc_weights"));
-        self.pipe_ds4_hc_pre_mix = built.add(try self.makePipeline("ds4_hc_pre_mix"));
-        self.pipe_ds4_hc_post = built.add(try self.makePipeline("ds4_hc_post"));
-        self.pipe_ds4_emb_broadcast = built.add(try self.makePipeline("ds4_emb_broadcast"));
-        self.pipe_ds4_rope_table = built.add(try self.makePipeline("ds4_rope_table"));
-        self.pipe_ds4_inv_rope_table = built.add(try self.makePipeline("ds4_inv_rope_table"));
-        self.pipe_ds4_weighted_accum = built.add(try self.makePipeline("ds4_weighted_accum"));
         self.pipe_ds4_sdpa_turbo_hd512 = built.add(try self.makePipeline("sdpa_fa2_turbo_hd512"));
-        self.pipe_ds4_hc_head_weights = built.add(try self.makePipeline("ds4_hc_head_weights"));
-        self.pipe_ds4_fused_attn_proj = built.add(try self.makePipeline("ds4_fused_attn_proj"));
 
         return self;
     }
@@ -642,7 +612,7 @@ pub const MetalBackend = struct {
     /// `pipe_` field (`pipe_mega_auto` is built later, on demand). A literal so
     /// scripts/check-docs.py can compare it with docs/KERNELS.md; the comptime
     /// block below keeps it equal to the field count.
-    pub const n_pipelines: u32 = 103;
+    pub const n_pipelines: u32 = 94;
     comptime {
         var count: u32 = 0;
         for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |name, T| {
@@ -2982,317 +2952,6 @@ pub const MetalBackend = struct {
         self.sync();
     }
 
-    // ── DS4 Hyper-Connection GPU Dispatch ──────────────────────────
-
-    /// Compute HC mixing weights on GPU: RMS + GEMV + sigmoid + sinkhorn.
-    /// hc_fn must be f32 (tiny 24 × flat_size matrix).
-    /// Outputs pre_w[4], post_w[4], comb[16] for use by hc_pre_mix/hc_post.
-    pub fn ds4HcWeights(
-        self: *MetalBackend,
-        hc_state: [*]const f32,
-        hc_fn: [*]const f32,
-        hc_base: [*]const f32,
-        hc_scale: [*]const f32,
-        pre_w: [*]f32,
-        post_w: [*]f32,
-        comb: [*]f32,
-        n_embd: usize,
-        rms_eps: f32,
-    ) void {
-        const flat_size = 4 * n_embd;
-        // HC fn/base/scale are heap-copied by heapTensorData, no prefault needed.
-        const hs_ref = self.getBufRef(@ptrCast(hc_state), flat_size * @sizeOf(f32));
-        const fn_ref = self.getBufRef(@ptrCast(hc_fn), 24 * flat_size * @sizeOf(f32));
-        const base_ref = self.getBufRef(@ptrCast(hc_base), 24 * @sizeOf(f32));
-        const scale_ref = self.getBufRef(@ptrCast(hc_scale), 3 * @sizeOf(f32));
-        const pw_ref = self.getBufRef(@ptrCast(pre_w), 4 * @sizeOf(f32));
-        const ptw_ref = self.getBufRef(@ptrCast(post_w), 4 * @sizeOf(f32));
-        const co_ref = self.getBufRef(@ptrCast(comb), 16 * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_ds4_hc_weights);
-        setBuf(enc, hs_ref, 0);
-        setBuf(enc, fn_ref, 1);
-        setBuf(enc, base_ref, 2);
-        setBuf(enc, scale_ref, 3);
-        setBuf(enc, pw_ref, 4);
-        setBuf(enc, ptw_ref, 5);
-        setBuf(enc, co_ref, 6);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 7);
-        setBytes(enc, @ptrCast(&rms_eps), @sizeOf(f32), 8);
-        self.endEncodeOneThreadgroup(enc, 256);
-    }
-
-    /// Weighted sum of HC streams → hidden on GPU.
-    /// hidden[i] = Σ_s pre_w[s] * hc_state[s * n_embd + i]
-    pub fn ds4HcPreMix(
-        self: *MetalBackend,
-        hc_state: [*]const f32,
-        pre_w: [*]const f32,
-        hidden: [*]f32,
-        n_embd: usize,
-    ) void {
-        const hs_ref = self.getBufRef(@ptrCast(hc_state), 4 * n_embd * @sizeOf(f32));
-        const pw_ref = self.getBufRef(@ptrCast(pre_w), 4 * @sizeOf(f32));
-        const hid_ref = self.getBufRef(@ptrCast(hidden), n_embd * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_ds4_hc_pre_mix);
-        setBuf(enc, hs_ref, 0);
-        setBuf(enc, pw_ref, 1);
-        setBuf(enc, hid_ref, 2);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 3);
-        self.endEncode1D(enc, self.pipe_ds4_hc_pre_mix, n_embd);
-    }
-
-    /// Update HC state after sublayer output on GPU.
-    /// new_hc[dst*n_embd+i] = post_w[dst]*hidden[i] + Σ comb[dst+src*4]*hc_state[src*n_embd+i]
-    pub fn ds4HcPost(
-        self: *MetalBackend,
-        hidden: [*]const f32,
-        hc_state: [*]const f32,
-        post_w: [*]const f32,
-        comb: [*]const f32,
-        new_hc: [*]f32,
-        n_embd: usize,
-    ) void {
-        const total = 4 * n_embd;
-        const hid_ref = self.getBufRef(@ptrCast(hidden), n_embd * @sizeOf(f32));
-        const hs_ref = self.getBufRef(@ptrCast(hc_state), total * @sizeOf(f32));
-        const ptw_ref = self.getBufRef(@ptrCast(post_w), 4 * @sizeOf(f32));
-        const co_ref = self.getBufRef(@ptrCast(comb), 16 * @sizeOf(f32));
-        const nhc_ref = self.getBufRef(@ptrCast(new_hc), total * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_ds4_hc_post);
-        setBuf(enc, hid_ref, 0);
-        setBuf(enc, hs_ref, 1);
-        setBuf(enc, ptw_ref, 2);
-        setBuf(enc, co_ref, 3);
-        setBuf(enc, nhc_ref, 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        self.endEncode1D(enc, self.pipe_ds4_hc_post, total);
-    }
-
-    /// Broadcast single embedding to all HC streams on GPU.
-    pub fn ds4EmbBroadcast(
-        self: *MetalBackend,
-        emb: [*]const f32,
-        hc_state: [*]f32,
-        n_embd: usize,
-    ) void {
-        const emb_ref = self.getBufRef(@ptrCast(emb), n_embd * @sizeOf(f32));
-        const hs_ref = self.getBufRef(@ptrCast(hc_state), 4 * n_embd * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_ds4_emb_broadcast);
-        setBuf(enc, emb_ref, 0);
-        setBuf(enc, hs_ref, 1);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 2);
-        self.endEncode1D(enc, self.pipe_ds4_emb_broadcast, n_embd);
-    }
-
-    /// RoPE with precomputed cos/sin table on GPU.
-    pub fn ds4RopeTable(
-        self: *MetalBackend,
-        data: [*]f32,
-        cos_t: [*]const f32,
-        sin_t: [*]const f32,
-        n_heads: usize,
-        head_dim: usize,
-        nope: usize,
-        rope_dim: usize,
-    ) void {
-        const nd = rope_dim / 2;
-        const grid = n_heads * nd;
-        const total_elems = n_heads * head_dim;
-        const d_ref = self.getBufRef(@ptrCast(data), total_elems * @sizeOf(f32));
-        const cos_ref = self.getBufRef(@ptrCast(cos_t), nd * @sizeOf(f32));
-        const sin_ref = self.getBufRef(@ptrCast(sin_t), nd * @sizeOf(f32));
-        const nh_u: u32 = @intCast(n_heads);
-        const hd_u: u32 = @intCast(head_dim);
-        const nope_u: u32 = @intCast(nope);
-        const rd_u: u32 = @intCast(rope_dim);
-        const enc = self.getEncoder(self.pipe_ds4_rope_table);
-        setBuf(enc, d_ref, 0);
-        setBuf(enc, cos_ref, 1);
-        setBuf(enc, sin_ref, 2);
-        setBytes(enc, @ptrCast(&nh_u), @sizeOf(u32), 3);
-        setBytes(enc, @ptrCast(&hd_u), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&nope_u), @sizeOf(u32), 5);
-        setBytes(enc, @ptrCast(&rd_u), @sizeOf(u32), 6);
-        self.endEncode1D(enc, self.pipe_ds4_rope_table, grid);
-    }
-
-    /// Inverse RoPE with precomputed cos/sin table on GPU.
-    pub fn ds4InvRopeTable(
-        self: *MetalBackend,
-        data: [*]f32,
-        cos_t: [*]const f32,
-        sin_t: [*]const f32,
-        n_heads: usize,
-        head_dim: usize,
-        nope: usize,
-        rope_dim: usize,
-    ) void {
-        const nd = rope_dim / 2;
-        const grid = n_heads * nd;
-        const total_elems = n_heads * head_dim;
-        const d_ref = self.getBufRef(@ptrCast(data), total_elems * @sizeOf(f32));
-        const cos_ref = self.getBufRef(@ptrCast(cos_t), nd * @sizeOf(f32));
-        const sin_ref = self.getBufRef(@ptrCast(sin_t), nd * @sizeOf(f32));
-        const nh_u: u32 = @intCast(n_heads);
-        const hd_u: u32 = @intCast(head_dim);
-        const nope_u: u32 = @intCast(nope);
-        const rd_u: u32 = @intCast(rope_dim);
-        const enc = self.getEncoder(self.pipe_ds4_inv_rope_table);
-        setBuf(enc, d_ref, 0);
-        setBuf(enc, cos_ref, 1);
-        setBuf(enc, sin_ref, 2);
-        setBytes(enc, @ptrCast(&nh_u), @sizeOf(u32), 3);
-        setBytes(enc, @ptrCast(&hd_u), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&nope_u), @sizeOf(u32), 5);
-        setBytes(enc, @ptrCast(&rd_u), @sizeOf(u32), 6);
-        self.endEncode1D(enc, self.pipe_ds4_inv_rope_table, grid);
-    }
-
-    /// Weighted expert accumulation on GPU.
-    /// hidden[i] = Σ_slot weights[slot] * expert_scratch[slot * n_embd + i]
-    pub fn ds4WeightedAccum(
-        self: *MetalBackend,
-        expert_scratch: [*]const f32,
-        weights: [*]const f32,
-        hidden: [*]f32,
-        n_embd: usize,
-        n_slots: usize,
-    ) void {
-        const es_ref = self.getBufRef(@ptrCast(expert_scratch), n_slots * n_embd * @sizeOf(f32));
-        const w_ref = self.getBufRef(@ptrCast(weights), n_slots * @sizeOf(f32));
-        const h_ref = self.getBufRef(@ptrCast(hidden), n_embd * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const ns: u32 = @intCast(n_slots);
-        const enc = self.getEncoder(self.pipe_ds4_weighted_accum);
-        setBuf(enc, es_ref, 0);
-        setBuf(enc, w_ref, 1);
-        setBuf(enc, h_ref, 2);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 3);
-        setBytes(enc, @ptrCast(&ns), @sizeOf(u32), 4);
-        self.endEncode1D(enc, self.pipe_ds4_weighted_accum, n_embd);
-    }
-
-    /// HC head weights: compute 4 sigmoid-activated weights for output merge.
-    /// hc_fn is [n_hc × flat_size] (4 outputs, not 24).
-    pub fn ds4HcHeadWeights(
-        self: *MetalBackend,
-        hc_state: [*]const f32,
-        hc_fn: [*]const f32,
-        hc_base: [*]const f32,
-        hc_scale: [*]const f32,
-        pre_w: [*]f32,
-        n_embd: usize,
-        rms_eps: f32,
-    ) void {
-        const flat_size = 4 * n_embd;
-        // HC fn/base/scale are heap-copied, no prefault needed.
-        const hs_ref = self.getBufRef(@ptrCast(hc_state), flat_size * @sizeOf(f32));
-        const fn_ref = self.getBufRef(@ptrCast(hc_fn), 4 * flat_size * @sizeOf(f32));
-        const base_ref = self.getBufRef(@ptrCast(hc_base), 4 * @sizeOf(f32));
-        const scale_ref = self.getBufRef(@ptrCast(hc_scale), @sizeOf(f32));
-        const pw_ref = self.getBufRef(@ptrCast(pre_w), 4 * @sizeOf(f32));
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_ds4_hc_head_weights);
-        setBuf(enc, hs_ref, 0);
-        setBuf(enc, fn_ref, 1);
-        setBuf(enc, base_ref, 2);
-        setBuf(enc, scale_ref, 3);
-        setBuf(enc, pw_ref, 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        setBytes(enc, @ptrCast(&rms_eps), @sizeOf(f32), 6);
-        self.endEncodeOneThreadgroup(enc, 256);
-    }
-
-    /// Fused DS4 attention projection: rmsNorm → q_a → rmsNorm → q_b → kv_a → rmsNorm.
-    /// Single dispatch eliminates 5 barrier cycles per layer.
-    pub fn ds4FusedAttnProj(
-        self: *MetalBackend,
-        hidden: [*]f32,
-        hidden2: [*]f32,
-        q_compressed: [*]f32,
-        q_full: [*]f32,
-        kv_proj: [*]f32,
-        attn_norm_w: [*]const f32,
-        q_a_w: [*]const u8,
-        q_a_s: [*]const u8,
-        q_a_b: [*]const u8,
-        q_a_norm_w: [*]const f32,
-        q_b_w: [*]const u8,
-        q_b_s: [*]const u8,
-        q_b_b: [*]const u8,
-        kv_a_w: [*]const u8,
-        kv_a_s: [*]const u8,
-        kv_a_b: [*]const u8,
-        kv_a_norm_w: [*]const f32,
-        fused_params: [8]u32,
-    ) void {
-        const n_tgs = fused_params[7];
-        const n_embd = fused_params[0];
-        const ql = fused_params[1];
-        const nhkd = fused_params[2];
-        const kd = fused_params[3];
-        // Get buffer refs for all 19 buffers
-        const hr = self.getBufRef(@ptrCast(hidden), n_embd * @sizeOf(f32));
-        const h2r = self.getBufRef(@ptrCast(hidden2), n_embd * @sizeOf(f32));
-        const qcr = self.getBufRef(@ptrCast(q_compressed), ql * @sizeOf(f32));
-        const qfr = self.getBufRef(@ptrCast(q_full), nhkd * @sizeOf(f32));
-        const kvr = self.getBufRef(@ptrCast(kv_proj), kd * @sizeOf(f32));
-        const anr = self.getWeightBufRef(@ptrCast(attn_norm_w), n_embd * @sizeOf(f32));
-        // q_a: weight + scales + biases (getWeightBufRef for mmap safety)
-        const gs_qa = fused_params[4];
-        const qa_gpr = @divCeil(n_embd, gs_qa);
-        const qa_wpg = gs_qa * 4 / 32;
-        const qaw_r = self.getWeightBufRef(@ptrCast(q_a_w), ql * qa_gpr * qa_wpg * 4);
-        const qas_r = self.getWeightBufRef(@ptrCast(q_a_s), ql * qa_gpr * 2);
-        const qab_r = self.getWeightBufRef(@ptrCast(q_a_b), ql * qa_gpr * 2);
-        const qanr = self.getWeightBufRef(@ptrCast(q_a_norm_w), ql * @sizeOf(f32));
-        // q_b
-        const gs_qb = fused_params[5];
-        const qb_gpr = @divCeil(ql, gs_qb);
-        const qb_wpg = gs_qb * 4 / 32;
-        const qbw_r = self.getWeightBufRef(@ptrCast(q_b_w), nhkd * qb_gpr * qb_wpg * 4);
-        const qbs_r = self.getWeightBufRef(@ptrCast(q_b_s), nhkd * qb_gpr * 2);
-        const qbb_r = self.getWeightBufRef(@ptrCast(q_b_b), nhkd * qb_gpr * 2);
-        // kv_a
-        const gs_kv = fused_params[6];
-        const kv_gpr = @divCeil(n_embd, gs_kv);
-        const kv_wpg = gs_kv * 4 / 32;
-        const kvw_r = self.getWeightBufRef(@ptrCast(kv_a_w), kd * kv_gpr * kv_wpg * 4);
-        const kvs_r = self.getWeightBufRef(@ptrCast(kv_a_s), kd * kv_gpr * 2);
-        const kvb_r = self.getWeightBufRef(@ptrCast(kv_a_b), kd * kv_gpr * 2);
-        const kvanr = self.getWeightBufRef(@ptrCast(kv_a_norm_w), kd * @sizeOf(f32));
-        // Scratch: 4 floats (ss + sync counter)
-        const scratch_ref = BufRef{ .buf = self.scratch_buf, .offset = 0 };
-        // Params
-        const enc = self.getEncoder(self.pipe_ds4_fused_attn_proj);
-        setBuf(enc, hr, 0);
-        setBuf(enc, h2r, 1);
-        setBuf(enc, qcr, 2);
-        setBuf(enc, qfr, 3);
-        setBuf(enc, kvr, 4);
-        setBuf(enc, anr, 5);
-        setBuf(enc, qaw_r, 6);
-        setBuf(enc, qas_r, 7);
-        setBuf(enc, qab_r, 8);
-        setBuf(enc, qanr, 9);
-        setBuf(enc, qbw_r, 10);
-        setBuf(enc, qbs_r, 11);
-        setBuf(enc, qbb_r, 12);
-        setBuf(enc, kvw_r, 13);
-        setBuf(enc, kvs_r, 14);
-        setBuf(enc, kvb_r, 15);
-        setBuf(enc, kvanr, 16);
-        setBuf(enc, scratch_ref, 17);
-        setBytes(enc, @ptrCast(&fused_params), 8 * @sizeOf(u32), 18);
-        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
-    }
-
-    /// Turbo/Q8_0 SDPA for head_dim=512 (DS4 MLA: kv_lora_rank=512).
-    /// Same as sdpa turbo but with block_size=8 to fit 32KB threadgroup memory.
     pub fn ds4SdpaTurboHd512(
         self: *MetalBackend,
         q: [*]const f32,
@@ -4102,7 +3761,7 @@ test "Metal tuning constants are valid" {
 
 test "Metal n_pipelines count" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 103), MetalBackend.n_pipelines);
+    try std.testing.expectEqual(@as(u32, 94), MetalBackend.n_pipelines);
 }
 
 // ── Helper to get a Metal backend or skip the test ──────────────
@@ -4936,12 +4595,7 @@ test "fuzz: all metal functions" {
             "resetCounters",
             // SSM
                          "deltaNet",
-            // DS4 hyper-connection and turbo hd512
-            "ds4HcWeights",               "ds4HcPreMix",
-            "ds4HcPost",                  "ds4EmbBroadcast",
-            "ds4RopeTable",               "ds4InvRopeTable",
-            "ds4WeightedAccum",           "ds4SdpaTurboHd512",
-            "ds4HcHeadWeights",           "ds4FusedAttnProj",
+            "ds4SdpaTurboHd512",
         };
         for (decls) |name| {
             if (!@hasDecl(MetalBackend, name))

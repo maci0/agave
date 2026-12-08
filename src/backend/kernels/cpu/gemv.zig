@@ -55,17 +55,11 @@ pub const gemvQ5_0 = gemv_q_small.gemvQ5_0;
 pub const gemvQ2_K = gemv_q_small.gemvQ2_K;
 pub const gemvQ3_K = gemv_q_small.gemvQ3_K;
 
-const builtin = @import("builtin");
-const build_options = @import("build_options");
-// Accelerate.framework only available when Metal is enabled (they're linked together).
-const accelerate = if (builtin.target.os.tag == .macos and build_options.enable_metal) @import("../../accelerate.zig") else struct {};
-
 /// Computes the byte stride of one GEMV row for a given dtype and column count.
 /// Re-exported from the quant leaf so callers keep one import path.
 pub const gemvRowBytes = quant.gemvRowBytes;
 
 /// Sequential GEMV, dispatches to the appropriate quantized kernel.
-/// F32 on macOS uses Accelerate.framework (AMX-accelerated) for ~4× speedup.
 pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n: usize, k: usize) void {
     switch (dtype) {
         .q4_0 => gemvQ4_0(x, w_data, y, n, k),
@@ -75,10 +69,7 @@ pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n:
         .q6_k => gemvQ6_K(x, w_data, y, n, k),
         .q8_0 => gemvQ8_0(x, w_data, y, n, k),
         .f16 => gemvF16(x, @ptrCast(@alignCast(w_data)), y, n, k),
-        .f32 => if (comptime builtin.target.os.tag == .macos and build_options.enable_metal)
-            accelerate.sgemv(n, k, x, @ptrCast(@alignCast(w_data)), y)
-        else
-            gemvF32(x, @ptrCast(@alignCast(w_data)), y, n, k),
+        .f32 => gemvF32(x, @ptrCast(@alignCast(w_data)), y, n, k),
         .bf16 => gemvBF16(x, w_data, y, n, k),
         .mxfp4 => gemvMXFP4(x, w_data, y, n, k),
         .q2_k => gemvQ2_K(x, w_data, y, n, k),
