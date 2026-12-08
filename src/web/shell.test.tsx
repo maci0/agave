@@ -423,3 +423,28 @@ test('a failed model load is announced from a region that was already there', as
   const input = present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field');
   expect(input.getAttribute('aria-describedby')).toBeNull();
 });
+
+test('a prompt past the engine cap is refused before it reads as sent', async () => {
+  // The cap lives in the SDK (max_prompt_bytes in web/agave.ts), so a long
+  // Prompt was once appended as the reader's own turn, then answered by the
+  // SDK refusal after the field had already been cleared. The refusal now
+  // Happens first, names the cap, and keeps the text in the field so the
+  // Reader can shorten it instead of retyping it.
+  stubEngineHost();
+  await mountShell();
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+
+  typeInto(present(document.querySelector<HTMLInputElement>('#prompt'), 'prompt field'), 'x'.repeat(256 * 1024 + 1));
+  await settle();
+  present(document.querySelector('form'), 'composer form')
+    .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+  expect(await transcriptHolds('Prompt too long')).toBe(true);
+  const promptInput = present(document.querySelector<HTMLInputElement>('#prompt'), 'prompt field');
+  expect(promptInput.value).toBe('x'.repeat(256 * 1024 + 1));
+  expect(engines[0]?.prompted).toEqual([]);
+  expect(transcriptText()).not.toContain('x'.repeat(256 * 1024 + 1));
+}, 30_000);

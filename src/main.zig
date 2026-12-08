@@ -520,8 +520,20 @@ const repl_command_names = [_][]const u8{
     "/q",
 };
 
-/// Closest REPL command within edit distance 2 of `cmd`, or null when none.
+/// Closest REPL command to `cmd`, or null when none is close. A prefix of a
+/// longer command ("cont" for "/context") is the common truncation, so it
+/// suggests directly; an edit distance over 2 never suggests, or unrelated
+/// input ("xyz") reads as a typo of something. An exact command never
+/// reaches this path, so it must not match itself.
 fn suggestReplCommand(cmd: []const u8) ?[]const u8 {
+    // Two characters or fewer ("/", "/m", "/x") cannot say which command was
+    // meant: "/" prefixes them all and "/x" is one edit from "/q", so either
+    // suggestion sends the reader to a command they did not ask for.
+    if (cmd.len <= 2) return null;
+    for (repl_command_names) |name| {
+        if (std.mem.eql(u8, cmd, name)) continue;
+        if (std.mem.startsWith(u8, name, cmd)) return name;
+    }
     for (repl_command_names) |name| {
         if (closeMatch(cmd, name)) return name;
     }
@@ -6269,6 +6281,20 @@ test "suggestReplCommand finds near-miss slash commands" {
     try std.testing.expect(suggestReplCommand("/zzzzzzzz") == null);
     // An exact command never reaches the suggestion path, so it must not match.
     try std.testing.expect(suggestReplCommand("/help") == null);
+}
+
+test "suggestReplCommand suggests a truncated command, not a distant one" {
+    // The common typo is a prefix: "cont" for "/context". closeMatch needs
+    // equal lengths or one insertion, so a truncation used to suggest nothing
+    // and the reader had no path from the error to the command.
+    try std.testing.expectEqualStrings("/context", suggestReplCommand("/cont").?);
+    try std.testing.expectEqualStrings("/quit", suggestReplCommand("/qui").?);
+    // A bare "/" prefixes every command, and "/x" is one edit from "/q":
+    // suggesting either sends the reader to a command they did not ask for.
+    try std.testing.expect(suggestReplCommand("/") == null);
+    try std.testing.expect(suggestReplCommand("/x") == null);
+    // Unrelated short input is not a truncation of anything.
+    try std.testing.expect(suggestReplCommand("/xyz") == null);
 }
 
 test "looksLikeUnknownShortOpt detects short typos" {

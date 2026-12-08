@@ -24,6 +24,11 @@ import { writingDirection } from '../src/web/chat/format';
 
 const MAX_TOKENS = 200;
 const ANNOUNCE_DELAY_MS = 100;
+/** The engine's prompt cap, in UTF-8 bytes (`max_prompt_bytes` in
+ *  `web/agave.ts`). Named here because the composer is where the reader meets
+ *  it: a prompt past the cap is refused before it is sent, so the refusal
+ *  carries the number instead of a raw SDK message. */
+const MAX_PROMPT_BYTES = 256 * 1024;
 /** The one control the collapsed model bar keeps, and where focus lands when
  *  the panel that had focus collapses. */
 const CHANGE_MODEL_ID = 'change-model';
@@ -462,18 +467,34 @@ const useShellChat = (engine: AgaveEngine) => {
   const send = useCallback((ready: boolean, focus: () => void) => {
     const text = prompt.trim();
     if (!text || sending || !ready) {return;}
+    /* A prompt past the engine cap was appended as the user's own turn and
+       then refused by the SDK (invalid_argument), so the transcript showed
+       what looked like a sent message answered by an error that named a
+       number the field never stated. Refuse before appending, and keep the
+       text in the field so the reader can shorten it instead of retyping. */
+    if (new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
+      addMessage('error', `Prompt too long: this build accepts at most ${MAX_PROMPT_BYTES.toLocaleString()} bytes. Shorten it and send again.`);
+      focus();
+      return;
+    }
     setSending(true);
     addMessage('user', text);
     setPrompt('');
     announce('Tokenizing the prompt…');
     void (async function () {
+      let failed = false;
       try {
         addMessage('engine', await engine.generate(text, { maxTokens: MAX_TOKENS }));
       } catch (error) { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- rendered as an alert in the log
+        failed = true;
         addMessage('error', friendlyGenerateError(error));
       } finally {
         setSending(false);
-        announce('Tokenization report ready');
+        /* Only a landed report may be announced ready: a failed turn
+           announced "Tokenization report ready" over its own alert, so a
+           screen-reader user who heard the second sentence last believed
+           the turn had succeeded. */
+        if (!failed) { announce('Tokenization report ready'); }
         focus();
       }
     })();

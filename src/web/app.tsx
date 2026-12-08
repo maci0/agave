@@ -32,7 +32,7 @@ const DRAWER_BREAKPOINT = '(max-width: 700px)';
 
 const HELP_TEXT = [
   '**Commands:**',
-  '- `/clear` / `/reset`: Clear conversation and KV cache',
+  '- `/clear` / `/reset`: Clear conversation',
   '- `/stats`: Toggle generation statistics',
   '- `/context` / `/ctx`: Show context window usage',
   '- `/model`: Show model name',
@@ -45,6 +45,52 @@ const HELP_TEXT = [
   '',
   'Use the settings panel to configure temperature, top-p, max tokens, and system prompt.',
 ].join('\n');
+
+/** Every slash command `runSlash` accepts, for the unknown-command reply. One
+ *  list, so the reply cannot name a command the handler refuses, and a typo a
+ *  command away is pointed at it the way the REPL points at its own. */
+const SLASH_COMMANDS = ['/clear', '/reset', '/stats', '/context', '/ctx', '/model', '/help'] as const;
+
+/** Within two substitutions, or one insertion or deletion, of `b`. */
+const closeSlashMatch = (a: string, b: string): boolean => {
+  if (a.length === b.length) {
+    let diffs = 0;
+    for (let index = 0; index < a.length; index += 1) {
+      if (a[index] !== b[index]) {diffs += 1;}
+      if (diffs > 2) {return false;}
+    }
+    return diffs > 0;
+  }
+  const shorter = a.length < b.length ? a : b;
+  const longer = a.length < b.length ? b : a;
+  if (longer.length - shorter.length !== 1) {return false;}
+  let shortIndex = 0;
+  let skips = 0;
+  for (let longIndex = 0; longIndex < longer.length && shortIndex < shorter.length; longIndex += 1) {
+    if (shorter[shortIndex] === longer[longIndex]) {
+      shortIndex += 1;
+    } else {
+      skips += 1;
+      if (skips > 1) {return false;}
+    }
+  }
+  return true;
+};
+
+/** Closest command to `text`, or null. A prefix ("cont" for "/context") is
+ *  the common truncation; an edit distance over 2 never suggests, or
+ *  unrelated input reads as a typo. Two characters or fewer cannot say which
+ *  command was meant, so they get no suggestion. */
+const suggestSlashCommand = (text: string): string | null => {
+  if (text.length <= 2) {return null;}
+  for (const name of SLASH_COMMANDS) {
+    if (name !== text && name.startsWith(text)) {return name;}
+  }
+  for (const name of SLASH_COMMANDS) {
+    if (closeSlashMatch(text, name)) {return name;}
+  }
+  return null;
+};
 
 type ChatShellProps = {
   header: ReactNode;
@@ -241,8 +287,11 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     }
     if (text === '/context' || text === '/ctx') { reportContext(reply, model); return; }
     /* Unknown command: give feedback like the REPL does, rather than
-       silently sending the "/..." text to the model as a message. */
-    reply(`Unknown command: \`${text}\`\n\nType \`/help\` to see the available commands.`);
+       silently sending the "/..." text to the model as a message. A mistyped
+       command names the one it was probably meant to be, the way the REPL
+       does, so the dead end has a way onward instead of only "/help". */
+    const suggestion = suggestSlashCommand(text);
+    reply(`Unknown command: \`${text}\`\n\n${suggestion === null ? '' : `Did you mean \`${suggestion}\`?\n\n`}Type \`/help\` to see the available commands.`);
     announce(`Unknown command ${text}`);
   }, [announce, convs, focusComposer, log, model, settings]);
 
