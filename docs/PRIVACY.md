@@ -21,7 +21,7 @@ is either downloaded content or derived numbers with no free-text field.
 
 | Data | Location | Protection |
 | --- | --- | --- |
-| Server conversations | `$XDG_CACHE_HOME/agave/conversations.json`, else `$HOME/.cache/agave/conversations.json` (override with `--conv-store <path>`) | owner-only mode 0600, written atomically (`src/server/conv_store.zig`, `src/durable_file.zig:152,163`) |
+| Server conversations | `<cache>/agave/conversations.json` (cache = absolute `$XDG_CACHE_HOME`, else `$HOME/Library/Caches` on macOS, else `$HOME/.cache`) (override with `--conv-store <path>`) | owner-only mode 0600, written atomically (`src/server/conv_store.zig`, `src/durable_file.zig:152,163`) |
 | Store sidecars | `<path>.corrupt` (a corrupt store moved aside), `<path>.overflow` (the part past the load caps) | same 0600 handling; a store an older build left world-readable is narrowed to 0600 on load (`src/server/conv_store.zig:210,215`) |
 | Browser UI state | `localStorage`: temperature, top_p, max_tokens, stats toggle. `sessionStorage`: the system prompt | origin-scoped by the browser, never sent anywhere. The system prompt was moved out of `localStorage` and the legacy key is deleted on first read (`src/web/chat/storage.ts:29,36`) |
 | REPL history | process memory only, up to 256 lines, wiped on eviction and on `/clear` (`src/readline.zig:12,59,76`) | never written to disk |

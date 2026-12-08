@@ -493,22 +493,13 @@ const FnBindBufferMemory = *const fn (VkDevice, VkBuffer, VkDeviceMemory, VkDevi
 const FnMapMemory = *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(.c) VkResult;
 const FnUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.c) void;
 
-// Pipeline cache helpers: load/save $XDG_CACHE_HOME/agave/vk_pipeline_cache.bin
-// (fallback: ~/.cache/agave/vk_pipeline_cache.bin) via POSIX.
-fn formatVkCachePath(buf: []u8, xdg: ?[]const u8, home: ?[]const u8) ?[]u8 {
-    if (xdg) |dir| {
-        if (dir.len > 0)
-            return std.mem.print(buf, "{s}/agave/vk_pipeline_cache.bin", .{dir}) catch null;
-    }
-    const h = home orelse return null;
-    if (h.len == 0) return null;
-    return std.mem.print(buf, "{s}/.cache/agave/vk_pipeline_cache.bin", .{h}) catch null;
-}
-
+// Pipeline cache helpers: load/save <cacheDir>/agave/vk_pipeline_cache.bin
+// via POSIX. cacheDir is absolute $XDG_CACHE_HOME, else ~/Library/Caches
+// on macOS, else ~/.cache (src/config.zig).
 fn vkCachePath(buf: *[512]u8) ?[]u8 {
-    const xdg = config.getenv("XDG_CACHE_HOME");
-    const home = config.homeDir();
-    return formatVkCachePath(buf, xdg, home);
+    var cache_buf: [256]u8 = undefined;
+    const base = config.cacheDir(&cache_buf) orelse return null;
+    return std.mem.print(buf, "{s}/agave/vk_pipeline_cache.bin", .{base}) catch null;
 }
 
 fn mkdirParents(path: []const u8) void {
@@ -3222,21 +3213,20 @@ test "Vulkan VK_API_VERSION_1_1 encoding" {
     try testing.expectEqual(@as(u32, 1), minor);
 }
 
-test "vkCachePath prefers XDG_CACHE_HOME then HOME/.cache" {
-    var buf: [256]u8 = undefined;
+test "vkCachePath follows config.cacheDir layout" {
+    // Base layout is pinned in config.test.formatCacheDir; the suffix and
+    // the env-driven composition stay pinned here.
+    var buf: [512]u8 = undefined;
+    var cache_buf: [256]u8 = undefined;
+    const base = config.cacheDir(&cache_buf) orelse {
+        try std.testing.expect(vkCachePath(&buf) == null);
+        return;
+    };
+    var want_buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "/custom/cache/agave/vk_pipeline_cache.bin",
-        formatVkCachePath(&buf, "/custom/cache", "/home/user").?,
+        try std.mem.print(&want_buf, "{s}/agave/vk_pipeline_cache.bin", .{base}),
+        vkCachePath(&buf).?,
     );
-    try std.testing.expectEqualStrings(
-        "/home/user/.cache/agave/vk_pipeline_cache.bin",
-        formatVkCachePath(&buf, null, "/home/user").?,
-    );
-    try std.testing.expectEqualStrings(
-        "/Users/me/.cache/agave/vk_pipeline_cache.bin",
-        formatVkCachePath(&buf, "", "/Users/me").?,
-    );
-    try std.testing.expect(formatVkCachePath(&buf, null, null) == null);
 }
 
 test "Vulkan n_pipelines and lib_name" {

@@ -10,6 +10,7 @@
 //! instead of calling `getenv`, so both paths share `nonemptyEnv`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Treat missing, empty, and whitespace-only values as unset.
 ///
@@ -64,6 +65,38 @@ pub fn homeDir() ?[]const u8 {
     return getenv("HOME") orelse getenv("USERPROFILE");
 }
 
+/// Format the cache base for `xdg`/`home` under `is_macos` into `buf`.
+///
+/// XDG spec: `XDG_CACHE_HOME` counts only when absolute; a relative or empty
+/// value is ignored (the spec says implementations must ignore it, because a
+/// relative cache root would track the process cwd). With no usable XDG
+/// value the fallback is the platform cache dir: `~/Library/Caches` on
+/// macOS, `~/.cache` elsewhere.
+fn formatCacheDir(
+    buf: []u8,
+    xdg: ?[]const u8,
+    home: ?[]const u8,
+    is_macos: bool,
+) ?[]u8 {
+    if (xdg) |dir| {
+        if (std.Io.Dir.path.isAbsolute(dir))
+            return std.mem.print(buf, "{s}", .{dir}) catch null;
+    }
+    const h = home orelse return null;
+    if (h.len == 0) return null;
+    if (is_macos)
+        return std.mem.print(buf, "{s}/Library/Caches", .{h}) catch null;
+    return std.mem.print(buf, "{s}/.cache", .{h}) catch null;
+}
+
+/// Cache base directory: absolute `$XDG_CACHE_HOME`, else the platform
+/// fallback under `$HOME` (`~/Library/Caches` on macOS, `~/.cache`
+/// elsewhere). Null when neither names a directory. Path separators are
+/// `/` because every claimed platform (Linux, macOS) uses `/`.
+pub fn cacheDir(buf: []u8) ?[]u8 {
+    return formatCacheDir(buf, getenv("XDG_CACHE_HOME"), homeDir(), builtin.target.os.tag == .macos);
+}
+
 test "nonemptyEnv treats empty and whitespace as unset" {
     try std.testing.expect(nonemptyEnv(null) == null);
     try std.testing.expect(nonemptyEnv("") == null);
@@ -107,4 +140,16 @@ test "unsupportedEnvFlagValue reports only values that leave the flag off" {
     for ([_][]const u8{ "true", "yes", "on", "2", "01", "TRUE" }) |bad| {
         try std.testing.expect(!envFlagIsOne(bad));
     }
+}
+
+test "formatCacheDir honours absolute XDG only" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/custom/cache", formatCacheDir(&buf, "/custom/cache", "/samples/user", false).?);
+    try std.testing.expectEqualStrings("/custom/cache", formatCacheDir(&buf, "/custom/cache", "/Users/me", true).?);
+    try std.testing.expectEqualStrings("/samples/user/.cache", formatCacheDir(&buf, "rel/cache", "/samples/user", false).?);
+    try std.testing.expectEqualStrings("/Users/me/Library/Caches", formatCacheDir(&buf, "rel/cache", "/Users/me", true).?);
+    try std.testing.expectEqualStrings("/samples/user/.cache", formatCacheDir(&buf, "", "/samples/user", false).?);
+    try std.testing.expectEqualStrings("/Users/me/Library/Caches", formatCacheDir(&buf, null, "/Users/me", true).?);
+    try std.testing.expect(formatCacheDir(&buf, null, null, false) == null);
+    try std.testing.expect(formatCacheDir(&buf, "rel/cache", null, true) == null);
 }

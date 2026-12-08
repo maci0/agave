@@ -304,7 +304,7 @@ pub fn printUsage() void {
         \\                         Must start with http:// or https://; a trailing / is
         \\                         trimmed, anything else is rejected before any request
         \\  HF_HOME              Custom HuggingFace cache directory
-        \\  XDG_CACHE_HOME       XDG cache base (fallback: ~/.cache)
+        \\  XDG_CACHE_HOME       XDG cache base (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
         \\
         \\EXAMPLES:
         \\  agave pull Qwen/Qwen3.5-27B-GGUF
@@ -882,8 +882,9 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
 ///
 /// Respects HF ecosystem env vars in standard precedence order:
 ///   1. HF_HOME → $HF_HOME/hub/models--{org}--{repo}
-///   2. XDG_CACHE_HOME → $XDG_CACHE_HOME/huggingface/hub/models--{org}--{repo}
-///   3. HOME → $HOME/.cache/huggingface/hub/models--{org}--{repo}
+///   2. XDG_CACHE_HOME (absolute) or the platform cache dir
+///      (`~/Library/Caches` on macOS, `~/.cache` elsewhere, see
+///      config.cacheDir) → <base>/huggingface/hub/models--{org}--{repo}
 ///
 /// Slashes in the repo name are replaced with `--` per HF convention.
 pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocator.Error)![]u8 {
@@ -897,19 +898,14 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
             return error.OutOfMemory;
     }
 
-    // XDG_CACHE_HOME overrides default cache location
-    if (config.getenv("XDG_CACHE_HOME")) |xdg| {
-        return allocator.print("{s}/huggingface/hub/models--{s}", .{ xdg, repo_escaped }) catch
-            return error.OutOfMemory;
-    }
-
-    // Default: $HOME/.cache/huggingface/hub/
-    const home = config.homeDir() orelse {
+    // XDG_CACHE_HOME (absolute only) or the platform fallback under HOME.
+    var cache_buf: [512]u8 = undefined;
+    const base = config.cacheDir(&cache_buf) orelse {
         eprint("Error: HOME environment variable not set\n", .{});
         return PullError.HomeNotSet;
     };
 
-    return allocator.print("{s}/.cache/huggingface/hub/models--{s}", .{ home, repo_escaped }) catch
+    return allocator.print("{s}/huggingface/hub/models--{s}", .{ base, repo_escaped }) catch
         return error.OutOfMemory;
 }
 

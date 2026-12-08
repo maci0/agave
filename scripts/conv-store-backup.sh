@@ -9,8 +9,9 @@
 # taken at any moment is a complete file, never a half-written one. That makes
 # a plain file copy a consistent backup.
 #
-# Resolve the live path the same way src/server/conv_store.zig defaultPath does:
-#   $XDG_CACHE_HOME/agave/conversations.json   (if XDG_CACHE_HOME is non-empty)
+# Resolve the live path the same way config.cacheDir + conv_store.defaultPath do:
+#   $XDG_CACHE_HOME/agave/conversations.json   (absolute XDG_CACHE_HOME only)
+#   $HOME/Library/Caches/agave/conversations.json  (macOS, no usable XDG)
 #   $HOME/.cache/agave/conversations.json      (otherwise)
 # In the compose image that is /home/agave/.cache/agave/conversations.json,
 # inside the `agave-cache` volume.
@@ -115,9 +116,8 @@ fi
 if [[ ! "$MAX_AGE_HOURS" =~ ^[0-9]+$ ]]; then
     die "AGAVE_MAX_AGE_HOURS must be a non-negative integer, got '${MAX_AGE_HOURS}'"
 fi
-
-# Same precedence as conv_store.defaultPath: --store wins (it is what
-# `--conv-store` told the server), then XDG when non-empty, then HOME, and
+# Same precedence as config.cacheDir + conv_store.defaultPath: --store
+# wins, then absolute XDG, then the platform cache dir under HOME, and
 # neither set means the store has no path at all.
 live_store_path() {
     if [[ -n "$STORE_OVERRIDE" ]]; then
@@ -126,15 +126,21 @@ live_store_path() {
     fi
     local xdg="${XDG_CACHE_HOME:-}"
     local home="${HOME:-}"
-    if [[ -n "$xdg" ]]; then
+    # Absolute XDG only, macOS Library/Caches fallback: mirrors
+    # config.cacheDir (src/config.zig), which the server uses. A relative
+    # XDG_CACHE_HOME is ignored by both.
+    if [[ "$xdg" == /* ]]; then
         printf '%s\n' "$xdg/agave/conversations.json"
     elif [[ -n "$home" ]]; then
-        printf '%s\n' "$home/.cache/agave/conversations.json"
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            printf '%s\n' "$home/Library/Caches/agave/conversations.json"
+        else
+            printf '%s\n' "$home/.cache/agave/conversations.json"
+        fi
     else
         return 1
     fi
 }
-
 backup_dir() {
     printf '%s\n' "${AGAVE_BACKUP_DIR:-${HOME:?HOME is unset and AGAVE_BACKUP_DIR is unset}/.agave-backups}"
 }

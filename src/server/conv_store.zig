@@ -102,22 +102,13 @@ pub const ConvView = struct {
     messages: []const Message,
 };
 
-/// Default path: `$XDG_CACHE_HOME/agave/conversations.json`, else
-/// `$HOME/.cache/agave/conversations.json`. Null if neither env var is set.
+/// Default path: `<cacheDir>/agave/conversations.json` where cacheDir is
+/// `$XDG_CACHE_HOME` (absolute only), else `~/Library/Caches` on macOS,
+/// else `$HOME/.cache`. Null if neither env var names a directory.
 pub fn defaultPath(buf: []u8) ?[]u8 {
-    const xdg = config.getenv("XDG_CACHE_HOME");
-    const home = config.homeDir();
-    return formatDefaultPath(buf, xdg, home);
-}
-
-fn formatDefaultPath(buf: []u8, xdg: ?[]const u8, home: ?[]const u8) ?[]u8 {
-    if (xdg) |dir| {
-        if (dir.len > 0)
-            return std.mem.print(buf, "{s}/agave/conversations.json", .{dir}) catch null;
-    }
-    const h = home orelse return null;
-    if (h.len == 0) return null;
-    return std.mem.print(buf, "{s}/.cache/agave/conversations.json", .{h}) catch null;
+    var cache_buf: [512]u8 = undefined;
+    const base = config.cacheDir(&cache_buf) orelse return null;
+    return std.mem.print(buf, "{s}/agave/conversations.json", .{base}) catch null;
 }
 
 /// Create parent directories of `path` (mkdir -p). Returns the first mkdir
@@ -774,22 +765,19 @@ test "a saved store is owner-only, and a store an older agave left wide is tight
     try std.testing.expectEqual(@as(u32, 0), testPathMode(path).? & 0o077);
 }
 
-test "defaultPath prefers XDG_CACHE_HOME then HOME/.cache" {
-    var buf: [256]u8 = undefined;
+test "defaultPath follows config.cacheDir" {
+    // Layout is pinned in config.test.formatCacheDir; here the env-driven
+    // composition must stay in step with config.cacheDir.
+    var buf: [512]u8 = undefined;
+    var cache_buf: [512]u8 = undefined;
+    const base = config.cacheDir(&cache_buf) orelse {
+        try std.testing.expect(defaultPath(&buf) == null);
+        return;
+    };
     try std.testing.expectEqualStrings(
-        "/custom/cache/agave/conversations.json",
-        formatDefaultPath(&buf, "/custom/cache", "/home/user").?,
+        try std.mem.print(&buf, "{s}/agave/conversations.json", .{base}),
+        defaultPath(&buf).?,
     );
-    try std.testing.expectEqualStrings(
-        "/home/user/.cache/agave/conversations.json",
-        formatDefaultPath(&buf, null, "/home/user").?,
-    );
-    try std.testing.expectEqualStrings(
-        "/home/user/.cache/agave/conversations.json",
-        formatDefaultPath(&buf, "", "/home/user").?,
-    );
-    try std.testing.expect(formatDefaultPath(&buf, null, null) == null);
-    try std.testing.expect(formatDefaultPath(&buf, "", "") == null);
 }
 
 test "load caps conversations at the save cap instead of dropping silently" {

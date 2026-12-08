@@ -6,8 +6,9 @@ something outside the repository, that is said plainly.
 
 ## State inventory
 
-Everything durable lives under the cache directory: `$XDG_CACHE_HOME/agave/`,
-else `$HOME/.cache/agave/`. In the compose image that is
+Everything durable lives under the cache directory (`config.cacheDir`):
+absolute `$XDG_CACHE_HOME/agave/`, else `$HOME/Library/Caches/agave/` on
+macOS, else `$HOME/.cache/agave/`. In the compose image that is
 `/home/agave/.cache/agave/`, inside the `agave-cache` volume mounted at
 `/home/agave/.cache`.
 
@@ -28,7 +29,7 @@ else `$HOME/.cache/agave/`. In the compose image that is
 Only the first four cannot be rebuilt. Everything else is a cache with a
 rebuild path, so this document is about the conversation store.
 
-Two paths in that table sit outside `$XDG_CACHE_HOME/agave/`, which is why
+Two paths in that table sit outside the cache directory, which is why
 nothing in this document's backup tier reaches them: the calibration file is
 named after the model, and browser state is not on this host at all. Both are
 listed so the inventory is complete, not because the tier could hold them.

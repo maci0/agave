@@ -43,8 +43,12 @@ if [[ ! -f "$workflow" ]]; then
 fi
 # Job ids are the only `  <id>:` keys under `jobs:`; job fields nest deeper, and
 # the workflow's own top-level keys (on:, env:, permissions:) sit before `jobs:`.
-shopt -s nullglob
-mapfile -t required < <(
+# A `while read` loop, not mapfile: macOS still ships bash 3.2, and this
+# gate runs on a developer Mac too (see conv-store-backup.sh).
+required=()
+while IFS= read -r job_id; do
+    required+=("$job_id")
+done < <(
     awk '/^jobs:[[:space:]]*$/ { in_jobs = 1; next } in_jobs && /^  [a-zA-Z0-9_-]+:[[:space:]]*$/ {
         line = $0
         sub(/^  /, "", line)
@@ -54,7 +58,6 @@ mapfile -t required < <(
         grep -v '^ci-pass$' |
         LC_ALL=C sort
 )
-shopt -u nullglob
 if [[ "${#required[@]}" -eq 0 ]]; then
     echo "check-ci-pass: parsed no job ids from $workflow" >&2
     exit 1

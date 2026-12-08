@@ -55,6 +55,16 @@ pub fn build(b: *std.Build) void {
 
     const link_metal = enable_metal and target.result.os.tag == .macos;
 
+    // Dlopen backends load glibc-linked .so files at runtime; a musl binary
+    // cannot load them (README "Static musl builds"). scripts/
+    // build-cross-target.sh and the Dockerfile already disable them for
+    // musl, but a bare `zig build -Dtarget=x86_64-linux-musl` with defaults
+    // built all four and shipped a binary that segfaults on first dlopen.
+    // Fail at configure time here, where every entry point passes.
+    if (target.result.abi == .musl and (enable_cuda or enable_rocm or enable_vulkan or enable_webgpu)) {
+        std.debug.panic("musl targets are CPU-only: the CUDA/ROCm/Vulkan/WebGPU backends dlopen glibc-linked libraries and segfault under musl. Retry with -Denable-cuda=false -Denable-rocm=false -Denable-vulkan=false -Denable-webgpu=false (see README \"Static musl builds\")", .{});
+    }
+
     // A bare `python3` in addSystemCommand surfaces as an exec failure with no
     // name in the message. A FindProgram step resolves it at make time, so a
     // missing interpreter fails the step that wanted it with "program not

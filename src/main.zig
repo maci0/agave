@@ -86,15 +86,14 @@ const tmp_path_buf_size = 256;
 /// Resolve the base directory for extracted video frames, writing into `buf`.
 ///
 /// Order matches `pull.hfCacheDir`: TMPDIR (an explicit operator choice) wins,
-/// then XDG_CACHE_HOME, then `$HOME/.cache`. The default is a disk-backed cache
-/// dir rather than `/tmp` because `/tmp` is tmpfs on most Linux distributions,
-/// where a minute of frames at 2fps would sit in RAM until the process exits.
+/// then config.cacheDir (absolute XDG_CACHE_HOME, else the platform cache
+/// dir). The default is a disk-backed cache dir rather than `/tmp` because
+/// `/tmp` is tmpfs on most Linux distributions, where a minute of frames at
+/// 2fps would sit in RAM until the process exits.
 /// Returns a slice of `buf` or a static string; the caller owns neither.
 fn videoFrameBase(buf: []u8) []const u8 {
     if (config.getenv("TMPDIR")) |dir| return dir;
-    if (config.getenv("XDG_CACHE_HOME")) |dir| return dir;
-    const home = config.homeDir() orelse return default_tmp_base;
-    return std.mem.print(buf, "{s}/.cache", .{home}) catch default_tmp_base;
+    return config.cacheDir(buf) orelse default_tmp_base;
 }
 
 /// Monotonic milliseconds for interval math (model load, preload, prefill,
@@ -585,7 +584,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "max-batch-size", .kind = .option, .help = "Max concurrent requests per scheduler cycle [default: 8]. Capped by how many KV sequences the model holds: Gemma 4 gives each request its own, architectures with a single cache still run one at a time." },
     .{ .long = "rate-limit-rpm", .kind = .option, .help = "Server max requests per minute (0 = unlimited). Enables token-bucket rate limiting when set with or without --rate-limit-tpm." },
     .{ .long = "rate-limit-tpm", .kind = .option, .help = "Server max prompt tokens per minute (0 = unlimited). Enables token-bucket rate limiting when set with or without --rate-limit-rpm." },
-    .{ .long = "conv-store", .kind = .option, .help = "Path to persist web-UI conversations as JSON [default: $XDG_CACHE_HOME/agave/conversations.json, else ~/.cache/agave/conversations.json]." },
+    .{ .long = "conv-store", .kind = .option, .help = "Path to persist web-UI conversations as JSON [default: <cache>/agave/conversations.json]." },
     .{ .long = "no-conv-store", .help = "Do not persist or restore web-UI conversations (in-memory only)." },
     // LoRA
     .{ .long = "lora", .kind = .option, .help = "Path to LoRA adapter GGUF file. Merged at load time into the base model weights." },
@@ -727,7 +726,7 @@ const CliArgs = struct {
     rate_limit_rpm: u32 = 0,
     /// Server rate limit: max prompt tokens per minute (0 = unlimited / disabled).
     rate_limit_tpm: u32 = 0,
-    /// Explicit conversation store path (null = default ~/.cache/agave/conversations.json).
+    /// Explicit conversation store path (null = default `<cache>/agave/conversations.json`, see `config.cacheDir`).
     conv_store_path: ?[]const u8 = null,
     /// Disable conversation persist/restore.
     no_conv_store: bool = false,
@@ -2414,7 +2413,7 @@ const usage_text =
     \\                           paged KV is wired)
     \\      --rate-limit-rpm <N>  Max requests/min (0 = unlimited; enables rate limiting)
     \\      --rate-limit-tpm <N>  Max prompt tokens/min (0 = unlimited; enables rate limiting)
-    \\      --conv-store <PATH> Persist web-UI conversations to JSON [default: $XDG_CACHE_HOME/agave/conversations.json]
+    \\      --conv-store <PATH> Persist web-UI conversations to JSON [default: <cache>/agave/conversations.json]
     \\      --no-conv-store    Do not persist or restore web-UI conversations
     \\
     \\PARALLELISM:
@@ -2490,12 +2489,12 @@ const usage_text =
     \\  AGAVE_VISION_DEBUG   Dump vision encoder intermediate buffers when set to 1
     \\  AGAVE_DF2_DEBUG      Dump DFlash2 speculation-round traces when set to 1
     \\                       (1 enables, 0 disables; any other value warns and stays off)
-    \\  TMPDIR               Base directory for extracted video frames (fallback: XDG_CACHE_HOME, ~/.cache)
+    \\  TMPDIR               Base directory for extracted video frames (fallback: XDG_CACHE_HOME, platform cache dir)
     \\  HF_TOKEN             HuggingFace API token for private repos (used by pull)
     \\  HF_ENDPOINT          HuggingFace API base URL, for a mirror or air-gapped
     \\                       gateway (used by pull) [default: https://huggingface.co]
     \\  HF_HOME              Custom HuggingFace cache directory (used by pull)
-    \\  XDG_CACHE_HOME       Cache base for pull, conversations, Vulkan pipeline cache (fallback: ~/.cache)
+    \\  XDG_CACHE_HOME       Cache base for pull, conversations, Vulkan pipeline cache (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
     \\  GITHUB_TOKEN         GitHub token for `agave update` rate limits (optional)
     \\                       Empty/whitespace is unset; update runs unauthenticated without it
     \\
