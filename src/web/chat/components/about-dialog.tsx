@@ -59,7 +59,8 @@ export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSiz
         <p>
           Prompts and chats stay on this machine. Conversations are saved to{' '}
           <code className={CODE}>$XDG_CACHE_HOME/agave/conversations.json</code>{' '}
-          (or <code className={CODE}>~/.cache/agave/conversations.json</code>) and restored on restart,
+          (or <code className={CODE}>~/Library/Caches/agave/conversations.json</code> on macOS,{' '}
+          <code className={CODE}>~/.cache/agave/conversations.json</code> elsewhere) and restored on restart,
           unless the server runs with <code className={CODE}>--no-conv-store</code>, which keeps them in
           memory only. The system prompt lives in this tab&apos;s session storage. No analytics, no telemetry.
         </p>

@@ -957,14 +957,11 @@ fn createSymlink(allocator: Allocator, target: []const u8, link_path: []const u8
 
 /// Create the agave convenience symlink.
 ///
-/// Creates `$HOME/.cache/agave/models/{org}/{repo}` pointing to the
-/// snapshot directory containing the downloaded model.
+/// Creates `<cacheDir>/agave/models/{org}/{repo}` pointing to the snapshot
+/// directory containing the downloaded model, where cacheDir is
+/// `$XDG_CACHE_HOME` (absolute only), else `~/Library/Caches` on macOS,
+/// else `$HOME/.cache` (see `config.cacheDir`).
 fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []const u8) void {
-    const home = config.homeDir() orelse {
-        eprint("Warning: HOME not set, skipping agave model symlink\n", .{});
-        return;
-    };
-
     // Split repo into org and name.
     const slash_idx = std.mem.findScalar(u8, repo, '/') orelse {
         eprint("Warning: repo '{s}' has no org/name separator, skipping agave symlink\n", .{repo});
@@ -973,18 +970,25 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     const org = repo[0..slash_idx];
     const name = repo[slash_idx + 1 ..];
 
-    // Create $HOME/.cache/agave/models/{org}/
-    const agave_dir = allocator.print("{s}/.cache/agave/models/{s}", .{ home, org }) catch {
+    var cache_buf: [512]u8 = undefined;
+    const cache_base = config.cacheDir(&cache_buf) orelse {
+        eprint("Warning: HOME not set, skipping agave model symlink\n", .{});
+        return;
+    };
+
+    // Create <cacheDir>/agave/models/{org}/
+    const agave_dir = allocator.print("{s}/agave/models/{s}", .{ cache_base, org }) catch {
         eprint("Warning: OOM creating agave cache path for {s}/{s}\n", .{ org, name });
         return;
     };
     defer allocator.free(agave_dir);
+    // cache_base borrows ARGV/env memory; the printed agave_dir owns its copy.
     ensureDir(agave_dir) catch |err| {
         eprint("Warning: could not create agave cache dir '{s}': {}\n", .{ agave_dir, err });
         return;
     };
 
-    // Create symlink: $HOME/.cache/agave/models/{org}/{repo_name} -> snapshot_dir
+    // Create symlink: <cacheDir>/agave/models/{org}/{repo_name} -> snapshot_dir
     const link_path = allocator.print("{s}/{s}", .{ agave_dir, name }) catch {
         eprint("Warning: OOM creating agave symlink path for {s}/{s}\n", .{ org, name });
         return;

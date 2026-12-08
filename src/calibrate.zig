@@ -11,8 +11,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-/// The `.cal` f32 arrays are copied in native byte order and the format is
-/// little-endian; every supported target is. A big-endian port must byte-swap.
+/// On-disk `.cal` data is little-endian on every host. This only selects the
+/// zero-copy fast path; the byte-swapping branch keeps big-endian hosts correct.
 const native_little_endian = @import("builtin").cpu.arch.endian() == .little;
 const backend_mod = @import("backend/backend.zig");
 const format_mod = @import("format/format.zig");
@@ -478,6 +478,37 @@ const CalibrationResult = struct {
 
 // ── File I/O ─────────────────────────────────────────────────────────────────
 
+/// Write `values` to `file` at `off` in little-endian byte order.
+fn writeF32Le(file: Io.File, io: Io, values: []const f32, off: *u64) !void {
+    if (comptime native_little_endian) {
+        try file.writePositionalAll(io, std.mem.sliceAsBytes(values), off.*);
+        off.* += values.len * @sizeOf(f32);
+        return;
+    }
+    var scratch: [512]u8 = undefined;
+    var i: usize = 0;
+    while (i < values.len) {
+        const chunk = @min(scratch.len / @sizeOf(f32), values.len - i);
+        for (values[i..][0..chunk], 0..chunk) |v, j| {
+            std.mem.writeInt(u32, scratch[j * 4 ..][0..4], @bitCast(v), .little);
+        }
+        try file.writePositionalAll(io, scratch[0 .. chunk * 4], off.*);
+        off.* += chunk * @sizeOf(f32);
+        i += chunk;
+    }
+}
+
+/// Read `values` from `file` at `off` (little-endian on disk), requiring the
+/// full array. Returns false when the read is short.
+fn readF32Le(file: Io.File, io: Io, values: []f32, off: u64) !bool {
+    const bytes = std.mem.sliceAsBytes(values);
+    const n = try file.readPositionalAll(io, bytes, off);
+    if (n != bytes.len) return false;
+    if (comptime native_little_endian) return true;
+    for (values, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+    return true;
+}
+
 /// Write calibration results to a binary .cal file.
 ///
 /// File format:
@@ -531,12 +562,10 @@ fn writeCalFile(io: Io, result: *const CalibrationResult, path: []const u8) !voi
     std.mem.writeInt(u32, &hdr_buf, @bitCast(result.rope_theta), .little);
     try pwrite(file, io, &hdr_buf, &offset);
 
-    comptime std.debug.assert(native_little_endian); // f32 arrays go out in native order
-
-    try pwrite(file, io, std.mem.sliceAsBytes(result.q_center_norm), &offset);
-    try pwrite(file, io, std.mem.sliceAsBytes(result.q_center_phase), &offset);
-    try pwrite(file, io, std.mem.sliceAsBytes(result.q_expected_norm), &offset);
-    try pwrite(file, io, std.mem.sliceAsBytes(result.concentration), &offset);
+    try writeF32Le(file, io, result.q_center_norm, &offset);
+    try writeF32Le(file, io, result.q_center_phase, &offset);
+    try writeF32Le(file, io, result.q_expected_norm, &offset);
+    try writeF32Le(file, io, result.concentration, &offset);
 
     // Crash-safe publish: fsync tmp, close, rename over the live .cal, fsync dir.
     try durable.syncFd(file.handle);
@@ -605,25 +634,19 @@ pub fn readCalFile(allocator: Allocator, io: Io, path: []const u8) ![]kv_evict.T
 
     var q_center_norm = try allocator.alloc(f32, band_count);
     errdefer allocator.free(q_center_norm);
-    comptime std.debug.assert(native_little_endian); // f32 arrays come in native order
-
-    const cn_n = try file.readPositionalAll(io, std.mem.sliceAsBytes(q_center_norm), data_offset);
-    if (cn_n != array_bytes) return error.TruncatedFile;
+    if (!try readF32Le(file, io, q_center_norm, data_offset)) return error.TruncatedFile;
 
     var q_center_phase = try allocator.alloc(f32, band_count);
     errdefer allocator.free(q_center_phase);
-    const cp_n = try file.readPositionalAll(io, std.mem.sliceAsBytes(q_center_phase), data_offset + array_bytes);
-    if (cp_n != array_bytes) return error.TruncatedFile;
+    if (!try readF32Le(file, io, q_center_phase, data_offset + array_bytes)) return error.TruncatedFile;
 
     var q_expected_norm = try allocator.alloc(f32, band_count);
     errdefer allocator.free(q_expected_norm);
-    const en_n = try file.readPositionalAll(io, std.mem.sliceAsBytes(q_expected_norm), data_offset + array_bytes * 2);
-    if (en_n != array_bytes) return error.TruncatedFile;
+    if (!try readF32Le(file, io, q_expected_norm, data_offset + array_bytes * 2)) return error.TruncatedFile;
 
     var concentration_data = try allocator.alloc(f32, band_count);
     errdefer allocator.free(concentration_data);
-    const cd_n = try file.readPositionalAll(io, std.mem.sliceAsBytes(concentration_data), data_offset + array_bytes * 3);
-    if (cd_n != array_bytes) return error.TruncatedFile;
+    if (!try readF32Le(file, io, concentration_data, data_offset + array_bytes * 3)) return error.TruncatedFile;
 
     // Compute RoPE frequencies
     const head_dim: usize = @as(usize, n_bands) * 2;

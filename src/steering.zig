@@ -83,8 +83,9 @@ pub const DirectionalSteering = struct {
         };
     }
 
-    /// Load direction vectors from a flat f32 file via Io and validate them
-    /// with `initFromData`. The file must hold exactly n_layers × n_embd × 4 bytes.
+    /// Load direction vectors from a flat little-endian f32 file via Io and
+    /// validate them with `initFromData`. The file must hold exactly
+    /// n_layers × n_embd × 4 bytes.
     pub fn init(
         allocator: Allocator,
         io: std.Io,
@@ -115,6 +116,11 @@ pub const DirectionalSteering = struct {
                 bytes_read, expected_bytes, n_layers, n_embd,
             });
             return error.SteeringFileSizeMismatch;
+        }
+        // File bytes are little-endian; decode explicitly so a native-order
+        // read on a big-endian host cannot scramble every float.
+        if (comptime @import("builtin").cpu.arch.endian() == .big) {
+            for (directions, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
         }
         return initFromData(directions, n_layers, n_embd, ffn_scale, attn_scale);
     }
