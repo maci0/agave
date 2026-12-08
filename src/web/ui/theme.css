@@ -128,6 +128,11 @@
   /* Centered dialogs: the one box that sizes to the viewport rather than to
      a spacing step, so it takes its own token instead of an arbitrary value. */
   --container-dialog: min(480px, 90vw);
+  /* Dialog and drawer viewport caps, tokenized for the same reason: a
+     bracketed 85dvh/85vw in the component is a value no other surface can
+     share, and the lint's no-arbitrary-values rule already rejects it. */
+  --max-height-dialog: 85dvh;
+  --max-width-drawer: 85vw;
 
   --animate-pulse-soft: pulse-soft 1.2s ease-in-out infinite;
 
@@ -642,7 +647,7 @@
   .agave-reveal {
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.15s;
+    transition: opacity var(--duration-fast);
   }
 
   :hover > .agave-reveal,

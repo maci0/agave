@@ -34,9 +34,9 @@ type DialogContentProps = ComponentProps<typeof Content> & {
  *  centered in an RTL page too: `left-1/2` with a physical `-translate-x-1/2`
  *  still centers, but `start-1/2` resolves to `right` there, so the shift
  *  must follow it (`translate-x` has no logical twin, hence the RTL flip). */
-/* Width is the --container-dialog token; the 85dvh cap has no token of its own. */
+/* Width and height cap are theme tokens (--container-dialog, --max-height-dialog). */
 const centerClass =
-  'top-1/2 start-1/2 w-dialog max-h-[85dvh] -translate-x-1/2 -translate-y-1/2 rtl:translate-x-1/2 overflow-y-auto rounded-lg p-7';
+  'top-1/2 start-1/2 w-dialog max-h-dialog -translate-x-1/2 -translate-y-1/2 rtl:translate-x-1/2 overflow-y-auto rounded-md p-7';
 
 const overlayClass =
   'fixed inset-0 z-40 bg-scrim transition-opacity duration-fast data-[state=closed]:opacity-0 data-[state=open]:opacity-100';
@@ -47,7 +47,7 @@ export const DialogContent = ({ className, children, side = 'center', hideClose,
     <Content
       className={cn(
         'fixed z-50 border border-border bg-popover text-popover-foreground shadow-overlay',
-        side === 'center' ? centerClass : 'inset-y-0 start-0 flex w-(--spacing-sidebar) max-w-[85vw] flex-col border-e',
+        side === 'center' ? centerClass : 'inset-y-0 start-0 flex w-(--spacing-sidebar) max-w-drawer flex-col border-e',
         className,
       )}
       {...props}
