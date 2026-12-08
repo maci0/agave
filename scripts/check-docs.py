@@ -630,6 +630,23 @@ def check_ci_runner_pins() -> list[str]:
 #   workflow): pep723_requirements rglobs those trees for a `# /// script`
 #   header, so adding fonttools to scripts/perf-gate.py changed the inline
 #   inventory without triggering the notices gate.
+# - "research/**/*.py", "tools/**/*.py", "tests/**/*.py": the same rglob is
+#   recursive, so research/gemma3_ref.py, tools/dir-steering/*.py and
+#   tests/golden/*.py carried headers `scripts/*.py` never matched.
+# - "web/**/*.ts", "src/**/*.ts" (and .tsx/.mjs/.js): global_bun_requirements
+#   scans web/ and src/ recursively for `bun add -g`; a line there changed the
+#   inline inventory without triggering the notices gate.
+# - check_doc_line_refs reads every `src/...:line` target cited from
+#   SECURITY.md and docs/THREAT_MODEL.md (40 files today) for existence and
+#   line count: shrinking src/server/server.zig past its cited line was
+#   invisible to docs-check on that PR. "src/**" and "web/**" below cover the
+#   whole cited set, not only the instances listed.
+# - check_diagram_counts counts docs/diagrams/<stem>/*.png against tutorial
+#   mermaid blocks: deleting a diagram PNG was invisible outside docs/**.
+# - docs/brand/README.md links scripts/build-brand.ts (check_links resolves
+#   it), and check_links resolves every non-md link target in docs/, so a
+#   deleted or renamed target file must trigger this gate: "src/**",
+#   "web/**", "scripts/**", "tools/**" and "research/**" carry that.
 # - "docs/*.mjs" etc: global_bun_requirements scans docs/, scripts/, tools/,
 #   web/, src/ for `bun add -g` lines; docs/render-diagrams.mjs is covered by
 #   docs/** but a new such line in scripts/ was not.
@@ -683,6 +700,21 @@ DOCS_CHECK_PATH_INPUTS = (
     "tools/README.md",
     "scripts/perf-gate.py",
     "scripts/xctrace_report.py",
+    # check_doc_line_refs targets (SECURITY.md, docs/THREAT_MODEL.md):
+    # instances spanning each tree/extension class the regex admits, so the
+    # workflow's "src/**"/"web/**" patterns are pinned, not only the class.
+    "src/calibrate.zig",
+    "src/server/server.zig",
+    "src/web/chat/markdown.ts",
+    "web/agave.ts",
+    "scripts/conv-store-backup.sh",
+    "scripts/build-brand.ts",
+    # pep723_requirements rglobs recursively: nested instances.
+    "research/gemma3_ref.py",
+    "tools/dir-steering/build_direction.py",
+    "tests/golden/verify_output.py",
+    # check_diagram_counts reads docs/diagrams/<stem>/*.png counts.
+    "docs/diagrams/00-getting-started/diagram-01.png",
 )
 
 

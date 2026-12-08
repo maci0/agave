@@ -262,6 +262,13 @@ jobs:
         if: matrix.target == 'x86_64-linux-musl'
         run: bash scripts/build-cross-target.sh --test "${{ matrix.target }}"
 
+      # Print the skip instead of leaving an absent step to guess at: the
+      # other four targets compile only, by design, and the log should say so.
+      - name: Note skipped musl test leg
+        if: matrix.target != 'x86_64-linux-musl'
+        run: |
+          echo "cross-compile: skipping static-musl test leg (only x86_64-linux-musl runs it; every target still compiles above)"
+
   # wasm32-freestanding is a separate build step, so the cross-compile matrix
   # (which only varies -Dtarget) never touches it. Untested it rots: the
   # baseline wasm32 CPU has no 64-bit atomics, and a plain

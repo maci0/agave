@@ -43,6 +43,26 @@ on:
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'
+      # Widened to proven reads (scripts/check-docs.py DOCS_CHECK_PATH_INPUTS):
+      # check_doc_line_refs cites src/** and web/** targets, check_links
+      # resolves non-md targets under src/web/scripts/tools/research,
+      # pep723_requirements rglobs scripts/tools/tests/research recursively,
+      # and global_bun_requirements scans web/src/scripts recursively.
+      - 'src/**'
+      - 'web/**'
+      - 'research/**'
+      - 'scripts/*.py'
+      - 'scripts/*.ts'
+      - 'scripts/*.mjs'
+      - 'scripts/*.sh'
+      - 'scripts/**/*.py'
+      - 'scripts/**/*.ts'
+      - 'scripts/**/*.mjs'
+      - 'scripts/**/*.sh'
+      - 'tests/*.py'
+      - 'tests/**/*.py'
+      - 'tools/**/*.py'
+      - 'research/**/*.py'
   pull_request:
     branches: [ main ]
     paths:
@@ -81,6 +101,21 @@ on:
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'
+      - 'src/**'
+      - 'web/**'
+      - 'research/**'
+      - 'scripts/*.py'
+      - 'scripts/*.ts'
+      - 'scripts/*.mjs'
+      - 'scripts/*.sh'
+      - 'scripts/**/*.py'
+      - 'scripts/**/*.ts'
+      - 'scripts/**/*.mjs'
+      - 'scripts/**/*.sh'
+      - 'tests/*.py'
+      - 'tests/**/*.py'
+      - 'tools/**/*.py'
+      - 'research/**/*.py'
   workflow_dispatch:
 
 permissions:

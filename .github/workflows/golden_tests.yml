@@ -75,6 +75,12 @@ jobs:
         if: matrix.backend == 'Vulkan' && inputs.runner == ''
         run: bash scripts/install-vulkan-sdk.sh
 
+      # Print the skip instead of leaving an absent step to guess at.
+      - name: Note skipped Vulkan SDK install
+        if: matrix.backend == 'Vulkan' && inputs.runner != ''
+        run: |
+          echo "golden-tests: skipping LunarG SDK install on self-hosted runner (runner supplies its own Vulkan driver/SDK); hosted legs install it above"
+
       - name: Cache Zig build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
