@@ -128,6 +128,10 @@ pub const ChatTemplate = struct {
         var result = std.ArrayList(u8).empty;
         try result.ensureTotalCapacity(allocator, total_len);
         errdefer result.deinit(allocator);
+        // The control-token list depends only on `self`, so collect it
+        // once here instead of once per message in `writeUntrusted`.
+        var controls_buf: [max_control_tokens][]const u8 = undefined;
+        const controls = controls_buf[0..collectControlTokens(self, &controls_buf)];
         // Fixed default system message (e.g. GPT-OSS reasoning preamble)
         if (self.default_system) |ds| {
             try result.appendSlice(allocator, self.system_prefix);
@@ -138,11 +142,11 @@ pub const ChatTemplate = struct {
             const sys = truncateUtf8(sys_raw, max_system_msg_chars);
             if (self.system_role_override) |role| {
                 try result.appendSlice(allocator, role.prefix);
-                try self.writeUntrusted(allocator, &result, sys);
+                try appendSanitized(allocator, &result, sys, controls);
                 try result.appendSlice(allocator, role.suffix);
             } else if (self.default_system == null) {
                 try result.appendSlice(allocator, self.system_prefix);
-                try self.writeUntrusted(allocator, &result, sys);
+                try appendSanitized(allocator, &result, sys, controls);
                 try result.appendSlice(allocator, self.system_suffix);
             }
         }
@@ -150,7 +154,7 @@ pub const ChatTemplate = struct {
             switch (msg.role) {
                 .user => {
                     try result.appendSlice(allocator, self.user_prefix);
-                    try self.writeUntrusted(allocator, &result, msg.content);
+                    try appendSanitized(allocator, &result, msg.content, controls);
                     try result.appendSlice(allocator, self.user_suffix);
                 },
                 .assistant => {
@@ -158,7 +162,7 @@ pub const ChatTemplate = struct {
                     // injection can steer the model into emitting role markers.
                     // Replayed raw, those markers become real turn framing.
                     try result.appendSlice(allocator, self.assistant_prefix);
-                    try self.writeUntrusted(allocator, &result, msg.content);
+                    try appendSanitized(allocator, &result, msg.content, controls);
                     try result.appendSlice(allocator, self.assistant_suffix);
                 },
                 .tool => {
@@ -166,17 +170,17 @@ pub const ChatTemplate = struct {
                     if (self.tool_prefix) |tp| {
                         try result.appendSlice(allocator, tp);
                         if (msg.tool_call_id) |tcid| {
-                            try self.writeUntrusted(allocator, &result, tcid);
+                            try appendSanitized(allocator, &result, tcid, controls);
                             try result.appendSlice(allocator, "\n");
                         }
-                        try self.writeUntrusted(allocator, &result, tool_body);
+                        try appendSanitized(allocator, &result, tool_body, controls);
                         try result.appendSlice(allocator, self.tool_suffix);
                     } else {
                         try result.appendSlice(allocator, self.user_prefix);
                         if (msg.tool_call_id) |tcid| {
                             if (tcid.len > 0) {
                                 try result.appendSlice(allocator, "[Tool Result: ");
-                                try self.writeUntrusted(allocator, &result, tcid);
+                                try appendSanitized(allocator, &result, tcid, controls);
                                 try result.appendSlice(allocator, "] ");
                             } else {
                                 try result.appendSlice(allocator, "[Tool Result] ");
@@ -184,7 +188,7 @@ pub const ChatTemplate = struct {
                         } else {
                             try result.appendSlice(allocator, "[Tool Result] ");
                         }
-                        try self.writeUntrusted(allocator, &result, tool_body);
+                        try appendSanitized(allocator, &result, tool_body, controls);
                         try result.appendSlice(allocator, self.user_suffix);
                     }
                 },
@@ -460,7 +464,10 @@ fn appendSanitized(allocator: std.mem.Allocator, out: *std.ArrayList(u8), conten
         try out.appendSlice(allocator, content);
         return;
     }
+    // Copy each clean run in one appendSlice instead of appending byte by
+    // byte: as soon as a control token is hit, everything before it is clean.
     var i: usize = 0;
+    var run_start: usize = 0;
     while (i < content.len) {
         var hit_len: usize = 0;
         for (controls) |tok| {
@@ -469,12 +476,14 @@ fn appendSanitized(allocator: std.mem.Allocator, out: *std.ArrayList(u8), conten
             }
         }
         if (hit_len > 0) {
+            if (i > run_start) try out.appendSlice(allocator, content[run_start..i]);
             i += hit_len;
+            run_start = i;
         } else {
-            try out.append(allocator, content[i]);
             i += 1;
         }
     }
+    if (content.len > run_start) try out.appendSlice(allocator, content[run_start..]);
 }
 
 fn truncateUtf8(s: []const u8, max_len: usize) []const u8 {
