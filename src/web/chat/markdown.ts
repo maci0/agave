@@ -76,8 +76,11 @@ const loadCdnScript = async (url: string, integrity: string): Promise<boolean> =
   return result === 'load';
 };
 
-/** Fetch marked and DOMPurify. Resolves false when either fails; the renderers
- *  then fall back to escaped plain text. */
+/** Fetch (or reuse the in-flight or finished fetch of) marked and DOMPurify.
+ *  Resolves false when either fails; the renderers then fall back to escaped
+ *  plain text. Called on the first send today, so the fetch runs beside
+ *  generation; `warmMarkdownOnIntent` starts the same fetch earlier, on
+ *  intent, when the reader has shown any. */
 export const loadMarkdown = (): Promise<boolean> => {
   if (markdownLoad) {return markdownLoad;}
   if (cdn.marked && cdn.DOMPurify) {return Promise.resolve(true);}
@@ -85,6 +88,24 @@ export const loadMarkdown = (): Promise<boolean> => {
     () => Boolean(cdn.marked && cdn.DOMPurify),
   );
   return markdownLoad;
+};
+
+/** Start the markdown fetch at the reader's first sign of intent: the first
+ *  keypress or pointer press anywhere, or a pointer pass over the window,
+ *  whichever comes first. The pointer pass is the early signal: moving
+ *  toward the composer is the reader about to type, and the fetch can land
+ *  during composition and generation instead of competing with the first
+ *  rendered chunk for bandwidth. A first paint is never waited on: nothing
+ *  loads until one of these fires, and a reader who only opens the page and
+ *  reads history spends no bytes and no cross-origin connection slot. The
+ *  listeners are one-shot and `loadMarkdown` is idempotent, so a send
+ *  reusing the in-flight promise is the same fetch, not a second one.
+ *  Keyboard intent has no hover pass, so keydown and pointerdown cover the
+ *  touch and keyboard paths the hover misses. */
+export const warmMarkdownOnIntent = (): void => {
+  globalThis.addEventListener('keydown', () => { void loadMarkdown(); }, { once: true, passive: true });
+  globalThis.addEventListener('pointerdown', () => { void loadMarkdown(); }, { once: true, passive: true });
+  globalThis.addEventListener('pointerover', () => { void loadMarkdown(); }, { once: true, passive: true });
 };
 
 /** Fetch highlight.js on the first code block. Copy and language chrome do not

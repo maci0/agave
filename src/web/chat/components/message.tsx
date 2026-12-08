@@ -181,6 +181,11 @@ const Message = memo(({ bubble, showStats, canRegenerate, onRegenerate, onRender
       className={cn(
         'group mx-auto flex w-full agave-measure flex-col gap-1',
         isUser ? 'items-end' : 'items-start',
+        /* A finished turn renders once and does not change again, so the
+           browser may skip its layout and paint while it is off screen (see
+           .agave-offscreen in theme.css). The live turn and the thinking
+           glyph stay fully rendered: they are what the reader is watching. */
+        bubble.phase === 'done' || bubble.phase === 'error' ? 'agave-offscreen' : false,
       )}
     >
       <span

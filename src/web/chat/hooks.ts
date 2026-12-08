@@ -20,7 +20,7 @@ import {
   userFacingError,
 } from './api';
 import { fmtMegabytes } from './format';
-import { loadMarkdown } from './markdown';
+import { loadMarkdown, warmMarkdownOnIntent } from './markdown';
 import { clearDraft, clearStoredSystemPrompt, readSampling, readShowStats, writeSampling, writeShowStats } from './storage';
 import type { Bubble, ConvRecord, ModelRecord, Sampling, StreamStats, Toast } from './types';
 
@@ -160,6 +160,11 @@ export type LogApi = {
 
 /** The bubbles in the log, and the streaming paint queue. */
 export const useBubbleLog = (): LogApi => {
+  /* Arm the intent-triggered markdown fetch once, at transcript mount: the
+     listeners are one-shot, so a remount re-arming them costs registrations
+     that remove themselves on the first event. No bytes move until the
+     reader presses a key or moves a pointer (markdown.ts). */
+  useEffect(() => { warmMarkdownOnIntent(); }, []);
   const [bubbles, setBubbles] = useState<Array<Bubble>>([]);
   const nextId = useRef(1);
   const flushTimer = useRef<Timer | null>(null);

@@ -577,6 +577,17 @@
     line-break: loose;
   }
 
+  /* Finished turns far above the scroll position skip layout and paint until
+     the reader scrolls near them, so a long restored history costs bundles of
+     main-thread time only when read. The automatic size remembers each turn's
+     height, which keeps the scrollbar stable across those passes. Only done
+     turns opt in: a streaming or thinking turn is the one being read, and its
+     content changes under the property. */
+  .agave-offscreen {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
+  }
+
   /* The one reading and control measure. A component reaching for Tailwind's
      `max-w-prose` instead gets a framework default nobody chose here. */
   .agave-measure {
