@@ -615,9 +615,22 @@ const Server = struct {
     /// request threads can rename their snapshots over the live store in
     /// the opposite order: an older snapshot landing last silently
     /// resurrects a deleted conversation or drops a finished turn.
+    /// The lock alone does not order them (a thread can lose the race for
+    /// the lock after taking an older snapshot), so each snapshot also
+    /// carries `persist_seq` and a save whose sequence is not past
+    /// `persist_saved_seq` is skipped under this lock.
     /// Lock order: `mutex` is never held while taking this, and this is
     /// never held while taking `mutex`.
     persist_mutex: Mutex = .init,
+    /// Sequence of the newest snapshot taken, bumped under `mutex` by
+    /// `snapshotConversationsLocked`. Guarded by `mutex` at assignment;
+    /// the locked startup/shutdown save bumps it while no unlocked save
+    /// is in flight.
+    persist_seq: u64 = 0,
+    /// Sequence of the newest snapshot already written. Guarded by
+    /// `persist_mutex` on the unlocked path; the locked save runs only
+    /// when no unlocked save is in flight.
+    persist_saved_seq: u64 = 0,
     stdout_mutex: Mutex = .init,
     /// Serializes vision encode + inference for multimodal requests.
     /// Prevents concurrent processVisionImage calls from corrupting the
@@ -938,8 +951,12 @@ const Server = struct {
     }
 
     /// Deep-copy the conversation views into `arena` so they stay valid after
-    /// `mutex` is released. Caller must hold self.mutex.
+    /// `mutex` is released. Caller must hold self.mutex. Also stamps the
+    /// snapshot with the next `persist_seq`: snapshots leave in the order
+    /// they were taken here, and the save path refuses to write one a newer
+    /// snapshot has already overtaken.
     fn snapshotConversationsLocked(self: *Server, arena: std.mem.Allocator) ![]conv_store.ConvView {
+        self.persist_seq +%= 1;
         const n = @min(self.conversations.items.len, max_conversations);
         const views = try arena.alloc(conv_store.ConvView, n);
         for (self.conversations.items[0..n], 0..) |*conv, i| {
@@ -961,7 +978,8 @@ const Server = struct {
     }
 
     /// Encode `views` and write them to `path`, replacing the file
-    /// durably. Takes no lock: `conv_store.save` runs two fsyncs, so it must
+    /// durably, unless a newer snapshot (`seq` past this one) already
+    /// landed. Takes no lock: `conv_store.save` runs two fsyncs, so it must
     /// not run while `mutex` is held, or every other request stalls on it.
     fn saveConversationSnapshot(
         self: *Server,
@@ -969,20 +987,28 @@ const Server = struct {
         active_id: u32,
         next_id: u32,
         views: []const conv_store.ConvView,
+        seq: u64,
     ) void {
-        // `persist_mutex` serializes the unlocked write: snapshots are
-        // taken in mutation order under `mutex`, but two threads saving
-        // concurrently could rename them over the live store out of
-        // order, so an older snapshot could land last and undo a newer
-        // mutation (a deleted conversation back, a finished turn gone).
-        // The lock is taken here, with `mutex` already released, never
-        // the other way round.
+        // `persist_mutex` serializes the unlocked write, and the sequence
+        // check orders it: snapshots are taken in mutation order under
+        // `mutex`, but the thread holding the older one can still lose the
+        // race for this lock and rename after the newer snapshot landed,
+        // undoing a newer mutation (a deleted conversation back, a
+        // finished turn gone). Skipping the stale write keeps the live
+        // store at the newest snapshot either thread took. The lock is
+        // taken here, with `mutex` already released, never the other way
+        // round.
         self.persist_mutex.lockUncancelable(self.io);
         defer self.persist_mutex.unlock(self.io);
+        if (seq <= self.persist_saved_seq) return;
         conv_store.save(self.allocator, path, active_id, next_id, views) catch |err| {
             self.metrics.recordConvStoreSaveFailure();
             std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ path, err });
+            return;
         };
+        // Only a landed save advances the watermark: a failed newer save
+        // leaves the slot open for the older snapshot still to win.
+        self.persist_saved_seq = seq;
     }
 
     /// Write conversations to `conv_store_path`. Caller must hold self.mutex.
@@ -1008,7 +1034,14 @@ const Server = struct {
             // request ID is attached here; the counter carries the signal.
             self.metrics.recordConvStoreSaveFailure();
             std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ path, err });
+            return;
         };
+        // No unlocked save can be in flight here (see above), so this save
+        // is the newest: advance both sequences past every snapshot taken
+        // so far, or a runner that already holds an older snapshot would
+        // pass the stale check and land it over this one.
+        self.persist_seq +%= 1;
+        self.persist_saved_seq = self.persist_seq;
     }
 
     /// Write conversations to `conv_store_path` from a request path, taking
@@ -1023,6 +1056,7 @@ const Server = struct {
         var views: []conv_store.ConvView = &.{};
         var active_id: u32 = 0;
         var next_id: u32 = 0;
+        var seq: u64 = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1035,8 +1069,9 @@ const Server = struct {
             };
             active_id = self.active_id;
             next_id = self.next_id;
+            seq = self.persist_seq;
         }
-        self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views);
+        self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views, seq);
     }
 
     /// Restore conversations from `conv_store_path`. Caller must hold self.mutex
@@ -4855,6 +4890,7 @@ fn storeConversationResponse(result_data: []const u8, stats: Stats) void {
     var views: []conv_store.ConvView = &.{};
     var active_id: u32 = 0;
     var next_id: u32 = 0;
+    var seq: u64 = 0;
 
     {
         g_server.mutex.lockUncancelable(g_server.io);
@@ -4885,11 +4921,12 @@ fn storeConversationResponse(result_data: []const u8, stats: Stats) void {
             };
             active_id = g_server.active_id;
             next_id = g_server.next_id;
+            seq = g_server.persist_seq;
         }
     }
 
     if (g_server.conv_store_path) |path| {
-        g_server.saveConversationSnapshot(path, active_id, next_id, views);
+        g_server.saveConversationSnapshot(path, active_id, next_id, views, seq);
     }
 }
 
@@ -10587,6 +10624,99 @@ test "every chat template declares usable tool and reasoning delimiters" {
     }
 }
 
+test "re-run: a stale conversation snapshot cannot overwrite a newer save" {
+    // Two request threads snapshot under `mutex` in mutation order, drop
+    // the lock, then race for `persist_mutex`. The lock serializes the
+    // writes but not their order: the thread holding the older snapshot
+    // can lose the race and rename last, resurrecting a deleted
+    // conversation (or dropping a finished turn) on disk while both
+    // saves report success. Drive that exact interleaving here: take
+    // snapshot A, take snapshot B, save B, then run A. The store must
+    // hold B, and re-running A must change nothing.
+    var path_buf: [256]u8 = undefined;
+    const store_path = std.mem.print(&path_buf, "test_server_stale_save_{d}.json", .{std.c.getpid()}) catch unreachable;
+    var nul_buf: [257]u8 = undefined;
+    @memcpy(nul_buf[0..store_path.len], store_path);
+    nul_buf[store_path.len] = 0;
+    defer _ = std.c.unlink(@ptrCast(&nul_buf));
+
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = std.testing.io,
+        .conv_store_path = store_path,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer {
+        for (server.conversations.items) |*conv| conv.freeMessages(server.allocator);
+        server.conversations.deinit(std.testing.allocator);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Snapshot A: one conversation.
+    server.mutex.lockUncancelable(server.io);
+    _ = server.createConv().?;
+    const views_a = try server.snapshotConversationsLocked(arena);
+    const seq_a = server.persist_seq;
+    const active_a = server.active_id;
+    const next_a = server.next_id;
+    server.mutex.unlock(server.io);
+
+    // Snapshot B: a second conversation, taken after A.
+    server.mutex.lockUncancelable(server.io);
+    _ = server.createConv().?;
+    const views_b = try server.snapshotConversationsLocked(arena);
+    const seq_b = server.persist_seq;
+    const active_b = server.active_id;
+    const next_b = server.next_id;
+    server.mutex.unlock(server.io);
+
+    try std.testing.expect(seq_a < seq_b);
+
+    // B lands first (it won the persist lock), then A's stale save runs,
+    // twice: a retry of the losing thread must still not overwrite.
+    server.saveConversationSnapshot(store_path, active_b, next_b, views_b, seq_b);
+    defer {
+        var tmp_buf: [320]u8 = undefined;
+        if (std.mem.print(&tmp_buf, "{s}.tmp.{d}", .{ store_path, std.c.getpid() })) |tmp_path| {
+            var tmp_nul: [321]u8 = undefined;
+            @memcpy(tmp_nul[0..tmp_path.len], tmp_path);
+            tmp_nul[tmp_path.len] = 0;
+            _ = std.c.unlink(@ptrCast(&tmp_nul));
+        } else |_| {}
+    }
+
+    var after_b = try conv_store.load(std.testing.allocator, store_path);
+    defer after_b.deinit();
+    try std.testing.expectEqual(@as(usize, 2), after_b.conversations.len);
+    try std.testing.expectEqual(next_b, after_b.next_id);
+
+    server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a);
+    server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a);
+
+    var after_a = try conv_store.load(std.testing.allocator, store_path);
+    defer after_a.deinit();
+    // One run's state, not two: the newer snapshot still owns the store.
+    // Without the sequence check the stale save renames last and this
+    // reads 1 conversation with the older next_id.
+    try std.testing.expectEqual(after_b.conversations.len, after_a.conversations.len);
+    try std.testing.expectEqual(after_b.next_id, after_a.next_id);
+    try std.testing.expectEqual(after_b.active_id, after_a.active_id);
+    try std.testing.expectEqual(@as(usize, 2), after_a.conversations.len);
+    try std.testing.expectEqual(@as(u32, 3), after_a.next_id);
+}
+
 test "conversation saves are serialized in snapshot order" {
     // Snapshots are taken under `mutex` in mutation order but written
     // after it is released. Without `persist_mutex` two request threads
@@ -10604,6 +10734,11 @@ test "conversation saves are serialized in snapshot order" {
     const lock_at = std.mem.indexOf(u8, body, "persist_mutex.lockUncancelable") orelse return error.SaveNotSerialized;
     const save_at = std.mem.indexOf(u8, body, "conv_store.save(") orelse return error.SaveMissing;
     try std.testing.expect(lock_at < save_at);
+    // The lock alone does not order the writes (a thread can lose the
+    // race for it after taking an older snapshot), so the stale check
+    // must sit between the lock and the save too.
+    const seq_at = std.mem.indexOf(u8, body, "seq <= self.persist_saved_seq") orelse return error.SaveNotOrdered;
+    try std.testing.expect(lock_at < seq_at and seq_at < save_at);
     // The locked variant must not take `persist_mutex` while holding
     // `mutex`: it runs at startup and at drained shutdown, where no
     // unlocked save can be in flight, and nesting would invert the lock
