@@ -77,6 +77,31 @@ pub fn getHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
     return found;
 }
 
+/// The credential a request presented, without judging it: the Bearer token
+/// from `Authorization`, else the `x-api-key` value. Null when neither header
+/// carries one. Shares line iteration with `validateAuth`: the first
+/// well-formed credential wins, so a request cannot smuggle a second one past
+/// the check that names its principal.
+pub fn presentedApiCredential(headers: []const u8) ?[]const u8 {
+    var bearer_token: ?[]const u8 = null;
+    var iter = std.mem.splitSequence(u8, headers, "\r\n");
+    while (iter.next()) |line| {
+        const colon = std.mem.find(u8, line, ":") orelse continue;
+        const name = line[0..colon];
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (colon == "authorization".len and std.ascii.eqlIgnoreCase(name, "authorization")) {
+            const bearer = "bearer ";
+            if (val.len > bearer.len and std.ascii.eqlIgnoreCase(val[0..bearer.len], bearer)) {
+                if (bearer_token == null) bearer_token = std.mem.trim(u8, val[bearer.len..], " \t");
+            }
+        }
+        if (colon == "x-api-key".len and std.ascii.eqlIgnoreCase(name, "x-api-key")) {
+            if (val.len > 0) return val;
+        }
+    }
+    return bearer_token;
+}
+
 /// True when `Accept-Encoding` lists `name` with q > 0. A malformed q value
 /// (`q=abc`, `q=`) is treated as q=0 — the token is not acceptable — never as
 /// the default q=1.0, which would claim support the client never stated.

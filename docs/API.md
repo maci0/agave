@@ -890,12 +890,15 @@ reused across retries.
 
 The ledger keeps the 64 most recent keys and holds a replayed response for one
 hour, so storage is bounded and an abandoned request cannot block its own
-retries. The ledger API also scopes claims to an owner tag, but the server
-passes the same owner for every authorized caller. With no `--api-key` all
-callers share that scope; with one configured there is a single accepted
-credential. The tag adds no separation between server users or key holders.
-A key that collides with an unrelated operation is the caller's
-responsibility: generate one per logical request, not per attempt.
+retries. Claims are also scoped to the principal that presented the key: on a
+server with `--api-key` configured, the scope is a digest of the credential
+the request presented (only a credential that matched the configured key
+counts), so the same `X-Request-Id` from a different credential runs as its
+own operation instead of replaying or suppressing the first. With no
+`--api-key`, or with no credential presented, all callers share the anonymous
+scope. A key that collides with an unrelated operation by the same caller is
+still the caller's responsibility: generate one per logical request, not per
+attempt.
 
 A full ledger reclaims the oldest completed key, never one still running:
 freeing a live claim would let its owner's retry run the same mutation a second

@@ -881,10 +881,11 @@ const Server = struct {
     }
 
     /// Claim the caller's `X-Request-Id` in the replay ledger, scoped to
-    /// `route`: the id alone is client-chosen and would replay across
-    /// operations. A request without a client id has nothing to deduplicate on
-    /// and always runs. A fresh claim's token and route are stashed in
-    /// `log_idem_token` / `log_idem_route` for this thread.
+    /// `route` and to the principal: the id alone is client-chosen and would
+    /// replay across operations and across callers. A request without a
+    /// client id has nothing to deduplicate on and always runs. A fresh
+    /// claim's token, owner, and route are stashed in `log_idem_token` /
+    /// `log_idem_owner` / `log_idem_route` for this thread.
     fn claimIdempotencyKey(self: *Server, route: []const u8) Idempotency.Claim {
         const key = log_client_rid[0..log_client_rid_len];
         if (key.len == 0) return .{ .fresh = 0 };
@@ -893,9 +894,16 @@ const Server = struct {
             @memcpy(log_idem_route[0..route.len], route);
             log_idem_route_len = route.len;
         }
+        // Namespace by the presented credential only on a keyed server, and
+        // only a credential that matched it. Anything else shares the
+        // anonymous scope, which is the pre-existing single-tenant behavior.
+        log_idem_owner = if (self.api_key != null and log_idem_presented_owner != Idempotency.anonymous_owner)
+            log_idem_presented_owner
+        else
+            Idempotency.anonymous_owner;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const claim = self.idem.claim(key, log_idem_route[0..log_idem_route_len], Idempotency.anonymous_owner, milliTimestamp());
+        const claim = self.idem.claim(key, log_idem_route[0..log_idem_route_len], log_idem_owner, milliTimestamp());
         log_idem_token = if (claim == .fresh) claim.fresh else 0;
         // A key longer than the route cap claims nothing, which is ordinary;
         // a key inside every cap that still gets no slot means the ring is full
@@ -917,7 +925,7 @@ const Server = struct {
         if (key.len == 0 or log_idem_token == 0) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.idem.complete(key, log_idem_route[0..log_idem_route_len], Idempotency.anonymous_owner, log_idem_token, milliTimestamp(), status_line, content_type, body);
+        self.idem.complete(key, log_idem_route[0..log_idem_route_len], log_idem_owner, log_idem_token, milliTimestamp(), status_line, content_type, body);
     }
 
     /// Drop an unfinished claim so a failed request does not block its retries.
@@ -926,7 +934,7 @@ const Server = struct {
         if (key.len == 0 or log_idem_token == 0) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.idem.release(key, log_idem_route[0..log_idem_route_len], Idempotency.anonymous_owner, log_idem_token);
+        self.idem.release(key, log_idem_route[0..log_idem_route_len], log_idem_owner, log_idem_token);
     }
 
     /// Deep-copy the conversation views into `arena` so they stay valid after
@@ -1287,6 +1295,14 @@ threadlocal var log_client_rid_len: usize = 0;
 /// to the claim this request actually took, so a request that outlives the
 /// in-flight TTL cannot complete or release the retry that replaced it.
 threadlocal var log_idem_token: u64 = 0;
+/// Owner tag this handler thread claimed its replay key under, set with the
+/// token above. Thread-local for the same reason as the token: the
+/// complete/release helpers have no other handle on the claim's scope.
+threadlocal var log_idem_owner: Idempotency.Owner = Idempotency.anonymous_owner;
+/// Digest of the API credential this request presented, set by
+/// `captureClientRequestId`. Zero means no credential was presented (or none
+/// matched the configured key), so claims fall back to `anonymous_owner`.
+threadlocal var log_idem_presented_owner: Idempotency.Owner = Idempotency.anonymous_owner;
 /// Route this handler thread claimed its replay key on. Set by
 /// `claimIdempotencyKey` and read by the complete/release helpers, which have
 /// no other handle on which route the token belongs to.
@@ -1366,10 +1382,26 @@ fn estimatePromptTokens(token_count: usize, text_len: usize) u32 {
     return std.math.cast(u32, n) orelse std.math.maxInt(u32);
 }
 
+/// Digest the credential a request presented, for the replay ledger. Zero
+/// means nothing was presented. The digest, not the credential, is stored
+/// (ledger entries persist in memory briefly). Two 64-bit hashes of the same
+/// bytes fill the 128-bit owner; a credential whose digest lands on zero is
+/// named by replacing it, so zero keeps its "no credential" meaning.
+fn presentedCredentialOwner(headers: []const u8) Idempotency.Owner {
+    const token = http.presentedApiCredential(headers) orelse return Idempotency.anonymous_owner;
+    const lo: u64 = std.hash.Wyhash.hash(0, token);
+    const hi: u64 = std.hash.Wyhash.hash(lo, token);
+    var owner: Idempotency.Owner = (@as(Idempotency.Owner, hi) << 64) | lo;
+    if (owner == Idempotency.anonymous_owner) owner = 1;
+    return owner;
+}
+
 /// Capture inbound `X-Request-Id` for access-log correlation (`xid=`).
 fn captureClientRequestId(headers: []const u8) void {
     log_client_rid_len = 0;
     log_idem_token = 0;
+    log_idem_owner = Idempotency.anonymous_owner;
+    log_idem_presented_owner = presentedCredentialOwner(headers);
     log_idem_route_len = 0;
     const raw = http.getHeaderValue(headers, "x-request-id") orelse return;
     log_client_rid_len = http.sanitizeClientRequestId(raw, &log_client_rid);
@@ -7741,6 +7773,8 @@ fn handleConnection(stream: http.TcpStream) void {
         log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
         log_client_rid_len = 0;
         log_idem_token = 0;
+        log_idem_owner = Idempotency.anonymous_owner;
+        log_idem_presented_owner = Idempotency.anonymous_owner;
         log_idem_route_len = 0;
         g_server.metrics.recordRequest();
         g_server.metrics.recordFailure();
@@ -7759,6 +7793,8 @@ fn handleConnection(stream: http.TcpStream) void {
     log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
     log_client_rid_len = 0;
     log_idem_token = 0;
+    log_idem_owner = Idempotency.anonymous_owner;
+    log_idem_presented_owner = Idempotency.anonymous_owner;
     log_idem_route_len = 0;
     // One request per connection, and every response says `Connection:
     // close`. Reuse would need length framing on SSE responses and a carry
@@ -9558,6 +9594,70 @@ test "a new request on a reused handler thread cannot complete under the prior r
     try std.testing.expect(retry == .replay);
     defer retry.replay.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("turn one", retry.replay.body);
+}
+
+test "re-run: a second principal with the same key runs fresh, not replayed" {
+    // The replay key is client-chosen, so two callers can collide on it by
+    // accident or malice. On a keyed server each presented credential names
+    // its own ledger scope: the second principal's retry must not receive
+    // the first principal's recorded reply, and must not be suppressed by
+    // the first principal's completed claim. A credential that did not
+    // match the configured key names nobody, so it stays in the anonymous
+    // scope rather than claiming a private one.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .api_key = "first-secret",
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer log_client_rid_len = 0;
+    defer log_idem_presented_owner = Idempotency.anonymous_owner;
+
+    const run_once = struct {
+        fn f(s: *Server, headers: []const u8, key: []const u8, body: []const u8) Idempotency.Claim {
+            captureClientRequestId(headers);
+            _ = http.sanitizeClientRequestId(key, &log_client_rid);
+            const claim = s.claimIdempotencyKey("/v1/chat");
+            if (claim == .fresh and claim.fresh != 0) {
+                s.completeIdempotencyKey("200 OK", "text/html", body);
+            }
+            return claim;
+        }
+    }.f;
+
+    // First principal completes under key K.
+    const first = run_once(&server, "Authorization: Bearer first-secret\r\nX-Request-Id: shared-1\r\n", "shared-1", "first reply");
+    try std.testing.expect(first == .fresh);
+    try std.testing.expect(log_idem_owner != Idempotency.anonymous_owner);
+
+    // The same principal retrying replays its own reply.
+    const own_retry = run_once(&server, "Authorization: Bearer first-secret\r\nX-Request-Id: shared-1\r\n", "shared-1", "unused");
+    try std.testing.expect(own_retry == .replay);
+    defer own_retry.replay.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("first reply", own_retry.replay.body);
+
+    // A different credential with the same key is a different principal:
+    // fresh claim, its own side effect, its own recorded reply.
+    const second = run_once(&server, "Authorization: Bearer other-secret\r\nX-Request-Id: shared-1\r\n", "shared-1", "second reply");
+    try std.testing.expect(second == .fresh);
+    try std.testing.expect(second.fresh != 0);
+    try std.testing.expect(log_idem_owner != Idempotency.anonymous_owner);
+
+    // A request presenting no credential that fails validateAuth would be
+    // rejected before the ledger in the dispatcher; driven directly here it
+    // must still land in the anonymous scope, never a private one.
+    const anon = run_once(&server, "X-Request-Id: shared-1\r\n", "shared-1", "anon reply");
+    try std.testing.expect(anon == .fresh);
+    try std.testing.expectEqual(Idempotency.anonymous_owner, log_idem_owner);
 }
 
 test "delete converges on retry: gone id below next_id reports success, never-issued id 404s" {
