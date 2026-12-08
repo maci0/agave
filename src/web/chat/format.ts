@@ -44,12 +44,13 @@ export const fmtPercent = (ratio: number, digits: number, locales?: Locales): st
     maximumFractionDigits: digits,
   });
 
-/** A byte count as whole megabytes. Intl supplies the unit label and the
+/** A byte count as SI megabytes (Intl megabyte is 10^6 bytes, not 2^20).
+ *  Intl supplies the unit label and the
  *  spacing that locale puts around it, so a caller appends nothing: a hardcoded
  *  " MB" glued onto a grouped number reads wrong wherever the two conventions
  *  disagree. */
 export const fmtMegabytes = (bytes: number, locales?: Locales): string =>
-  (bytes / 1024 / 1024).toLocaleString(locales, {
+  (bytes / 1_000_000).toLocaleString(locales, {
     style: 'unit',
     unit: 'megabyte',
     unitDisplay: 'short',

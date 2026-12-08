@@ -517,8 +517,9 @@ test("a percentage carries the locale's mark, not a pasted one", () => {
 });
 
 test("megabytes keep the locale's unit label and spacing", () => {
-  expect(fmtMegabytes(10_485_760, 'de-DE')).toBe('10,0 MB');
-  expect(fmtMegabytes(1_572_864, 'en-US')).toBe('1.5 MB');
+  expect(fmtMegabytes(10_485_760, 'de-DE')).toBe('10,5 MB');
+  expect(fmtMegabytes(1_572_864, 'en-US')).toBe('1.6 MB');
+  expect(fmtMegabytes(1_000_000, 'en-US')).toBe('1.0 MB');
   /* A grouped size beside a hardcoded " MB" read "1,572,864.0 MB". */
   expect(fmtMegabytes(1_572_864, 'en-US')).not.toContain(',');
 });

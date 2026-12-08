@@ -1066,6 +1066,13 @@ fn advertisedSizeAgrees(total_size: u64, expected_size: u64, content_length_pres
     return total_size == expected_size;
 }
 
+/// Percent of `total` reached by `done`, clamped to 100. u128 intermediate
+/// so `done * 100` cannot wrap before the division.
+fn percentDone(done: u64, total: u64) u8 {
+    if (total == 0) return 0;
+    return @intCast(@min((@as(u128, done) * 100) / @as(u128, total), 100));
+}
+
 /// Build a progress bar string for a given percentage.
 ///
 /// Returns a slice like `[===============>               ]` representing
@@ -1400,10 +1407,7 @@ fn downloadFileOnce(
                 else
                     0.0;
 
-                const pct: u8 = if (total_size > 0)
-                    @intCast(@min((@as(u64, 100) * downloaded) / total_size, 100))
-                else
-                    0;
+                const pct: u8 = percentDone(downloaded, total_size);
 
                 var bar_buf: [progress_bar_width + 2]u8 = undefined;
                 const bar = progressBar(&bar_buf, pct);
@@ -1886,6 +1890,16 @@ test "replaceSlashes multiple slashes" {
     const result = try replaceSlashes(allocator, "a/b/c");
     defer allocator.free(result);
     try std.testing.expectEqualStrings("a--b--c", result);
+}
+
+test "percentDone clamps and does not wrap" {
+    try std.testing.expectEqual(@as(u8, 0), percentDone(0, 0));
+    try std.testing.expectEqual(@as(u8, 0), percentDone(5, 0));
+    try std.testing.expectEqual(@as(u8, 50), percentDone(50, 100));
+    try std.testing.expectEqual(@as(u8, 100), percentDone(100, 100));
+    try std.testing.expectEqual(@as(u8, 100), percentDone(101, 100));
+    try std.testing.expectEqual(@as(u8, 100), percentDone(std.math.maxInt(u64), std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u8, 33), percentDone(1, 3));
 }
 
 test "progressBar 0 percent" {

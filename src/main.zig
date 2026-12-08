@@ -446,7 +446,7 @@ fn preloadRegionProgress(data: []align(std.heap.page_size_min) const u8, loaded:
 
         if (loaded.* - last_report >= report_interval or offset + page_size >= data.len) {
             last_report = loaded.*;
-            const pct: u32 = if (total_bytes > 0) @intCast(@min(loaded.* * 100 / total_bytes, 100)) else 100;
+            const pct: u32 = if (total_bytes > 0) @intCast(@min(@as(u128, @intCast(loaded.*)) * 100 / @as(u128, @intCast(total_bytes)), 100)) else 100;
             const filled: u32 = @intCast(@min(@as(u64, pct) * warmup_bar_width / 100, warmup_bar_width));
             var buf: [warmup_buf_size]u8 = undefined;
             var pos: usize = 0;

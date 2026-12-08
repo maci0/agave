@@ -31,9 +31,8 @@ const ANNOUNCE_DELAY_MS = 100;
 /** The tok/s counter is a live region, so it refreshes at most once a second. */
 const TPS_UPDATE_MS = 1000;
 const MAX_IMAGE_BYTES = 10_485_760;
-/* One statement of the ceiling, rendered in the reader's own units: a
-   hardcoded "10 MB" beside the binary threshold read "10.0 MB" in a
-   decimal locale, 5% over the limit it claims. */
+/* One statement of the ceiling, rendered in the reader's own units:
+   MAX_IMAGE_BYTES is 10 MiB, which Intl's SI megabyte renders as 10.5 MB. */
 const MAX_IMAGE_LABEL = fmtMegabytes(MAX_IMAGE_BYTES);
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 
@@ -252,7 +251,8 @@ const runStream = async (
         const now = performance.now();
         if (now - lastTick >= TPS_UPDATE_MS) {
           lastTick = now;
-          onToken(tokenCount.value / ((now - started) / 1000));
+          const elapsedSeconds = (now - started) / 1000;
+          onToken(elapsedSeconds > 0 ? tokenCount.value / elapsedSeconds : 0);
         }
         log.schedulePaint(id, next);
       },
