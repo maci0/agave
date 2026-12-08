@@ -609,6 +609,10 @@ const Server = struct {
     /// Avoids re-encoding the same prefix on every multimodal request.
     /// `null` = not yet computed; otherwise owned (possibly empty) slice.
     cached_user_prefix_ids: ?[]u32 = null,
+    /// Lazily tokenized `</think>` marker for thinking-budget logit bias.
+    /// Same lifetime and caching as `cached_user_prefix_ids`: one encode per
+    /// server lifetime instead of one per budgeted request.
+    cached_close_think_ids: ?[]u32 = null,
     mutex: Mutex = .init,
     /// Serializes conversation-store saves. Snapshots are taken under
     /// `mutex` but written after it is released, so without this lock two
@@ -721,6 +725,22 @@ const Server = struct {
             return &.{};
         };
         self.cached_user_prefix_ids = ids;
+        return ids;
+    }
+
+    /// Return tokenized `</think>` marker, computing and caching on first
+    /// use. Thread-safe like `userPrefixIds`. Empty slice on encode failure
+    /// disables the budget bias for that request only (not cached, so a
+    /// transient alloc failure retries next request).
+    fn closeThinkIds(self: *Server) []const u32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.cached_close_think_ids) |ids| return ids;
+        const ids = self.tokenizer.encode("</think>") catch |err| {
+            std.log.warn("req={d} tokenizing </think> marker failed ({}); thinking-budget stop detection is off", .{ log_request_id, err });
+            return &.{};
+        };
+        self.cached_close_think_ids = ids;
         return ids;
     }
 
@@ -4296,7 +4316,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             g_server.releaseIdempotencyKey();
             return;
         }
-        g_server.persistConversations();
+        // No persist here: storeConversationResponse saves the popped-plus-
+        //regenerated state once, instead of saving the whole store twice
+        //per turn (snapshot + encode + fsync + rename each time).
         const regen_formatted = regen_prep.?.formatted;
         defer wipeFree(g_server.allocator, @constCast(regen_formatted));
         const regen_msg_count = regen_prep.?.msg_count;
@@ -4310,8 +4332,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         if (wants_stream_regen) {
             if (!sendSseHeaders(stream)) {
                 g_server.metrics.recordCancellation();
-                // The assistant message is already popped and persisted, so the
-                // claim cannot be released: a retry would pop a second reply.
+                // The assistant message is already popped in memory (disk
+                // still holds it until storeConversationResponse saves), so
+                // the claim cannot be released: a retry would pop more.
                 g_server.completeIdempotencyKey("200 OK", "text/event-stream", "");
                 return;
             }
@@ -4566,7 +4589,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             g_server.releaseIdempotencyKey();
             return;
         }
-        g_server.persistConversations();
+        // No persist here: storeConversationResponse saves user+assistant
+        // turn once, instead of saving the whole store twice per turn.
         const need_reset = prep_result.?.need_reset;
         const formatted = prep_result.?.formatted;
         defer if (formatted.ptr != trimmed.ptr) wipeFree(g_server.allocator, @constCast(formatted));
@@ -4582,9 +4606,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         if (wants_stream) {
             if (!sendSseHeaders(stream)) {
                 g_server.metrics.recordCancellation();
-                // The user turn is already appended and persisted, so the claim
-                // cannot be released: a retry would append the turn a second
-                // time. Same treatment as a stream that ran and was recorded.
+                // The user turn is already appended in memory (disk save
+                // happens in storeConversationResponse), so the claim cannot
+                // be released: a retry would append the turn a second time.
                 g_server.completeIdempotencyKey("200 OK", "text/event-stream", "");
                 return;
             }
@@ -4607,7 +4631,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         g_server.metrics.recordLatency(result.stats.time_ms);
         g_server.metrics.recordTokens(result.stats.tokens_generated);
-        // The user turn is already appended and persisted, so the claim cannot
+        // The user turn is already appended (and saved by
+        // storeConversationResponse above), so the claim cannot
         // be released: a retry would append the turn a second time. Record the
         // failure instead, under the status it actually was. Completing it as
         // 200 would replay a false success for the whole replay window, and a
@@ -5326,16 +5351,9 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     var g_in_think_block: bool = false;
     var g_n_think_tokens: u32 = 0;
 
-    // Pre-tokenize </think> once, encoding inside the decode loop allocates every step.
-    var close_think_owned: ?[]u32 = null;
-    defer if (close_think_owned) |ids| g_server.allocator.free(ids);
-    if (sampling.thinking_budget_tokens > 0) {
-        close_think_owned = g_server.tokenizer.encode("</think>") catch |err| blk: {
-            std.log.warn("req={d} tokenizing </think> marker failed ({}); thinking-budget stop detection is off", .{ log_request_id, err });
-            break :blk null;
-        };
-    }
-    const close_think_ids: []const u32 = close_think_owned orelse &.{};
+    // Server-cached </think> ids: encoding inside the decode loop allocates
+    // every step, and re-encoding per request repeats tokenizer startup work.
+    const close_think_ids: []const u32 = if (sampling.thinking_budget_tokens > 0) g_server.closeThinkIds() else &.{};
     const vocab_texts_gen = g_server.tokenizer.getVocabTexts();
 
     // Include first generated token (from last prefill forward)
@@ -7605,16 +7623,8 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     const think_budget = sampling.thinking_budget_tokens;
     var think_token_count: u32 = 0;
     var in_think_block: bool = false;
-    var close_think_owned_s: ?[]u32 = null;
-    defer if (close_think_owned_s) |ids| g_server.allocator.free(ids);
     const vocab_texts_s = g_server.tokenizer.getVocabTexts();
-    if (think_budget > 0) {
-        close_think_owned_s = g_server.tokenizer.encode("</think>") catch |err| blk: {
-            std.log.warn("req={d} tokenizing </think> marker failed ({}); thinking-budget stop detection is off", .{ log_request_id, err });
-            break :blk null;
-        };
-    }
-    const close_think_ids_s: []const u32 = close_think_owned_s orelse &.{};
+    const close_think_ids_s: []const u32 = if (think_budget > 0) g_server.closeThinkIds() else &.{};
     // Check if the first token is the start of a thinking block
     if (think_budget > 0 and token_ids.len > 0 and !g_server.isEog(first_gen_token) and first_gen_token < vocab_texts_s.len) {
         const ft_text = vocab_texts_s[first_gen_token];
@@ -8243,6 +8253,11 @@ pub fn run(config: ServerConfig) !void {
             @memset(std.mem.sliceAsBytes(ids), 0);
             allocator.free(ids);
             server.cached_user_prefix_ids = null;
+        }
+        if (server.cached_close_think_ids) |ids| {
+            @memset(std.mem.sliceAsBytes(ids), 0);
+            allocator.free(ids);
+            server.cached_close_think_ids = null;
         }
         for (server.conversations.items) |*conv| conv.freeMessages(allocator);
         server.conversations.deinit(allocator);

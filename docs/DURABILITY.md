@@ -129,9 +129,10 @@ Message content is user data, so every copy of the store is owner-only:
 | A single conversation deleted or cleared | seconds | seconds to restore | Every such request writes `{store}.deleted` beside the live store before overwriting it, so the deleted messages survive the request itself. Restoring that copy brings back everything that changed since it was taken too |
 | Bad deploy | none expected | n/a | The on-disk envelope is version 1 and validated on load; an unreadable version is left in place, not silently reinterpreted and not quarantined, so a downgrade keeps the newer build's store for the build that wrote it |
 
-RPO is "last server save", not "last token": the server persists on conversation
-mutations, so a crash mid-generation loses at most the tokens of the turn in
-flight. Schedule the backup at whatever interval matches how much an in-flight
+RPO is "last server save", not "last token": the server persists once per
+completed turn (user and assistant messages together), so a crash
+mid-generation loses at most the turn in flight, user message included.
+Schedule the backup at whatever interval matches how much an in-flight
 turn costs.
 
 There is no point-in-time recovery beyond the backup tier. Each save replaces
