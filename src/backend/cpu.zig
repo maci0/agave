@@ -1409,6 +1409,40 @@ test "CpuBackend, default pool is null" {
     try std.testing.expectEqual(@as(?*ThreadPool, null), be.pool);
 }
 
+test "CpuBackend gemv pooled bands match inline bits at odd sizes" {
+    // Banded rows are computed row by row through the same gemvSeq, so
+    // pooling must not change a bit. Odd n just above the parallel
+    // threshold and odd k (scalar tail carries the last lane) exercise the
+    // band starts and the short-batch tail; noise pre-fill catches a row a
+    // band never wrote.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const n: usize = 33; // odd, just above parallel_min_rows
+    const k: usize = 37; // odd, not a multiple of the SIMD width
+    const x = try allocator.alloc(f32, k);
+    defer allocator.free(x);
+    const w = try allocator.alloc(f32, n * k);
+    defer allocator.free(w);
+    var prng = std.Random.DefaultPrng.init(4242);
+    for (x) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    for (w) |*v| v.* = prng.random().float(f32) * 2 - 1;
+
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    const w_bytes: [*]const u8 = @ptrCast(w.ptr);
+    var y_inline: [n]f32 = @splat(777.0);
+    var y_pooled: [n]f32 = @splat(777.0);
+    inline_be.gemv(x.ptr, .{ .data = w_bytes, .dtype = .f32 }, &y_inline, n, k);
+    pooled_be.gemv(x.ptr, .{ .data = w_bytes, .dtype = .f32 }, &y_pooled, n, k);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&y_inline), std.mem.sliceAsBytes(&y_pooled));
+}
+
 /// The one-time detection results `backendInfo` caches. `avail_mem` is
 /// re-read per call and is deliberately not part of this.
 const BackendInfoSnapshot = struct {

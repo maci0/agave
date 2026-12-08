@@ -1004,6 +1004,103 @@ test "simdScaleF32 lanes keep scalar bits, spare lanes untouched" {
     }
 }
 
+test "applyReluSquared lanes keep scalar bits, spare lanes untouched" {
+    var prng = std.Random.DefaultPrng.init(777);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 31 };
+    for (lens) |n| {
+        var buf: [31]f32 = undefined;
+        var want: [31]f32 = undefined;
+        for (0..n) |i| {
+            buf[i] = switch (rand.int(u8) % 8) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.inf(f32),
+                3 => -std.math.inf(f32),
+                4 => std.math.nan(f32),
+                5 => -1.0e30,
+                else => rand.float(f32) * 20.0 - 10.0,
+            };
+            const v = @max(buf[i], 0.0);
+            want[i] = v * v;
+        }
+        for (n..31) |i| {
+            buf[i] = 777.0;
+            want[i] = 777.0;
+        }
+        applyReluSquared(buf[0..n]);
+        for (0..31) |i| {
+            try std.testing.expect(f32SameBits(want[i], buf[i]));
+        }
+    }
+}
+
+test "applyGelu lanes keep scalar bits, spare lanes untouched" {
+    var prng = std.Random.DefaultPrng.init(778);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 31 };
+    for (lens) |n| {
+        var buf: [31]f32 = undefined;
+        var want: [31]f32 = undefined;
+        for (0..n) |i| {
+            buf[i] = switch (rand.int(u8) % 10) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.inf(f32),
+                3 => -std.math.inf(f32),
+                4 => std.math.nan(f32),
+                5 => 100.0,
+                6 => -100.0,
+                else => rand.float(f32) * 16.0 - 8.0,
+            };
+            const a = buf[i];
+            const inner = sqrt_2_over_pi * @mulAdd(f32, gelu_coeff * a * a, a, a);
+            const clamped = @min(gelu_clamp_hi, @max(gelu_clamp_lo, inner));
+            want[i] = a - a / (@exp(2.0 * clamped) + 1.0);
+        }
+        for (n..31) |i| {
+            buf[i] = 777.0;
+            want[i] = 777.0;
+        }
+        applyGelu(buf[0..n]);
+        for (0..31) |i| {
+            try std.testing.expect(f32SameBits(want[i], buf[i]));
+        }
+    }
+}
+
+test "applyMinP lanes keep scalar bits on random and edge inputs" {
+    var prng = std.Random.DefaultPrng.init(779);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 64 };
+    const min_ps = [_]f32{ 0.01, 0.1, 0.5 };
+    for (min_ps) |min_p| {
+        for (lens) |n| {
+            var buf: [64]f32 = undefined;
+            for (0..n) |i| {
+                buf[i] = switch (rand.int(u8) % 6) {
+                    0 => -std.math.inf(f32),
+                    else => rand.float(f32) * 40.0 - 20.0,
+                };
+            }
+            if (n > 0) buf[0] = 10.0;
+            // Scalar reference: threshold from the scalar maximum, then a
+            // per-element compare-and-mask matching the tail loop.
+            var max_val: f32 = -std.math.inf(f32);
+            for (0..n) |i| max_val = @max(max_val, buf[i]);
+            const log_threshold = max_val + @log(min_p);
+            var want: [64]f32 = undefined;
+            for (0..n) |i| {
+                want[i] = if (buf[i] < log_threshold) -std.math.inf(f32) else buf[i];
+            }
+            applyMinP(buf[0..n], min_p);
+            for (0..n) |i| {
+                try std.testing.expect(f32SameBits(want[i], buf[i]));
+            }
+        }
+    }
+}
+
 test "argmax matches scalar first-max on every lane layout" {
     var prng = std.Random.DefaultPrng.init(99);
     const rand = prng.random();
