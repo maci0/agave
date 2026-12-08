@@ -32,6 +32,8 @@ pub const SpecMode = enum {
 pub const Provider = enum {
     /// Separate `--draft-model` GGUF (not the target).
     draft,
+    /// Separate `--pflash-scorer` model (scoring-only provider for pflash).
+    scorer,
     /// Target model `getMtpDepth() > 0`.
     mtp,
 };
@@ -39,38 +41,47 @@ pub const Provider = enum {
 /// What the process currently provides.
 pub const Caps = struct {
     draft: bool = false,
+    scorer: bool = false,
     mtp: bool = false,
 
     /// Whether the process currently provides `p`.
     pub fn has(self: Caps, p: Provider) bool {
         return switch (p) {
             .draft => self.draft,
+            .scorer => self.scorer,
             .mtp => self.mtp,
         };
     }
 };
 
-/// Providers required to activate `mode`. Empty slice: always active.
+/// Providers accepted to activate `mode`: any one satisfies the mode.
+/// Empty slice: always active.
 pub fn required(mode: SpecMode) []const Provider {
     return switch (mode) {
         .none, .standard, .ddtree, .self_spec, .ngram, .suffix, .lookahead, .dspark => &.{},
-        .eagle, .eagle3, .mlp, .pflash, .dflash2 => &.{.draft},
+        .pflash => &.{ .draft, .scorer },
+        .eagle, .eagle3, .mlp, .dflash2 => &.{.draft},
         .mtp => &.{.mtp},
     };
 }
 
 /// First missing provider for `mode`, or null if Caps satisfy it.
+/// A mode listing several acceptable providers is satisfied by any one
+/// of them; the first is reported when none is present.
 pub fn unsatisfied(mode: SpecMode, have: Caps) ?Provider {
-    for (required(mode)) |p| {
-        if (!have.has(p)) return p;
+    const req = required(mode);
+    if (req.len == 0) return null;
+    for (req) |p| {
+        if (have.has(p)) return null;
     }
-    return null;
+    return req[0];
 }
 
 /// Short name used in "waiting for {s}" messages.
 pub fn providerName(p: Provider) []const u8 {
     return switch (p) {
         .draft => "draft",
+        .scorer => "draft or pflash-scorer",
         .mtp => "mtp",
     };
 }
@@ -79,6 +90,7 @@ pub fn providerName(p: Provider) []const u8 {
 pub fn howToProvide(p: Provider) []const u8 {
     return switch (p) {
         .draft => "provide --draft-model <path>",
+        .scorer => "provide --draft-model <path> or --pflash-scorer <path>",
         .mtp => "model has no MTP heads (n_mtp_layers == 0)",
     };
 }
@@ -101,8 +113,15 @@ test "eagle waits for draft" {
     try std.testing.expectEqual(Provider.draft, unsatisfied(.eagle, Caps{}).?);
     try std.testing.expectEqual(Provider.draft, unsatisfied(.eagle3, Caps{}).?);
     try std.testing.expectEqual(Provider.draft, unsatisfied(.mlp, Caps{}).?);
-    try std.testing.expectEqual(Provider.draft, unsatisfied(.pflash, Caps{}).?);
     try std.testing.expect(unsatisfied(.eagle, Caps{ .draft = true }) == null);
+}
+
+test "pflash accepts a scorer-only provider" {
+    // --pflash-scorer is documented as a separate scoring model (defaults to
+    // --draft-model); a run carrying only the scorer must pass the gate.
+    try std.testing.expectEqual(Provider.draft, unsatisfied(.pflash, Caps{}).?);
+    try std.testing.expect(unsatisfied(.pflash, Caps{ .draft = true }) == null);
+    try std.testing.expect(unsatisfied(.pflash, Caps{ .scorer = true }) == null);
 }
 
 test "mtp waits for mtp heads" {
@@ -122,23 +141,24 @@ test "fuzz: spec caps provider requirements" {
             const mode = modes[smith.indexWithHash(modes.len, 0)];
             const caps = Caps{
                 .draft = smith.boolWeightedWithHash(1, 1, 1),
+                .scorer = smith.boolWeightedWithHash(1, 3, 1),
                 .mtp = smith.boolWeightedWithHash(1, 1, 2),
             };
 
             const req = required(mode);
-            // Cross-check unsatisfied against required/has: unsatisfied is
-            // exactly the first required provider caps lacks, or null.
-            var expected: ?Provider = null;
+            // Cross-check unsatisfied against required/has: null when any
+            // listed provider is present, else the first listed provider.
+            var expected: ?Provider = if (req.len == 0) null else req[0];
             for (req) |p| {
-                if (!caps.has(p)) {
-                    expected = p;
+                if (caps.has(p)) {
+                    expected = null;
                     break;
                 }
             }
             try std.testing.expectEqual(expected, unsatisfied(mode, caps));
 
             // providerName/howToProvide are total and non-empty over Provider.
-            const providers = [_]Provider{ .draft, .mtp };
+            const providers = [_]Provider{ .draft, .scorer, .mtp };
             for (providers) |p| {
                 try std.testing.expect(providerName(p).len > 0);
                 try std.testing.expect(howToProvide(p).len > 0);
@@ -146,7 +166,7 @@ test "fuzz: spec caps provider requirements" {
             }
             // Every required provider is a real Provider.
             for (req) |p| {
-                try std.testing.expect(p == .draft or p == .mtp);
+                try std.testing.expect(p == .draft or p == .scorer or p == .mtp);
             }
         }
     }.f, .{});

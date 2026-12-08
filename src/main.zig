@@ -2005,7 +2005,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         },
     };
 
-    if (spec_caps.unsatisfied(parsed_cli.spec_mode, .{ .draft = parsed_cli.draft_model_path != null })) |p| {
+    if (spec_caps.unsatisfied(parsed_cli.spec_mode, .{ .draft = parsed_cli.draft_model_path != null, .scorer = parsed_cli.pflash_scorer_path != null })) |p| {
         if (p == .draft) {
             eprint("Error: --spec-mode {s} waiting for {s}\n", .{ @tagName(parsed_cli.spec_mode), spec_caps.providerName(p) });
             eprint("  {s}\n", .{spec_caps.howToProvide(p)});
@@ -4001,6 +4001,7 @@ fn initAndRun(
 
     if (spec_caps.unsatisfied(cli.spec_mode, .{
         .draft = cli.draft_model_path != null,
+        .scorer = cli.pflash_scorer_path != null,
         .mtp = model_if.getMtpDepth() > 0,
     })) |p| {
         eprint("Error: --spec-mode {s} waiting for {s}\n", .{ @tagName(cli.spec_mode), spec_caps.providerName(p) });
@@ -5151,6 +5152,10 @@ fn generateAndPrint(
 ) void {
     if (draft_model) |dm| {
         generateSpeculative(allocator, mdl, dm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch, prompt, show_stats);
+    } else if (pflash_scorer) |sm| {
+        // Scorer-only pflash: the scorer fills the draft slot for prefill
+        // scoring; decode stays on the target (target == draft guards).
+        generateSpeculative(allocator, mdl, sm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch, prompt, show_stats);
     } else {
         const response = generateAndPrintInner(allocator, mdl, tok, cli, tok_kind, eog, arch.chatTemplateForLayers(minfo.n_layers), prompt, true, false, show_stats, minfo, display, false, img_tokens, n_visual_tokens);
         if (response) |r| allocator.free(r);
