@@ -57,7 +57,7 @@ done
 # (its .zig source or kernel_files entry was deleted, or it was committed by
 # hand). Iterating only built files left drift at 0 for orphans, so a stale
 # artifact shipped embedded-or-not while the gate reported clean. The one
-# known orphan is named in AGENTS.md (fused_ffn_q8_0_sm120.ptx, no source);
+# known orphan is allowlisted below (fused_ffn_q8_0_sm120.ptx, no source);
 # allowlist it explicitly so removing it later is a deliberate deletion.
 shopt -s nullglob
 committed_ptx=("$CUDA_DIR"/*.ptx)
@@ -68,7 +68,7 @@ for committed in "${committed_ptx[@]}"; do
         continue
     fi
     if [[ ! -f "$SCRATCH/ptx-out/ptx/$name" ]]; then
-        echo "ORPHAN: src/backend/kernels/cuda/$name is committed but no longer built (deleted source/kernel_files entry, or hand-committed); delete it or add it to build.zig kernel_files and AGENTS.md"
+        echo "ORPHAN: src/backend/kernels/cuda/$name is committed but no longer built (deleted source/kernel_files entry, or hand-committed); delete it or add it to build.zig kernel_files (and allowlist it here with a note if it must stay)"
         drift=$((drift + 1))
     fi
 done
