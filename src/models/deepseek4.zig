@@ -2125,10 +2125,15 @@ pub const Ds4Model = struct {
         // Lookahead: prefetch next layer's popular experts.
         if (self.expert_cache) |ec| {
             if (li + 1 < self.n_layers and li + 1 >= self.hash_layer_count) {
+                var next_top_ids: [lookahead_prefetch_experts]u32 = undefined;
+                const n_top = ec.getTopResidents(@intCast(li + 1), &next_top_ids);
                 inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                     if (self.layerTensor(li + 1, tensor_name)) |t| {
                         const stride = ds4ExpertStride(t, self.n_experts);
-                        ec.prefetchTopResidents(@intCast(li + 1), t.data_ptr, stride, lookahead_prefetch_experts);
+                        for (next_top_ids[0..n_top]) |eid| {
+                            const offset = std.math.mul(usize, eid, stride) catch continue;
+                            backend_mod.hostPrefault(t.data_ptr + offset, stride);
+                        }
                     }
                 }
             }
@@ -3726,12 +3731,20 @@ pub const Ds4Model = struct {
     pub fn prefetchAllLayers(self: *Ds4Model) void {
         const ec = self.expert_cache orelse return;
         if (comptime @import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return;
-        // First: madvise for ALL layers (async hint to OS)
+        // First: madvise for ALL layers (async hint to OS). One top-resident
+        // scan per layer feeds all three tensors; strides differ per tensor,
+        // so each still resolves its own byte offset from the shared expert IDs.
         for (self.hash_layer_count..self.n_layers) |li| {
+            var top_ids: [lookahead_prefetch_experts]u32 = undefined;
+            const n_top = ec.getTopResidents(@intCast(li), &top_ids);
+            if (n_top == 0) continue;
             inline for (.{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |tensor_name| {
                 if (self.layerTensor(li, tensor_name)) |t| {
                     const stride = ds4ExpertStride(t, self.n_experts);
-                    ec.prefetchTopResidents(@intCast(li), t.data_ptr, stride, lookahead_prefetch_experts);
+                    for (top_ids[0..n_top]) |eid| {
+                        const offset = std.math.mul(usize, eid, stride) catch continue;
+                        backend_mod.hostPrefault(t.data_ptr + offset, stride);
+                    }
                 }
             }
         }
