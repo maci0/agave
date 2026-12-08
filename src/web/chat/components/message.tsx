@@ -1,7 +1,7 @@
 import { CopyIcon, Mark, RegenerateIcon } from '../../ui/icons';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { copyText, markdownReady, onIdle, renderMarkdown } from '../markdown';
-import { fmtInt, fmtMilliseconds, fmtNum, fmtTokensPerSecond, truncateAnnounce } from '../format';
+import { fmtInt, fmtMilliseconds, fmtTokensPerSecond, truncateAnnounce } from '../format';
 import type { Bubble, StreamStats } from '../types';
 import { cn } from '../../ui/cn';
 
@@ -88,8 +88,8 @@ export const MessageBody = memo(({ text, phase, onRendered }: MessageBodyProps) 
 
 const StatsLine = ({ stats }: { stats: StreamStats }) => {
   const total = Math.trunc(stats.time) + (Math.trunc(stats.pfMs) || 0);
-  const decode = `${fmtInt(stats.tokens)} tok @ ${fmtNum(stats.tps, 2)} ${fmtTokensPerSecond(stats.tps, 2)}`;
-  const prefill = `${fmtInt(stats.pfTok)} tok @ ${fmtNum(stats.pfTps, 1)} ${fmtTokensPerSecond(stats.pfTps, 1)}`;
+  const decode = `${fmtInt(stats.tokens)} tok @ ${fmtTokensPerSecond(stats.tps, 2)}`;
+  const prefill = `${fmtInt(stats.pfTok)} tok @ ${fmtTokensPerSecond(stats.pfTps, 1)}`;
   return (
     <div className="mt-2.5 flex flex-wrap gap-x-4 border-t border-divider pt-2.5 font-mono text-2xs text-faint">
       <span>

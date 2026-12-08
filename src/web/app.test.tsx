@@ -561,6 +561,65 @@ test('the tok/s readout rounds like the rest of the stats', () => {
   expect(fmtNum(12.34, 2, 'de-DE')).toBe('12,34');
 });
 
+test('the stats line shows a rate once, not beside a second copy of it', async () => {
+  /* `StatsLine` pasted the rate twice over: a bare `fmtNum(tps)` beside the
+     `fmtTokensPerSecond(tps)` that already carries the number, reading
+     "512 tok @ 42.50 42.50 sec". The unit formatter is the whole readout. */
+  const { createRoot } = await import('react-dom/client');
+  const { Message } = await import('./chat/components/message');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(
+    <Message
+      bubble={{
+        id: 1,
+        role: 'assistant',
+        text: 'An answer',
+        phase: 'done',
+        stats: { tokens: 512, tps: 42.5, time: 100, pfTok: 128, pfMs: 50, pfTps: 12.5 },
+      }}
+      showStats
+      canRegenerate={false}
+      onRegenerate={VOID}
+      onRendered={VOID}
+    />,
+  );
+  await tick(2);
+  const text = host.textContent;
+  expect(text).toContain('512 tok @ 42.50 sec');
+  expect(text).toContain('128 tok @ 12.5 sec');
+  expect(text).not.toContain('42.50 42.50');
+  expect(text).not.toContain('12.5 12.5');
+  root.unmount();
+  host.remove();
+});
+
+test('the max tokens helper carries the locale grouping, not a bare range', async () => {
+  /* The range hint and its error sentence interpolated the raw bounds:
+     "1–4096" in every locale, so a German reader got no grouping mark on
+     the bound the field rejects against. Both go through `fmtInt`. */
+  const { createRoot } = await import('react-dom/client');
+  const { SettingsPanel } = await import('./chat/components/settings-panel');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(
+    <SettingsPanel
+      // oxlint-disable-next-line @rikalabs/no-hardcoded-secrets -- a token bound, not a credential
+      sampling={{ temperature: 0.7, topP: 0.95, maxTokens: 'not-a-number', system: '' }}
+      onChange={VOID}
+      onClearSystem={VOID}
+    />,
+  );
+  await tick(2);
+  const text = host.textContent;
+  /* The bound carries a grouping mark in the runtime locale, comma or
+     period; the raw four-digit run beside the en dash is the failure. */
+  expect(text).toMatch(/1–4[.,]096/u);
+  expect(text).toMatch(/Max tokens must be a whole number from 1 to 4[.,]096\./u);
+  root.unmount();
+  host.remove();
+});
+
 test('the About dialog reports the running configuration, not a feature list', async () => {
   /* Three capability bullets ('runs locally', 'opens models', 'streams
      responses') read the same in every generated app and told a reader

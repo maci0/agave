@@ -4,7 +4,7 @@ import { Input } from '../../ui/input';
 import { Label } from '../../ui/label';
 import { Slider } from '../../ui/slider';
 import { Textarea } from '../../ui/textarea';
-import { fmtNum } from '../format';
+import { fmtInt, fmtNum } from '../format';
 import { MAX_TOKENS_MAX, MAX_TOKENS_MIN, clampMaxTokens, isMaxTokensValid } from '../storage';
 import type { Sampling } from '../types';
 
@@ -90,7 +90,7 @@ const MaxTokensField = ({ sampling, onChange }: { sampling: Sampling; onChange: 
       }}
     />
     <span id={`${fieldId}-range`} className="mt-0.5 block font-mono text-2xs text-faint">
-      {`${MAX_TOKENS_MIN}–${MAX_TOKENS_MAX}`}
+      {`${fmtInt(MAX_TOKENS_MIN)}–${fmtInt(MAX_TOKENS_MAX)}`}
     </span>
     {valid ? null : (
       /* No `role="alert"`. The field names it through `aria-describedby`, which
@@ -99,7 +99,7 @@ const MaxTokensField = ({ sampling, onChange }: { sampling: Sampling; onChange: 
          region that did fire re-read the whole sentence on every keystroke that
          left the field invalid, talking over the value being typed. */
       <span id={`${fieldId}-error`} className="mt-1 block font-mono text-2xs text-destructive-foreground">
-        {`Max tokens must be a whole number from ${MAX_TOKENS_MIN} to ${MAX_TOKENS_MAX}.`}
+        {`Max tokens must be a whole number from ${fmtInt(MAX_TOKENS_MIN)} to ${fmtInt(MAX_TOKENS_MAX)}.`}
       </span>
     )}
   </div>
