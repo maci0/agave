@@ -21,7 +21,7 @@ import tilelang.language as T
 def make_add_one():
     @T.prim_func
     def add_one(A: T.Tensor((16,), "float32"), B: T.Tensor((16,), "float32")):
-        with T.Kernel(1, threads=16) as bx:
+        with T.Kernel(1, threads=16):
             for i in T.Parallel(16):
                 B[i] = A[i] + 1.0
 
@@ -42,15 +42,15 @@ def main() -> int:
             # Try to execute when device memory is available.
             try:
                 if target == "cuda" and not torch.cuda.is_available():
-                    raise RuntimeError("no CUDA device")
+                    raise RuntimeError("no CUDA device")  # noqa: TRY301
                 dev = {"cuda": "cuda", "hip": "cuda"}[target]
                 a = torch.randn(16, device=dev)
                 b = kern(a)
                 ok = b is None or bool((b == a + 1).all().item())
                 print(f"target={target}: COMPILE OK, RUN {'OK' if ok else 'MISMATCH'}")
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 print(f"target={target}: COMPILE OK, RUN SKIPPED ({type(e).__name__}: {e})")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             rc = 1
             first = str(e).splitlines()[0][:140] if str(e) else type(e).__name__
             print(f"target={target}: FAIL {type(e).__name__}: {first}")

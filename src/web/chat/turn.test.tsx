@@ -219,7 +219,7 @@ test('a refused duplicate leaves the in-flight turn to finish on its own', async
      controller, so an unguarded duplicate truncated the first answer and left
      two bubbles behind. One `onTurnEnd` means exactly one turn finished. */
   expect(seen.release).toHaveLength(1);
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.paints.calls.filter((call) => call === 'onTurnEnd').length === 1)).toBe(true);
 
   /* With the turn over the latch is free again, which is what the retry
@@ -240,7 +240,7 @@ test('busy answers inside the click that started the turn', async () => {
   expect(turn.busy()).toBe(true);
 
   expect(await waitFor(() => seen.release.length === 1)).toBe(true);
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.busy() === false)).toBe(true);
   turn.unmount();
 });
@@ -255,7 +255,7 @@ test('a regenerate refused while busy never reaches the wire', async () => {
      and the drop runs against the answer now streaming into that slot. */
   turn.send('message=first', 'Failed');
   expect(await waitFor(() => seen.urls.length === 1)).toBe(true);
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.busy() === false)).toBe(true);
 
   turn.send('stream=1', 'Failed to regenerate', '/v1/chat/regenerate');
@@ -320,7 +320,7 @@ test('a turn that succeeded still announces completion', async () => {
      a screen-reader user waiting on a turn that had already landed. */
   turn.send('message=hello', 'Send failed');
   expect(await waitFor(() => seen.release.length === 1)).toBe(true);
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
 
   expect(await waitFor(() => turn.paints.calls.includes('announce:Response complete.'))).toBe(true);
   const said = turn.paints.calls.filter((call) => call.startsWith('announce:'));
@@ -338,7 +338,7 @@ test('Retry after a failed regenerate reuses its key, so the server cannot pop t
      collapses it onto the recorded failure. */
   turn.send('stream=1', 'Failed to regenerate', '/v1/chat/regenerate');
   expect(await waitFor(() => turn.failedRequestId() !== null)).toBe(true);
-  const [firstKey] = seen.keys;
+  const firstKey = present(seen.keys[0], 'first idempotency key');
   expect(firstKey).toBeTruthy();
   expect(turn.failedRequestId()).toBe(firstKey);
 
@@ -354,7 +354,7 @@ test('a successful turn clears the failed key', async () => {
 
   turn.send('message=hello', 'Failed');
   expect(await waitFor(() => seen.release.length === 1)).toBe(true);
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.busy() === false)).toBe(true);
   expect(turn.failedRequestId()).toBeNull();
   turn.unmount();
@@ -370,7 +370,7 @@ test('no speed is shown until the first second ticks', async () => {
   turn.send('message=hello', 'Send failed');
   expect(await waitFor(() => seen.release.length === 1)).toBe(true);
   expect(turn.tps()).toBeNull();
-  seen.release[0]();
+  present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.busy() === false)).toBe(true);
   expect(turn.tps()).toBeNull();
   turn.unmount();

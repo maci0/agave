@@ -6,7 +6,7 @@ Templates and step-by-step guides for extending the inference engine.
 
 Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](../.zigversion), also `build.zig.zon` `.minimum_zig_version`). `zig build` exits if the running compiler does not match that pin. GPU backends `dlopen` drivers at runtime; no GPU SDK is needed to compile.
 
-`zig build check` also needs **Python 3.11+** (`scripts/check-docs.py`). TypeScript gates need **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, and **Java 11+** (`lint-web` runs vnu via `scripts/check-w3c.sh`; CI runners ship it, a clean workstation may not). The remaining `zig build ci` halves need **shellcheck 0.9+** (`zig build lint-shell`, floor in `scripts/lint-shell.sh`) and **ruff** (`zig build lint-python`). `scripts/lint-python.sh` runs a `ruff` on PATH when it already reports the `ruff.toml` pin, and otherwise runs the pinned ruff ephemerally through `uvx`, the same way CI does, so no global tool install is required; with neither available it names both ways to get the pin.
+`zig build check` also needs **Python 3.11+** (`scripts/check-docs.py`). TypeScript gates need **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (`lint-web` runs vnu via `scripts/check-w3c.sh`; CI runners ship it, a clean workstation may not), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; oxlint RuleTester refuses bun). The remaining `zig build ci` halves need **shellcheck 0.9+** (`zig build lint-shell`, floor in `scripts/lint-shell.sh`) and **ruff** (`zig build lint-python`). `scripts/lint-python.sh` runs a `ruff` on PATH when it already reports the `ruff.toml` pin, and otherwise runs the pinned ruff ephemerally through `uvx`, the same way CI does, so no global tool install is required; with neither available it names both ways to get the pin.
 
 ```bash
 zig build doctor     # what this machine is missing for `zig build ci`, before the gate finds it
@@ -459,7 +459,7 @@ zig build ci
 # Python 3.11+; run this before pushing.
 zig build check
 
-# Web TypeScript (blocking CI job lint-web). Needs bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (vnu).
+# Web TypeScript (blocking CI job lint-web). Needs bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (vnu) + Node 22+ (oxlint plugin tests).
 zig build lint-web
 # equivalent: bash scripts/lint-web.sh (bun pin check, oxlint ignorePatterns ratchet, oxlint, tsc)
 

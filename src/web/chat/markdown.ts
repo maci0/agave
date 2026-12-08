@@ -255,7 +255,7 @@ const decorateCodeBlock = (block: Element): void => {
      and the stop announced as bare "code" (WCAG 4.1.2). The scroll hint lives
      in the text the reader lands on; naming belongs on a landmark or not at
      all. */
-  const lang = /language-(?<lang>\w+)/u.exec(block.className)?.groups?.lang ?? '';
+  const lang = /language-(?<lang>\w+)/u.exec(block.className)?.groups?.['lang'] ?? '';
   if (lang) {
     const label = document.createElement('span');
     label.className = 'code-lang';
@@ -300,7 +300,7 @@ const highlightCodeBlocks = (root: HTMLElement): void => {
       if (block.classList.contains('hljs')) {continue;}
       /* The CDN build carries the common languages only; a fence naming
          another one stays plain text instead of logging a highlight.js warning. */
-      const lang = /language-(?<lang>[\w-]+)/u.exec(block.className)?.groups?.lang;
+      const lang = /language-(?<lang>[\w-]+)/u.exec(block.className)?.groups?.['lang'];
       if (lang !== undefined && cdn.hljs.getLanguage(lang) === undefined) {continue;}
       /* SAFETY: a `pre code` descendant is an HTMLElement, which is what
          highlight.js takes; a selector never returns an SVG. */

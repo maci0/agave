@@ -17,8 +17,11 @@ required-version = "==0.16.4"
 line-length = 120
 target-version = "py311"
 extend-exclude = [
-    # Third-party tilelang prototype tree, kept close to upstream.
-    "research/kernels/tilelang",
+    # TileLang benchmark experiments: generated-kernel harnesses whose
+    # assert/benchmark idioms are scoped in per-file-ignores below, not
+    # hidden wholesale. probes/ stays gated (first-party, runs the same
+    # lint-python check as scripts/).
+    "research/kernels/tilelang/experiments",
 ]
 
 [lint]
@@ -232,11 +235,11 @@ ignore = [
     "PT027",
 ]
 
-# Formerly ignored, now gated: E701 (multiple statements on one line: the
-# tree passes `--isolated --select E701 .` with zero hits), PT011
-# (pytest.raises without match), PT012 (multiple statements in raises
-# block) and PT018 (composite assertion) all pass isolated with zero hits,
-# so the ignores silenced nothing and only hid future regressions.
+# RUF100/101/102 train the RUF group above. A suppression for a rule that is
+# not enabled, or that no longer fires, silences nothing today and a future
+# regression tomorrow. Clean with --extend-select RUF100,RUF101,RUF102.
+# Formerly ignored, now gated: E701, PT011, PT012, PT018 (all zero hits).
+# The ignores silenced nothing and only hid future regressions.
 
 [lint.per-file-ignores]
 # Math variable names (Q, K, V, Q_heads, HF_MODELS, ...) are the domain

@@ -68,6 +68,24 @@ else
     gap bun "not on PATH (zig build lint-web needs it; pin: package.json packageManager)"
 fi
 
+# Node, for the vendored oxlint plugin tests lint-web.sh runs. Floor read
+# from lint-web.sh rather than respelled here, so a bump there cannot leave
+# this probe reporting a stale requirement. RuleTester refuses bun, so
+# Node is load-bearing here even though bun carries the rest of lint-web.
+node_floor_major="$(sed -n 's/^readonly node_floor_major=//p' scripts/lint-web.sh | head -n1)"
+if [[ -z "$node_floor_major" ]]; then
+    gap node "could not parse node_floor_major from scripts/lint-web.sh (lint-web owns the floor)"
+elif command -v node >/dev/null 2>&1; then
+    node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+    if [[ -z "$node_major" || "$node_major" -lt "$node_floor_major" ]]; then
+        gap node "found $(node --version 2>/dev/null || echo unknown), need v${node_floor_major}+ (zig build lint-web: oxlint RuleTester)"
+    else
+        ok node "$(node --version 2>/dev/null) (floor v${node_floor_major} enforced by lint-web)"
+    fi
+else
+    gap node "not on PATH (zig build lint-web needs v${node_floor_major}+)"
+fi
+
 # Java runs vnu (the vnu-jar dev dependency) for scripts/check-w3c.sh.
 # check-w3c.sh only tests presence, so an old runtime passes the gate check
 # here and then fails inside vnu; report the floor it actually needs.

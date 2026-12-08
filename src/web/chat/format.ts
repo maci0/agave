@@ -253,7 +253,7 @@ const SCRIPT_SUBTAG = /-(?<script>[a-z]{4})(?:-[a-z0-9]{2,3})*(?:-[a-z0-9]{4,8})
 export const writingDirection = (language: string | undefined | null): 'ltr' | 'rtl' => {
   const tag = (language ?? '').trim().toLowerCase();
   if (tag === '') {return 'ltr';}
-  const script = SCRIPT_SUBTAG.exec(tag)?.groups?.script;
+  const script = SCRIPT_SUBTAG.exec(tag)?.groups?.['script'];
   if (script !== undefined) {return RTL_SCRIPTS.has(script) ? 'rtl' : 'ltr';}
   /* No script subtag, so the language decides. `ar-EG` and `fa_AF` alike: the
      part before the first separator is the language. */

@@ -91,7 +91,7 @@
   };
   var wasmExports = (instance) => {
     const { exports } = instance;
-    if (!(exports.memory instanceof WebAssembly.Memory)) {
+    if (!(exports["memory"] instanceof WebAssembly.Memory)) {
       throw new AgaveError("wasm_invalid", "agave.wasm: missing or invalid memory export");
     }
     for (const name of required_exports) {

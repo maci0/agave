@@ -222,7 +222,7 @@ const instantiateModule = async (
  */
 const wasmExports = (instance: WebAssembly.Instance): AgaveWasmExports => {
   const { exports } = instance;
-  if (!(exports.memory instanceof WebAssembly.Memory)) {
+  if (!(exports['memory'] instanceof WebAssembly.Memory)) {
     throw new AgaveError('wasm_invalid', 'agave.wasm: missing or invalid memory export');
   }
   for (const name of required_exports) {
