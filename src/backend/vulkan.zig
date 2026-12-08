@@ -501,7 +501,7 @@ const FnUnmapMemory = *const fn (VkDevice, VkDeviceMemory) callconv(.c) void;
 fn vkCachePath(buf: *[512]u8) ?[]u8 {
     var cache_buf: [256]u8 = undefined;
     const base = config.cacheDir(&cache_buf) orelse return null;
-    return std.mem.print(buf, "{s}/agave/vk_pipeline_cache.bin", .{base}) catch null;
+    return config.joinPath(buf, base, "agave/vk_pipeline_cache.bin");
 }
 
 fn mkdirParents(path: []const u8) void {
@@ -3290,6 +3290,7 @@ test "vkCachePath follows config.cacheDir layout" {
         try std.mem.print(&want_buf, "{s}/agave/vk_pipeline_cache.bin", .{base}),
         vkCachePath(&buf).?,
     );
+    try std.testing.expect(std.mem.find(u8, vkCachePath(&buf).?, "//") == null);
 }
 
 test "Vulkan n_pipelines and lib_name" {

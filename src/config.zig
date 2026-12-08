@@ -65,6 +65,20 @@ pub fn homeDir() ?[]const u8 {
     return getenv("HOME") orelse getenv("USERPROFILE");
 }
 
+/// Strip trailing path separators from `dir`, keeping a root-only value
+/// intact (`/` stays `/`).
+///
+/// `HOME=/home/u/` and `XDG_CACHE_HOME=/x/cache/` are common shell habits.
+/// Appending `/.cache` or `/agave/...` by concatenation then yields
+/// `//.cache` and `/x/cache//agave/...`; a doubled leading separator is
+/// implementation-defined on POSIX. Normalize at this one chokepoint so
+/// every downstream join inherits a clean base.
+pub fn trimTrailingSep(dir: []const u8) []const u8 {
+    var end = dir.len;
+    while (end > 1 and dir[end - 1] == std.Io.Dir.path.sep) : (end -= 1) {}
+    return dir[0..end];
+}
+
 /// Format the cache base for `xdg`/`home` under `is_macos` into `buf`.
 ///
 /// XDG spec: `XDG_CACHE_HOME` counts only when absolute; a relative or empty
@@ -80,21 +94,45 @@ fn formatCacheDir(
 ) ?[]u8 {
     if (xdg) |dir| {
         if (std.Io.Dir.path.isAbsolute(dir))
-            return std.mem.print(buf, "{s}", .{dir}) catch null;
+            return std.mem.print(buf, "{s}", .{trimTrailingSep(dir)}) catch null;
     }
     const h = home orelse return null;
     if (h.len == 0) return null;
+    const clean = trimTrailingSep(h);
+    if (std.mem.eql(u8, clean, "/")) {
+        // Root home: `//.cache` would be implementation-defined on POSIX.
+        if (is_macos)
+            return std.mem.print(buf, "/Library/Caches", .{}) catch null;
+        return std.mem.print(buf, "/.cache", .{}) catch null;
+    }
     if (is_macos)
-        return std.mem.print(buf, "{s}/Library/Caches", .{h}) catch null;
-    return std.mem.print(buf, "{s}/.cache", .{h}) catch null;
+        return std.mem.print(buf, "{s}{c}Library{c}Caches", .{ clean, std.Io.Dir.path.sep, std.Io.Dir.path.sep }) catch null;
+    return std.mem.print(buf, "{s}{c}.cache", .{ clean, std.Io.Dir.path.sep }) catch null;
 }
 
 /// Cache base directory: absolute `$XDG_CACHE_HOME`, else the platform
 /// fallback under `$HOME` (`~/Library/Caches` on macOS, `~/.cache`
-/// elsewhere). Null when neither names a directory. Path separators are
-/// `/` because every claimed platform (Linux, macOS) uses `/`.
+/// elsewhere). Null when neither names a directory. Separators come from
+/// `std.Io.Dir.path.sep` and trailing separators on the source value are
+/// trimmed, so a `HOME` or `XDG_CACHE_HOME` ending in `/` cannot produce
+/// a doubled separator downstream.
 pub fn cacheDir(buf: []u8) ?[]u8 {
     return formatCacheDir(buf, getenv("XDG_CACHE_HOME"), homeDir(), builtin.target.os.tag == .macos);
+}
+
+/// Join `base` and `rel` with the platform separator into `buf`, trimming a
+/// trailing separator on `base` first. Returns null when `buf` is too small.
+///
+/// Fixed-format joins such as `"{s}/agave/conversations.json"` work on every
+/// claimed platform (Linux, macOS) only because `/` is the separator there,
+/// and they double the separator when `base` already ends with one. Callers
+/// building paths under `cacheDir` go through here instead.
+pub fn joinPath(buf: []u8, base: []const u8, rel: []const u8) ?[]u8 {
+    const clean = trimTrailingSep(base);
+    if (std.mem.eql(u8, clean, "/") or (clean.len == 1 and clean[0] == std.Io.Dir.path.sep))
+        return std.mem.print(buf, "{c}{s}", .{ std.Io.Dir.path.sep, rel }) catch null;
+    if (clean.len == 0) return std.mem.print(buf, "{s}", .{rel}) catch null;
+    return std.mem.print(buf, "{s}{c}{s}", .{ clean, std.Io.Dir.path.sep, rel }) catch null;
 }
 
 test "nonemptyEnv treats empty and whitespace as unset" {
@@ -152,4 +190,22 @@ test "formatCacheDir honours absolute XDG only" {
     try std.testing.expectEqualStrings("/Users/me/Library/Caches", formatCacheDir(&buf, null, "/Users/me", true).?);
     try std.testing.expect(formatCacheDir(&buf, null, null, false) == null);
     try std.testing.expect(formatCacheDir(&buf, "rel/cache", null, true) == null);
+}
+
+test "formatCacheDir trims trailing separators from env values" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/custom/cache", formatCacheDir(&buf, "/custom/cache/", "/samples/user", false).?);
+    try std.testing.expectEqualStrings("/samples/user/.cache", formatCacheDir(&buf, null, "/samples/user/", false).?);
+    try std.testing.expectEqualStrings("/Users/me/Library/Caches", formatCacheDir(&buf, null, "/Users/me/", true).?);
+    try std.testing.expectEqualStrings("/.cache", formatCacheDir(&buf, null, "/", false).?);
+    try std.testing.expectEqualStrings("/Library/Caches", formatCacheDir(&buf, null, "/", true).?);
+    try std.testing.expectEqualStrings("/.cache", formatCacheDir(&buf, null, "//", false).?);
+}
+
+test "joinPath trims trailing separator and handles root base" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/a/b/c.json", joinPath(&buf, "/a/b", "c.json").?);
+    try std.testing.expectEqualStrings("/a/b/c.json", joinPath(&buf, "/a/b/", "c.json").?);
+    try std.testing.expectEqualStrings("/c.json", joinPath(&buf, "/", "c.json").?);
+    try std.testing.expectEqualStrings("/a/b/agave/conversations.json", joinPath(&buf, "/a/b/", "agave/conversations.json").?);
 }

@@ -100,7 +100,16 @@ fn videoFrameBase(buf: []u8) []const u8 {
 /// dir instead of silently winning.
 fn videoFrameBaseFor(buf: []u8, tmpdir: ?[]const u8) []const u8 {
     if (tmpdir) |dir| {
-        if (std.Io.Dir.path.isAbsolute(dir)) return dir;
+        // Trim a trailing separator so the frame-dir join below cannot
+        // double it; a copied value is required because `buf` may overlap.
+        if (std.Io.Dir.path.isAbsolute(dir)) {
+            const clean = config.trimTrailingSep(dir);
+            if (clean.len <= buf.len) {
+                @memcpy(buf[0..clean.len], clean);
+                return buf[0..clean.len];
+            }
+            return dir;
+        }
     }
     return config.cacheDir(buf) orelse default_tmp_base;
 }
@@ -6280,6 +6289,7 @@ test "closeMatch detects substitutions" {
 test "videoFrameBase uses absolute TMPDIR only" {
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("/abs/tmp", videoFrameBaseFor(&buf, "/abs/tmp"));
+    try std.testing.expectEqualStrings("/abs/tmp", videoFrameBaseFor(&buf, "/abs/tmp/"));
     const rel = videoFrameBaseFor(&buf, "relative/tmp");
     try std.testing.expect(!std.mem.eql(u8, rel, "relative/tmp"));
     try std.testing.expect(std.Io.Dir.path.isAbsolute(rel));

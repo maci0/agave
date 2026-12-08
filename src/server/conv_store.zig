@@ -113,7 +113,7 @@ pub const ConvView = struct {
 pub fn defaultPath(buf: []u8) ?[]u8 {
     var cache_buf: [512]u8 = undefined;
     const base = config.cacheDir(&cache_buf) orelse return null;
-    return std.mem.print(buf, "{s}/agave/conversations.json", .{base}) catch null;
+    return config.joinPath(buf, base, "agave/conversations.json");
 }
 
 /// Create parent directories of `path` (mkdir -p). Returns the first mkdir
@@ -891,6 +891,7 @@ test "defaultPath follows config.cacheDir" {
         try std.mem.print(&buf, "{s}/agave/conversations.json", .{base}),
         defaultPath(&buf).?,
     );
+    try std.testing.expect(std.mem.find(u8, defaultPath(&buf).?, "//") == null);
 }
 
 test "load caps conversations at the save cap instead of dropping silently" {
