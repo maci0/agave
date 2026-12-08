@@ -277,6 +277,7 @@ pub const RocmBackend = struct {
         NoRocmDevice,
         HsacoEmpty,
         HsacoLoadFailed,
+        KernelNotFound,
     };
 
     /// Initialize the ROCm backend on `device_id`: load libamdhip64, select
@@ -348,55 +349,55 @@ pub const RocmBackend = struct {
         errdefer _ = self.hipModuleUnload(self.module);
 
         // Get kernel function handles
-        self.fn_silu = self.getFunction(hipModuleGetFunction, "silu_kernel") catch null;
-        self.fn_gelu = self.getFunction(hipModuleGetFunction, "gelu_kernel") catch null;
-        self.fn_add = self.getFunction(hipModuleGetFunction, "add_kernel") catch null;
-        self.fn_mul = self.getFunction(hipModuleGetFunction, "mul_kernel") catch null;
-        self.fn_rms_norm = self.getFunction(hipModuleGetFunction, "rms_norm_kernel") catch null;
-        self.fn_add_rms_norm = self.getFunction(hipModuleGetFunction, "add_rms_norm_kernel") catch null;
-        self.fn_rms_norm_add = self.getFunction(hipModuleGetFunction, "rms_norm_add_kernel") catch null;
-        self.fn_softmax = self.getFunction(hipModuleGetFunction, "softmax_kernel") catch null;
-        self.fn_l2_norm = self.getFunction(hipModuleGetFunction, "l2_norm_kernel") catch null;
-        self.fn_rope = self.getFunction(hipModuleGetFunction, "rope_kernel") catch null;
-        self.fn_gemv_f32 = self.getFunction(hipModuleGetFunction, "gemv_f32_kernel") catch null;
-        self.fn_gemv_bf16 = self.getFunction(hipModuleGetFunction, "gemv_bf16_kernel") catch null;
-        self.fn_gemv_f16 = self.getFunction(hipModuleGetFunction, "gemv_f16_kernel") catch null;
-        self.fn_gemv_q8_0 = self.getFunction(hipModuleGetFunction, "gemv_q8_0_kernel") catch null;
-        self.fn_gemv_q4_0 = self.getFunction(hipModuleGetFunction, "gemv_q4_0_kernel") catch null;
-        self.fn_gemv_q4_k = self.getFunction(hipModuleGetFunction, "gemv_q4_k_kernel") catch null;
-        self.fn_gemv_q5_k = self.getFunction(hipModuleGetFunction, "gemv_q5_k_kernel") catch null;
-        self.fn_gemv_q6_k = self.getFunction(hipModuleGetFunction, "gemv_q6_k_kernel") catch null;
-        self.fn_gemv_fp8_e4m3 = self.getFunction(hipModuleGetFunction, "gemv_fp8_e4m3_kernel") catch null;
-        self.fn_gemv_fp8_e5m2 = self.getFunction(hipModuleGetFunction, "gemv_fp8_e5m2_kernel") catch null;
-        self.fn_gemv_mlx_q4 = self.getFunction(hipModuleGetFunction, "gemv_mlx_q4_kernel") catch null;
-        self.fn_gemv_q4_1 = self.getFunction(hipModuleGetFunction, "gemv_q4_1_kernel") catch null;
-        self.fn_gemv_q5_0 = self.getFunction(hipModuleGetFunction, "gemv_q5_0_kernel") catch null;
-        self.fn_gemv_q2_k = self.getFunction(hipModuleGetFunction, "gemv_q2_k_kernel") catch null;
-        self.fn_gemv_q3_k = self.getFunction(hipModuleGetFunction, "gemv_q3_k_kernel") catch null;
-        self.fn_gemv_iq4_nl = self.getFunction(hipModuleGetFunction, "gemv_iq4_nl_kernel") catch null;
-        self.fn_gemv_iq4_xs = self.getFunction(hipModuleGetFunction, "gemv_iq4_xs_kernel") catch null;
-        self.fn_gemv_t_q8_0 = self.getFunction(hipModuleGetFunction, "gemv_t_q8_0_kernel") catch null;
-        self.fn_gemv_nvfp4_st = self.getFunction(hipModuleGetFunction, "gemv_nvfp4_st_kernel") catch null;
-        self.fn_gemv_mxfp4_st = self.getFunction(hipModuleGetFunction, "gemv_mxfp4_st_kernel") catch null;
-        self.fn_gemv_tq1_0 = self.getFunction(hipModuleGetFunction, "gemv_tq1_0_kernel") catch null;
-        self.fn_gemv_tq2_0 = self.getFunction(hipModuleGetFunction, "gemv_tq2_0_kernel") catch null;
-        self.fn_rms_norm_multi = self.getFunction(hipModuleGetFunction, "rms_norm_multi_kernel") catch null;
-        self.fn_sdpa = self.getFunction(hipModuleGetFunction, "sdpa_kernel") catch null;
-        self.fn_sdpa_turbo = self.getFunction(hipModuleGetFunction, "sdpa_turbo_kernel") catch null;
-        self.fn_sdpa_tree = self.getFunction(hipModuleGetFunction, "sdpa_tree_kernel") catch null;
-        self.fn_sdpa_paged = self.getFunction(hipModuleGetFunction, "sdpa_paged_kernel") catch null;
-        self.fn_gemv_gptq = self.getFunction(hipModuleGetFunction, "gemv_gptq_kernel") catch null;
-        self.fn_gemv_awq = self.getFunction(hipModuleGetFunction, "gemv_awq_kernel") catch null;
-        self.fn_gemv_hqq = self.getFunction(hipModuleGetFunction, "gemv_hqq_kernel") catch null;
-        self.fn_sigmoid_mul = self.getFunction(hipModuleGetFunction, "sigmoid_mul_kernel") catch null;
-        self.fn_silu_mul = self.getFunction(hipModuleGetFunction, "silu_mul_kernel") catch null;
-        self.fn_gelu_mul = self.getFunction(hipModuleGetFunction, "gelu_mul_kernel") catch null;
-        self.fn_deinterleave = self.getFunction(hipModuleGetFunction, "deinterleave_kernel") catch null;
-        self.fn_split_qgate = self.getFunction(hipModuleGetFunction, "split_qgate_kernel") catch null;
-        self.fn_deltanet_gate_beta = self.getFunction(hipModuleGetFunction, "deltanet_gate_beta_kernel") catch null;
-        self.fn_deltanet_conv1d = self.getFunction(hipModuleGetFunction, "deltanet_conv1d_kernel") catch null;
-        self.fn_deltanet_recurrence = self.getFunction(hipModuleGetFunction, "deltanet_recurrence_kernel") catch null;
-        self.fn_mega_qwen35_q8 = self.getFunction(hipModuleGetFunction, "megakernel_qwen35_q8_kernel") catch null;
+        self.fn_silu = self.getFunctionOptional(hipModuleGetFunction, "silu_kernel");
+        self.fn_gelu = self.getFunctionOptional(hipModuleGetFunction, "gelu_kernel");
+        self.fn_add = self.getFunctionOptional(hipModuleGetFunction, "add_kernel");
+        self.fn_mul = self.getFunctionOptional(hipModuleGetFunction, "mul_kernel");
+        self.fn_rms_norm = self.getFunctionOptional(hipModuleGetFunction, "rms_norm_kernel");
+        self.fn_add_rms_norm = try self.getFunction(hipModuleGetFunction, "add_rms_norm_kernel");
+        self.fn_rms_norm_add = try self.getFunction(hipModuleGetFunction, "rms_norm_add_kernel");
+        self.fn_softmax = self.getFunctionOptional(hipModuleGetFunction, "softmax_kernel");
+        self.fn_l2_norm = self.getFunctionOptional(hipModuleGetFunction, "l2_norm_kernel");
+        self.fn_rope = self.getFunctionOptional(hipModuleGetFunction, "rope_kernel");
+        self.fn_gemv_f32 = self.getFunctionOptional(hipModuleGetFunction, "gemv_f32_kernel");
+        self.fn_gemv_bf16 = self.getFunctionOptional(hipModuleGetFunction, "gemv_bf16_kernel");
+        self.fn_gemv_f16 = self.getFunctionOptional(hipModuleGetFunction, "gemv_f16_kernel");
+        self.fn_gemv_q8_0 = self.getFunctionOptional(hipModuleGetFunction, "gemv_q8_0_kernel");
+        self.fn_gemv_q4_0 = self.getFunctionOptional(hipModuleGetFunction, "gemv_q4_0_kernel");
+        self.fn_gemv_q4_k = self.getFunctionOptional(hipModuleGetFunction, "gemv_q4_k_kernel");
+        self.fn_gemv_q5_k = self.getFunctionOptional(hipModuleGetFunction, "gemv_q5_k_kernel");
+        self.fn_gemv_q6_k = self.getFunctionOptional(hipModuleGetFunction, "gemv_q6_k_kernel");
+        self.fn_gemv_fp8_e4m3 = try self.getFunction(hipModuleGetFunction, "gemv_fp8_e4m3_kernel");
+        self.fn_gemv_fp8_e5m2 = try self.getFunction(hipModuleGetFunction, "gemv_fp8_e5m2_kernel");
+        self.fn_gemv_mlx_q4 = try self.getFunction(hipModuleGetFunction, "gemv_mlx_q4_kernel");
+        self.fn_gemv_q4_1 = try self.getFunction(hipModuleGetFunction, "gemv_q4_1_kernel");
+        self.fn_gemv_q5_0 = try self.getFunction(hipModuleGetFunction, "gemv_q5_0_kernel");
+        self.fn_gemv_q2_k = try self.getFunction(hipModuleGetFunction, "gemv_q2_k_kernel");
+        self.fn_gemv_q3_k = try self.getFunction(hipModuleGetFunction, "gemv_q3_k_kernel");
+        self.fn_gemv_iq4_nl = try self.getFunction(hipModuleGetFunction, "gemv_iq4_nl_kernel");
+        self.fn_gemv_iq4_xs = try self.getFunction(hipModuleGetFunction, "gemv_iq4_xs_kernel");
+        self.fn_gemv_t_q8_0 = self.getFunctionOptional(hipModuleGetFunction, "gemv_t_q8_0_kernel");
+        self.fn_gemv_nvfp4_st = try self.getFunction(hipModuleGetFunction, "gemv_nvfp4_st_kernel");
+        self.fn_gemv_mxfp4_st = try self.getFunction(hipModuleGetFunction, "gemv_mxfp4_st_kernel");
+        self.fn_gemv_tq1_0 = try self.getFunction(hipModuleGetFunction, "gemv_tq1_0_kernel");
+        self.fn_gemv_tq2_0 = try self.getFunction(hipModuleGetFunction, "gemv_tq2_0_kernel");
+        self.fn_rms_norm_multi = self.getFunctionOptional(hipModuleGetFunction, "rms_norm_multi_kernel");
+        self.fn_sdpa = self.getFunctionOptional(hipModuleGetFunction, "sdpa_kernel");
+        self.fn_sdpa_turbo = self.getFunctionOptional(hipModuleGetFunction, "sdpa_turbo_kernel");
+        self.fn_sdpa_tree = self.getFunctionOptional(hipModuleGetFunction, "sdpa_tree_kernel");
+        self.fn_sdpa_paged = try self.getFunction(hipModuleGetFunction, "sdpa_paged_kernel");
+        self.fn_gemv_gptq = try self.getFunction(hipModuleGetFunction, "gemv_gptq_kernel");
+        self.fn_gemv_awq = try self.getFunction(hipModuleGetFunction, "gemv_awq_kernel");
+        self.fn_gemv_hqq = try self.getFunction(hipModuleGetFunction, "gemv_hqq_kernel");
+        self.fn_sigmoid_mul = try self.getFunction(hipModuleGetFunction, "sigmoid_mul_kernel");
+        self.fn_silu_mul = try self.getFunction(hipModuleGetFunction, "silu_mul_kernel");
+        self.fn_gelu_mul = try self.getFunction(hipModuleGetFunction, "gelu_mul_kernel");
+        self.fn_deinterleave = self.getFunctionOptional(hipModuleGetFunction, "deinterleave_kernel");
+        self.fn_split_qgate = self.getFunctionOptional(hipModuleGetFunction, "split_qgate_kernel");
+        self.fn_deltanet_gate_beta = self.getFunctionOptional(hipModuleGetFunction, "deltanet_gate_beta_kernel");
+        self.fn_deltanet_conv1d = self.getFunctionOptional(hipModuleGetFunction, "deltanet_conv1d_kernel");
+        self.fn_deltanet_recurrence = self.getFunctionOptional(hipModuleGetFunction, "deltanet_recurrence_kernel");
+        self.fn_mega_qwen35_q8 = self.getFunctionOptional(hipModuleGetFunction, "megakernel_qwen35_q8_kernel");
 
         return self;
     }
@@ -436,6 +437,16 @@ pub const RocmBackend = struct {
 
     fn lookup(self: *RocmBackend, comptime T: type, name: [:0]const u8) ?T {
         return self.lib.lookup(T, name);
+    }
+
+    /// Load an optional kernel: a missing symbol is logged, not silent.
+    /// Ops that require the kernel either panic in `launch` or guard with an
+    /// explicit fallback; this only removes the silent-init half of that.
+    fn getFunctionOptional(self: *RocmBackend, hipModuleGetFunction: FnModuleGetFunction, name: [*:0]const u8) HipFunction {
+        return self.getFunction(hipModuleGetFunction, name) catch {
+            std.log.warn("ROCm kernel not in HSACO (optional): {s}", .{name});
+            return null;
+        };
     }
 
     fn getFunction(self: *RocmBackend, hipModuleGetFunction: FnModuleGetFunction, name: [*:0]const u8) !HipFunction {
@@ -961,15 +972,9 @@ pub const RocmBackend = struct {
     }
 
     /// Fused add + RMS normalization: computes `a = a + b`, then RMS-normalizes the
-    /// result with `weight` into `output`. Falls back to separate add + rmsNorm when
-    /// the fused HSA kernel is unavailable.
+    /// result with `weight` into `output`.
     pub fn addRmsNorm(self: *RocmBackend, a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
         if (n == 0) return;
-        if (self.fn_add_rms_norm == null) {
-            self.add(a, b, a, n);
-            self.rmsNorm(a, weight, output, n, eps);
-            return;
-        }
         const sz = n * @sizeOf(f32);
         var d_a = self.getInPlaceBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1202,12 +1207,6 @@ pub const RocmBackend = struct {
     /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i]
     pub fn siluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
         if (n == 0) return;
-        if (self.fn_silu_mul == null) {
-            self.silu(a, out, n);
-            _ = self.hipDeviceSynchronize();
-            self.mul(out, b, out, n);
-            return;
-        }
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1234,11 +1233,6 @@ pub const RocmBackend = struct {
     /// Sequential GELU + multiply: out[i] = gelu(a[i]) * b[i] (two dispatches, not fused).
     pub fn geluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
         if (n == 0) return;
-        if (self.fn_gelu_mul == null) {
-            self.gelu(a, out, n);
-            self.mul(out, b, out, n);
-            return;
-        }
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);

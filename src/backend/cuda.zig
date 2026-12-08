@@ -627,11 +627,11 @@ pub const CudaBackend = struct {
         self.fn_gemv_q8_0 = try self.getFunction("gemv_q8_0_kernel");
         self.fn_gemv_q4_0 = try self.getFunction("gemv_q4_0_kernel");
         self.fn_gemv_q4_1 = try self.getFunction("gemv_q4_1_kernel");
-        self.fn_gemv_q5_0 = self.getFunction("gemv_q5_0_kernel") catch null;
-        self.fn_gemv_q2_k = self.getFunction("gemv_q2_k_kernel") catch null;
-        self.fn_gemv_q3_k = self.getFunction("gemv_q3_k_kernel") catch null;
-        self.fn_gemv_iq4_nl = self.getFunction("gemv_iq4_nl_kernel") catch null;
-        self.fn_gemv_iq4_xs = self.getFunction("gemv_iq4_xs_kernel") catch null;
+        self.fn_gemv_q5_0 = try self.getFunction("gemv_q5_0_kernel");
+        self.fn_gemv_q2_k = try self.getFunction("gemv_q2_k_kernel");
+        self.fn_gemv_q3_k = try self.getFunction("gemv_q3_k_kernel");
+        self.fn_gemv_iq4_nl = try self.getFunction("gemv_iq4_nl_kernel");
+        self.fn_gemv_iq4_xs = try self.getFunction("gemv_iq4_xs_kernel");
         self.fn_gemv_q4_0_batch = try self.getFunction("gemv_q4_0_batch_kernel");
         self.fn_gemv_q4_k = try self.getFunction("gemv_q4_k_kernel");
         self.fn_gemv_q5_k = try self.getFunction("gemv_q5_k_kernel");
@@ -652,20 +652,20 @@ pub const CudaBackend = struct {
         self.fn_gemv_mlx_q8 = try self.getFunction("gemv_mlx_q8_kernel");
         self.fn_gemv_mxfp4_st = try self.getFunction("gemv_mxfp4_st_kernel");
         self.fn_gemv_mxfp4_st_batched = try self.getFunction("gemv_mxfp4_st_batched_kernel");
-        self.fn_gemv_gptq = self.getFunction("gemv_gptq_kernel") catch null;
-        self.fn_gemv_awq = self.getFunction("gemv_awq_kernel") catch null;
-        self.fn_gemv_hqq = self.getFunction("gemv_hqq_kernel") catch null;
-        self.fn_gemv_tq1_0 = self.getFunction("gemv_tq1_0_kernel") catch null;
-        self.fn_gemv_tq2_0 = self.getFunction("gemv_tq2_0_kernel") catch null;
+        self.fn_gemv_gptq = try self.getFunction("gemv_gptq_kernel");
+        self.fn_gemv_awq = try self.getFunction("gemv_awq_kernel");
+        self.fn_gemv_hqq = try self.getFunction("gemv_hqq_kernel");
+        self.fn_gemv_tq1_0 = try self.getFunction("gemv_tq1_0_kernel");
+        self.fn_gemv_tq2_0 = try self.getFunction("gemv_tq2_0_kernel");
         self.fn_fused_ffn_q8 = try self.getFunction("fused_ffn_gate_up_silu_q8_0_kernel");
-        self.fn_fused_ffn_q4k = self.getFunction("fused_ffn_gate_up_silu_q4_k_kernel") catch null;
-        self.fn_fused_ffn_q5k = self.getFunction("fused_ffn_gate_up_silu_q5_k_kernel") catch null;
-        self.fn_fused_ffn_q6k = self.getFunction("fused_ffn_gate_up_silu_q6_k_kernel") catch null;
-        self.fn_fused_ffn_gelu_q8 = self.getFunction("fused_ffn_gate_up_gelu_q8_0_kernel") catch null;
+        self.fn_fused_ffn_q4k = self.getFunctionOptional("fused_ffn_gate_up_silu_q4_k_kernel");
+        self.fn_fused_ffn_q5k = self.getFunctionOptional("fused_ffn_gate_up_silu_q5_k_kernel");
+        self.fn_fused_ffn_q6k = self.getFunctionOptional("fused_ffn_gate_up_silu_q6_k_kernel");
+        self.fn_fused_ffn_gelu_q8 = self.getFunctionOptional("fused_ffn_gate_up_gelu_q8_0_kernel");
         self.fn_sdpa = try self.getFunction("sdpa_kernel");
         self.fn_sdpa_turbo = try self.getFunction("sdpa_turbo_kernel");
         self.fn_sdpa_tree = try self.getFunction("sdpa_tree_kernel");
-        self.fn_sdpa_paged = self.getFunction("sdpa_paged_kernel") catch null;
+        self.fn_sdpa_paged = try self.getFunction("sdpa_paged_kernel");
         self.fn_sdpa_prefill = try self.getFunction("sdpa_prefill_kernel");
         self.fn_gemm_q8_0 = try self.getFunction("gemm_q8_0_kernel");
         self.fn_rms_norm_batched = try self.getFunction("rms_norm_batched_kernel");
@@ -673,7 +673,7 @@ pub const CudaBackend = struct {
         self.fn_mega_qwen35_q8 = try self.getFunction("megakernel_qwen35_q8_kernel");
         self.fn_mega_gemma_q4k = try self.getFunction("megakernel_gemma_q4k_kernel");
         self.fn_mega_gemma_q8 = try self.getFunction("megakernel_gemma_q8_kernel");
-        self.fn_deltanet_recurrence = self.getFunction("deltanet_recurrence_kernel") catch null;
+        self.fn_deltanet_recurrence = self.getFunctionOptional("deltanet_recurrence_kernel");
 
         // Detect GPUDirect Storage (cuFile) for NVMe→VRAM direct transfer
         if (!self.is_uma) {
@@ -736,6 +736,15 @@ pub const CudaBackend = struct {
 
     fn lookup(self: *CudaBackend, comptime T: type, name: [:0]const u8) ?T {
         return self.lib.lookup(T, name);
+    }
+
+    /// Load an optional kernel: a missing symbol is logged, not silent.
+    /// Ops needing it either panic at dispatch or gate on the null handle.
+    fn getFunctionOptional(self: *CudaBackend, name: [*:0]const u8) CUfunction {
+        return self.getFunction(name) catch {
+            std.log.warn("CUDA kernel not in PTX (optional): {s}", .{name});
+            return null;
+        };
     }
 
     fn getFunction(self: *CudaBackend, name: [*:0]const u8) error{KernelNotFound}!CUfunction {
@@ -2722,10 +2731,6 @@ pub const CudaBackend = struct {
         @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
         @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
 
-        if (self.fn_sdpa_paged == null) {
-            @panic("CUDA sdpaPaged: kernel not loaded, rebuild with `zig build ptx` or use --backend cpu");
-        }
-
         // Gather scattered blocks into flat contiguous staging buffers.
         // K_flat/V_flat layout: block i at [i * block_size * kvd .. (i+1) * block_size * kvd].
         const n_logical_blocks = (std.math.add(usize, sl, kv_view.block_size - 1) catch return) / kv_view.block_size;
@@ -2787,7 +2792,7 @@ pub const CudaBackend = struct {
             std.log.err("CUDA SDPA paged: seq_len={d} requires {d} bytes smem (max {d}).", .{ sl, smem, max_smem_bytes });
             @panic("CUDA SDPA shared memory exceeded, context too long for paged kernel");
         }
-        self.launch(self.fn_sdpa_paged.?, @intCast(nh), block_size, smem, &params);
+        self.launch(self.fn_sdpa_paged, @intCast(nh), block_size, smem, &params);
     }
 
     /// For turbo KV: CPU-side KV append + sequential GPU turbo SDPA per token.

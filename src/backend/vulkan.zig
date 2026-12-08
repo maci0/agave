@@ -2003,7 +2003,9 @@ pub const VulkanBackend = struct {
     /// Check a Vulkan API return code and log errors. Returns true on success (rc == 0/VK_SUCCESS).
     fn vkCheck(rc: c_int, comptime op: []const u8) bool {
         if (rc == 0) return true;
-        std.log.err("Vulkan {s} failed: VkResult {d}", .{ op, rc });
+        // VK_ERROR_DEVICE_LOST (-4): named here because the fence wait in
+        // submitPending is where a lost device surfaces as its only signal.
+        if (rc == -4) std.log.err("Vulkan {s} failed: device lost (VK_ERROR_DEVICE_LOST)", .{op}) else std.log.err("Vulkan {s} failed: VkResult {d}", .{ op, rc });
         return false;
     }
 
