@@ -1443,6 +1443,179 @@ test "CpuBackend gemv pooled bands match inline bits at odd sizes" {
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&y_inline), std.mem.sliceAsBytes(&y_pooled));
 }
 
+test "CpuBackend gemvMlxQ pooled bands match inline bits at odd sizes" {
+    // Same contract as the plain GEMV above, through the MLX row-range
+    // kernel: band starts must offset packed words, scales and biases by
+    // whole rows, and the 2-row batching inside a band must not depend on
+    // where the band starts. Odd n and a k that leaves a scalar tail in
+    // the last group exercise both; noise pre-fill catches a missed row.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const n: usize = 33;
+    const k: usize = 37;
+    const bits: u32 = 4;
+    const gs: usize = 32;
+    const gpr = (k + gs - 1) / gs;
+    const wpr = gpr * mlx_ops.wordsPerGroup(bits, gs);
+    const x = try allocator.alloc(f32, k);
+    defer allocator.free(x);
+    const pw = try allocator.alloc(u32, n * wpr);
+    defer allocator.free(pw);
+    const sc = try allocator.alloc(u16, n * gpr);
+    defer allocator.free(sc);
+    const bi = try allocator.alloc(u16, n * gpr);
+    defer allocator.free(bi);
+    var prng = std.Random.DefaultPrng.init(4243);
+    for (x) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    for (pw) |*v| v.* = prng.random().int(u32);
+    for (sc) |*v| v.* = prng.random().int(u16);
+    for (bi) |*v| v.* = prng.random().int(u16);
+
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    var y_inline: [n]f32 = @splat(777.0);
+    var y_pooled: [n]f32 = @splat(777.0);
+    inline_be.gemvMlxQ(x.ptr, @ptrCast(pw.ptr), @ptrCast(sc.ptr), @ptrCast(bi.ptr), &y_inline, n, k, bits, @intCast(gs));
+    pooled_be.gemvMlxQ(x.ptr, @ptrCast(pw.ptr), @ptrCast(sc.ptr), @ptrCast(bi.ptr), &y_pooled, n, k, bits, @intCast(gs));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&y_inline), std.mem.sliceAsBytes(&y_pooled));
+}
+
+test "CpuBackend gemvMxfp4St pooled bands match inline bits at odd sizes" {
+    // Same contract through the MXFP4 row-range kernel, both scale
+    // formats: band starts must offset packed words and per-group scale
+    // bytes by whole rows. Odd n, k with a scalar tail in the last group,
+    // and noise pre-fill as in the plain GEMV test.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const n: usize = 33;
+    const k: usize = 37;
+    const gs: usize = mlx_ops.mxfp4_group_size;
+    const gpr = (k + gs - 1) / gs;
+    const wpr = gpr * (gs * 4 / 32);
+    const x = try allocator.alloc(f32, k);
+    defer allocator.free(x);
+    const pw = try allocator.alloc(u32, n * wpr);
+    defer allocator.free(pw);
+    const scales = try allocator.alloc(u8, n * gpr);
+    defer allocator.free(scales);
+    var prng = std.Random.DefaultPrng.init(4244);
+    for (x) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    for (pw) |*v| v.* = prng.random().int(u32);
+    for (scales) |*v| v.* = prng.random().int(u8);
+
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    for ([_]mlx_ops.Mxfp4ScaleFormat{ .fp8_e4m3, .e8m0 }) |sf| {
+        var y_inline: [n]f32 = @splat(777.0);
+        var y_pooled: [n]f32 = @splat(777.0);
+        inline_be.gemvMxfp4St(x.ptr, @ptrCast(pw.ptr), scales.ptr, &y_inline, n, k, gs, sf);
+        pooled_be.gemvMxfp4St(x.ptr, @ptrCast(pw.ptr), scales.ptr, &y_pooled, n, k, gs, sf);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&y_inline), std.mem.sliceAsBytes(&y_pooled));
+    }
+}
+
+test "CpuBackend gemvGptq pooled bands match inline bits at odd sizes" {
+    // Same contract through the GPTQ row-range kernel. The qzeros stride
+    // uses the full n, so a band offset that shrinks it reads the wrong
+    // zero-points for every row past the first band; random packed zeros
+    // make that visible. Odd n, noise pre-fill as in the plain GEMV test.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const n: usize = 33;
+    const k: usize = 40;
+    const gs: u32 = 32;
+    const gpr = k / @as(usize, gs);
+    const wpr = k / 8;
+    const x = try allocator.alloc(f32, k);
+    defer allocator.free(x);
+    const qw = try allocator.alloc(u32, n * wpr);
+    defer allocator.free(qw);
+    const scales = try allocator.alloc(u16, n * gpr);
+    defer allocator.free(scales);
+    const qzeros = try allocator.alloc(u32, gpr * ((n + 7) / 8));
+    defer allocator.free(qzeros);
+    var prng = std.Random.DefaultPrng.init(4245);
+    for (x) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    for (qw) |*v| v.* = prng.random().int(u32);
+    for (scales) |*v| v.* = prng.random().int(u16);
+    for (qzeros) |*v| v.* = prng.random().int(u32);
+
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    var y_inline: [n]f32 = @splat(777.0);
+    var y_pooled: [n]f32 = @splat(777.0);
+    inline_be.gemvGptq(x.ptr, qw.ptr, scales.ptr, qzeros.ptr, &y_inline, n, k, gs);
+    pooled_be.gemvGptq(x.ptr, qw.ptr, scales.ptr, qzeros.ptr, &y_pooled, n, k, gs);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&y_inline), std.mem.sliceAsBytes(&y_pooled));
+}
+
+test "CpuBackend gemvMulti pooled bands match inline bits at odd sizes" {
+    // The batched path maps virtual rows across op boundaries inside
+    // parallelFor bands. Uneven op widths put band edges inside ops and
+    // on boundaries, so an off-by-one in the virtual-to-local mapping
+    // lands in the wrong op's output. Odd total, noise pre-fill.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const k: usize = 37;
+    const widths = [_]usize{ 13, 7, 17 }; // total 37, above parallel_min_rows
+    const x = try allocator.alloc(f32, k);
+    defer allocator.free(x);
+    var prng = std.Random.DefaultPrng.init(4246);
+    for (x) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    const ws = try allocator.alloc([]f32, widths.len);
+    defer allocator.free(ws);
+    for (ws, widths) |*w, nw| {
+        w.* = try allocator.alloc(f32, nw * k);
+        defer allocator.free(w.*);
+        for (w.*) |*v| v.* = prng.random().float(f32) * 2 - 1;
+    }
+
+    var ys_inline: [widths.len][17]f32 = undefined;
+    var ys_pooled: [widths.len][17]f32 = undefined;
+    for (0..widths.len) |i| {
+        @memset(&ys_inline[i], 777.0);
+        @memset(&ys_pooled[i], 777.0);
+    }
+    var ops_inline: [widths.len]backend_mod.GemvOp = undefined;
+    var ops_pooled: [widths.len]backend_mod.GemvOp = undefined;
+    for (0..widths.len) |i| {
+        ops_inline[i] = .{ .w = .{ .data = @ptrCast(ws[i].ptr), .dtype = .f32 }, .y = &ys_inline[i], .n = widths[i] };
+        ops_pooled[i] = .{ .w = .{ .data = @ptrCast(ws[i].ptr), .dtype = .f32 }, .y = &ys_pooled[i], .n = widths[i] };
+    }
+
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    inline_be.gemvMulti(x.ptr, ops_inline[0..], k);
+    pooled_be.gemvMulti(x.ptr, ops_pooled[0..], k);
+    for (0..widths.len) |i| {
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&ys_inline[i]), std.mem.sliceAsBytes(&ys_pooled[i]));
+    }
+}
+
 /// The one-time detection results `backendInfo` caches. `avail_mem` is
 /// re-read per call and is deliberately not part of this.
 const BackendInfoSnapshot = struct {

@@ -250,6 +250,72 @@ test "ropeMrope equals rope when T=H=W" {
     for (0..4) |i| try std.testing.expectApproxEqAbs(a[i], b[i], 1e-6);
 }
 
+test "rope lanes keep scalar bits, remainder untouched" {
+    // The vector body and the scalar tail carry the same pairs through
+    // @mulAdd, so every element must match a scalar reference bit for bit
+    // (any NaN equal to any NaN), including sign of zero. Odd half dims
+    // (rope_dim/2 not a multiple of 8) put pairs in both paths; a
+    // rope_dim below head_dim leaves the trailing dims untouched; a
+    // second head checks the per-head base offset. Existing tests here
+    // check magnitudes with tolerances, which cannot see a lane that
+    // fused differently or a tail that read the wrong pair index.
+    const heads: usize = 2;
+    const configs = [_]struct { hd: usize, rd: usize }{
+        .{ .hd = 16, .rd = 16 }, // half=8: vector body only
+        .{ .hd = 18, .rd = 18 }, // half=9: vector body + 1-pair tail
+        .{ .hd = 24, .rd = 6 }, // half=3: tail only, dims 6..24 untouched
+        .{ .hd = 34, .rd = 34 }, // half=17: two vector chunks + tail
+    };
+    for (configs) |cfg| {
+        const total = heads * cfg.hd;
+        var buf: [2 * 34]f32 = undefined;
+        var want: [2 * 34]f32 = undefined;
+        var prng = std.Random.DefaultPrng.init(555);
+        const rand = prng.random();
+        for (0..total) |i| {
+            buf[i] = switch (rand.int(u8) % 6) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.nan(f32),
+                else => rand.float(f32) * 20.0 - 10.0,
+            };
+            want[i] = buf[i];
+        }
+        for (total..buf.len) |i| {
+            buf[i] = 777.0;
+            want[i] = 777.0;
+        }
+        const pos: usize = 7;
+        const theta: f32 = 10000.0;
+        rope(&buf, pos, heads, cfg.hd, cfg.rd, theta);
+        // Scalar reference: same precomputed cos/sin, same @mulAdd pairs.
+        const half = cfg.rd / 2;
+        const p: f32 = @floatFromInt(pos);
+        const inv_rd: f32 = 1.0 / @as(f32, @floatFromInt(cfg.rd));
+        const neg_log_theta: f32 = -@log(theta);
+        for (0..heads) |h| {
+            const base = h * cfg.hd;
+            for (0..half) |i| {
+                const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+                const angle = p * freq;
+                const c = @cos(angle);
+                const s = @sin(angle);
+                const r = want[base + i];
+                const im = want[base + i + half];
+                const re: f32 = @mulAdd(f32, r, c, -(im * s));
+                const ie: f32 = @mulAdd(f32, r, s, im * c);
+                want[base + i] = re;
+                want[base + i + half] = ie;
+            }
+        }
+        for (0..buf.len) |i| {
+            const same = (std.math.isNan(want[i]) and std.math.isNan(buf[i])) or
+                @as(u32, @bitCast(want[i])) == @as(u32, @bitCast(buf[i]));
+            try std.testing.expect(same);
+        }
+    }
+}
+
 test "ropeMrope 3D differs from 1D when H and W differ" {
     var a = [_]f32{ 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
     var b = a;

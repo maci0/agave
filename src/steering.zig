@@ -260,6 +260,65 @@ test "DirectionalSteering.apply out-of-range layer is no-op" {
     try std.testing.expectApproxEqAbs(@as(f32, 6), y[3], 1e-6);
 }
 
+test "DirectionalSteering.apply lanes keep scalar bits" {
+    // apply() accumulates the dot product in steer_lanes partial sums and
+    // reduces once, then folds the remaining elements in order. Pin that
+    // exact lane-association against a scalar reference built to match:
+    // lane j owns elements j, j+8, ... via @mulAdd, lanes reduce with
+    // @reduce(.Add), tail folds by @mulAdd. Sizes below, at, and above
+    // the lane width cover the tail; zeros of both signs cover the
+    // masked-lane edge. A lane-count or reduction change alters bits
+    // here and nowhere else in this file (other tests use tolerances).
+    const dims = [_]usize{ 1, 7, 8, 9, 16, 17, 40 };
+    for (dims) |e| {
+        var prng = std.Random.DefaultPrng.init(556);
+        const rand = prng.random();
+        var dir_buf: [40]f32 = undefined;
+        var y_buf: [40]f32 = undefined;
+        for (0..e) |i| {
+            dir_buf[i] = switch (rand.int(u8) % 6) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+            y_buf[i] = switch (rand.int(u8) % 6) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+        }
+        const scale: f32 = -1.5;
+        const steer = DirectionalSteering{
+            .directions = dir_buf[0..e],
+            .n_layers = 1,
+            .n_embd = @intCast(e),
+            .ffn_scale = 1.0,
+            .attn_scale = 0,
+        };
+        var got = y_buf;
+        steer.apply(&got, 0, scale);
+        // Scalar reference with the same lane association as apply().
+        const VecF = @Vector(steer_lanes, f32);
+        var acc: VecF = @splat(0);
+        var i: usize = 0;
+        while (i + steer_lanes <= e) : (i += steer_lanes) {
+            const dv: VecF = dir_buf[i..][0..steer_lanes].*;
+            const yv: VecF = y_buf[i..][0..steer_lanes].*;
+            acc = @mulAdd(VecF, dv, yv, acc);
+        }
+        var dot = @reduce(.Add, acc);
+        while (i < e) : (i += 1) dot = @mulAdd(f32, dir_buf[i], y_buf[i], dot);
+        const coeff = scale * dot;
+        var want = y_buf;
+        for (0..e) |j| want[j] -= coeff * dir_buf[j];
+        for (0..e) |j| {
+            const same = (std.math.isNan(want[j]) and std.math.isNan(got[j])) or
+                @as(u32, @bitCast(want[j])) == @as(u32, @bitCast(got[j]));
+            try std.testing.expect(same);
+        }
+    }
+}
+
 test "DirectionalSteering.apply diagonal direction" {
     // Direction = [0.5, 0.5, 0.5, 0.5] (normalized: 1/2 each), scale = 2
     // y = [1, 1, 1, 1]
