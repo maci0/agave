@@ -1131,6 +1131,17 @@ test "formatSize zero" {
     try std.testing.expectEqualStrings("KB", result.unit);
 }
 
+test "formatSize just below each threshold stays in the lower unit" {
+    // Boundary: 1 MiB - 1 and 1 GiB - 1 must not round up into MB/GB.
+    const just_below_mb = formatSize(bytes_per_mib - 1);
+    try std.testing.expectEqualStrings("KB", just_below_mb.unit);
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(bytes_per_mib - 1)) / 1024.0, just_below_mb.val, 0.01);
+
+    const just_below_gb = formatSize(bytes_per_gib - 1);
+    try std.testing.expectEqualStrings("MB", just_below_gb.unit);
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(bytes_per_gib - 1)) / @as(f64, @floatFromInt(bytes_per_mib)), just_below_gb.val, 0.01);
+}
+
 test "termIsDumbValue only matches dumb" {
     try std.testing.expect(!termIsDumbValue(null));
     try std.testing.expect(!termIsDumbValue(""));

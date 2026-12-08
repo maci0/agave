@@ -2025,7 +2025,17 @@ test "CpuBackend, sdpa nvfp4_ds_mla 512-d decode" {
 
     var output1: [hd]f32 = undefined;
     be.sdpa(&q, keys[0..], values[0..], &k1, &v1, &output1, nh, nkv, hd, 1, 1.0, .nvfp4_ds_mla, .nvfp4_ds_mla);
+    // Second token: both cached tokens attend. Rope dims are stored as f16
+    // and pass through verbatim on the first token, but a two-token mix
+    // must stay finite and blend the two v1 rope values (not copy either).
     for (output1) |v| try std.testing.expect(std.math.isFinite(v));
+    for (0..kv_quant.ds_mla_rope_dim) |i| {
+        const idx = kv_quant.ds_mla_nope_dim + i;
+        const e0: f32 = @floatCast(@as(f16, @floatCast(v0[idx])));
+        const e1: f32 = @floatCast(@as(f16, @floatCast(v1[idx])));
+        try std.testing.expect(output1[idx] >= @min(e0, e1) - 1e-4);
+        try std.testing.expect(output1[idx] <= @max(e0, e1) + 1e-4);
+    }
 }
 
 test "CpuBackend, sdpaTree nvfp4_ds_mla" {
@@ -2046,6 +2056,15 @@ test "CpuBackend, sdpaTree nvfp4_ds_mla" {
     var masks = [_][8]u64{@splat(0)};
     be.sdpaTree(&q, &prefix_k, &prefix_v, &tree_k, &tree_v, &output, &masks, 1, 1, hd, 1, 1, 1.0, .nvfp4_ds_mla, .nvfp4_ds_mla);
     for (output) |v| try std.testing.expect(std.math.isFinite(v));
+    // Rope dims stored as f16 in both prefix and tree values: with a single
+    // prefix token and a single tree node visible (mask bit 0), the output
+    // rope part is a convex blend of 0.1 (f16-exact) and 0.3, so it must lie
+    // strictly between the two inputs, not merely be finite.
+    for (0..kv_quant.ds_mla_rope_dim) |i| {
+        const idx = kv_quant.ds_mla_nope_dim + i;
+        try std.testing.expect(output[idx] >= 0.1 - 1e-4);
+        try std.testing.expect(output[idx] <= 0.3 + 1e-4);
+    }
 }
 
 test "fuzz: all cpu functions" {

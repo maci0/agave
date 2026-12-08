@@ -3830,8 +3830,10 @@ test "ggufToHfName returns null for unrecognized" {
     var buf: [name_buf_size]u8 = undefined;
     try std.testing.expect(ggufToHfName("blk.0.unknown_layer.weight", &buf, "model.") == null);
     try std.testing.expect(ggufToHfName("random.tensor.name", &buf, "model.") == null);
-    // Missing layer number
-    try std.testing.expect(ggufToHfName("blk..attn_q.weight", &buf, "model.") != null); // "blk." + rest, dot1 at 0 → layer=""
+    // Missing layer number: dot1 at 0, so layer="" and the mapping still
+    // fires. Pin the exact string: a regression that returned a plausible
+    // but wrong name (or null) must fail here, not just "non-null".
+    try std.testing.expectEqualStrings("model.layers..self_attn.q_proj.weight", ggufToHfName("blk..attn_q.weight", &buf, "model.").?);
 }
 
 test "ggufToHfNameIter toplevel emits alternatives" {

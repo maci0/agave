@@ -2622,6 +2622,9 @@ test "Backend.invalidateActivation via CPU dispatch, no-op" {
     const be = Backend{ .cpu = &cpu };
     var buf = [_]f32{ 1.0, 2.0 };
     be.invalidateActivation(&buf); // CpuBackend has no invalidateAct, no-op
+    // CPU dispatch must not touch host memory (a GPU path would only flush caches).
+    try std.testing.expectEqual(@as(f32, 1.0), buf[0]);
+    try std.testing.expectEqual(@as(f32, 2.0), buf[1]);
 }
 
 test "Backend.getDevicePtr via CPU dispatch returns 0" {
@@ -2637,6 +2640,7 @@ test "Backend.invalidateWeight via CPU dispatch, no-op" {
     const be = Backend{ .cpu = &cpu };
     var buf = [_]u8{ 0, 1, 2, 3 };
     be.invalidateWeight(@as([*]const u8, &buf)); // CpuBackend has no invalidateWeight, no-op
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3 }, &buf);
 }
 
 test "Backend.invalidateDeviceKv via CPU dispatch, no-op" {
@@ -2661,6 +2665,7 @@ test "Backend.registerHostRegion via CPU dispatch, no-op" {
     const be = Backend{ .cpu = &cpu };
     var data = [_]u8{ 0, 1, 2, 3 };
     be.registerHostRegion(&data, 4); // CpuBackend has no registerHostRegion, no-op
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3 }, &data);
 }
 
 test "NullBackend, all method signatures are consistent with Backend" {
