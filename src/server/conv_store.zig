@@ -660,7 +660,7 @@ fn sidecarMtimeSec(path: []const u8) ?i64 {
     }
     var st: std.posix.Stat = undefined;
     if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, 0) != 0) return null;
-    return st.mtime();
+    return st.mtime().sec;
 }
 
 /// Slot name of pre-deletion copy `n` for `path` ("{path}.deleted" for the
@@ -728,8 +728,10 @@ fn purgeOrphanedTmps(path: []const u8) void {
             const rc = std.os.linux.statx(std.posix.AT.FDCWD, @ptrCast(c_path), std.os.linux.AT.SYMLINK_NOFOLLOW, std.os.linux.STATX{ .MODE = true }, &sx);
             break :blk rc == 0 and (sx.mode & 0o170000) == 0o100000;
         } else blk: {
+            // No `std.c.lstat` on darwin in this Zig release; `fstatat` with
+            // AT_SYMLINK_NOFOLLOW is the lstat equivalent there too.
             var st: std.posix.Stat = undefined;
-            break :blk std.c.lstat(c_path, &st) == 0 and (st.mode & 0o170000) == 0o100000;
+            break :blk std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and (st.mode & 0o170000) == 0o100000;
         };
         if (!is_reg) continue;
         _ = std.c.unlink(@ptrCast(c_path));

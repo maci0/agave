@@ -71,17 +71,28 @@ pub const Header = extern struct {
 pub fn shapeHash(kvds: []const usize) u64 {
     var h = std.hash.Fnv1a_64.init();
     for (kvds) |kvd| {
-        const bytes: [8]u8 = @bitCast(@as(u64, kvd));
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, @intCast(kvd), .little);
         h.update(&bytes);
     }
     return h.final();
 }
 
 /// Write `h` at the front of `dst`. Returns false when `dst` is too short,
-/// leaving it untouched.
+/// leaving it untouched. Fields are little-endian on the wire (see the
+/// API.md wire-format table), so a blob exported on one host imports on
+/// another; never `asBytes` the native struct.
 pub fn write(dst: []u8, h: Header) bool {
     if (dst.len < Header.size) return false;
-    @memcpy(dst[0..Header.size], std.mem.asBytes(&h));
+    @memcpy(dst[0..8], &h.magic);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "version")..][0..4], h.version, .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "n_layers")..][0..4], h.n_layers, .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "n_tokens")..][0..4], h.n_tokens, .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "head_dim")..][0..4], h.head_dim, .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "_pad")..][0..4], 0, .little);
+    std.mem.writeInt(u64, dst[@offsetOf(Header, "shape_hash")..][0..8], h.shape_hash, .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "rope_theta_a")..][0..4], @bitCast(h.rope_theta_a), .little);
+    std.mem.writeInt(u32, dst[@offsetOf(Header, "rope_theta_b")..][0..4], @bitCast(h.rope_theta_b), .little);
     return true;
 }
 
@@ -91,11 +102,17 @@ pub fn write(dst: []u8, h: Header) bool {
 /// bytes whose layout is unknown.
 pub fn read(src: []const u8) ?Header {
     if (src.len < Header.size) return null;
-    var h: Header = undefined;
-    @memcpy(std.mem.asBytes(&h), src[0..Header.size]);
-    if (!std.mem.eql(u8, &h.magic, &magic)) return null;
-    if (h.version != version) return null;
-    return h;
+    if (!std.mem.eql(u8, src[0..8], &magic)) return null;
+    if (std.mem.readInt(u32, src[@offsetOf(Header, "version")..][0..4], .little) != version) return null;
+    return .{
+        .magic = src[0..8].*,
+        .n_layers = std.mem.readInt(u32, src[@offsetOf(Header, "n_layers")..][0..4], .little),
+        .n_tokens = std.mem.readInt(u32, src[@offsetOf(Header, "n_tokens")..][0..4], .little),
+        .head_dim = std.mem.readInt(u32, src[@offsetOf(Header, "head_dim")..][0..4], .little),
+        .shape_hash = std.mem.readInt(u64, src[@offsetOf(Header, "shape_hash")..][0..8], .little),
+        .rope_theta_a = @bitCast(std.mem.readInt(u32, src[@offsetOf(Header, "rope_theta_a")..][0..4], .little)),
+        .rope_theta_b = @bitCast(std.mem.readInt(u32, src[@offsetOf(Header, "rope_theta_b")..][0..4], .little)),
+    };
 }
 
 test "round trip preserves every field" {

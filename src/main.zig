@@ -4165,7 +4165,7 @@ fn initAndRun(
             // across concurrent agave processes (CWE-377). A fixed fallback
             // would name a shared world-writable directory another user can
             // pre-create, so a base that does not fit fails closed instead.
-            const tmp_dir_slice = std.mem.print(&tmp_buf, "{s}/agave_video_{d}_{d}", .{ tmp_base, nanoTimestamp(), std.c.getpid() }) catch {
+            const tmp_dir_slice = std.mem.print(&tmp_buf, "{s}{c}agave_video_{d}_{d}", .{ tmp_base, std.Io.Dir.path.sep, nanoTimestamp(), std.c.getpid() }) catch {
                 eprint("Error: --video temp directory path too long\n", .{});
                 return false;
             };
@@ -4174,12 +4174,12 @@ fn initAndRun(
             // or planted link fails closed rather than writing frames through
             // it. Intermediate parents are still created.
             {
-                const slash = std.mem.lastIndexOfScalar(u8, tmp_dir_slice, '/') orelse {
+                const parent = Io.Dir.path.dirname(tmp_dir_slice) orelse {
                     eprint("Error: could not create video temp directory '{s}'\n", .{tmp_dir_slice});
                     return false;
                 };
-                if (slash > 0) {
-                    Io.Dir.cwd().createDirPath(g_io, tmp_dir_slice[0..slash]) catch |err| {
+                if (parent.len > 0) {
+                    Io.Dir.cwd().createDirPath(g_io, parent) catch |err| {
                         if (err != error.PathAlreadyExists) {
                             eprint("Error: could not create video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
                             return false;
@@ -4199,7 +4199,7 @@ fn initAndRun(
             var fps_buf: [32]u8 = undefined;
             const fps_str = std.mem.print(&fps_buf, "fps={d:.2}", .{cli.video_fps}) catch "fps=1";
             var fp_buf: [400]u8 = undefined;
-            const frame_pattern = std.mem.print(&fp_buf, "{s}/frame_%04d.png", .{tmp_dir_slice}) catch "";
+            const frame_pattern = std.mem.print(&fp_buf, "{s}{c}frame_%04d.png", .{ tmp_dir_slice, std.Io.Dir.path.sep }) catch "";
             var ffmpeg_failed = false;
             {
                 const ffmpeg_argv = [_][]const u8{ "ffmpeg", "-i", video_path, "-vf", fps_str, frame_pattern, "-y", "-loglevel", "quiet" };
@@ -4283,7 +4283,7 @@ fn initAndRun(
                     // Skipping a frame silently would encode a video from an
                     // arbitrary subset of its timeline, so each skip is counted
                     // and the first offender is named.
-                    const frame_path = std.mem.print(&frame_path_buf2, "{s}/{s}", .{ tmp_dir_slice, name }) catch {
+                    const frame_path = std.mem.print(&frame_path_buf2, "{s}{c}{s}", .{ tmp_dir_slice, std.Io.Dir.path.sep, name }) catch {
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = name;
                         continue;
