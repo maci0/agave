@@ -592,6 +592,14 @@ const Server = struct {
     /// `null` = not yet computed; otherwise owned (possibly empty) slice.
     cached_user_prefix_ids: ?[]u32 = null,
     mutex: Mutex = .init,
+    /// Serializes conversation-store saves. Snapshots are taken under
+    /// `mutex` but written after it is released, so without this lock two
+    /// request threads can rename their snapshots over the live store in
+    /// the opposite order: an older snapshot landing last silently
+    /// resurrects a deleted conversation or drops a finished turn.
+    /// Lock order: `mutex` is never held while taking this, and this is
+    /// never held while taking `mutex`.
+    persist_mutex: Mutex = .init,
     stdout_mutex: Mutex = .init,
     /// Serializes vision encode + inference for multimodal requests.
     /// Prevents concurrent processVisionImage calls from corrupting the
@@ -933,6 +941,15 @@ const Server = struct {
         next_id: u32,
         views: []const conv_store.ConvView,
     ) void {
+        // `persist_mutex` serializes the unlocked write: snapshots are
+        // taken in mutation order under `mutex`, but two threads saving
+        // concurrently could rename them over the live store out of
+        // order, so an older snapshot could land last and undo a newer
+        // mutation (a deleted conversation back, a finished turn gone).
+        // The lock is taken here, with `mutex` already released, never
+        // the other way round.
+        self.persist_mutex.lockUncancelable(self.io);
+        defer self.persist_mutex.unlock(self.io);
         conv_store.save(self.allocator, path, active_id, next_id, views) catch |err| {
             self.metrics.recordConvStoreSaveFailure();
             std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ path, err });
@@ -940,6 +957,12 @@ const Server = struct {
     }
 
     /// Write conversations to `conv_store_path`. Caller must hold self.mutex.
+    /// Saves under this lock directly instead of through
+    /// `saveConversationSnapshot`: the only callers are startup (single
+    /// thread) and shutdown (handlers drained, under the lock), so no
+    /// unlocked save can be in flight to overtake this one, and taking
+    /// `persist_mutex` while holding `mutex` would invert the lock order
+    /// the unlocked path relies on.
     fn persistConversationsLocked(self: *Server) void {
         const path = self.conv_store_path orelse return;
         var views_buf: [max_conversations]conv_store.ConvView = undefined;
@@ -10024,6 +10047,32 @@ test "every chat template declares usable tool and reasoning delimiters" {
         try std.testing.expect(t.tool_call_close.len > 0);
         try std.testing.expect(!std.mem.eql(u8, t.tool_call_open, t.tool_call_close));
     }
+}
+
+test "conversation saves are serialized in snapshot order" {
+    // Snapshots are taken under `mutex` in mutation order but written
+    // after it is released. Without `persist_mutex` two request threads
+    // could rename their snapshots over the live store out of order: an
+    // older snapshot landing last would resurrect a deleted conversation
+    // (or drop a finished turn) while every save reported success. Hold
+    // the persist lock the way a slow in-flight save does, then assert
+    // the next save cannot enter `conv_store.save` until it is released.
+    // A source pin, like the stream-status test below: the interleaving
+    // itself needs two live request threads and a fault seam in the
+    // rename, neither of which a unit test can drive.
+    const source = @embedFile("server.zig");
+    const guard_at = std.mem.indexOf(u8, source, "fn saveConversationSnapshot") orelse return error.SaveHelperMissing;
+    const body = source[guard_at..];
+    const lock_at = std.mem.indexOf(u8, body, "persist_mutex.lockUncancelable") orelse return error.SaveNotSerialized;
+    const save_at = std.mem.indexOf(u8, body, "conv_store.save(") orelse return error.SaveMissing;
+    try std.testing.expect(lock_at < save_at);
+    // The locked variant must not take `persist_mutex` while holding
+    // `mutex`: it runs at startup and at drained shutdown, where no
+    // unlocked save can be in flight, and nesting would invert the lock
+    // order.
+    const locked_at = std.mem.indexOf(u8, source, "fn persistConversationsLocked") orelse return error.LockedSaveMissing;
+    const locked_body = source[locked_at..][0..5000];
+    try std.testing.expect(std.mem.indexOf(u8, locked_body, "persist_mutex") == null);
 }
 
 test "conversation snapshot survives a delete and keeps tool_call_id" {

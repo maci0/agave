@@ -49,9 +49,12 @@ User=agave
 # `backup` refuses to run. `df -P` decides.
 Environment=AGAVE_BACKUP_DIR=/var/backups/agave
 ExecStart=/usr/local/bin/conv-store-backup.sh backup
-# Freshness and loadability of the newest copy. A nonzero exit from either
-# command is the alert.
-ExecStartPost=/usr/local/bin/conv-store-backup.sh check
+# Freshness and loadability of the newest copy, run as the second half of
+# the same invocation. ExecStartPost would run alongside ExecStart, before
+# `backup` exits: against a stale tier `check` fails the unit on a backup
+# that has just succeeded, and against a fresh one it checks the previous
+# copy. A nonzero exit from either half is the alert.
+ExecStart=/usr/local/bin/conv-store-backup.sh check
 Restart=on-failure
 RestartSec=5min
 

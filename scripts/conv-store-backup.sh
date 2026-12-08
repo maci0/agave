@@ -461,7 +461,10 @@ do_backup() (
     mkdir -p -- "$dir" || die "cannot create $dir"
     acquire_backup_lock "$dir"
     # The backup dir holds nothing but copies of the conversation store, so it
-    # is owner-only even when the operator's umask is not.
+    # is owner-only even when the operator's umask is not. This runs before
+    # anything is copied in: the lock file `acquire_backup_lock` just opened
+    # in a fresh backup dir is empty and holds no user data, and every copy
+    # lands after this chmod.
     chmod_path 700 "$dir" || die "cannot restrict permissions on $dir"
     if [[ ! -f "$live" ]]; then
         die "no conversation store at $live (nothing to back up; the server writes one on its first conversation)"
