@@ -156,19 +156,25 @@ for tool in docker glslangValidator jq gh; do
     fi
 done
 
-# uv: not needed for `zig build ci` when the pinned ruff is already on PATH, but
-# it is the documented fallback that fetches that ruff (uvx, above) and the way
-# to install the e2e harness deps (uv sync --frozen --directory tests). Listed
-# without counting against the verdict, so a machine that is ready for the gate
-# still learns the harness will fail until uv lands.
-if command -v uv >/dev/null 2>&1; then
-    optional uv "$(uv --version 2>/dev/null | head -n1) (e2e harness deps via uv sync; pinned ruff fallback via uvx)"
+# uv, required by `zig build check`: check-pins.sh fails closed without it
+# (it runs `uv lock --check` on the committed uv.locks; skipping would let a
+# stale lock ship green). This was listed optional/n/a, so doctor printed
+# "ready for `zig build ci`" on machines where the gate then died at
+# check-pins. The pin is read from check-pins.sh, which owns it; presence is
+# the gate (check-pins accepts any uv on PATH), so a different local version
+# is reported, not counted missing. uvx (above) is a separate concern: the
+# ruff fallback needs it, check-pins needs the uv binary either way.
+uv_pin="$(sed -n 's/^uv_pin="\([^"]*\)".*/\1/p' scripts/check-pins.sh | head -n1)"
+if [[ -z "$uv_pin" ]]; then
+    gap uv "could not parse uv_pin from scripts/check-pins.sh (check-pins owns the pin)"
+elif command -v uv >/dev/null 2>&1; then
+    ok uv "$(uv --version 2>/dev/null | head -n1) (zig build check: check-pins uv.lock freshness; pin ${uv_pin})"
 else
-    optional uv "absent (e2e harness needs it: uv sync --frozen --directory tests; https://docs.astral.sh/uv/)"
+    gap uv "not on PATH (zig build check needs it: check-pins.sh runs uv lock --check; pin ${uv_pin}; https://docs.astral.sh/uv/)"
 fi
 
 if ((missing == 0)); then
     echo "RESULT: ready for \`zig build ci\`"
 else
-    echo "RESULT: ${missing} tool(s) missing; \`zig build check\` alone needs only Zig and Python ${py_floor}+"
+    echo "RESULT: ${missing} tool(s) missing; \`zig build check\` alone needs only Zig, Python ${py_floor}+ and uv"
 fi

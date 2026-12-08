@@ -53,6 +53,8 @@ FIXTURE_FILES = (
     "docker-compose.yml",
     "package.json",
     "ruff.toml",
+    ".nvmrc",
+    "scripts/lint-web.sh",
     "scripts/lint-python.sh",
     "scripts/product-version.sh",
     "scripts/check-reproducible.sh",
@@ -298,6 +300,35 @@ class CheckPinsTypesBunTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("could not parse", result.stderr)
+
+
+class CheckPinsNodeFloorTest(unittest.TestCase):
+    """engines.node and .nvmrc are spellings of lint-web's Node floor."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_floor_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Node floor OK", result.stdout)
+
+    def test_drifted_engines_node_fails(self) -> None:
+        pkg = self.root / "package.json"
+        pkg.write_text(pkg.read_text(encoding="utf-8").replace('"node": ">=22"', '"node": ">=20"'), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("engines.node", result.stderr)
+
+    def test_drifted_nvmrc_fails(self) -> None:
+        (self.root / ".nvmrc").write_text("20\n", encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(".nvmrc", result.stderr)
 
 
 class CheckPinsUvPinTest(unittest.TestCase):

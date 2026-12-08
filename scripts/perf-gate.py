@@ -403,8 +403,7 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
         # instead, the same way `best_decode_tps` refuses a zero-token run.
         if not first.strip():
             raise GateError(
-                f"{entry['name']}: greedy generation produced no output; "
-                "refusing to judge determinism on an empty run"
+                f"{entry['name']}: greedy generation produced no output; refusing to judge determinism on an empty run"
             )
         if first != second:
             failures.append(f"{entry['name']}: greedy generation differs between two runs at seed {DETERMINISM_SEED}")

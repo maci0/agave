@@ -193,8 +193,8 @@ test('a script subtag decides over the language prefix', () => {
 });
 
 test('localDateYmd is the local calendar date, zero-padded', () => {
-  // Constructed from local components, so the expectation holds in any host
-  // zone: a UTC slice would shift the day for evening hours west of UTC.
+  /* Constructed from local components, so the expectation holds in any host
+     zone: a UTC slice would shift the day for evening hours west of UTC. */
   expect(localDateYmd(new Date(2026, 0, 5, 23, 30))).toBe('2026-01-05');
   expect(localDateYmd(new Date(2026, 11, 31, 0, 30))).toBe('2026-12-31');
   // A pre-1000 year keeps four digits, so the stamp still parses as YYYY-MM-DD.

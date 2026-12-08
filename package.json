@@ -4,7 +4,8 @@
   "type": "module",
   "packageManager": "bun@1.4.2",
   "engines": {
-    "bun": "1.4.2"
+    "bun": "1.4.2",
+    "node": ">=22"
   },
   "scripts": {
     "lint": "oxlint --disable-nested-config --type-aware --deny-warnings",

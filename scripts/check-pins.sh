@@ -487,6 +487,29 @@ if [[ "$types_bun" != "$bun_pin" ]]; then
 fi
 echo "Bun pin OK: $bun_pin (packageManager, engines.bun, @types/bun, ci.yml setup-bun)"
 
+# Node floor: lint-web.sh owns it (oxlint RuleTester needs Node 22+ and
+# refuses bun). The floor was spelled only there, so a clean clone gave
+# nvm/fnm/volta nothing to read and a contributor on Node 20 learned of the
+# floor halfway through lint-web, after bun install. engines.node and
+# .nvmrc are the machine-readable spellings; reconcile all three here the
+# same way as the bun pin, so bumping one without the others fails locally.
+node_floor_major="$(sed -n 's/^readonly node_floor_major=//p' scripts/lint-web.sh | head -n1)"
+engines_node="$(sed -n 's/^[[:space:]]*"node": "\([^"]*\)".*/\1/p' package.json | head -n1)"
+nvmrc_node="$(tr -d '[:space:]' < .nvmrc 2>/dev/null || true)"
+if [[ -z "$node_floor_major" || -z "$engines_node" || -z "$nvmrc_node" ]]; then
+    echo "check-pins: could not parse the Node floor (lint-web.sh node_floor_major, package.json engines.node, .nvmrc)" >&2
+    exit 1
+fi
+if [[ "$engines_node" != ">=$node_floor_major" ]]; then
+    echo "check-pins: package.json engines.node ($engines_node) != >=$node_floor_major (scripts/lint-web.sh node_floor_major); bump both in the same change" >&2
+    exit 1
+fi
+if [[ "$nvmrc_node" != "$node_floor_major" ]]; then
+    echo "check-pins: .nvmrc ($nvmrc_node) != $node_floor_major (scripts/lint-web.sh node_floor_major); bump both in the same change" >&2
+    exit 1
+fi
+echo "Node floor OK: >=$node_floor_major (lint-web.sh node_floor_major, package.json engines.node, .nvmrc)"
+
 # Vendored third-party source has to be traceable too. tools/oxlint/anti-slop is
 # a copy of dmmulroy/anti-slop, and the upstream commit it was copied from was
 # never recorded, so the sha256 manifest is the only provenance anchor the tree
