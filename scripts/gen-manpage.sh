@@ -81,9 +81,10 @@ EOF
 .TP
 $XDG_CACHE_HOME/agave/conversations.json
 Web-UI conversation store (\fI--conv-store\fR). Falls back to
-$HOME/.cache/agave/conversations.json.
+$HOME/.cache/agave/conversations.json, or
+$HOME/Library/Caches/agave/conversations.json on macOS.
 .TP
-$HOME/.cache/huggingface
+$HOME/.cache/huggingface (or $HOME/Library/Caches/huggingface on macOS)
 Model blobs downloaded by `agave pull` (\fIHF_HOME\fR overrides the base).
 .SH "EXIT STATUS"
 .TP

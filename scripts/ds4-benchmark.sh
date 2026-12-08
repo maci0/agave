@@ -8,7 +8,22 @@ set -euo pipefail
 export LC_ALL=C TZ=UTC
 
 AGAVE="${DS4_AGAVE:-./zig-out/bin/agave}"
-HF_CACHE="${HF_HUB_CACHE:-${HOME:-}/.cache/huggingface}"
+# Mirror `agave pull` (src/pull.zig hfCacheDir + src/config.zig cacheDir):
+# HF_HOME wins, then absolute XDG_CACHE_HOME, then ~/Library/Caches on
+# macOS, else ~/.cache. The old "${HOME:-}/.cache/huggingface" default
+# missed every macOS download, so on that claimed platform every model
+# reported SKIP with the blobs sitting in ~/Library/Caches.
+if [[ -n "${HF_HOME:-}" ]]; then
+    HF_CACHE="${HF_HOME%/}"
+elif [[ -n "${HF_HUB_CACHE:-}" ]]; then
+    HF_CACHE="${HF_HUB_CACHE%/}"
+elif [[ "${XDG_CACHE_HOME:-}" == /* ]]; then
+    HF_CACHE="${XDG_CACHE_HOME%/}/huggingface"
+elif [[ "$(uname -s)" == "Darwin" && -n "${HOME:-}" ]]; then
+    HF_CACHE="${HOME%/}/Library/Caches/huggingface"
+else
+    HF_CACHE="${HOME:-}/.cache/huggingface"
+fi
 BLOB_DIR="${DS4_BLOB_DIR:-$HF_CACHE/hub/models--ggml-org--DeepSeek-V4-Flash-0731-GGUF/blobs}"
 PROMPT="Explain the theory of relativity step by step."
 

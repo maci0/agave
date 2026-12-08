@@ -929,7 +929,11 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
             eprint("Error: HF_HOME must be an absolute path, got '{s}'\n", .{hf_home});
             return PullError.InvalidArgument;
         }
-        return allocator.print("{s}/hub/models--{s}", .{ hf_home, repo_escaped }) catch
+        // Trim like config.cacheDir does for XDG/HOME: HF_HOME=/data/hf/
+        // is a common shell assignment, and concatenating "/hub/..." onto
+        // it untrimmed names a doubled-separator path no other tool
+        // (hf_hub_cache, ds4-benchmark.sh) produces for the same base.
+        return allocator.print("{s}/hub/models--{s}", .{ config.trimTrailingSep(hf_home), repo_escaped }) catch
             return error.OutOfMemory;
     }
 

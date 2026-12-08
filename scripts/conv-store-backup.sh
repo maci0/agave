@@ -118,6 +118,19 @@ fi
 if [[ ! "$MAX_AGE_HOURS" =~ ^[0-9]+$ ]]; then
     die "AGAVE_MAX_AGE_HOURS must be a non-negative integer, got '${MAX_AGE_HOURS}'"
 fi
+# Strip trailing slashes the way config.trimTrailingSep does, keeping a
+# lone "/" intact: a HOME or XDG_CACHE_HOME ending in "/" is a common
+# shell habit, and appending "/agave/..." by concatenation then yields
+# "//agave/..." here while the server's defaultPath (config.joinPath)
+# yields one separator. The two must name the same string.
+trim_trailing_slashes() {
+    local p="$1"
+    while [[ "$p" == */ && "$p" != "/" ]]; do
+        p="${p%/}"
+    done
+    printf '%s\n' "$p"
+}
+
 # Same precedence as config.cacheDir + conv_store.defaultPath: --store
 # wins, then absolute XDG, then the platform cache dir under HOME, and
 # neither set means the store has no path at all.
@@ -126,16 +139,27 @@ live_store_path() {
         printf '%s\n' "$STORE_OVERRIDE"
         return 0
     fi
-    local xdg="${XDG_CACHE_HOME:-}"
-    local home="${HOME:-}"
+    local xdg home
+    xdg="$(trim_trailing_slashes "${XDG_CACHE_HOME:-}")"
+    home="$(trim_trailing_slashes "${HOME:-}")"
     # Absolute XDG only, macOS Library/Caches fallback: mirrors
     # config.cacheDir (src/config.zig), which the server uses. A relative
     # XDG_CACHE_HOME is ignored by both.
     if [[ "$xdg" == /* ]]; then
-        printf '%s\n' "$xdg/agave/conversations.json"
+        if [[ "$xdg" == "/" ]]; then
+            printf '%s\n' "/agave/conversations.json"
+        else
+            printf '%s\n' "$xdg/agave/conversations.json"
+        fi
     elif [[ -n "$home" ]]; then
         if [[ "$(uname -s)" == "Darwin" ]]; then
-            printf '%s\n' "$home/Library/Caches/agave/conversations.json"
+            if [[ "$home" == "/" ]]; then
+                printf '%s\n' "/Library/Caches/agave/conversations.json"
+            else
+                printf '%s\n' "$home/Library/Caches/agave/conversations.json"
+            fi
+        elif [[ "$home" == "/" ]]; then
+            printf '%s\n' "/.cache/agave/conversations.json"
         else
             printf '%s\n' "$home/.cache/agave/conversations.json"
         fi
@@ -144,7 +168,17 @@ live_store_path() {
     fi
 }
 backup_dir() {
-    printf '%s\n' "${AGAVE_BACKUP_DIR:-${HOME:?HOME is unset and AGAVE_BACKUP_DIR is unset}/.agave-backups}"
+    if [[ -n "${AGAVE_BACKUP_DIR:-}" ]]; then
+        printf '%s\n' "$AGAVE_BACKUP_DIR"
+    else
+        local home
+        home="$(trim_trailing_slashes "${HOME:?HOME is unset and AGAVE_BACKUP_DIR is unset}")"
+        if [[ "$home" == "/" ]]; then
+            printf '%s\n' "/.agave-backups"
+        else
+            printf '%s\n' "$home/.agave-backups"
+        fi
+    fi
 }
 
 stamp() {
@@ -1327,6 +1361,23 @@ do_self_test() {
         fi
     done
 
+    # Trailing separators on XDG_CACHE_HOME/HOME must not double: the
+    # server trims them (config.trimTrailingSep), so this script naming
+    # a doubled separator would back up a path string the server never
+    # writes, and a root HOME would name a doubled-separator path.
+    [[ "$(XDG_CACHE_HOME="$tmp/cache/" HOME="$tmp/home" "$self_path" path)" == "$tmp/cache/agave/conversations.json" ]] || {
+        echo "conv-store-backup: self-test FAILED: trailing slash on XDG_CACHE_HOME doubled in the live path" >&2
+        status=1
+    }
+    [[ "$(XDG_CACHE_HOME="" HOME="$tmp/home/" "$self_path" path)" == "$tmp/home/.cache/agave/conversations.json" ]] || {
+        echo "conv-store-backup: self-test FAILED: trailing slash on HOME doubled in the live path" >&2
+        status=1
+    }
+    [[ "$(XDG_CACHE_HOME="" HOME="/" "$self_path" path)" == "/.cache/agave/conversations.json" ]] || {
+        echo "conv-store-backup: self-test FAILED: root HOME named a doubled-separator path" >&2
+        status=1
+    }
+
     # Help must be the whole header, not a fragment of it: a truncated
     # `--help` hides the flags an operator needs to find.
     local help
@@ -1338,7 +1389,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path"
     fi
     return "$status"
 }
