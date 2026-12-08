@@ -8837,12 +8837,13 @@ test "chat UI head pulls no third-party asset" {
     // Every jsDelivr script is fetched on demand by the bundle (chat/markdown.ts
     // loadMarkdown / loadHighlightJs), so nothing third-party sits on the first
     // paint. The pinned URL is the marker that the deferred loader is shipped at
-    // all. The head may warm the CDN origin (preconnect) but must not fetch the
-    // libraries eagerly: most visits never send a message, and loadMarkdown
-    // starts the fetch on send, in parallel with the stream.
+    // all. The head must not fetch the libraries eagerly, nor warm the CDN
+    // origin: most visits never send a message, loadMarkdown starts the fetch
+    // on send in parallel with the stream, and a preconnect there costs a
+    // connection slot every cold visit for a fetch that may never happen.
     const head_end = std.mem.find(u8, html_page, "</head>").?;
     const head = html_page[0..head_end];
-    try std.testing.expect(std.mem.find(u8, head, "rel=\"preconnect\" href=\"https://cdn.jsdelivr.net\"") != null);
+    try std.testing.expect(std.mem.find(u8, head, "rel=\"preconnect\"") == null);
     try std.testing.expect(std.mem.find(u8, head, "<script src=") == null);
     try std.testing.expect(std.mem.find(u8, html_page, "https://cdn.jsdelivr.net/npm/marked@") != null);
     try std.testing.expect(std.mem.find(u8, head, "rel=\"preload\"") == null);

@@ -199,11 +199,46 @@ const fetchBuffer = async (
   }
 };
 
+/* Fetch a response and check its status, turning a network or HTTP failure
+   into the caller's named error. The body stays unread: `init` streams it
+   into the compiler, and reading it here would spend the overlap. */
+const fetch_checked = async (
+  url: string,
+  code: AgaveErrorCode,
+  label: string,
+  signal?: AbortSignal,
+): Promise<Response> => {
+  const init: RequestInit = { mode: 'cors' };
+  if (signal !== undefined) { init.signal = signal; }
+  const response = await fetchOrThrow(url, init, code, label);
+  if (!response.ok) {
+    throw new AgaveError(
+      code,
+      `Failed to download ${label} (HTTP ${String(response.status)})`,
+      response.status,
+    );
+  }
+  return response;
+};
+
 const instantiateModule = async (
-  bytes: ArrayBuffer,
+  source: Response | ArrayBuffer,
   importObject: WebAssembly.Imports,
 ): Promise<WebAssembly.Instance> => {
+  /* `compileStreaming` compiles as the bytes arrive instead of buffering the
+     whole module first, so a slow connection overlaps transfer and compile.
+     It needs an `application/wasm` response (a host serving the wrong MIME
+     type rejects it), so anything else, and any streaming failure, falls
+     back to buffering. A failed streaming attempt consumes its body, so the
+     fallback re-fetches through the caller rather than re-reading it. */
   try {
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- `source` is a Response only on the URL path; the buffer path has no body to stream
+    if (typeof Response !== 'undefined' && source instanceof Response
+      && source.headers.get('content-type')?.includes('application/wasm') === true) {
+      const { instance } = await WebAssembly.instantiateStreaming(source, importObject);
+      return instance;
+    }
+    const bytes = source instanceof ArrayBuffer ? source : await source.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, importObject);
     return instance;
   } catch (error) {
@@ -330,8 +365,8 @@ class AgaveEngine {
     signal?: AbortSignal,
   ): Promise<void> {
     // oxlint-disable-next-line anti-slop/no-runtime-typeof -- boundary type test for the string|buffer union
-    const bytes = typeof source === 'string'
-      ? await fetchBuffer(source, 'wasm_fetch_failed', 'agave.wasm', signal)
+    const module_source: Response | ArrayBuffer = typeof source === 'string'
+      ? await fetch_checked(source, 'wasm_fetch_failed', 'agave.wasm', signal)
       : arrayBufferFromSource(source);
     let wasmMemory: WebAssembly.Memory | null = null;
     const importObject: WebAssembly.Imports = {
@@ -356,7 +391,7 @@ class AgaveEngine {
       },
     };
 
-    const instance = await instantiateModule(bytes, importObject);
+    const instance = await instantiateModule(module_source, importObject);
     wasmMemory = wasmExports(instance).memory;
     /* Swap only after the new module is valid so a failed re-init keeps the
        previous engine. Free the old context against the old instance: its

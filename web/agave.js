@@ -77,8 +77,24 @@
       throw wrapFetchError(error, code, label);
     }
   };
-  var instantiateModule = async (bytes, importObject) => {
+  var fetch_checked = async (url, code, label, signal) => {
+    const init = { mode: "cors" };
+    if (signal !== undefined) {
+      init.signal = signal;
+    }
+    const response = await fetchOrThrow(url, init, code, label);
+    if (!response.ok) {
+      throw new AgaveError(code, `Failed to download ${label} (HTTP ${String(response.status)})`, response.status);
+    }
+    return response;
+  };
+  var instantiateModule = async (source, importObject) => {
     try {
+      if (typeof Response !== "undefined" && source instanceof Response && source.headers.get("content-type")?.includes("application/wasm") === true) {
+        const { instance } = await WebAssembly.instantiateStreaming(source, importObject);
+        return instance;
+      }
+      const bytes = source instanceof ArrayBuffer ? source : await source.arrayBuffer();
       const { instance } = await WebAssembly.instantiate(bytes, importObject);
       return instance;
     } catch (error) {
@@ -170,7 +186,7 @@
       return this.#init_message;
     }
     async init(source = default_wasm_url, signal) {
-      const bytes = typeof source === "string" ? await fetchBuffer(source, "wasm_fetch_failed", "agave.wasm", signal) : arrayBufferFromSource(source);
+      const module_source = typeof source === "string" ? await fetch_checked(source, "wasm_fetch_failed", "agave.wasm", signal) : arrayBufferFromSource(source);
       let wasmMemory = null;
       const importObject = {
         env: {},
@@ -194,7 +210,7 @@
           }
         }
       };
-      const instance = await instantiateModule(bytes, importObject);
+      const instance = await instantiateModule(module_source, importObject);
       wasmMemory = wasmExports(instance).memory;
       const prev = this.#wasm;
       const prev_ctx = this.#ctx;
