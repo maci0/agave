@@ -395,7 +395,10 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => { focus(); }, [focus]);
   let hint = 'Enter to send';
-  if (!ready) { hint = 'Load a model first'; } else if (busy) { hint = 'Busy: wait for the current turn'; }
+  let promptTitle: string | undefined = undefined;
+  if (!ready) { hint = 'Load a model first'; promptTitle = 'Load a model first'; }
+  else if (busy && !sending) { hint = 'Busy: wait for the current turn'; promptTitle = 'Busy: wait for the current turn'; }
+  else if (busy) { hint = 'Tokenizing…'; }
   return (
     <>
       <form
@@ -415,8 +418,10 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
             size="lg"
             className="flex-1"
             value={prompt}
-            disabled={!ready || busy}
+            disabled={!ready || (busy && !sending)}
+            title={promptTitle}
             aria-describedby="input-hint"
+            aria-disabled={!ready || busy ? true : undefined}
             onChange={function (event) { onPrompt(event.target.value); }}
             onKeyDown={function (event) {
               // Ignore Enter during IME composition (CJK input).

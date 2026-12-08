@@ -48,6 +48,14 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
   /* The active row is the one the user is in. Selecting it again is a no-op,
      and a disabled copy says so instead of loading the same log back. */
   const isActive = conversation.active === true;
+  const name = label.trim() === '' ? 'Untitled conversation' : label;
+  const wait = 'Wait for the current turn to finish';
+  const selectLabel = streaming && !isActive ? `${wait}. ${name}` : name;
+  let selectTitle: string | undefined = undefined;
+  if (isActive) { selectTitle = 'Current conversation'; }
+  else if (streaming) { selectTitle = wait; }
+  const deleteLabel = streaming ? `${wait}. Delete conversation: ${label}` : `Delete conversation: ${label}`;
+  const deleteTitle = streaming ? wait : 'Delete conversation';
   return (
     <li
       className={cn(
@@ -58,10 +66,10 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
       <button
         type="button"
         onClick={function () { onSelect(conversation.id); }}
-        aria-label={label.trim() === '' ? 'Untitled conversation' : label}
+        aria-label={selectLabel}
         aria-current={isActive ? 'true' : undefined}
         disabled={streaming || isActive}
-        title={isActive ? 'Current conversation' : undefined}
+        title={selectTitle}
         className="flex min-h-11 min-w-0 flex-1 items-center rounded-sm text-start"
       >
         <span
@@ -75,8 +83,8 @@ const ConversationRow = ({ conversation, streaming, onSelect, onDelete }: {
         type="button"
         onClick={function () { onDelete(conversation.id); }}
         disabled={streaming}
-        aria-label={`Delete conversation: ${label}`}
-        title="Delete conversation"
+        aria-label={deleteLabel}
+        title={deleteTitle}
         className="inline-flex size-11 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
       >
         <DeleteIcon className="size-5" aria-hidden="true" />
@@ -127,7 +135,7 @@ export const Sidebar = (props: SidebarProps) => (
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-divider px-3 py-3">
       <h2 id="sidebar-heading" className="font-mono text-xs font-medium text-faint">Conversations</h2>
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button type="button" variant="primaryOutline" size="sm" onClick={props.onNew} disabled={props.streaming} aria-label="New conversation">
+        <Button type="button" variant="primaryOutline" size="sm" onClick={props.onNew} disabled={props.streaming} title={props.streaming ? 'Wait for the current turn to finish' : undefined} aria-label={props.streaming ? 'Wait for the current turn to finish. New conversation' : 'New conversation'}>
           <NewIcon className="size-4" aria-hidden="true" />
           New
         </Button>
