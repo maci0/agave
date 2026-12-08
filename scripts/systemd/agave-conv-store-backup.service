@@ -58,6 +58,7 @@ Type=oneshot
 # but nothing here stops this user from removing the tier itself. The
 # off-host copy in docs/DURABILITY.md is the copy ransomware cannot reach.
 User=agave
+Group=agave
 # Must be a different filesystem than the conversation store's directory, or
 # `backup` refuses to run. `df -P` decides.
 Environment=AGAVE_BACKUP_DIR=/var/backups/agave
