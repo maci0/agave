@@ -691,11 +691,27 @@ do_restore() (
     acquire_backup_lock "$dir"
     chmod_path 700 "$dir" || die "cannot restrict permissions on $dir"
     if [[ -f "$live" ]]; then
-        local snap
-        snap="$dir/conversations-prerestore-$(stamp).json"
-        [[ -e "$snap" ]] && snap="${snap%.json}-$$.json"
-        copy_atomic "$live" "$snap"
-        note "snapshotted the live store to $snap"
+        # A retried restore must converge, not snapshot again. The outgoing
+        # bytes need no new copy only when an undo already exists: the tier
+        # carries a pre-restore copy of these exact bytes (snapshot landed,
+        # then crash/retry), or the live store already equals the file being
+        # installed AND a pre-restore snapshot exists (a completed first
+        # restore; the earlier snapshot is the undo, a new one only burns a
+        # bounded slot toward evicting it). Live-equals-file with no prior
+        # snapshot is a first restore of identical content: still snapshot,
+        # preserving the documented undo for every restore.
+        local have_prerestore=0
+        compgen -G "$dir/conversations-prerestore-*.json" >/dev/null && have_prerestore=1
+        if tier_has_identical "$dir" "prerestore" "$live" ||
+            { (( have_prerestore )) && cmp -s -- "$live" "$file"; }; then
+            note "live store already kept as a pre-restore snapshot; not snapshotting again"
+        else
+            local snap
+            snap="$dir/conversations-prerestore-$(stamp).json"
+            [[ -e "$snap" ]] && snap="${snap%.json}-$$.json"
+            copy_atomic "$live" "$snap"
+            note "snapshotted the live store to $snap"
+        fi
     fi
     mkdir -p -- "$(dirname -- "$live")" || die "cannot create $(dirname -- "$live")"
     copy_atomic "$file" "$live"
@@ -942,6 +958,22 @@ do_self_test() {
     }
     grep -q . < <(find "$tmp/backups" -name 'conversations-prerestore-*.json') || {
         echo "conv-store-backup: self-test FAILED: no pre-restore snapshot" >&2
+        status=1
+    }
+    # Retry safety: restoring the same file again converges. The first
+    # snapshot (the outgoing store) is the undo; a second run must not burn
+    # another bounded prerestore slot on already-restored bytes, or repeated
+    # retries evict the true undo within KEEP_SNAPSHOT.
+    local prerestore_before prerestore_after
+    prerestore_before=$(find "$tmp/backups" -name 'conversations-prerestore-*.json' | wc -l)
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_restore "$backup" >/dev/null
+    prerestore_after=$(find "$tmp/backups" -name 'conversations-prerestore-*.json' | wc -l)
+    [[ "$prerestore_before" -eq "$prerestore_after" ]] || {
+        echo "conv-store-backup: self-test FAILED: retried restore took $prerestore_after pre-restore snapshots, expected $prerestore_before" >&2
+        status=1
+    }
+    cmp -s "$store" "$backup" || {
+        echo "conv-store-backup: self-test FAILED: retried restore changed the live store" >&2
         status=1
     }
 

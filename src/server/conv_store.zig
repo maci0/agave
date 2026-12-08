@@ -271,7 +271,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
         // history the newer build wrote. Leave it and let the caller keep
         // persisting nowhere until a build that understands it runs.
         if (err == error.UnsupportedVersion) return err;
-        quarantine(path, data) catch |qerr| {
+        quarantine(allocator, path, data) catch |qerr| {
             std.log.err("conversation store: failed to preserve {s} ({}, original {})", .{
                 path, qerr, err,
             });
@@ -759,7 +759,16 @@ fn sidecarIndexSuffix(n: usize, buf: []u8) ![]const u8 {
     return std.mem.print(buf, ".{d}", .{n});
 }
 
-fn quarantine(path: []const u8, data: []const u8) !void {
+fn quarantine(allocator: Allocator, path: []const u8, data: []const u8) !void {
+    // Restart/retry on identical corrupt bytes (e.g. a replica rewrites the
+    // live path before the rename lands, or a crash leaves it in place):
+    // the bytes are already kept, so vacate the live path without burning
+    // another bounded slot. Same guard as overflow/deleted sidecars.
+    if (sidecarBytesAlreadyKept(allocator, path, ".corrupt", data)) {
+        deleteSidecarFile(path);
+        std.log.warn("conversation store: corrupt file at {s} already kept; vacated live path without a second copy", .{path});
+        return;
+    }
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dest = freeSidecarPath(&dest_buf, path, ".corrupt") orelse return error.TooManyQuarantines;
     durable.renameOver(path, dest) catch |err| {
@@ -1093,6 +1102,38 @@ test "a second corrupt store does not overwrite the first quarantine" {
     const first_again = try readFile(allocator, first_copy);
     defer allocator.free(first_again);
     try std.testing.expectEqualStrings(first_raw, first_again);
+}
+
+test "quarantine run twice on identical corrupt bytes keeps one copy" {
+    const allocator = std.testing.allocator;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "recorrupt-twice.json");
+    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first_copy = std.mem.print(&first_buf, "{s}.corrupt", .{path}) catch unreachable;
+    const second_copy = std.mem.print(&second_buf, "{s}.corrupt.1", .{path}) catch unreachable;
+    defer deleteTestPath(path);
+    defer deleteTestPath(first_copy);
+    defer deleteTestPath(second_copy);
+
+    const raw = "{\"not\": \"a store\"}";
+    // First corrupt load quarantines by rename, vacating the live path.
+    try durable.replacePrivate(path, raw);
+    try std.testing.expectError(error.CorruptStore, load(allocator, path));
+    try std.testing.expect(sidecarExists(first_copy));
+
+    // Restart/crash-retry: identical corrupt bytes rewritten at the live
+    // path and loaded again. The bytes are already kept, so no second slot
+    // is burned and the live file still vacates.
+    try durable.replacePrivate(path, raw);
+    try std.testing.expectError(error.CorruptStore, load(allocator, path));
+    try std.testing.expect(sidecarExists(first_copy));
+    try std.testing.expect(!sidecarExists(second_copy));
+    _ = std.posix.openat(std.posix.AT.FDCWD, path, .{}, 0) catch |err| {
+        try std.testing.expect(err == error.FileNotFound);
+        return;
+    };
+    return error.CorruptNotQuarantined;
 }
 
 test "sidecar slots are bounded and never overwritten" {
