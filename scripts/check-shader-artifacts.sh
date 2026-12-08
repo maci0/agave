@@ -64,7 +64,13 @@ fi
 echo
 echo "== Vulkan SPIR-V (glslangValidator -V --target-env vulkan1.1)"
 if ! command -v glslangValidator >/dev/null 2>&1; then
-    echo "SKIP: glslangValidator not found in PATH (apt/vulkan-sdk, brew install glslang)" >&2
+    # Fail closed, like the PTX leg above fails when zig is missing. A SKIP
+    # here left drift at 0, so a full (non --ptx-only) run exited 0 having
+    # checked no committed .spv at all: stale SPIR-V shipped silently on any
+    # machine without the SDK. CI runs --ptx-only, which never reaches this
+    # leg; a local full run must install the tool or fail loudly.
+    echo "error: glslangValidator not found in PATH (apt/vulkan-sdk, brew install glslang)" >&2
+    exit 1
 elif compgen -G "$VK_DIR/*.comp" >/dev/null; then
     for comp in "$VK_DIR"/*.comp; do
         name="$(basename "$comp" .comp)"
@@ -92,7 +98,8 @@ elif compgen -G "$VK_DIR/*.comp" >/dev/null; then
     done
     [[ $drift -eq 0 ]] && echo "OK: all committed SPIR-V match a fresh compile"
 else
-    echo "SKIP: no .comp shaders under $VK_DIR"
+    echo "error: no .comp shaders under $VK_DIR" >&2
+    exit 1
 fi
 
 echo

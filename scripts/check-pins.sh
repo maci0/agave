@@ -425,7 +425,8 @@ else
     sha_cmd=()
 fi
 if [[ ${#sha_cmd[@]} -eq 0 ]]; then
-    echo "check-pins: no sha256sum or shasum on PATH, skipping the vendored source manifest check"
+    echo "check-pins: no sha256sum or shasum on PATH; install one and rerun (the vendored source manifest check needs it)" >&2
+    exit 1
 elif [[ ! -f "$vendored_manifest" ]]; then
     echo "check-pins: $vendored_manifest is missing; the vendored anti-slop copy must stay hash-anchored" >&2
     exit 1
@@ -470,7 +471,8 @@ fi
 patches_dir="vendor/patches"
 patches_manifest="$patches_dir/VENDORED.sha256"
 if [[ ${#sha_cmd[@]} -eq 0 ]]; then
-    echo "check-pins: no sha256sum or shasum on PATH, skipping the patch manifest check"
+    echo "check-pins: no sha256sum or shasum on PATH; install one and rerun (the patch manifest check needs it)" >&2
+    exit 1
 elif [[ ! -f "$patches_manifest" ]]; then
     echo "check-pins: $patches_manifest is missing; the patches bun install applies must stay hash-anchored" >&2
     exit 1
@@ -531,7 +533,14 @@ fi
 # than what the manifest pins. `uv lock --check` re-resolves from the lock, so
 # it needs no network.
 if ! command -v uv >/dev/null 2>&1; then
-    echo "check-pins: uv not on PATH, skipping the uv.lock freshness check"
+    # Fail closed. Skipping here made `zig build check` green without ever
+    # checking a lockfile on any machine without uv, and the fmt-check job
+    # installed no uv either, so CI skipped it too: a stale uv.lock shipped
+    # silently. fmt-check now installs the pinned uv (setup-uv, version
+    # checked below against ci.yml); a local run without uv fails naming the
+    # install, exactly like lint-shell.sh fails without shellcheck.
+    echo "check-pins: uv not on PATH; install uv and rerun (the uv.lock freshness check needs it)" >&2
+    exit 1
 else
     # `uv lock --check` also wants a writable cache, and the failure it reports
     # for an unwritable one looks exactly like a stale lock. A sandbox or a
@@ -557,6 +566,28 @@ else
     done
     echo "uv lock OK: tests/uv.lock, research/kernels/uv.lock, research/kernels/tilelang/uv.lock match their pyproject.toml"
 fi
+
+# The one uv version, spelled the same way the bun pin is: setup-uv installs
+# it in the lint-python and fmt-check jobs, and the two spellings must agree
+# or CI freshness-checks locks with a different uv than the one that wrote
+# them. setup-uv's `version:` cannot read ruff.toml, so ci.yml itself is the
+# second spelling and this parse is the reconciliation: every setup-uv
+# version line in ci.yml must name the same pin. A third spelling appearing
+# later (a new job's setup-uv) is checked by the same loop, not by adding a
+# fourth cell to a table someone must remember to extend.
+uv_pin="0.12.20"
+ci_uv_pins="$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' .github/workflows/ci.yml)"
+if [[ -z "$ci_uv_pins" ]]; then
+    echo "check-pins: could not parse any setup-uv version from ci.yml" >&2
+    exit 1
+fi
+while IFS= read -r ci_pin; do
+    if [[ "$ci_pin" != "$uv_pin" ]]; then
+        echo "check-pins: ci.yml setup-uv version ($ci_pin) != the uv pin ($uv_pin); bump both in the same change" >&2
+        exit 1
+    fi
+done <<<"$ci_uv_pins"
+echo "Uv pin OK: $uv_pin (ci.yml setup-uv in every job)"
 
 # Every third-party requirement names one version. A range ("torch>=2.10",
 # "oxlint@^1.57.0", "~1.2") resolves to a different tree on every resolve, so

@@ -287,5 +287,35 @@ class CheckPinsTypesBunTest(unittest.TestCase):
         self.assertIn("could not parse", result.stderr)
 
 
+class CheckPinsUvPinTest(unittest.TestCase):
+    """Every setup-uv version in ci.yml is one pin, checked like the bun pin."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def _set_ci_uv_version(self, version: str) -> None:
+        ci = self.root / ".github/workflows/ci.yml"
+        text = ci.read_text(encoding="utf-8")
+        self.assertIn('version: "0.12.20"', text)
+        ci.write_text(text.replace('version: "0.12.20"', f'version: "{version}"'), encoding="utf-8")
+
+    def test_matching_pin_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Uv pin OK", result.stdout)
+
+    def test_drifted_uv_pin_fails(self) -> None:
+        """A job bumping only its own setup-uv would freshness-check the
+        locks with a different uv than the pin names, silently."""
+        self._set_ci_uv_version("0.12.19")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("setup-uv version", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
