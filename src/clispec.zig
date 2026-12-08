@@ -1,4 +1,4 @@
-//! CLI Spec 0.3 document for the agave binary.
+//! CLI Spec 0.4 document for the agave binary.
 //! `schema` and `version` run before a model is loaded.
 
 const std = @import("std");
@@ -30,7 +30,7 @@ const commands = [_]Command{
         .name = "version",
         .description = "Print the product version.",
         .effects = "read_only",
-        .tail = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}]",
+        .tail = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"},{\"name\":\"build_mode\",\"type\":\"string\"}]",
     },
     .{
         .name = "pull",
@@ -193,7 +193,7 @@ fn append(buf: []u8, used: *usize, text: []const u8) !void {
     used.* += text.len;
 }
 
-/// Writes the CLI Spec 0.3 document into `buf`, limited to commands under `path` (all when empty). Errors with Unknown when no command matches and NoSpace when `buf` is too small.
+/// Writes the CLI Spec 0.4 document into `buf`, limited to commands under `path` (all when empty). Errors with Unknown when no command matches and NoSpace when `buf` is too small.
 pub fn renderSchema(buf: []u8, version: []const u8, path: []const []const u8) ![]const u8 {
     var matched: usize = 0;
     for (commands) |cmd| {
@@ -202,7 +202,7 @@ pub fn renderSchema(buf: []u8, version: []const u8, path: []const []const u8) ![
     if (matched == 0) return error.Unknown;
 
     var used: usize = 0;
-    try append(buf, &used, "{\"clispec\":\"0.3\",\"name\":\"agave\",\"version\":\"");
+    try append(buf, &used, "{\"clispec\":\"0.4\",\"name\":\"agave\",\"version\":\"");
     try append(buf, &used, version);
     try append(buf, &used, "\",\"description\":\"Zig LLM inference engine.\",\"output\":{\"tty\":\"text\",\"piped\":\"text\"},\"global_args\":[{\"name\":\"--output\",\"short\":\"-o\",\"type\":\"string\",\"enum\":[\"auto\",\"text\",\"json\"],\"default\":\"auto\",\"description\":\"Before the command. auto stays text when piped.\"},{\"name\":\"--json\",\"type\":\"boolean\",\"description\":\"Same as --output json.\"}],\"commands\":[");
     var wrote: usize = 0;
@@ -282,10 +282,10 @@ pub fn skipThrough(iter: *std.process.Args.Iterator, word: []const u8) void {
     }
 }
 
-test "schema document is clispec 0.3" {
+test "schema document is clispec 0.4" {
     var buf: [8192]u8 = undefined;
     const doc = try renderSchema(&buf, "0.13.0", &.{});
-    try std.testing.expect(std.mem.startsWith(u8, doc, "{\"clispec\":\"0.3\""));
+    try std.testing.expect(std.mem.startsWith(u8, doc, "{\"clispec\":\"0.4\""));
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"agave\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"version\":\"0.13.0\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"piped\":\"text\"") != null);
@@ -378,7 +378,7 @@ test "fuzz: clispec output scan and schema path" {
                 // path matched a real command, so the doc must carry it.
                 var buf: [8192]u8 = undefined;
                 if (renderSchema(&buf, "0.0.0", path)) |doc| {
-                    try std.testing.expect(std.mem.startsWith(u8, doc, "{\"clispec\":\"0.3\""));
+                    try std.testing.expect(std.mem.startsWith(u8, doc, "{\"clispec\":\"0.4\""));
                     try std.testing.expect(std.mem.endsWith(u8, doc, "\n"));
                 } else |_| {}
             } else |_| {}

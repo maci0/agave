@@ -11,8 +11,21 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Breaking
+- `agave --version` text now ends with the build mode, for example `agave 0.16.1 (ReleaseFast)`, and `--json` / `-o json` mode adds a `build_mode` field beside `version`. Before: text was `agave 0.16.1` and JSON was `{"version":"0.16.1"}` alone. A parser matching the whole line or the exact JSON object must accept the suffix / new field. The `version` command is now declared as CLI Spec 0.4 (`agave schema`); benchmark JSON (`--benchmark`, `--frontier-bench`, `agave-bench`) likewise gains `build_mode`, and those commands warn on stderr outside ReleaseFast.
+- Plain `zig build` no longer installs `agave-debug` or `agave-bench`. Before: `-Denable-debug` and `-Denable-bench` defaulted to true, so both landed in `zig-out/bin/` on every build. After: both default to false; use `zig build debug` / `zig build bench` (which always install their binary) or pass `-Denable-debug=true` / `-Denable-bench=true`. Release distillation: cut this as a minor release, not a patch.
+- GPU launch, submit, sync and device-to-host copy failures now stop the run with a named panic instead of logging and continuing on stale host buffers (CUDA, ROCm, Vulkan, WebGPU). A run that previously produced wrong output past a device-lost error now exits; there is no CPU fallback for a dead GPU context.
+- A request bucket emptied by failed API keys now answers `429` with `Retry-After` even for a correct key, where before the same window returned `401` for bad keys and `200` for a good one. Rate limiting itself is unchanged and still off unless `--rate-limit-rpm` / `--rate-limit-tpm` is set; clients that guess keys and then retry must honor the delay. The TPM charge now includes the clamped `max_tokens` reservation on top of prompt tokens, so a near-empty prompt at the 4096 cap charges the full reservation instead of the prompt estimate alone.
+- Chat-template formatting failures now return `500` instead of generating from the raw last message without role framing or control-token stripping. User content can no longer forge reasoning blocks: the template's reasoning open/close delimiters are stripped from untrusted content like the other control tokens. Unauthenticated `OPTIONS` now returns the generic allow list on every path instead of a path-specific list that enumerated routes behind the `401` check.
+- Building with every `-Denable-<model>` false now fails at configure time instead of shipping a binary that loads no model; the minimal Docker image keeps Gemma4 on (`ENABLE_GEMMA4=true`) instead of shipping no model.
+
+### Added
+- `zig build test-fast` runs the main `src/` suite at ReleaseFast (shipped mode, asserts are no-ops there) and `zig build debug` builds `agave-debug` on demand. Neither rides the default install; `test-fast` is not part of `zig build check`, run it before a release. Safetensors `F8_E5M2` dtype and the `nvfp4-mla` `--kv-type` alias are now accepted.
+
 ### Fixed
 - A prefix install (`zig build --prefix <dir>`) now ships the GPL text and third-party notices under `share/doc/agave/`, as the man page and the Docker image already promised. The binary and man page alone shipped before.
+- Security hardening with no consumer action beyond honoring the Breaking notes above: stalled peer and HTTP writes are bounded by socket timeouts; the `--video` frame directory is unique per process and refuses a pre-planted symlink instead of writing through it; durable-file temp writes refuse a pre-planted symlink; `--video` path overflow fails closed instead of falling back to a shared `/tmp` directory; safetensors shard name `.` is rejected alongside `..`; `agave update` rejects release tags carrying control bytes instead of printing them to the terminal; truncated JSON numbers past the scan cap are refused instead of parsed from a capped prefix, so `{"n": 1e00...01}` no longer reads as a different value.
+- Chat drafts, file drops, conversation clears, idempotency-key reuse on retries, and conversation-save serialization no longer lose work or replay a failed action as a success. GPU backend discovery now reports CPU memory, and progress percentages and megabyte units are corrected.
 
 ## [0.16.1] - 2026-12-04
 
