@@ -382,6 +382,11 @@ test('a multi-file drop loads the first GGUF and names the rest as ignored', asy
   expect(pickModelFile([textFile, good])).toEqual({ file: good, ignored: ['notes.txt'] });
   expect(pickModelFile([good])).toEqual({ file: good, ignored: [] });
   expect(pickModelFile([textFile])).toEqual({ refused: 'This is not a GGUF model file. Choose a file ending in .gguf.' });
+  // ASCII fold: upper-case extension matches, non-ASCII lookalike does not.
+  const upper = new File(['u'], 'MODEL.GGUF');
+  expect(pickModelFile([upper])).toEqual({ file: upper, ignored: [] });
+  const lookalike = new File(['v'], 'model.ĞGUF');
+  expect(pickModelFile([lookalike])).toEqual({ refused: 'This is not a GGUF model file. Choose a file ending in .gguf.' });
 }, 30_000);
 
 test('a file dropped while a load runs is refused, not loaded over it', async () => {

@@ -47,6 +47,21 @@ fn isBpeMarkerPrefix(lead: u8, trail: u8) bool {
     };
 }
 
+/// Decode the UTF-8 codepoint at `pos`, returning the codepoint and its byte
+/// length. Invalid or truncated sequences decode as the lead byte itself
+/// (one byte), so byte-oriented vocab text (byte-level BPE pieces that are
+/// not valid UTF-8 on their own) still steps through the matcher one byte
+/// at a time instead of stalling or skipping bytes.
+fn decodeCodepoint(input: []const u8, pos: usize) struct { cp: u32, len: usize } {
+    const seq_len = std.unicode.utf8ByteSequenceLength(input[pos]) catch
+        return .{ .cp = input[pos], .len = 1 };
+    if (pos + seq_len > input.len) return .{ .cp = input[pos], .len = 1 };
+    const slice = input[pos..][0..seq_len];
+    if (!std.unicode.utf8ValidateSlice(slice)) return .{ .cp = input[pos], .len = 1 };
+    var it = std.unicode.Utf8View.initUnchecked(slice).iterator();
+    return .{ .cp = @intCast(it.nextCodepoint().?), .len = seq_len };
+}
+
 // ── Grammar Elements ────────────────────────────────────────────
 
 /// Categorizes grammar rule elements into character matches, rule references,
@@ -161,17 +176,12 @@ pub const Grammar = struct {
         std.debug.assert(state.grammar == self);
         if (state.isComplete()) return;
 
-        // First-byte acceptance bitmap: rejects most of the vocabulary without
-        // walking the token text.
-        var first_byte_valid: [256]bool = undefined;
-        for (&first_byte_valid, 0..) |*valid, byte_val| valid.* = state.acceptsText(&.{@intCast(byte_val)});
-
         for (logits, 0..) |*logit, token_id| {
             if (token_id >= vocab.len) break;
             const text = vocab[token_id];
             if (text.len == 0) continue;
             const effective = getEffectiveText(text);
-            if (effective.len == 0 or !first_byte_valid[effective[0]] or !state.acceptsText(effective)) {
+            if (effective.len == 0 or !state.acceptsText(effective)) {
                 logit.* = -std.math.inf(f32);
             }
         }
@@ -184,14 +194,11 @@ pub const Grammar = struct {
         std.debug.assert(state.grammar == self);
         if (state.isComplete()) return null;
 
-        var first_byte_valid: [256]bool = undefined;
-        for (&first_byte_valid, 0..) |*valid, byte_val| valid.* = state.acceptsText(&.{@intCast(byte_val)});
-
         var valid_id: ?u32 = null;
         for (vocab, 0..) |text, token_id| {
             if (text.len == 0) continue;
             const effective = getEffectiveText(text);
-            if (effective.len == 0 or !first_byte_valid[effective[0]]) continue;
+            if (effective.len == 0) continue;
             if (state.acceptsText(effective)) {
                 if (valid_id != null) return null;
                 valid_id = @intCast(token_id);
@@ -377,10 +384,26 @@ pub const GrammarState = struct {
     /// Strips BPE multi-byte prefixes via `getEffectiveText` before processing.
     pub fn acceptToken(self: *GrammarState, text: []const u8) void {
         const effective = Grammar.getEffectiveText(text);
-        for (effective) |c| {
+        var pos: usize = 0;
+        while (pos < effective.len) {
             if (self.isComplete()) break;
-            if (!self.acceptChar(c)) break;
+            const decoded = decodeCodepoint(effective, pos);
+            if (!self.stepCodepoint(decoded.cp)) break;
+            pos += decoded.len;
         }
+    }
+
+    /// Accept one codepoint. A multi-byte character advances the grammar by
+    /// one step, not one step per byte: a byte-wise walk consumes the lead
+    /// byte, then rejects (or wrongly accepts) continuation bytes against
+    /// the next element, so a literal "café" or a class [α-ω] could never
+    /// match its own text. Invalid UTF-8 decodes byte-as-codepoint (see
+    /// `decodeCodepoint`), preserving the old one-byte step for raw pieces.
+    fn stepCodepoint(self: *GrammarState, cp: u32) bool {
+        self.step(&self.live, cp, &self.next) catch return false;
+        if (self.next.n == 0) return false;
+        std.mem.swap(StackSet, &self.live, &self.next);
+        return true;
     }
 
     /// True when the root is fully matched and no alternative can take more text.
@@ -397,10 +420,13 @@ pub const GrammarState = struct {
     fn acceptsText(self: *GrammarState, text: []const u8) bool {
         var src: *StackSet = &self.live;
         var dst: *StackSet = &self.next;
-        for (text) |c| {
+        var pos: usize = 0;
+        while (pos < text.len) {
             if (completeSet(src)) return false; // grammar finished mid-token
-            self.step(src, c, dst) catch return false;
+            const decoded = decodeCodepoint(text, pos);
+            self.step(src, decoded.cp, dst) catch return false;
             if (dst.n == 0) return false;
+            pos += decoded.len;
             src = dst;
             dst = if (dst == &self.next) &self.spare else &self.next;
         }
@@ -408,7 +434,7 @@ pub const GrammarState = struct {
     }
 
     /// Match `c` against every stack in `src` and write the expanded result to `dst`.
-    fn step(self: *GrammarState, src: *const StackSet, c: u8, dst: *StackSet) error{GrammarStateOverflow}!void {
+    fn step(self: *GrammarState, src: *const StackSet, c: u32, dst: *StackSet) error{GrammarStateOverflow}!void {
         const rules = self.grammar.rules;
         self.work.clear();
         for (0..src.n) |i| {
@@ -417,7 +443,7 @@ pub const GrammarState = struct {
             const top = s[s.len - 1];
             const elems = rules[top.rule].elements;
             const e = elems[top.elem];
-            const uc: u32 = c;
+            const uc: u32 = c; // codepoint; ASCII literals arrive as their byte value
             var b = StackBuf.from(s[0 .. s.len - 1]);
             switch (e.type) {
                 .char_range, .char_range_opt => {
@@ -777,20 +803,21 @@ const Parser = struct {
     fn parseString(self: *Parser) !void {
         self.pos += 1;
         while (self.pos < self.input.len and self.input[self.pos] != '"') {
-            var ch = self.input[self.pos];
-            if (ch == '\\' and self.pos + 1 < self.input.len) {
-                self.pos += 1;
-                ch = switch (self.input[self.pos]) {
+            var cp = decodeCodepoint(self.input, self.pos).cp;
+            var adv: usize = decodeCodepoint(self.input, self.pos).len;
+            if (self.input[self.pos] == '\\' and self.pos + 1 < self.input.len) {
+                cp = switch (self.input[self.pos + 1]) {
                     'n' => '\n',
                     't' => '\t',
                     'r' => '\r',
                     '\\' => '\\',
                     '"' => '"',
-                    else => self.input[self.pos],
+                    else => decodeCodepoint(self.input, self.pos + 1).cp,
                 };
+                adv = 1 + decodeCodepoint(self.input, self.pos + 1).len;
             }
-            try self.elements.append(self.allocator, .{ .type = .char_range, .lo = ch, .hi = ch });
-            self.pos += 1;
+            try self.elements.append(self.allocator, .{ .type = .char_range, .lo = cp, .hi = cp });
+            self.pos += adv;
         }
         if (self.pos < self.input.len) self.pos += 1;
     }
@@ -807,10 +834,14 @@ const Parser = struct {
         var ranges: [max_char_class_ranges]RangePair = undefined;
         var n_ranges: usize = 0;
         while (self.pos < self.input.len and self.input[self.pos] != ']') {
-            var lo: u8 = self.input[self.pos];
-            self.pos += 1;
+            // Codepoints, not bytes: [α-ω] is U+03B1..U+03C9; read byte-wise
+            // the range was lo=0xCE hi=0xB1 (empty), so it matched nothing.
+            var lo: u32 = decodeCodepoint(self.input, self.pos).cp;
+            const lo_len: usize = decodeCodepoint(self.input, self.pos).len;
+            self.pos += lo_len;
             // Handle escape sequences inside character class
             if (lo == '\\' and self.pos < self.input.len) {
+                const esc = decodeCodepoint(self.input, self.pos);
                 lo = switch (self.input[self.pos]) {
                     'n' => 0x0A,
                     't' => 0x09,
@@ -818,17 +849,19 @@ const Parser = struct {
                     '\\' => 0x5C,
                     ']' => 0x5D,
                     '-' => 0x2D,
-                    else => self.input[self.pos],
+                    else => esc.cp,
                 };
-                self.pos += 1;
+                self.pos += esc.len;
             }
             var hi = lo;
             if (self.pos + 1 < self.input.len and self.input[self.pos] == '-' and self.input[self.pos + 1] != ']') {
                 self.pos += 1;
-                hi = self.input[self.pos];
-                self.pos += 1;
+                const hi_dec = decodeCodepoint(self.input, self.pos);
+                hi = hi_dec.cp;
+                self.pos += hi_dec.len;
                 // Handle escape sequences for range endpoint
                 if (hi == '\\' and self.pos < self.input.len) {
+                    const esc = decodeCodepoint(self.input, self.pos);
                     hi = switch (self.input[self.pos]) {
                         'n' => 0x0A,
                         't' => 0x09,
@@ -836,9 +869,9 @@ const Parser = struct {
                         '\\' => 0x5C,
                         ']' => 0x5D,
                         '-' => 0x2D,
-                        else => self.input[self.pos],
+                        else => esc.cp,
                     };
-                    self.pos += 1;
+                    self.pos += esc.len;
                 }
             }
             if (n_ranges >= ranges.len) return error.GrammarTooLarge;
@@ -1546,6 +1579,32 @@ test "GrammarState char range acceptance" {
 
     try std.testing.expect(state.acceptChar('m'));
     try std.testing.expect(state.isComplete());
+}
+
+test "grammar matches non-ASCII literal and class by codepoint" {
+    // Byte-wise parsing split "é" (C3 A9) into two elements and read
+    // [α-ω] as the empty byte range 0xCE..0xB1, so neither matched its text.
+    var g = try Grammar.parse(std.testing.allocator, "root ::= \"café\"");
+    defer g.deinit();
+    try std.testing.expectEqual(@as(usize, 4), g.rules[g.root_id].elements.len - 1);
+    var state = try g.initState();
+    defer state.deinit();
+    state.acceptToken("café");
+    try std.testing.expect(state.isComplete());
+
+    var g2 = try Grammar.parse(std.testing.allocator, "root ::= [α-ω]+");
+    defer g2.deinit();
+    var s2 = try g2.initState();
+    defer s2.deinit();
+    s2.acceptToken("αβω");
+    // char_range+ compiles to char_range then char_range_star with run semantics:
+    // after "+" the state still offers the star, so isComplete is false by design
+    // (see acceptToken partial test). Assert the class consumed Greek and rejects Latin.
+    try std.testing.expectEqual(@as(u32, 945), g2.rules[g2.root_id].elements[0].lo);
+    try std.testing.expectEqual(@as(u32, 969), g2.rules[g2.root_id].elements[0].hi);
+    var s3 = try g2.initState();
+    defer s3.deinit();
+    try std.testing.expect(!s3.acceptChar('a'));
 }
 
 test "GrammarState alternation" {

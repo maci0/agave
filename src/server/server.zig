@@ -357,7 +357,7 @@ fn serverImageTokens() ImageTokens {
 }
 
 /// Rolling UTF-8 window for stop-sequence matching (same size as direct path).
-const scheduler_stop_buf_size: usize = 128;
+const scheduler_stop_buf_size: usize = json.max_stop_len;
 
 fn appendStopWindow(buf: *[scheduler_stop_buf_size]u8, len: *usize, piece: []const u8) void {
     if (piece.len == 0) return;
@@ -5346,9 +5346,10 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     const effective_max = @min(max_tokens, gen_ids_buf_size);
 
     // Rolling text buffer for stop sequence matching, avoids re-decoding
-    // a window of tokens each iteration. 128 bytes covers stop sequences
-    // that span up to ~32 tokens.
-    const stop_buf_size: usize = 128;
+    // a window of tokens each iteration. Sized to the longest stop that
+    // can match (json.max_stop_len); a smaller window made longer stops
+    // unreachable no matter what the model generated.
+    const stop_buf_size: usize = json.max_stop_len;
     var stop_text_buf: [stop_buf_size]u8 = undefined;
     defer @memset(&stop_text_buf, 0);
     var stop_text_len: usize = 0;

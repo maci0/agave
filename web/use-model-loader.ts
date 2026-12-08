@@ -43,7 +43,21 @@ export type ModelLoader = {
   focusPrompt: () => void;
 };
 
-const isGgufName = (name: string): boolean => name.toLowerCase().endsWith('.gguf');
+/* ASCII-only fold for the extension: `toLowerCase()` is locale-sensitive
+ * and length-changing (U+0130 lowercases to two code points), so a name
+ * like `model.ĞGUF` or a Turkish-locale `I` could fold into or out of
+ * `.gguf` unpredictably. Extensions are protocol tokens: fold A-Z only. */
+const foldAsciiLower = (s: string): string => {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.codePointAt(i) ?? 0;
+    out += String.fromCodePoint(code >= 65 && code <= 90 ? code + 32 : code);
+  }
+  return out;
+};
+
+const isGgufName = (name: string): boolean =>
+  name.length >= 5 && foldAsciiLower(name.slice(-5)) === '.gguf';
 
 /** The file a drop or pick loads, and what was turned away.
  *

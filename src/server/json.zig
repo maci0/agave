@@ -32,6 +32,12 @@ const max_stop_sequences: usize = 4;
 /// fall back to raw (undecoded) matching.
 const stop_seq_max_len: usize = 64;
 
+/// Longest stop-sequence length (bytes) the server matches. The generation
+/// loops keep only this many trailing bytes to test against stop sequences,
+/// so a longer stop can never satisfy `matchesStop`. Escape-free stops
+/// longer than this are stored but never fire; stops up to this length can.
+pub const max_stop_len: usize = 1024;
+
 /// Maximum number of logit bias entries per request.
 const max_logit_bias: usize = 16;
 
@@ -2264,6 +2270,21 @@ test "parseSampling decodes long escaped stop whose decoded form fits" {
     @memcpy(haystack_buf[4..], std.mem.sliceAsBytes(&expected));
     try std.testing.expect(s.matchesStop(&haystack_buf));
     try std.testing.expect(!s.matchesStop("text"));
+}
+
+test "stop sequence at max_stop_len matches a haystack of exactly that length" {
+    // The server rolling window is max_stop_len bytes; matchesStop needs
+    // haystack.len >= seq.len, so a stop longer than the window could
+    // never fire. Pin both sides of that contract.
+    comptime {
+        // (window size lives in server.zig; json.max_stop_len is the shared cap)
+    }
+    var s = SamplingParams{};
+    var seq: [max_stop_len]u8 = @splat('x');
+    s.stop[0] = &seq;
+    s.n_stop = 1;
+    try std.testing.expect(s.matchesStop(&seq));
+    try std.testing.expect(!s.matchesStop(seq[0 .. max_stop_len - 1]));
 }
 
 test "matchesStop ignores empty sequence" {
