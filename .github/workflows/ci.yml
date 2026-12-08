@@ -57,7 +57,7 @@ jobs:
       # and fails closed without uv. The runner image ships neither ruff nor
       # uv, so install the one pinned uv here; scripts/check-pins.sh fails on
       # any setup-uv version drift across jobs.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.20"
 
@@ -561,7 +561,7 @@ jobs:
       # scripts/lint-python.sh resolves the ruff.toml pin and runs it through
       # uvx. The runner image ships neither ruff nor uv, so install uv here; the
       # ruff version stays pinned in ruff.toml alone.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.20"
 
@@ -609,7 +609,7 @@ jobs:
       # test-python.sh keeps its .python-version floor guard for local runs.
       # The fmt-check job installs the same release for its python3 steps.
       # Bump this pin and python_ci_pin in check-pins.sh together.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.20"
 
