@@ -86,29 +86,29 @@ const ShellMessage = ({ message }: { message: Message }) => (
   </div>
 );
 
-/** The file drop zone. A label wraps the file input, so the same control takes a
- *  click and a drop, and the highlight follows the drag.
+/** The file drop zone. The label wraps the file input, so the same control
+ *  takes a click and a drop, and the highlight follows the drag.
  *
- *  The input is the label's target and carries its text as its name, and it is
- *  moved off the visual layout with a clip rather than `display: none`: a
- *  display-hidden input is not focusable, so the one keyboard route to the
- *  drop zone (tab to it, press Enter) disappeared, and a clipped one still
- *  takes focus and opens the picker. The label draws the focus ring from
- *  `:focus-within`, which the clip preserves. */
+ *  The input sits inside the label and carries its text as its name, clipped
+ *  off the visual layout rather than `display: none`: a display-hidden input
+ *  is not focusable, so the one keyboard route to the drop zone (tab to it,
+ *  press Enter) disappeared, and a clipped one still takes focus and opens
+ *  the picker. Nesting is what makes the label's `:focus-within` ring true:
+ *  a sibling input never matched it, so focus landed on an invisible 1px box
+ *  with no visible indicator (WCAG 2.4.7), and a wrapping click forwards to
+ *  the input once instead of twice. */
 const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
-  <>
-    <label
-      htmlFor="file-input"
-      onDragOver={loader.onDragOver}
-      onDragLeave={loader.onDragLeave}
-      onDrop={loader.onDrop}
-      className={cn(
-        'inline-flex min-h-11 cursor-pointer items-center rounded-lg border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-50',
-        loader.dragOver ? 'border-primary text-primary' : 'border-border text-faint',
-      )}
-    >
-      Choose or drop a GGUF file
-    </label>
+  <label
+    htmlFor="file-input"
+    onDragOver={loader.onDragOver}
+    onDragLeave={loader.onDragLeave}
+    onDrop={loader.onDrop}
+    className={cn(
+      'relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-50',
+      loader.dragOver ? 'border-primary text-primary' : 'border-border text-faint',
+    )}
+  >
+    Choose or drop a GGUF file
     <input
       id="file-input"
       type="file"
@@ -126,7 +126,7 @@ const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
         if (file !== undefined) { loader.loadFromBuffer(file); }
       }}
     />
-  </>
+  </label>
 );
 
 /** A failed model load, announced where it lands rather than only where the
@@ -294,6 +294,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
       ref={logRef}
       role="log"
       aria-label="Chat messages"
+      aria-live="off"
       aria-busy={sending}
       tabIndex={0}
       onScroll={function (event) {

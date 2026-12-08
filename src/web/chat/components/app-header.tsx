@@ -102,7 +102,7 @@ export const AppHeader = (props: AppHeaderProps) => {
           title="Menu"
           aria-label={props.sidebarOpen ? 'Close conversations' : 'Open conversations'}
           aria-expanded={props.sidebarOpen}
-          aria-controls="sidebar-heading"
+          aria-controls="sidebar"
         >
           <MenuIcon className="size-5" aria-hidden="true" />
         </Button>
@@ -119,8 +119,14 @@ export const AppHeader = (props: AppHeaderProps) => {
           under it in the drawer layout so the actions keep the first row. */}
       <div className="flex min-w-0 flex-1 items-center gap-2 max-drawer:order-last max-drawer:basis-full">
         {modelResolved ? (
-          <Badge id="model-badge" className="max-w-72 min-w-0" title={model?.id} aria-label={model?.id === undefined || model.id === '' ? 'Model: unknown' : `Model: ${model.id}`}>
-            {model?.id ?? 'unknown'}
+          <Badge id="model-badge" className="max-w-72 min-w-0" title={model?.id}>
+            {/* A span has the generic role, which takes no accessible name, so
+                an `aria-label` here was dropped and the badge reached a screen
+                reader as a bare model id with nothing saying it was the model.
+                The sentence is real text instead (WCAG 4.1.2); the visible id
+                stays for sighted readers and is hidden so it is not read twice. */}
+            <span aria-hidden="true">{model?.id ?? 'unknown'}</span>
+            <span className="sr-only">{model?.id === undefined || model.id === '' ? 'Model: unknown' : `Model: ${model.id}`}</span>
           </Badge>
         ) : (
           // Prefer a native button over role="button" on a live region (4.1.2).

@@ -459,6 +459,38 @@ test('Enter in the system prompt starts a new line instead of leaving the field'
   host.remove();
 });
 
+test('the model badge names the model in text a reader can hear', async () => {
+  /* The badge is a span, whose generic role takes no accessible name, so the
+     aria-label it carried was dropped and the badge reached a screen reader
+     as a bare model id with nothing saying it was the model (WCAG 4.1.2). The
+     name is now real text, and the visible id is hidden so it is not read twice. */
+  const { createRoot } = await import('react-dom/client');
+  const { AppHeader } = await import('./chat/components/app-header');
+  const host = mountHost();
+  const root = createRoot(host);
+  const base = {
+    modelResolved: true,
+    ctx: null,
+    sidebarOpen: false,
+    streaming: false,
+    exportEmpty: false,
+    clearEmpty: false,
+    onOpenSidebar: VOID,
+    onRetryModel: VOID,
+    onNew: VOID,
+    onExport: VOID,
+    onClear: VOID,
+    onAbout: VOID,
+  };
+  root.render(<AppHeader {...base} model={{ id: 'test-model.gguf' }} />);
+  await tick(2);
+  const badge = present(host.querySelector('#model-badge'), 'model badge');
+  expect(badge.getAttribute('aria-label')).toBeNull();
+  expect([...badge.querySelectorAll('.sr-only')].map((node) => node.textContent)).toContain('Model: test-model.gguf');
+  root.unmount();
+  host.remove();
+});
+
 test('the served stylesheet gives a think block label a fill token, not an edge token', () => {
   /* The summary row painted its hover background with --color-border, which the
      brand guide reserves for control edges. As a fill it put --color-faint text

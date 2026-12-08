@@ -193,7 +193,7 @@ const InputRow = (props: ComposerProps & {
       title="Sampling settings"
       aria-label={props.settingsOpen ? 'Close sampling settings' : 'Open sampling settings'}
       aria-expanded={props.settingsOpen}
-      aria-controls="settings-panel"
+      aria-controls={props.settingsOpen ? 'settings-panel' : undefined}
     >
       <SettingsIcon className="size-5" aria-hidden="true" />
     </Button>

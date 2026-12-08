@@ -279,6 +279,17 @@ test('the file picker is reachable by keyboard and carries a name', async () => 
      announced as an unlabelled file input. */
   const label = present(document.querySelector<HTMLLabelElement>('label[for="file-input"]'), 'file label');
   expect(label.textContent).toContain('GGUF');
+  /* The label draws its focus ring from :focus-within, which only matches a
+     descendant: with the input as a sibling the ring never fired and focus
+     sat on an invisible 1px box (WCAG 2.4.7). The input is inside the label. */
+  expect(label.contains(file)).toBe(true);
+  expect(label.className).toContain('focus-within:');
+  /* The log stays silent (aria-live off): a role="log" element is polite by
+     default, so without it every bubble announced itself and then again
+     through the announcer (WCAG 4.1.3). */
+  const log = present(document.querySelector('#chat'), 'chat log');
+  expect(log.getAttribute('role')).toBe('log');
+  expect(log.getAttribute('aria-live')).toBe('off');
 });
 
 test('the model bar is quiet until a load fails, and a failure is announced once', async () => {
