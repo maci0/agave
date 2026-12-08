@@ -756,6 +756,24 @@ pub fn build(b: *std.Build) void {
         third_party_cmd.has_side_effects = true;
         third_party_step.dependOn(&third_party_cmd.step);
 
+        // The SBOM is the machine-readable form of the same inventory:
+        // CycloneDX from bun.lock, the uv.lock trees, and the SHA-pinned
+        // Actions, regenerated offline by scripts/generate-sbom.py. A bump
+        // that changes a lockfile without regenerating it fails here.
+        const sbom_check_cmd = pythonCmd(b, python3, "generate-sbom");
+        sbom_check_cmd.addArg("scripts/generate-sbom.py");
+        sbom_check_cmd.addArg("--check");
+        sbom_check_cmd.setCwd(repo_cwd);
+        sbom_check_cmd.has_side_effects = true;
+        const sbom_check_step = b.step("check-sbom", "sbom.cdx.json matches bun.lock, uv.lock trees and pinned Actions (CI fmt-check job)");
+        sbom_check_step.dependOn(&sbom_check_cmd.step);
+        const sbom_build_cmd = pythonCmd(b, python3, "generate-sbom");
+        sbom_build_cmd.addArg("scripts/generate-sbom.py");
+        sbom_build_cmd.addArg("sbom.cdx.json");
+        sbom_build_cmd.setCwd(repo_cwd);
+        sbom_build_cmd.has_side_effects = true;
+        b.step("build-sbom", "Regenerate committed sbom.cdx.json from lockfiles").dependOn(&sbom_build_cmd.step);
+
         // Zig collects tests by import, so a test-bearing file nobody
         // imports runs nowhere and passes silently. This walks the import
         // graph from every test root build.zig declares and fails on any
@@ -874,6 +892,7 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(docs_check_step);
         check_step.dependOn(check_pins_step);
         check_step.dependOn(third_party_step);
+        check_step.dependOn(sbom_check_step);
         check_step.dependOn(test_collection_step);
         check_step.dependOn(test_step);
         check_step.dependOn(test_python_step);

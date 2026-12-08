@@ -654,6 +654,19 @@ if ((uv_pins_found == 0)); then
 fi
 echo "Uv pin OK: $uv_pin (setup-uv in every workflow job)"
 
+# The CI Python interpreter is an exact patch pin, not the runner image's
+# floating python3: the python-tests job installs this release with
+# `uv python install`, and this check keeps the workflow spelling and the
+# pin from drifting. (.python-version itself stays the local floor that
+# doctor.sh and test-python.sh enforce; CI installs the exact patch above
+# the floor so a runner image bump cannot move the suites silently.)
+python_ci_pin="3.12.16"
+if ! grep -q "uv python install ${python_ci_pin}" .github/workflows/ci.yml; then
+    echo "check-pins: ci.yml python-tests job must run 'uv python install ${python_ci_pin}'; bump the pin in both files together" >&2
+    exit 1
+fi
+echo "Python pin OK: $python_ci_pin (ci.yml python-tests job via uv python install; .python-version remains the local floor)"
+
 # glslangValidator pin for the committed SPIR-V set. SPIR-V word 2 embeds
 # the generator, so the byte-compare in check-shader-artifacts.sh is only
 # exact for the release that produced the committed .spv files (generator

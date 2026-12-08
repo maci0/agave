@@ -88,6 +88,12 @@ jobs:
       - name: Third-party notices cover the shipped bundles
         run: python3 scripts/check-third-party-notices.py
 
+      # Same step `zig build check` runs: sbom.cdx.json must match the
+      # lockfiles (bun.lock, uv.lock trees, SHA-pinned Actions). A bump
+      # that changes a lockfile without `zig build build-sbom` fails here.
+      - name: SBOM matches lockfiles
+        run: python3 scripts/generate-sbom.py --check
+
       - name: Check formatting
         run: zig fmt --check src/ tests/ build.zig build.zig.zon
 
@@ -588,14 +594,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # No setup-python here: its action SHA is not pinned in this tree's
-      # allowlist, and adding one unverified would break check-pins' every-
-      # action-SHA rule. The runner's floating python3 (3.12 today) is instead
-      # bounded by test-python.sh itself, which fails closed unless it meets
-      # the .python-version floor, so runner drift below the floor goes red
-      # here rather than passing on a stale interpreter. Pinning the runner
-      # interpreter exactly needs a reviewed setup-python SHA; until then the
-      # floor guard is the hermeticity bound this job can enforce.
+      # The interpreter is pinned exactly, not floated on the runner image:
+      # setup-uv (already SHA-pinned and version-pinned tree-wide) installs
+      # the exact release below with `uv python install`, so a runner image
+      # bump cannot silently move the suites to a new interpreter.
+      # test-python.sh keeps its .python-version floor guard for local runs.
+      # Bump this pin and python_ci_pin in check-pins.sh together.
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.12.20"
+
+      - name: Install pinned Python
+        run: uv python install 3.12.16
+
       - name: unittest
         run: bash scripts/test-python.sh
 
