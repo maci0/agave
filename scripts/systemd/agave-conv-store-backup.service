@@ -41,14 +41,18 @@ Description=Back up the Agave conversation store
 After=local-fs.target
 # A run that keeps failing is stopped rather than retried for an hour: the
 # alert belongs to the operator, and a destination that stays unwritable is
-# not fixed by a retry.
+# not fixed by a retry. The timer still fires hourly, so a burst limit here
+# only suppresses the in-unit retries, never the next scheduled run.
 StartLimitIntervalSec=1h
 StartLimitBurst=3
 
 [Service]
 Type=oneshot
 # The account the server runs as: it has to read the store, and the backup
-# directory has to be writable by it.
+# directory has to be writable by it. Keep this unit on a credential that
+# cannot delete the live store: the script refuses a same-filesystem tier,
+# but nothing here stops this user from removing the tier itself. The
+# off-host copy in docs/DURABILITY.md is the copy ransomware cannot reach.
 User=agave
 # Must be a different filesystem than the conversation store's directory, or
 # `backup` refuses to run. `df -P` decides.
@@ -64,6 +68,11 @@ ExecStart=/usr/local/bin/conv-store-backup.sh backup
 # that has just succeeded, and against a fresh one it checks the previous
 # copy. A nonzero exit from either half is the alert.
 ExecStart=/usr/local/bin/conv-store-backup.sh check
+# A nonzero exit from either ExecStart is the alert (journal: this unit's
+# failure). OnFailure= is left unset deliberately: no mail/pager target is
+# named in this repo, and inventing one would be a guess. Wire it to the
+# host's alert unit (for example OnFailure=agave-backup-alert@%n.service)
+# at install time so a stopped backup pages instead of only journaling.
 Restart=on-failure
 RestartSec=5min
 

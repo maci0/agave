@@ -254,6 +254,7 @@ fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8)
 /// place (error.QuarantineFailed if a corrupt file could not be preserved).
 pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
     purgeExpiredDeletedSnapshots(path);
+    purgeOrphanedTmps(path);
     restrictToOwner(path);
     const data = readFile(allocator, path) catch |err| {
         if (err == error.FileNotFound) return error.FileNotFound;
@@ -681,6 +682,53 @@ fn purgeExpiredDeletedSnapshots(path: []const u8) void {
     }
 }
 
+/// Remove `durable_file` tmps a killed write left beside the live store
+/// (`{path}.tmp.<pid>` and the counter form under a clock override). A tmp
+/// was never renamed over the live path, so it is not a recovery copy: it
+/// holds a torn snapshot of history at whatever mode the crash left, and
+/// nothing else ever removes it (the write that would have cleaned its own
+/// tmp died with it). Best-effort like the other purges: an unreadable
+/// directory or a failed unlink is retried on the next load. A symlink is
+/// never followed or unlinked here, matching `replaceWithMode`: unlinking
+/// a name another local user planted in a shared cache dir would delete
+/// their entry to serve our cleanup.
+fn purgeOrphanedTmps(path: []const u8) void {
+    const parent = std.Io.Dir.path.dirname(path) orelse ".";
+    var parent_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (parent.len >= parent_buf.len) return;
+    @memcpy(parent_buf[0..parent.len], parent);
+    parent_buf[parent.len] = 0;
+    const dirp = std.c.opendir(@ptrCast(parent_buf[0..parent.len :0])) orelse return;
+    defer _ = std.c.closedir(dirp);
+    const base = std.Io.Dir.path.basename(path);
+    var prefix_buf: [128]u8 = undefined;
+    const prefix = std.mem.print(&prefix_buf, "{s}.tmp.", .{base}) catch return;
+    while (std.c.readdir(dirp)) |entry| {
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const full = std.mem.print(&full_buf, "{s}/{s}", .{ parent, name }) catch continue;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (full.len >= path_buf.len) continue;
+        @memcpy(path_buf[0..full.len], full);
+        path_buf[full.len] = 0;
+        const c_path = path_buf[0..full.len :0];
+        // Regular files only, by the same lstat discipline as the write
+        // path: a symlink or directory at a tmp name is not ours to remove.
+        const is_reg: bool = if (comptime @import("builtin").os.tag == .linux) blk: {
+            var sx: std.os.linux.Statx = undefined;
+            const rc = std.os.linux.statx(std.posix.AT.FDCWD, @ptrCast(c_path), std.os.linux.AT.SYMLINK_NOFOLLOW, std.os.linux.STATX{ .MODE = true }, &sx);
+            break :blk rc == 0 and (sx.mode & 0o170000) == 0o100000;
+        } else blk: {
+            var st: std.posix.Stat = undefined;
+            break :blk std.c.lstat(c_path, &st) == 0 and (st.mode & 0o170000) == 0o100000;
+        };
+        if (!is_reg) continue;
+        _ = std.c.unlink(@ptrCast(c_path));
+        std.log.warn("conversation store: removed orphaned tmp {s} left by a killed write; it was never published over the live store", .{full});
+    }
+}
+
 /// Unlink `path`. Best-effort: the caller owns any retry.
 fn deleteSidecarFile(path: []const u8) void {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -917,6 +965,29 @@ test "a saved store is owner-only, and a store an older agave left wide is tight
     var snap = try load(allocator, path);
     snap.deinit();
     try std.testing.expectEqual(@as(u32, 0), testPathMode(path).? & 0o077);
+}
+
+test "load removes orphaned tmps from killed writes and keeps other files" {
+    const allocator = std.testing.allocator;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "orphan.json");
+    defer deleteTestPath(path);
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = testPathSuffix(&tmp_buf, path, ".tmp.424242");
+    defer deleteTestPath(tmp_path);
+
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    const convs = [_]ConvView{.{ .id = 1, .title = "t", .messages = &msgs }};
+    try save(allocator, path, 1, 2, &convs);
+    // A killed write's tmp: torn history, never published, never cleaned by
+    // the write that died. Load is the next thing that sees the directory.
+    try durable.replace(tmp_path, "partial");
+    try std.testing.expect(sidecarExists(tmp_path));
+
+    var snap = try load(allocator, path);
+    snap.deinit();
+    try std.testing.expect(!sidecarExists(tmp_path));
+    try std.testing.expect(sidecarExists(path));
 }
 
 test "defaultPath follows config.cacheDir" {

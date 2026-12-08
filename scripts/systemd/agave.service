@@ -60,6 +60,12 @@ ExecStart=/usr/local/bin/agave /srv/agave/model.gguf --serve
 # every local user can read it.
 #Environment=AGAVE_HOST=0.0.0.0
 #EnvironmentFile=/etc/agave/agave.env
+# HF_HOME, when set in that file, redirects `agave pull` model blobs away
+# from $HOME/.cache (see src/pull.zig hfCacheDir: HF_HOME wins over the
+# cache dir). Models are re-downloadable, so they are not backed up, but a
+# HF_HOME outside CacheDirectory= is unwritable under ProtectSystem=strict
+# below and the pull fails at first use. Keep HF_HOME under /var/cache/agave
+# or add its path to ReadWritePaths=, accepting that cache is lossy.
 WorkingDirectory=/var/lib/agave
 Environment=HOME=/var/lib/agave
 # StateDirectory= and CacheDirectory= create /var/lib/agave and

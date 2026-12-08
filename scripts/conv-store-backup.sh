@@ -520,6 +520,16 @@ do_backup() (
     # `.deleted.1`) instead of overwriting the first, so every slot is copied.
     # The name is stamped once: stamping per use straddles a second boundary
     # and verifies a file that was never written.
+    # Orphaned tmps from killed server writes are removed here as well as at
+    # server load: a host that only ever runs backups would otherwise leave
+    # torn history beside the live store forever. Only regular files the
+    # server tmp naming matches; a symlink at that name is never removed.
+    local live_tmp
+    for live_tmp in "$live".tmp.*; do
+        [[ -f "$live_tmp" && ! -L "$live_tmp" ]] || continue
+        rm -f -- "$live_tmp" || die "cannot remove orphaned tmp $live_tmp beside the live store"
+        note "removed orphaned tmp $live_tmp left by a killed server write"
+    done
     local suffix sidecar sidecar_copy index
     for suffix in corrupt overflow deleted; do
         for sidecar in "$live.$suffix" "$live.$suffix".[0-9]*; do
