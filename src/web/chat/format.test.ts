@@ -1,9 +1,16 @@
 import { expect, test } from 'bun:test';
-import { fmtTokensPerSecond, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
+import { fmtBytes, fmtTokensPerSecond, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
 
 /** One user-perceived character spread over several code points. Truncating
  *  mid-cluster announces a lone ZWJ or half a flag, so each of these must come
  *  back whole or not at all. */
+test('a byte count carries the locale unit, not a pasted bytes suffix', () => {
+  expect(fmtBytes(262_144, 'en-US')).toBe('262,144 bytes');
+  expect(fmtBytes(262_144, 'de-DE')).toBe('262.144 Byte');
+  expect(fmtBytes(1, 'en-US')).toBe('1 byte');
+  expect(fmtBytes(262_144, 'ar-EG')).not.toContain('bytes');
+});
+
 test('a tokens-per-second rate formats with a valid Intl unit, not a crash', () => {
   /* 'per-second' is not a well-formed unit identifier and threw
      RangeError on every streaming turn, taking the response with it. */

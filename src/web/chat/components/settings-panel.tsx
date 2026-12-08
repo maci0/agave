@@ -70,9 +70,16 @@ const MaxTokensField = ({ sampling, onChange }: { sampling: Sampling; onChange: 
     <Label htmlFor={fieldId} className="mb-1.5 block">
       Max tokens
     </Label>
+    {/* Text, not `number`: a number input sanitizes its value to the ASCII
+        floating-point grammar before React ever sees it, so digits typed in
+        another script (Arabic-Indic, fullwidth, Thai) or a grouped budget
+        ("1,024", "١٬٠٢٤") arrived as "" and clamped to the minimum on blur.
+        `parseLocaleInt` (via `isMaxTokensValid`/`clampMaxTokens`) already
+        reads those spellings; the field only has to let them through.
+        `inputMode="numeric"` keeps the numeric keyboard on touch. */}
     <Input
       id={fieldId}
-      type="number"
+      type="text"
       inputMode="numeric"
       min={MAX_TOKENS_MIN}
       max={MAX_TOKENS_MAX}

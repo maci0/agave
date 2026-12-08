@@ -20,7 +20,7 @@ import { SkipLink } from '../src/web/ui/skip-link';
 import { cn } from '../src/web/ui/cn';
 import { friendlyGenerateError } from './load-errors';
 import { useModelLoader, type ModelLoader } from './use-model-loader';
-import { writingDirection } from '../src/web/chat/format';
+import { fmtBytes, writingDirection } from '../src/web/chat/format';
 
 const MAX_TOKENS = 200;
 const ANNOUNCE_DELAY_MS = 100;
@@ -473,7 +473,7 @@ const useShellChat = (engine: AgaveEngine) => {
        number the field never stated. Refuse before appending, and keep the
        text in the field so the reader can shorten it instead of retyping. */
     if (new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
-      addMessage('error', `Prompt too long: this build accepts at most ${MAX_PROMPT_BYTES.toLocaleString()} bytes. Shorten it and send again.`);
+      addMessage('error', `Prompt too long: this build accepts at most ${fmtBytes(MAX_PROMPT_BYTES)}. Shorten it and send again.`);
       focus();
       return;
     }

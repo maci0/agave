@@ -58,6 +58,19 @@ export const fmtMegabytes = (bytes: number, locales?: Locales): string =>
     maximumFractionDigits: 1,
   });
 
+/** A byte count as the locale writes it: Intl supplies the unit label and
+ *  spacing (`262,144 bytes` en-US, `262.144 Byte` de-DE), so a caller appends
+ *  no hardcoded " bytes" after a grouped number. `long` display, not
+ *  `short`: the short English label is the invariant "byte" for every count,
+ *  where `long` picks the locale plural (`1 byte`, `262,144 bytes`). */
+export const fmtBytes = (bytes: number, locales?: Locales): string =>
+  bytes.toLocaleString(locales, {
+    style: 'unit',
+    unit: 'byte',
+    unitDisplay: 'long',
+    maximumFractionDigits: 0,
+  });
+
 /** A millisecond total as the locale writes a duration: Intl supplies the
  *  unit label and spacing, so a caller appends no hardcoded " ms". */
 export const fmtMilliseconds = (ms: number, locales?: Locales): string =>
