@@ -78,13 +78,51 @@ const Scan = struct {
     bad: ?[]const u8 = null,
 };
 
+/// Global flags main.zig accepts before a subcommand word. `--color` is an
+/// option (its value is the next argv token, e.g. `never`, which must not be
+/// mistaken for the command); the rest are boolean flags. Short forms that
+/// are clusters of flag letters (`-q`, `-qv`) are handled by the caller scan:
+/// any single-dash token whose letters are all known flag shorts is skipped
+/// whole. Unknown flags are not skipped: they fall through as the word so
+/// the run path rejects them as before.
+fn isGlobalFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--json") or
+        std.mem.eql(u8, arg, "--no-color") or
+        std.mem.eql(u8, arg, "--quiet") or
+        std.mem.eql(u8, arg, "--verbose") or
+        std.mem.eql(u8, arg, "--debug") or
+        std.mem.eql(u8, arg, "--color") or
+        std.mem.startsWith(u8, arg, "--color=");
+}
+
+fn isGlobalShortCluster(arg: []const u8) bool {
+    // `-q`, `-v`, `-h` and flag clusters like `-qv`: every letter must be a
+    // known boolean short (-q quiet, -v version, -h help, -V verbose, -d
+    // debug). Option shorts (-o, -n, -t, ...) are not clusters to skip here:
+    // -o is handled by the output scan below, others carry a value that the
+    // main parser owns, so they stay the scan word.
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    for (arg[1..]) |c| {
+        switch (c) {
+            'q', 'v', 'h', 'V', 'd' => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 fn scan(args: std.process.Args) Scan {
     var iter = args.iterate();
     _ = iter.next();
     var out = Scan{};
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) return out;
-        if (std.mem.eql(u8, arg, "--json")) continue;
+        if (std.mem.eql(u8, arg, "--color")) {
+            // Consume the value (or run out of argv): it is not the command.
+            _ = iter.next();
+            continue;
+        }
+        if (isGlobalFlag(arg) or isGlobalShortCluster(arg)) continue;
         const value: ?[]const u8 = if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output"))
             iter.next()
         else if (std.mem.startsWith(u8, arg, "--output="))
@@ -115,7 +153,8 @@ pub fn badOutput(args: std.process.Args) ?[]const u8 {
     return scan(args).bad;
 }
 
-/// First non-flag argument before `--`, skipping output flags and their values.
+/// First non-flag argument before `--`, skipping output flags, their values,
+/// and the global flags main.zig accepts before a subcommand.
 pub fn commandWord(args: std.process.Args) ?[]const u8 {
     return scan(args).word;
 }
@@ -412,6 +451,39 @@ test "schema document is clispec 0.4" {
     try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"pull\"") != null);
     try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"version\"") == null);
     try std.testing.expectError(error.Unknown, renderSchema(&buf, "0.13.0", &.{"nope"}));
+}
+
+test "commandWord skips global flags before the subcommand" {
+    // Global flags that main.zig accepts before a subcommand must not be
+    // mistaken for the command word (or for a model path). `--color never`
+    // carries a value that is itself a bare word; skipping only the flag
+    // token would report "never" as the command.
+    // Note: Args.Vector slices must be exact-length (no sentinel padding):
+    // a trailing "" token is itself a word the scan returns.
+    const cases = [_]struct { argv: []const [*:0]const u8, want: ?[]const u8 }{
+        .{ .argv = &.{ "agave", "--color", "never", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "--color=never", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "--no-color", "schema" }, .want = "schema" },
+        .{ .argv = &.{ "agave", "--quiet", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "-q", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "--color", "never", "--json", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "--json", "--color", "never", "schema" }, .want = "schema" },
+        .{ .argv = &.{ "agave", "--quiet", "--no-color", "pull" }, .want = "pull" },
+        .{ .argv = &.{ "agave", "--verbose", "version" }, .want = "version" },
+        .{ .argv = &.{ "agave", "--debug", "version" }, .want = "version" },
+    };
+    for (cases) |c| {
+        const args = std.process.Args{ .vector = c.argv };
+        const got = commandWord(args);
+        try std.testing.expect(got != null);
+        try std.testing.expectEqualStrings(c.want.?, got.?);
+    }
+    // `--` still stops the scan: nothing after it is a command word.
+    const after_dd = [_][*:0]const u8{ "agave", "--color", "never", "--", "version" };
+    try std.testing.expect(commandWord(.{ .vector = &after_dd }) == null);
+    // A missing --color value yields no later word to mistake for one.
+    const missing = [_][*:0]const u8{ "agave", "--color" };
+    try std.testing.expect(commandWord(.{ .vector = &missing }) == null);
 }
 
 test "fuzz: clispec output scan and schema path" {

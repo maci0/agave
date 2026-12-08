@@ -838,6 +838,36 @@ fn outputSelectsJson(res: *const cli_mod.ParseResult) bool {
     return res.flag("json");
 }
 
+/// Validate `--color` values in the prefix before the subcommand word.
+/// `commandWord` skips `--color <mode>` so the subcommand is found, but
+/// nothing downstream re-validates the prefix: `version` only checks
+/// trailing args, and pull/calibrate/update parse their own argv. A bad
+/// prefix mode (`--color bogus version`) therefore exited 0 where
+/// `--color bogus --version` exits 2. Scans tokens up to the first bare
+/// word (the command), consuming `--color`/`-o` values the same way
+/// `clispec.scan` does.
+fn validatePrefixColor() void {
+    var iter = init_args.iterate();
+    _ = iter.next();
+    while (iter.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return;
+        if (std.mem.eql(u8, arg, "--color")) {
+            const val = iter.next() orelse return;
+            colorModeOrExit(val);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--color=")) {
+            colorModeOrExit(arg["--color=".len..]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+            _ = iter.next();
+            continue;
+        }
+        if (arg.len > 0 and arg[0] != '-') return;
+    }
+}
+
 /// Check if the first positional arg is a subcommand (e.g. "pull").
 /// Returns true if a subcommand was handled (caller should return).
 fn checkSubcommand(allocator: std.mem.Allocator) bool {
@@ -845,6 +875,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         eprint("{s}\n", .{msg});
         usageExit();
     }
+    validatePrefixColor();
     const first = clispec.commandWord(init_args) orelse return false;
     if (std.mem.eql(u8, first, "schema")) {
         const code = clispec.schemaMain(init_args);
