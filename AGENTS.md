@@ -13,7 +13,7 @@ zig build test                     # unit tests at ReleaseSafe so asserts fire
 zig build test-fast                # main src/ suite at ReleaseFast (asserts no-op there). Not in `check`; run before a release. -Dtest-filter applies.
 zig build test -Dsanitize-c=full   # ASan+UBSan (`trap` = UBSan only). Off by default.
 zig build ci                        # full local CI gate: check + lint-web (incl. check-web) + lint-shell + lint-python
-zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + test-collection check + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
+zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + SBOM check + test-collection check + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
 zig build check-pins               # Zig/Docker pins, uv.lock freshness, exact third-party pins (CI fmt-check job)
 zig build check-reproducible       # build twice from different paths, byte-compare (CI reproducible-build job)
 zig build docs-check               # docs link and count hygiene (scripts/check-docs.py)
@@ -33,6 +33,7 @@ zig build fmt                      # apply zig fmt to the paths CI checks
 zig build fmt-check                # check formatting without writing
 bun run lint                       # oxlint (web TypeScript; blocking in CI)
 bun run typecheck                  # tsc --noEmit for src/web and web
+zig build test-webgpu-mlx          # WebGPU MLX-Q4 GEMV chunking test (tests/, needs WebGPU hardware; not in `check`)
 zig build bench                    # agave-bench micro-benchmarks
 zig build gate                     # decode tok/s + greedy determinism vs benchmarks/baselines.json (ships empty; needs models and the recording machine). Record: `python3 scripts/perf-gate.py --update-baselines` (benchmarks/README.md)
 zig build run -- model.gguf "hi"   # run the ReleaseFast binary without installing
@@ -40,7 +41,7 @@ zig build run -- model.gguf "hi"   # run the ReleaseFast binary without installi
 ./zig-out/bin/agave model.gguf --serve
 ./zig-out/bin/agave model.gguf --backend cpu|webgpu|vulkan|cuda|rocm|metal
 zig build -Denable-<model>=false   # one per model; the flag slugs are not the display names, see Build
-zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu. -Denable-debug/-Denable-bench=true also install agave-debug/agave-bench on the default target (off by default; `zig build debug`/`bench` build on demand)
+zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu (each is `-Denable-<name>=false`). -Denable-debug/-Denable-bench=true also install agave-debug/agave-bench on the default target (off by default; `zig build debug`/`bench` build on demand)
 zig build test -Dtest-filter=<str> # substring filter, repeat to AND. Matches nothing: aborts (see build.zig `rejectEmptyTestFilters`).
 zig build test-file -- src/<file>.zig # every test in ONE file: the edit-test loop (scripts/test-file.sh). `zig test <src file>` dies with "import of file outside module path", so this bridges into src/ and cleans up after itself. Trailing args assert a test name exists; they do not filter.
 zig build wasm                     # browser WASM module into zig-out/web/ (agave.wasm + the index.html, style.css, agave.js, shell.js the page loads), not src/web/. Compile only, see Gotchas.
@@ -85,7 +86,7 @@ Every change must respect all of them.
 
 ### GPU backends
 - A kernel that exists for that backend but is missing at load `@panic`s. Fail closed; never `@panic` into a CPU path on load failure.
-- Per op, a backend either implements the kernel or deliberately routes to CPU, and that choice is commented. Both are fine; a silent, unjustified third option is the defect. CPU-routed today (examples, not exhaustive; match the neighbours): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU dequantizes the one row on CPU), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` at or below `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384 elements, CPU at or below), CPU SDPA for KV layouts with no GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan IQ2/IQ3/IQ1 GEMV, CPU IQ1.
+- Per op, a backend either implements the kernel or deliberately routes to CPU, and that choice is commented. Both are fine; a silent, unjustified third option is the defect. CPU-routed today (examples, not exhaustive; match the neighbours): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU dequantizes the one row on CPU), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` at or below `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384 elements, CPU at or below), CPU SDPA for KV layouts with no GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan/CUDA/ROCm/Metal IQ2/IQ3/IQ1 GEMV (Metal keeps a native IQ2_XXS kernel), CPU IQ1.
 - Keep the decision in one place per op: gate on a `KvQuantType` predicate or a function-pointer null check, not on backend name.
 - `--allow-cpu-fallback` is a stub (warns, does nothing). Do not add CPU fallbacks behind it.
 
@@ -105,7 +106,7 @@ Every change must respect all of them.
 - One `-Denable-*` model flag per architecture: 7 architectures, plus the DFlash2 block-diffusion drafter. The slug is not the display name: `gemma4` (Gemma4), `diffusion-gemma` (DiffusionGemma), `qwen35` (Qwen3.5), `qwen4exp` (Qwen 3.8 Flash-Next GGUF), `qwen4-exp` (Qwen4-Exp SafeTensors), `deepseek4` (DeepSeek V4), `llama4` (Llama 4), `dflash2` (DFlash2 drafter). `-Denable-qwen4-exp` requires `-Denable-qwen35`: the SafeTensors arch runs on the Qwen3.5 implementation (`src/models/model.zig`).
 - Committed GPU kernel artifacts (`src/backend/kernels/**/*.ptx`, `.spv`, `.hsaco`, `.metal`, `.wgsl`) are `@embedFile`d and are *not* rebuilt by `zig build`. Editing a kernel source without regenerating its artifact ships stale GPU code. CI checks only PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`, job `kernel-artifacts`); SPIR-V, ROCm, Metal and WGSL freshness is local (full `scripts/check-shader-artifacts.sh` for SPIR-V). Regenerate and commit:
   - PTX: `zig build ptx -Dcuda-sm=sm_120`, copy `zig-out/ptx/*.ptx` into `src/backend/kernels/cuda/`. `cuda.zig` embeds `all.ptx` only, but the freshness script compares every committed `.ptx`; `fused_ffn_q8_0_sm120.ptx` is the one allowlisted orphan (no `.zig` source or `kernel_files` entry, in the script), so leave it unless you regenerate it by hand.
-  - SPIR-V: `glslangValidator -V --target-env vulkan1.1` per `.comp` in `src/backend/kernels/vulkan/`.
+  - SPIR-V: `glslangValidator -V --target-env vulkan1.1 foo.comp -o foo.spv` per `.comp` in `src/backend/kernels/vulkan/` (pinned major 11; see `scripts/check-shader-artifacts.sh`).
   - ROCm: `zig build amdgcn`, copy `zig-out/rocm/kernels.hsaco` to `src/backend/kernels/rocm/kernels.hsaco`. The step also installs `zig-out/rocm/kernels.o` (relocatable ELF, for manual linking only); it is not the HSACO.
   - Metal and WGSL are hand-written; no compile step.
 - The committed web bundles are the same class of artifact: `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`, `web/shell.js`, `web/style.css`, and `web/agave.js` are bun + Tailwind outputs, `@embedFile`d by `src/server/server.zig` (app.js, style.css, app.html.br) or shipped as-is, and not rebuilt by `zig build`. Edit a `.tsx` or `.css` under `src/web/` or `web/` without `bash scripts/build-web.sh` (or `zig build build-web`) and you ship the old bundle; `zig build check-web` (via `lint-web`) byte-compares and fails.
@@ -120,7 +121,7 @@ Every change must respect all of them.
 
 ### Prose
 Applies to committed markdown, code comments, commit messages and PR bodies.
-- **No em dashes.** Use a comma, period, colon, or parentheses; rewrite the sentence if none fit. Not `--` or `...` either. `zig build docs-check` fails on one in markdown outside code spans and fences.
+- **No em dashes.** Use a comma, period, colon, or parentheses; rewrite the sentence if none fit. Not `--` or `...` either. `zig build docs-check` fails on an em dash in markdown outside code spans and fences (it skips `vendor/`, `node_modules/`, `zig-out/`, `.zig-cache/`, `.git/`, `.scratch/`).
 - Cut what carries no meaning. No throat-clearing, significance inflation, false agency, or closing recaps that add no fact.
 - No vague attribution. Name the file, line, commit, or measurement, or drop the claim.
 - Facts are load-bearing: numbers, units, flags, symbol names and hedges that carry meaning ("never store secrets", "not yet wired") survive any rewrite.
@@ -151,7 +152,7 @@ Pin is `.zigversion`; `build.zig` panics on any other version. Keep only rules t
 - Durations: `sim_clock.monoMilli` / `monoNano` (MONOTONIC; `--sim-clock-ms` drives a whole run). `sim_clock.milliNow` is REALTIME: logs, seeds, epoch only. Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
 - Futex through `io`: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
 - Mutating code without an `Io` in scope (tokenizer, tiered KV cache, one-time init) locks with a `std.atomic.Value` spinlock, not `Io.Mutex` (tiered.zig `tier_lock`, bpe.zig `word_cache_lock`). `src/kvcache/prefetch.zig` holds an `Io` and uses `Io.Mutex`.
-- Allocators: `init.gpa`. `SafeAllocator` never reuses memory: no benchmarks or long runs.
+- Allocators: `init.gpa`.
 - No `errdefer |err|` capture: record what the handler needs as it is raised (see `replaceWithMode` in `src/durable_file.zig`).
 - **`@hasDecl` sees only `pub` decls.** Every optional model method probed by the `Model.from` vtable must be `pub fn` or the capability silently turns off. Test mocks included. Probes live in `src/models/model.zig`.
 - Array repeat is `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`); a repeated multi-byte string: splat the unit and flatten, `const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`.
@@ -159,4 +160,4 @@ Pin is `.zigversion`; `build.zig` panics on any other version. Keep only rules t
 - Ceil division is `@divCeil(a, b)` in host code; `src/backend/kernels/` keeps the manual form (regenerates committed artifacts, needs perf numbers).
 - `@bitCast` is logical-bit: int to `[N]u8` puts the least significant byte first on every target, and extern structs are rejected. For memory bytes use `std.mem.toBytes` / `@ptrCast`.
 - Optimize modes are lowercase (`.debug` / `.safe` / `.fast` / `.small`); the `.Debug` / `.ReleaseFast` spellings are aliases removed after 0.18.
-- Build: `b.findProgram` poisons the configure cache (build.zig reruns every `zig build`); use `b.findProgramLazy`. `addOutputFileArg` is `addOutputFileArg2(path, .{})`; `b.build_root` is `b.root`; `if (b.args)` is `run.addPassthruArgs()`; tests use the default runner (`b.graph.zig_lib_directory` is gone).
+- Build: `b.findProgram` poisons the configure cache (build.zig reruns every `zig build`); use `b.findProgramLazy`. `addOutputFileArg` is `addOutputFileArg2(path, .{})`; `b.build_root` is `b.root`; `run.addPassthruArgs()` replaces reading `b.args` directly; tests use the default runner (`b.graph.zig_lib_directory` is gone).
