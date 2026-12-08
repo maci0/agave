@@ -570,24 +570,60 @@ fi
 # The one uv version, spelled the same way the bun pin is: setup-uv installs
 # it in the lint-python and fmt-check jobs, and the two spellings must agree
 # or CI freshness-checks locks with a different uv than the one that wrote
-# them. setup-uv's `version:` cannot read ruff.toml, so ci.yml itself is the
-# second spelling and this parse is the reconciliation: every setup-uv
-# version line in ci.yml must name the same pin. A third spelling appearing
-# later (a new job's setup-uv) is checked by the same loop, not by adding a
-# fourth cell to a table someone must remember to extend.
+# them. setup-uv's `version:` cannot read ruff.toml, so the workflows
+# themselves are the second spelling and this parse is the reconciliation:
+# every setup-uv version line in every workflow must name the same pin. A
+# spelling appearing later (a new job's setup-uv in ci.yml, docs-check.yml or
+# golden_tests.yml) is checked by the same loop over .github/workflows/*.yml,
+# not by adding a cell to a table someone must remember to extend. Parsing
+# ci.yml alone left a setup-uv added to another workflow unchecked.
 uv_pin="0.12.20"
-ci_uv_pins="$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' .github/workflows/ci.yml)"
-if [[ -z "$ci_uv_pins" ]]; then
-    echo "check-pins: could not parse any setup-uv version from ci.yml" >&2
+uv_pins_found=0
+for wf in .github/workflows/*.yml; do
+    [[ -e "$wf" ]] || continue
+    while IFS= read -r ci_pin; do
+        [[ -n "$ci_pin" ]] || continue
+        uv_pins_found=1
+        if [[ "$ci_pin" != "$uv_pin" ]]; then
+            echo "check-pins: $wf setup-uv version ($ci_pin) != the uv pin ($uv_pin); bump both in the same change" >&2
+            exit 1
+        fi
+    done <<<"$(sed -n 's/^[[:space:]]*version: "\([^"]*\)".*/\1/p' "$wf")"
+done
+if ((uv_pins_found == 0)); then
+    echo "check-pins: could not parse any setup-uv version from .github/workflows/*.yml" >&2
     exit 1
 fi
-while IFS= read -r ci_pin; do
-    if [[ "$ci_pin" != "$uv_pin" ]]; then
-        echo "check-pins: ci.yml setup-uv version ($ci_pin) != the uv pin ($uv_pin); bump both in the same change" >&2
-        exit 1
-    fi
-done <<<"$ci_uv_pins"
-echo "Uv pin OK: $uv_pin (ci.yml setup-uv in every job)"
+echo "Uv pin OK: $uv_pin (setup-uv in every workflow job)"
+
+# Every external action is pinned to a full commit SHA, not a tag or branch.
+# A tag is mutable upstream, so a `uses: actions/checkout@v7` step runs
+# whatever the tag points at on the day, and a retag or a compromised release
+# changes CI code without any diff in this tree. Dependabot's github-actions
+# entry bumps the SHA and its `# vX` comment together, so the pin costs one
+# bump. Local actions (`uses: ./...`) name this tree and are exempt. The
+# composite action under .github/actions/ is scanned too: it wraps an
+# external action, so an unpinned ref there would be invisible to a
+# workflows-only scan. Nothing before this check required the SHA form, so a
+# tag pin merged cleanly and only actionlint-style review could catch it.
+action_pin_fail=0
+for wf in .github/workflows/*.yml .github/actions/*/action.yml; do
+    [[ -e "$wf" ]] || continue
+    while IFS= read -r ref; do
+        [[ -n "$ref" ]] || continue
+        case "$ref" in
+        ./*) continue ;;
+        esac
+        if [[ ! "$ref" =~ @[0-9a-f]{40}$ ]]; then
+            echo "check-pins: $wf: action '$ref' is not pinned to a full 40-char commit SHA" >&2
+            action_pin_fail=1
+        fi
+    done <<<"$(sed -n 's/^[[:space:]]*- *uses: *\([^[:space:]#]*\).*/\1/p; s/^[[:space:]]*uses: *\([^[:space:]#]*\).*/\1/p' "$wf")"
+done
+if ((action_pin_fail)); then
+    exit 1
+fi
+echo "Action pins OK: every external action in .github/workflows and .github/actions is pinned to a full commit SHA"
 
 # Every third-party requirement names one version. A range ("torch>=2.10",
 # "oxlint@^1.57.0", "~1.2") resolves to a different tree on every resolve, so

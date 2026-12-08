@@ -58,6 +58,9 @@ FIXTURE_FILES = (
     "scripts/check-reproducible.sh",
     "scripts/check-docker-image.sh",
     ".github/workflows/ci.yml",
+    ".github/workflows/docs-check.yml",
+    ".github/workflows/golden_tests.yml",
+    ".github/actions/setup-zig/action.yml",
     "tests/pyproject.toml",
     "tests/uv.lock",
     "research/kernels/pyproject.toml",
@@ -315,6 +318,68 @@ class CheckPinsUvPinTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("setup-uv version", result.stderr)
+
+
+class CheckPinsActionPinTest(unittest.TestCase):
+    """Every external action is pinned to a full commit SHA."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_pins_pass(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Action pins OK", result.stdout)
+
+    def test_tag_pinned_action_fails(self) -> None:
+        """A tag ref is mutable upstream: the step would run whatever the
+        tag points at that day, with no diff in this tree."""
+        ci = self.root / ".github/workflows/ci.yml"
+        text = ci.read_text(encoding="utf-8")
+        ci.write_text(
+            text.replace(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                "actions/checkout@v7",
+            ),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not pinned to a full 40-char commit SHA", result.stderr)
+        self.assertIn("actions/checkout@v7", result.stderr)
+
+    def test_unpinned_composite_action_fails(self) -> None:
+        """The setup-zig composite wraps an external action; a tag there is
+        invisible to a workflows-only scan."""
+        action = self.root / ".github/actions/setup-zig/action.yml"
+        text = action.read_text(encoding="utf-8")
+        action.write_text(text.replace("@abea47f85e598557f500fa1fd2ab7464fcb39406 # v2.2.1", "@v2"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("action.yml", result.stderr)
+
+    def test_setup_uv_in_other_workflow_is_checked(self) -> None:
+        """A setup-uv added to golden_tests.yml with a drifted version was
+        outside the ci.yml-only parse and passed silently."""
+        golden = self.root / ".github/workflows/golden_tests.yml"
+        text = golden.read_text(encoding="utf-8")
+        golden.write_text(
+            text.replace(
+                "      - uses: ./.github/actions/setup-zig\n",
+                "      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3\n"
+                "        with:\n"
+                '          version: "0.12.19"\n\n'
+                "      - uses: ./.github/actions/setup-zig\n",
+            ),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("golden_tests.yml setup-uv version", result.stderr)
 
 
 if __name__ == "__main__":

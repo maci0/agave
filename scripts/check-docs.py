@@ -606,8 +606,19 @@ def check_ci_runner_pins() -> list[str]:
 
 
 # Repo-relative inputs the docs-check workflow must trigger on: everything
-# below is read by a check in this file, so a path filter that omits one means
-# those checks never run on the PR that changed the file.
+# below is read by a check in this file or by the third-party notices gate
+# this workflow also runs, so a path filter that omits one means those checks
+# never run on the PR that changed the file.
+#
+# bun.lock is read by scripts/check-third-party-notices.py (the gate the
+# docs-check job runs alongside this script), not by this file: a lock-only
+# dependency bump changed the shipped bundle's package versions without
+# triggering either gate, since ci.yml ignores markdown and the notices
+# change rides along only in fmt-check. The workflow and action files are
+# inputs because check_ci_runner_pins scans every workflow and
+# check_docs_workflow_paths reads docs-check.yml itself, so editing
+# golden_tests.yml to a floating runner tag, or docs-check.yml to drop a
+# path, was the one edit this gate could not see.
 DOCS_CHECK_PATH_INPUTS = (
     "README.md",
     "CHANGELOG.md",
@@ -633,7 +644,10 @@ DOCS_CHECK_PATH_INPUTS = (
     "scripts/brand-glyphs.py",
     "THIRD_PARTY_NOTICES.md",
     "scripts/check-shader-artifacts.sh",
+    "bun.lock",
     ".github/workflows/ci.yml",
+    ".github/workflows/docs-check.yml",
+    ".github/workflows/golden_tests.yml",
 )
 
 
