@@ -158,6 +158,57 @@ class CheckEntry(unittest.TestCase):
         self.assertEqual(entry["driver_version"], "1.2")
         self.assertEqual(entry["clock_level"], "unpinned")
 
+    def test_clock_level_recorded_from_run_not_kept_stale(self) -> None:
+        # A stored clock level from an older recording must not survive a
+        # run that answered at another level: the recorded key has to name
+        # the device the number beside it was taken on.
+        entry2 = dict(self.ENTRY, clock_level="pinned-1500mhz")
+        del entry2["decode_tps"]
+        run = dict(self.helper(100.0), device_name="GPU X", driver_version="1.2", clock_level="unpinned")
+        with patch.object(perf_gate, "run_benchmark", return_value=run):
+            perf_gate.check_entry(Path("agave"), entry2, Path("."), 5.0)
+        self.assertEqual(entry2["clock_level"], "unpinned")
+
+    def test_cross_key_baseline_is_refused(self) -> None:
+        # A baseline recorded on another GPU/driver/clock must not produce
+        # a pass or a fail: there is no verdict across keys.
+        entry = dict(self.ENTRY, device_name="GPU Old", driver_version="1.0", clock_level="unpinned")
+        run = dict(self.helper(100.0), device_name="GPU New", driver_version="1.0", clock_level="unpinned")
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("device_name", str(caught.exception))
+        self.assertIn("refusing to gate across", str(caught.exception))
+
+    def test_cross_key_clock_baseline_is_refused(self) -> None:
+        entry = dict(self.ENTRY, clock_level="pinned-1500mhz")
+        run = dict(self.helper(100.0), clock_level="unpinned")
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("clock_level", str(caught.exception))
+
+    def test_repeats_across_keys_are_refused(self) -> None:
+        # Taking the best of repeats that answered on different keys picks
+        # the fastest device, not the fastest run on one device.
+        entry = dict(self.ENTRY)
+        del entry["decode_tps"]
+        runs = [
+            dict(self.helper(100.0), device_name="GPU A"),
+            dict(self.helper(100.0), device_name="GPU B"),
+            dict(self.helper(100.0), device_name="GPU A"),
+        ]
+        with (
+            patch.object(perf_gate, "run_benchmark", side_effect=runs),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("differing device/driver/clock keys", str(caught.exception))
+
     def test_identical_generation_passes(self) -> None:
         entry = dict(self.ENTRY, determinism=True)
         with (

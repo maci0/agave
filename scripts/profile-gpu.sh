@@ -59,8 +59,9 @@ xctrace export --input "$OUTPUT" \
   --output "$TMP_G" 2>/dev/null || true
 
 [[ ! -s "$TMP_G" ]] && {
-    echo "No GPU data. Open .trace in Instruments for analysis."
-    exit 0
+    echo "ERROR: no GPU data exported from trace (empty capture reads as no result, not an idle GPU)." >&2
+    echo "Open .trace in Instruments for analysis." >&2
+    exit 1
 }
 
 uv run "$ROOT/scripts/xctrace_report.py" gpu "$TMP_G" "$OUTPUT"

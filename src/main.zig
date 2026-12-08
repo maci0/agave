@@ -2129,26 +2129,24 @@ var bench_driver_version: []const u8 = "";
 
 /// Escapes `"` and `\\` in `src` for embedding in a JSON string, writing
 /// into `buf` (truncating at a whole escape); returns the filled slice.
-fn jsonEscaped(src: []const u8) []const u8 {
-    // Device names are short; a fixed buffer avoids an allocation here.
-    const S = struct {
-        var buf: [512]u8 = undefined;
-    };
+/// Callers pass a distinct buffer per field: two calls sharing one buffer
+/// would leave both format arguments pointing at the second field's text.
+fn jsonEscaped(src: []const u8, buf: []u8) []const u8 {
     var n: usize = 0;
     for (src) |c| {
         if (c == '"' or c == '\\') {
-            if (n + 2 > S.buf.len) break;
-            S.buf[n] = '\\';
+            if (n + 2 > buf.len) break;
+            buf[n] = '\\';
             n += 1;
-            S.buf[n] = c;
+            buf[n] = c;
             n += 1;
         } else {
-            if (n + 1 > S.buf.len) break;
-            S.buf[n] = c;
+            if (n + 1 > buf.len) break;
+            buf[n] = c;
             n += 1;
         }
     }
-    return S.buf[0..n];
+    return buf[0..n];
 }
 
 /// Built-in benchmark: prefill a short prompt, decode N tokens, report stats.
@@ -2193,11 +2191,13 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     const decode_ms = @as(f64, @floatFromInt(decode_us)) / 1000.0;
 
     var buf: [1024]u8 = undefined;
+    var dev_buf: [512]u8 = undefined;
+    var drv_buf: [512]u8 = undefined;
     const msg = if (cli.json)
         std.mem.print(&buf,
             \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"device_name":"{s}","driver_version":"{s}","build_mode":"{s}","clock_level":"unpinned"}}
             \\
-        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name), jsonEscaped(bench_driver_version), display_mod.build_mode })
+        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode })
     else
         std.mem.print(&buf,
             \\
@@ -2318,9 +2318,11 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         const pf_tps: f64 = if (pf_us > 0) @as(f64, @floatFromInt(slice.len)) / (@as(f64, @floatFromInt(pf_us)) / 1e6) else 0;
         const dec_tps: f64 = if (dec_us > 0 and gen > 0) @as(f64, @floatFromInt(gen)) / (@as(f64, @floatFromInt(dec_us)) / 1e6) else 0;
 
-        var buf: [256]u8 = undefined;
+        var buf: [1024]u8 = undefined;
+        var dev_buf: [512]u8 = undefined;
+        var drv_buf: [512]u8 = undefined;
         if (cli.json) {
-            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"build_mode\":\"{s}\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, display_mod.build_mode }) catch continue;
+            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch continue;
             if (emitted > 0) _ = std.posix.system.write(stdout_file.handle, ",", 1);
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
             emitted += 1;
@@ -4147,6 +4149,9 @@ fn initAndRun(
     }
 
     if (cli.frontier_bench) {
+        const bench_info = be.backendInfo();
+        bench_device_name = bench_info.device_name;
+        bench_driver_version = bench_info.driver_version;
         runFrontierBench(&model_if, &tok, allocator, cli, eog);
         return true;
     }

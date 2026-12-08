@@ -156,8 +156,16 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
     """
     best = 0.0
     last_measured: dict[str, float] = {}
+    run_keys: set[tuple[Any, Any, Any]] = set()
     for _ in range(BENCHMARK_REPEATS):
         measured = run_benchmark(binary, entry, root)
+        run_keys.add(
+            (
+                measured.get("device_name") if isinstance(measured.get("device_name"), str) else None,
+                measured.get("driver_version") if isinstance(measured.get("driver_version"), str) else None,
+                measured.get("clock_level") if isinstance(measured.get("clock_level"), str) else "unpinned",
+            )
+        )
         tokens = measured.get("decode_tokens")
         if tokens is None or float(tokens) <= 0:
             raise GateError(
@@ -177,27 +185,66 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         last_measured = measured
     if best <= 0.0:
         raise GateError(f"{entry['name']}: benchmark reported decode_tps {best}; refusing to measure an empty run")
+    if len(run_keys) > 1:
+        raise GateError(
+            f"{entry['name']}: repeats answered on differing device/driver/clock keys {sorted(run_keys)!r}; "
+            "refusing to take a best across keys"
+        )
     return best, last_measured
 
 
 def record_key_fields(entry: dict[str, Any], measured_json: dict[str, float]) -> None:
     """Copy the device key fields a benchmark run reported into its entry.
 
-    Only fields the run actually reported are stored, plus `clock_level`,
-    which no run here pins (see `KEY_FIELDS`). A field the binary did not
-    report stays absent rather than being invented.
+    Every field the run reported is stored, so a re-recorded entry names the
+    device and clock level its number came from. `clock_level` comes from the
+    run too (the binary reports "unpinned"; nothing here pins clocks), and
+    falls back to "unpinned" when the binary reported none. A field the
+    binary did not report stays absent rather than being invented.
     """
     for field in ("device_name", "driver_version"):
         value = measured_json.get(field)
         if isinstance(value, str) and value:
             entry[field] = value
-    entry.setdefault("clock_level", "unpinned")
+    clock = measured_json.get("clock_level")
+    entry["clock_level"] = clock if isinstance(clock, str) and clock else "unpinned"
+
+
+def key_mismatch(entry: dict[str, Any], measured_json: dict[str, float]) -> str | None:
+    """Why this run cannot be judged against the stored baseline, or None.
+
+    A baseline holds for one GPU, driver and clock level. When the stored
+    entry names a value the run answered with a different one, the figure
+    must not be compared across keys: refuse it rather than pass or fail a
+    change on another device's number. Fields the stored entry never
+    recorded (older recordings) cannot mismatch, and neither can fields
+    the run did not report.
+    """
+    for field in KEY_FIELDS:
+        stored = entry.get(field)
+        if not isinstance(stored, str) or not stored:
+            continue
+        reported = measured_json.get(field)
+        if not isinstance(reported, str) or not reported:
+            if field == "clock_level":
+                reported = "unpinned"
+            else:
+                continue
+        if reported != stored:
+            return (
+                f"stored {field} {stored!r} differs from this run's {reported!r}; "
+                "refusing to gate across device/driver/clock keys (re-record baselines on this machine)"
+            )
+    return None
 
 
 def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: float) -> tuple[str, float, list[str]]:
     """Measure one entry. Returns its name, decode tok/s and any failures."""
     failures: list[str] = []
     decode_tps, measured_json = best_decode_tps(binary, entry, root)
+    mismatch = key_mismatch(entry, measured_json)
+    if mismatch is not None and entry.get("decode_tps") is not None:
+        raise GateError(f"{entry['name']}: {mismatch}")
     record_key_fields(entry, measured_json)
 
     baseline = entry.get("decode_tps")

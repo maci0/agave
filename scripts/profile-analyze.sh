@@ -46,7 +46,7 @@ xctrace export \
     --xpath '//table[@schema="time-profile"]' \
     --output "$TMP" 2>/dev/null || true
 
-[[ ! -s "$TMP" ]] && { echo "No time-profile data. Open: open '$TRACE'"; exit 0; }
+[[ ! -s "$TMP" ]] && { echo "profile-analyze: no time-profile data exported from '$TRACE' (empty capture is a failure, not a result)" >&2; exit 1; }
 
 uv run "$ROOT/scripts/xctrace_report.py" hot "$TMP" --top "$HOT_N" --filter "$FILTER"
 
