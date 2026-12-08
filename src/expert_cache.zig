@@ -215,8 +215,9 @@ pub const ExpertCache = struct {
     pub fn admitPrepin(self: *ExpertCache, layer: u32, ids: []const u32, k: u32) u32 {
         var admitted: u32 = 0;
         for (0..@min(@as(usize, k), ids.len)) |i| {
-            if (!self.touch(layer, ids[i])) {
-                _ = self.admit(layer, ids[i]);
+            // touch() is false for out-of-range ids too, and admit() then
+            // returns the sentinel without inserting: count only real admits.
+            if (!self.touch(layer, ids[i]) and self.admit(layer, ids[i]) != std.math.maxInt(u32)) {
                 admitted += 1;
             }
         }
@@ -239,10 +240,13 @@ pub const ExpertCache = struct {
     pub fn pinExpert(self: *ExpertCache, ptr: [*]const u8, len: usize) bool {
         if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
         if (self.n_pinned >= self.pinned_ranges.len) return false;
-        if (self.total_pinned_bytes + len > max_pinned_bytes) return false;
         if (len == 0) return false;
 
+        // Charge the page-aligned size: the cap check must use the same
+        // quantity `total_pinned_bytes` accumulates, or a short range
+        // straddling a page boundary locks more pages than the cap allows.
         const r = backend_mod.pageAlignRange(ptr, len);
+        if (self.total_pinned_bytes + r.size > max_pinned_bytes) return false;
         const aligned_ptr: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(r.base);
         const memory = aligned_ptr[0..r.size];
 
@@ -436,6 +440,31 @@ test "fuzz: admit + touch out-of-range ids" {
             }
         }
     }.f, .{});
+}
+
+test "ExpertCache admitPrepin counts only ids actually admitted" {
+    var cache = try ExpertCache.init(std.testing.allocator, 1, 4, 4);
+    defer cache.deinit(std.testing.allocator);
+    // 999 is out of range: admit() returns the sentinel and inserts nothing,
+    // so it must not inflate the count. The repeat of 0 is already resident.
+    try std.testing.expectEqual(@as(u32, 1), cache.admitPrepin(0, &.{ 999, 0, 0 }, 3));
+    try std.testing.expect(cache.touch(0, 0));
+    try std.testing.expect(!cache.touch(0, 999));
+}
+
+test "ExpertCache pinExpert charges the page-aligned size against the cap" {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const page = std.heap.page_size_min;
+    // One page of cap headroom must reject a 2-byte range straddling a page
+    // boundary: it locks two pages, and total_pinned_bytes is charged r.size.
+    const buf = try std.testing.allocator.alloc(u8, page * 2);
+    defer std.testing.allocator.free(buf);
+    var cache = try ExpertCache.init(std.testing.allocator, 1, 4, 4);
+    defer cache.deinit(std.testing.allocator);
+    cache.total_pinned_bytes = max_pinned_bytes - page;
+    try std.testing.expect(!cache.pinExpert(buf.ptr + page - 1, 2));
+    try std.testing.expectEqual(max_pinned_bytes - page, cache.total_pinned_bytes);
+    try std.testing.expectEqual(@as(u32, 0), cache.n_pinned);
 }
 
 test "ExpertCache expert id past n_experts does not alias the next layer" {
