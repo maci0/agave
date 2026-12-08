@@ -1023,7 +1023,8 @@ const Server = struct {
         if (seq <= self.persist_saved_seq) return;
         conv_store.save(self.allocator, path, active_id, next_id, views) catch |err| {
             self.metrics.recordConvStoreSaveFailure();
-            std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ path, err });
+            var log_path_buf: [max_log_path_len]u8 = undefined;
+            std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ sanitizeForLog(path, &log_path_buf), err });
             return;
         };
         // Only a landed save advances the watermark: a failed newer save
@@ -1053,7 +1054,8 @@ const Server = struct {
             // Reached from request threads and from startup/shutdown, so no
             // request ID is attached here; the counter carries the signal.
             self.metrics.recordConvStoreSaveFailure();
-            std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ path, err });
+            var log_path_buf: [max_log_path_len]u8 = undefined;
+            std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ sanitizeForLog(path, &log_path_buf), err });
             return;
         };
         // No unlocked save can be in flight here (see above), so this save
@@ -1099,8 +1101,10 @@ const Server = struct {
     fn loadConversationsLocked(self: *Server) void {
         const path = self.conv_store_path orelse return;
         var snap = conv_store.load(self.allocator, path) catch |err| {
+            var log_path_buf: [max_log_path_len]u8 = undefined;
+            const log_path = sanitizeForLog(path, &log_path_buf);
             if (err == error.FileNotFound) {
-                std.log.info("conversation store: {s} (new)", .{path});
+                std.log.info("conversation store: {s} (new)", .{log_path});
                 return;
             }
             // A corrupt file is quarantined before this error returns, so
@@ -1108,11 +1112,11 @@ const Server = struct {
             // store a newer agave wrote, left the live file in place: do not
             // overwrite it with an empty in-memory list.
             if (err == error.CorruptStore) {
-                std.log.warn("conversation store load failed ({s}): {}", .{ path, err });
+                std.log.warn("conversation store load failed ({s}): {}", .{ log_path, err });
                 return;
             }
             std.log.err("conversation store: disabling persist to avoid overwriting {s}: {}", .{
-                path, err,
+                log_path, err,
             });
             self.conv_store_path = null;
             return;
@@ -1145,8 +1149,9 @@ const Server = struct {
             else
                 0;
         }
+        var log_path_buf: [max_log_path_len]u8 = undefined;
         std.log.info("conversation store: loaded {d} conversation(s) from {s}", .{
-            self.conversations.items.len, path,
+            self.conversations.items.len, sanitizeForLog(path, &log_path_buf),
         });
     }
 

@@ -560,6 +560,50 @@ fn resolveHfApiBase(val: ?[]const u8) PullError![]const u8 {
     return trimmed;
 }
 
+/// True when `url` may carry the HF bearer token: https anywhere, or
+/// plain http only to a loopback host (a local mirror/gateway in tests).
+/// A token over cleartext http to a remote host is a credential disclosure
+/// to any on-path reader, so callers refuse before building the header.
+fn urlAllowsToken(url: []const u8) bool {
+    if (std.mem.startsWith(u8, url, "https://")) return true;
+    if (!std.mem.startsWith(u8, url, "http://")) return false;
+    const rest = url["http://".len..];
+    const host_end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = rest[0..host_end];
+    const host_port = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+    const host = blk: {
+        if (std.mem.startsWith(u8, host_port, "[")) {
+            const close = std.mem.findScalar(u8, host_port, ']') orelse return false;
+            break :blk host_port[1..close];
+        }
+        const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse break :blk host_port;
+        break :blk host_port[0..colon];
+    };
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.mem.eql(u8, host, "::1")) return true;
+    // 127.0.0.0/8 as a full dotted quad, not a prefix: `127.0.0.1.evil.example`
+    // starts with `127.` and must not pass.
+    if (!std.mem.startsWith(u8, host, "127.")) return false;
+    var octets: u32 = 1;
+    var acc: u32 = 0;
+    var saw_digit = false;
+    for (host["127.".len..]) |c| {
+        if (c == '.') {
+            if (!saw_digit or acc > 255 or octets >= 4) return false;
+            octets += 1;
+            acc = 0;
+            saw_digit = false;
+        } else if (c >= '0' and c <= '9') {
+            acc = acc * 10 + (c - '0');
+            if (acc > 255) return false;
+            saw_digit = true;
+        } else {
+            return false;
+        }
+    }
+    return saw_digit and octets == 3 and acc <= 255;
+}
+
 /// Fetch the list of model files available in a HuggingFace repository.
 ///
 /// Makes a GET request to the HuggingFace API and parses the JSON response
@@ -893,6 +937,10 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
 /// Handles HTTP status codes: 404 -> RepoNotFound, 401/403 -> AuthenticationFailed.
 /// The caller owns the returned slice and must free it with `allocator`.
 fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError || Allocator.Error)![]u8 {
+    if (token != null and !urlAllowsToken(url)) {
+        eprint("Error: refusing to send HF_TOKEN over cleartext http to a non-loopback host. Use https (or fix HF_ENDPOINT).\n", .{});
+        return PullError.InvalidArgument;
+    }
     var client: std.http.Client = .{ .allocator = allocator, .io = mod_io };
     defer client.deinit();
 
@@ -1344,6 +1392,11 @@ fn downloadFileOnce(
     defer client.deinit();
 
     const uri = std.Uri.parse(url) catch return PullError.DownloadFailed;
+
+    if (token != null and !urlAllowsToken(url)) {
+        eprint("Error: refusing to send HF_TOKEN over cleartext http to a non-loopback host. Use https (or fix HF_ENDPOINT).\n", .{});
+        return PullError.InvalidArgument;
+    }
 
     // Build headers. Buffer zeroed on exit to avoid leaving credentials in stack memory.
     var auth_buf: [256]u8 = undefined;
@@ -2565,6 +2618,13 @@ test "HF_ENDPOINT overrides the API base and rejects a non-URL" {
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("https://"));
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("https://  "));
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("http:///path"));
+    try std.testing.expect(urlAllowsToken("https://huggingface.co/x"));
+    try std.testing.expect(urlAllowsToken("http://localhost:8080/x"));
+    try std.testing.expect(urlAllowsToken("http://127.0.0.1:8080/x"));
+    try std.testing.expect(urlAllowsToken("http://[::1]:8080/x"));
+    try std.testing.expect(!urlAllowsToken("http://hf-mirror.internal/x"));
+    try std.testing.expect(!urlAllowsToken("http://127.0.0.1.evil.example/x"));
+    try std.testing.expect(!urlAllowsToken("ftp://huggingface.co/x"));
 }
 
 test "fuzz: HuggingFace API listing parser" {

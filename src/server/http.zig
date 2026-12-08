@@ -430,11 +430,13 @@ pub fn readHttpRequest(stream: TcpStream, buf: []u8, max_body: usize) HttpReadRe
 /// Security headers without Cache-Control. API/SSE/error responses append
 /// `Cache-Control: no-store` via `security_headers`. The chat UI document
 /// uses `private, no-cache` plus ETag instead (see `sendHtmlPage`).
+/// No HSTS: this listener is plain HTTP, where browsers ignore the header,
+/// and a TLS-terminating proxy in front would inherit a year-long pin for a
+/// loopback name. Terminate TLS at the proxy and set HSTS there.
 pub const security_headers_base =
     "X-Content-Type-Options: nosniff\r\n" ++
     "X-Frame-Options: DENY\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
-    "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n" ++
     "Permissions-Policy: geolocation=(), microphone=(), camera=(), accelerometer=(), gyroscope=()\r\n" ++
     "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
 
