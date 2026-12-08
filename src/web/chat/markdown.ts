@@ -153,12 +153,11 @@ const wrapTables = (root: HTMLElement): void => {
     const wrapper = document.createElement('div');
     wrapper.className = 'table-wrap';
     wrapper.setAttribute('tabindex', '0');
-    wrapper.setAttribute('role', 'region');
-    /* Every table used to be a landmark named "Data table", so a response
-       with three tables gave a screen reader three identically named regions
-       and no way to tell them apart (WCAG 2.4.6 / 4.1.2). Numbering keeps
-       each region distinct in landmark navigation. */
-    wrapper.setAttribute('aria-label', `Data table ${index}`);
+    wrapper.setAttribute('aria-label', `Data table ${index}, scrollable`);
+    /* No `role="region"`: a landmark needs a distinct name a reader navigates
+       by, and tables already carry their own semantics, so the wrapper is a
+       scroll stop, not a landmark (WCAG 4.1.2). The numbered label still
+       names the stop for a keyboard reader landing on it. */
     table.before(wrapper);
     wrapper.append(table);
     for (const header of table.querySelectorAll('th')) {
@@ -252,7 +251,10 @@ const decorateCodeBlock = (block: Element): void => {
      stop. `agave-scroll` draws the inset focus ring (.agave-scroll:focus-visible). */
   if (!pre.hasAttribute('tabindex')) { pre.setAttribute('tabindex', '0'); }
   if (!pre.classList.contains('agave-scroll')) { pre.classList.add('agave-scroll'); }
-  pre.setAttribute('aria-label', 'Code block');
+  /* No `aria-label`: `<pre>` has no naming role, so the attribute is ignored
+     and the stop announced as bare "code" (WCAG 4.1.2). The scroll hint lives
+     in the text the reader lands on; naming belongs on a landmark or not at
+     all. */
   const lang = /language-(?<lang>\w+)/u.exec(block.className)?.groups?.lang ?? '';
   if (lang) {
     const label = document.createElement('span');

@@ -897,6 +897,56 @@ test('the conversation list is a keyboard stop with a name and an inset ring', a
   expect(present(ring, 'scroll region focus rule')[1]?.toLowerCase()).toContain('highlight');
 });
 
+test('the skip link target is focusable, so activating it lands focus on the field', () => {
+  /* An anchor to a non-focusable id moved the viewport but left focus on
+     the link, so the next Tab press re-entered the header chrome the link
+     exists to skip (WCAG 2.4.1). tabIndex -1 on the field makes the
+     fragment activation move focus itself. The full-app mount above leaves
+     its tree in the document, so the target it built is the one asserted. */
+  const skip = present(document.querySelector<HTMLAnchorElement>('a[href="#msg"]'), 'skip link');
+  const input = present(document.querySelector<HTMLTextAreaElement>('#msg'), 'composer input');
+  expect(skip.getAttribute('href')).toBe('#msg');
+  expect(input.tabIndex).toBe(-1);
+});
+
+test('a code block is a scroll stop without an ignored accessible name', () => {
+  /* A pre element has no naming role, so the aria-label it carried was
+     dropped and the stop announced as bare "code" (WCAG 4.1.2). The stop
+     stays; the name goes. */
+  Object.assign(globalThis, {
+    marked: { setOptions () { return undefined; }, parse () { return '<pre><code class="language-zig">fn main() {}</code></pre>'; } },
+    DOMPurify: { sanitize (dirty: string) { return dirty; } },
+  });
+  try {
+    renderMarkdown(markdownTarget, 'x');
+    const pre = present(markdownTarget.querySelector('pre'), 'code block');
+    expect(pre.getAttribute('tabindex')).toBe('0');
+    expect(pre.getAttribute('aria-label')).toBeNull();
+  } finally {
+    clearCdn();
+  }
+});
+
+test('a table wrapper is a named scroll stop, not a landmark', () => {
+  /* The region role made every table a landmark a reader navigates by, and
+     tables already carry their own semantics (WCAG 4.1.2). The numbered
+     label still names the stop for a keyboard reader landing on it. */
+  Object.assign(globalThis, {
+    marked: { setOptions () { return undefined; }, parse () { return '<table><tr><th>h</th></tr><tr><td>v</td></tr></table>'; } },
+    DOMPurify: { sanitize (dirty: string) { return dirty; } },
+  });
+  try {
+    renderMarkdown(markdownTarget, 'x');
+    const wrap = present(markdownTarget.querySelector('.table-wrap'), 'table wrap');
+    expect(wrap.getAttribute('tabindex')).toBe('0');
+    expect(wrap.getAttribute('role')).toBeNull();
+    expect(wrap.getAttribute('aria-label')).toBe('Data table 1, scrollable');
+    expect(markdownTarget.querySelector('th')?.getAttribute('scope')).toBe('col');
+  } finally {
+    clearCdn();
+  }
+});
+
 test('the /help hint keeps its visible words in its accessible name', async () => {
   /* The accessible name dropped the visible words, so voice control could
      not say what it sees (WCAG 2.5.3). The name now starts with them. */

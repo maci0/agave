@@ -433,6 +433,7 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
           <Input
             ref={inputRef}
             id="prompt"
+            tabIndex={-1}
             placeholder={ready ? 'Prompt' : 'Load a model first'}
             aria-label="Message input"
             enterKeyHint="send"

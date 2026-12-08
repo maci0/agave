@@ -101,6 +101,7 @@ const PromptField = (props: PromptFieldProps) => (
   <textarea
     ref={props.area}
     id="msg"
+    tabIndex={-1}
     name="message"
     rows={1}
     value={props.text}
