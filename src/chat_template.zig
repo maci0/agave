@@ -21,6 +21,27 @@ const max_tool_result_bytes: usize = 16 * 1024;
 /// UTF-8 bytes, same basis and same reasoning as the tool-result cap.
 const max_system_msg_bytes: usize = 16 * 1024;
 
+/// Cap on one user or assistant message spliced into the prompt. The tool
+/// and system caps above bound two roles; without this, a request body at
+/// the 1 MiB server limit could carry 128 messages (the API extractor cap)
+/// of near-body-size text, resent every turn and tokenized in full before
+/// the token-bucket charge (when one is configured) can stop it. Same value
+/// as the web chat route's `max_message_len` (`src/server/server.zig`), so
+/// the form and JSON doors bound a turn the same way. UTF-8 bytes.
+const max_message_bytes: usize = 100 * 1024;
+
+/// Cap on a tool-call identifier spliced into the prompt. Identifiers are
+/// short opaque tokens (`call_123`); anything past this is not an identifier
+/// the parser emitted, it is payload smuggled into the framing.
+const max_tool_call_id_bytes: usize = 256;
+
+/// Cap on a tool definition (name, description, or parameters JSON) written
+/// into the tool-use system prompt. Definitions are resent every turn while
+/// tools are wanted, and the request set is capped at 8 tools, so an
+/// unbounded description/schema is 8x the request body of prompt that also
+/// steers the model. Same byte basis as the other caps here.
+const max_tool_def_bytes: usize = 16 * 1024;
+
 /// Max control-token strings collected from a template for untrusted-content
 /// sanitization.
 const max_control_tokens: usize = 32;
@@ -118,14 +139,15 @@ pub const ChatTemplate = struct {
             }
         }
         for (messages) |msg| {
-            const extra: usize = if (msg.role == .tool) tool_format_overhead + (if (msg.tool_call_id) |id| id.len else 0) else 0;
+            const body = messageBody(msg);
+            const extra: usize = if (msg.role == .tool) tool_format_overhead + (if (msg.tool_call_id) |id| @min(id.len, max_tool_call_id_bytes) else 0) else 0;
             // Must agree with the framing the loop below emits per role.
             const p, const s = switch (msg.role) {
                 .assistant => .{ self.assistant_prefix, self.assistant_suffix },
                 .tool => if (self.tool_prefix) |tp| .{ tp, self.tool_suffix } else .{ self.user_prefix, self.user_suffix },
                 .user => .{ self.user_prefix, self.user_suffix },
             };
-            total_len = std.math.add(usize, total_len, p.len + msg.content.len + s.len + extra) catch return error.OutOfMemory;
+            total_len = std.math.add(usize, total_len, p.len + body.len + s.len + extra) catch return error.OutOfMemory;
         }
         var result = std.ArrayList(u8).empty;
         try result.ensureTotalCapacity(allocator, total_len);
@@ -156,7 +178,7 @@ pub const ChatTemplate = struct {
             switch (msg.role) {
                 .user => {
                     try result.appendSlice(allocator, self.user_prefix);
-                    try appendSanitized(allocator, &result, msg.content, controls);
+                    try appendSanitized(allocator, &result, messageBody(msg), controls);
                     try result.appendSlice(allocator, self.user_suffix);
                 },
                 .assistant => {
@@ -164,15 +186,15 @@ pub const ChatTemplate = struct {
                     // injection can steer the model into emitting role markers.
                     // Replayed raw, those markers become real turn framing.
                     try result.appendSlice(allocator, self.assistant_prefix);
-                    try appendSanitized(allocator, &result, msg.content, controls);
+                    try appendSanitized(allocator, &result, messageBody(msg), controls);
                     try result.appendSlice(allocator, self.assistant_suffix);
                 },
                 .tool => {
-                    const tool_body = truncateUtf8(msg.content, max_tool_result_bytes);
+                    const tool_body = messageBody(msg);
                     if (self.tool_prefix) |tp| {
                         try result.appendSlice(allocator, tp);
                         if (msg.tool_call_id) |tcid| {
-                            try appendSanitized(allocator, &result, tcid, controls);
+                            try appendSanitized(allocator, &result, truncateUtf8(tcid, max_tool_call_id_bytes), controls);
                             try result.appendSlice(allocator, "\n");
                         }
                         try appendSanitized(allocator, &result, tool_body, controls);
@@ -182,7 +204,7 @@ pub const ChatTemplate = struct {
                         if (msg.tool_call_id) |tcid| {
                             if (tcid.len > 0) {
                                 try result.appendSlice(allocator, "[Tool Result: ");
-                                try appendSanitized(allocator, &result, tcid, controls);
+                                try appendSanitized(allocator, &result, truncateUtf8(tcid, max_tool_call_id_bytes), controls);
                                 try result.appendSlice(allocator, "] ");
                             } else {
                                 try result.appendSlice(allocator, "[Tool Result] ");
@@ -207,13 +229,17 @@ pub const ChatTemplate = struct {
     /// response to the start of the next generation:
     /// `assistant_suffix + user_prefix + user_msg + user_suffix + assistant_prefix + generation_prefix`
     pub fn formatContinuation(self: ChatTemplate, allocator: std.mem.Allocator, user_msg: []const u8) ![]u8 {
+        // Same per-message cap as `formatConversation`: the continuation path
+        // is the one taken on every turn after the first, so leaving it
+        // unbounded would make the cap above opt-in by turn count.
+        const body = truncateUtf8(user_msg, max_message_bytes);
         var result = std.ArrayList(u8).empty;
-        const total = std.math.add(usize, self.assistant_suffix.len + self.user_prefix.len, std.math.add(usize, user_msg.len, self.user_suffix.len + self.assistant_prefix.len + self.generation_prefix.len) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        const total = std.math.add(usize, self.assistant_suffix.len + self.user_prefix.len, std.math.add(usize, body.len, self.user_suffix.len + self.assistant_prefix.len + self.generation_prefix.len) catch return error.OutOfMemory) catch return error.OutOfMemory;
         try result.ensureTotalCapacity(allocator, total);
         errdefer result.deinit(allocator);
         try result.appendSlice(allocator, self.assistant_suffix);
         try result.appendSlice(allocator, self.user_prefix);
-        try self.writeUntrusted(allocator, &result, user_msg);
+        try self.writeUntrusted(allocator, &result, body);
         try result.appendSlice(allocator, self.user_suffix);
         try result.appendSlice(allocator, self.assistant_prefix);
         try result.appendSlice(allocator, self.generation_prefix);
@@ -227,6 +253,15 @@ pub const ChatTemplate = struct {
         var controls: [max_control_tokens][]const u8 = undefined;
         const n = collectControlTokens(self, &controls);
         try appendSanitized(allocator, out, content, controls[0..n]);
+    }
+
+    /// Write `content` truncated to the tool-definition cap, then sanitized.
+    /// For text a client declares about a tool (name, description, schema)
+    /// that `buildToolSystemPrompt` splices into the system prompt: the
+    /// caller trusts it to describe a tool, not to fill the prompt budget
+    /// the model re-reads every turn.
+    pub fn writeToolDef(self: ChatTemplate, allocator: std.mem.Allocator, out: *std.ArrayList(u8), content: []const u8) !void {
+        try self.writeUntrusted(allocator, out, truncateUtf8(content, max_tool_def_bytes));
     }
 
     // ── Preset templates ─────────────────────────────────────
@@ -497,6 +532,16 @@ fn appendSanitized(allocator: std.mem.Allocator, out: *std.ArrayList(u8), conten
 fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
     if (s.len <= max_bytes) return s;
     return term_mod.utf8BytePrefix(s, max_bytes);
+}
+
+/// The prompt body for one message, per role cap. `formatConversation` and
+/// its size pre-pass both call this so the allocated size and the bytes
+/// written cannot drift.
+fn messageBody(msg: Message) []const u8 {
+    return switch (msg.role) {
+        .tool => truncateUtf8(msg.content, max_tool_result_bytes),
+        .user, .assistant => truncateUtf8(msg.content, max_message_bytes),
+    };
 }
 
 // ── Tests ─────────────────────────────────────────────────────────
@@ -906,4 +951,52 @@ test "user content cannot forge a reasoning block" {
     try std.testing.expect(std.mem.find(u8, result, "<think>") == null);
     try std.testing.expect(std.mem.find(u8, result, "</think>") == null);
     try std.testing.expect(std.mem.find(u8, result, "answer") != null);
+}
+
+test "user and assistant content are capped per message" {
+    var buf: [max_message_bytes + 64]u8 = undefined;
+    @memset(&buf, 'z');
+    const messages = &[_]Message{
+        .{ .role = .user, .content = &buf },
+        .{ .role = .assistant, .content = &buf },
+    };
+    const result = try ChatTemplate.chatml.formatConversation(std.testing.allocator, null, messages);
+    defer std.testing.allocator.free(result);
+    var n_z: usize = 0;
+    for (result) |c| {
+        if (c == 'z') n_z += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2 * max_message_bytes), n_z);
+
+    const cont = try ChatTemplate.chatml.formatContinuation(std.testing.allocator, &buf);
+    defer std.testing.allocator.free(cont);
+    var n_c: usize = 0;
+    for (cont) |c| {
+        if (c == 'z') n_c += 1;
+    }
+    try std.testing.expectEqual(@as(usize, max_message_bytes), n_c);
+}
+
+test "tool call id is capped in the prompt" {
+    var buf: [max_tool_call_id_bytes + 64]u8 = undefined;
+    @memset(&buf, '9');
+    const messages = &[_]Message{
+        .{ .role = .tool, .content = "out", .tool_call_id = &buf },
+    };
+    const result = try ChatTemplate.chatml.formatConversation(std.testing.allocator, null, messages);
+    defer std.testing.allocator.free(result);
+    var n_i: usize = 0;
+    for (result) |c| {
+        if (c == '9') n_i += 1;
+    }
+    try std.testing.expectEqual(@as(usize, max_tool_call_id_bytes), n_i);
+}
+
+test "tool definition text is capped when written to the prompt" {
+    var buf: [max_tool_def_bytes + 64]u8 = undefined;
+    @memset(&buf, 'd');
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.testing.allocator);
+    try ChatTemplate.chatml.writeToolDef(std.testing.allocator, &out, &buf);
+    try std.testing.expectEqual(@as(usize, max_tool_def_bytes), out.items.len);
 }

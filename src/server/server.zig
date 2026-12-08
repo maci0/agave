@@ -2005,13 +2005,13 @@ fn buildToolSystemPrompt(allocator: Allocator, tmpl: ChatTemplate, tp: *const js
     for (merged[0..n]) |maybe| {
         const tool = maybe orelse continue;
         try buf.appendSlice(allocator, "- ");
-        try tmpl.writeUntrusted(allocator, &buf, tool.name);
+        try tmpl.writeToolDef(allocator, &buf, tool.name);
         if (tool.description.len > 0) {
             try buf.appendSlice(allocator, ": ");
-            try tmpl.writeUntrusted(allocator, &buf, tool.description);
+            try tmpl.writeToolDef(allocator, &buf, tool.description);
         }
         try buf.appendSlice(allocator, "\n  Parameters: ");
-        try tmpl.writeUntrusted(allocator, &buf, tool.parameters_json);
+        try tmpl.writeToolDef(allocator, &buf, tool.parameters_json);
         try buf.appendSlice(allocator, "\n");
     }
     // Same delimiters the response parser looks for, so instructing the
