@@ -24,11 +24,12 @@
 const std = @import("std");
 const tiered = @import("../kvcache/tiered.zig");
 const TieredBlock = tiered.TieredBlock;
-const Backend = @import("../backend/backend.zig").Backend;
+const backend_mod = @import("../backend/backend.zig");
+const Backend = backend_mod.Backend;
 const kv_quant = @import("kv_quant.zig");
 const KvQuantType = kv_quant.KvQuantType;
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
-const sdpa_cpu = @import("../backend/backend.zig").CpuSdpa;
+const sdpa_cpu = backend_mod.CpuSdpa;
 
 /// SIMD vector width (number of f32 lanes) for merge accumulation loops.
 const simd_width: usize = 8;
@@ -824,7 +825,7 @@ fn checkSplitMatchesFull(be: Backend, label: []const u8) !void {
 }
 
 test "split attention with real stats reproduces full attention on CPU" {
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -835,7 +836,7 @@ test "split attention with real stats reproduces full attention on CPU" {
 
 test "split attention with real stats reproduces full attention on the GPU" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -935,7 +936,7 @@ test "mixed-tier split attention equals full attention" {
     for (0..nh * hd) |i| q[i] = 0.2 + @as(f32, @floatFromInt(i)) * 0.02;
     const scale: f32 = 0.4;
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};

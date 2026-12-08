@@ -9,6 +9,7 @@
 //! for long-context models where dense O(n²) attention is prohibitive.
 
 const std = @import("std");
+const backend_mod = @import("../backend/backend.zig");
 
 /// Block sparse attention configuration.
 pub const BlockSparsePattern = struct {
@@ -283,7 +284,7 @@ test "sdpaHeadSparse matches dense for small seq" {
     sdpaHeadsSparse(&q, &keys, &values, &out_sparse, nh, nkv, hd, sl, scale, &mask);
 
     // Dense reference
-    const sdpa = @import("../backend/backend.zig").CpuSdpa;
+    const sdpa = backend_mod.CpuSdpa;
     sdpa.sdpaHeads(&q, &keys, &values, &out_dense, nh, nkv, hd, sl, scale);
 
     for (0..nh * hd) |i| {

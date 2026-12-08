@@ -3,12 +3,13 @@
 //! full causal, sliding-window, tiered (split VRAM+RAM), and paged variants.
 
 const std = @import("std");
-const Backend = @import("../backend/backend.zig").Backend;
+const backend_mod = @import("../backend/backend.zig");
+const Backend = backend_mod.Backend;
 const kv_quant = @import("kv_quant.zig");
 const KvQuantType = kv_quant.KvQuantType;
 const split_attn = @import("split_attention.zig");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
-const softmax_kernel = @import("../backend/backend.zig").CpuSoftmax;
+const softmax_kernel = backend_mod.CpuSoftmax;
 
 /// SIMD vector width (number of f32 lanes) used for dot-product and accumulation loops.
 const simd_width: usize = 8;
@@ -427,7 +428,7 @@ test "sdpa single head single token" {
     var attn_out: [4]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -470,7 +471,7 @@ test "sdpa multi-token with GQA" {
     var attn_out: [8]f32 = @splat(0); // 2 heads × 4 dims
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -562,7 +563,7 @@ test "sdpa asymmetric kv types" {
     var attn_out: [hd]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -616,7 +617,7 @@ test "sdpa nvfp4_ds_mla 512-d generate path" {
     var attn_out: [hd]f32 = @splat(0);
     var scores: [8]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -669,7 +670,7 @@ test "sdpa exercises SIMD path with hd=16" {
     var attn_out: [(nh * hd)]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -715,7 +716,7 @@ test "sdpa windowed attention excludes tokens outside window" {
     var attn_out: [hd]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -891,7 +892,7 @@ test "fuzz: all attention functions" {
     // scaledDotProductAttentionTiered, pagedAttention, TieredSdpaInfo.
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
-            const BackendState = @import("../backend/backend.zig").BackendState;
+            const BackendState = backend_mod.BackendState;
             const manager = @import("../kvcache/manager.zig");
 
             // Fixed geometry: 1 head, 1 KV head, hd=8 (covers SIMD path)
@@ -1070,7 +1071,7 @@ test "windowed sdpa attends to the window, not the whole sequence" {
     var attn_out: [hd]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};
@@ -1130,7 +1131,7 @@ test "windowed sdpa matches the unwindowed result when the window covers everyth
     var out_plain: [hd]f32 = @splat(0);
     var scores: [64]f32 = @splat(0);
 
-    const BackendState = @import("../backend/backend.zig").BackendState;
+    const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     var bs = BackendState{};

@@ -35,6 +35,8 @@ pub const DFlash2Model = if (build_options.enable_dflash2) @import("dflash2.zig"
 /// DeepSeek V4 MTP heads loaded from a separate safetensors file.
 /// Import from this dispatcher, not `ds4_mtp.zig`.
 pub const MtpWeights = @import("ds4_mtp.zig").MtpWeights;
+/// One MTP tensor entry. Import from this dispatcher, not `ds4_mtp.zig`.
+pub const MtpTensor = @import("ds4_mtp.zig").MtpTensor;
 
 /// Buffer size for constructing companion tensor names (e.g., ".scales", ".biases").
 pub const tensor_name_buf_size: usize = 256;
