@@ -1230,14 +1230,19 @@ pub fn extractFormInt(allocator: Allocator, body: []const u8, field: []const u8)
 
 /// Parse and clamp sampling parameters from a URL-encoded form body into `out`.
 /// Negative temperature is treated as 0 (greedy). top_p is clamped to [0, 1].
+/// min_p and seed match the JSON parser (`parseSampling`): both doors set the
+/// same SamplingParams, so a form client that sends them must not be dropped.
 pub fn parseFormSampling(allocator: Allocator, out: *SamplingParams, body: []const u8) void {
     const raw_temp = extractFormFloat(allocator, body, "temperature") orelse 0;
     const raw_top_p = extractFormFloat(allocator, body, "top_p") orelse 1.0;
     const raw_top_k = extractFormInt(allocator, body, "top_k") orelse 0;
+    const raw_min_p = extractFormFloat(allocator, body, "min_p") orelse 0;
     out.* = .{
         .temperature = if (std.math.isFinite(raw_temp)) std.math.clamp(raw_temp, 0, max_temperature) else 0,
         .top_k = @intCast(@min(raw_top_k, max_top_k)),
         .top_p = if (std.math.isFinite(raw_top_p)) std.math.clamp(raw_top_p, 0, 1.0) else 1.0,
+        .min_p = if (std.math.isFinite(raw_min_p)) std.math.clamp(raw_min_p, 0, 1.0) else 0,
+        .seed = if (extractFormInt(allocator, body, "seed")) |s| @intCast(s) else null,
     };
 }
 
@@ -2018,6 +2023,19 @@ test "parseFormSampling clamps values" {
     var s5 = SamplingParams{};
     parseFormSampling(std.testing.allocator, &s5, "top_k=9999");
     try std.testing.expectEqual(@as(u32, 1024), s5.top_k);
+
+    // min_p and seed match parseSampling; absent seed stays null (auto-seed).
+    var s6 = SamplingParams{};
+    parseFormSampling(std.testing.allocator, &s6, "min_p=0.05&seed=42");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), s6.min_p, 0.001);
+    try std.testing.expectEqual(@as(?u64, 42), s6.seed);
+    try std.testing.expect(s2.seed == null);
+    try std.testing.expectEqual(@as(f32, 0), s2.min_p);
+
+    // min_p clamped to [0, 1] like top_p.
+    var s7 = SamplingParams{};
+    parseFormSampling(std.testing.allocator, &s7, "min_p=2.0");
+    try std.testing.expectEqual(@as(f32, 1.0), s7.min_p);
 }
 
 test "extractJsonImage with OpenAI format" {

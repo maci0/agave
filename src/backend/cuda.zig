@@ -1963,13 +1963,16 @@ pub const CudaBackend = struct {
         self.launch(self.fn_rope, grid, block_size, 0, &params);
     }
 
-    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text).
+    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text);
+    /// vision positions fall back to the CPU kernel (Metal does the same).
     pub fn ropeMrope(self: *CudaBackend, x: [*]f32, t_pos: usize, h_pos: usize, w_pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
         if (t_pos == h_pos and h_pos == w_pos) {
             self.rope(x, t_pos, n_heads, head_dim, rope_dim, theta);
             return;
         }
-        @panic("ropeMrope: 3D multimodal RoPE is implemented for CPU and Metal only");
+        self.flushActivations();
+        self.cpu.ropeMrope(x, t_pos, h_pos, w_pos, n_heads, head_dim, rope_dim, theta);
+        self.invalidateAct(x);
     }
 
     /// Embedding lookup, CPU is faster than GPU dispatch for single-row read.

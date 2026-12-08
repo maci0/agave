@@ -2251,13 +2251,16 @@ pub const VulkanBackend = struct {
         self.dispatch(self.pipe_rope, &bufs, &sizes, @ptrCast(&params), 20, @intCast(grid));
     }
 
-    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text).
+    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text);
+    /// vision positions fall back to the CPU kernel (Metal does the same).
     pub fn ropeMrope(self: *VulkanBackend, x: [*]f32, t_pos: usize, h_pos: usize, w_pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
         if (t_pos == h_pos and h_pos == w_pos) {
             self.rope(x, t_pos, n_heads, head_dim, rope_dim, theta);
             return;
         }
-        @panic("ropeMrope: 3D multimodal RoPE is implemented for CPU and Metal only");
+        self.sync();
+        var cpu = CpuBackend{};
+        cpu.ropeMrope(x, t_pos, h_pos, w_pos, n_heads, head_dim, rope_dim, theta);
     }
 
     /// Embedding lookup via GPU shader (eliminates CPU fallback).

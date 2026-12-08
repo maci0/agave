@@ -1251,13 +1251,16 @@ pub const WebGpuBackend = struct {
         self.cacheGpuResult(data, data_buf, size);
     }
 
-    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text).
+    /// 3D multimodal RoPE. Discrete GPU path only handles T=H=W (text);
+    /// vision positions fall back to the CPU kernel (Metal does the same).
     pub fn ropeMrope(self: *WebGpuBackend, data: [*]f32, t_pos: usize, h_pos: usize, w_pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
         if (t_pos == h_pos and h_pos == w_pos) {
             self.rope(data, t_pos, n_heads, head_dim, rope_dim, theta);
             return;
         }
-        @panic("ropeMrope: 3D multimodal RoPE is implemented for CPU and Metal only");
+        self.sync();
+        var cpu = CpuBackend{};
+        cpu.ropeMrope(data, t_pos, h_pos, w_pos, n_heads, head_dim, rope_dim, theta);
     }
 
     /// Embedding table lookup: copy row `token_id` from table into output.
