@@ -40,7 +40,7 @@ them must rely on network-level isolation. See T1 in
 
 Peer discovery has **no port of its own**: it reuses the parallel group's
 TCP data-port base. `discoverPeer` (`src/parallel/peer_discovery.zig:65`)
-takes that same base from `src/main.zig` (`:3500`, `:3526`); rank 0 binds
+takes that same base from `src/main.zig` (`:3638`, `:3664`); rank 0 binds
 UDP `port` on all interfaces (`discoverAsRank0` `src/parallel/peer_discovery.zig:102`; workers use `discoverAsWorker` `:377`) while broadcasting the beacon to UDP `port + 1`
 (`:127`). For tensor parallelism
 that is UDP 49454/49455; for pipeline parallelism, UDP 49455/49456. A
@@ -78,16 +78,16 @@ writes over the binary:
   an auth-only bucket (`auth_throttle_rpm` `src/server/server.zig:159`)
   counts 401s and, once empty, answers 429 before credential checks
   (`authRetryAfter` `src/server/rate_limiter.zig:185`, gate
-  `src/server/server.zig:2756`), without capping legitimate inference.
+  `src/server/server.zig:2823`), without capping legitimate inference.
 - **`POST /v1/kv_cache` writes model state.** Any API-key holder can post a
   right-sized f32 blob and have it installed into a free KV sequence
-  (`src/server/server.zig:802` `importKvState`; per-layer length bounds in
+  (`src/server/server.zig:815` `importKvState`; per-layer length bounds in
   `importKvPrefix` `src/models/gemma4.zig:1789`). Lengths are checked,
   provenance is not, so injected hidden state is indistinguishable from a
   legitimate warm-start blob, and the next export hands it to any holder as
   if model-generated. No scheduled generation attends to
   imported KV (the scheduler starts each request at its own position,
-  `src/server/server.zig:5102` `setKvSeqLen`); the exposure is substitution of the
+  `src/server/server.zig:5171` `setKvSeqLen`); the exposure is substitution of the
   exported blob rather than poisoned answers through the scheduler. Give
   import-only callers a separate key (none exist yet), or leave the route
   off on a multi-holder deployment. See T10 in
@@ -105,17 +105,17 @@ writes over the binary:
   retrieved document, a shared conversation, a page someone pastes in --
   can try to make the model emit a `<tool_call>` block, which the server
   parses and hands back for the *caller* to execute
-  (`nextAllowedToolCall` `src/server/server.zig:2076`). No key is involved
+  (`nextAllowedToolCall` `src/server/server.zig:2143`). No key is involved
   in that, and holding the key does not reduce it. The server does stop
   the obvious versions: the tags are stripped from prompt text before the
   model sees it (`collectControlTokens` `src/chat_template.zig:422`,
   reasoning delimiters `:435-436`), a template failure fails closed with a
-  500 instead of a raw fallback (`src/server/server.zig:3000`), only a tool the request
+  500 instead of a raw fallback (`src/server/server.zig:3067`), only a tool the request
   declared survives the parse (`toolCallNameAllowed`
-  `src/server/server.zig:2026`), arguments are checked against that tool's declared
-  schema when it carries one (`declaredToolSchema` `src/server/server.zig:2110`, applied in
-  `nextAllowedToolCall` `src/server/server.zig:2092`; `toolArgsConforming`
-  `src/server/json.zig:307`), and one turn returns at most 32 calls
+  `src/server/server.zig:2093`), arguments are checked against that tool's declared
+  schema when it carries one (`declaredToolSchema` `src/server/server.zig:2177`, applied in
+  `nextAllowedToolCall` `src/server/server.zig:2159`; `toolArgsConforming`
+  `src/server/json.zig:313`), and one turn returns at most 32 calls
   (`max_tool_calls_per_response` `src/server/server.zig:122`). What remains is
   the part that matters: a caller that declares a shell or file-write tool
   and feeds untrusted text into the same prompt has given that text a
@@ -124,20 +124,20 @@ writes over the binary:
   server-side schema conformance narrows which argument shapes reach it, it does
   not authorize them. Model output rendered in the web UI likewise cannot load
   remote images: only `data:`/`blob:` image sources survive
-  (`nameImages` `src/web/chat/markdown.ts:195`). See T13 in
+  (`nameImages` `src/web/chat/markdown.ts:194`). See T13 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **Same-host multi-rank runs share fixed shm names.** `/agave_0to1` and
-  `/agave_1to0` (`src/parallel/transport.zig` `setupShm` `:355`)
+  `/agave_1to0` (`src/parallel/transport.zig` `setupShm` `:353`)
   are mode 0600, so any other process running as the same uid can read or
   inject tensors. See T6.
 - **`agave update` overwrites the installed binary.** It is the only code
   path that writes a file the user then executes (`replaceVerified`
-  `src/update.zig:204`, `replaceExecutable` `:432`). The download must be
-  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:137`) and must
-  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:169`; verdict
-  `decide` `:188`), remote tag text with control bytes is rejected
-  (`tagSafe` `:248`, `InvalidTag`), and the asset and its parent directory
-  are fsynced before the success report (`syncFd` `:231,242`). The
+  `src/update.zig:205`, `replaceExecutable` `:435`). The download must be
+  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:138`) and must
+  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:170`; verdict
+  `decide` `:189`), remote tag text with control bytes is rejected
+  (`tagSafe` `:249`, `InvalidTag`), and the asset and its parent directory
+  are fsynced before the success report (`syncFd` `:232,242`). The
   sidecar is fetched from
   the same release in the same run and is not signed. That is transfer
   integrity, not publisher identity: anything that controls the release, the
