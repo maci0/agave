@@ -109,7 +109,7 @@ examples below are the output of `agave --help`.
        --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
        --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
        --rank <N>            This node's rank for TP/PP/disagg [default: 0]
-       --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]; rccl/rdma/udp/grpc rejected until implemented
+       --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
        --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
  
  SPECULATIVE DECODING:

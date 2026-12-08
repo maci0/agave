@@ -58,9 +58,7 @@ All distributed communication goes through `src/parallel/transport.zig`. Four tr
 | **TCP** | BSD sockets, full send/recv loops | Cross-node, no RDMA | ~10 Gbps |
 | **POSIX shm** | `shm_open` + `mmap`, atomic spin-wait | Same-node, zero-copy | Memory bandwidth |
 | **NCCL** | `dlopen("libnccl.so.2")`, GPU-direct | CUDA multi-GPU, RoCE RDMA | Up to 400 Gbps |
-| **RCCL** (declared only) | AMD's NCCL equivalent | ROCm multi-GPU | n/a |
-
-RCCL (`rccl`) is declared in `TransportKind`; `--transport rccl` resolves to it and the CLI rejects it as not implemented (like `rdma`/`udp`/`grpc`). `Transport.init` returns `error.NotImplemented` for any kind other than tcp, shm, and nccl (`src/parallel/transport.zig:235`). The row above records the intended mechanism, not a shipped transport. An implementation would mirror NCCL's API and `dlopen("librccl.so")`.
+There is no RCCL transport: `TransportKind` has only `tcp`, `shm`, and `nccl`, and `--transport rccl` is rejected as an unknown value. An implementation would mirror NCCL's API and `dlopen("librccl.so")`.
 
 Auto-selection (`--transport auto`): same-node peers (`localhost`/`127.0.0.1`) → shm, otherwise → tcp.
 

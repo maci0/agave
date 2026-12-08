@@ -72,7 +72,7 @@ const shm_PROT_RW: c_int = 0x1 | 0x2;
 const shm_MAP_SHARED: c_int = 0x01;
 
 /// Kind of tensor-parallel link between ranks.
-pub const TransportKind = enum { tcp, shm, nccl, rccl };
+pub const TransportKind = enum { tcp, shm, nccl };
 
 /// SIMD-accelerated element-wise add: dst[i] += src[i] for n floats.
 fn simdAddF32(dst: [*]f32, src: [*]const f32, n: usize) void {
@@ -254,9 +254,7 @@ pub const Transport = struct {
     cuda_get_dev_ptr: ?*const fn (*anyopaque, [*]const f32) u64 = null,
 
     /// Create a transport instance for the given backend kind, rank, and world size.
-    /// Returns `error.NotImplemented` for unsupported transport kinds (currently only tcp, shm, nccl).
     pub fn init(allocator: Allocator, kind: TransportKind, rank: u32, world_size: u32) !Transport {
-        if (kind != .tcp and kind != .shm and kind != .nccl) return error.NotImplemented;
         return .{ .kind = kind, .rank = rank, .world_size = world_size, .allocator = allocator };
     }
 
@@ -953,11 +951,10 @@ test "TransportKind enum has all expected variants" {
     // Tag names must match the public transport surface (not tautological self-equality).
     const info = @typeInfo(TransportKind).@"enum";
     const fields = info.field_names;
-    try std.testing.expectEqual(@as(usize, 4), fields.len);
+    try std.testing.expectEqual(@as(usize, 3), fields.len);
     try std.testing.expectEqualStrings("tcp", @tagName(TransportKind.tcp));
     try std.testing.expectEqualStrings("shm", @tagName(TransportKind.shm));
     try std.testing.expectEqualStrings("nccl", @tagName(TransportKind.nccl));
-    try std.testing.expectEqualStrings("rccl", @tagName(TransportKind.rccl));
     // Every declared field name must be one of the known kinds.
     inline for (info.field_names, info.field_values) |field_name, field_value| {
         const kind: TransportKind = @fromBackingInt(@intCast(field_value));
@@ -981,11 +978,6 @@ test "Transport.init shm" {
     defer t.deinit();
     try std.testing.expectEqual(TransportKind.shm, t.kind);
     try std.testing.expectEqual(@as(u32, 1), t.rank);
-}
-
-test "Transport.init rccl returns NotImplemented" {
-    const allocator = std.testing.allocator;
-    try std.testing.expectError(error.NotImplemented, Transport.init(allocator, .rccl, 0, 2));
 }
 
 test "Transport: empty batch paths are no-ops when unconnected" {

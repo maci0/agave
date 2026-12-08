@@ -32,7 +32,7 @@ const ExpertCache = @import("expert_cache.zig").ExpertCache;
 const Backend = backend_mod.Backend;
 const BackendState = backend_mod.BackendState;
 const BackendChoice = backend_mod.BackendChoice;
-const TransportChoice = enum { auto, tcp, shm, nccl, rccl, rdma, udp, grpc };
+const TransportChoice = enum { auto, tcp, shm, nccl };
 const ThreadPool = @import("thread_pool.zig").ThreadPool;
 const Format = format_mod.Format;
 const GGUFFile = format_mod.GGUFFile;
@@ -606,7 +606,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "pp", .kind = .option, .help = "Pipeline parallelism stages [default: 1]." },
     .{ .long = "peers", .kind = .option, .help = "TP peer addresses for distributed inference (e.g. 192.168.0.212:9999)." },
     .{ .long = "rank", .kind = .option, .help = "This node's rank for TP/PP/disagg [default: 0]." },
-    .{ .long = "transport", .kind = .option, .help = "IPC transport: auto, tcp, shm, nccl [default: auto]. rccl/rdma/udp/grpc are rejected until implemented." },
+    .{ .long = "transport", .kind = .option, .help = "IPC transport: auto, tcp, shm, nccl [default: auto]." },
     .{ .long = "ctx-size", .kind = .option, .help = "Context window size; 0 = full, auto = fit to memory [default: 4096 or model limit, whichever is smaller]." },
     .{ .long = "allow-cpu-fallback", .help = "Accepted for compatibility; not implemented. GPU backends fail closed on missing kernels (the flag only warns)." },
     .{ .long = "mmap", .help = "Skip the eager page-in warmup; weights stay mmap'd either way." },
@@ -1839,10 +1839,6 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
                 eprint("  Valid options: auto, tcp, shm, nccl\n", .{});
                 usageExit();
             };
-            if (choice == .rccl or choice == .rdma or choice == .udp or choice == .grpc) {
-                eprint("Error: transport '{s}' is not implemented (use auto, tcp, shm, or nccl)\n", .{t});
-                usageExit();
-            }
             break :blk choice;
         } else .auto,
         .pp_degree = parseU32(res.option("pp"), "pp") orelse 1,
@@ -2010,13 +2006,11 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 const TransportMod = @import("parallel/transport.zig");
 const peer_link = @import("parallel/peer_link.zig");
 
-fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) error{TransportNotImplemented}!TransportMod.TransportKind {
+fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) TransportMod.TransportKind {
     return switch (choice) {
         .tcp => .tcp,
         .shm => .shm,
         .nccl => .nccl,
-        .rccl => .rccl,
-        .rdma, .udp, .grpc => error.TransportNotImplemented,
         .auto => {
             const is_local = std.mem.eql(u8, peers_str, "localhost") or std.mem.eql(u8, peers_str, "127.0.0.1");
             const resolved: TransportMod.TransportKind = if (is_local) .shm else .tcp;
@@ -2030,10 +2024,7 @@ fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) error{Tr
 /// Returns null when the link cannot be established; the caller owns the
 /// returned transport.
 fn setupTransport(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, choice: TransportChoice, port_base: u16, be_union: anytype) ?*TransportMod.Transport {
-    const kind = resolveTransportKind(choice, peers_str) catch {
-        std.log.err("transport '{s}' is not implemented (use auto, tcp, shm, or nccl)", .{@tagName(choice)});
-        return null;
-    };
+    const kind = resolveTransportKind(choice, peers_str);
     return peer_link.setup(allocator, peers_str, rank, world_size, kind, port_base, be_union);
 }
 
@@ -2698,7 +2689,7 @@ const usage_text =
     \\      --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
     \\      --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
     \\      --rank <N>            This node's rank for TP/PP/disagg [default: 0]
-    \\      --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]; rccl/rdma/udp/grpc rejected until implemented
+    \\      --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
     \\      --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
     \\
     \\SPECULATIVE DECODING:
@@ -6471,19 +6462,17 @@ test "distributedLockstep when tp or pp is a pair" {
 }
 
 test "resolveTransportKind explicit" {
-    try std.testing.expectEqual(TransportMod.TransportKind.tcp, try resolveTransportKind(.tcp, "10.0.0.1"));
-    try std.testing.expectEqual(TransportMod.TransportKind.shm, try resolveTransportKind(.shm, "10.0.0.1"));
-    try std.testing.expectEqual(TransportMod.TransportKind.nccl, try resolveTransportKind(.nccl, "10.0.0.1"));
-    try std.testing.expectEqual(TransportMod.TransportKind.rccl, try resolveTransportKind(.rccl, "10.0.0.1"));
-    try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.rdma, "10.0.0.1"));
-    try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.udp, "10.0.0.1"));
-    try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.grpc, "10.0.0.1"));
+    try std.testing.expectEqual(TransportMod.TransportKind.tcp, resolveTransportKind(.tcp, "10.0.0.1"));
+    try std.testing.expectEqual(TransportMod.TransportKind.shm, resolveTransportKind(.shm, "10.0.0.1"));
+    try std.testing.expectEqual(TransportMod.TransportKind.nccl, resolveTransportKind(.nccl, "10.0.0.1"));
+    // Unimplemented names (rccl/rdma/udp/grpc) have no TransportChoice variant,
+    // so the CLI rejects them as unknown instead of resolving to a dead kind.
 }
 
 test "resolveTransportKind auto localhost" {
-    try std.testing.expectEqual(TransportMod.TransportKind.shm, try resolveTransportKind(.auto, "localhost"));
-    try std.testing.expectEqual(TransportMod.TransportKind.shm, try resolveTransportKind(.auto, "127.0.0.1"));
-    try std.testing.expectEqual(TransportMod.TransportKind.tcp, try resolveTransportKind(.auto, "10.0.0.2"));
+    try std.testing.expectEqual(TransportMod.TransportKind.shm, resolveTransportKind(.auto, "localhost"));
+    try std.testing.expectEqual(TransportMod.TransportKind.shm, resolveTransportKind(.auto, "127.0.0.1"));
+    try std.testing.expectEqual(TransportMod.TransportKind.tcp, resolveTransportKind(.auto, "10.0.0.2"));
 }
 
 test "isKnownShort recognizes valid short flags" {
@@ -6749,11 +6738,11 @@ test "fuzz: main.zig pure functions" {
             // peer_link.parsePeerAddr with random strings
             _ = peer_link.parsePeerAddr(ip_buf[0..s_len], smith.valueWithHash(u16, 2));
 
-            // resolveTransportKind all choices (unimplemented transports return error, not exit)
-            const choices = [_]TransportChoice{ .auto, .tcp, .shm, .nccl, .rccl, .rdma, .udp, .grpc };
+            // resolveTransportKind all choices
+            const choices = [_]TransportChoice{ .auto, .tcp, .shm, .nccl };
             for (choices) |c| {
-                _ = resolveTransportKind(c, "localhost") catch {};
-                _ = resolveTransportKind(c, "10.0.0.1") catch {};
+                _ = resolveTransportKind(c, "localhost");
+                _ = resolveTransportKind(c, "10.0.0.1");
             }
 
             // parseUint null/valid paths

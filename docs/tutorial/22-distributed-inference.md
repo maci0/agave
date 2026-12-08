@@ -67,12 +67,12 @@ TP and PP are orthogonal splits (one cuts across a layer, the other cuts across 
 
 ## 5. Transport: How Ranks Actually Talk
 
-Every collective in the sections above (`allReduceAdd`, `sendBuf`, `recvBuf`) is a method on `Transport` (`src/parallel/transport.zig`), and every one of them dispatches on `self.kind`, a `TransportKind` enum with four values:
+Every collective in the sections above (`allReduceAdd`, `sendBuf`, `recvBuf`) is a method on `Transport` (`src/parallel/transport.zig`), and every one of them dispatches on `self.kind`, a `TransportKind` enum with three values:
 
 - **`tcp`**: plain BSD sockets, blocking `send`/`recv` loops. Works across nodes over any IP network. `allReduceAdd` over TCP sends the local buffer, receives the peer's buffer into a scratch allocation, and adds them element-wise with a SIMD-accelerated loop (`simdAddF32`, 8-wide `@Vector`).
 - **`shm`**: POSIX shared memory (`shm_open` + `mmap`), for two ranks on the same machine. Each rank pair gets two named regions, one per direction (`/agave_0to1`, `/agave_1to0`), each with a small atomic-flag header (`ShmHeader.ready`) that the sender sets and the receiver clears. Send and receive are bounded spin-loops on that flag rather than syscalls, zero-copy once the mapping exists.
 - **`nccl`**: NVIDIA's collective communication library, loaded at runtime via `std.DynLib.open("libnccl.so.2")` rather than linked at compile time (keeping the zero-external-dependencies build intact; NCCL is an optional runtime plugin, not a build dependency). On the GPU path, `allReduceAdd` hands NCCL a device pointer directly, no host round-trip, when the caller's activation buffer is already resident on-device.
-- **`rccl`**: declared as a fourth `TransportKind` variant, and that's it. There's no dlopen path, no function-pointer table, nothing. `Transport.init()` accepts `tcp`, `shm`, and `nccl` and rejects everything else; today that "everything else" is `rccl` alone, and it fails immediately with `error.NotImplemented`. AMD ROCm multi-GPU has no distributed path yet.
+- **`rccl`**: there is no RCCL variant. `TransportKind` has only `tcp`, `shm`, and `nccl`, and `--transport rccl` is rejected as unknown. AMD ROCm multi-GPU has no distributed path yet.
 
 Picking a transport is fundamentally a question of topology: are the ranks on the same machine, or different machines? Same-machine ranks can use `shm`'s zero-copy memory bandwidth; different machines need an actual network, `tcp` at minimum, or `nccl` if both sides have NVIDIA GPUs and RDMA-capable NICs. The concept of an automatic choice (same-node peers resolve to `shm`, everything else falls back to `tcp`) exists in the launch layer; see [PARALLELISM.md](../PARALLELISM.md) for the exact flag and detection rule.
 
@@ -152,7 +152,7 @@ agave model.gguf --tp 2 --pp 2 --rank 0 --peers 192.168.0.2
 - **Transport choice must match physical topology, or it's slow (or wrong) at the wrong layer.** `shm` requires both ranks to be processes on the same machine, since it's built on `shm_open`/`mmap` of a named segment in the local filesystem's shared-memory namespace; pointing it across two different nodes just fails to find the segment. Choosing `tcp` for two ranks that *are* on the same node is not incorrect, only needlessly slow: it pays full socket send/recv overhead for data that `shm`'s zero-copy mapping could move at memory bandwidth instead.
 - **Only two ranks are supported, full stop.** Every SHM region name (`/agave_0to1`, `/agave_1to0`) and every TCP connection (`self.tcp_fds[0]`) in `transport.zig` assumes exactly one peer. There is no ring or tree all-reduce for three or more ranks; `max_peers` exists in the source as a size-8 array bound, but nothing above two ranks is wired to actually use those extra slots.
 - **Only the FFN block is genuinely tensor-parallel today.** As covered in section 2, attention always runs at `tp_degree = 1` because per-rank KV cache splitting isn't implemented. Expect TP speedup (or memory savings) proportional to the FFN block's share of the layer, not the whole layer, and don't expect attention-heavy configurations to benefit as much as the FFN math alone would suggest.
-- **RCCL is a name in an enum, nothing more.** `TransportKind.rccl` exists so code can pattern-match on it and so future work has a slot to fill in, but `Transport.init()` returns `error.NotImplemented` for it unconditionally. There's no partial ROCm collective path to fall back to.
+- **RCCL does not exist.** There is no `TransportKind.rccl` variant and no partial ROCm collective path to fall back to.
 
 **In the code:** [`parallel` transport and sharding](../../src/parallel/transport.zig), [`Qwen35Model.forward()` TP/PP wiring](../../src/models/qwen35.zig), [`Ds4Model.forward()` PP + expert-parallel TP](../../src/models/deepseek4.zig), [`TpGroup`, rank-0-only, unused](../../src/models/tp.zig), [`device discovery`](../../src/devices/discovery.zig)
 
@@ -188,6 +188,6 @@ last stage samples the token, relays it back if PP
 
 **PP (pipeline parallelism)**: Splitting the transformer's layers themselves into contiguous ranges, one range per rank, and relaying the activation forward (and the sampled token backward) between ranks each decode step.
 
-**Transport**: The `src/parallel/transport.zig` abstraction that dispatches all-reduce and send/recv calls to one of `tcp`, `shm`, or `nccl`; `rccl` is declared but not implemented.
+**Transport**: The `src/parallel/transport.zig` abstraction that dispatches all-reduce and send/recv calls to one of `tcp`, `shm`, or `nccl`.
 
 **world_size**: The total number of ranks participating in a distributed job.

@@ -262,7 +262,7 @@ pub inline fn fp8e5m2ToF32(val: u8) f32 {
 }
 
 /// Dequantize tensor data to f32.
-/// Handles f32 (pass-through), bf16, f16, q8_0, q4_0, iq4_nl, and iq4_xs.
+/// Handles f32 (pass-through), bf16, f16, q8_0, q4_0, q4_1, q5_0, iq4_nl, and iq4_xs.
 /// IQ2/IQ3/IQ1 codebook formats and other unsupported dtypes zero the output
 /// (with a warning for the `else` path) rather than panic; this is the LoRA
 /// merge / direct-read path where crashing on rare quants is worse than skip.
@@ -336,6 +336,48 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
                     output[b * quant_block_elems + j] = scale * @as(f32, @floatFromInt(@as(i8, @intCast(byte & 0xF)) - 8));
                     if (b * quant_block_elems + j + quant_block_elems / 2 < n) {
                         output[b * quant_block_elems + j + quant_block_elems / 2] = scale * @as(f32, @floatFromInt(@as(i8, @intCast(byte >> 4)) - 8));
+                    }
+                }
+            }
+        },
+        .q4_1 => {
+            // Q4_1: 20 bytes/32 elements. f16 scale + f16 min + 16 nibble bytes.
+            // Split packing like Q4_0; value = nibble * scale + min (unsigned nibbles).
+            const n_blocks = @divCeil(n, quant_block_elems);
+            for (0..n_blocks) |b| {
+                const blk = data[b * q4_1_block_bytes ..];
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, blk[0..2], .little))));
+                const min_v: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, blk[2..4], .little))));
+                const nibbles = blk[4..];
+                const count = @min(quant_block_elems, n - b * quant_block_elems);
+                for (0..@min(quant_block_elems / 2, count)) |j| {
+                    const byte = nibbles[j];
+                    output[b * quant_block_elems + j] = @as(f32, @floatFromInt(byte & 0xF)) * scale + min_v;
+                    if (b * quant_block_elems + j + quant_block_elems / 2 < n) {
+                        output[b * quant_block_elems + j + quant_block_elems / 2] = @as(f32, @floatFromInt(byte >> 4)) * scale + min_v;
+                    }
+                }
+            }
+        },
+        .q5_0 => {
+            // Q5_0: 22 bytes/32 elements. f16 scale + u32 high bits + 16 nibble bytes.
+            // value = scale * ((nibble | (high_bit << 4)) - 16), matching gemvQ5_0.
+            const n_blocks = @divCeil(n, quant_block_elems);
+            for (0..n_blocks) |b| {
+                const blk = data[b * q5_0_block_bytes ..];
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, blk[0..2], .little))));
+                const qh = std.mem.readInt(u32, blk[2..6], .little);
+                const nibbles = blk[6..];
+                const count = @min(quant_block_elems, n - b * quant_block_elems);
+                for (0..@min(quant_block_elems / 2, count)) |j| {
+                    const byte = nibbles[j];
+                    const hb_lo: u8 = @truncate((qh >> @intCast(j)) & 1);
+                    const hb_hi: u8 = @truncate((qh >> @intCast(j + 16)) & 1);
+                    const v_lo: i32 = @as(i32, @intCast((byte & 0xF) | (hb_lo << 4))) - 16;
+                    const v_hi: i32 = @as(i32, @intCast((byte >> 4) | (hb_hi << 4))) - 16;
+                    output[b * quant_block_elems + j] = scale * @as(f32, @floatFromInt(v_lo));
+                    if (b * quant_block_elems + j + quant_block_elems / 2 < n) {
+                        output[b * quant_block_elems + j + quant_block_elems / 2] = scale * @as(f32, @floatFromInt(v_hi));
                     }
                 }
             }
@@ -759,6 +801,35 @@ test "dequantToF32 q4_0 partial trailing block" {
     dequantToF32(&output, &block, .q4_0, n);
     for (0..n) |i| {
         const expected: f32 = if (i < quant_block_elems / 2) -5.0 else 7.0;
+        try std.testing.expectApproxEqAbs(expected, output[i], 0.01);
+    }
+}
+
+test "dequantToF32 q4_1" {
+    // 20 bytes/32 elements: f16 scale + f16 min + 16 nibble bytes, split packing.
+    var block: [q4_1_block_bytes]u8 align(2) = undefined;
+    std.mem.writeInt(u16, block[0..2], 0x3C00, .little); // f16 scale = 1.0
+    std.mem.writeInt(u16, block[2..4], 0xC000, .little); // f16 min = -2.0
+    for (4..q4_1_block_bytes) |i| block[i] = 0xF3;
+    var output: [quant_block_elems]f32 = undefined;
+    dequantToF32(&output, &block, .q4_1, quant_block_elems);
+    for (0..quant_block_elems) |i| {
+        const expected: f32 = if (i < quant_block_elems / 2) 1.0 else 13.0;
+        try std.testing.expectApproxEqAbs(expected, output[i], 0.01);
+    }
+}
+
+test "dequantToF32 q5_0" {
+    // 22 bytes/32 elements: f16 scale + u32 qh + 16 nibble bytes.
+    // Bytes 0xF3, qh bits 0..15 set, bits 16..31 clear: lo (3|16)-16 = 3, hi 15-16 = -1.
+    var block: [q5_0_block_bytes]u8 align(2) = undefined;
+    std.mem.writeInt(u16, block[0..2], 0x3C00, .little); // f16 scale = 1.0
+    std.mem.writeInt(u32, block[2..6], 0x0000FFFF, .little);
+    for (6..q5_0_block_bytes) |i| block[i] = 0xF3;
+    var output: [quant_block_elems]f32 = undefined;
+    dequantToF32(&output, &block, .q5_0, quant_block_elems);
+    for (0..quant_block_elems) |i| {
+        const expected: f32 = if (i < quant_block_elems / 2) 3.0 else -1.0;
         try std.testing.expectApproxEqAbs(expected, output[i], 0.01);
     }
 }
