@@ -394,6 +394,14 @@ fn prefetchRegion(data: [*]const u8, len: usize) void {
 
 /// GGUF file format implementation, re-exported so callers use format.zig as the single import.
 pub const GGUFFile = @import("gguf.zig").GGUFFile;
+/// GGUF tensor metadata, re-exported for `lora.zig` merge code that operates
+/// on `GGUFFile.tensors` directly. Distinct from `TensorInfo` above (the
+/// format-agnostic view); a `gguf.TensorInfo` is not a `format.TensorInfo`.
+pub const GgufTensorInfo = @import("gguf.zig").TensorInfo;
+/// GGUF metadata value union, re-exported for `lora.zig` test fixtures.
+pub const GgufMetaValue = @import("gguf.zig").MetaValue;
+/// GGUF raw type tag, re-exported for `lora.zig` test fixtures.
+pub const GgmlType = @import("gguf.zig").GGMLType;
 
 /// Resolve the per-layer prefetch plan for a loader, building it on first use.
 /// Every weight tensor's page range is resolved once here, so

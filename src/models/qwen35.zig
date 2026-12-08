@@ -29,7 +29,7 @@ const TensorInfo = format_mod.TensorInfo;
 const Model = model_mod.Model;
 const Allocator = std.mem.Allocator;
 const PagedKvCache = kvcache.PagedKvCache;
-const SeqBlockTable = kvcache.SeqBlockTable;
+const SeqBlockTable = @import("../kvcache/view.zig").SeqBlockTable;
 
 /// Maximum DeltaNet V-heads validated at runtime (assert).
 const max_ssm_v_heads: usize = 128;
@@ -103,7 +103,7 @@ pub const Qwen35Model = struct {
     pp_degree: u32 = 1,
     pp_transport: ?*TransportMod.Transport = null,
     tp_kv_cache_rank1: ?PagedKvCache = null, // second KV cache for TP rank 1
-    tp_seq_table_rank1: ?kvcache.SeqBlockTable = null,
+    tp_seq_table_rank1: ?SeqBlockTable = null,
 
     /// True when weights are MLX quantized (SafeTensors U32 packed).
     is_mlx: bool = false,

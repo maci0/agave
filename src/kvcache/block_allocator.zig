@@ -7,7 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kvcache = @import("manager.zig");
 const PagedKvCache = kvcache.PagedKvCache;
-const SeqBlockTable = kvcache.SeqBlockTable;
+const SeqBlockTable = @import("view.zig").SeqBlockTable;
 const TieredKvCache = @import("tiered.zig").TieredKvCache;
 
 /// Shared helper: allocate a new SeqBlockTable with empty block tables for all layers.

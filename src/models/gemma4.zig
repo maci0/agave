@@ -40,7 +40,7 @@ const TensorInfo = format_mod.TensorInfo;
 const Model = model_mod.Model;
 const Allocator = std.mem.Allocator;
 const PagedKvCache = kvcache.PagedKvCache;
-const SeqBlockTable = kvcache.SeqBlockTable;
+const SeqBlockTable = @import("../kvcache/view.zig").SeqBlockTable;
 
 // ── Named constants ──────────────────────────────────────────────
 

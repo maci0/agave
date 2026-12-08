@@ -19,7 +19,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const gguf = @import("format/gguf.zig");
+const gguf = @import("format/format.zig");
 const quant = @import("ops/quant.zig");
 const backend_mod = @import("backend/backend.zig");
 
@@ -128,7 +128,7 @@ fn applyLoraGgufFile(
 
         const scale = alpha / @as(f32, @floatFromInt(rank));
 
-        const base_ti: *gguf.TensorInfo = blk: {
+        const base_ti: *gguf.GgufTensorInfo = blk: {
             if (base_gguf.tensors.getPtr(base_suffix)) |p| break :blk p;
             var w_buf: [512]u8 = undefined;
             const w_name = std.mem.print(&w_buf, "{s}.weight", .{base_suffix}) catch {
@@ -270,8 +270,8 @@ fn testGguf(allocator: Allocator) gguf.GGUFFile {
     return .{
         .is_buffer = true,
         .file_size = 0,
-        .metadata = std.StringHashMap(gguf.MetaValue).init(allocator),
-        .tensors = std.StringHashMap(gguf.TensorInfo).init(allocator),
+        .metadata = std.StringHashMap(gguf.GgufMetaValue).init(allocator),
+        .tensors = std.StringHashMap(gguf.GgufTensorInfo).init(allocator),
         .allocator = allocator,
     };
 }
@@ -491,10 +491,10 @@ test "fuzz: LoRA adapter merge over hostile GGUF" {
             const b_rank: u64 = if (variant == 1) rank + 1 else rank; // rank mismatch
             // BF16 keeps every converted value finite (top halves of bounded
             // F32s), unlike F16 bitcasts which can produce Inf/NaN payloads.
-            const b_dtype: gguf.GGMLType = if (variant == 6) .bf16 else .f32;
+            const b_dtype: gguf.GgmlType = if (variant == 6) .bf16 else .f32;
 
             const put_tensor = struct {
-                fn put(file: *gguf.GGUFFile, name: []const u8, dims: [4]u64, dt: gguf.GGMLType, data_ptr: *anyopaque) void {
+                fn put(file: *gguf.GGUFFile, name: []const u8, dims: [4]u64, dt: gguf.GgmlType, data_ptr: *anyopaque) void {
                     file.tensors.put(name, .{
                         .name = name,
                         .n_dims = 2,
