@@ -71,6 +71,17 @@ pub const ToolParams = struct {
         }
         return false;
     }
+
+    /// Declared tool `name`, or null when no request tool carries it.
+    pub fn toolDef(self: *const ToolParams, name: []const u8) ?ToolDef {
+        var i: u32 = 0;
+        while (i < self.tool_count) : (i += 1) {
+            if (self.tools[i]) |t| {
+                if (std.mem.eql(u8, t.name, name)) return t;
+            }
+        }
+        return null;
+    }
 };
 
 /// Per-request sampling parameters. Defaults match greedy decoding.
@@ -155,6 +166,205 @@ pub const ExtractedMessages = struct {
         allocator.free(self.messages);
     }
 };
+
+/// Cap on properties one tool-arg value may carry at any nesting level.
+/// Bounds validation work on untrusted model output; a tool declaring more
+/// properties than this validates nothing (see `toolArgsConforming`).
+const max_tool_arg_properties: usize = 64;
+/// Cap on nesting depth walked for a nested `type: object` validation.
+const max_tool_arg_depth: usize = 8;
+
+/// True when raw (still escaped) object key `raw` decodes to `name`.
+/// Keys without escapes compare directly; `jsonUnescapeInto` rejects keys
+/// that decode past the buffer, and a miss there is a mismatch, not a crash.
+fn rawKeyEql(raw: []const u8, name: []const u8) bool {
+    if (std.mem.findScalar(u8, raw, '\\') == null) return std.mem.eql(u8, raw, name);
+    var buf: [512]u8 = undefined;
+    const decoded = jsonUnescapeInto(&buf, raw) orelse return false;
+    return std.mem.eql(u8, decoded, name);
+}
+
+/// JSON type of one raw argument value, by its first byte after whitespace.
+/// The caller holds a `Member.value` slice, already trimmed by the iterator.
+fn valueKind(value: []const u8) enum { string, number, boolean, null, object, array, other } {
+    if (value.len == 0) return .other;
+    return switch (value[0]) {
+        '"' => .string,
+        '{' => .object,
+        '[' => .array,
+        't', 'f' => .boolean,
+        'n' => .null,
+        '-', '0'...'9' => .number,
+        else => .other,
+    };
+}
+
+/// Immediate member `name` of `obj`, or null. Level-aware on purpose:
+/// `extractObjectField`/`extractField` find the first key at any depth, so
+/// a nested schema's `properties`/`required`/`type` would shadow the outer
+/// one being validated here.
+fn memberOf(obj: []const u8, name: []const u8) ?[]const u8 {
+    var it = ObjectIterator.init(obj);
+    while (it.next()) |member| {
+        if (rawKeyEql(member.key, name)) return member.value;
+    }
+    return null;
+}
+
+/// String member `name` of `obj` with its quotes stripped, or null when the
+/// member is absent or is not a string.
+fn stringMemberOf(obj: []const u8, name: []const u8) ?[]const u8 {
+    const value = memberOf(obj, name) orelse return null;
+    if (value.len < 2 or value[0] != '"') return null;
+    return value[1 .. value.len - 1];
+}
+
+/// True when `value` satisfies the declared parameter `type_name`. An
+/// `integer` accepts any JSON number; an unknown type name constrains
+/// nothing, so a tool whose schema uses a keyword this pass does not know
+/// is not rejected wholesale.
+fn valueMatchesType(value: []const u8, type_name: []const u8) bool {
+    if (std.mem.eql(u8, type_name, "string")) return valueKind(value) == .string;
+    if (std.mem.eql(u8, type_name, "integer") or std.mem.eql(u8, type_name, "number")) return valueKind(value) == .number;
+    if (std.mem.eql(u8, type_name, "boolean")) return valueKind(value) == .boolean;
+    if (std.mem.eql(u8, type_name, "array")) return valueKind(value) == .array;
+    if (std.mem.eql(u8, type_name, "object")) return valueKind(value) == .object;
+    if (std.mem.eql(u8, type_name, "null")) return valueKind(value) == .null;
+    return true;
+}
+
+/// Validate one arguments object against one nested schema object.
+/// Returns false only on a positive mismatch (see `toolArgsConforming`).
+fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usize) bool {
+    const props_obj = memberOf(schema_obj, "properties") orelse return true;
+    if (depth >= max_tool_arg_depth) return true;
+    var required_names: [max_tool_arg_properties][]const u8 = undefined;
+    var n_required: usize = 0;
+    var required_seen: [max_tool_arg_properties]bool = @splat(false);
+    if (memberOf(schema_obj, "required")) |req_arr| {
+        var rit = ArrayIterator.init(req_arr);
+        while (rit.next()) |elem| {
+            if (elem.len < 2 or elem[0] != '"' or n_required >= required_names.len) continue;
+            required_names[n_required] = elem[1 .. elem.len - 1];
+            n_required += 1;
+        }
+    }
+    var pit = ObjectIterator.init(props_obj);
+    while (pit.next()) |prop| {
+        const pname = prop.key;
+        const ptype = stringMemberOf(prop.value, "type");
+        var ait = ObjectIterator.init(args_obj);
+        var found: ?[]const u8 = null;
+        while (ait.next()) |member| {
+            if (rawKeyEql(member.key, pname)) found = member.value;
+        }
+        for (required_names[0..n_required], 0..) |rname, ri| {
+            if (rawKeyEql(rname, pname) and found != null) required_seen[ri] = true;
+        }
+        if (found) |fvalue| {
+            if (ptype) |tname| {
+                if (!valueMatchesType(fvalue, tname)) return false;
+                if (std.mem.eql(u8, tname, "object") and fvalue.len > 0 and fvalue[0] == '{') {
+                    if (!nestedObjectConforms(fvalue, prop.value, depth + 1)) return false;
+                }
+            }
+        }
+    }
+    // Required names naming no property still gate: a required field the
+    // schema never describes is still required.
+    for (required_names[0..n_required], 0..) |rname, ri| {
+        if (required_seen[ri]) continue;
+        var ait2 = ObjectIterator.init(args_obj);
+        var present = false;
+        while (ait2.next()) |member| {
+            if (rawKeyEql(member.key, rname)) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) return false;
+    }
+    return true;
+}
+
+/// True when model-supplied tool `arguments` (the raw object text) conforms
+/// to the tool's declared `parameters_json` schema, in the narrow sense
+/// this pass can settle without a full JSON Schema engine:
+///
+/// - every property listed in `required` is present, with a value of the
+///   declared primitive `type`;
+/// - a nested `type: object` property is checked the same way, recursively
+///   to `max_tool_arg_depth`;
+/// - a property the schema does not declare is allowed only when the
+///   schema does not say `additionalProperties: false`.
+///
+/// Anything this pass cannot settle (no `properties` at all, a type name it
+/// does not know, more properties than `max_tool_arg_properties`) returns
+/// true: the caller keeps its existing shape-only behaviour rather than
+/// dropping every call for a tool whose schema this narrow pass cannot
+/// read. Only a positive mismatch (missing required, wrong primitive type,
+/// undeclared property under `additionalProperties: false`) returns false.
+pub fn toolArgsConforming(args_obj: []const u8, parameters_json: []const u8) bool {
+    if (args_obj.len == 0 or args_obj[0] != '{') return true;
+    const props_obj = memberOf(parameters_json, "properties") orelse return true;
+    // Count declared properties: past the cap this pass gives up (true)
+    // rather than walking a caller-sized schema on every model token.
+    var count: usize = 0;
+    var cit = ObjectIterator.init(props_obj);
+    while (cit.next()) |_| {
+        count += 1;
+        if (count > max_tool_arg_properties) return true;
+    }
+    // Required names, and whether extras are forbidden at the top level.
+    var required_names: [max_tool_arg_properties][]const u8 = undefined;
+    var n_required: usize = 0;
+    if (memberOf(parameters_json, "required")) |req_arr| {
+        var rit = ArrayIterator.init(req_arr);
+        while (rit.next()) |elem| {
+            if (elem.len < 2 or elem[0] != '"' or n_required >= required_names.len) continue;
+            required_names[n_required] = elem[1 .. elem.len - 1];
+            n_required += 1;
+        }
+    }
+    // `"additionalProperties": false` only, at this schema's own level;
+    // `true` or a schema object leaves extras alone.
+    const forbid_extra: bool = blk: {
+        const extra = memberOf(parameters_json, "additionalProperties") orelse break :blk false;
+        break :blk std.mem.eql(u8, extra, "false");
+    };
+    var seen: [max_tool_arg_properties]bool = @splat(false);
+    var ait = ObjectIterator.init(args_obj);
+    while (ait.next()) |member| {
+        // A required name may describe no declared property, so it is
+        // matched against the argument itself, not only against `props`.
+        for (required_names[0..n_required], 0..) |rname, ri| {
+            if (rawKeyEql(member.key, rname)) seen[ri] = true;
+        }
+        // Locate the declared property this member names, if any.
+        var declared: ?Member = null;
+        var pit = ObjectIterator.init(props_obj);
+        while (pit.next()) |prop| {
+            if (rawKeyEql(member.key, prop.key)) {
+                declared = prop;
+                break;
+            }
+        }
+        if (declared) |prop| {
+            if (stringMemberOf(prop.value, "type")) |tname| {
+                if (!valueMatchesType(member.value, tname)) return false;
+                if (std.mem.eql(u8, tname, "object") and member.value.len > 0 and member.value[0] == '{') {
+                    if (!nestedObjectConforms(member.value, prop.value, 1)) return false;
+                }
+            }
+        } else if (forbid_extra) {
+            return false;
+        }
+    }
+    for (seen[0..n_required]) |was_seen| {
+        if (!was_seen) return false;
+    }
+    return true;
+}
 
 // ── JSON field extraction ───────────────────────────────────────
 
@@ -2912,4 +3122,77 @@ test "jsonUnescape reports OOM when the shrink cannot be done in place" {
         allocator.free(out);
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+}
+
+test "toolArgsConforming accepts complete arguments of the right types" {
+    const schema =
+        \\{"type":"object","properties":{"city":{"type":"string"},"units":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\"}", schema));
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\",\"days\":3}", schema));
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\",\"extra\":true}", schema));
+}
+
+test "toolArgsConforming rejects a missing required property and wrong types" {
+    const schema =
+        \\{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"flag":{"type":"boolean"}},"required":["city"]}
+    ;
+    try std.testing.expect(!toolArgsConforming("{\"days\":3}", schema));
+    try std.testing.expect(!toolArgsConforming("{}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"city\":42}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"city\":\"Paris\",\"days\":\"three\"}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"city\":\"Paris\",\"flag\":\"yes\"}", schema));
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\",\"flag\":true}", schema));
+}
+
+test "toolArgsConforming rejects extras only under additionalProperties false" {
+    const closed =
+        \\{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\"}", closed));
+    try std.testing.expect(!toolArgsConforming("{\"city\":\"Paris\",\"path\":\"/\"}", closed));
+    const open =
+        \\{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":true}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\",\"path\":\"/\"}", open));
+}
+
+test "toolArgsConforming passes schemas it cannot read" {
+    try std.testing.expect(toolArgsConforming("{\"anything\":1}", "{}"));
+    try std.testing.expect(toolArgsConforming("{\"anything\":1}", "{\"type\":\"object\"}"));
+    try std.testing.expect(toolArgsConforming("", "{}"));
+    const exotic =
+        \\{"type":"object","properties":{"when":{"type":"date-time"}},"required":["when"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"when\":\"now\"}", exotic));
+}
+
+test "toolArgsConforming required name without property still gates" {
+    const ghost =
+        \\{"type":"object","properties":{"city":{"type":"string"}},"required":["city","zip"]}
+    ;
+    try std.testing.expect(!toolArgsConforming("{\"city\":\"Paris\"}", ghost));
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\",\"zip\":\"75001\"}", ghost));
+}
+
+test "toolArgsConforming validates nested objects" {
+    const nested =
+        \\{"type":"object","properties":{"range":{"type":"object","properties":{"lo":{"type":"number"}},"required":["lo"]}},"required":["range"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"range\":{\"lo\":1}}", nested));
+}
+
+test "toolArgsConforming nested object rejects missing and wrong type" {
+    const nested =
+        \\{"type":"object","properties":{"range":{"type":"object","properties":{"lo":{"type":"number"}},"required":["lo"]}},"required":["range"]}
+    ;
+    try std.testing.expect(!toolArgsConforming("{\"range\":{}}", nested));
+    try std.testing.expect(!toolArgsConforming("{\"range\":{\"lo\":\"low\"}}", nested));
+}
+
+test "toolArgsConforming nested object rejects non-object" {
+    const nested =
+        \\{"type":"object","properties":{"range":{"type":"object","properties":{"lo":{"type":"number"}},"required":["lo"]}},"required":["range"]}
+    ;
+    try std.testing.expect(!toolArgsConforming("{\"range\":5}", nested));
 }

@@ -2055,8 +2055,12 @@ fn serverToolCallCtx(tp: *const json.ToolParams) ToolCallCtx {
 }
 
 /// Advance `search_pos` through `text` to the next `<tool_call>` payload whose
-/// `name` is in the request tools or the process registry. Returns the JSON
-/// between the tags, or null when none remain. Undeclared names are skipped.
+/// `name` is in the request tools or the process registry and whose
+/// `arguments` conform to that tool's declared schema. Returns the JSON
+/// between the tags, or null when none remain. Undeclared names and
+/// non-conforming arguments are skipped: the name check stops the model
+/// inventing tools, this check stops it inventing parameters the caller
+/// never declared (see `json.toolArgsConforming` for the narrow sense).
 fn nextAllowedToolCall(text: []const u8, search_pos: *usize, ctx: ToolCallCtx) ?[]const u8 {
     const tc_start_tag = ctx.tags.open;
     const tc_end_tag = ctx.tags.close;
@@ -2073,7 +2077,30 @@ fn nextAllowedToolCall(text: []const u8, search_pos: *usize, ctx: ToolCallCtx) ?
             }
             continue;
         }
+        if (declaredToolSchema(ctx, name)) |schema| {
+            const args_obj = json.extractObjectField(tc_json, "arguments") orelse "";
+            if (!json.toolArgsConforming(args_obj, schema)) {
+                if (!@import("builtin").is_test) {
+                    std.log.warn("req={d} dropping tool call whose arguments do not match the declared schema", .{log_request_id});
+                }
+                continue;
+            }
+        }
         return tc_json;
+    }
+    return null;
+}
+
+/// The declared `parameters_json` schema for tool `name`: the request's own
+/// definition wins over the process registry, matching
+/// `toolCallNameAllowed`. Null when neither declares the name (the caller
+/// has already excluded that case) or the declaration carries no schema.
+fn declaredToolSchema(ctx: ToolCallCtx, name: []const u8) ?[]const u8 {
+    if (ctx.tp.toolDef(name)) |t| return t.parameters_json;
+    for (ctx.registry.slots) |s| {
+        if (s) |t| {
+            if (std.mem.eql(u8, t.name, name)) return t.parameters_json;
+        }
     }
     return null;
 }
@@ -8892,6 +8919,39 @@ test "nextAllowedToolCall rejects payload without name" {
     const ctx = testToolCallCtx(&tp, &reg);
     var pos: usize = 0;
     try std.testing.expect(nextAllowedToolCall(text, &pos, ctx) == null);
+}
+
+test "nextAllowedToolCall drops arguments that break the declared schema" {
+    var tp = json.ToolParams{};
+    tp.tools[0] = .{
+        .name = "get_weather",
+        .description = "",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+    };
+    tp.tool_count = 1;
+    var reg = tools_mod.Registry{};
+    const text =
+        \\<tool_call>{"name": "get_weather", "arguments": {"city": 42}}</tool_call>
+        \\<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>
+        \\<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>
+    ;
+    const ctx = testToolCallCtx(&tp, &reg);
+    var pos: usize = 0;
+    const hit = nextAllowedToolCall(text, &pos, ctx) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, hit, "Paris") != null);
+    try std.testing.expect(nextAllowedToolCall(text, &pos, ctx) == null);
+}
+
+test "nextAllowedToolCall keeps no-schema registry calls" {
+    var tp = json.ToolParams{};
+    var reg = tools_mod.Registry{};
+    _ = try reg.register(.{ .name = "search", .description = "", .parameters_json = "{}" });
+    const text =
+        \\<tool_call>{"name": "search", "arguments": {"q": 42}}</tool_call>
+    ;
+    const ctx = testToolCallCtx(&tp, &reg);
+    var pos: usize = 0;
+    try std.testing.expect(nextAllowedToolCall(text, &pos, ctx) != null);
 }
 
 test "trackJsonDepth counts openers and clamps runaway nesting at the cap" {
