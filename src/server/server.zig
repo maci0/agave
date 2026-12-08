@@ -1905,6 +1905,20 @@ fn resolveIdempotency(stream: http.TcpStream, method: []const u8, path: []const 
     return true;
 }
 
+/// Status line recorded for a streamed generation, by the code its stream
+/// path returned. The body is never replayable (streamed bytes are not
+/// buffered), so the line only has to name what happened on the log the
+/// retry lands on: a generated stream must not read back as a success it
+/// did not produce, nor a client-gone as a server fault.
+fn streamStatusLine(code: u16) []const u8 {
+    return switch (code) {
+        200 => "200 OK",
+        499 => "499 Client Closed Request",
+        504 => "504 Gateway Timeout",
+        else => "500 Internal Server Error",
+    };
+}
+
 /// Numeric code of a recorded `NNN Reason` status line, so a replayed failure
 /// is logged under the status it was rather than the 200 that assumed every
 /// stored response succeeded. Anything unrecognized reads as 200, matching the
@@ -3041,6 +3055,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // 1. Validate authentication
         g_server.metrics.recordRequest();
 
+        // A keyed retry after a lost response replays the recorded answer
+        // instead of generating (and rate-limit charging) a second time.
+        // The claim runs before the rate-limit charge; rejects before
+        // generation release it (deferred below), and once generation has
+        // run the key completes under the status actually produced.
+        if (resolveIdempotency(stream, method, path, request_start)) return;
+        defer g_server.releaseIdempotencyKey();
+
         const body = req.body;
 
         // Reject n > 1 (multiple completions not supported)
@@ -3157,6 +3179,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             else
                 startStream(stream, formatted, true, max_tokens, sampling);
             recordStreamLatency(stream_status, request_start);
+            // Streamed bytes are not buffered for replay, but the key still
+            // completes so a retry does not generate (and charge) twice.
+            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
         }
@@ -3170,6 +3195,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Generation failed");
             g_server.metrics.recordFailure();
             g_server.metrics.recordLatency(elapsedMs(req_start_time));
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
@@ -3189,6 +3215,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
                 sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
                 g_server.metrics.recordFailure();
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                 logRequestDone(method, path, 500, elapsedMs(request_start));
                 return;
             };
@@ -3199,6 +3226,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
                 sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
                 g_server.metrics.recordFailure();
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                 logRequestDone(method, path, 500, elapsedMs(request_start));
                 return;
             };
@@ -3211,6 +3239,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     std.log.err("req={d} reasoning_content JSON escape OOM", .{log_request_id});
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
                     g_server.metrics.recordFailure();
+                    g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                     logRequestDone(method, path, 500, elapsedMs(request_start));
                     return;
                 };
@@ -3219,6 +3248,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     std.log.err("req={d} content JSON escape OOM", .{log_request_id});
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
                     g_server.metrics.recordFailure();
+                    g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                     logRequestDone(method, path, 500, elapsedMs(request_start));
                     return;
                 };
@@ -3229,6 +3259,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     std.log.warn("req={d} response buffer overflow (reasoning)", .{log_request_id});
                     sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
                     g_server.metrics.recordFailure();
+                    g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                     logRequestDone(method, path, 500, elapsedMs(request_start));
                     return;
                 };
@@ -3239,11 +3270,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
                 sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
                 g_server.metrics.recordFailure();
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
                 logRequestDone(method, path, 500, elapsedMs(request_start));
                 return;
             };
         };
         sendJson(stream, json_body);
+        g_server.completeIdempotencyKey("200 OK", "application/json", json_body);
 
         g_server.metrics.recordLatency(elapsedMs(req_start_time));
         g_server.metrics.recordTokens(@intCast(gen.stats.tokens_generated));
@@ -3258,6 +3291,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const req_start_time = milliTimestamp();
 
         g_server.metrics.recordRequest();
+
+        // A keyed retry after a lost response replays the recorded answer
+        // instead of generating (and rate-limit charging) a second time.
+        // The claim runs before the rate-limit charge; rejects before
+        // generation release it (deferred below), and once generation has
+        // run the key completes under the status actually produced.
+        if (resolveIdempotency(stream, method, path, request_start)) return;
+        defer g_server.releaseIdempotencyKey();
 
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
@@ -3312,6 +3353,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 return;
             }
             const stream_status = startStreamRaw(stream, prompt, max_tokens, sampling_c);
+            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
         }
@@ -3325,6 +3367,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Generation failed");
             g_server.metrics.recordFailure();
             g_server.metrics.recordLatency(elapsedMs(req_start_time));
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
@@ -3339,10 +3382,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
         sendJson(stream, json_body);
+        g_server.completeIdempotencyKey("200 OK", "application/json", json_body);
 
         g_server.metrics.recordLatency(elapsedMs(req_start_time));
         g_server.metrics.recordTokens(@intCast(gen.stats.tokens_generated));
@@ -3750,6 +3795,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         g_server.metrics.recordRequest();
 
+        // A keyed retry after a lost response replays the recorded answer
+        // instead of generating (and rate-limit charging) a second time.
+        // The claim runs before the rate-limit charge; rejects before
+        // generation release it (deferred below), and once generation has
+        // run the key completes under the status actually produced.
+        if (resolveIdempotency(stream, method, path, request_start)) return;
+        defer g_server.releaseIdempotencyKey();
+
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
             sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "n > 1 is not supported; only single completions are available", "n", "n_not_supported");
@@ -3822,6 +3875,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const tools_r: ?ToolCallCtx = if (toolsWanted(&tool_params_r)) serverToolCallCtx(&tool_params_r) else null;
             const stream_status = startResponsesStream(stream, formatted_rl, max_tokens, sampling_r, tools_r);
             recordStreamLatency(stream_status, request_start);
+            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
         }
@@ -3834,6 +3888,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Generation failed");
             g_server.metrics.recordFailure();
             g_server.metrics.recordLatency(elapsedMs(req_start_time));
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
@@ -3854,6 +3909,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to encode response");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
@@ -3864,10 +3920,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
         sendJson(stream, json_body);
+        g_server.completeIdempotencyKey("200 OK", "application/json", json_body);
 
         g_server.metrics.recordLatency(elapsedMs(req_start_time));
         g_server.metrics.recordTokens(@intCast(gen.stats.tokens_generated));
@@ -3883,6 +3941,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const req_start_time = milliTimestamp();
 
         g_server.metrics.recordRequest();
+
+        // A keyed retry after a lost response replays the recorded answer
+        // instead of generating (and rate-limit charging) a second time.
+        // The claim runs before the rate-limit charge; rejects before
+        // generation release it (deferred below), and once generation has
+        // run the key completes under the status actually produced.
+        if (resolveIdempotency(stream, method, path, request_start)) return;
+        defer g_server.releaseIdempotencyKey();
 
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
@@ -4011,6 +4077,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             else
                 startAnthropicStream(stream, formatted_m, max_tokens_m, prompt_tokens_m, sampling_m);
             recordStreamLatency(stream_status, request_start);
+            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
         }
@@ -4024,6 +4091,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             sendAnthropicError(stream, "500", "api_error", "Generation failed");
             g_server.metrics.recordFailure();
             g_server.metrics.recordLatency(elapsedMs(req_start_time));
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
@@ -4039,6 +4107,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const anth_tc = buildAnthropicToolCallResponse(&resp_buf_tc, gen.raw, req_id, gen.stats.prompt_tokens, gen.stats.tokens_generated, serverToolCallCtx(&tool_params_m));
             if (anth_tc.len > 0) {
                 sendJson(stream, anth_tc);
+                g_server.completeIdempotencyKey("200 OK", "application/json", anth_tc);
                 g_server.metrics.recordLatency(elapsedMs(req_start_time));
                 g_server.metrics.recordTokens(@intCast(gen.stats.tokens_generated));
                 g_server.metrics.recordCompletion();
@@ -4052,6 +4121,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
             sendAnthropicError(stream, "500", "api_error", "Failed to encode response");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
@@ -4062,10 +4132,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
             sendAnthropicError(stream, "500", "api_error", "Response too large");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
         sendJson(stream, json_body);
+        g_server.completeIdempotencyKey("200 OK", "application/json", json_body);
 
         g_server.metrics.recordLatency(elapsedMs(req_start_time));
         g_server.metrics.recordTokens(@intCast(gen.stats.tokens_generated));
@@ -9718,6 +9790,75 @@ test "a new request on a reused handler thread cannot complete under the prior r
     try std.testing.expect(retry == .replay);
     defer retry.replay.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("turn one", retry.replay.body);
+}
+
+test "re-run: stateless generation routes replay instead of generating twice" {
+    // /v1/chat/completions, /v1/completions, /v1/responses and /v1/messages
+    // charge the rate limiter before generating. A keyed retry after a
+    // lost response must replay the recorded answer (non-streaming) or
+    // report the duplicate (streaming) rather than charge and generate a
+    // second time. The route strings are the ledger scope, so pin the
+    // claim/complete round trip each handler performs, including that a
+    // key released by a pre-generation reject runs fresh on retry.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer log_client_rid_len = 0;
+    defer log_idem_token = 0;
+    defer log_idem_route_len = 0;
+
+    const routes = [_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages" };
+    for (routes) |route| {
+        log_client_rid_len = http.sanitizeClientRequestId("gen-retry-1", &log_client_rid);
+        const first = server.claimIdempotencyKey(route);
+        try std.testing.expect(first == .fresh);
+        try std.testing.expect(first.fresh != 0);
+        server.completeIdempotencyKey("200 OK", "application/json", "generated once");
+        const retry = server.idem.claim("gen-retry-1", route, Idempotency.anonymous_owner, milliTimestamp());
+        try std.testing.expect(retry == .replay);
+        defer retry.replay.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("generated once", retry.replay.body);
+    }
+
+    // A streamed attempt completes with an empty body: the retry is a
+    // duplicate (409), not a second stream, and the recorded status names
+    // a failed generation rather than a 200.
+    try std.testing.expectEqualStrings("200 OK", streamStatusLine(200));
+    try std.testing.expectEqualStrings("500 Internal Server Error", streamStatusLine(500));
+    try std.testing.expectEqualStrings("499 Client Closed Request", streamStatusLine(499));
+    log_client_rid_len = http.sanitizeClientRequestId("gen-stream-1", &log_client_rid);
+    const streamed = server.claimIdempotencyKey("/v1/completions");
+    try std.testing.expect(streamed == .fresh);
+    server.completeIdempotencyKey(streamStatusLine(500), "text/event-stream", "");
+    log_idem_token = 0;
+    const stream_retry = server.claimIdempotencyKey("/v1/completions");
+    try std.testing.expect(stream_retry == .replay);
+    try std.testing.expectEqual(@as(usize, 0), stream_retry.replay.body.len);
+    try std.testing.expectEqualStrings("500 Internal Server Error", stream_retry.replay.status_line);
+
+    // A pre-generation reject releases the claim, so the corrected retry
+    // with the same key runs instead of being blocked for the window.
+    log_client_rid_len = http.sanitizeClientRequestId("gen-rejected-1", &log_client_rid);
+    const rejected = server.claimIdempotencyKey("/v1/responses");
+    try std.testing.expect(rejected == .fresh);
+    try std.testing.expect(rejected.fresh != 0);
+    server.releaseIdempotencyKey();
+    log_idem_token = 0;
+    const corrected = server.claimIdempotencyKey("/v1/responses");
+    try std.testing.expect(corrected == .fresh);
+    try std.testing.expect(corrected.fresh != 0);
+    server.releaseIdempotencyKey();
 }
 
 test "re-run: a second principal with the same key runs fresh, not replayed" {

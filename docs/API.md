@@ -869,12 +869,15 @@ CLI value is ignored.
 ## Idempotency
 
 `POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` with
-`action=new` or `action=delete`, `POST /v1/kv_cache` (KV prefix import), and the destructive
-chat commands `/clear` and `/reset` change stored state: a client that
+`action=new` or `action=delete`, `POST /v1/kv_cache` (KV prefix import), the destructive
+chat commands `/clear` and `/reset`, and the stateless generation routes
+`POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, and
+`POST /v1/messages` change state or charge the rate limiter: a client that
 retries after a lost response would otherwise append a second user turn,
 roll back a second assistant message, create a second conversation,
-re-import a prefix over state advanced since the first import, or re-clear
-the conversation and burn another snapshot sidecar copy. Those routes
+re-import a prefix over state advanced since the first import, re-clear
+the conversation and burn another snapshot sidecar copy, or generate (and
+rate-limit charge) a second time. Those routes
 accept the sanitized `X-Request-Id` header (up to 64 characters of
 `A-Za-z0-9-_.`) as an idempotency key: one key per logical operation,
 reused across retries.
@@ -926,8 +929,13 @@ recorded response. A failed import (`400 kv_import_failed`) releases the key
 so the retry can run. The read-only chat commands `/model` and `/help` stay
 outside the ledger.
 
-Every other route is stateless or naturally idempotent: `select` converges on
-the same id. A retry of it repeats no side effect.
+The generation routes record a streamed attempt with an empty body, so a
+keyed retry of a stream is `409 duplicate_request` rather than a second
+(streamed) generation; a key whose pre-generation validation failed
+(400/429/500 before any token ran) is released, so a corrected retry with
+the same key runs as new. Every other route is stateless or naturally
+idempotent: `select` converges on the same id. A retry of it repeats no
+side effect.
 
 ---
 
