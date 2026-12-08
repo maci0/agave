@@ -619,7 +619,11 @@ const Parser = struct {
 
         self.unresolved.deinit(self.allocator);
         self.unresolved = .empty;
+        // Pass 1 registers `root` with the placeholder even when pass 2
+        // skips its line (junk before the name), so absence alone is not
+        // proof a root rule was parsed; the placeholder means none was.
         const root_id = self.rule_names.get("root") orelse return error.MissingRootRule;
+        if (root_id == unresolved_rule_id) return error.MissingRootRule;
         for (self.rules.items) |*rule| {
             var n_alts: usize = 1;
             for (rule.elements) |e| n_alts += @intFromBool(e.type == .alt);

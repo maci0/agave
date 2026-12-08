@@ -960,7 +960,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             return true;
         }
         if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-v")) {
-            clispec.printVersionCommand(init_args);
+            if (clispec.versionMain(init_args) == 2) usageExit();
             return true;
         }
         eprint("Error: no help available for '{s}'\n", .{sub});

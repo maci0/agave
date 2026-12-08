@@ -176,6 +176,80 @@ pub fn printVersionCommand(args: std.process.Args) void {
     display.printVersion();
 }
 
+/// Entry point for `agave version`: like the sibling subcommands, trailing
+/// arguments are a usage error (exit 2), not silently ignored. Output flags
+/// (`--json`, `-o`/`--output` with a valid mode) and `--help`/`-h` may
+/// follow the command word; anything else is rejected. Returns 0 after
+/// printing the version, 2 on a bad trailing argument.
+pub fn versionMain(args: std.process.Args) u8 {
+    var iter = args.iterate();
+    _ = iter.next();
+    var seen_word = false;
+    while (iter.next()) |arg| {
+        if (!seen_word) {
+            if (std.mem.eql(u8, arg, "--json")) continue;
+            if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+                _ = iter.next();
+                continue;
+            }
+            if (std.mem.startsWith(u8, arg, "--output=")) continue;
+            if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') continue;
+            if (std.mem.eql(u8, arg, "--")) break;
+            seen_word = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            if (iter.next()) |extra| {
+                writeStderr("Error: unexpected argument '");
+                writeStderr(extra);
+                writeStderr("'\nRun 'agave help version' for more information.\n");
+                return 2;
+            }
+            break;
+        }
+        if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "help")) continue;
+        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+            const got = iter.next() orelse {
+                writeStderr(bad_output_msg ++ "\n");
+                return 2;
+            };
+            if (parseMode(got) == null) {
+                writeStderr(bad_output_msg ++ "\n");
+                return 2;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--output=")) {
+            if (parseMode(arg["--output=".len..]) == null) {
+                writeStderr(bad_output_msg ++ "\n");
+                return 2;
+            }
+            continue;
+        }
+        if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') {
+            const rest = arg[2..];
+            const got = if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+            if (parseMode(got) == null) {
+                writeStderr(bad_output_msg ++ "\n");
+                return 2;
+            }
+            continue;
+        }
+        if (arg.len > 0 and arg[0] == '-') {
+            writeStderr("Error: unknown option '");
+            writeStderr(arg);
+            writeStderr("'\nRun 'agave help version' for more information.\n");
+            return 2;
+        }
+        writeStderr("Error: unexpected argument '");
+        writeStderr(arg);
+        writeStderr("'\nRun 'agave help version' for more information.\n");
+        return 2;
+    }
+    printVersionCommand(args);
+    return 0;
+}
+
 fn matches(name: []const u8, path: []const []const u8) bool {
     if (path.len == 0) return true;
     var rest = name;
