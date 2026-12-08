@@ -26,6 +26,13 @@
   transition-duration: var(--default-transition-duration);
 }
 
+/* Bare transition-colors/opacity would take Tailwind's stock 150ms default
+   (--default-transition-duration); the duration ramp in @theme below is
+   the brand rule (0 or 100ms), so the default itself follows it. */
+@theme {
+  --default-transition-duration: var(--duration-fast);
+}
+
 @theme {
   /* Surfaces. Desert-night: warm dark greys, the agave rosette on dark. */
   --color-background: #1a1714;
