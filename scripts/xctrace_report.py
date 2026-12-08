@@ -203,9 +203,13 @@ def report_gpu(args: argparse.Namespace) -> int:
             kernel_count[part] += 1
 
     if total_ns == 0:
-        print("No labeled agave GPU data. Ensure requests were sent during recording.")
+        # An empty GPU export is a failed capture, not an idle GPU: a 0 here
+        # lets a caller chain (profile-gpu.sh) read an unlabelled or absent
+        # capture as a verified zero-cost run. Refuse it, like profile.sh
+        # refuses an empty time-profile export.
+        print("xctrace_report: no labeled agave GPU data (empty capture is a failure, not an idle GPU); ensure requests were sent during recording.", file=sys.stderr)
         print(f"Interactive: open '{args.trace}' (Metal System Trace, GPU timeline)")
-        return 0
+        return 1
 
     print(f"GPU kernel timing breakdown  (total GPU time: {total_ns / 1e6:.0f}ms)\n")
     print(f"  {'Kernel':<26}  {'ms':>8}  {'%':>6}  {'N':>8}")

@@ -277,6 +277,20 @@ class CheckEntry(unittest.TestCase):
         self.assertIn("device_name", str(caught.exception))
         self.assertIn("refusing to gate across", str(caught.exception))
 
+    def test_missing_key_field_from_run_is_refused(self) -> None:
+        # A run that reports no device/driver cannot prove it answered on
+        # the device the baseline was recorded on: gating it compares
+        # across an unknown key, which reads as a pass or fail on another
+        # GPU's number. Refuse it like a differing key.
+        entry = dict(self.ENTRY, device_name="GPU Old", driver_version="1.0", clock_level="unpinned")
+        run = dict(self.helper(100.0))
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("reported no device_name", str(caught.exception))
+
     def test_cross_key_clock_baseline_is_refused(self) -> None:
         entry = dict(self.ENTRY, clock_level="pinned-1500mhz")
         run = dict(self.helper(100.0), clock_level="unpinned")

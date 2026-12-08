@@ -780,7 +780,9 @@ pub const VulkanBackend = struct {
     /// Vulkan API version reported by the device (e.g., VK_API_VERSION_1_3).
     api_version: u32 = 0,
 
-    /// Pre-formatted Vulkan version string (e.g., "Vulkan 1.3").
+    /// Pre-formatted driver version string (e.g., "Vulkan 1.3 / driver
+    /// 0x1234ABCD`). The API version alone is not a key: a driver update
+    /// that keeps the API version must still read as a new baseline.
     vk_ver_str: [24]u8 = @splat(0),
 
     // Memory type index for host-visible coherent memory
@@ -1078,10 +1080,13 @@ pub const VulkanBackend = struct {
             const name_len = std.mem.findScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
             @memcpy(self.device_name[0..name_len], props.deviceName[0..name_len]);
             self.device_name_len = name_len;
-            // Format "Vulkan X.Y" from VK_API_VERSION
+            // Format "Vulkan X.Y / driver 0x..." from VK_API_VERSION plus
+            // VkPhysicalDeviceProperties.driverVersion. The API version is
+            // identical across driver updates; benchmark baselines key on
+            // this string, so it must name the driver, not only the API.
             const vk_major = (props.apiVersion >> 22) & 0x7F;
             const vk_minor = (props.apiVersion >> 12) & 0x3FF;
-            _ = std.mem.print(&self.vk_ver_str, "Vulkan {d}.{d}", .{ vk_major, vk_minor }) catch {
+            _ = std.mem.print(&self.vk_ver_str, "Vulkan {d}.{d} driver {x}", .{ vk_major, vk_minor, props.driverVersion }) catch {
                 @memcpy(self.vk_ver_str[0..6], "Vulkan");
             };
         }

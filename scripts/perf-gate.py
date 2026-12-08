@@ -349,8 +349,11 @@ def key_mismatch(entry: dict[str, Any], measured_json: dict[str, float]) -> str 
     entry names a value the run answered with a different one, the figure
     must not be compared across keys: refuse it rather than pass or fail a
     change on another device's number. Fields the stored entry never
-    recorded (older recordings) cannot mismatch, and neither can fields
-    the run did not report.
+    recorded (older recordings) cannot mismatch. A field the stored entry
+    recorded but this run did not report also cannot be compared: the run
+    cannot prove it answered on the recorded device, so refuse it too
+    instead of gating a number whose key is unknown (``clock_level`` keeps
+    its fallback, since the binary reports it unconditionally).
     """
     for field in KEY_FIELDS:
         stored = entry.get(field)
@@ -361,7 +364,11 @@ def key_mismatch(entry: dict[str, Any], measured_json: dict[str, float]) -> str 
             if field == "clock_level":
                 reported = "unpinned"
             else:
-                continue
+                return (
+                    f"stored {field} {stored!r}, but this run reported no {field}; "
+                    "refusing to gate a figure whose device/driver key is unproven "
+                    "(re-record baselines on this machine)"
+                )
         if reported != stored:
             return (
                 f"stored {field} {stored!r} differs from this run's {reported!r}; "
