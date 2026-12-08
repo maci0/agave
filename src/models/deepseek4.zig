@@ -1092,8 +1092,8 @@ pub const Ds4Model = struct {
         const scale = self.normAsF32(hc_scale, 3);
         const mixes = self.hc_mixes;
         for (0..n_hc) |s| {
-            self.hc_pre_w[s] = sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
-            self.hc_post_w[s] = sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
+            self.hc_pre_w[s] = math_ops.sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
+            self.hc_post_w[s] = math_ops.sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
         }
         for (0..n_hc * n_hc) |s| {
             self.hc_comb[s] = mixes[2 * n_hc + s] * scale[2] + base[2 * n_hc + s];
@@ -1182,7 +1182,7 @@ pub const Ds4Model = struct {
         const base = self.normAsF32(hc_base, n_hc);
         const scale = self.normAsF32(hc_scale, 1);
         for (0..n_hc) |s| {
-            self.hc_pre_w[s] = sigmoid(self.hc_pre_w[s] * scale[0] + base[s]) + hc_eps;
+            self.hc_pre_w[s] = math_ops.sigmoid(self.hc_pre_w[s] * scale[0] + base[s]) + hc_eps;
         }
         @memset(self.hidden, 0.0);
         for (0..n_hc) |s| {
@@ -3068,8 +3068,8 @@ pub const Ds4Model = struct {
         const scale: [*]const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
 
         for (0..n_hc) |s| {
-            self.hc_pre_w[s] = sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
-            self.hc_post_w[s] = sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
+            self.hc_pre_w[s] = math_ops.sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
+            self.hc_post_w[s] = math_ops.sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
         }
         for (0..n_hc * n_hc) |s| {
             self.hc_comb[s] = mixes[2 * n_hc + s] * scale[2] + base[2 * n_hc + s];
@@ -3824,12 +3824,8 @@ fn topKIndices(scores: []const f32, out: []u32) void {
     }
 }
 
-inline fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
-}
-
 inline fn sqrtSoftplus(x: f32) f32 {
-    return @sqrt(@log(1.0 + @exp(x)));
+    return @sqrt(math_ops.softplus(x));
 }
 
 /// In-place RMS normalization, no learned weight. SIMD-optimized.
@@ -4213,12 +4209,12 @@ test "csaOverlapPool mixes previous low half with current high half" {
 }
 
 test "sigmoid boundaries" {
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), sigmoid(0.0), 1e-6);
-    try std.testing.expect(sigmoid(10.0) > 0.999);
-    try std.testing.expect(sigmoid(-10.0) < 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), math_ops.sigmoid(0.0), 1e-6);
+    try std.testing.expect(math_ops.sigmoid(10.0) > 0.999);
+    try std.testing.expect(math_ops.sigmoid(-10.0) < 0.001);
     // Monotonicity
-    try std.testing.expect(sigmoid(1.0) > sigmoid(0.0));
-    try std.testing.expect(sigmoid(0.0) > sigmoid(-1.0));
+    try std.testing.expect(math_ops.sigmoid(1.0) > math_ops.sigmoid(0.0));
+    try std.testing.expect(math_ops.sigmoid(0.0) > math_ops.sigmoid(-1.0));
 }
 
 test "sqrtSoftplus matches sqrt(log(1+exp(x)))" {

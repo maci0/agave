@@ -292,16 +292,7 @@ pub const Qwen4ExpModel = struct {
     }
 
     fn makeOp(self: *Qwen4ExpModel, t: TensorInfo, y: [*]f32, n: usize, k: usize) backend_mod.GemvOp {
-        var op = backend_mod.GemvOp{ .w = .{ .data = t.data_ptr, .dtype = t.dtype }, .y = y, .n = n };
-        if (t.dtype == .mlx_q) {
-            if (model_mod.findMlxCompanion(self.fmt, t, k)) |c| {
-                op.mlx_scales = c.scales;
-                op.mlx_biases = c.biases;
-                op.mlx_bits = c.bits;
-                op.mlx_group_size = c.group_size;
-            }
-        }
-        return op;
+        return model_mod.makeGemvOp(self.fmt, t, y, n, k);
     }
 
     /// Project three outputs from one activation in a single dispatch.

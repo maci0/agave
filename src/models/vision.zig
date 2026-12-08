@@ -1671,9 +1671,9 @@ fn layerNormInPlace(x: []f32, weight: [*]const f32, bias: [*]const f32, n: usize
     while (i < n) : (i += 1) x[i] = (x[i] - mean) * inv_std * weight[i] + bias[i];
 }
 
-/// SiLU activation: x * sigmoid(x).
+/// SiLU activation: x * sigmoid(x). Forward to `math_ops.silu`.
 inline fn silu(x: f32) f32 {
-    return x / (1.0 + @exp(-x));
+    return math_ops.silu(x);
 }
 
 /// Scalar GELU activation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).

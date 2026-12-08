@@ -785,6 +785,19 @@ pub fn requireMlxCompanions(fmt: format_mod.Format, t: format_mod.TensorInfo) er
     _ = fmt.getTensor(std.mem.print(&buf, "{s}.biases", .{prefix}) catch return error.MissingTensor) orelse return error.MissingTensor;
 }
 
+/// Build a batched-GEMV op for `t`, populating MLX companion pointers when
+/// the tensor is MLX-quantized. `k` is forwarded to `findMlxCompanion`.
+pub fn makeGemvOp(fmt: format_mod.Format, t: format_mod.TensorInfo, y: [*]f32, n: usize, k: usize) backend_mod.GemvOp {
+    var op = backend_mod.GemvOp{ .w = .{ .data = t.data_ptr, .dtype = t.dtype }, .y = y, .n = n };
+    if (findMlxCompanion(fmt, t, k)) |c| {
+        op.mlx_scales = c.scales;
+        op.mlx_biases = c.biases;
+        op.mlx_bits = c.bits;
+        op.mlx_group_size = c.group_size;
+    }
+    return op;
+}
+
 /// Dispatch GEMV, tries MLX path first, falls back to standard backend gemv.
 /// Use this in models that support both GGUF and SafeTensors MLX weights.
 pub fn dispatchGemv(be: backend_mod.Backend, fmt: format_mod.Format, x: [*]const f32, t: format_mod.TensorInfo, y: [*]f32, n: usize, k: usize) void {

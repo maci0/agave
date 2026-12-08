@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const math = std.math;
+const math_ops = @import("../ops/math.zig");
 
 /// Maximum draft block size (positions).
 pub const max_block: usize = 32;
@@ -316,7 +317,7 @@ pub const RnnHead = struct {
                 c += row_c[zi] * z[zi];
                 o += row_o[zi] * z[zi];
             }
-            gate[ri] = sigmoid(g);
+            gate[ri] = math_ops.sigmoid(g);
             cand[ri] = std.math.tanh(c);
             out[ri] = std.math.tanh(o);
         }
@@ -358,13 +359,9 @@ pub const ConfidenceHead = struct {
         var dot: f32 = 0.0;
         for (0..d) |i| dot += self.w[i] * h_k[i];
         for (0..r) |i| dot += self.w[d + i] * emb[i];
-        return sigmoid(dot);
+        return math_ops.sigmoid(dot);
     }
 };
-
-inline fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
-}
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
 

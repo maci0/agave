@@ -681,7 +681,7 @@ pub const DFlash2Model = struct {
             const feat = features[pi * concat_dim ..][0..concat_dim];
 
             // Fusion: h_ctx = hidden_norm(fc(concat(features)))
-            self.dispatchGemv(feat.ptr, fc, self.ing_fused.ptr, e, concat_dim);
+            model_mod.dispatchGemv(self.be, self.fmt, feat.ptr, fc, self.ing_fused.ptr, e, concat_dim);
             self.be.sync();
             self.be.rmsNorm(self.ing_fused.ptr, self.norm_fc.ptr, self.ing_fused.ptr, e, self.rms_eps);
 
@@ -788,7 +788,7 @@ pub const DFlash2Model = struct {
         const hp = try self.tensor(&.{"candidate_selector.hidden_projection.weight"}, rank * e, "selector hidden_projection");
         for (0..@as(usize, gamma)) |t| {
             const row = self.blk_h[(t + 1) * e ..][0..e];
-            self.dispatchGemv(row.ptr, hp, self.sel_hid[t * rank ..].ptr, rank, e);
+            model_mod.dispatchGemv(self.be, self.fmt, row.ptr, hp, self.sel_hid[t * rank ..].ptr, rank, e);
         }
         self.be.sync();
 
@@ -912,7 +912,7 @@ pub const DFlash2Model = struct {
         const e: usize = self.n_embd;
         const out_dim: usize = 2 * k_groups;
         for (0..slots) |s| {
-            self.dispatchGemv(self.blk_h[s * e ..].ptr, proj, self.conv_dyn_rows[s * out_dim ..].ptr, out_dim, e);
+            model_mod.dispatchGemv(self.be, self.fmt, self.blk_h[s * e ..].ptr, proj, self.conv_dyn_rows[s * out_dim ..].ptr, out_dim, e);
         }
         self.be.sync();
         for (0..slots) |s| {
@@ -1016,7 +1016,7 @@ pub const DFlash2Model = struct {
         // Output projection: attention heads were accumulated into blk_attn
         // (per-slot qd layout); map [S*qd] -> [S*e] into blk_h.
         for (0..slots) |s| {
-            self.dispatchGemv(self.blk_attn[s * qd ..].ptr, ow, self.blk_h[s * e ..].ptr, e, qd);
+            model_mod.dispatchGemv(self.be, self.fmt, self.blk_attn[s * qd ..].ptr, ow, self.blk_h[s * e ..].ptr, e, qd);
         }
         self.be.sync();
     }
@@ -1054,7 +1054,7 @@ pub const DFlash2Model = struct {
         }
         self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, slots * ff);
         for (0..slots) |s| {
-            self.dispatchGemv(self.ff_gate[s * ff ..].ptr, dw, self.blk_attn[s * e ..].ptr, e, ff);
+            model_mod.dispatchGemv(self.be, self.fmt, self.ff_gate[s * ff ..].ptr, dw, self.blk_attn[s * e ..].ptr, e, ff);
         }
         self.be.sync();
     }
@@ -1070,20 +1070,7 @@ pub const DFlash2Model = struct {
     }
 
     fn makeOp(self: *const DFlash2Model, t: TensorInfo, y: [*]f32, n: usize) backend_mod.GemvOp {
-        var op = backend_mod.GemvOp{ .w = .{ .data = t.data_ptr, .dtype = t.dtype }, .y = y, .n = n };
-        if (t.dtype == .mlx_q) {
-            if (model_mod.findMlxCompanion(self.fmt, t, 0)) |c| {
-                op.mlx_scales = c.scales;
-                op.mlx_biases = c.biases;
-                op.mlx_bits = c.bits;
-                op.mlx_group_size = c.group_size;
-            }
-        }
-        return op;
-    }
-
-    fn dispatchGemv(self: *DFlash2Model, x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
-        model_mod.dispatchGemv(self.be, self.fmt, x, t, y, n, k);
+        return model_mod.makeGemvOp(self.fmt, t, y, n, 0);
     }
 };
 

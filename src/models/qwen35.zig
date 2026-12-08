@@ -955,17 +955,7 @@ pub const Qwen35Model = struct {
     /// when the tensor is MLX-quantized. This enables gemvMulti to dispatch
     /// MLX kernels without barriers between batched ops.
     fn makeOp(self: *Qwen35Model, t: TensorInfo, y: [*]f32, n: usize, k: usize) backend_mod.GemvOp {
-        var op = backend_mod.GemvOp{ .w = .{ .data = t.data_ptr, .dtype = t.dtype }, .y = y, .n = n };
-        if (t.dtype == .mlx_q) {
-            const comp = model_mod.findMlxCompanion(self.fmt, t, k);
-            if (comp) |c| {
-                op.mlx_scales = c.scales;
-                op.mlx_biases = c.biases;
-                op.mlx_bits = c.bits;
-                op.mlx_group_size = c.group_size;
-            }
-        }
-        return op;
+        return model_mod.makeGemvOp(self.fmt, t, y, n, k);
     }
 
     /// Batched GEMV: dispatches 2 or 3 ops via gemvMulti.
