@@ -22,6 +22,7 @@ body{background:var(--color-background);color:var(--color-foreground);font-famil
 .flex{display:flex}.h-dvh{height:100dvh}.min-w-0{min-width:0}.flex-1{flex:1}.flex-col{flex-direction:column}.overflow-hidden{overflow:hidden}.bg-background{background-color:var(--color-background)}.text-foreground{color:var(--color-foreground)}.m-auto{margin:auto}.font-mono{font-family:var(--font-mono)}.text-xs{font-size:var(--text-xs);line-height:var(--text-xs--line-height)}.text-faint{color:var(--color-faint)}
     </style>
     <link rel="stylesheet" href="style.css" fetchpriority="high">
+    <link rel="preload" href="shell.js" as="script" fetchpriority="high">
     <!-- agave.wasm is fetched by AgaveEngine.init() the moment the shell
          mounts, well before the user supplies a model. Preloading it starts
          that fetch alongside the deferred scripts instead of after them.
@@ -58,7 +59,7 @@ body{background:var(--color-background);color:var(--color-foreground);font-famil
          replaces it on render. Scoped to the shell's shipped utilities (see
          src/web/body.html for the serve UI's copy). -->
     <div id="root"><div class="flex h-dvh flex-col overflow-hidden bg-background text-foreground"><main class="flex min-w-0 flex-1 flex-col"><div class="m-auto font-mono text-xs text-faint">Loading…</div></main></div></div>
-    <script src="agave.js" defer fetchpriority="low"></script>
-    <script src="shell.js" defer></script>
+    <script src="agave.js" defer></script>
+    <script src="shell.js" defer fetchpriority="high"></script>
 </body>
 </html>

@@ -294,14 +294,13 @@ const STICK_SLACK_PX = 80;
  *  UI's streaming turns arrive token by token, so an unconditional stick
  *  yanked the viewport several times a second; here a turn lands whole, so
  *  only a window into a long history makes the difference. */
-const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sending: boolean; ready: boolean }) => {
+/** Scroll state for ChatLog: stick-to-bottom and the jump key, coalesced to one read per frame. */
+const useLogScroll = () => {
   const logRef = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
+  const scrollFrame = useRef(0);
   const [showJump, setShowJump] = useState(false);
-  useEffect(() => {
-    const log = logRef.current;
-    if (log && nearBottom.current) { log.scrollTop = log.scrollHeight; }
-  }, [messages, sending]);
+  useEffect(() => function () { cancelAnimationFrame(scrollFrame.current); }, []);
   const jumpToLatest = useCallback(() => {
     const log = logRef.current;
     if (!log) { return; }
@@ -309,6 +308,25 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
     nearBottom.current = true;
     setShowJump(false);
   }, []);
+  const onScroll = useCallback(() => {
+    if (scrollFrame.current !== 0) {return;}
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = 0;
+      const log = logRef.current;
+      if (!log) {return;}
+      nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < STICK_SLACK_PX;
+      setShowJump(!nearBottom.current);
+    });
+  }, []);
+  return { logRef, nearBottom, showJump, jumpToLatest, onScroll };
+};
+
+const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sending: boolean; ready: boolean }) => {
+  const { logRef, nearBottom, showJump, jumpToLatest, onScroll } = useLogScroll();
+  useEffect(() => {
+    const log = logRef.current;
+    if (log && nearBottom.current) { log.scrollTop = log.scrollHeight; }
+  }, [messages, sending]);
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
     <div
@@ -320,11 +338,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
       aria-busy={sending}
       tabIndex={0}
       aria-describedby="chat-scroll-hint"
-      onScroll={function (event) {
-        const log = event.currentTarget;
-        nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < STICK_SLACK_PX;
-        setShowJump(!nearBottom.current);
-      }}
+      onScroll={onScroll}
       className="agave-scroll flex-1 overflow-y-auto px-gutter py-4 max-drawer:px-4"
     >
       {messages.length === 0 ? <ShellEmptyState ready={ready} /> : null}

@@ -189,7 +189,9 @@ const STICK_SLACK_PX = 80;
 export const MessageList = memo((props: MessageListProps) => {
 const ref = useRef<HTMLDivElement>(null);
 const nearBottom = useRef(true);
+const scrollFrame = useRef(0);
 const [showJump, setShowJump] = useState(false);
+useEffect(() => function () { cancelAnimationFrame(scrollFrame.current); }, []);
 useEffect(() => {
   const log = ref.current;
   if (log && nearBottom.current) { log.scrollTop = log.scrollHeight; }
@@ -216,13 +218,22 @@ return (
     aria-busy={props.streaming}
     tabIndex={0}
     aria-describedby="chat-scroll-hint"
-    onScroll={function (event) {
-      const log = event.currentTarget;
-      nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < STICK_SLACK_PX;
-      /* A reader who scrolls up during a stream otherwise gets no sign that
-         the turn kept growing below the fold, and no way back to it. */
-      setShowJump(!nearBottom.current);
-      props.onScroll?.(nearBottom.current);
+    onScroll={function () {
+      /* One geometry read and state write per frame, not per scroll event:
+         a burst while dragging, and the scroll events a streaming append
+         itself fires, coalesce to the latest position. Reading scrollHeight
+         and clientHeight here also forced a layout on every event. */
+      if (scrollFrame.current !== 0) {return;}
+      scrollFrame.current = requestAnimationFrame(() => {
+        scrollFrame.current = 0;
+        const log = ref.current;
+        if (!log) {return;}
+        nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < STICK_SLACK_PX;
+        /* A reader who scrolls up during a stream otherwise gets no sign that
+           the turn kept growing below the fold, and no way back to it. */
+        setShowJump(!nearBottom.current);
+        props.onScroll?.(nearBottom.current);
+      });
     }}
     className={cn(
       'agave-scroll flex flex-1 flex-col gap-6 overflow-y-auto px-gutter pt-6 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-primary max-drawer:px-4 max-drawer:pt-4',
