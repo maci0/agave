@@ -705,11 +705,11 @@ flowchart TD
 
 ### Batch Tree Verification
 
-Gemma 3's `forwardTree()` verifies the entire draft tree in a **single** target forward pass using tree-masked SDPA (`sdpaTree`). This reduces verification from O(K) sequential forwards to O(1). DeepSeek V4 also implements `forwardTree()`/`treeLogits()`, but with standard causal attention (ancestor masks unused, no hyper connections), so it is not the same tree-masked path.
+Ancestor-masked tree verification (`sdpaTree`) has no model caller today: Gemma 3, its only user, was removed. DeepSeek V4 implements `forwardTree()`/`treeLogits()`, but with standard causal attention (ancestor masks unused, no hyper connections), so it is not the tree-masked path.
 
-The `sdpaTree` kernel has native implementations on all 6 backends: CPU, Metal, CUDA, Vulkan, ROCm, and WebGPU. GPU kernels use FlashAttention-2 with ancestor bitmask masking -- one threadgroup per (node, head) pair.
+The `sdpaTree` kernel exists on CPU and in GPU backend wrappers (Metal, CUDA, Vulkan, ROCm, WebGPU delegate or implement it; several fall back to CPU for unsupported KV types), but no shipped model dispatches it. See `src/backend/kernels/cpu/sdpa_tree.zig`.
 
-Models without `forwardTree()` (Qwen 3.5, Nemotron, etc.) fall back to sequential verification, which still works but doesn't benefit from batching.
+Models without `forwardTree()` (for example Qwen 3.5 and Gemma 4) fall back to sequential verification, which still works but does not batch the tree into one pass.
 
 ### Example Speedup
 

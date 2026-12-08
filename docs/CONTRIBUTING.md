@@ -147,7 +147,7 @@ pub const YourBackend = struct {
 7. Add weight loading in your model's `init()` using the `Format` interface (`getTensor`, `layerTensor`, `getMetaU32`, etc.)
 8. Add golden test against reference implementation
 9. Add `ARG ENABLE_YOURMODEL=true` to the Dockerfile and pass `-Denable-yourmodel` in the image `zig build` (defaults are on; omitting this makes the flag undisableable)
-10. Turn it off in the Gemma3-only local image: `docker-compose.yml`, CI `docker-build` (`ENABLE_YOURMODEL=false`), and the README "Minimal build" `--build-arg` list (`scripts/check-docs.py` enforces this)
+10. Turn it off in the Gemma4-only local image: `docker-compose.yml`, CI `docker-build` (`ENABLE_YOURMODEL=false`), and the README "Minimal build" `--build-arg` list (`scripts/check-docs.py` enforces this)
 
 **Required interface** (see `src/models/model.zig` for the vtable contract):
 ```zig
@@ -224,9 +224,9 @@ The composable megakernel generator (`src/backend/mega_compose.zig`) auto-genera
    ```
 
 **Layer type helpers:**
-- `ModelDesc.uniform(n, .attention)` -- all attention layers (Gemma 3, dense models)
+- `ModelDesc.uniform(n, .attention)` -- all attention layers (dense models)
 - `ModelDesc.qwenHybrid(n, interval)` -- DeltaNet + attention hybrid (Qwen 3.5)
-- Custom: populate `layer_types` array directly for mixed architectures (Nemotron-H, DeepSeek V4 with MLA + hyper connections + MoE)
+- Custom: populate `layer_types` array directly for mixed architectures (DeepSeek V4 with MLA + hyper connections + MoE)
 
 **Model-specific Metal kernels:** Models with unique inter-layer operations can add dedicated MSL kernels (e.g., `ds4.metal` + `ds4_fused.metal` for DeepSeek V4). Use `comptime @hasDecl` to dispatch to model-specific Metal functions and fall back to CPU for non-Metal backends.
 
@@ -750,7 +750,7 @@ maintainers (avoid commit hashes as the only description).
    a HEAD tag matching `v[0-9]+.[0-9]+.[0-9]+` must equal `.version`
    (a milestone name like `v1.0` is exempt);
    every `cli_specs` flag must appear in the README CLI Options block; every
-   model `-Denable-*` must appear in README, `Dockerfile`, and the Gemma3-only
+   model `-Denable-*` must appear in README, `Dockerfile`, and the Gemma4-only
    Compose override).
 
 ### Deprecation

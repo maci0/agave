@@ -81,7 +81,7 @@ isEOG(token_id):
 
 **Problems:**
 
-1. **Non-portable:** Different models use different markers (GPT-OSS uses `<|start|>`, Gemma uses `<start_of_turn>`)
+1. **Non-portable:** Different models use different markers (Qwen uses `<|im_start|>`, Gemma 4 uses `<|turn>`)
 2. **Duplicate logic:** Every model file has its own prompt builder
 3. **Brittle:** EOG token IDs change between model versions
 4. **Unmaintainable:** Adding multi-turn chat requires editing every model
@@ -223,7 +223,7 @@ flowchart LR
     classDef danger    fill:#e8c3c3,stroke:#c05c5c,color:#4a1c1c
     classDef optional  fill:#d2bcb6,stroke:#a97f75,color:#3d2520
 
-    subgraph ChatML["ChatML style (Qwen3.5, Nemotron)"]
+    subgraph ChatML["ChatML style (Qwen3.5)"]
         direction TB
         CM1["&lt;|im_start|&gt;system\n{system}&lt;|im_end|&gt;\n"]:::setup
         CM2["&lt;|im_start|&gt;user\n{user}"]:::setup
@@ -231,7 +231,7 @@ flowchart LR
         CM1 --> CM2 --> CM3
     end
 
-    subgraph Gemma["Turn-based style (Gemma 3)"]
+    subgraph Gemma["Turn-based style (Gemma 4)"]
         direction TB
         G1["&lt;start_of_turn&gt;user\n{system}\n\n"]:::setup
         G2["&lt;start_of_turn&gt;user\n{user}"]:::setup
@@ -239,7 +239,7 @@ flowchart LR
         G1 --> G2 --> G3
     end
 
-    subgraph GPTOSS["Marker-based style (GPT-OSS)"]
+    subgraph GPTOSS["Marker-based style (generic)"]
         direction TB
         P1["&lt;|start|&gt;system&lt;|message|&gt;{system}&lt;|end|&gt;"]:::setup
         P2["&lt;|start|&gt;user&lt;|message|&gt;{user}"]:::setup
@@ -247,24 +247,6 @@ flowchart LR
         P1 --> P2 --> P3
     end
 ```
-
-### Gemma 3
-
-```text
-gemma = ChatTemplate{
-  system_prefix = "<start_of_turn>user\n"   # no dedicated system role
-  system_suffix = "\n\n"
-  user_prefix = "<start_of_turn>user\n"
-  user_suffix = ""
-  assistant_prefix = "<end_of_turn>\n<start_of_turn>model\n"
-  assistant_suffix = "<end_of_turn>\n"
-  eog_tokens = ["<end_of_turn>", "<eos>"]
-}
-```
-
-**Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.gemma`)
-
-**Note:** Gemma doesn't have a separate system role, system messages use the user prefix. The `assistant_prefix` includes `<end_of_turn>\n` to close the prior turn before opening the model turn.
 
 ### Gemma 4
 
@@ -285,74 +267,6 @@ gemma4 = ChatTemplate{
 
 **Note:** Gemma 4 uses a channel system. `generation_prefix` selects channel 0 (direct answer) and closes it immediately, preventing reasoning tokens.
 
-### GPT-OSS
-
-```text
-gpt_oss = ChatTemplate{
-  system_prefix = "<|start|>system<|message|>"
-  system_suffix = "<|end|>"
-  user_prefix = "<|start|>user<|message|>"
-  user_suffix = ""
-  assistant_prefix = "<|end|><|start|>assistant"
-  assistant_suffix = "<|end|>"
-  eog_tokens = ["<|end|>", "<|endoftext|>"]
-  default_system = "You are a helpful assistant.\n"
-                  + "Reasoning: medium\n"
-                  + "# Valid channels: analysis, commentary, final. "
-                  + "Channel must be included for every message."
-  system_role_override = {
-    prefix = "<|start|>developer<|message|># Instructions\n"
-    suffix = "<|end|>"
-  }
-}
-```
-
-**Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.gpt_oss`)
-
-**Note:** GPT-OSS uses `<|start|>`/`<|end|>` markers (not Llama-style headers). It has both a `default_system` message and a `system_role_override`, user-provided system messages are formatted as "developer" instructions.
-
-### GLM-4
-
-```text
-glm4 = ChatTemplate{
-  system_prefix = "[gMASK]<sop>"
-  system_suffix = ""
-  user_prefix = "<|user|>"
-  user_suffix = ""
-  assistant_prefix = "<|assistant|>\n"
-  assistant_suffix = ""
-  eog_tokens = ["<|endoftext|>", "<|user|>", "<|observation|>"]
-  default_system = ""
-  generation_prefix = ""
-  system_role_override = {
-    prefix = "<|system|>\n"
-    suffix = ""
-  }
-}
-```
-
-**Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.glm4`)
-
-**Note:** GLM-4 uses `[gMASK]<sop>` as the initial BOS marker. The `system_role_override` maps user-provided system messages to the `<|system|>` role. Reasoning is disabled by default, GLM-4 has no generation prefix.
-
-### Nemotron-H / Nemotron-Nano (ChatML)
-
-Both use the default ChatML template, via the `else` fallback in `arch.zig`:
-
-```text
-chatml = ChatTemplate{
-  system_prefix = "<|im_start|>system\n"
-  system_suffix = "<|im_end|>\n"
-  user_prefix = "<|im_start|>user\n"
-  user_suffix = ""
-  assistant_prefix = "<|im_end|>\n<|im_start|>assistant\n"
-  assistant_suffix = "<|im_end|>\n"
-  eog_tokens = ["<|im_end|>", "<|endoftext|>"]
-}
-```
-
-**Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.chatml`)
-
 ## Template Selection
 
 The `Arch` enum is the dispatch point for chat templates. Most architectures map to one base `ChatTemplate` via `chatTemplate()`. Gemma 4 is the exception: `chatTemplateForLayers(n_layers)` returns `ChatTemplate.gemma4_unified` when `n_layers >= 48` (thinking-channel prefix), otherwise plain `gemma4`. DiffusionGemma shares the base `gemma4` template. The chosen template then flows through formatting into EOG resolution and the generation loop.
@@ -368,23 +282,17 @@ flowchart LR
 
     subgraph Archs["Arch enum variants (arch.zig)"]
         direction TB
-        A1["gemma3"]:::setup
         A2["gemma4\n(+ diffusion_gemma)"]:::setup
         A3["qwen35"]:::setup
-        A4["gpt_oss"]:::setup
-        A5["glm4"]:::setup
         A6["llama4"]:::setup
-        A7["nemotron_h\nnemotron_nano\n(else → chatml)"]:::setup
+        A7["dflash2\n(→ chatml)"]:::setup
         A8["deepseek4"]:::setup
     end
 
     subgraph Templates["ChatTemplate constants (chat_template.zig)"]
         direction TB
-        T1["ChatTemplate.gemma\n&lt;start_of_turn&gt; style"]:::migration
         T2["ChatTemplate.gemma4\nor gemma4_unified\n(n_layers &gt;= 48)"]:::migration
         T3["ChatTemplate.qwen35\nChatML + generation_prefix"]:::migration
-        T4["ChatTemplate.gpt_oss\n&lt;|start|&gt; + developer role"]:::migration
-        T5["ChatTemplate.glm4\n[gMASK]&lt;sop&gt; style"]:::migration
         T6["ChatTemplate.llama4\n&lt;|header_id|&gt; style"]:::migration
         T7["ChatTemplate.chatml\nstandard ChatML"]:::migration
         T8["ChatTemplate.deepseek4\nDeepSeek V4 style"]:::migration
@@ -399,16 +307,13 @@ flowchart LR
         Format --> EOGRes --> GenLoop
     end
 
-    A1 -->|"chatTemplate()"| T1
     A2 -->|"chatTemplateForLayers()"| T2
     A3 -->|"chatTemplate()"| T3
-    A4 -->|"chatTemplate()"| T4
-    A5 -->|"chatTemplate()"| T5
     A6 -->|"chatTemplate()"| T6
     A7 -->|"chatTemplate()"| T7
     A8 -->|"chatTemplate()"| T8
 
-    T1 & T2 & T3 & T4 & T5 & T6 & T7 & T8 --> Format
+    T2 & T3 & T6 & T7 & T8 --> Format
 ```
 
 **Architecture determines template:**
@@ -416,14 +321,11 @@ flowchart LR
 ```text
 chatTemplate(self: Arch) -> ChatTemplate:
     switch self:
-        gemma3               -> ChatTemplate.gemma
         gemma4, diffusion_gemma -> ChatTemplate.gemma4
-        gpt_oss               -> ChatTemplate.gpt_oss
-        qwen35                -> ChatTemplate.qwen35
-        glm4                  -> ChatTemplate.glm4
+        qwen35, qwen4exp, qwen4_exp -> ChatTemplate.qwen35
         deepseek4             -> ChatTemplate.deepseek4
         llama4                -> ChatTemplate.llama4
-        else                  -> ChatTemplate.chatml   # Nemotron-H, Nemotron-Nano
+        dflash2               -> ChatTemplate.chatml
 
 chatTemplateForLayers(self: Arch, n_layers) -> ChatTemplate:
     if self == gemma4 and n_layers >= 48:
@@ -513,38 +415,27 @@ detect when the model signals end-of-generation.
 
 Some models inject a **fixed system message** before the user's system prompt.
 
-**Example:** GPT-OSS includes a default system prompt with reasoning instructions:
+**Example:** a template with a fixed default system prompt:
 
 ```text
-gpt_oss = ChatTemplate{
-  system_prefix = "<|start|>system<|message|>"
-  system_suffix = "<|end|>"
+example = ChatTemplate{
   ...
-  default_system = "You are a helpful assistant.\nReasoning: medium\n# Valid channels: ..."
+  default_system = "You are a helpful assistant."
 }
 ```
 
-**Behavior:** When no user-provided system message is given, `default_system` is used automatically. When the user does provide a system message AND `system_role_override` exists, the user's message is formatted using the override (as a "developer" instruction in GPT-OSS's case), while `default_system` remains.
+**Behavior:** When no user-provided system message is given, `default_system` is used automatically. When the user does provide a system message AND `system_role_override` exists, the user's message is formatted using the override (for example as a "developer" instruction), while `default_system` remains.
 
 ### System Role Override
 
 Some models route user-provided system messages through a different role.
 
-**Example:** GPT-OSS maps user system messages to a "developer" role:
+**Example:** a template maps user system messages to a "developer" role:
 
 ```text
 system_role_override = {
   prefix = "<|start|>developer<|message|># Instructions\n"
   suffix = "<|end|>"
-}
-```
-
-**Example:** GLM-4 maps user system messages to `<|system|>`:
-
-```text
-system_role_override = {
-  prefix = "<|system|>\n"
-  suffix = ""
 }
 ```
 
@@ -724,7 +615,7 @@ test "chatml format basic":
 
 ### ChatML-Style (Im Tags)
 
-Used by: Nemotron-H, Nemotron-Nano (Qwen3.5 uses a variant with `generation_prefix`)
+Used by: DFlash2 `chatml` fallback (Qwen3.5 uses the `qwen35` variant with `generation_prefix`)
 
 ```text
 system_prefix = "<|im_start|>system\n"
@@ -735,7 +626,7 @@ assistant_prefix = "<|im_end|>\n<|im_start|>assistant\n"
 assistant_suffix = "<|im_end|>\n"
 ```
 
-### Turn-Based (Gemma 3)
+### Turn-Based (Gemma 4)
 
 ```text
 system_prefix = "<start_of_turn>user\n"
@@ -746,7 +637,7 @@ assistant_prefix = "<end_of_turn>\n<start_of_turn>model\n"
 assistant_suffix = "<end_of_turn>\n"
 ```
 
-### Marker-Based (GPT-OSS)
+### Marker-Based (generic)
 
 ```text
 system_prefix = "<|start|>system<|message|>"
@@ -847,7 +738,6 @@ Different model architectures use different special tokens for image placeholder
 | Architecture | Start Token | End Token | Pad Token | Notes |
 |---|---|---|---|---|
 | Gemma 4 | `<\|image\|>` (258880) | `<\|image\|>` (258880) | `<\|image\|>` (258880) | Single token for all three roles |
-| Gemma 3 | `<img>` (219) | `<img>` (219) | `<img>` (219) | Single token for all three roles |
 | Qwen 3.5 | `<\|vision_start\|>` (248053) | `<\|vision_end\|>` (248054) | `<\|image_pad\|>` (248056) | Three distinct tokens |
 
 When start equals pad (Gemma 4), `injectImageTokens()` omits the start wrapper to avoid the model consuming the start token as a visual embedding, it just injects `pad × N` (no separate start or end):
@@ -899,7 +789,7 @@ Message:
 
 **Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`Message`)
 
-For ChatML models (Qwen3.5, Nemotron), tool results are formatted as:
+For ChatML models (Qwen3.5 family), tool results are formatted as:
 ```
 <|im_start|>tool
 call_123_0
@@ -937,7 +827,7 @@ See [API.md, Tool Calling](../API.md#tool-calling) for request/response format a
 
 **chat template**, A data-driven configuration mapping conversation roles to special-token-delimited prefix/suffix strings, replacing hardcoded prompt formatting.
 
-**ChatML**, A chat formatting convention using `<|im_start|>` / `<|im_end|>` markers, adopted by Qwen, Nemotron, and other models.
+**ChatML**, A chat formatting convention using `<|im_start|>` / `<|im_end|>` markers, adopted by Qwen and other models.
 
 **default_system**, A fixed system message baked into the template, used when the user supplies none.
 
@@ -957,6 +847,6 @@ See [API.md, Tool Calling](../API.md#tool-calling) for request/response format a
 
 **role marker**, A special token or string identifying who is speaking in a multi-turn conversation (system, user, assistant, tool).
 
-**system_role_override**, A template field re-routing system messages through a different role prefix (e.g., "developer" in GPT-OSS).
+**system_role_override**, A template field re-routing system messages through a different role prefix (for example, routed to a "developer" role).
 
 **tight coupling**, Embedding format details directly in model code, making changes fragile and non-portable.

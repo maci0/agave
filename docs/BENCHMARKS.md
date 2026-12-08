@@ -49,17 +49,17 @@ Fuses gate+up GEMV + activation into a single GPU dispatch per FFN layer, reduci
 | Gemma 4 E2B | Q4_K_M | 12.4 tok/s | 12.7 tok/s | +2% | 100 tok decode |
 | Gemma 4 E2B | Q4_K_M | 2206 ms | 1702 ms | **-23%** | Prefill |
 
-Largest gains on models with mixed quantization (Q4_K_M = Q4_K + Q6_K layers) where the fused kernels cover all layer types. Wired into Qwen 3.5, Gemma 3, Gemma 4 (dense+MoE), and GLM-4.
+Largest gains on models with mixed quantization (Q4_K_M = Q4_K + Q6_K layers) where the fused kernels cover all layer types. Wired into Qwen 3.5 and Gemma 4 (dense+MoE) on Metal and Qwen 3.5 on CUDA (`--megakernel` gate in `src/main.zig`).
 
 ### Tier 2: True Megakernels
 
 True megakernels execute an entire transformer layer in a single GPU dispatch using composable building blocks with atomic grid sync. 18 primitives in `mega_common.metal` (752 lines) include cooperative RMS norm, per-format GEMV, activations, RoPE, KV cache append with TurboQuant encoding, and inline SDPA with TQ+ dequant and sparse V.
 
-**Implementations**: 5 Metal (Qwen Q8/Q4K, Gemma Q4K/Q8, Nemotron-H Q8), 3 CUDA (Qwen Q8, Gemma Q4K/Q8), 1 ROCm (Qwen Q8). Total megakernel code: ~4,440 lines across 11 files, counting the 6 Metal building blocks plus `mega_common.metal` and the 3 CUDA / 1 ROCm per-model kernels.
+**Implementations**: 4 Metal per-model kernels (Qwen Q8/Q4K, Gemma Q4K/Q8) plus `mega_common.metal`, 3 CUDA (Qwen Q8, Gemma Q4K/Q8), 1 ROCm (Qwen Q8). CUDA/ROCm ports are scaffolds without SDPA (see KERNELS.md).
 
 ## Prefill Throughput
 
-Agave uses batched GEMM + fused FlashAttention-2 for Gemma 3 prefill. Other models (hybrid SSM/MoE architectures) use sequential `forward()` which is GPU-accelerated but not batched.
+Historical measurement (Gemma 3, since removed): batched GEMM + fused FlashAttention-2 for Gemma 3 prefill, sequential `forward()` for other models. Current models use their per-model prefill paths; see MODELS.md for the supported list.
 
 | Model | Quant | Prompt | llama.cpp | Agave Sequential | Agave Batched | Speedup |
 |-------|-------|--------|----------:|------------------:|--------------:|--------:|
@@ -95,17 +95,14 @@ CLI: `--prefill-batch-size <N>` (default 512). Use `--prefill-batch-size 1` for 
 
 | Architecture | Models | Status | Notes |
 |-------------|--------|--------|-------|
-| Gemma 3 | 1B, 4B, 12B, 27B | ✅ Working | + SigLIP vision encoder |
-| Gemma 4 | E2B, E4B, 26B-A4B | ✅ Working | E2B/E4B dense, 26B MoE (expert stride fix: was garbled, now correct). + SigLIP-2 vision |
-| Qwen2/2.5 | 0.5B, 1.5B, 3B, 7B, 14B, 32B, 72B | ✅ Working | Q/K/V biases auto-detected |
-| Qwen3.5 | 0.8B, 9B, 27B, 35B | ✅ Working | + Qwen VL vision (structural) |
-| Nemotron-Nano | 4B, 30B | ✅ Working | Hybrid SSM/Attention/MoE |
-| Nemotron-H | 56B | ✅ Working | Hybrid SSM/MoE |
-| GPT-OSS | 20B | ✅ Working | |
-| GLM-4 | 4.7B Flash | ⚠️ GGUF issue | Also broken in llama.cpp, model format problem |
+| Gemma 4 | E2B, E4B, 12B, 26B-A4B | ✅ Working | E2B/E4B/12B dense, 26B MoE. + SigLIP-2 vision |
+| Qwen3.5 | 0.8B, 9B, 27B, 35B | ✅ Working | DeltaNet hybrid. + Qwen vision (structural) |
+| Qwen4-Exp GGUF (`qwen4exp`) | Flash-Next | ✅ Working | QSA indexer, hyper-connections, n-gram PLE |
+| Qwen4-Exp SafeTensors (`qwen4_exp`) | Flash-Next | ⚠️ Partial | Runs `qwen35`; PLE, hyper-connections, QSA indexer, MTP not implemented (see MODELS.md) |
 | Llama 4 | Scout | ✅ Working | iRoPE, chunked attention, MoE top-1 + shared expert |
-| DeepSeek V4 | n/a | ✅ Working | Hyper connections, MLA, CSA/HCA compressors, LID |
+| DeepSeek V4 | Flash | ✅ Working | Hyper connections, MLA, CSA/HCA compressors, LID |
 | DiffusionGemma | 26B-A4B | ✅ Working | Block diffusion generation |
+| DFlash2 | drafter | ✅ Working | Block-diffusion drafter, not a chat model |
 
 ## KV Cache Quantization (Gemma 4 26B, Metal)
 

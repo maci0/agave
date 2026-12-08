@@ -388,9 +388,6 @@ flowchart TD
 | Model | Pattern | Rule |
 | :--- | :--- | :--- |
 | Qwen3.5 | DeltaNet + Attention | Attention every 4th layer |
-| Nemotron-H | Mamba-2 + Attention | Detected at init via tensor presence |
-| Nemotron-Nano | SSM + MoE + Attention | 52-layer pattern: M=SSM, E=MoE, *=Attention |
-| GPT-OSS | Sliding + Full attention | Even = 128-token window, odd = full sequence |
 
 Layer types are determined at init from model **metadata** (descriptive information about the model structure, layer counts, dimensions, patterns, stored in the model file header) and dispatched in each model's `forward()` loop.
 

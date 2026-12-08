@@ -566,7 +566,7 @@ tool-call tags has the remainder dropped, and the count is logged server-side.
 
 ## Vision
 
-Send images to multimodal models via base64 data URIs in the OpenAI content array format. Requires a model with vision support (Gemma 3/4, Qwen VL) loaded with `--mmproj` or a model that includes a built-in vision encoder.
+Send images to multimodal models via base64 data URIs in the OpenAI content array format. Requires a model with vision support (Gemma 4, Qwen 3.5 vision) loaded with `--mmproj` or a model that includes a built-in vision encoder.
 
 ```bash
 curl http://localhost:49453/v1/chat/completions -d '{
@@ -581,11 +581,11 @@ curl http://localhost:49453/v1/chat/completions -d '{
 }'
 ```
 
-The `content` field can be either a string (text only) or an array of content parts. Text parts (`"type": "text"`) provide the prompt; image parts (`"type": "image_url"`) provide the image as a base64 data URI. Only one image per request is supported. The image is processed by the vision encoder (SigLIP-2) and injected as visual tokens at the appropriate position in the prompt.
+The `content` field can be either a string (text only) or an array of content parts. Text parts (`"type": "text"`) provide the prompt; image parts (`"type": "image_url"`) provide the image as a base64 data URI. Only one image per request is supported. The image is processed by the vision encoder (SigLIP-2 for Gemma 4, ViT for Qwen 3.5) and injected as visual tokens at the appropriate position in the prompt.
 
 HTTP(S) image URLs are not fetched. A request that includes an `image_url` or Anthropic image `source` that is not a base64 data URI returns `400` (`code: image_decode_failed`). A request that includes an image when the loaded model has no vision encoder returns `400` (`code: vision_not_supported`) rather than dropping the image.
 
-Supported image formats over HTTP: PNG only (JPEG is rejected; convert to PNG first). The CLI `--image` path also accepts PPM P6. Maximum resolution depends on the model (Gemma 4 E2B/E4B: 224×224, Gemma 4 26B: 768×768, Gemma 3: 896×896, Qwen VL: model metadata / native).
+Supported image formats over HTTP: PNG only (JPEG is rejected; convert to PNG first). The CLI `--image` path also accepts PPM P6. Maximum resolution depends on the model (Gemma 4 E2B/E4B: 224×224, Gemma 4 26B: 768×768, Qwen 3.5 vision: model metadata / native).
 
 ---
 

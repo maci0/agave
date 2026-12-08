@@ -51,7 +51,7 @@ This document tracks the implementation status of all compute kernels across bac
 
 ¹ Single-row table read, CPU memcpy is faster than GPU dispatch + sync overhead.
 ² Metal FlashAttention-2 with block_size=16 (fits 32KB threadgroup memory). Online softmax, no blit encoders. **Sparse V threshold** (1e-6) is applied in all GPU SDPA kernels (Metal, CUDA, ROCm): positions where the softmax weight falls below the threshold skip V dequantization entirely, yielding +22.8% decode speed at 32K context with zero measured PPL impact. The CPU windowed-attention fallback path (`src/ops/attention.zig`) also uses sparse V dequantization.
-³ `sdpaWithStats` on CPU computes real per-head max/sum. GPU backends still fill identity stats (max=0, sum=1) after a normal SDPA. **Mixed-tier** split-attention (`--kv-tiers` with both VRAM and RAM/SSD blocks) therefore runs full-sequence CPU SDPA for exact results until GPU backends emit real stats. All-GPU and all-CPU partitions keep their fast paths.
+³ `sdpaWithStats` reports real per-head max/sum: CPU natively, Metal via its stats kernel, other GPU backends by delegating to the CPU kernel (identity stats would silently reweight a merge, so they are never written). **Mixed-tier** split-attention (`--kv-tiers`) merges GPU/CPU partials exactly; interleaved tiers fall back to full-sequence CPU SDPA (see `src/ops/split_attention.zig`).
 ⁴ CUDA DeltaNet: `deltanet_recurrence.zig` is in-tree and baked into `all.ptx` as `deltanet_recurrence_kernel`, so the recurrence runs on GPU; the conv and gate still split to CPU (same split as ROCm's). Re-run `zig build ptx` after editing the kernel source. Qwen3.8-27B uses 48 V heads (`max_deltanet_v_heads=128`).
 ⁵ The CUDA fused FFN entries for Q4_K/Q5_K/Q6_K need `callconv(.nvptx_device)` plus `fix_kernel_alias.py`, because Zig 0.16 + LLVM NVPTX rejects `callconv(.kernel)` aliases (cross-file kernel imports create a forbidden GlobalAlias). The committed `all.ptx` already contains all three.
 ⁶ ROCm DeltaNet: conv1d on CPU, L2 norm + recurrence kernel on GPU. Gate/beta computed on CPU. Not fully native but recurrence (the expensive part) runs on GPU.
@@ -80,11 +80,10 @@ True megakernels execute an entire transformer layer (or multiple layers) in a s
 | :--- | :--- | :--- | :---: | :---: | :---: |
 | `mega_qwen35_q8` | Qwen 3.5 | Q8_0 | Native | Scaffold⁷ | Scaffold⁷ |
 | `mega_qwen35_q4k` | Qwen 3.5 | Q4_K | Native | Missing | Missing |
-| `mega_gemma_q4k` | Gemma 3/4 | Q4_K | Native | Scaffold⁷ | Missing |
-| `mega_gemma_q8` | Gemma 3/4 | Q8_0 | Native | Scaffold⁷ | Missing |
-| `mega_nemotron_h_q8` | Nemotron-H | Q8_0 | Native | Missing | Missing |
+| `mega_gemma_q4k` | Gemma 4 | Q4_K | Native | Scaffold⁷ | Missing |
+| `mega_gemma_q8` | Gemma 4 | Q8_0 | Native | Scaffold⁷ | Missing |
 
-**Total**: 5 Metal, 3 CUDA, 1 ROCm megakernel files, of which only the 5 Metal ones implement attention⁷. A complete one executes an entire transformer layer (or multiple layers) in a single kernel launch, using atomic grid sync for cross-threadgroup coordination in place of per-layer dispatches and barriers.
+**Total**: 4 Metal, 3 CUDA, 1 ROCm megakernel files, of which only the 4 Metal ones implement attention⁷. A complete one executes an entire transformer layer (or multiple layers) in a single kernel launch, using atomic grid sync for cross-threadgroup coordination in place of per-layer dispatches and barriers.
 
 ⁷ The CUDA and ROCm ports carry the FFN and projection stages but no SDPA: attention is missing, the KV cache is never written, and the output projection reads `q_buf`. They are scaffolds, not correct forward passes, and nothing dispatches them (see [MEGAKERNEL.md](MEGAKERNEL.md) "Known limitations"). Only the Metal versions are complete.
 

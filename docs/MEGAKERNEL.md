@@ -5,7 +5,7 @@
 
 Fused GPU kernels that eliminate per-layer dispatch overhead. Three-tier system:
 1. **Fused FFN** (active): 3→1 dispatch per FFN layer. Up to +93% short decode.
-2. **True Megakernel** (hand-written): single dispatch for ALL layers. 5 Metal + 3 CUDA + 1 ROCm. Only the 5 Metal ones implement attention; the CUDA and ROCm ones are scaffolds. Dispatch functions exist; not wired through `--megakernel`.
+2. **True Megakernel** (hand-written): single dispatch for ALL layers. 4 Metal + 3 CUDA + 1 ROCm per-model files. Only the Metal ones implement attention; the CUDA and ROCm ones are scaffolds. Dispatch functions exist; not wired through `--megakernel`.
 3. **Composed Megakernel** (auto-generated): `mega_compose.zig` generates MSL from model metadata at runtime. Not selected by `--megakernel`.
 
 Enable fused FFN with `--megakernel`.
@@ -243,7 +243,7 @@ Helper constructors simplify common patterns:
 
 | Backend | Pipelines/Kernels | Megakernel Files | Composed |
 |---------|:-----------------:|:----------------:|:--------:|
-| Metal | 104 | 7 (5 true + megakernel.metal + mega_common.metal) | Yes (runtime MSL) |
+| Metal | 104 | 6 (4 true + megakernel.metal + mega_common.metal) | Yes (runtime MSL) |
 | CUDA | 61 | 7 (3 scaffolds + 4 fused FFN) | No |
 | ROCm | 49 | 1 (Qwen 3.5 Q8_0 scaffold) | No |
 
@@ -257,7 +257,7 @@ The composed megakernel (`mega_compose.zig`) generates an additional Metal pipel
 | `src/backend/megakernel.zig` | n/a | Weight offset computation for fused FFN megakernels |
 | `src/backend/kernels/metal/mega_common.metal` | 752 | 18 composable building blocks |
 | `src/backend/kernels/metal/megakernel.metal` | n/a | 13 fused FFN kernels (Tier 1) |
-| `src/backend/kernels/metal/mega_*.metal` | n/a | 5 hand-written true megakernels (Tier 2) |
+| `src/backend/kernels/metal/mega_*.metal` | n/a | 4 hand-written true megakernels (Tier 2) |
 | `src/backend/metal.zig` | n/a | `compileComposedMegakernel()`, `dispatchMegakernelAuto()` |
 
 ## References

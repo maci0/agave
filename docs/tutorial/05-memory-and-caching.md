@@ -534,7 +534,7 @@ flowchart TB
 
 **UMA optimization:** On Apple Silicon and NVIDIA GB10 (unified memory), both GPU and CPU read the same physical memory. No data transfer, just concurrent compute on the same cache.
 
-**Model support:** the mixed-tier SDPA path is only fully implemented for Gemma 3. Other architectures tier the blocks but compute SDPA against the first block only, so `agave` warns at startup that long-sequence output may be incorrect.
+**Model support:** the mixed-tier path (`src/ops/split_attention.zig`) merges CPU and GPU partials with online-softmax correction, with a full-sequence CPU fallback for interleaved tiers. It is exact for architectures that route attention through it; no architecture is limited to the first KV block.
 
 ---
 
