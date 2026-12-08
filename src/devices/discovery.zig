@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const backend_mod = @import("../backend/backend.zig");
 
 const max_devices: usize = 16;
 const name_buf_size: usize = 64;
@@ -97,7 +98,6 @@ fn enumerateCpu(list: *DeviceList) void {
     const msg = std.mem.print(&dev.name, "{d} threads", .{n_threads}) catch "";
     dev.name_len = msg.len;
     if (comptime builtin.target.os.tag != .freestanding) {
-        const backend_mod = @import("../backend/backend.zig");
         dev.total_mem = backend_mod.detectSystemMem();
         dev.avail_mem = backend_mod.detectAvailMem();
     }
@@ -108,7 +108,6 @@ fn enumerateCpu(list: *DeviceList) void {
 
 fn enumerateMetal(list: *DeviceList) void {
     if (comptime builtin.target.os.tag != .macos) return;
-    const backend_mod = @import("../backend/backend.zig");
     var buf: [max_devices]backend_mod.MetalDeviceListEntry = undefined;
     const n = backend_mod.listMetalDevices(&buf);
     for (buf[0..n], 0..) |src, idx| {

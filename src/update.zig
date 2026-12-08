@@ -12,7 +12,6 @@ const config = @import("config.zig");
 const durable = @import("durable_file.zig");
 const display_mod = @import("display.zig");
 const clispec = @import("clispec.zig");
-const test_stdout = @import("test_stdout.zig");
 
 const version = @import("build_options").version;
 
@@ -860,6 +859,7 @@ test "update: replaceVerified follows a symlinked destination" {
 }
 
 test "update: printUsage writes to stdout with Silencer" {
+    const test_stdout = @import("test_stdout.zig");
     const s = try test_stdout.Silencer.init();
     defer s.release();
     printUsage();

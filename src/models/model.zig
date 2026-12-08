@@ -13,6 +13,8 @@ const Arch = @import("../arch.zig").Arch;
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const mlx_ops = @import("../ops/mlx.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
+const kv_evict_ops = @import("../ops/kv_evict.zig");
+const TriCalibration = kv_evict_ops.TriCalibration;
 const KvQuantType = kv_quant.KvQuantType;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
 const Transport = @import("../parallel/transport.zig").Transport;
@@ -1245,8 +1247,6 @@ pub const ModelStorage = union(enum) {
             },
         }
     }
-
-    const TriCalibration = @import("../ops/kv_evict.zig").TriCalibration;
 
     /// Set TriAttention calibration data for frequency-domain KV eviction.
     pub fn setTriCalibration(self: *ModelStorage, cals: []const TriCalibration) void {

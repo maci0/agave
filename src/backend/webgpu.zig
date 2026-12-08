@@ -7,8 +7,11 @@
 const std = @import("std");
 const backend_mod = @import("backend.zig");
 const mlx_ops = @import("../ops/mlx.zig");
+const math_ops = @import("../ops/math.zig");
+const quant = @import("../ops/quant.zig");
 
 const TensorData = backend_mod.TensorData;
+const DType = backend_mod.DType;
 const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const CpuBackend = @import("cpu.zig").CpuBackend;
@@ -1262,8 +1265,6 @@ pub const WebGpuBackend = struct {
     /// move a vocab table to the device for it, which is the same call Metal
     /// makes.
     pub fn embLookup(_: *WebGpuBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
-        const quant = @import("../ops/quant.zig");
-        const DType = @import("../format/dtype.zig").DType;
         const row_dtype: DType = switch (table.dtype) {
             .f32 => .f32,
             .q8_0 => .q8_0,
@@ -2084,7 +2085,6 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn deltaNet(self: *WebGpuBackend, conv_in: [*]const f32, conv_out: [*]f32, z_buf: [*]const f32, alpha_buf: [*]const f32, beta_buf: [*]const f32, output: [*]f32, conv_state: [*]f32, ssm_state: []f32, ssm_a: [*]const f32, dt_bias: [*]const f32, conv_w: [*]const f32, ssm_norm_w: [*]const f32, p: backend_mod.DeltaNetParams) void {
-        const math_ops = @import("../ops/math.zig");
         const num_v_heads = p.num_v_heads;
         const num_k_heads = p.num_k_heads;
         const head_k_dim = p.head_k_dim;

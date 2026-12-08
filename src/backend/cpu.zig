@@ -17,6 +17,13 @@ fn readSmallFile(path: []const u8, buf: []u8) []const u8 {
 const TensorData = backend_mod.TensorData;
 const DType = backend_mod.DType;
 const quant = @import("../ops/quant.zig");
+const mlx_ops = @import("../ops/mlx.zig");
+const gptq_ops = @import("../ops/gptq.zig");
+const awq_ops = @import("../ops/awq.zig");
+const hqq_ops = @import("../ops/hqq.zig");
+const kv_quant = @import("../ops/kv_quant.zig");
+const math_ops = @import("../ops/math.zig");
+const ssm_ops = @import("../ops/ssm.zig");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const gemv_kernel = @import("kernels/cpu/gemv.zig");
 const emb_kernel = @import("kernels/cpu/embedding.zig");
@@ -732,7 +739,6 @@ pub const CpuBackend = struct {
     /// of calling context (Metal vs CPU backend dispatch). This prevents the
     /// compiler from generating context-dependent FP accumulation order.
     pub noinline fn gemvMlxQ(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, group_size: u32) void {
-        const mlx_ops = @import("../ops/mlx.zig");
         const gs: usize = group_size;
         if (self.pool) |pool| {
             if (n >= parallel_min_rows) {
@@ -766,14 +772,13 @@ pub const CpuBackend = struct {
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const MlxGemvCtx = @ptrCast(@alignCast(ctx_ptr));
-            const mlx = @import("../ops/mlx.zig");
-            mlx.mlxGemvRows(ctx.x, ctx.pw, ctx.sc, ctx.bi, ctx.y, start, end - start, ctx.k, ctx.bits, ctx.gs);
+            mlx_ops.mlxGemvRows(ctx.x, ctx.pw, ctx.sc, ctx.bi, ctx.y, start, end - start, ctx.k, ctx.bits, ctx.gs);
         }
     };
 
     /// MXFP4 SafeTensors GEMV (U32-packed nibbles, E8M0 scales, no bias).
     /// MXFP4 GEMV. Noinline for identical code across backend dispatch contexts.
-    pub noinline fn gemvMxfp4St(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_mod.Mxfp4ScaleFormat) void {
+    pub noinline fn gemvMxfp4St(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         if (self.pool) |pool| {
             if (n >= parallel_min_rows) {
                 var ctx = Mxfp4StCtx{
@@ -789,10 +794,8 @@ pub const CpuBackend = struct {
                 return;
             }
         }
-        mlx_mod.mlxMxfp4GemvRows(x, @ptrCast(@alignCast(weight)), scale, y, 0, n, k, gs, sf);
+        mlx_ops.mlxMxfp4GemvRows(x, @ptrCast(@alignCast(weight)), scale, y, 0, n, k, gs, sf);
     }
-
-    const mlx_mod = @import("../ops/mlx.zig");
 
     const Mxfp4StCtx = struct {
         x: [*]const f32,
@@ -801,11 +804,11 @@ pub const CpuBackend = struct {
         y: [*]f32,
         k: usize,
         gs: usize,
-        sf: mlx_mod.Mxfp4ScaleFormat,
+        sf: mlx_ops.Mxfp4ScaleFormat,
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const Mxfp4StCtx = @ptrCast(@alignCast(ctx_ptr));
-            mlx_mod.mlxMxfp4GemvRows(ctx.x, ctx.pw, ctx.scales_u8, ctx.y, start, end - start, ctx.k, ctx.gs, ctx.sf);
+            mlx_ops.mlxMxfp4GemvRows(ctx.x, ctx.pw, ctx.scales_u8, ctx.y, start, end - start, ctx.k, ctx.gs, ctx.sf);
         }
     };
 
@@ -814,7 +817,7 @@ pub const CpuBackend = struct {
         self.gemvMlxQ(x, weight, scales, biases, y, n, k, bits, group_size);
     }
     /// GPU-native MXFP4 GEMV delegate: on CPU, just calls gemvMxfp4St.
-    pub fn gemvMxfp4StGpu(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_mod.Mxfp4ScaleFormat) void {
+    pub fn gemvMxfp4StGpu(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         self.gemvMxfp4St(x, weight, scale, y, n, k, gs, sf);
     }
 
@@ -827,7 +830,6 @@ pub const CpuBackend = struct {
                 return;
             }
         }
-        const gptq_ops = @import("../ops/gptq.zig");
         gptq_ops.gptqGemv(x, qweight, scales, qzeros, y, n, k, group_size);
     }
 
@@ -843,20 +845,17 @@ pub const CpuBackend = struct {
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const GptqCtx = @ptrCast(@alignCast(ctx_ptr));
-            const gptq_ops = @import("../ops/gptq.zig");
             gptq_ops.gptqGemvRows(ctx.x, ctx.qw, ctx.scales, ctx.qzeros, ctx.y, start, end - start, ctx.n, ctx.k, ctx.gs);
         }
     };
 
     /// AWQ INT4 GEMV with thread pool parallelism.
     pub fn gemvAwq(_: *CpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const awq_ops = @import("../ops/awq.zig");
         awq_ops.awqGemv(x, qweight, scales, qzeros, y, n, k, group_size);
     }
 
     /// HQQ (Half-Quadratic Quantization) GEMV: y = HQQ_dequant(w_q, scale, zero) @ x.
     pub fn gemvHqq(_: *CpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        const hqq_ops = @import("../ops/hqq.zig");
         hqq_ops.hqqGemv(x, w_q, @ptrCast(@alignCast(scale)), @ptrCast(@alignCast(zero)), y, n, k, group_size);
     }
 
@@ -895,7 +894,6 @@ pub const CpuBackend = struct {
         // Fallback: sequential per-op dispatch
         for (ops) |op| {
             if (op.mlx_scales != null) {
-                const mlx_ops = @import("../ops/mlx.zig");
                 mlx_ops.mlxGemvRaw(x, @ptrCast(@alignCast(op.w.data)), @ptrCast(@alignCast(op.mlx_scales.?)), @ptrCast(@alignCast(op.mlx_biases.?)), op.y, op.n, k, op.mlx_bits, op.mlx_group_size);
             } else {
                 self.gemv(x, op.w, op.y, op.n, k);
@@ -1036,7 +1034,6 @@ pub const CpuBackend = struct {
     /// Minimum query heads to justify parallelizing SDPA across heads.
     const sdpa_parallel_min_heads: usize = 4;
 
-    const kv_quant = @import("../ops/kv_quant.zig");
     const KvQuantType = kv_quant.KvQuantType;
 
     /// CPU scaled dot-product attention with KV cache append.
@@ -1259,8 +1256,6 @@ pub const CpuBackend = struct {
     /// DeltaNet SSM recurrence: conv1d + L2 norm + recurrence + gated output.
     /// When a thread pool is available, parallelizes across v-heads.
     pub fn deltaNet(self: *CpuBackend, conv_in: [*]const f32, conv_out: [*]f32, z_buf: [*]const f32, alpha_buf: [*]const f32, beta_buf: [*]const f32, output: [*]f32, conv_state: [*]f32, ssm_state: []f32, ssm_a: [*]const f32, dt_bias: [*]const f32, conv_w: [*]const f32, ssm_norm_w: [*]const f32, p: backend_mod.DeltaNetParams) void {
-        const math_ops = @import("../ops/math.zig");
-        const ssm_ops = @import("../ops/ssm.zig");
         const num_v_heads: usize = p.num_v_heads;
         const num_k_heads: usize = p.num_k_heads;
         const head_k_dim: usize = p.head_k_dim;
@@ -1989,7 +1984,6 @@ test "CpuBackend, sdpaWithStats f32 single token" {
 test "CpuBackend, sdpa nvfp4_ds_mla 512-d decode" {
     // Uncompressed DS4 decode (nkv=1, hd=512) and GPU backends' cpuSdpaOnly path.
     var be = CpuBackend{};
-    const kv_quant = @import("../ops/kv_quant.zig");
     const nh: usize = 1;
     const nkv: usize = 1;
     const hd: usize = kv_quant.ds_mla_latent_dim;
@@ -2040,7 +2034,6 @@ test "CpuBackend, sdpa nvfp4_ds_mla 512-d decode" {
 
 test "CpuBackend, sdpaTree nvfp4_ds_mla" {
     var be = CpuBackend{};
-    const kv_quant = @import("../ops/kv_quant.zig");
     const hd: usize = kv_quant.ds_mla_latent_dim;
     const rec = kv_quant.kvSliceBytes(.nvfp4_ds_mla, hd);
     var prefix_k: [1024]u8 align(4) = undefined;

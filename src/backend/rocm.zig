@@ -33,6 +33,7 @@ const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const kv_quant = @import("../ops/kv_quant.zig");
 const mlx_ops = @import("../ops/mlx.zig");
+const math_ops = @import("../ops/math.zig");
 
 // ── Embedded HSACO ────────────────────────────────────────────────
 
@@ -1864,7 +1865,6 @@ pub const RocmBackend = struct {
 
     /// DeltaNet SSM recurrence.
     pub fn deltaNet(self: *RocmBackend, conv_in: [*]const f32, conv_out: [*]f32, z_buf: [*]const f32, alpha_buf: [*]const f32, beta_buf: [*]const f32, output: [*]f32, conv_state: [*]f32, ssm_state: []f32, ssm_a: [*]const f32, dt_bias: [*]const f32, conv_w: [*]const f32, ssm_norm_w: [*]const f32, p: backend_mod.DeltaNetParams) void {
-        const math_ops = @import("../ops/math.zig");
         const num_v = p.num_v_heads;
         const num_k = p.num_k_heads;
         const hkd = p.head_k_dim;

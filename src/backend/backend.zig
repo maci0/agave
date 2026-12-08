@@ -25,6 +25,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const quant_ops = @import("../ops/quant.zig");
+const mlx_ops = @import("../ops/mlx.zig");
+const kv_quant_ops = @import("../ops/kv_quant.zig");
 
 /// Tensor data with type info for backend dispatch
 pub const TensorData = struct {
@@ -557,7 +559,7 @@ pub const NullBackend = struct {
         unreachable;
     }
 
-    const Mxfp4ScaleFormat = @import("../ops/mlx.zig").Mxfp4ScaleFormat;
+    const Mxfp4ScaleFormat = mlx_ops.Mxfp4ScaleFormat;
 
     pub fn gemvMulti(_: *NullBackend, _: [*]const f32, _: []const GemvOp, _: usize) void {
         unreachable;
@@ -1126,7 +1128,7 @@ pub const Backend = union(enum) {
     }
 
     /// Scale format for MXFP4 GEMV (re-exported from mlx.zig for dispatcher callers).
-    pub const Mxfp4ScaleFormat = @import("../ops/mlx.zig").Mxfp4ScaleFormat;
+    pub const Mxfp4ScaleFormat = mlx_ops.Mxfp4ScaleFormat;
 
     /// Compute y[n] = W[n,k] @ x[k] for MXFP4 SafeTensors layout (MLX-style packing).
     ///
@@ -2566,7 +2568,7 @@ test "Backend.sdpa f32 KV via CPU dispatch" {
 }
 
 test "Backend.sdpa nvfp4_ds_mla via CPU dispatch" {
-    const kv_quant = @import("../ops/kv_quant.zig");
+    const kv_quant = kv_quant_ops;
     var cpu = CpuBackend{};
     const be = Backend{ .cpu = &cpu };
     const nh: usize = 1;

@@ -14,9 +14,11 @@ const TensorData = backend_mod.TensorData;
 const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const kv_quant = @import("../ops/kv_quant.zig");
+const math_ops = @import("../ops/math.zig");
 const mlx_ops = @import("../ops/mlx.zig");
 const CpuBackend = @import("cpu.zig").CpuBackend;
 const config = @import("../config.zig");
+const durable_file = @import("../durable_file.zig");
 
 // ── Vulkan types (native Zig definitions) ───────────────────────
 
@@ -554,7 +556,7 @@ fn saveVkCacheFile(data: []const u8) void {
     const path = vkCachePath(&path_buf) orelse return;
     mkdirParents(std.Io.Dir.path.dirname(path) orelse return);
     // Atomic replace: a crash mid-write must not truncate a previously good cache.
-    @import("../durable_file.zig").replace(path, data) catch |err| {
+    durable_file.replace(path, data) catch |err| {
         std.log.warn("Vulkan pipeline cache save failed ({s}): {}", .{ path, err });
     };
 }
@@ -2764,7 +2766,6 @@ pub const VulkanBackend = struct {
 
     /// DeltaNet SSM recurrence.
     pub fn deltaNet(self: *VulkanBackend, conv_in: [*]const f32, conv_out: [*]f32, z_buf: [*]const f32, alpha_buf: [*]const f32, beta_buf: [*]const f32, output: [*]f32, conv_state: [*]f32, ssm_state: []f32, ssm_a: [*]const f32, dt_bias: [*]const f32, conv_w: [*]const f32, ssm_norm_w: [*]const f32, p: backend_mod.DeltaNetParams) void {
-        const math_ops = @import("../ops/math.zig");
         const num_v = p.num_v_heads;
         const num_k = p.num_k_heads;
         const hkd = p.head_k_dim;

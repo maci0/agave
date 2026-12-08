@@ -31,6 +31,8 @@ const KvQuantType = backend_mod.KvQuantType;
 const PagedKvView = backend_mod.PagedKvView;
 const kv_quant = @import("../ops/kv_quant.zig");
 const mlx_ops = @import("../ops/mlx.zig");
+const math_ops = @import("../ops/math.zig");
+const quant = @import("../ops/quant.zig");
 
 // ── Embedded PTX ────────────────────────────────────────────────
 
@@ -1873,7 +1875,6 @@ pub const CudaBackend = struct {
 
     /// Transposed GEMV: y[out_dim] = W^T @ x[in_dim] for Q8_0 3D weights.
     pub fn gemvT(self: *CudaBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
-        const quant = @import("../ops/quant.zig");
         const w_bytes = (out_dim * in_dim / quant.quant_block_elems) * quant.q8_0_block_bytes;
         var d_x = self.getInputBuf(x, in_dim * @sizeOf(f32));
         var d_w = self.getOrUpload(w, w_bytes);
@@ -2889,7 +2890,6 @@ pub const CudaBackend = struct {
             return;
         }
 
-        const math_ops = @import("../ops/math.zig");
         const num_v = p.num_v_heads;
         const num_k = p.num_k_heads;
         const hkd = p.head_k_dim;

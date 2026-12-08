@@ -2958,7 +2958,6 @@ pub const Ds4Model = struct {
             }
             const mxfp4_gs = if (s_is_tbl) ds4_flash_fp4_group_size else model_mod.inferMxfp4GroupSize(st, k);
             const sf = mlx_ops.mxfp4ScaleFormat(self.fmt.is_safetensors, mxfp4_gs);
-            const mlx = @import("../ops/mlx.zig");
             switch (self.be) {
                 .vulkan, .webgpu, .cuda => {
                     self.gemvBackend().gemvMxfp4StGpu(x, data, s_data, y, n, k, mxfp4_gs, sf);
@@ -2972,14 +2971,14 @@ pub const Ds4Model = struct {
                             yp: [*]f32,
                             kv: usize,
                             gs_v: usize,
-                            sf_v: mlx.Mxfp4ScaleFormat,
+                            sf_v: mlx_ops.Mxfp4ScaleFormat,
                             fn work(c_ptr: *anyopaque, start: usize, end: usize) void {
                                 const c: *const @This() = @ptrCast(@alignCast(c_ptr));
-                                mlx.mlxMxfp4GemvRows(c.xp, @ptrCast(@alignCast(c.wp)), c.sp, @ptrCast(c.yp), start, end - start, c.kv, c.gs_v, c.sf_v);
+                                mlx_ops.mlxMxfp4GemvRows(c.xp, @ptrCast(@alignCast(c.wp)), c.sp, @ptrCast(c.yp), start, end - start, c.kv, c.gs_v, c.sf_v);
                             }
                         }{ .xp = x, .wp = data, .sp = s_data, .yp = y, .kv = k, .gs_v = mxfp4_gs, .sf_v = sf };
                         pool.parallelFor(n, 128, @ptrCast(&ctx), @TypeOf(ctx).work);
-                    } else mlx.mlxMxfp4GemvRows(x, @ptrCast(@alignCast(data)), s_data, @ptrCast(y), 0, n, k, mxfp4_gs, sf);
+                    } else mlx_ops.mlxMxfp4GemvRows(x, @ptrCast(@alignCast(data)), s_data, @ptrCast(y), 0, n, k, mxfp4_gs, sf);
                 },
             }
         } else {
@@ -2994,7 +2993,6 @@ pub const Ds4Model = struct {
             else
                 8;
             const gs_e = model_mod.inferMlxGroupSize(st, k);
-            const mlx2 = @import("../ops/mlx.zig");
             switch (self.be) {
                 .vulkan, .webgpu, .cuda => {
                     self.gemvBackend().gemvMlxQGpu(x, data, st.data_ptr + ei * s_stride, bt.data_ptr + ei * s_stride, y, n, k, bits, gs_e);
@@ -3012,11 +3010,11 @@ pub const Ds4Model = struct {
                             g: u32,
                             fn work(c_ptr: *anyopaque, start: usize, end: usize) void {
                                 const c: *const @This() = @ptrCast(@alignCast(c_ptr));
-                                mlx2.mlxGemvRows(c.xp, @ptrCast(@alignCast(c.wp)), @ptrCast(@alignCast(c.sp)), @ptrCast(@alignCast(c.bp)), @ptrCast(c.yp), start, end - start, c.kv, c.b, c.g);
+                                mlx_ops.mlxGemvRows(c.xp, @ptrCast(@alignCast(c.wp)), @ptrCast(@alignCast(c.sp)), @ptrCast(@alignCast(c.bp)), @ptrCast(c.yp), start, end - start, c.kv, c.b, c.g);
                             }
                         }{ .xp = x, .wp = data, .sp = st.data_ptr + ei * s_stride, .bp = bt.data_ptr + ei * s_stride, .yp = y, .kv = k, .b = bits, .g = gs_e };
                         pool.parallelFor(n, 128, @ptrCast(&ctx), @TypeOf(ctx).work);
-                    } else mlx2.mlxGemvRaw(x, @ptrCast(@alignCast(data)), @ptrCast(@alignCast(st.data_ptr + ei * s_stride)), @ptrCast(@alignCast(bt.data_ptr + ei * s_stride)), @ptrCast(y), n, k, bits, gs_e);
+                    } else mlx_ops.mlxGemvRaw(x, @ptrCast(@alignCast(data)), @ptrCast(@alignCast(st.data_ptr + ei * s_stride)), @ptrCast(@alignCast(bt.data_ptr + ei * s_stride)), @ptrCast(y), n, k, bits, gs_e);
                 },
             }
         }
@@ -3332,8 +3330,8 @@ pub const Ds4Model = struct {
 
             const V = 8; // nibbles_per_u32
             for (0..ctx.gpr) |g| {
-                const scale = @import("../ops/quant.zig").bf16ToF32(sr[g]);
-                const bias = @import("../ops/quant.zig").bf16ToF32(br[g]);
+                const scale = quant_ops.bf16ToF32(sr[g]);
+                const bias = quant_ops.bf16ToF32(br[g]);
                 const xo = g * ctx.gs;
                 const wo = g * (ctx.gs * 4 / 32); // wpg for 4-bit
                 const elems = @min(ctx.gs, ctx.k - xo);
