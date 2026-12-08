@@ -307,6 +307,13 @@ pub fn build(b: *std.Build) void {
     b.installFile("LICENSE", "share/doc/agave/copyright");
     b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");
 
+    // The systemd backup unit names /usr/local/bin/conv-store-backup.sh,
+    // which only the container image put there: a prefix install left the
+    // documented host schedule failing 203/EXEC. Ship the script in bin/
+    // (source mode 0755 carries through the copy), so
+    // `zig build --prefix /usr/local` lands it where the unit looks.
+    b.installBinFile("scripts/conv-store-backup.sh", "conv-store-backup.sh");
+
     // ── Debug executable (opt-in install; `zig build debug` step) ───
     // ReleaseSafe keeps every safety check a Debug build has while linking
     // against modern system crt1.o (GCC 16 emits .sframe sections that

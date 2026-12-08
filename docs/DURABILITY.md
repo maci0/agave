@@ -232,9 +232,10 @@ names (`useradd --system` for the user, `install -d -o <user> -g <user> -m 0700`
 for the destination). A missing one fails the unit at start, not at the first
 backup. Nothing in this repository installs or starts them.
 
-The unit runs `/usr/local/bin/conv-store-backup.sh`, which only the container
-image puts there, so a host install has to place the script as well as the two
-unit files:
+The unit runs `/usr/local/bin/conv-store-backup.sh`. A prefix install
+(`zig build --prefix /usr/local`, and the container image) puts the script
+there. From a source checkout without a prefix install, place the script as
+well as the two unit files:
 
 ```bash
 install -Dm0755 scripts/conv-store-backup.sh /usr/local/bin/conv-store-backup.sh

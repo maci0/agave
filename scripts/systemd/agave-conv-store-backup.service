@@ -11,10 +11,10 @@
 #   systemctl daemon-reload
 #   systemctl enable --now agave-conv-store-backup.timer
 #
-# ExecStart below names /usr/local/bin/conv-store-backup.sh, and only the
-# container image puts the script there. Copying the two unit files without
-# it gives every run 203/EXEC, which reads as a stopped backup rather than a
-# missing install.
+# ExecStart below names /usr/local/bin/conv-store-backup.sh. A prefix
+# install (`zig build --prefix /usr/local`) and the container image put the
+# script there. Copying the two unit files without it gives every run
+# 203/EXEC, which reads as a stopped backup rather than a missing install.
 #
 # Edit the two settings marked below before enabling. Runbook:
 # docs/DURABILITY.md.
