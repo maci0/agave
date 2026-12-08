@@ -2467,6 +2467,8 @@ const usage_text =
     \\                       gateway (used by pull) [default: https://huggingface.co]
     \\  HF_HOME              Custom HuggingFace cache directory (used by pull)
     \\  XDG_CACHE_HOME       Cache base for pull, conversations, Vulkan pipeline cache (fallback: ~/.cache)
+    \\  GITHUB_TOKEN         GitHub token for `agave update` rate limits (optional)
+    \\                       Empty/whitespace is unset; update runs unauthenticated without it
     \\
     \\EXAMPLES:
     \\  agave model.gguf                          Interactive REPL

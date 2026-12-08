@@ -429,9 +429,12 @@ def check_model_enable_flags() -> list[str]:
             errors.append(f"Dockerfile: missing {zig_flag} (model defaults on; image/compose cannot disable it)")
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8", errors="replace")
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8", errors="replace")
-    # Local Compose / CI docker-build / README "minimal" claim "CPU + Gemma3
-    # only"; any new model ENABLE_* must be turned off there or the image
-    # silently compiles it in (Dockerfile ARG defaults are true).
+    # Local Compose / CI docker-build / README "minimal" claim "CPU + Gemma4
+    # only"; every other model ENABLE_* must be turned off there or the image
+    # silently compiles it in (Dockerfile ARG defaults are true), and Gemma4
+    # itself must stay on or the "single model" image ships no model at all
+    # and every load fails at initFromArch (unreachable on the void type).
+    kept_model = "ENABLE_GEMMA4"
     skip_compose = {
         "ENABLE_CPU",
         "ENABLE_METAL",
@@ -441,7 +444,7 @@ def check_model_enable_flags() -> list[str]:
         "ENABLE_WEBGPU",
         "ENABLE_DEBUG",
         "ENABLE_BENCH",
-        "ENABLE_GEMMA3",
+        kept_model,
     }
     for arg in re.findall(r"^ARG (ENABLE_[A-Z0-9_]+)=", dockerfile, re.M):
         if arg in skip_compose:
@@ -449,7 +452,7 @@ def check_model_enable_flags() -> list[str]:
         if f"{arg}:" not in compose:
             errors.append(
                 f"docker-compose.yml: missing {arg} (Dockerfile ARG; "
-                "Gemma3-only image would compile it in at the Zig default)"
+                "Gemma4-only image would compile it in at the Zig default)"
             )
         if f"{arg}=false" not in ci:
             errors.append(
@@ -458,6 +461,18 @@ def check_model_enable_flags() -> list[str]:
             )
         if f"{arg}=false" not in readme:
             errors.append(f"README.md: missing --build-arg {arg}=false (Minimal build: single model + CPU only)")
+    if not re.search(rf'^\s*{kept_model}:\s*"true"', compose, re.M):
+        errors.append(
+            f'docker-compose.yml: {kept_model} must be "true" '
+            "(minimal image keeps Gemma4; off ships an image that loads no model)"
+        )
+    if f"{kept_model}=true" not in ci:
+        errors.append(
+            f".github/workflows/ci.yml: missing {kept_model}=true "
+            "(docker-build is 'single model'; off ships an image that loads no model)"
+        )
+    if f"--build-arg {kept_model}=true" not in readme:
+        errors.append(f"README.md: missing --build-arg {kept_model}=true (Minimal build: single model + CPU only)")
     return errors
 
 

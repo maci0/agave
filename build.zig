@@ -46,6 +46,13 @@ pub fn build(b: *std.Build) void {
     const enable_llama4 = b.option(bool, "enable-llama4", "Enable Llama 4 model support (default: true)") orelse true;
     const enable_dflash2 = b.option(bool, "enable-dflash2", "Enable DFlash2 block-diffusion drafter support (default: true)") orelse true;
 
+    // Fail closed when every model is disabled: the binary then carries only
+    // `void` model types and initFromArch hits `unreachable` on any load,
+    // instead of naming the misconfiguration at configure time.
+    if (!enable_gemma4 and !enable_diffusion_gemma and !enable_qwen35 and !enable_qwen4exp and !enable_qwen4_exp and !enable_deepseek4 and !enable_llama4 and !enable_dflash2) {
+        std.debug.panic("at least one -Denable-<model> must be true; disabling every model ships a binary that loads no model", .{});
+    }
+
     const link_metal = enable_metal and target.result.os.tag == .macos;
 
     // A bare `python3` in addSystemCommand surfaces as an exec failure with no

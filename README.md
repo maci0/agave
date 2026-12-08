@@ -646,7 +646,7 @@ docker buildx build --load -t agave \
   --build-arg ENABLE_QWEN35=false \
   --build-arg ENABLE_QWEN4EXP=false \
   --build-arg ENABLE_QWEN4_EXP=false \
-  --build-arg ENABLE_GEMMA4=false \
+  --build-arg ENABLE_GEMMA4=true \
   --build-arg ENABLE_DIFFUSION_GEMMA=false \
   --build-arg ENABLE_DEEPSEEK4=false \
   --build-arg ENABLE_LLAMA4=false \

@@ -18,7 +18,7 @@ services:
         ENABLE_QWEN35: "false"
         ENABLE_QWEN4EXP: "false"
         ENABLE_QWEN4_EXP: "false"
-        ENABLE_GEMMA4: "false"
+        ENABLE_GEMMA4: "true"
         ENABLE_DIFFUSION_GEMMA: "false"
         ENABLE_DEEPSEEK4: "false"
         ENABLE_LLAMA4: "false"
