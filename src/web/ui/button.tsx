@@ -1,5 +1,5 @@
 import { cva, type VariantProps } from 'class-variance-authority';
-import type { ButtonHTMLAttributes } from 'react';
+import type { ButtonHTMLAttributes, Ref } from 'react';
 import { cn } from './cn';
 
 /**
@@ -59,13 +59,17 @@ const buttonVariants = cva(
   },
 );
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants>;
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants> & {
+  /** The framework passes `ref` as an ordinary prop, so a plain function
+   *  component forwards it without `forwardRef` (same as Input). */
+  ref?: Ref<HTMLButtonElement>;
+};
 
 /** A `<button>`, always. shadcn's `asChild` escape hatch came with the Radix
  *  Slot primitive; nothing in either surface rendered anything but a button, so
  *  the primitive and the prop went with it. */
-export const Button = ({ className, variant, size, active, ...props }: ButtonProps) => (
-  <button className={cn(buttonVariants({ variant, size, active }), className)} {...props} />
+export const Button = ({ className, variant, size, active, ref, ...props }: ButtonProps) => (
+  <button ref={ref} className={cn(buttonVariants({ variant, size, active }), className)} {...props} />
 );
 
 export { buttonVariants };

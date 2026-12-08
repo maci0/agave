@@ -225,6 +225,7 @@ const InputRow = (props: ComposerProps & {
     ) : null}
     <PromptField {...props} text={props.text} onText={props.onText} />
     <Button
+      id="settings-toggle"
       type="button"
       size="icon"
       active={props.settingsOpen}
@@ -232,7 +233,7 @@ const InputRow = (props: ComposerProps & {
       title="Sampling settings"
       aria-label={props.settingsOpen ? 'Close sampling settings' : 'Open sampling settings'}
       aria-expanded={props.settingsOpen}
-      aria-controls={props.settingsOpen ? 'settings-panel' : undefined}
+      aria-controls="settings-panel"
     >
       <SettingsIcon className="size-5" aria-hidden="true" />
     </Button>
@@ -241,12 +242,31 @@ const InputRow = (props: ComposerProps & {
   </div>
 );
 
+/** Panel focus follows the panel: closing from its own Close key (or Escape)
+ *  unmounts the focused control, so focus lands on the gear key that owns it
+ *  (WCAG 2.4.3); opening moves focus in, since the panel renders before the
+ *  gear in the tab order and the next Tab would skip it entirely. By id, not
+ *  through a ref: a ref prop never reaches the DOM node under the Preact shim
+ *  (the WASM shell finds its Change-model key the same way). */
+const useSettingsPanelFocus = (open: boolean) => {
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !open) {
+      document.querySelector<HTMLElement>('#settings-toggle')?.focus();
+    } else if (!wasOpen.current && open) {
+      document.querySelector('#settings-panel')?.querySelector<HTMLElement>('button, input, textarea')?.focus();
+    }
+    wasOpen.current = open;
+  }, [open]);
+};
+
 /** The form's own behavior: autosize, the drag-and-drop image path, and the
  *  focus pull the app requests after a turn. */
 const useComposerForm = (props: ComposerProps, text: string, setText: (next: string) => void) => {
   const [dragOver, setDragOver] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  useSettingsPanelFocus(props.settingsOpen);
   const focusedOnce = useRef(false);
 
   useEffect(() => {

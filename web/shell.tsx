@@ -598,9 +598,9 @@ if (root === null) { throw new Error('missing #root'); }
 /* The shell stylesheet uses logical properties throughout, so this attribute
    is the whole of its right-to-left support. Set before the first render so
    the panel starts on the reader's own side instead of flipping after paint.
-   `lang` rides along from the same source: the static page declares `en`, and
-   a reader whose browser is Arabic would otherwise get an Arabic layout read
-   in an English voice (WCAG 3.1.1). */
-document.documentElement.lang = navigator.language;
+   The UI chrome is English only (web/index.html declares `en`), so `lang`
+   stays `en` whatever the browser locale is: naming the document `ar` made
+   screen readers voice the English chrome with an Arabic voice (WCAG 3.1.1).
+   Direction follows the reader's locale. */
 document.documentElement.dir = writingDirection(navigator.language);
 createRoot(root).render(<Shell />);

@@ -621,6 +621,31 @@ test('the open settings panel carries its own way back', async () => {
   host.remove();
 });
 
+test('opening settings moves focus in, and closing returns it to the gear key', async () => {
+  /* The panel renders before the gear in the tab order, so leaving focus on
+     the gear made the next Tab skip the panel; closing from the panel's own
+     key unmounted the focused control and dropped focus to the body
+     (WCAG 2.4.3). Both ends now land on a real stop. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} />);
+  await tick(2);
+  const gear = present(host.querySelector<HTMLButtonElement>('button[aria-label="Open sampling settings"]'), 'settings gear key');
+  expect(gear.getAttribute('aria-controls')).toBe('settings-panel');
+  root.render(<Composer {...COMPOSER_PROPS} settingsOpen />);
+  expect(await waitFor(() => host.querySelector('[id="settings-panel"]') !== null)).toBe(true);
+  await tick(2);
+  const panel = present(host.querySelector<HTMLElement>('[id="settings-panel"]'), 'settings panel');
+  expect(panel.contains(document.activeElement)).toBe(true);
+  root.render(<Composer {...COMPOSER_PROPS} />);
+  await tick(4);
+  expect(document.activeElement).toBe(gear);
+  root.unmount();
+  host.remove();
+});
+
 test('Enter in the system prompt starts a new line instead of leaving the field', async () => {
   /* The system prompt is a multiline textarea: Enter blurring out of it read
      as the field rejecting the keystroke, and a two-line prompt could not be
@@ -957,6 +982,27 @@ test('a code block is a scroll stop without an ignored accessible name', () => {
   }
 });
 
+test('a chain-of-thought body is a named keyboard scroll stop', () => {
+  /* The thought body scrolls past its 400px box; without a tab stop the
+     overflow was unreachable by keyboard (WCAG 2.1.1). It takes the same
+     stop the table wrapper and code block take, named for its block. The
+     think markup is produced by expandThinkBlocks before marked runs, so
+     the fixture is its output verbatim. */
+  Object.assign(globalThis, {
+    marked: { setOptions () { return undefined; }, parse () { return '<details class="think-block"><summary>Chain of thought 1</summary><div class="think-content agave-scroll" tabindex="0" aria-label="Chain of thought 1, scrollable">thought</div></details>'; } },
+    DOMPurify: { sanitize (dirty: string) { return dirty; } },
+  });
+  try {
+    renderMarkdown(markdownTarget, 'x');
+    const body = present(markdownTarget.querySelector('.think-content'), 'thought body');
+    expect(body.getAttribute('tabindex')).toBe('0');
+    expect(body.getAttribute('aria-label')).toBe('Chain of thought 1, scrollable');
+    expect(body.textContent).toBe('thought');
+  } finally {
+    clearCdn();
+  }
+});
+
 test('a table wrapper is a named scroll stop, not a landmark', () => {
   /* The region role made every table a landmark a reader navigates by, and
      tables already carry their own semantics (WCAG 4.1.2). The numbered
@@ -1140,6 +1186,43 @@ test('the clear key names the dead end an empty log makes of it', async () => {
   await tick(2);
   expect(key.disabled).toBe(false);
   expect(key.getAttribute('title')).toBe('Clear conversation');
+  root.unmount();
+  host.remove();
+});
+
+test('the header keys keep their visible words in their accessible names', async () => {
+  /* Voice control can only name what it sees (WCAG 2.5.3): the offline key
+     said "click to retry" but its name said "Activate to retry connection",
+     and the About key's visible word was "Info" under the name "About
+     Agave". Both names now start with the visible words. */
+  const { createRoot } = await import('react-dom/client');
+  const { AppHeader } = await import('./chat/components/app-header');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(
+    <AppHeader
+      model={null}
+      modelResolved={false}
+      ctx={null}
+      sidebarOpen={false}
+      streaming={false}
+      exportEmpty={false}
+      clearEmpty={false}
+      onOpenSidebar={VOID}
+      onRetryModel={VOID}
+      onNew={VOID}
+      onExport={VOID}
+      onClear={VOID}
+      onAbout={VOID}
+    />,
+  );
+  await tick(2);
+  const offline = present(host.querySelector<HTMLButtonElement>('button[aria-label*="Offline"]'), 'offline key');
+  expect(offline.getAttribute('aria-label')).toBe('Offline. Retry connection');
+  expect(offline.textContent).toContain('offline - retry');
+  const about = present(host.querySelector<HTMLButtonElement>('[id="about-toggle"]'), 'about key');
+  expect(about.getAttribute('aria-label')).toBe('About Agave');
+  expect(about.getAttribute('title')).toBe('About Agave');
   root.unmount();
   host.remove();
 });

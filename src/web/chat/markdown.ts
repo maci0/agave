@@ -126,7 +126,7 @@ const expandThinkBlocks = (content: string): string => {
     const thought = part.trim();
     if (!thought) {return '';}
     thinkIndex += 1;
-    return `<details class="think-block"><summary>Chain of thought ${thinkIndex}</summary><div class="think-content">${escapeHtmlText(thought)}</div></details>`;
+    return `<details class="think-block"><summary>Chain of thought ${thinkIndex}</summary><div class="think-content agave-scroll" tabindex="0" aria-label="Chain of thought ${thinkIndex}, scrollable">${escapeHtmlText(thought)}</div></details>`;
   });
   if (expanded.startsWith('<think>')) {return escapeHtmlEntities(expanded.slice(7));}
   return expanded;

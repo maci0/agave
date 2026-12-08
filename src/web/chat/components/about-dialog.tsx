@@ -44,7 +44,14 @@ const Section = ({ children }: { children: string }) => (
  *  backend and the KV cache in use are the facts worth the space. */
 export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSize, kvUsed }: AboutDialogProps) => (
   <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent>
+    <DialogContent
+      onCloseAutoFocus={function (event) {
+        /* No Radix Trigger owns this dialog, so the default restore has no
+           target and focus fell to the body. Return it to the header key. */
+        event.preventDefault();
+        document.querySelector<HTMLElement>('#about-toggle')?.focus();
+      }}
+    >
       <DialogTitle className="mb-1">
         <Mark />
         About Agave

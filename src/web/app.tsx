@@ -140,7 +140,19 @@ const ConversationPanel = ({
   // Radix supplies the scrim, the focus trap and the inert backdrop.
   return (
     <Dialog open={drawerOpen} onOpenChange={onDrawerChange}>
-      <DialogContent id="sidebar" side="left" hideClose aria-labelledby="sidebar-heading" aria-describedby={undefined}>
+      <DialogContent
+        id="sidebar"
+        side="left"
+        hideClose
+        aria-labelledby="sidebar-heading"
+        aria-describedby={undefined}
+        onCloseAutoFocus={function (event) {
+          /* No Radix Trigger owns this dialog, so the default restore has no
+             target and focus fell to the body. Return it to the menu key. */
+          event.preventDefault();
+          document.querySelector<HTMLElement>('#sidebar-toggle')?.focus();
+        }}
+      >
         <Sidebar {...sidebarProps} onClose={function () { onDrawerChange(false); }} />
       </DialogContent>
     </Dialog>
@@ -467,12 +479,11 @@ if (root === null) { throw new Error('missing #root'); }
 /* Every layout rule in the tree is a CSS logical property, so mirroring the
    page for a right-to-left reader is this attribute and nothing else. Set
    before the first render so the sidebar, the message bubbles and the composer
-   start on the reader's own side instead of flipping after paint. `lang`
-   rides along from the same source: the static page declares `en`, and a
-   reader whose browser is Arabic would otherwise get an Arabic layout read
-   in an English voice (WCAG 3.1.1). Responses in another language carry
-   their own `dir="auto"` and read in the document voice, which is the
-   reader's chosen one. */
-document.documentElement.lang = navigator.language;
+   start on the reader's own side instead of flipping after paint. The UI
+   chrome is English only (head.html declares `en`), so `lang` stays `en`
+   whatever the browser locale is: naming the document `ar` made screen
+   readers voice the English chrome with an Arabic voice (WCAG 3.1.1).
+   Direction follows the reader's locale; responses in another language
+   carry their own `dir="auto"`. */
 document.documentElement.dir = writingDirection(navigator.language);
 createRoot(root).render(<ChatApp />);

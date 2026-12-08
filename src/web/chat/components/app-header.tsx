@@ -81,7 +81,7 @@ const HeaderActions = (props: AppHeaderProps) => (
       <ClearIcon className="size-4" aria-hidden="true" />
       <span className="max-drawer:hidden">Clear</span>
     </Button>
-    <Button type="button" variant="plain" size="sm" onClick={props.onAbout} title="About" aria-label="About Agave">
+    <Button id="about-toggle" type="button" variant="plain" size="sm" onClick={props.onAbout} title="About Agave" aria-label="About Agave">
       <AboutIcon className="size-4" aria-hidden="true" />
       <span className="max-drawer:hidden">Info</span>
     </Button>
@@ -94,6 +94,7 @@ export const AppHeader = (props: AppHeaderProps) => {
     <header className="z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-divider bg-card px-gutter py-3 max-drawer:px-4">
       <div className="flex items-center gap-2.5">
         <Button
+          id="sidebar-toggle"
           type="button"
           variant="plain"
           size="iconSm"
@@ -135,10 +136,10 @@ export const AppHeader = (props: AppHeaderProps) => {
             type="button"
             size="sm"
             variant="primaryOutline"
-            aria-label="Offline. Activate to retry connection"
+            aria-label="Offline. Retry connection"
             onClick={props.onRetryModel}
           >
-            offline - click to retry
+            offline - retry
           </Button>
         )}
         <ContextBadge ctx={props.ctx} />
