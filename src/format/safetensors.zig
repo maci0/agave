@@ -1170,11 +1170,6 @@ fn lookupMetaAllTranslations(config_meta: *const std.StringHashMap(MetaValue), k
 
 // ── Compressed-tensors NVFP4 expert fusion ──────────────────────────────────
 
-/// NVFP4 packing: 2 elements per byte (4-bit nibbles).
-const nvfp4_values_per_byte: usize = 2;
-/// NVFP4 group size: 1 FP8 scale per 16 elements.
-const nvfp4_scale_group_size: usize = 16;
-
 /// Maximum supported expert count for NVFP4 fusion scan.
 const max_nvfp4_experts: usize = 1024;
 /// Buffer size for composing per-expert tensor names during fusion scan.

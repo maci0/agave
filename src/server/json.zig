@@ -966,15 +966,6 @@ pub fn extractFormField(body: []const u8, field: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Percent-decoded form field: `+` → space, `%XX` → byte, invalid UTF-8
-/// runs replaced with U+FFFD (see `urlDecode`). Numeric fields must use
-/// this: `encodeURIComponent` percent-encodes non-ASCII digits, so
-/// "١٢٣" arrives as "%D9%A1%D9%A2%D9%A3" and parses only after decoding.
-pub fn extractFormFieldDecoded(allocator: Allocator, body: []const u8, field: []const u8) ?[]u8 {
-    const raw = extractFormField(body, field) orelse return null;
-    return urlDecode(allocator, raw) catch return null;
-}
-
 /// Extract a boolean value from a URL-encoded form field.
 /// Returns true for values "1", "true", "yes", "on" (case-insensitive).
 /// Returns false if the field is missing, empty, or has any other value.

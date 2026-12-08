@@ -4415,7 +4415,6 @@ const TestDs4 = struct {
     const vocab: u32 = 32;
     const ctx: u32 = 512;
     const max_overrides: usize = 2;
-    const csa_layer: usize = 2;
 
     const default_meta = [_]MockFormat.MetaU32{
         .{ .key = "deepseek4.block_count", .value = n_layers },

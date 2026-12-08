@@ -290,15 +290,6 @@ const StackSet = struct {
         self.used += @intCast(s.len);
         self.n += 1;
     }
-
-    fn copyFrom(self: *StackSet, other: *const StackSet) void {
-        std.debug.assert(other.n <= self.starts.len and other.used <= self.positions.len);
-        @memcpy(self.positions[0..other.used], other.positions[0..other.used]);
-        @memcpy(self.starts[0..other.n], other.starts[0..other.n]);
-        @memcpy(self.lens[0..other.n], other.lens[0..other.n]);
-        self.n = other.n;
-        self.used = other.used;
-    }
 };
 
 /// A stack under construction: a copy of a live stack plus the positions an
