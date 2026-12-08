@@ -2442,9 +2442,17 @@ fn runE2eInference(
     else
         0.0;
 
+    // Escaped like the kernel lines: model names come from GGUF metadata
+    // and must not break the JSON line. Device/driver/clock keys match
+    // `emitJson` and `--benchmark --json`, so an e2e result can be told
+    // apart from one taken on another GPU or driver.
+    var dev_buf: [512]u8 = undefined;
+    var drv_buf: [256]u8 = undefined;
+    const dev = escapeJsonString(bench_device_name, &dev_buf);
+    const drv = escapeJsonString(bench_driver_version, &drv_buf);
     print(
-        "{{\"mode\":\"e2e\",\"build_mode\":\"{s}\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
-        .{ display_mod.build_mode, model_name, quant, be_name, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
+        "{{\"mode\":\"e2e\",\"build_mode\":\"{s}\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
+        .{ display_mod.build_mode, model_name, quant, be_name, dev, drv, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
     );
     return true;
 }
@@ -2477,6 +2485,13 @@ pub fn main(init: std.process.Init) u8 {
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
     const be_name = bs.name;
+    // Record the answering device/driver beside kernel results, as runE2e
+    // and `agave --benchmark --json` already do. Without this every kernel
+    // line carried empty device/driver keys a reader could mistake for
+    // unknown-but-comparable, and could not key a result to its GPU.
+    const dev_info = be.backendInfo();
+    bench_device_name = dev_info.device_name;
+    bench_driver_version = dev_info.driver_version;
 
     // Dispatch to kernel benchmark
     benchKernel(cli.kernel.?, be, be_name, cli.n, cli.k, cli.iters, cli.reupload, cli.validate, allocator, init.io) catch |err| {

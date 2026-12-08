@@ -88,20 +88,46 @@ class GateError(Exception):
 
 
 def load_baselines(path: Path) -> list[dict[str, Any]]:
-    """Read the committed baseline entries, or an empty list if absent."""
+    """Read the committed baseline entries, or an empty list if absent.
+
+    A malformed entry (not an object, missing required fields, or a
+    wrongly typed `decode_tps`, `determinism` or `args`) is a GateError.
+    Refusing it here keeps a hand-edited or truncated baselines file from
+    passing the loader and then crashing the gate loop with a bare
+    TypeError (or, for `decode_tps: true`, gating against float(True)).
+    """
     if not path.is_file():
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as err:
         raise GateError(f"{path}: malformed JSON: {err}") from err
+    if not isinstance(data, dict):
+        raise GateError(f"{path}: expected an object with an 'entries' array")
     entries = data.get("entries")
     if not isinstance(entries, list):
         raise GateError(f"{path}: expected an 'entries' array")
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise GateError(f"{path}: entry {entry!r} is not an object")
         missing = {"name", "model", "backend"} - set(entry)
         if missing:
             raise GateError(f"{path}: entry {entry!r} is missing {sorted(missing)}")
+        for field in ("name", "model", "backend"):
+            if not isinstance(entry[field], str) or not entry[field]:
+                raise GateError(f"{path}: entry {entry['name']!r}: {field} must be a non-empty string")
+        if "decode_tps" in entry and entry["decode_tps"] is not None:
+            value = entry["decode_tps"]
+            # bool is an int subclass: float(True) is 1.0, so a JSON true
+            # would otherwise gate against a 1 tok/s floor.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise GateError(f"{path}: entry {entry['name']!r}: decode_tps {value!r} is not a number")
+        if "determinism" in entry and not isinstance(entry["determinism"], bool):
+            raise GateError(f"{path}: entry {entry['name']!r}: determinism must be a boolean")
+        if "args" in entry and entry["args"] is not None:
+            args_value = entry["args"]
+            if not isinstance(args_value, list) or not all(isinstance(a, str) for a in args_value):
+                raise GateError(f"{path}: entry {entry['name']!r}: args must be an array of strings")
     return entries
 
 
@@ -191,6 +217,10 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
                 "(build with `zig build` and measure zig-out/bin/agave)"
             )
         tokens = measured.get("decode_tokens")
+        # bool is an int subclass and float(True) is 1.0; a JSON true must
+        # not read as one token of work.
+        if isinstance(tokens, bool):
+            raise GateError(f"{entry['name']}: benchmark decode_tokens {tokens!r} is not a number; refusing it")
         try:
             token_count = float(tokens) if tokens is not None else 0.0
         except (TypeError, ValueError) as err:
@@ -207,7 +237,10 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         if tps_raw is None:
             raise GateError(f"{entry['name']}: benchmark output has no decode_tps; refusing to measure it as 0.0")
         try:
-            tps = float(tps_raw)
+            tps_raw_value = tps_raw
+            if isinstance(tps_raw_value, bool):
+                raise TypeError("bool is not a timing")
+            tps = float(tps_raw_value)
         except (TypeError, ValueError) as err:
             raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not a number; refusing it") from err
         if not math.isfinite(tps):
@@ -299,29 +332,38 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
 
     baseline = entry.get("decode_tps")
     if baseline is not None:
-        try:
-            baseline_tps = float(baseline)
-        except (TypeError, ValueError):
-            baseline_tps = math.nan
-        if not math.isfinite(baseline_tps):
+        # A bool baseline would read as float(True) == 1.0 and gate against
+        # a 1 tok/s floor that anything passes; refuse it as aimed.
+        if isinstance(baseline, bool):
             failures.append(
                 f"{entry['name']}: stored baseline decode_tps {baseline!r} "
                 "is not a positive finite number; refusing to gate against it"
             )
             baseline = None
-        elif baseline_tps <= 0.0:
-            raise GateError(
-                f"{entry['name']}: baseline decode_tps {baseline!r} is not positive; "
-                "refusing to gate against a zero floor that any run passes"
-            )
         else:
-            floor = baseline_tps * (1.0 - tolerance / 100.0)
-            if decode_tps < floor:
-                drop = (1.0 - decode_tps / baseline_tps) * 100.0
+            try:
+                baseline_tps = float(baseline)
+            except (TypeError, ValueError):
+                baseline_tps = math.nan
+            if not math.isfinite(baseline_tps):
                 failures.append(
-                    f"{entry['name']}: decode {decode_tps:.1f} tok/s is {drop:.1f}% under "
-                    f"the {baseline_tps:.1f} tok/s baseline (tolerance {tolerance:.0f}%)"
+                    f"{entry['name']}: stored baseline decode_tps {baseline!r} "
+                    "is not a positive finite number; refusing to gate against it"
                 )
+                baseline = None
+            elif baseline_tps <= 0.0:
+                raise GateError(
+                    f"{entry['name']}: baseline decode_tps {baseline!r} is not positive; "
+                    "refusing to gate against a zero floor that any run passes"
+                )
+            else:
+                floor = baseline_tps * (1.0 - tolerance / 100.0)
+                if decode_tps < floor:
+                    drop = (1.0 - decode_tps / baseline_tps) * 100.0
+                    failures.append(
+                        f"{entry['name']}: decode {decode_tps:.1f} tok/s is {drop:.1f}% under "
+                        f"the {baseline_tps:.1f} tok/s baseline (tolerance {tolerance:.0f}%)"
+                    )
 
     if entry.get("determinism", True):
         first = run_greedy(binary, entry, root)

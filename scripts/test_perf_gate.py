@@ -56,6 +56,36 @@ class LoadBaselines(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         perf_gate.load_baselines(root / perf_gate.BASELINES)
 
+    def test_non_object_entry_is_a_gate_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text(json.dumps({"entries": [42]}))
+            with self.assertRaises(perf_gate.GateError):
+                perf_gate.load_baselines(path)
+
+    def test_top_level_array_is_a_gate_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text("[]")
+            with self.assertRaises(perf_gate.GateError):
+                perf_gate.load_baselines(path)
+
+    def test_bool_baseline_is_a_gate_error(self) -> None:
+        # JSON true loads as Python True, and float(True) is 1.0: without
+        # the type check a boolean baseline gates against a 1 tok/s floor.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text(json.dumps({"entries": [{"name": "e", "model": "m.gguf", "backend": "cpu", "decode_tps": True}]}))
+            with self.assertRaises(perf_gate.GateError):
+                perf_gate.load_baselines(path)
+
+    def test_string_args_is_a_gate_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text(json.dumps({"entries": [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": "--foo"}]}))
+            with self.assertRaises(perf_gate.GateError):
+                perf_gate.load_baselines(path)
+
 
 class CheckEntry(unittest.TestCase):
     ENTRY: ClassVar[dict[str, Any]] = {
@@ -150,6 +180,31 @@ class CheckEntry(unittest.TestCase):
             _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertEqual(len(failures), 1)
         self.assertIn("not a positive finite number", failures[0])
+
+    def test_bool_stored_baseline_fails(self) -> None:
+        entry = dict(self.ENTRY, decode_tps=True)
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)):
+            _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not a positive finite number", failures[0])
+
+    def test_bool_decode_tps_is_refused(self) -> None:
+        run = {"decode_tps": True, "decode_tokens": 512, "build_mode": "ReleaseFast", "backend_name": "CPU"}
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
+        self.assertIn("not a number", str(caught.exception))
+
+    def test_bool_decode_tokens_is_refused(self) -> None:
+        run = {"decode_tps": 100.0, "decode_tokens": True, "build_mode": "ReleaseFast", "backend_name": "CPU"}
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
+        self.assertIn("not a number", str(caught.exception))
 
     def test_key_fields_recorded_from_run(self) -> None:
         entry = dict(self.ENTRY)

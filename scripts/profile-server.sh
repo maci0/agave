@@ -77,8 +77,10 @@ xctrace export \
 if [[ -s "$TMP_XML" ]]; then
     uv run "$ROOT/scripts/xctrace_report.py" hot "$TMP_XML" --top "$HOT_N"
 else
-    echo "  (no time-profile data exported, GPU-only workload?)"
-    echo "  Try: open '$OUTPUT' in Instruments for Metal System Trace analysis"
+    # An empty export is a failed capture, not a quiet profile: exiting 0
+    # here let a wrapper read success from a trace with no samples.
+    echo "profile-server: no time-profile data exported from '$OUTPUT' (empty capture is a failure, not a result)" >&2
+    exit 1
 fi
 
 echo ""
