@@ -4,7 +4,7 @@ Claims in this file are checked against source by the threat-model pass. If one
 disagrees with the code, the code wins; see the docs-vs-code check at the end of
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#4-mitigations-map).
 
-- **Last reviewed:** 2026-12-08
+- **Last reviewed:** 2026-12-08 (follow-up: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`)
 
 ## Supported versions
 
@@ -79,7 +79,7 @@ writes over the binary:
 - **`POST /v1/kv_cache` writes model state.** Any API-key holder can post a
   right-sized f32 blob and have it installed into a free KV sequence
   (`src/server/server.zig:788` `importKvState`; per-layer length bounds in
-  `importKvPrefix` `src/models/gemma4.zig:1787`). Lengths are checked,
+  `importKvPrefix` `src/models/gemma4.zig:1789`). Lengths are checked,
   provenance is not, so injected hidden state is indistinguishable from a
   legitimate warm-start blob, and the next export hands it to any holder as
   if model-generated. No scheduled generation attends to
