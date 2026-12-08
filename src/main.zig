@@ -78,8 +78,6 @@ pub const panic = std.debug.FullPanic(logRequestPanic);
 
 /// Last-resort base for extracted video frames when no env var resolves one.
 const default_tmp_base = "/tmp";
-/// Fixed-name fallback when the unique frame path does not fit its buffer.
-const video_tmp_fallback = "/tmp/agave_video";
 /// Buffer size for composing the video frame directory path.
 const tmp_path_buf_size = 256;
 
@@ -3825,13 +3823,33 @@ fn initAndRun(
             var base_buf: [tmp_path_buf_size]u8 = undefined;
             const tmp_base = videoFrameBase(&base_buf);
             var tmp_buf: [tmp_path_buf_size]u8 = undefined;
-            // Wall nanos: the tag must stay unique across concurrent agave
-            // processes; monotonic time is boot-relative and can collide.
-            const tmp_dir_slice = std.mem.print(&tmp_buf, "{s}/agave_video_{d}", .{ tmp_base, nanoTimestamp() }) catch video_tmp_fallback;
-            // The directory is pid+time unique, so createDir can only fail for
-            // a real reason. Continuing would make ffmpeg fail on a missing
-            // output path and report a video problem instead.
-            Io.Dir.cwd().createDirPath(g_io, tmp_dir_slice) catch |err| {
+            // Wall nanos plus this process id: the tag must stay unique
+            // across concurrent agave processes (CWE-377). A fixed fallback
+            // would name a shared world-writable directory another user can
+            // pre-create, so a base that does not fit fails closed instead.
+            const tmp_dir_slice = std.mem.print(&tmp_buf, "{s}/agave_video_{d}_{d}", .{ tmp_base, nanoTimestamp(), std.c.getpid() }) catch {
+                eprint("Error: --video temp directory path too long\n", .{});
+                return false;
+            };
+            // createDirPath follows a pre-planted symlink at its final
+            // component; createDir does not (it fails EEXIST), so a collision
+            // or planted link fails closed rather than writing frames through
+            // it. Intermediate parents are still created.
+            {
+                const slash = std.mem.lastIndexOfScalar(u8, tmp_dir_slice, '/') orelse {
+                    eprint("Error: could not create video temp directory '{s}'\n", .{tmp_dir_slice});
+                    return false;
+                };
+                if (slash > 0) {
+                    Io.Dir.cwd().createDirPath(g_io, tmp_dir_slice[0..slash]) catch |err| {
+                        if (err != error.PathAlreadyExists) {
+                            eprint("Error: could not create video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
+                            return false;
+                        }
+                    };
+                }
+            }
+            Io.Dir.cwd().createDir(g_io, tmp_dir_slice, .default_dir) catch |err| {
                 eprint("Error: could not create video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
                 return false;
             };

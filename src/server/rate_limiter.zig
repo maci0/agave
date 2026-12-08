@@ -164,6 +164,10 @@ pub const RateLimiter = struct {
     /// bucket: without this, `--rate-limit-rpm` never throttles 401s (CWE-307).
     /// A failed attempt costs one request token when the request bucket is
     /// configured, and is a no-op when rate limiting is off (`capacity == 0`).
+    /// Retrying with a valid key while the bucket stays empty must be told
+    /// to wait: draining without enforcement left key guessing unthrottled
+    /// (CWE-307). A legitimate client that already spent the bucket on
+    /// failed attempts gets a retry delay instead of the same 401 forever.
     pub fn recordAuthFailure(self: *RateLimiter) void {
         const now = milliTimestamp();
         self.mutex.lockUncancelable(self.io);
@@ -172,6 +176,21 @@ pub const RateLimiter = struct {
         if (self.request_bucket.capacity > 0) {
             self.request_bucket.tokens = @max(0, self.request_bucket.tokens - 1.0);
         }
+    }
+
+    /// Retry delay for a request that arrives while auth failures have
+    /// emptied the request bucket, or null when the bucket has room or
+    /// no rate limit is configured. Checked before credentials so an
+    /// exhausted bucket answers 429 even for a correct key.
+    pub fn authRetryAfter(self: *RateLimiter) ?u32 {
+        const rl = self;
+        const now = milliTimestamp();
+        rl.mutex.lockUncancelable(rl.io);
+        defer rl.mutex.unlock(rl.io);
+        rl.refillBuckets(now);
+        if (rl.request_bucket.capacity == 0) return null;
+        if (rl.request_bucket.tokens >= 1.0) return null;
+        return rl.request_bucket.retryAfterSeconds(1.0);
     }
 };
 
@@ -310,6 +329,22 @@ test "recordAuthFailure consumes request bucket and is a no-op when unconfigured
     var off = RateLimiter.init(0, 0, testIo());
     off.recordAuthFailure();
     try std.testing.expect(off.request_bucket.tokens == 0);
+}
+
+test "authRetryAfter reports a delay only once the request bucket is empty" {
+    defer sim_clock.setOverrideMs(null);
+    sim_clock.setOverrideMs(1_000_000);
+    var limiter = RateLimiter.init(2, 100, testIo());
+    try std.testing.expectEqual(@as(?u32, null), limiter.authRetryAfter());
+    limiter.recordAuthFailure();
+    try std.testing.expectEqual(@as(?u32, null), limiter.authRetryAfter());
+    limiter.recordAuthFailure();
+    // Two failures spent both tokens: 2/min refills one per 30s.
+    try std.testing.expectEqual(@as(?u32, 30), limiter.authRetryAfter());
+
+    var off = RateLimiter.init(0, 0, testIo());
+    off.recordAuthFailure();
+    try std.testing.expectEqual(@as(?u32, null), off.authRetryAfter());
 }
 
 test "tryConsumeOrRetryAfter combines check and retry" {

@@ -227,18 +227,37 @@ pub fn replaceVerified(
     try af.replace(io);
 }
 
-/// "<tool> <running> is current" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
+/// A tag safe to print on a status line: no control bytes or escape, so a
+/// compromised release feed cannot forge terminal/log lines (CWE-117).
+fn tagSafe(tag: []const u8) bool {
+    if (tag.len == 0) return false;
+    for (tag) |c| {
+        if (c < 0x20 or c == 0x7f or c == 0x1b) return false;
+    }
+    return true;
+}
+
+/// "<tool> <running> is current" status line, written into `buf`. Errors with
+/// NoSpaceLeft when `buf` is too small, or InvalidTag when the remote tag
+/// carries control bytes.
 pub fn formatCurrent(buf: []u8, tool: []const u8, running: []const u8, tag: []const u8) ![]const u8 {
+    if (!tagSafe(tag)) return error.InvalidTag;
     return std.mem.print(buf, "{s} {s} is current (latest release: {s})", .{ tool, running, tag });
 }
 
-/// "New release" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
+/// "New release" status line, written into `buf`. Errors with NoSpaceLeft
+/// when `buf` is too small, or InvalidTag when the remote tag carries
+/// control bytes.
 pub fn formatNewRelease(buf: []u8, tag: []const u8, running: []const u8) ![]const u8 {
+    if (!tagSafe(tag)) return error.InvalidTag;
     return std.mem.print(buf, "New release: {s} (running {s})", .{ tag, running });
 }
 
-/// "Installed <tag> to <path>" status line, written into `buf`. Errors with NoSpaceLeft when `buf` is too small.
+/// "Installed <tag> to <path>" status line, written into `buf`. Errors with
+/// NoSpaceLeft when `buf` is too small, or InvalidTag when the remote tag
+/// carries control bytes.
 pub fn formatInstalled(buf: []u8, tag: []const u8, path: []const u8) ![]const u8 {
+    if (!tagSafe(tag)) return error.InvalidTag;
     return std.mem.print(buf, "Installed {s} to {s}", .{ tag, path });
 }
 
@@ -698,6 +717,9 @@ test "update: comparison and install lines use the release wording" {
         "Installed v0.7.1 to /usr/local/bin/agave",
         try formatInstalled(&buf, "v0.7.1", "/usr/local/bin/agave"),
     );
+    try std.testing.expectError(error.InvalidTag, formatNewRelease(&buf, "v1\nforged", "0.7.0"));
+    try std.testing.expectError(error.InvalidTag, formatCurrent(&buf, "agave", "0.7.0", "v1\x1b[31m"));
+    try std.testing.expectError(error.InvalidTag, formatInstalled(&buf, "v1\rx", "/tmp/agave"));
 }
 
 test "update: checksum match replaces a copy; mismatch, missing sidecar, and a bad url do not" {

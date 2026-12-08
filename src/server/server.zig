@@ -2649,6 +2649,19 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // a handler cannot be reachable without the key by omitting a check, and an
     // unknown path is indistinguishable from a known one to an unauthenticated
     // caller (401 before the 405 and 404 handlers run).
+    // A request bucket emptied by failed keys is still throttled: without this
+    // gate a valid key answered 200 inside the same window the 401s drained,
+    // so the limiter slowed nothing (CWE-307).
+    if (g_server.api_key != null) {
+        if (g_server.rate_limiter) |rl| {
+            if (rl.authRetryAfter()) |retry_after| {
+                logRequest(method, path);
+                send429(stream, retry_after);
+                logRequestDone(method, path, 429, elapsedMs(request_start));
+                return;
+            }
+        }
+    }
     if (!authorizedForPath(g_server, path, req.headers)) {
         logRequest(method, path);
         if (isAnthropicPath(path)) {
