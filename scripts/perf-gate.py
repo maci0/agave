@@ -112,6 +112,16 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
     entries = data.get("entries")
     if not isinstance(entries, list):
         raise GateError(f"{path}: expected an 'entries' array")
+    # Names key the measured map and the update-baselines write-back in
+    # main(): two entries sharing a name collapse into one measured value,
+    # so the second silently gates (and re-records) against the first's
+    # number. Refuse the file instead of guessing which entry owns it.
+    seen_names: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            if entry["name"] in seen_names:
+                raise GateError(f"{path}: duplicate entry name {entry['name']!r}; entry names must be unique")
+            seen_names.add(entry["name"])
     for entry in entries:
         if not isinstance(entry, dict):
             raise GateError(f"{path}: entry {entry!r} is not an object")
@@ -255,6 +265,16 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
             raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not a number; refusing it") from err
         if not math.isfinite(tps):
             raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not finite; refusing it")
+        # A non-positive sample is an empty or broken timed region, not a
+        # slow run: `best = max(...)` would silently drop it beside a good
+        # repeat and gate on the rest, hiding that one repeat did no work.
+        # Refuse it per sample, like the zero-token case above, instead of
+        # only when every repeat is non-positive.
+        if tps <= 0.0:
+            raise GateError(
+                f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not positive; "
+                "refusing to measure an empty run"
+            )
         best = max(best, tps)
         last_measured = measured
     if best <= 0.0:

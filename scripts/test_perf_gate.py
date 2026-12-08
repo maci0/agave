@@ -88,6 +88,21 @@ class LoadBaselines(unittest.TestCase):
             with self.assertRaises(perf_gate.GateError):
                 perf_gate.load_baselines(path)
 
+    def test_duplicate_entry_name_is_a_gate_error(self) -> None:
+        # main() keys measured results by name: two entries sharing one
+        # collapse into a single measured value, so the second gates and
+        # re-records against the first's number.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            entries = [
+                {"name": "e", "model": "a.gguf", "backend": "cpu"},
+                {"name": "e", "model": "b.gguf", "backend": "cpu"},
+            ]
+            path.write_text(json.dumps({"entries": entries}))
+            with self.assertRaises(perf_gate.GateError) as caught:
+                perf_gate.load_baselines(path)
+            self.assertIn("duplicate entry name", str(caught.exception))
+
     def test_string_args_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
@@ -183,6 +198,19 @@ class CheckEntry(unittest.TestCase):
             ):
                 perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
             self.assertIn("not finite", str(caught.exception))
+
+    def test_non_positive_decode_tps_sample_is_refused(self) -> None:
+        # best-of-repeats must not drop a broken sample beside good ones:
+        # one repeat reporting 0.0 tok/s did no timed work, and gating on
+        # the rest hides it.
+        entry = dict(self.ENTRY, determinism=False)
+        runs = [self.helper(0.0), self.helper(100.0), self.helper(100.0)]
+        with (
+            patch.object(perf_gate, "run_benchmark", side_effect=runs),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("not positive", str(caught.exception))
 
     def test_non_finite_stored_baseline_fails(self) -> None:
         entry = dict(self.ENTRY, decode_tps=float("inf"))

@@ -2520,7 +2520,8 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
     // Comma goes before each element and only when one was already written, so
     // a skipped frontier (duplicate or zero context) cannot leave a trailing one.
     var emitted: usize = 0;
-    for (frontiers) |ctx_len| {
+    var snapshot_failed = false;
+    frontier_failed: for (frontiers) |ctx_len| {
         // Prefill from cursor to ctx_len. `cursor` saturates at prompt.len, so
         // a frontier below it has nothing left to prefill.
         const end = @min(ctx_len, prompt.len);
@@ -2537,15 +2538,31 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
 
         // Export KV snapshot before probe (64 MB should cover most models at frontier sizes).
         const kv_export_cap: usize = 64 * 1024 * 1024;
-        const kv_snapshot_buf = allocator.alloc(u8, kv_export_cap) catch blk: {
+        const kv_snapshot_buf = allocator.alloc(u8, kv_export_cap) catch {
             // Without a snapshot the probe tokens stay in the KV cache and
-            // corrupt every later frontier's prefill; say so instead of
-            // reporting those numbers as if they were clean.
-            eprint("frontier-bench: warning: KV snapshot allocation failed at ctx={d}; later frontiers are measured on probe-polluted state\n", .{ctx_len});
-            break :blk null;
+            // corrupt every later frontier's prefill, so a number taken on
+            // that state is not the frontier it names. Refuse the run
+            // instead of reporting it: a warning beside a result line
+            // reads as a result a later reader can copy.
+            eprint("frontier-bench: KV snapshot allocation failed at ctx={d}; refusing to report frontiers measured on probe-polluted state\n", .{ctx_len});
+            snapshot_failed = true;
+            break :frontier_failed;
         };
-        defer if (kv_snapshot_buf) |s| allocator.free(s);
-        const kv_snap_len: usize = if (kv_snapshot_buf) |buf| model.exportKvPrefix(buf, cursor) else 0;
+        defer allocator.free(kv_snapshot_buf);
+        const kv_snap_len: usize = model.exportKvPrefix(kv_snapshot_buf, cursor);
+        if (kv_snap_len == 0) {
+            // Only Gemma4 implements export/importKvPrefix today; the soft
+            // stub returns 0 for every other arch. Without the snapshot the
+            // probe stays in KV (and SSM state) and every later frontier
+            // prefills at positions offset by the probe length, so its
+            // t/s names a context the run never built. Fail the run here
+            // rather than emit clean-looking numbers for polluted state.
+            // A model that adds the pair (plus save/restoreSsmState where
+            // it has recurrent layers) runs the full bench unchanged.
+            eprint("frontier-bench: model cannot snapshot KV state at ctx={d} (exportKvPrefix returned 0); refusing to report frontiers measured on probe-polluted state\n", .{ctx_len});
+            snapshot_failed = true;
+            break :frontier_failed;
+        }
 
         // Greedy probe starting from the last prefill logits.
         var last = math_ops.argmax(model.getLogits());
@@ -2562,10 +2579,13 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         const ts2 = sim_clock.monoNano();
 
         // Restore KV state to the snapshot so the next frontier continues cleanly.
-        if (kv_snapshot_buf) |s| {
-            if (kv_snap_len > 0 and !model.importKvPrefix(s[0..kv_snap_len], cursor)) {
-                eprint("frontier-bench: warning: KV snapshot restore failed at ctx={d}; later frontiers are measured on probe-polluted state\n", .{ctx_len});
-            }
+        // A failed restore leaves the probe in KV, so this frontier's own
+        // numbers stand but every later one is measured at a position the
+        // probe offset. Emit this frontier, then refuse the rest of the run
+        // (snapshot_failed below fails it) instead of warning beside them.
+        if (!model.importKvPrefix(kv_snapshot_buf[0..kv_snap_len], cursor)) {
+            eprint("frontier-bench: KV snapshot restore failed at ctx={d}; refusing to report later frontiers measured on probe-polluted state\n", .{ctx_len});
+            snapshot_failed = true;
         }
 
         const pf_us: i64 = elapsedUs(ts0, ts1);
@@ -2586,6 +2606,10 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
             const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch continue;
             _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
         }
+        // A failed restore was reported above with this frontier's numbers
+        // already emitted; stop here so no later frontier is measured (or
+        // reported) on the probe-polluted state it left behind.
+        if (snapshot_failed) break;
     }
     if (cli.json) _ = std.posix.system.write(stdout_file.handle, "]\n", 2);
     // Fewer results than cases means a frontier never reached the timed
@@ -2593,6 +2617,7 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
     // a reader counting JSON elements against `--frontier-ctx` would
     // silently miss a case, so fail the run instead of warning. Stdout
     // stays a valid JSON array of what did run.
+    if (snapshot_failed) return false;
     if (emitted < n_frontiers) {
         eprint("frontier-bench: {d} of {d} requested frontiers produced a result; refusing the run as incomplete\n", .{ emitted, n_frontiers });
         return false;

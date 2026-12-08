@@ -220,7 +220,7 @@ Frontier Benchmark (3 frontiers, 16 probe tokens each):
   ctx=  8192: prefill  890.2 t/s  decode 27.8 t/s  (prefill 6144 tok)
 ```
 
-Each frontier prefills incrementally from where the last one stopped. KV state is exported before the probe and restored after, so the next frontier continues as if the probe never happened (where `exportKvPrefix`/`importKvPrefix` is implemented).
+Each frontier prefills incrementally from where the last one stopped. KV state is exported before the probe and restored after, so the next frontier continues as if the probe never happened. Only Gemma4 implements `exportKvPrefix`/`importKvPrefix` today; on any other architecture the run refuses (exit 1) at the first frontier instead of reporting later frontiers measured on probe-polluted state.
 
 **Implementation:** `runFrontierBench` in [`src/main.zig`](../../src/main.zig).
 
