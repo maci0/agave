@@ -319,8 +319,13 @@ curl -X POST http://localhost:49453/v1/conversations -d 'action=delete&id=1'
 
 Select and delete require a positive integer `id`. Missing `id` returns `400`
 (`code: missing_required_parameter`); `id=0` or a non-numeric value returns
-`400` (`code: invalid_value`). Unknown `id` returns `404`
-(`code: conversation_not_found`).
+`400` (`code: invalid_value`) unless noted for delete below. Unknown `id`
+returns `404` (`code: conversation_not_found`). For `delete` only, an absent
+id below the next allocatable id is answered `{"ok":true,"cleared":false}`:
+ids are issued monotonically and never reused, so such an id was deleted, and
+a retry after a lost response converges on the first success. `cleared`
+reports whether the reply to be shown belonged to the deleted conversation;
+on this already-gone path it is always `false`.
 
 A stored tool turn also carries `tool_call_id`, the same field the store writes
 to disk, so a client that posts a selected conversation back keeps the pairing
@@ -328,8 +333,9 @@ between a tool result and the assistant tool call it answers.
 
 `action=new` allocates an id and persists a row, so it honors `X-Request-Id` as
 an idempotency key. `select` does not: it converges on the same id. `delete`
-does honor it: the first run removes the row, so a retry after a lost response
-would 404 without the ledger replay. See [Idempotency](#idempotency) below.
+honors it too, and also converges without a key: an absent id below the next
+allocatable id was deleted, so its retry answers the same success. See
+[Idempotency](#idempotency) below.
 
 Limits: maximum 100 concurrent conversations, 1000 messages per conversation.
 Titles are opaque (`Chat {id}`), never derived from user message content. The

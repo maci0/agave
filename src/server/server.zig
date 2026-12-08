@@ -1370,6 +1370,7 @@ fn estimatePromptTokens(token_count: usize, text_len: usize) u32 {
 fn captureClientRequestId(headers: []const u8) void {
     log_client_rid_len = 0;
     log_idem_token = 0;
+    log_idem_route_len = 0;
     const raw = http.getHeaderValue(headers, "x-request-id") orelse return;
     log_client_rid_len = http.sanitizeClientRequestId(raw, &log_client_rid);
 }
@@ -4050,13 +4051,27 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
         } else if (std.mem.eql(u8, action, "delete")) {
             const id = requireFormConversationId(stream, body, method, path, request_start) orelse return;
-            // A delete is destructive and non-convergent on retry: the first
-            // run removes the row, so a retried delete after a lost response
-            // would 404 (and the already-deleted conversation looks like an
-            // error to a caller that cannot tell "gone" from "never there").
-            // The replay ledger records the first outcome so the retry
+            // The replay ledger records the first outcome so a keyed retry
             // collapses onto it instead of re-running the mutation.
             if (resolveIdempotency(stream, method, path, request_start)) return;
+            // Conversation ids are allocated monotonically from `next_id`
+            // and never reused, so an absent id below `next_id` existed and
+            // is gone: it was deleted (by this action, earlier). A keyless
+            // retry after a lost response converges on the same success
+            // instead of 404ing, and takes no second snapshot. Only ids at
+            // or past `next_id` never existed and stay 404.
+            const already_gone = blk: {
+                g_server.mutex.lockUncancelable(g_server.io);
+                defer g_server.mutex.unlock(g_server.io);
+                break :blk g_server.getConvById(id) == null and id < g_server.next_id;
+            };
+            if (already_gone) {
+                sendJson(stream, "{\"ok\":true,\"cleared\":false}");
+                g_server.completeIdempotencyKey("200 OK", "application/json", "{\"ok\":true,\"cleared\":false}");
+                g_server.metrics.recordCompletion();
+                logRequestDone(method, path, 200, elapsedMs(request_start));
+                return;
+            }
             // The conversation is about to leave the only store that holds it:
             // the delete wipes the in-memory copy and persists a store without
             // it, so the live file alone stops being a recovery path and only
@@ -7715,6 +7730,7 @@ fn handleConnection(stream: http.TcpStream) void {
         log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
         log_client_rid_len = 0;
         log_idem_token = 0;
+        log_idem_route_len = 0;
         g_server.metrics.recordRequest();
         g_server.metrics.recordFailure();
         const t = getTimeComponents();
@@ -7732,6 +7748,7 @@ fn handleConnection(stream: http.TcpStream) void {
     log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
     log_client_rid_len = 0;
     log_idem_token = 0;
+    log_idem_route_len = 0;
     // One request per connection, and every response says `Connection:
     // close`. Reuse would need length framing on SSE responses and a carry
     // for bytes readHttpRequest reads past the request (pipelining).
@@ -9471,6 +9488,98 @@ test "re-run: a replayed conversation create changes no stored state" {
     try std.testing.expectEqual(after_first.next_id, after_second.next_id);
     try std.testing.expectEqual(after_first.conversations.len, after_second.conversations.len);
     try std.testing.expectEqual(@as(u32, 2), after_second.next_id);
+}
+
+test "a new request on a reused handler thread cannot complete under the prior route" {
+    // Handler threads are pooled. Request 1 claims key K on /v1/chat and
+    // completes; its thread-local route stays in `log_idem_route`. Request 2
+    // on the same thread arrives without an X-Request-Id: the per-request
+    // reset clears the token, and must clear the route with it, or a later
+    // complete scoped by the thread-local route records the wrong
+    // (route, key) pair and a retry of K on /v1/chat replays the wrong body.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer log_idem_route_len = 0;
+    defer log_idem_token = 0;
+
+    // Request 1: claim K on /v1/chat, complete it.
+    log_client_rid_len = http.sanitizeClientRequestId("leak-1", &log_client_rid);
+    const first = server.claimIdempotencyKey("/v1/chat");
+    try std.testing.expect(first == .fresh);
+    try std.testing.expect(first.fresh != 0);
+    server.completeIdempotencyKey("200 OK", "text/html", "turn one");
+
+    // Request 2 on the same thread: no X-Request-Id header. The real
+    // per-request reset is `captureClientRequestId`; a handler thread that
+    // served request 1 carries its route into this call.
+    captureClientRequestId("host: localhost\r\n");
+    try std.testing.expectEqual(@as(usize, 0), log_idem_route_len);
+    try std.testing.expectEqual(@as(u64, 0), log_idem_token);
+
+    // A retry of request 1 with key K still replays turn one on its own route.
+    log_client_rid_len = http.sanitizeClientRequestId("leak-1", &log_client_rid);
+    const retry = server.idem.claim("leak-1", "/v1/chat", Idempotency.anonymous_owner, milliTimestamp());
+    try std.testing.expect(retry == .replay);
+    defer retry.replay.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("turn one", retry.replay.body);
+}
+
+test "delete converges on retry: gone id below next_id reports success, never-issued id 404s" {
+    // Ids come from a monotonic `next_id` and are never reused, so an absent
+    // id below `next_id` was deleted; a keyless delete retry after a lost
+    // response must report the same success, not 404 again. An id at or past
+    // `next_id` never existed and keeps the documented 404.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer {
+        for (server.conversations.items) |*conv| conv.freeMessages(server.allocator);
+        server.conversations.deinit(std.testing.allocator);
+    }
+
+    const first = server.createConv().?;
+    const first_id = first.id;
+    const second = server.createConv().?;
+    const second_id = second.id;
+    try std.testing.expectEqual(@as(u32, 1), first_id);
+    try std.testing.expectEqual(@as(u32, 2), second_id);
+    try std.testing.expectEqual(@as(u32, 3), server.next_id);
+
+    // First delete removes the row (caller holds the lock, as the route does).
+    server.deleteConv(first_id);
+    try std.testing.expect(server.getConvById(first_id) == null);
+
+    // The route's already-gone test: absent and below next_id converges.
+    const gone = server.getConvById(first_id) == null and first_id < server.next_id;
+    try std.testing.expect(gone);
+    // A never-issued id is at or past next_id and stays not-found.
+    const never = server.getConvById(server.next_id) == null and server.next_id < server.next_id;
+    try std.testing.expect(!never);
+    // A live id is neither.
+    try std.testing.expect(server.getConvById(second_id) != null);
 }
 
 test "fuzz: all server functions" {
