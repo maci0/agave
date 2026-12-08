@@ -173,7 +173,7 @@ pub const LineEditor = struct {
                             self.last_ctrl_c_ms = now;
                             input.clearRetainingCapacity();
                             self.clearLine();
-                            self.writeAll("Press Ctrl+C again to quit");
+                            self.writeAll("Press Ctrl+C again to quit, or Ctrl+D on an empty line");
                             _ = self.pollInput(ctrl_c_double_tap_ms);
                             self.clearLine();
                             self.writeAll(prompt);

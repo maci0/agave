@@ -335,6 +335,21 @@ test('a link that survives the sanitizer loses its script scheme', () => {
   }
 });
 
+test('a bare image in model output still gets an accessible name', () => {
+  Object.assign(globalThis, {
+    marked: { setOptions () { return undefined; }, parse () { return '<img src="https://example.com/x.png"><img src="https://example.com/y.png" alt="chart of losses">'; } },
+    DOMPurify: { sanitize (dirty: string) { return dirty; } },
+  });
+  try {
+    renderMarkdown(markdownTarget, 'x');
+    const images = markdownTarget.querySelectorAll('img');
+    expect(images[0]?.getAttribute('alt')).toBe('Image in response');
+    expect(images[1]?.getAttribute('alt')).toBe('chart of losses');
+  } finally {
+    clearCdn();
+  }
+});
+
 const COMPOSER_PROPS: ComposerProps = {
   /* The sampling the composer holds until a turn reports otherwise; the tests
      below assert the key's rendering, not a decode, so these are inert. */

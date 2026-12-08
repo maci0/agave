@@ -311,6 +311,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
       aria-live="off"
       aria-busy={sending}
       tabIndex={0}
+      aria-describedby="chat-scroll-hint"
       onScroll={function (event) {
         const log = event.currentTarget;
         nearBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < STICK_SLACK_PX;
@@ -329,6 +330,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
         </div>
       ) : null}
     </div>
+    <p id="chat-scroll-hint" className="sr-only">Scrollable chat history. Use the Jump to latest button to return to the newest message.</p>
     {showJump ? (
       <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center p-4">
         <Button type="button" variant="floating" size="sm" onClick={jumpToLatest} className="pointer-events-auto">

@@ -180,6 +180,16 @@ const isSafeLinkHref = (href: string): boolean => {
   return /^(?:https?:|mailto:)/u.test(stripped);
 };
 
+/** Give every rendered image an accessible name. Model output can emit a bare
+ *  `![](url)` with no alt: the image then announces as its filename or stays
+ *  silent, so the reader never learns a picture was there. The name states
+ *  what the picture is without inventing what it shows. */
+const nameImages = (root: HTMLElement): void => {
+  for (const image of root.querySelectorAll('img')) {
+    if (image.alt === '') { image.alt = 'Image in response'; }
+  }
+};
+
 /** Neutralize active-content URL schemes that may survive sanitizer gaps (CWE-79). */
 const hardenLinks = (root: HTMLElement): void => {
   for (const anchor of root.querySelectorAll('a[href]')) {
@@ -290,6 +300,7 @@ export const renderMarkdown = (target: HTMLElement, content: string): void => {
   demoteHeadings(target);
   wrapTables(target);
   hardenLinks(target);
+  nameImages(target);
 };
 
 /** True when the markdown libraries are in place, so callers know whether a
