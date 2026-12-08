@@ -36,8 +36,8 @@
 #                      the scheduling unit cannot pass --store
 #   AGAVE_BACKUP_DIR   backup destination (default: $HOME/.agave-backups)
 #   AGAVE_KEEP         dated backups to keep, oldest pruned first (default: 14)
-#   AGAVE_KEEP_SNAPSHOT quarantined, overflow, pre-deletion, and pre-restore
-#                      copies to keep
+#   AGAVE_KEEP_SNAPSHOT copies of each snapshot kind (quarantined, overflow,
+#                      pre-deletion, pre-restore) to keep
 #                      (default: 5); ordinary rotation never touches them
 #   AGAVE_MAX_AGE_HOURS newest backup older than this fails `check` (default: 26)
 #   AGAVE_ALLOW_SAME_FS=1 permit a backup dir on the store's own filesystem
@@ -161,7 +161,12 @@ stamp() {
 # -regextype and -printf are GNU extensions that BSD/macOS find rejects, and
 # the runbook schedules this script with cron on any host, macOS included.
 readonly DATED_RE='^conversations-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?\.json$'
-readonly SNAPSHOT_RE='^conversations-(corrupt|overflow|deleted|prerestore)-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?\.json$'
+# Two optional numeric suffixes: the server sidecar slot (`-1`) and the
+# same-second collision suffix (`-$$`) can both be present, as in
+# `conversations-corrupt-<stamp>-1-4242.json`. A single-suffix pattern drops
+# that copy out of retention and `check` entirely while still claiming the
+# tier verifies.
+readonly SNAPSHOT_RE='^conversations-(corrupt|overflow|deleted|prerestore)-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?(-[0-9]+)?\.json$'
 
 # Undated rotation record. Matches no tier name, so ordinary rotation and
 # retention never reach it, and it is not a copy of any conversation.
@@ -461,6 +466,12 @@ verify_store() {
 # 0644 backup hands every local user the full conversation history.
 copy_atomic() {
     local src="$1" dest="$2"
+    # chmod before any byte lands: a `cp` under a permissive umask leaves a
+    # world-readable tmp holding the whole history until the chmod below,
+    # and a kill in that window leaves it behind at that mode for good.
+    # Creating the tmp empty first gives chmod something to restrict.
+    : >"$dest.tmp" || die "cannot create $dest.tmp"
+    chmod_path 600 "$dest.tmp" || die "could not restrict permissions on $dest.tmp"
     cp -- "$src" "$dest.tmp" || die "copy $src -> $dest.tmp failed"
     chmod_path 600 "$dest.tmp" || die "could not restrict permissions on $dest.tmp"
     if ! command -v sync >/dev/null 2>&1; then
@@ -477,7 +488,7 @@ tier_has_identical() {
     while IFS= read -r f; do
         [[ -n "$f" ]] || continue
         cmp -s -- "$source" "$f" && return 0
-    done < <(list_backups "$dir" "^conversations-${suffix}-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?\.json$")
+    done < <(list_backups "$dir" "^conversations-${suffix}-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?(-[0-9]+)?\.json$")
     return 1
 }
 
@@ -535,6 +546,7 @@ do_backup() (
         done
     done
     prune "$dir"
+    clean_stale_tmps "$dir"
     note "backed up $live -> $dest"
 )
 
@@ -542,10 +554,39 @@ do_backup() (
 # script names: a retention job that can reach zero backups, or that reaches a
 # quarantined store or pre-restore snapshot by counting them as ordinary
 # backups, is a deletion path with no recovery window.
+#
+# The snapshot tier rotates per kind, never across kinds. The four kinds are
+# not interchangeable (one is the undo for a mistaken restore, one the only
+# copy of a store the server could not parse), so a single count across all
+# of them lets four kinds present at once evict the oldest kind entirely,
+# and a burst of identical pre-deletion snapshots from an API-driven clear
+# loop evicts the pre-restore snapshot the operator needs to undo last
+# night's restore. A per-kind floor of KEEP_SNAPSHOT bounds the tier at
+# 4 * KEEP_SNAPSHOT files while guaranteeing each kind keeps its floor.
 prune() {
     local dir="$1"
     prune_dated "$dir"
-    prune_tier "$dir" "$SNAPSHOT_RE" "$KEEP_SNAPSHOT"
+    local kind
+    for kind in corrupt overflow deleted prerestore; do
+        prune_tier "$dir" "^conversations-${kind}-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?(-[0-9]+)?\.json$" "$KEEP_SNAPSHOT"
+    done
+}
+
+# A killed backup leaves its `<dest>.tmp` behind (copy_atomic publishes by
+# rename, so only a kill between the copy and the rename strands one). Those
+# files hold a full copy of the history, match no tier name, and so survived
+# rotation forever: the tier accumulated one per kill, never counted by
+# `check`, never pruned. Holds the backup lock, so no live copy is in flight
+# when this runs. Stale tmps are deleted, never verified into the tier.
+clean_stale_tmps() {
+    local dir="$1" stale
+    # nullglob is off (the script does not set it), so an empty tier globs a
+    # literal pattern; `-f` skips that, and skips the rotation log and lock.
+    for stale in "$dir"/*.json.tmp; do
+        [[ -f "$stale" ]] || continue
+        rm -f -- "$stale" || die "cannot remove stale backup tmp $stale"
+        note "removed stale backup tmp $stale left by a killed run"
+    done
 }
 
 # Prune the dated tier, recording what went. Rotation is a deletion path, and
@@ -709,6 +750,24 @@ do_check() {
         die "newest backup $newest is $(( age_seconds / HOUR_SECONDS ))h old, over AGAVE_MAX_AGE_HOURS=$MAX_AGE_HOURS; the backup job is not running or cannot write $dir"
     fi
     verify_store "$newest"
+    # Every dated copy is a distinct point-in-time recovery target, so a
+    # truncated or bit-rotted older copy is a silent hole in the window the
+    # operator believes they have: verifying only the newest green-lights a
+    # tier whose PITR coverage has gaps. Verify all of them, naming and
+    # counting failures like the snapshot tier below. The cost is one
+    # brace scan per retained copy (14 by default, each at most the
+    # server's 64 MiB load cap), paid by the hourly check.
+    local dated dated_bad=0
+    while IFS= read -r dated; do
+        [[ -n "$dated" ]] || continue
+        [[ "$dated" == "$newest" ]] && continue
+        if ! (verify_store "$dated") >/dev/null 2>&1; then
+            note "WARNING: $dated does not verify; that point in time is not a recovery target, inspect by hand"
+            dated_bad=$((dated_bad + 1))
+        fi
+    done < <(list_backups "$dir" "$DATED_RE")
+    (( dated_bad == 0 )) ||
+        die "$dated_bad dated backup(s) in $dir do not verify (newest is $newest); those points in time cannot be restored, inspect by hand before trusting the tier (files kept, nothing deleted)"
     # The snapshot tier holds state the live path does not: a quarantined store
     # is the only copy of a file the server could not parse, an overflow store
     # the only copy of the part a capped load dropped, a pre-deletion store the
@@ -961,6 +1020,46 @@ do_self_test() {
     fi
     rm -f -- "$tmp/cache/agave/conversations.json.corrupt"
 
+    # Snapshot rotation is per kind: a shared count across kinds let a run of
+    # pre-deletion copies evict the pre-restore snapshot (the undo for a
+    # mistaken restore), the one copy that cannot be re-derived. Seed one
+    # kind past its keep limit beside another kind's sole copy and check the
+    # sole copy survives a backup that rotates the crowded kind.
+    ( KEEP_SNAPSHOT=2; AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup ) >/dev/null
+    printf '%s' '{"version":1,"active_id":0,"next_id":77,"conversations":[]}' \
+        >"$tmp/backups/conversations-prerestore-20260101T000000Z.json"
+    for snap_n in 1 2 3 4; do
+        printf '{"version":1,"active_id":0,"next_id":%d,"conversations":[]}\n' "$snap_n" \
+            >"$tmp/backups/conversations-corrupt-2026010${snap_n}T000000Z.json"
+    done
+    ( KEEP_SNAPSHOT=2; AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup ) >/dev/null
+    [[ -f "$tmp/backups/conversations-prerestore-20260101T000000Z.json" ]] || {
+        echo "self-test FAILED: per-kind rotation let quarantined copies evict the pre-restore snapshot" >&2
+        status=1
+    }
+    [[ "$(find "$tmp/backups" -name 'conversations-corrupt-*.json' | wc -l)" -eq 2 ]] || {
+        echo "self-test FAILED: per-kind rotation did not bound the quarantined tier to AGAVE_KEEP_SNAPSHOT" >&2
+        status=1
+    }
+    # A same-second sidecar copy carries the slot suffix and the collision
+    # suffix together (`-1-4242`): the tier regex must still name it, or the
+    # copy falls out of retention and `check` while holding the only copy.
+    printf '%s' '{"version":1,' >"$tmp/backups/conversations-corrupt-20260101T000000Z-1-4242.json"
+    if (AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_check) >/dev/null 2>&1; then
+        echo "self-test FAILED: check passed over an unreadable slot+collision snapshot copy" >&2
+        status=1
+    fi
+    rm -f -- "$tmp/backups/conversations-corrupt-20260101T000000Z-1-4242.json"
+    # A stale tmp from a killed run holds a full history copy in no tier:
+    # it must be cleaned by the next backup, not accumulated forever.
+    printf '%s' '{"version":1,"active_id":0,"next_id":1,"conversations":[]}' \
+        >"$tmp/backups/conversations-20260101T000000Z.json.tmp"
+    AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_backup >/dev/null
+    [[ ! -e "$tmp/backups/conversations-20260101T000000Z.json.tmp" ]] || {
+        echo "self-test FAILED: backup left a stale tmp copy in the tier" >&2
+        status=1
+    }
+
     # The snapshot tier rotates too, and every copy it drops is state the live
     # path does not hold: a quarantined store is the only remaining copy of a
     # file the server could not parse, an overflow store the only copy of the
@@ -1048,6 +1147,15 @@ do_self_test() {
         echo "conv-store-backup: self-test FAILED: check did not report the unreadable quarantined store" >&2
         status=1
     fi
+    # An older dated copy that no longer verifies is a hole in the
+    # point-in-time window even when the newest copy is fine: verifying only
+    # the newest would green-light a tier that cannot restore that hour.
+    printf '%s' '{"version":1,' >"$tmp/backups/conversations-20260101T000000Z.json"
+    if (AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_check) >/dev/null 2>&1; then
+        echo "self-test FAILED: check passed over a dated backup that does not verify" >&2
+        status=1
+    fi
+    rm -f -- "$tmp/backups/conversations-20260101T000000Z.json"
     # A quarantined store that verifies is counted, not warned about.
     printf '%s' '{"version":1,"active_id":0,"next_id":1,"conversations":[]}' >"$tmp/backups/conversations-corrupt-20260101T000000Z.json"
     check_out="$(AGAVE_BACKUP_DIR="$tmp/backups" XDG_CACHE_HOME="$tmp/cache" do_check 2>&1)"
@@ -1188,7 +1296,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier"
     fi
     return "$status"
 }

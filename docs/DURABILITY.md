@@ -169,15 +169,16 @@ directory are not interchangeable:
 | Kind | Name | Retained by | Default |
 |---|---|---|---|
 | Dated backup | `conversations-<stamp>.json` | `AGAVE_KEEP` | 14 |
-| Quarantined store, overflow store, pre-deletion store, pre-restore snapshot | `conversations-corrupt-<stamp>.json`, `conversations-overflow-<stamp>.json`, `conversations-deleted-<stamp>.json`, `conversations-prerestore-<stamp>.json` (numbered sidecars end in `-<slot>.json`) | `AGAVE_KEEP_SNAPSHOT` | 5 |
+| Quarantined store, overflow store, pre-deletion store, pre-restore snapshot | `conversations-corrupt-<stamp>.json`, `conversations-overflow-<stamp>.json`, `conversations-deleted-<stamp>.json`, `conversations-prerestore-<stamp>.json` (numbered sidecars end in `-<slot>.json`) | `AGAVE_KEEP_SNAPSHOT` per kind | 5 |
 
 Rotation of dated backups never touches the snapshot tier: a quarantined store
 is a file the server could not parse, an overflow store is the part a capped load
 dropped, a pre-deletion store is the only copy of a conversation the API erased,
 and a pre-restore snapshot is the only undo for a restore installed by mistake.
-The snapshot tier is a single count, so set `AGAVE_KEEP_SNAPSHOT` above the
-number of snapshot kinds you expect to keep at once (four, if all four kinds are
-present at the same time). An unchanged sidecar is copied once: the server
+The snapshot tier rotates per kind, never across kinds, so a run of one kind
+cannot evict the last copy of another: `AGAVE_KEEP_SNAPSHOT` is a floor for
+each of the four kinds (at most four times that many files in the tier).
+An unchanged sidecar is copied once: the server
 leaves it beside the live store, so re-copying it every run filled the tier
 with identical bytes and pushed the only tier copy of a sidecar the operator
 had since removed there out by rotation.
@@ -280,8 +281,10 @@ scripts/conv-store-backup.sh check      # exit 0 = the tier is a recovery path
 ```
 
 It fails when the backup directory does not exist, holds no dated backup, holds
-a newest backup older than `AGAVE_MAX_AGE_HOURS` (default 26), when the newest
-backup no longer verifies, or when the tier sits on the same filesystem as the
+a newest backup older than `AGAVE_MAX_AGE_HOURS` (default 26), when any dated
+copy no longer verifies (each retained copy is a distinct point-in-time
+recovery target, so an older unreadable copy is a hole in the window even
+when the newest is fine), or when the tier sits on the same filesystem as the
 store. That last one is the case monitoring exists for: a tier moved onto the
 cache volume stops every `backup` run at once, and the old copies stay fresh
 for a retention window afterwards, so without the check `check` reports a
@@ -408,7 +411,11 @@ zig build conv-store-backup-test     # backup, verify, reject-truncated,
                                     # check rejects a shared filesystem,
                                     # check reads the snapshot tier,
                                     # check without a store,
-                                    # --store override, whole help text
+                                    # --store override, whole help text,
+                                    # per-kind snapshot retention,
+                                    # slot+collision snapshot names,
+                                    # stale tmp cleanup,
+                                    # check verifies every dated copy
 scripts/conv-store-backup.sh --self-test   # same, standalone
 ```
 
