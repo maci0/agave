@@ -7,7 +7,7 @@ quantization formats. Supports correctness validation via golden references,
 performance benchmarking with repeat runs, regression detection, and
 structured output (JSON, Markdown, CSV).
 
-Requirements: uv sync --directory tests  (rich==15.0.0; or use tests/.venv)
+Requirements: uv sync --frozen --directory tests  (rich==15.0.0; or use tests/.venv)
 
 Usage:
     # Run all tests with auto-detected models and backends
@@ -1633,7 +1633,7 @@ def main() -> int:
     if _rich_missing:
         sys.stderr.write(
             "harness: the 'rich' package is required. From the repo root run:\n"
-            "  uv sync --directory tests\n"
+            "  uv sync --frozen --directory tests\n"
             "then:\n"
             "  tests/.venv/bin/python tests/harness.py --help\n"
         )

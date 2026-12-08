@@ -11,6 +11,7 @@ Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](
 ```bash
 zig build doctor     # what this machine is missing for `zig build ci`, before the gate finds it
 zig version          # must print 0.17.1
+bun install --frozen-lockfile  # JS deps for `zig build lint-web` (skip if doctor reports it ok)
 zig build            # agave (ReleaseFast) only; agave-debug and agave-bench are opt-in (see below)
 zig build test       # unit tests (ReleaseSafe, so asserts fire)
 zig build test-fast  # main suite in ReleaseFast (shipped mode; asserts are no-ops there)

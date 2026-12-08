@@ -84,7 +84,8 @@ A KV cache is a type of data storage system that stores key-value pairs, allowin
 
 ```bash
 # Requires Zig 0.17.1 (pin: .zigversion). https://ziglang.org/download/
-# Build (produces both ReleaseFast and Debug binaries)
+# Build (ReleaseFast `agave` only; `zig build debug` adds the ReleaseSafe
+# agave-debug on demand)
 zig build
 
 # Download a model from HuggingFace
@@ -414,7 +415,7 @@ All quant formats supported on all backends: Q8_0 (GPU), Q4_0/Q4_K/Q5_K/Q6_K (GP
 - **Zig 0.17.1** (pin in `.zigversion`; must match `build.zig.zon` `.minimum_zig_version`). Download: https://ziglang.org/download/
 - macOS (Metal backend) / Linux (Vulkan, CUDA, ROCm) / any platform (CPU, WebGPU backends)
 - GPU backends load drivers at runtime via dlopen, no SDK needed at build time
-- Contributors: run `zig build doctor` first, it reports whether this machine can run the gate and names every tool that is missing. `zig build ci` is the full local CI gate. It needs Python 3.11+ (`check`: format + docs hygiene + unit tests), bun 1.4.2 plus `bun install --frozen-lockfile` and Java 11+ (`lint-web`: oxlint + tsc + vnu), shellcheck 0.9+ (`lint-shell`), and ruff (`uv tool install ruff`, `lint-python`). Run the halves separately if only one toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
+- Contributors: run `zig build doctor` first, it reports whether this machine can run the gate and names every tool that is missing. `zig build ci` is the full local CI gate. It needs Python 3.11+ (`check`: format + docs hygiene + unit tests), bun 1.4.2 plus `bun install --frozen-lockfile` and Java 11+ (`lint-web`: oxlint + tsc + vnu), shellcheck 0.9+ (`lint-shell`), and ruff (`uv tool install ruff==0.16.4` if `uvx` is absent, `lint-python`; the pin is `ruff.toml` `required-version`). Run the halves separately if only one toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
 
 Contributor test loop (after `zig build` once, so `build_options` exists):
 
@@ -422,7 +423,7 @@ Contributor test loop (after `zig build` once, so `build_options` exists):
 zig build test                              # full unit suite
 zig build test -Dtest-filter=<substring>    # tests whose name contains it
 zig build test-file -- src/<file>.zig       # every test in one file, the edit-test loop
-python3 tests/harness.py --help             # e2e harness (needs `uv sync --directory tests` for rich)
+python3 tests/harness.py --help             # e2e harness (needs `uv sync --frozen --directory tests` for rich)
 ```
 
 ## CLI Options

@@ -242,9 +242,9 @@ class DocsWorkflowPathsTest(unittest.TestCase):
         self.assertIn("src/main.zig", errors[0])
 
     def test_double_star_md_covers_markdown_at_any_depth(self) -> None:
-        patterns = [
-            p for p in check_docs.DOCS_CHECK_PATH_INPUTS if p not in {"README.md", "tools/README.md"}
-        ] + ["**/*.md"]
+        patterns = [p for p in check_docs.DOCS_CHECK_PATH_INPUTS if p not in {"README.md", "tools/README.md"}] + [
+            "**/*.md"
+        ]
         self.assertEqual(self._errors(patterns), [])
 
     def test_extension_glob_covers_matching_suffix_only(self) -> None:
