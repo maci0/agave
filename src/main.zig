@@ -888,9 +888,16 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         // precede it (`-o json`, `--json`, `--color`, `--no-color`).
         // Reject trailing words/flags like pull/update/schema do, instead
         // of silently printing the version for `version --bogus`.
+        // `--help`/`-h`/`help` prints version usage (exit 0), like every
+        // sibling subcommand; the error hint below points at `version
+        // --help`, so that spelling must work.
         var ver_iter = init_args.iterate();
         clispec.skipThrough(&ver_iter, "version");
         while (ver_iter.next()) |extra| {
+            if (std.mem.eql(u8, extra, "--help") or std.mem.eql(u8, extra, "-h") or std.mem.eql(u8, extra, "help")) {
+                clispec.printVersionUsage();
+                return true;
+            }
             if (std.mem.eql(u8, extra, "--output") or std.mem.eql(u8, extra, "-o")) {
                 const val = ver_iter.next() orelse {
                     eprint("agave: --output requires auto, text, or json\n", .{});
@@ -1136,8 +1143,15 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         g_quiet = true;
     }
 
-    // --list-devices: enumerate and print available compute devices
+    // --list-devices: enumerate and print available compute devices.
+    // Takes no positional: `agave --list-devices model.gguf` must not
+    // silently drop the model and exit 0 like `version extra` would.
     if (res.flag("list-devices")) {
+        if (res.positionals.items.len > 0) {
+            eprint("Error: unexpected argument '{s}'\n", .{res.positionals.items[0]});
+            eprint("Run 'agave --help' for more information.\n", .{});
+            usageExit();
+        }
         const discovery = @import("devices/discovery.zig");
         const device_list = discovery.enumerate();
         if (json_mode) {
@@ -1345,7 +1359,9 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         const pp = parseU32(res.option("pp"), "pp") orelse 1;
         const tp = parseU32(res.option("tp"), "tp") orelse 1;
         const world = @max(pp, tp);
-        if (world > 1 and rank >= world) {
+        // Single-rank (world 1) admits only rank 0: `--rank 1` with no
+        // --tp/--pp must not silently run as rank 0.
+        if (rank >= world) {
             eprint("Error: --rank {d} is out of range for world size {d} (valid: 0..{d})\n", .{ rank, world, world - 1 });
             usageExit();
         }
@@ -2150,8 +2166,11 @@ fn looksLikeUnknownShortOpt(pos: []const u8) bool {
 }
 
 /// Reject unknown short options that landed in positionals (parser treats them as args).
+/// Positionals after `--` are literal (a model file named `-v`, a prompt
+/// starting with `-x`); never typo-check them.
 fn rejectUnknownShortPositionals(res: *const cli_mod.ParseResult) void {
-    for (res.positionals.items) |pos| {
+    const limit = res.after_double_dash orelse res.positionals.items.len;
+    for (res.positionals.items[0..limit]) |pos| {
         if (looksLikeUnknownShortOpt(pos)) {
             eprint("Error: unknown option '{s}'\n", .{pos});
             var buf: [short_list_buf_size]u8 = undefined;

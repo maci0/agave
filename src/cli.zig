@@ -34,6 +34,9 @@ pub const ParseResult = struct {
     allocator: std.mem.Allocator,
     /// Set when a known option at end of args had no value to consume.
     missing_value: ?[]const u8 = null,
+    /// Index in `positionals` of the first arg after `--`, or null.
+    /// Those are literal paths/prompts, never to be typo-checked as shorts.
+    after_double_dash: ?usize = null,
 
     /// Release all memory owned by this result.
     pub fn deinit(self: *ParseResult) void {
@@ -134,6 +137,7 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
 
         if (std.mem.eql(u8, arg, "--")) {
             past_double_dash = true;
+            result.after_double_dash = result.positionals.items.len;
             continue;
         }
 
@@ -182,6 +186,16 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
                 const ch = arg[vi];
                 if (findByShort(specs, ch)) |spec| {
                     if (spec.kind == .flag) {
+                        // `-v=1`: `=` after a boolean short is a value the
+                        // flag does not take (long form `--version=1` is
+                        // rejected in main.zig). Store it in options under
+                        // the long name so rejectEqualsOnFlag catches it,
+                        // instead of falling through as a model path.
+                        if (vi + 1 < arg.len and arg[vi + 1] == '=') {
+                            try result.options.put(spec.long, arg[vi + 2 ..]);
+                            vi = arg.len;
+                            break;
+                        }
                         vi += 1;
                     } else {
                         break; // option consumes the rest (or next argv)
@@ -198,13 +212,18 @@ pub fn parse(allocator: std.mem.Allocator, args: std.process.Args, specs: []cons
             var i: usize = 1;
             while (i < arg.len) {
                 const ch = arg[i];
+                if (ch == '=') break; // `-v=1`: value already stored above; flag not set
                 const spec = findByShort(specs, ch).?;
                 if (spec.kind == .flag) {
+                    if (i + 1 < arg.len and arg[i + 1] == '=') break; // options only, see above
                     try result.flags.put(spec.long, {});
                     i += 1;
                 } else {
                     // Option must be last in the cluster; attached rest or next argv.
-                    const rest = arg[i + 1 ..];
+                    // `-n=5`: strip the `=` separator (`-o=json` already
+                    // relied on callers stripping it; do it here for all).
+                    var rest = arg[i + 1 ..];
+                    if (rest.len > 0 and rest[0] == '=') rest = rest[1..];
                     if (rest.len > 0) {
                         try result.options.put(spec.long, rest);
                     } else if (iter.next()) |val| {

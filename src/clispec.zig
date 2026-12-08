@@ -246,7 +246,11 @@ pub fn versionMain(args: std.process.Args) u8 {
             }
             break;
         }
-        if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "help")) continue;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help")) {
+            printVersionUsage();
+            return 0;
+        }
+        if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) continue;
         if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
             const got = iter.next() orelse {
                 writeStderr(bad_output_msg ++ "\n");
