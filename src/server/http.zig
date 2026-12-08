@@ -210,7 +210,17 @@ pub fn isLoopbackHttpHost(host: []const u8) bool {
 
 pub const gzip_id1: u8 = 0x1f;
 
+/// Second gzip magic byte (ID2).
 pub const gzip_id2: u8 = 0x8b;
+
+/// True when `br` is the smaller representation: it decodes to `raw_len`
+/// bytes only if the caller verifies the round-trip, so this predicate
+/// checks the precompressed size against both the raw page and the gzip
+/// body before the server offers it. `gzip_len` may be 0 when gzip failed.
+pub fn brotliIsSmaller(br_len: usize, raw_len: usize, gzip_len: usize) bool {
+    if (br_len == 0 or br_len >= raw_len) return false;
+    return gzip_len == 0 or br_len < gzip_len;
+}
 
 /// gzip `src` at best effort. Caller owns the slice.
 /// Returns `error.NoCompressionGain` when the result is not smaller than `src`.

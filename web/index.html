@@ -21,11 +21,14 @@ html{color-scheme:light dark}
 body{background:var(--color-background);color:var(--color-foreground);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-size:15px;height:100dvh;margin:0;line-height:1.6;overflow:hidden}
 .flex{display:flex}.h-dvh{height:100dvh}.min-w-0{min-width:0}.flex-1{flex:1}.flex-col{flex-direction:column}.overflow-hidden{overflow:hidden}.bg-background{background-color:var(--color-background)}.text-foreground{color:var(--color-foreground)}.m-auto{margin:auto}.font-mono{font-family:var(--font-mono)}.text-xs{font-size:var(--text-xs);line-height:var(--text-xs--line-height)}.text-faint{color:var(--color-faint)}
     </style>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css" fetchpriority="high">
     <!-- agave.wasm is fetched by AgaveEngine.init() the moment the shell
          mounts, well before the user supplies a model. Preloading it starts
-         that fetch alongside the deferred scripts instead of after them. -->
-    <link rel="preload" href="agave.wasm" as="fetch" type="application/wasm" crossorigin>
+         that fetch alongside the deferred scripts instead of after them.
+         fetchpriority="high" keeps the module ahead of the deferred
+         shell.js (26 KB gzipped of parse work the first paint does not
+         need) when the browser schedules concurrent fetches. -->
+    <link rel="preload" href="agave.wasm" as="fetch" type="application/wasm" crossorigin fetchpriority="high">
     <meta name="theme-color" content="#1a1714" media="(prefers-color-scheme: dark)">
     <meta name="theme-color" content="#faf8f5" media="(prefers-color-scheme: light)">
     <meta name="color-scheme" content="light dark">
@@ -38,6 +41,8 @@ body{background:var(--color-background);color:var(--color-foreground);font-famil
     <meta property="og:description" content="Load a GGUF model in the browser and tokenize prompts with agave compiled to WebAssembly. This build stops before text generation.">
     <meta property="og:type" content="website">
     <meta property="og:image" content="social-card.png">
+    <meta property="og:image:width" content="1280">
+    <meta property="og:image:height" content="640">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="agave - Browser LLM Engine (init, parse, tokenize)">
     <meta name="twitter:description" content="Load a GGUF model in the browser and tokenize prompts with agave compiled to WebAssembly. This build stops before text generation.">
@@ -53,7 +58,7 @@ body{background:var(--color-background);color:var(--color-foreground);font-famil
          replaces it on render. Scoped to the shell's shipped utilities (see
          src/web/body.html for the serve UI's copy). -->
     <div id="root"><div class="flex h-dvh flex-col overflow-hidden bg-background text-foreground"><main class="flex min-w-0 flex-1 flex-col"><div class="m-auto font-mono text-xs text-faint">Loading…</div></main></div></div>
-    <script src="agave.js" defer></script>
+    <script src="agave.js" defer fetchpriority="low"></script>
     <script src="shell.js" defer></script>
 </body>
 </html>

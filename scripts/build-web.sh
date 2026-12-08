@@ -2,6 +2,7 @@
 # Build the browser artifacts that Zig embeds or ships:
 #
 #   src/web/app.js  src/web/style.css   server chat UI, @embedFile'd by server.zig
+#   src/web/app.html.br                 that page precompressed (Brotli q11)
 #   web/shell.js    web/style.css       browser WASM shell, shipped as-is
 #   web/agave.js                       browser inference SDK, unminified for embedders
 #
@@ -114,6 +115,18 @@ fi
 bun scripts/css-conform.ts "$STAGE/server/style.css"
 bun scripts/css-conform.ts "$STAGE/wasm/style.css"
 
+# The serve page is sent on every cold visit and never changes under a
+# running server, so its Brotli form is compressed once here instead of
+# per request: quality 11 costs seconds at build time and nothing at
+# request time. The bytes must be exactly what server.zig assembles
+# (head + style.css + body + app.js + the closing tags), in the staged
+# (post-escape, post-conform) copies, so a stale .br cannot ship a
+# previous bundle under the new page hash. Node zlib through bun is the
+# encoder: bun 1.4.2 exposes no Brotli API of its own.
+cat src/web/head.html "$STAGE/server/style.css" src/web/body.html "$STAGE/server/app.js" > "$STAGE/server/app.html"
+printf '\n</script></body></html>\n' >> "$STAGE/server/app.html"
+bun -e 'const fs=require("fs"),zlib=require("zlib");const p=process.argv[1];const d=fs.readFileSync(p);fs.writeFileSync(p+".br",zlib.brotliCompressSync(d,{quality:11}));' "$STAGE/server/app.html"
+
 install_artifact() {
     mkdir -p "$(dirname "$OUT_ROOT/$1")"
     cp "$STAGE/$2" "$OUT_ROOT/$1"
@@ -121,6 +134,7 @@ install_artifact() {
 
 install_artifact src/web/app.js server/app.js
 install_artifact src/web/style.css server/style.css
+install_artifact src/web/app.html.br server/app.html.br
 install_artifact web/shell.js wasm/shell.js
 install_artifact web/style.css wasm/style.css
 install_artifact web/agave.js wasm/agave.js
