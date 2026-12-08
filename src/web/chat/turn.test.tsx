@@ -29,7 +29,8 @@ type ChatTurn = {
   streaming: boolean;
   busy: () => boolean;
   tps: number | null;
-  send: (body: string, errorLabel: string, url?: string) => void;
+  send: (body: string, errorLabel: string, url?: string, retryKey?: string) => void;
+  failedRequestId: () => string | null;
   stop: () => void;
 };
 
@@ -122,7 +123,7 @@ const stubLog = (flushed: Array<string>): LogApi => {
 };
 
 /** Mount the hook and hand back its `send`, its recorder and a teardown. */
-const mountTurn = async (): Promise<{ send: ChatTurn['send']; busy: ChatTurn['busy']; tps: () => number | null; paints: Paints; unmount: () => void }> => {
+const mountTurn = async (): Promise<{ send: ChatTurn['send']; busy: ChatTurn['busy']; tps: () => number | null; failedRequestId: ChatTurn['failedRequestId']; paints: Paints; unmount: () => void }> => {
   const { createRoot } = await import('react-dom/client');
   const { useChatTurn } = await import('./hooks');
   const root = createRoot(mountHost());
@@ -137,8 +138,9 @@ const mountTurn = async (): Promise<{ send: ChatTurn['send']; busy: ChatTurn['bu
   root.render(<Probe />);
   expect(await waitFor(() => api !== null)).toBe(true);
   return {
-    send (body: string, errorLabel: string, url?: string) { present(api, 'turn').send(body, errorLabel, url); },
+    send (body: string, errorLabel: string, url?: string, retryKey?: string) { present(api, 'turn').send(body, errorLabel, url, retryKey); },
     busy () { return present(api, 'turn').busy(); },
+    failedRequestId () { return present(api, 'turn').failedRequestId(); },
     tps () { return present(api, 'turn').tps; },
     paints: painted,
     unmount () { root.unmount(); document.body.lastElementChild?.remove(); },
@@ -324,6 +326,37 @@ test('a turn that succeeded still announces completion', async () => {
   const said = turn.paints.calls.filter((call) => call.startsWith('announce:'));
   expect(said).toContain('announce:Generating response…');
   expect(said).not.toContain('announce:Generation stopped.');
+  turn.unmount();
+});
+
+test('Retry after a failed regenerate reuses its key, so the server cannot pop twice', async () => {
+  const seen = stubFailingServer(503);
+  const turn = await mountTurn();
+
+  /* First attempt pops the server reply, then fails. Under a fresh key the
+     Retry button would pop a second reply; under the first key the ledger
+     collapses it onto the recorded failure. */
+  turn.send('stream=1', 'Failed to regenerate', '/v1/chat/regenerate');
+  expect(await waitFor(() => turn.failedRequestId() !== null)).toBe(true);
+  const [firstKey] = seen.keys;
+  expect(firstKey).toBeTruthy();
+  expect(turn.failedRequestId()).toBe(firstKey);
+
+  turn.send('stream=1', 'Failed to regenerate', '/v1/chat/regenerate', String(turn.failedRequestId()));
+  expect(await waitFor(() => seen.urls.length === 2)).toBe(true);
+  expect(seen.keys[1]).toBe(firstKey);
+  turn.unmount();
+});
+
+test('a successful turn clears the failed key', async () => {
+  const seen = stubServer();
+  const turn = await mountTurn();
+
+  turn.send('message=hello', 'Failed');
+  expect(await waitFor(() => seen.release.length === 1)).toBe(true);
+  seen.release[0]();
+  expect(await waitFor(() => turn.busy() === false)).toBe(true);
+  expect(turn.failedRequestId()).toBeNull();
   turn.unmount();
 });
 

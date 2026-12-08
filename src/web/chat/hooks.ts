@@ -232,7 +232,7 @@ type TurnOutcome = { stopped: boolean; error: string | null };
 const runStream = async (
   log: LogApi,
   id: number,
-  request: { body: string; url: string | undefined; signal: AbortSignal; errorLabel: string },
+  request: { body: string; url: string | undefined; signal: AbortSignal; errorLabel: string; requestId: string },
   onFinish: (outcome: TurnOutcome) => void,
   onToken: (elapsedSeconds: number) => void,
 ): Promise<void> => {
@@ -240,8 +240,10 @@ const runStream = async (
   const tokenCount = { value: 0 };
   const started = performance.now();
   let lastTick = 0;
-  // Regenerate replays the last turn, so it posts to its own route.
-  const target: StreamRequest = { body: request.body, signal: request.signal, requestId: newRequestId() };
+  // Regenerate replays the last turn, so it posts to its own route. The
+  // Key comes from `send`, not here: a failed turn's Retry re-sends the
+  // Same logical operation and must reuse it, or the server pops twice.
+  const target: StreamRequest = { body: request.body, signal: request.signal, requestId: request.requestId };
   if (request.url !== undefined) { target.url = request.url; }
   try {
     await streamChat(target, {
@@ -279,7 +281,10 @@ export type ChatTurn = {
    *  before handing off to `send` reads this first. */
   busy: () => boolean;
   tps: number | null;
-  send: (body: string, errorLabel: string, url?: string) => void;
+  /** `retryKey` replays a failed turn under its original key. */
+  send: (body: string, errorLabel: string, url?: string, retryKey?: string) => void;
+  /** Key of the last failed turn, or null. Retry passes it back to `send`. */
+  failedRequestId: () => string | null;
   stop: () => void;
 };
 
@@ -299,13 +304,22 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
      when the turn actually ends, which is also when the retry affordance
      appears and a deliberate second message has to go through. */
   const inFlight = useRef(false);
+  /* Key of the last turn that failed after the server may have mutated:
+     no successful stream, and not a user stop (stop aborts client-side only,
+     the server still appends/pops, so a stop is not retryable either).
+     Retry reuses it so the ledger collapses onto the first execution.
+     Cleared on success, on stop, and when a fresh send supersedes it. */
+  const failedKey = useRef<string | null>(null);
   const busy = useCallback((): boolean => inFlight.current, []);
+  const failedRequestId = useCallback((): string | null => failedKey.current, []);
 
   const stop = useCallback(() => { abortRef.current?.abort(); }, []);
 
-  const send = useCallback((body: string, errorLabel: string, url?: string): void => {
+  const send = useCallback((body: string, errorLabel: string, url?: string, retryKey?: string): void => {
     if (inFlight.current) {return;}
     inFlight.current = true;
+    const requestId = retryKey ?? newRequestId();
+    if (retryKey === undefined) { failedKey.current = null; }
     const turnId = log.addTurn({ role: 'assistant', text: '', phase: 'thinking' });
     /* Start the markdown fetch alongside the request: by the last
        chunk, marked and DOMPurify are normally already in place. */
@@ -319,11 +333,15 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
        was real. It stays blank until the first second ticks. */
     setTps(null);
     announce('Generating response…');
-    void runStream(log, turnId, { body, url, signal: controller.signal, errorLabel },
+    void runStream(log, turnId, { body, url, signal: controller.signal, errorLabel, requestId },
       ({ stopped: wasStopped, error: failure }) => {
         stopped.current = wasStopped;
         abortRef.current = null;
         inFlight.current = false;
+        /* A failure keeps its key for Retry; success and stop clear it.
+           Stop still mutated server-side, but its bubble reads done, so no
+           Retry is offered for it. */
+        failedKey.current = failure === null ? null : requestId;
         setStreaming(false);
         setTps(null);
         onTurnEnd();
@@ -338,7 +356,7 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
       setTps);
   }, [announce, log, onTurnEnd]);
 
-  return { streaming, busy, tps, send, stop };
+  return { streaming, busy, tps, send, failedRequestId, stop };
 };
 
 type ConversationsInput = {

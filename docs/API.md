@@ -327,9 +327,9 @@ to disk, so a client that posts a selected conversation back keeps the pairing
 between a tool result and the assistant tool call it answers.
 
 `action=new` allocates an id and persists a row, so it honors `X-Request-Id` as
-an idempotency key. `select` and `delete` do not: both converge on the same
-state, so a retry of them repeats no side effect. See
-[Idempotency](#idempotency) below.
+an idempotency key. `select` does not: it converges on the same id. `delete`
+does honor it: the first run removes the row, so a retry after a lost response
+would 404 without the ledger replay. See [Idempotency](#idempotency) below.
 
 Limits: maximum 100 concurrent conversations, 1000 messages per conversation.
 Titles are opaque (`Chat {id}`), never derived from user message content. The
@@ -861,7 +861,7 @@ CLI value is ignored.
 ## Idempotency
 
 `POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` with
-`action=new`, `POST /v1/kv_cache` (KV prefix import), and the destructive
+`action=new` or `action=delete`, `POST /v1/kv_cache` (KV prefix import), and the destructive
 chat commands `/clear` and `/reset` change stored state: a client that
 retries after a lost response would otherwise append a second user turn,
 roll back a second assistant message, create a second conversation,
@@ -899,9 +899,10 @@ deduplicated. Keep concurrent mutating requests under 64 rather than relying on
 the key alone.
 
 The bundled chat UI mints a key per send, per regenerate, and per new chat
-(`newRequestId` in `src/web/chat/api.ts`). A request that fails after the server
-persisted the turn records its response under the key and completes it, so the
-UI's Retry cannot append the same turn twice.
+(`newRequestId` in `src/web/chat/api.ts`). A failed turn keeps its key, and
+Retry reuses it (`failedRequestId` in `src/web/chat/hooks.ts`), so a retry
+after the server persisted the turn collapses onto the recorded failure
+instead of appending a second turn or popping a second reply.
 
 `POST /v1/kv_cache` (KV prefix import) and the destructive chat commands
 `/clear` and `/reset` also honor `X-Request-Id`: import overwrites the live
@@ -915,8 +916,7 @@ so the retry can run. The read-only chat commands `/model` and `/help` stay
 outside the ledger.
 
 Every other route is stateless or naturally idempotent: `select` converges on
-the same id and `delete` is guarded by an existence check. A retry of those
-repeats no side effect.
+the same id. A retry of it repeats no side effect.
 
 ---
 

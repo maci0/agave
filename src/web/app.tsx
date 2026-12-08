@@ -173,6 +173,14 @@ const useChatState = (announce: Announce, focusComposer: () => void) => {
   return { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings };
 };
 
+/* Retry of a failed regenerate reuses its key: the first attempt already
+   Popped the server reply, so a fresh key would pop a second. */
+const regenerateKey = (turn: ReturnType<typeof useChatTurn>, bubbles: ReturnType<typeof useBubbleLog>['bubbles']): string | undefined => {
+  const failedId = turn.failedRequestId();
+  const last = bubbles.at(-1);
+  return failedId !== null && last?.role === 'assistant' && last.phase === 'error' ? failedId : undefined;
+};
+
 /** Everything the reader can do from the log or the composer: send, retry,
  *  export, and the client-side slash commands. */
 const useChatCommands = ({ log, model, convs, image, turn, settings, announce, pushToast, focusComposer }: {
@@ -222,10 +230,13 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
        refused duplicate would delete the live turn's bubble and leave no
        request to replace it. `busy` reads the same latch `send` checks, so it
        holds before the re-render that sets `turn.streaming`. The drop has to
-       precede `send`, which appends the new turn's own bubble. */
+       precede `send`, which appends the new turn's own bubble.
+       Retry after a failure reuses the failed turn's key: the first attempt
+       already popped the server reply, so a fresh key would pop a second. */
     if (turn.busy()) {return;}
+    const retryKey = regenerateKey(turn, log.bubbles);
     log.dropLastAssistant();
-    turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate');
+    turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate', retryKey);
   }, [log, settings.sampling, turn]);
 
   const exportConversation = useCallback(() => {
