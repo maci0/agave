@@ -1678,11 +1678,21 @@ fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-/// Check rate limit for the given prompt token count.
+/// Check rate limit for the given workload token count (prompt plus the
+/// reserved output budget). Charging only prompt tokens let a client with
+/// `max_tokens` at the 4096 cap generate 4096 tokens per request against a
+/// near-empty-prompt charge, multiplying spend past the configured TPM.
 /// Returns null if allowed, or retry-after seconds if rate limited.
-fn checkRateLimit(server: *Server, prompt_tokens: u32) ?u32 {
+fn checkRateLimit(server: *Server, workload_tokens: u32) ?u32 {
     const rl = server.rate_limiter orelse return null;
-    return rl.tryConsumeOrRetryAfter(prompt_tokens);
+    return rl.tryConsumeOrRetryAfter(workload_tokens);
+}
+
+/// Workload charged against the TPM bucket: measured prompt tokens plus the
+/// clamped output reservation, saturating so a huge prompt cannot wrap.
+fn rateLimitWorkload(prompt_tokens: u32, max_tokens: usize) u32 {
+    const reservation = std.math.cast(u32, max_tokens) orelse std.math.maxInt(u32);
+    return prompt_tokens +| reservation;
 }
 
 /// Write a complete HTTP response (status line + headers + body).
@@ -2848,12 +2858,26 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
         const effective_system = if (tool_system) |ts| @as(?[]const u8, ts) else if (extracted) |ex| ex.system else null;
 
-        // Format with full conversation context when available
+        // Format with full conversation context when available. A formatting
+        // failure is allocation failure; sending the raw last message would
+        // skip role framing and control-token stripping, so fail closed
+        // instead of generating from an untemplated prompt.
         const formatted = if (extracted) |ex|
-            g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages) catch
-                g_server.chat_template.format(g_server.allocator, null, fallback_content) catch fallback_content
+            g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages) catch |err| {
+                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+                sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to format prompt");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            }
         else
-            g_server.chat_template.format(g_server.allocator, null, fallback_content) catch fallback_content;
+            g_server.chat_template.format(g_server.allocator, null, fallback_content) catch |err| {
+                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+                sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to format prompt");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            };
         defer if (formatted.ptr != fallback_content.ptr) wipeFree(g_server.allocator, @constCast(formatted));
         // encode("") allocates a zero-length slice; always free on success (not only when len > 0).
         const prompt_ids_owned = g_server.tokenizer.encode(formatted) catch |err| blk: {
@@ -2865,7 +2889,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const prompt_tokens = estimatePromptTokens(prompt_ids.len, formatted.len);
 
         // 3. Check rate limit
-        if (checkRateLimit(g_server, prompt_tokens)) |retry| {
+        if (checkRateLimit(g_server, rateLimitWorkload(prompt_tokens, max_tokens))) |retry| {
             send429(stream, retry);
             logRequestDone(method, path, 429, elapsedMs(request_start));
             return;
@@ -2897,7 +2921,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const stream_status = if (toolsWanted(&tool_params))
                 startStreamWithTools(stream, formatted, max_tokens, sampling, serverToolCallCtx(&tool_params))
             else
-                startStream(stream, formatted, true, false, max_tokens, sampling);
+                startStream(stream, formatted, true, max_tokens, sampling);
             recordStreamLatency(stream_status, request_start);
             logRequestDone(method, path, stream_status, elapsedMs(request_start));
             return;
@@ -3032,7 +3056,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         defer if (prompt_ids_c_owned) |ids| wipeFreeTokens(g_server.allocator, ids);
         const prompt_ids_c = prompt_ids_c_owned orelse &[_]u32{};
         const prompt_tokens_c = estimatePromptTokens(prompt_ids_c.len, prompt.len);
-        if (checkRateLimit(g_server, prompt_tokens_c)) |retry| {
+        if (checkRateLimit(g_server, rateLimitWorkload(prompt_tokens_c, max_tokens))) |retry| {
             send429(stream, retry);
             logRequestDone(method, path, 429, elapsedMs(request_start));
             return;
@@ -3518,8 +3542,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             };
         }
 
-        // Rate limit check
-        const formatted_rl = g_server.chat_template.format(g_server.allocator, tool_system_r, input) catch input;
+        // Rate limit check. Formatting runs first because the charge needs the
+        // templated prompt; failure is allocation failure, so fail closed
+        // rather than generating from the raw input without role framing.
+        const formatted_rl = g_server.chat_template.format(g_server.allocator, tool_system_r, input) catch |err| {
+            std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to format prompt");
+            g_server.metrics.recordFailure();
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        };
         defer if (formatted_rl.ptr != input.ptr) wipeFree(g_server.allocator, @constCast(formatted_rl));
         const prompt_ids_r_owned = g_server.tokenizer.encode(formatted_rl) catch |err| blk: {
             std.log.err("req={d} tokenizer encode failed for rate-limit estimate: {}", .{ log_request_id, err });
@@ -3528,7 +3560,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         defer if (prompt_ids_r_owned) |ids| wipeFreeTokens(g_server.allocator, ids);
         const prompt_ids_r = prompt_ids_r_owned orelse &[_]u32{};
         const prompt_tokens_r = estimatePromptTokens(prompt_ids_r.len, formatted_rl.len);
-        if (checkRateLimit(g_server, prompt_tokens_r)) |retry| {
+        if (checkRateLimit(g_server, rateLimitWorkload(prompt_tokens_r, max_tokens))) |retry| {
             send429(stream, retry);
             logRequestDone(method, path, 429, elapsedMs(request_start));
             return;
@@ -3657,12 +3689,25 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const fallback_content_m = json.jsonUnescape(g_server.allocator, fallback_str_m) catch @constCast(fallback_str_m);
         defer if (fallback_content_m.ptr != fallback_str_m.ptr) wipeFree(g_server.allocator, fallback_content_m);
 
-        // Format with full conversation context when available
+        // Format with full conversation context when available. Fail closed
+        // on formatting failure (see /v1/chat/completions): the raw fallback
+        // would skip role framing and control-token stripping.
         const formatted_m = if (extracted_m) |ex|
-            g_server.chat_template.formatConversation(g_server.allocator, effective_system_m, ex.messages) catch
-                g_server.chat_template.format(g_server.allocator, effective_system_m, fallback_content_m) catch fallback_content_m
+            g_server.chat_template.formatConversation(g_server.allocator, effective_system_m, ex.messages) catch |err| {
+                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+                sendAnthropicError(stream, "500", "api_error", "Failed to format prompt");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            }
         else
-            g_server.chat_template.format(g_server.allocator, effective_system_m, fallback_content_m) catch fallback_content_m;
+            g_server.chat_template.format(g_server.allocator, effective_system_m, fallback_content_m) catch |err| {
+                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+                sendAnthropicError(stream, "500", "api_error", "Failed to format prompt");
+                g_server.metrics.recordFailure();
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            };
         defer if (formatted_m.ptr != fallback_content_m.ptr) wipeFree(g_server.allocator, @constCast(formatted_m));
         const prompt_ids_m_owned = g_server.tokenizer.encode(formatted_m) catch |err| blk: {
             std.log.err("req={d} tokenizer encode failed for rate-limit estimate: {}", .{ log_request_id, err });
@@ -3674,7 +3719,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const prompt_tokens_m = estimatePromptTokens(prompt_ids_m.len, formatted_m.len);
 
         // Rate limit check
-        if (checkRateLimit(g_server, prompt_tokens_m)) |retry| {
+        if (checkRateLimit(g_server, rateLimitWorkload(prompt_tokens_m, max_tokens_m))) |retry| {
             sendAnthropic429(stream, retry);
             logRequestDone(method, path, 429, elapsedMs(request_start));
             return;
@@ -4018,7 +4063,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 break :blk null;
             };
             const regen_prompt_tokens = estimatePromptTokens(regen_ids_owned.len, regen_formatted.len);
-            if (checkRateLimit(g_server, regen_prompt_tokens)) |retry| {
+            if (checkRateLimit(g_server, rateLimitWorkload(regen_prompt_tokens, regen_max_tokens))) |retry| {
                 if (removed_assistant) |m| regen_conv.restoreHeldMessage(g_server.allocator, m);
                 wipeFree(g_server.allocator, @constCast(regen_formatted));
                 wipeFreeTokens(g_server.allocator, regen_ids_owned);
@@ -4194,6 +4239,10 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             break :blk if (s.len > 0) s else null;
         } else null;
 
+        // Parsed before the prep block: the rate-limit charge inside it needs
+        // the output reservation, and a second parse would let the two diverge.
+        const chat_max_tokens = clampMaxTokens(json.extractFormInt(g_server.allocator, body, "max_tokens"));
+
         // Get or create active conversation, add user message, format prompt
         //, all under mutex. Returns (need_reset, formatted) or null on failure.
         // The turn is appended and persisted, so a retry after a lost response
@@ -4237,20 +4286,35 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // KV sequence and keeps nothing between requests, so a
             // continuation-only prompt would reach the model without history.
             const need_reset = !g_server.kv_valid or g_server.request_manager != null;
+            // Fail closed on formatting failure: the raw-input fallback would
+            // skip role framing and control-token stripping. Roll the turn
+            // back like the tokenizer path below, so the stored conversation
+            // matches what a retry starts from.
             const formatted = if (need_reset)
                 g_server.chat_template.formatConversation(g_server.allocator, system_prompt, conv.messages.items) catch |err| fmt_err: {
-                    std.log.warn("req={d} chat template formatting failed (OOM), using raw input: {}", .{ log_request_id, err });
-                    break :fmt_err trimmed;
+                    std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+                    const appended = conv.messages.pop();
+                    if (appended) |dropped| Conversation.freeOwnedMessage(g_server.allocator, dropped);
+                    sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to format prompt");
+                    g_server.metrics.recordFailure();
+                    logRequestDone(method, path, 500, elapsedMs(request_start));
+                    break :fmt_err null;
                 }
             else
                 g_server.chat_template.formatContinuation(g_server.allocator, trimmed) catch |err| fmt_err: {
-                    std.log.warn("req={d} chat continuation formatting failed (OOM), using raw input: {}", .{ log_request_id, err });
-                    break :fmt_err trimmed;
+                    std.log.err("req={d} chat continuation formatting failed: {}", .{ log_request_id, err });
+                    const appended = conv.messages.pop();
+                    if (appended) |dropped| Conversation.freeOwnedMessage(g_server.allocator, dropped);
+                    sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to format prompt");
+                    g_server.metrics.recordFailure();
+                    logRequestDone(method, path, 500, elapsedMs(request_start));
+                    break :fmt_err null;
                 };
+            const formatted_prompt = formatted orelse break :blk null;
             // Rate limit before the durable append. A 429 after persisting
             // leaves a user message that no assistant ever answered, and it
             // replays as context on the next turn.
-            const prompt_ids_owned = g_server.tokenizer.encode(formatted) catch |err| {
+            const prompt_ids_owned = g_server.tokenizer.encode(formatted_prompt) catch |err| {
                 std.log.err("req={d} tokenizer encode failed: {}", .{ log_request_id, err });
                 // Roll the turn back like the 429 path below so the stored
                 // conversation is what one run leaves and the retry the
@@ -4259,7 +4323,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 // client hanging on a closed connection with no status line.
                 const appended = conv.messages.pop();
                 if (appended) |dropped| Conversation.freeOwnedMessage(g_server.allocator, dropped);
-                if (formatted.ptr != trimmed.ptr) wipeFree(g_server.allocator, @constCast(formatted));
+                if (formatted_prompt.ptr != trimmed.ptr) wipeFree(g_server.allocator, @constCast(formatted_prompt));
                 sendJsonError(stream, "500 Internal Server Error", "server_error", "Tokenization failed");
                 g_server.metrics.recordFailure();
                 logRequestDone(method, path, 500, elapsedMs(request_start));
@@ -4268,18 +4332,18 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // Ownership moves to the caller on the success path only.
             var prompt_ids_owned_handed_off = false;
             defer if (!prompt_ids_owned_handed_off) wipeFreeTokens(g_server.allocator, prompt_ids_owned);
-            const prompt_tokens = estimatePromptTokens(prompt_ids_owned.len, formatted.len);
-            if (checkRateLimit(g_server, prompt_tokens)) |retry| {
+            const prompt_tokens = estimatePromptTokens(prompt_ids_owned.len, formatted_prompt.len);
+            if (checkRateLimit(g_server, rateLimitWorkload(prompt_tokens, chat_max_tokens))) |retry| {
                 const popped = conv.messages.pop();
                 if (popped) |dropped| Conversation.freeOwnedMessage(g_server.allocator, dropped);
-                if (formatted.ptr != trimmed.ptr) wipeFree(g_server.allocator, @constCast(formatted));
+                if (formatted_prompt.ptr != trimmed.ptr) wipeFree(g_server.allocator, @constCast(formatted_prompt));
                 send429(stream, retry);
                 logRequestDone(method, path, 429, elapsedMs(request_start));
                 break :blk null;
             }
 
             prompt_ids_owned_handed_off = true;
-            break :blk ChatPrepResult{ .need_reset = need_reset, .formatted = formatted, .prompt_ids = prompt_ids_owned };
+            break :blk ChatPrepResult{ .need_reset = need_reset, .formatted = formatted_prompt, .prompt_ids = prompt_ids_owned };
         };
         if (prep_result == null) {
             g_server.releaseIdempotencyKey();
@@ -4295,7 +4359,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // Parse optional sampling parameters from form body
         var chat_sampling = json.SamplingParams{};
         json.parseFormSampling(g_server.allocator, &chat_sampling, body);
-        const chat_max_tokens = clampMaxTokens(json.extractFormInt(g_server.allocator, body, "max_tokens"));
 
         // SSE streaming mode: stream tokens to the client in real-time
         const wants_stream = json.extractFormBool(g_server.allocator, body, "stream");
@@ -6616,16 +6679,16 @@ fn recordStreamLatency(stream_status: u16, request_start: i64) void {
 /// Start an SSE streaming response. Writes headers, generates tokens inline,
 /// and writes each as an SSE frame. Runs synchronously on the handler thread.
 /// Returns the status the access log records for the request.
-fn startStream(stream: http.TcpStream, prompt: []const u8, is_chat: bool, format_prompt: bool, max_tokens: usize, sampling: SamplingParams) u16 {
+fn startStream(stream: http.TcpStream, prompt: []const u8, is_chat: bool, max_tokens: usize, sampling: SamplingParams) u16 {
     if (sampling.json_mode) {
-        std.debug.assert(is_chat and !format_prompt);
+        std.debug.assert(is_chat);
         return startBufferedChatStream(stream, prompt, max_tokens, sampling);
     }
     if (!sendSseHeaders(stream)) {
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
-    return generateStream(stream, prompt, currentRequestId(), timestamp(), is_chat, format_prompt, max_tokens, sampling);
+    return generateStream(stream, prompt, currentRequestId(), timestamp(), is_chat, max_tokens, sampling);
 }
 
 /// Chat-completions SSE stream for a `json_mode` request. generateStream
@@ -6821,7 +6884,7 @@ fn startStreamRaw(stream: http.TcpStream, prompt: []const u8, max_tokens: usize,
         g_server.metrics.recordCancellation();
         return stream_status_client_gone;
     }
-    return generateStream(stream, prompt, currentRequestId(), timestamp(), false, false, max_tokens, sampling);
+    return generateStream(stream, prompt, currentRequestId(), timestamp(), false, max_tokens, sampling);
 }
 
 const max_top_logprobs = math_ops.max_top_logprobs;
@@ -6997,14 +7060,13 @@ fn sendFinalChunk(stream: http.TcpStream, chunk_buf: *[response_buf_size]u8, req
 /// When the scheduler is active, routes through RequestManager.enqueue()
 /// and polls for generated tokens. Falls back to direct model.forward()
 /// when no scheduler is running (CLI mode).
-fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, created: i64, is_chat: bool, format_prompt: bool, max_tokens: usize, sampling: SamplingParams) u16 {
+fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, created: i64, is_chat: bool, max_tokens: usize, sampling: SamplingParams) u16 {
     const tok = g_server.tokenizer;
 
-    const formatted = if (format_prompt)
-        g_server.chat_template.format(g_server.allocator, null, prompt) catch prompt
-    else
-        prompt;
-    defer if (format_prompt and formatted.ptr != prompt.ptr) wipeFree(g_server.allocator, @constCast(formatted));
+    // Callers hand over an already-templated prompt; there is no re-format
+    // path, and falling back to a raw prompt on a formatting failure would
+    // skip role framing and control-token stripping.
+    const formatted = prompt;
     const token_ids = tok.encode(formatted) catch |err| {
         std.log.err("req={d} streaming tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
         g_server.metrics.recordFailure();
@@ -7027,8 +7089,8 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     // Scheduler path: enqueue request and poll for tokens.
     // Grammar-constrained/json_mode decoding bypasses the scheduler (grammar state
     // is per-request and the scheduler loop has no grammar/JSON support).
-    // json_mode is not enforced below; startStream and the /v1/completions
-    // handler keep it out.
+    // json_mode is not enforced below; callers keep it out (startStream routes
+    // it to the buffered path, the /v1/completions handler rejects it).
     std.debug.assert(!sampling.json_mode);
     const use_grammar_stream = sampling.grammar_string != null or sampling.json_schema != null;
     if (g_server.request_manager != null and !use_grammar_stream) {
