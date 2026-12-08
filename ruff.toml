@@ -124,18 +124,119 @@ select = [
     "S506", # yaml.load without SafeLoader
     "S602", # popen(shell=True)
     "S608", # SQL built by string formatting
+    # flake8-2020 (YTT): `sys.version` string slicing/comparison bugs. Whole
+    # group clean (`ruff check --isolated --select YTT .` reports zero).
+    "YTT",
+    # flake8-slots (SLOT): subclasses of str/tuple/namedtuple without
+    # __slots__. Clean today; gates new subclasses.
+    "SLOT",
+    # flake8-gettext (INT): f-strings and .format() inside gettext calls
+    # break translation lookup. Clean today.
+    "INT",
+    # flake8-fixme (FIX): FIXME/TODO/XXX/HACK markers. Clean today
+    # (`--isolated --select FIX .` reports zero).
+    "FIX",
+    # flake8-todos (TD): malformed TODO tags (missing colon/author/link).
+    # Clean today.
+    "TD",
+    # flynt (FLY002 only rule in this pinned ruff): static str.join that
+    # should be an f-string. Clean today.
+    "FLY002",
+    # flake8-annotations leftovers that are clean: *args/**kwargs without
+    # annotations (ANN002/ANN003), missing return types on static/class
+    # methods (ANN205/ANN206), and bare `Any` as a parameter annotation
+    # (ANN401). ANN001/ANN201/202/204 stay off (89+78+8+3 hits on the
+    # reference scripts; that is the owning review's typing work).
+    "ANN002",
+    "ANN003",
+    "ANN205",
+    "ANN206",
+    "ANN401",
+    # Unused arguments on methods/classes/statics/lambdas (ARG002-005).
+    # ARG001 (unused function argument) stays off: 13 hits.
+    "ARG002",
+    "ARG003",
+    "ARG004",
+    "ARG005",
+    # flake8-print leftovers: T203 (pprint) clean; T201 (print) stays off
+    # (311 hits, the scripts' output channel).
+    "T203",
+    # flake8-errmsg leftover: EM103 (.format() in exception) clean.
+    # EM101/EM102 stay off (4+41 hits).
+    "EM103",
+    # tryceratops leftovers, all clean: verbose raise (TRY201),
+    # useless try/except (TRY203), error() instead of exception
+    # logging (TRY400), verbose log message (TRY401). TRY200 (reraise
+    # without cause) remaps to B904, already in B.
+    "TRY201",
+    "TRY203",
+    "TRY400",
+    "TRY401",
+    # perflint leftovers, all clean: unnecessary list cast (PERF101),
+    # incorrect dict iterator (PERF102), manual dict comprehension
+    # (PERF403). PERF401 stays off (11 hits, logged appends).
+    "PERF101",
+    "PERF102",
+    "PERF403",
+    # pylint-convention leftovers that are clean and defect-shaped:
+    # comparison with itself (PLR0124), comparison of a constant
+    # (PLR0133), argument redefined from local (PLR1704), return in
+    # __next__ (PLR1708), useless return (PLR1711), repeated equality
+    # (PLR1714), boolean chained comparison (PLR1716), sys.exit alias
+    # (PLR1722), if-stmt min/max (PLR1730), unnecessary dict/list index
+    # lookup (PLR1733/PLR1736), empty comment (PLR2044), collapsible
+    # else-if (PLR5501). PLR1701 remaps to SIM101 (already in SIM);
+    # TRY200 remaps to B904 (already in B). PLR1702/PLC1901/PLC2701/
+    # PLC2801 need preview in this ruff, so they are not listed:
+    # a no-effect selection manufactures confidence. PLR1706 is
+    # removed in this ruff; PLR1712/PLR6104 need preview. PLR2004
+    # (magic values, 99 hits) and the PLR09xx size rules stay off.
+    "PLR0124",
+    "PLR0133",
+    "PLR1704",
+    "PLR1708",
+    "PLR1711",
+    "PLR1714",
+    "PLR1716",
+    "PLR1722",
+    "PLR1730",
+    "PLR1733",
+    "PLR1736",
+    "PLR2044",
+    "PLR5501",
+    # pylint-convention leftovers, clean: wrong type variance/name
+    # (PLC0105/PLC0131/PLC0132), single-string __slots__ (PLC0205),
+    # dict index missing .items() (PLC0206), missing maxsplit (PLC0207),
+    # iteration over a set (PLC0208), useless import alias (PLC0414),
+    # len() test (PLC1802),
+    # non-ascii names (PLC2401/PLC2403),
+    # direct lambda call (PLC3002). PLC1901/PLC2701/PLC2801 need
+    # preview in this ruff and are not listed (see PLR note above).
+    # PLC0415 (import outside top level, 18 hits) stays off.
+    "PLC0105",
+    "PLC0131",
+    "PLC0132",
+    "PLC0205",
+    "PLC0206",
+    "PLC0207",
+    "PLC0208",
+    "PLC0414",
+    "PLC1802",
+    "PLC2401",
+    "PLC2403",
+    "PLC3002",
 ]
 ignore = [
-    # Single-line `if cond: return x` early returns are the house style in the
-    # reference scripts; splitting them is noise, not safety.
-    "E701",
     # The test suites are unittest-based, not pytest.
     "PT009",
-    "PT011",
-    "PT012",
-    "PT018",
     "PT027",
 ]
+
+# Formerly ignored, now gated: E701 (multiple statements on one line: the
+# tree passes `--isolated --select E701 .` with zero hits), PT011
+# (pytest.raises without match), PT012 (multiple statements in raises
+# block) and PT018 (composite assertion) all pass isolated with zero hits,
+# so the ignores silenced nothing and only hid future regressions.
 
 [lint.per-file-ignores]
 # Math variable names (Q, K, V, Q_heads, HF_MODELS, ...) are the domain
