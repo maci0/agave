@@ -843,11 +843,36 @@ while IFS= read -r pep723_file; do
     done <<< "$pep723_specs"
 done < <(find scripts tools tests research -name '*.py' -not -path '*/.venv/*' -exec grep -l '^# /// script' {} + | LC_ALL=C sort)
 
-if ((exact_pin_fail || pep723_fail)); then
+# A `bun add -g name@version` header line is the same class of manifest:
+# docs/render-diagrams.mjs installs beautiful-mermaid and @resvg/resvg-js
+# globally, outside package.json and bun.lock, so no lockfile records what
+# a re-render resolves. A range there ("beautiful-mermaid@^1") would follow
+# the registry on the day someone re-renders, with no manifest diff, and
+# scripts/check-third-party-notices.py would then only record the floated
+# version in THIRD_PARTY_NOTICES.md after the fact. Require the one exact
+# form the notices script reads (`name@x.y.z`, scoped names included), in
+# the same trees that script scans. The package.json exact-pin regex
+# cannot be reused: it allows PEP 508 `==` and rejects the `@`.
+bun_global_fail=0
+while IFS= read -r bun_file; do
+    bun_specs="$(grep -h 'bun add -g ' "$bun_file" | sed 's/.*bun add -g //; s/[[:space:]]*$//' || true)"
+    [[ -n "$bun_specs" ]] || continue
+    while IFS= read -r bun_line; do
+        [[ -n "$bun_line" ]] || continue
+        for spec in $bun_line; do
+            if [[ ! "$spec" =~ ^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+@[0-9][A-Za-z0-9._+-]*$ ]]; then
+                echo "check-pins: $bun_file (bun add -g): '$spec' does not pin one exact version" >&2
+                bun_global_fail=1
+            fi
+        done
+    done <<< "$bun_specs"
+done < <(grep -rl 'bun add -g ' scripts tools docs web src --include='*.mjs' --include='*.js' --include='*.ts' --include='*.tsx' 2>/dev/null | LC_ALL=C sort)
+
+if ((exact_pin_fail || pep723_fail || bun_global_fail)); then
     echo "check-pins: every third-party requirement must pin one exact version" >&2
     exit 1
 fi
-echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements and PEP 723 headers are exact"
+echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements, PEP 723 headers and bun add -g lines are exact"
 
 # Lifecycle scripts are install-time code execution. Bun runs none for a
 # dependency that is not named in package.json trustedDependencies, so the

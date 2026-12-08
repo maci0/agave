@@ -59,6 +59,7 @@ FIXTURE_FILES = (
     "scripts/check-shader-artifacts.sh",
     "scripts/check-docker-image.sh",
     "docs/KERNELS.md",
+    "docs/render-diagrams.mjs",
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",
     ".github/workflows/golden_tests.yml",
@@ -382,6 +383,31 @@ class CheckPinsActionPinTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("golden_tests.yml setup-uv version", result.stderr)
+
+
+class CheckPinsBunGlobalPinTest(unittest.TestCase):
+    """A floating bun add -g spec resolves outside every lockfile."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_exact_bun_global_pins_pass(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("bun add -g lines are exact", result.stdout)
+
+    def test_floating_bun_global_spec_fails(self) -> None:
+        render = self.root / "docs" / "render-diagrams.mjs"
+        text = render.read_text(encoding="utf-8")
+        render.write_text(text.replace("beautiful-mermaid@1.1.3", "beautiful-mermaid@^1"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not pin one exact version", result.stderr)
+        self.assertIn("beautiful-mermaid@^1", result.stderr)
 
 
 class CheckPinsAptHttpsTest(unittest.TestCase):
