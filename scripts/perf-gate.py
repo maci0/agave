@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +55,11 @@ DETERMINISM_SEED = 42
 # between the two runs is the model and not the scheduler.
 DETERMINISM_CLOCK_MS = 0
 RUN_TIMEOUT_S = 900
+# Key fields recorded beside every entry when baselines are written, so a
+# result can be told apart from one taken on another device or driver.
+# `clock_level` stays "unpinned" until a run holds clocks fixed; nothing
+# here pins them. Older entries without these fields still load and gate.
+KEY_FIELDS = ("device_name", "driver_version", "clock_level")
 
 
 def find_root() -> Path:
@@ -138,7 +144,7 @@ def run_greedy(binary: Path, entry: dict[str, Any], root: Path) -> str:
     return proc.stdout
 
 
-def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> float:
+def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[float, dict[str, float]]:
     """Fastest decode throughput over `BENCHMARK_REPEATS` runs.
 
     `--benchmark` times one real generation, so each sample carries whatever
@@ -149,6 +155,7 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> float:
     median, and 161.5-161.9 on a minimum.
     """
     best = 0.0
+    last_measured: dict[str, float] = {}
     for _ in range(BENCHMARK_REPEATS):
         measured = run_benchmark(binary, entry, root)
         tokens = measured.get("decode_tokens")
@@ -160,26 +167,56 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> float:
         tps_raw = measured.get("decode_tps")
         if tps_raw is None:
             raise GateError(f"{entry['name']}: benchmark output has no decode_tps; refusing to measure it as 0.0")
-        best = max(best, float(tps_raw))
+        try:
+            tps = float(tps_raw)
+        except (TypeError, ValueError) as err:
+            raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not a number; refusing it") from err
+        if not math.isfinite(tps):
+            raise GateError(f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not finite; refusing it")
+        best = max(best, tps)
+        last_measured = measured
     if best <= 0.0:
         raise GateError(f"{entry['name']}: benchmark reported decode_tps {best}; refusing to measure an empty run")
-    return best
+    return best, last_measured
+
+
+def record_key_fields(entry: dict[str, Any], measured_json: dict[str, float]) -> None:
+    """Copy the device key fields a benchmark run reported into its entry.
+
+    Only fields the run actually reported are stored, plus `clock_level`,
+    which no run here pins (see `KEY_FIELDS`). A field the binary did not
+    report stays absent rather than being invented.
+    """
+    for field in ("device_name", "driver_version"):
+        value = measured_json.get(field)
+        if isinstance(value, str) and value:
+            entry[field] = value
+    entry.setdefault("clock_level", "unpinned")
 
 
 def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: float) -> tuple[str, float, list[str]]:
     """Measure one entry. Returns its name, decode tok/s and any failures."""
     failures: list[str] = []
-    decode_tps = best_decode_tps(binary, entry, root)
+    decode_tps, measured_json = best_decode_tps(binary, entry, root)
+    record_key_fields(entry, measured_json)
 
     baseline = entry.get("decode_tps")
     if baseline is not None:
-        floor = float(baseline) * (1.0 - tolerance / 100.0)
-        if decode_tps < floor:
-            drop = (1.0 - decode_tps / float(baseline)) * 100.0
-            failures.append(
-                f"{entry['name']}: decode {decode_tps:.1f} tok/s is {drop:.1f}% under "
-                f"the {float(baseline):.1f} tok/s baseline (tolerance {tolerance:.0f}%)"
-            )
+        try:
+            baseline_tps = float(baseline)
+        except (TypeError, ValueError):
+            baseline_tps = math.nan
+        if not math.isfinite(baseline_tps) or baseline_tps <= 0.0:
+            failures.append(f"{entry['name']}: stored baseline decode_tps {baseline!r} is not a positive finite number; refusing to gate against it")
+            baseline = None
+        else:
+            floor = baseline_tps * (1.0 - tolerance / 100.0)
+            if decode_tps < floor:
+                drop = (1.0 - decode_tps / baseline_tps) * 100.0
+                failures.append(
+                    f"{entry['name']}: decode {decode_tps:.1f} tok/s is {drop:.1f}% under "
+                    f"the {baseline_tps:.1f} tok/s baseline (tolerance {tolerance:.0f}%)"
+                )
 
     if entry.get("determinism", True):
         first = run_greedy(binary, entry, root)
@@ -241,6 +278,8 @@ def main() -> int:
         failures += entry_failures
         baseline = entry.get("decode_tps")
         shown = f" (baseline {float(baseline):.1f})" if baseline is not None else " (no baseline)"
+        device = entry.get("device_name")
+        shown += f" [{device}]" if device else ""
         print(f"perf-gate: {name}: {decode_tps:.1f} tok/s{shown}")
 
     if args.update_baselines:

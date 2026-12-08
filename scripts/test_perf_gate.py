@@ -121,6 +121,31 @@ class CheckEntry(unittest.TestCase):
             perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
         self.assertIn("no decode_tps", str(caught.exception))
 
+    def test_non_finite_decode_tps_is_refused(self) -> None:
+        for bad in (float("inf"), float("nan")):
+            with (
+                patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": bad, "decode_tokens": 512}),
+                self.assertRaises(perf_gate.GateError) as caught,
+            ):
+                perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
+            self.assertIn("not finite", str(caught.exception))
+
+    def test_non_finite_stored_baseline_fails(self) -> None:
+        entry = dict(self.ENTRY, decode_tps=float("inf"))
+        with patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)):
+            _, _, failures = perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not a positive finite number", failures[0])
+
+    def test_key_fields_recorded_from_run(self) -> None:
+        entry = dict(self.ENTRY)
+        run = dict(self.helper(100.0), device_name="GPU X", driver_version="1.2")
+        with patch.object(perf_gate, "run_benchmark", return_value=run):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertEqual(entry["device_name"], "GPU X")
+        self.assertEqual(entry["driver_version"], "1.2")
+        self.assertEqual(entry["clock_level"], "unpinned")
+
     def test_identical_generation_passes(self) -> None:
         entry = dict(self.ENTRY, determinism=True)
         with (

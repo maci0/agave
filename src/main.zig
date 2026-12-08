@@ -2098,6 +2098,35 @@ fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
     file.close(g_io);
 }
 
+/// Device/driver the benchmark ran on, for `--benchmark --json` key fields.
+/// Set from `Backend.backendInfo()` at the call site; empty when unknown.
+var bench_device_name: []const u8 = "";
+var bench_driver_version: []const u8 = "";
+
+/// Escapes `"` and `\\` in `src` for embedding in a JSON string, writing
+/// into `buf` (truncating at a whole escape); returns the filled slice.
+fn jsonEscaped(src: []const u8) []const u8 {
+    // Device names are short; a fixed buffer avoids an allocation here.
+    const S = struct {
+        var buf: [512]u8 = undefined;
+    };
+    var n: usize = 0;
+    for (src) |c| {
+        if (c == '"' or c == '\\') {
+            if (n + 2 > S.buf.len) break;
+            S.buf[n] = '\\';
+            n += 1;
+            S.buf[n] = c;
+            n += 1;
+        } else {
+            if (n + 1 > S.buf.len) break;
+            S.buf[n] = c;
+            n += 1;
+        }
+    }
+    return S.buf[0..n];
+}
+
 /// Built-in benchmark: prefill a short prompt, decode N tokens, report stats.
 fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator, cli: anytype, eog: anytype) void {
     const bench_prompt = "The quick brown fox jumps over the lazy dog. Once upon a time";
@@ -2142,9 +2171,9 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     var buf: [1024]u8 = undefined;
     const msg = if (cli.json)
         std.mem.print(&buf,
-            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1}}}
+            \\{{"prefill_tokens":{d},"prefill_ms":{d:.1},"prefill_tps":{d:.1},"decode_tokens":{d},"decode_ms":{d:.1},"decode_tps":{d:.1},"ttft_ms":{d:.1},"device_name":"{s}","driver_version":"{s}","clock_level":"unpinned"}}
             \\
-        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms })
+        , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms, jsonEscaped(bench_device_name), jsonEscaped(bench_driver_version) })
     else
         std.mem.print(&buf,
             \\
@@ -4079,6 +4108,9 @@ fn initAndRun(
     }
 
     if (cli.benchmark) {
+        const bench_info = be.backendInfo();
+        bench_device_name = bench_info.device_name;
+        bench_driver_version = bench_info.driver_version;
         runBenchmark(&model_if, &tok, allocator, cli, eog);
         return true;
     }

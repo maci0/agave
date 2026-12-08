@@ -48,6 +48,11 @@ const default_warmup_ms: u64 = 200;
 /// Sustained warmup before sampling, set once from `--warmup-ms` at startup
 /// and read only by `collectTiming`.
 var warmup_ns: u64 = default_warmup_ms * std.time.ns_per_ms;
+/// Device and driver the timed backend actually answered on, copied from
+/// `Backend.backendInfo()` at startup so every result line records which
+/// device its number came from. Empty when the backend reports neither.
+var bench_device_name: []const u8 = "";
+var bench_driver_version: []const u8 = "";
 const default_iters: usize = 100;
 const max_samples: usize = 1000;
 const default_dim: usize = 4096;
@@ -1152,10 +1157,38 @@ fn computeGflops(total_flops: usize, ns: u64) f64 {
 /// independent sample; `ns_median` and `spread_pct` travel with them so a
 /// reader can see whether the machine was busy enough to distrust the run.
 fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: f64, gflop_s: f64, iters: usize) void {
+    // Device/driver are recorded, not used to compare: a reader keys a
+    // result by them so numbers from one GPU are never read against
+    // another's. Escaped so a model name with a quote cannot break the line.
+    var dev_buf: [512]u8 = undefined;
+    var drv_buf: [256]u8 = undefined;
+    const dev = escapeJsonString(bench_device_name, &dev_buf);
+    const drv = escapeJsonString(bench_driver_version, &drv_buf);
     print(
-        "{{\"mode\":\"kernel\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
-        .{ kernel_name, be_name, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },
+        "{{\"mode\":\"kernel\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
+        .{ kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },
     );
+}
+
+/// Copies `src` into `buf` escaping `"` and `\` for a JSON string (no
+/// surrounding quotes added); input longer than the buffer is truncated
+/// at a whole escape.
+fn escapeJsonString(src: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (src) |c| {
+        if (c == '"' or c == '\\') {
+            if (n + 2 > buf.len) break;
+            buf[n] = '\\';
+            n += 1;
+            buf[n] = c;
+            n += 1;
+        } else {
+            if (n + 1 > buf.len) break;
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    return buf[0..n];
 }
 
 // ── Kernel dispatch ──────────────────────────────────────────────
@@ -2249,6 +2282,9 @@ fn runE2e(allocator: std.mem.Allocator, io: std.Io, cli: CliArgs) u8 {
     defer if (bs.pool) |*p| p.deinit();
     const be = bs.be;
     const be_name = bs.name;
+    const dev_info = be.backendInfo();
+    bench_device_name = dev_info.device_name;
+    bench_driver_version = dev_info.driver_version;
 
     // ── Load tokenizer ───────────────────────────────────────────
     var tok = BpeTokenizer.init(allocator);
@@ -2454,6 +2490,14 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 // ── Tests ──────────────────────────────────────────────────────────
+
+test "escapeJsonString escapes quotes and backslashes" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\\\"b\\\\c", escapeJsonString("a\"b\\c", &buf));
+    try std.testing.expectEqualStrings("", escapeJsonString("", &buf));
+    var tiny: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("abc", escapeJsonString("abcd", &tiny));
+}
 
 test "parseKeyValue exact match" {
     try std.testing.expectEqualStrings("4096", parseKeyValue("--n=4096", "--n").?);
