@@ -1408,7 +1408,14 @@ pub const BackendState = struct {
     /// broken rather than the device being absent. Takes `anyerror` so one
     /// check covers backends with unrelated error sets.
     fn isKernelDefect(err: anyerror) bool {
-        return err == error.ShaderCompileFailed;
+        return err == error.ShaderCompileFailed or
+            err == error.PipelineFailed or
+            err == error.PipelineCreationFailed or
+            err == error.WebGpuShaderCompilationFailed or
+            err == error.WebGpuPipelineCreationFailed or
+            err == error.PtxLoadFailed or
+            err == error.HsacoLoadFailed or
+            err == error.KernelNotFound;
     }
 
     /// Initialize the requested compute backend, with automatic fallback.
@@ -3215,6 +3222,19 @@ test "a shader compile failure is fatal, a missing device is not" {
     // does not compile means agave's own kernels are broken with the device
     // right there, and continuing on CPU relabels CPU output as the GPU's.
     try std.testing.expect(BackendState.isKernelDefect(error.ShaderCompileFailed));
+    // Every backend names its own compile/load failure differently; all of
+    // them mean the device is there and our kernels are broken.
+    for ([_]anyerror{
+        error.PipelineFailed,
+        error.PipelineCreationFailed,
+        error.WebGpuShaderCompilationFailed,
+        error.WebGpuPipelineCreationFailed,
+        error.PtxLoadFailed,
+        error.HsacoLoadFailed,
+        error.KernelNotFound,
+    }) |err| {
+        try std.testing.expect(BackendState.isKernelDefect(err));
+    }
     // Everything an absent device reports must stay fallback-eligible.
     for ([_]anyerror{
         error.NoDevice,

@@ -555,6 +555,15 @@ pub const WebGpuBackend = struct {
 
         errdefer self.releasePipelines();
         try self.createPipelines();
+        // wgpu reports a bad WGSL source asynchronously: the shader module
+        // and pipeline handles are non-null even when compilation failed,
+        // and the error reaches the uncaptured-error callback in a later
+        // poll (sync() panics there, long after init fell back to CPU).
+        // Poll once here so a broken shader fails init instead.
+        _ = self.fn_device_poll(self.device, 1, null);
+        self.fn_instance_process_events(self.instance);
+        if (self.uncaptured_error) return error.WebGpuShaderCompilationFailed;
+        if (self.device_lost) return error.WebGpuNotAvailable;
 
         return self;
     }

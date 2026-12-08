@@ -1270,6 +1270,7 @@ pub const CudaBackend = struct {
     }
 
     fn launch(self: *CudaBackend, func: CUfunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
+        if (func == null) @panic("CUDA: kernel missing from the embedded PTX, rebuild with `zig build ptx -Dcuda-sm=sm_120`");
         cuCheckOrPanic(self.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, self.stream, params, null), "cuLaunchKernel");
     }
 
