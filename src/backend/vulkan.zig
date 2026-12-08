@@ -1156,10 +1156,9 @@ pub const VulkanBackend = struct {
 
         self.vkGetDeviceQueue(self.device, self.queue_family, 0, &self.queue);
 
-        // Push descriptor: disabled, RADV crashes during command buffer execution.
+        // Push descriptor stays disabled: RADV crashes during command buffer execution.
         // Descriptor set layout flag and function are correct but GPU segfaults.
         // Needs RenderDoc / RADV debug build for further investigation.
-        // self.vkCmdPushDescriptorSet = self.lookup(FnCmdPushDescriptorSet, "vkCmdPushDescriptorSetKHR");
 
         // Command pool + buffer
         const pool_ci = VkCommandPoolCreateInfo{
