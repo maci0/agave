@@ -1521,6 +1521,14 @@ const html_page = @embedFile("../web/head.html") ++
 /// or to a crawler-generated grab.
 const social_card_png = @embedFile("../web/social-card.png");
 
+/// ETag for the social card. The bytes are a committed `@embedFile`, so they
+/// cannot change under a running server; naming them lets a repeat fetch
+/// answer 304 instead of re-sending the 43,737-byte image.
+const social_card_etag = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk std.fmt.comptimePrint("\"{x}-png\"", .{std.hash.Wyhash.hash(0, social_card_png)});
+};
+
 /// Wyhash walks the embedded page in 48-byte rounds; the default comptime
 /// branch quota (1000) is far below the ~400 KiB of head+css+body+app.js that
 /// the Preact bundle and the compiled Tailwind stylesheet add up to.
@@ -1805,6 +1813,19 @@ fn sendIdempotentReplay(stream: http.TcpStream, replay: Idempotency.Replay) void
     };
     stream.writeAll(replay.body) catch |err| {
         std.log.warn("req={d} replay write failed (body, {d} bytes): {}", .{ log_request_id, replay.body.len, err });
+    };
+}
+
+/// 304 without `Vary: Accept-Encoding`, for the single-encoding social card:
+/// its cache key does not vary, so the document variant would overstate it.
+fn sendDocumentNotModifiedNoVary(stream: http.TcpStream, etag: []const u8) void {
+    var hdr_buf: [hdr_buf_size]u8 = undefined;
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers_base ++ "Cache-Control: private, no-cache\r\n" ++ "Connection: close\r\n\r\n", .{ etag, log_request_id, http.corsHeaders() }) catch {
+        std.log.warn("req={d} 304 header overflow", .{log_request_id});
+        return;
+    };
+    stream.writeAll(hdr) catch |err| {
+        std.log.warn("req={d} 304 write failed: {}", .{ log_request_id, err });
     };
 }
 
@@ -2814,7 +2835,21 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     }
 
     if (is_get and std.mem.eql(u8, path, "/social-card.png")) {
-        sendResponse(stream, "200 OK", "image/png", social_card_png);
+        // Immutable committed bytes: ETag revalidation (304) instead of the
+        // no-store full re-send sendResponse would give every fetch.
+        // private, no-cache still revalidates, so a redeployed binary
+        // with a new card is picked up on the next request.
+        if (http.ifNoneMatch(req.headers, social_card_etag)) {
+            sendDocumentNotModifiedNoVary(stream, social_card_etag);
+            return;
+        }
+        var sc_buf: [hdr_buf_size]u8 = undefined;
+        const sc_hdr = std.mem.print(&sc_buf, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {d}\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers_base ++ "Cache-Control: private, no-cache\r\n" ++ "Connection: close\r\n\r\n", .{ social_card_png.len, social_card_etag, log_request_id, http.corsHeaders() }) catch {
+            sendResponse(stream, "200 OK", "image/png", social_card_png);
+            return;
+        };
+        stream.writeAll(sc_hdr) catch return;
+        stream.writeAll(social_card_png) catch return;
         return;
     }
 
@@ -8504,6 +8539,18 @@ test "304 revalidates under the same cache key and claims no body" {
     // The same ETag names both the 200 and its 304, so a cache that stored
     // either one revalidates against the other.
     try std.testing.expect(std.mem.find(u8, not_modified_headers, "ETag") == null);
+}
+
+test "social card ETag is quoted and revalidates" {
+    // The card route answers a matching If-None-Match with 304; an unquoted
+    // or empty tag would never match and every fetch would re-send 43,737 B.
+    try std.testing.expect(social_card_etag.len > 2);
+    try std.testing.expect(social_card_etag[0] == '"');
+    try std.testing.expect(social_card_etag[social_card_etag.len - 1] == '"');
+    var hdr_buf: [128]u8 = undefined;
+    const hdr = std.mem.print(&hdr_buf, "If-None-Match: {s}\r\n", .{social_card_etag}) catch unreachable;
+    try std.testing.expect(http.ifNoneMatch(hdr, social_card_etag));
+    try std.testing.expect(!http.ifNoneMatch("If-None-Match: \"stale\"\r\n", social_card_etag));
 }
 
 test "gzipAlloc shrinks the chat UI and round-trips" {

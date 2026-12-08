@@ -290,6 +290,14 @@
     margin: 4px 0;
   }
 
+  /* Response images keep their aspect ratio and never exceed the measure:
+     without this a full-size image forces horizontal overflow in the
+     transcript column and its late decode shifts every turn below it. */
+  .agave-prose img {
+    max-width: 100%;
+    height: auto;
+  }
+
   .agave-prose blockquote {
     border-inline-start: 3px solid var(--color-primary);
     padding-inline-start: 16px;

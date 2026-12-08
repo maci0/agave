@@ -8,6 +8,19 @@
     <!-- Tokens and components are shared with the serve UI (src/web/ui/theme.css),
          so both chat surfaces read as one product. style.css is a committed build
          output: regenerate it with scripts/build-web.sh. -->
+    <!-- Critical CSS for the loading shell in <body> below, inlined so the
+         first frame paints on the HTML alone. style.css (29 KB) is still
+         render-blocking for the real UI; without this block a slow or
+         uncompressed style.css fetch leaves a blank viewport until it lands.
+         Keep in step with the shell markup classes there and the tokens in
+         src/web/ui/theme.css (dark default, light under the media query). -->
+    <style>
+:root{--font-mono:ui-monospace,"Cascadia Code",Menlo,Consolas,"Noto Sans Mono",monospace;--text-xs:12px;--text-xs--line-height:calc(1/.75);--color-background:#1a1714;--color-foreground:#ebe3db;--color-faint:#9a928b}
+@media (prefers-color-scheme:light){:root{--color-background:#faf8f5;--color-foreground:#2a2522;--color-faint:#6b625b}}
+html{color-scheme:light dark}
+body{background:var(--color-background);color:var(--color-foreground);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-size:15px;height:100dvh;margin:0;line-height:1.6;overflow:hidden}
+.flex{display:flex}.h-dvh{height:100dvh}.min-w-0{min-width:0}.flex-1{flex:1}.flex-col{flex-direction:column}.overflow-hidden{overflow:hidden}.bg-background{background-color:var(--color-background)}.text-foreground{color:var(--color-foreground)}.m-auto{margin:auto}.font-mono{font-family:var(--font-mono)}.text-xs{font-size:var(--text-xs);line-height:var(--text-xs--line-height)}.text-faint{color:var(--color-faint)}
+    </style>
     <link rel="stylesheet" href="style.css">
     <!-- agave.wasm is fetched by AgaveEngine.init() the moment the shell
          mounts, well before the user supplies a model. Preloading it starts
