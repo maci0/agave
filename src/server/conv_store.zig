@@ -684,7 +684,7 @@ fn purgeExpiredDeletedSnapshots(path: []const u8) void {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = deletedSidecarName(&name_buf, path, n) orelse continue;
         const mtime = sidecarMtimeSec(name) orelse continue;
-        if (now - mtime < deleted_snapshot_retention_sec) continue;
+        if (!retentionExpired(now, mtime, deleted_snapshot_retention_sec)) continue;
         deleteSidecarFile(name);
         std.log.warn("conversation store: removed expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ name, deleted_snapshot_retention_sec });
     }
@@ -746,6 +746,17 @@ fn deleteSidecarFile(path: []const u8) void {
     _ = std.c.unlink(@ptrCast(buf[0..path.len :0]));
 }
 
+/// True when `now - mtime` has reached `retention_sec`, computed in i128.
+/// Both stamps are whole epoch seconds, so a backward NTP step between the
+/// file write and this read makes the gap negative (not expired: kept), and
+/// an extreme stamp pair (a forged far-future mtime against a pre-epoch
+/// override) must not wrap i64 into a false expiry that deletes the only
+/// pre-deletion copy early.
+fn retentionExpired(now: i64, mtime: i64, retention_sec: i64) bool {
+    const gap: i128 = @as(i128, now) - @as(i128, mtime);
+    return gap >= @as(i128, retention_sec);
+}
+
 /// Oldest pre-deletion copy past `deleted_snapshot_retention_sec`, named in
 /// `buf`. Null when every kept copy is still inside the window. A copy whose
 /// mtime cannot be read is treated as retained: overwriting data whose age is
@@ -759,7 +770,7 @@ fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = deletedSidecarName(&name_buf, path, n) orelse continue;
         const mtime = sidecarMtimeSec(name) orelse continue;
-        if (now - mtime < deleted_snapshot_retention_sec) continue;
+        if (!retentionExpired(now, mtime, deleted_snapshot_retention_sec)) continue;
         if (found and mtime >= best_mtime) continue;
         if (name.len > buf.len) continue;
         @memcpy(buf[0..name.len], name);
@@ -1426,6 +1437,17 @@ test "load purges expired pre-deletion copies and keeps fresh ones" {
     defer snap.deinit();
     try std.testing.expectEqual(@as(?u32, null), testPathMode(old_copy));
     try std.testing.expect(testPathMode(fresh_copy) != null);
+}
+
+test "retentionExpired handles backward steps and extreme stamps" {
+    // Exactly at the window: expired. One second inside: kept.
+    try std.testing.expect(retentionExpired(1_700_000_000 + deleted_snapshot_retention_sec, 1_700_000_000, deleted_snapshot_retention_sec));
+    try std.testing.expect(!retentionExpired(1_700_000_000 + deleted_snapshot_retention_sec - 1, 1_700_000_000, deleted_snapshot_retention_sec));
+    // Future mtime (clock stepped backward after the write): negative gap,
+    // kept, and the i64 subtraction must not wrap into a false expiry.
+    try std.testing.expect(!retentionExpired(1_700_000_000, 1_700_000_000 + 3600, deleted_snapshot_retention_sec));
+    try std.testing.expect(!retentionExpired(std.math.minInt(i64), std.math.maxInt(i64), deleted_snapshot_retention_sec));
+    try std.testing.expect(retentionExpired(std.math.maxInt(i64), std.math.minInt(i64), deleted_snapshot_retention_sec));
 }
 
 test "snapshotBeforeDelete on a missing store writes nothing and does not fail" {

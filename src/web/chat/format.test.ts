@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { fmtBytes, fmtTokensPerSecond, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
+import { fmtBytes, fmtTokensPerSecond, localDateYmd, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
 
 /** One user-perceived character spread over several code points. Truncating
  *  mid-cluster announces a lone ZWJ or half a flag, so each of these must come
@@ -190,4 +190,13 @@ test('a script subtag decides over the language prefix', () => {
   expect(writingDirection('ff-Latn')).toBe('ltr');
   /* A script the list does not name is LTR, not a guess at RTL. */
   expect(writingDirection('en-Latn')).toBe('ltr');
+});
+
+test('localDateYmd is the local calendar date, zero-padded', () => {
+  // Constructed from local components, so the expectation holds in any host
+  // zone: a UTC slice would shift the day for evening hours west of UTC.
+  expect(localDateYmd(new Date(2026, 0, 5, 23, 30))).toBe('2026-01-05');
+  expect(localDateYmd(new Date(2026, 11, 31, 0, 30))).toBe('2026-12-31');
+  // A pre-1000 year keeps four digits, so the stamp still parses as YYYY-MM-DD.
+  expect(localDateYmd(new Date(999, 5, 15, 12, 0))).toBe('0999-06-15');
 });

@@ -77,6 +77,13 @@ HOUR_SECONDS=3600
 # acked. The server's own load purge has no such guard because it runs
 # before its writers start; this hourly job runs alongside them.
 ORPHAN_TMP_MIN_AGE_SEC=3600
+# How far a backup's mtime may sit in the future before `check` calls the
+# host clock wrong. A tier copied from a host whose clock ran ahead (or a
+# file touched by a restored image) has future mtimes by minutes; refusing
+# it outright would fail the freshness alert on a tier that is in fact
+# being written hourly, while a far-future stamp still fails. One hour
+# covers ordinary NTP slew without masking a mis-set clock.
+FUTURE_MTIME_GRACE_SEC=3600
 
 # Set by --store PATH. Empty means "resolve from the environment", which is
 # what conv_store.defaultPath does. A server run with `--conv-store PATH` puts
@@ -573,6 +580,9 @@ do_backup() (
         [[ -f "$live_tmp" && ! -L "$live_tmp" ]] || continue
         live_tmp_mtime="$(mtime_of "$live_tmp")" || continue
         live_tmp_age_sec=$(( $(date -u +%s) - ${live_tmp_mtime%%.*} ))
+        # A future mtime (clock stepped backward after the write) reads as a
+        # negative age: younger than the guard, so kept. Never unlink a tmp
+        # whose age is unknown against a stepped clock.
         if (( live_tmp_age_sec < ORPHAN_TMP_MIN_AGE_SEC )); then
             note "kept recent tmp $live_tmp (${live_tmp_age_sec}s old); it may be an in-flight server write, not an orphan"
             continue
@@ -820,7 +830,13 @@ do_check() {
     mtime="$(mtime_of "$newest")"
     local age_seconds max_age_seconds
     age_seconds=$(( $(date -u +%s) - ${mtime%%.*} ))
-    (( age_seconds >= 0 )) || die "newest backup $newest has a timestamp in the future; the host clock is wrong"
+    # A small future mtime is clock slew or a tier copied from a host ahead
+    # of this one, not a stopped job: clamp to fresh and verify below. Past
+    # the grace the stamp cannot be trusted, so the alert still fires.
+    (( age_seconds >= -FUTURE_MTIME_GRACE_SEC )) ||
+        die "newest backup $newest has a timestamp more than $(( FUTURE_MTIME_GRACE_SEC / HOUR_SECONDS ))h in the future; the host clock is wrong"
+    (( age_seconds >= 0 )) || note "newest backup $newest has a future timestamp ($(( -age_seconds ))s ahead, within grace); host clock slew or a tier copied from a host ahead of this one"
+    (( age_seconds >= 0 )) || age_seconds=0
     max_age_seconds=$(( MAX_AGE_HOURS * HOUR_SECONDS ))
     if (( age_seconds > max_age_seconds )); then
         die "newest backup $newest is $(( age_seconds / HOUR_SECONDS ))h old, over AGAVE_MAX_AGE_HOURS=$MAX_AGE_HOURS; the backup job is not running or cannot write $dir"

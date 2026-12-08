@@ -205,9 +205,11 @@ export const parseLocaleNumber = (raw: string): number => {
 };
 
 /** Local calendar date as YYYY-MM-DD. `toISOString().slice(0, 10)` is UTC, so a
- *  US-evening export would be stamped with tomorrow's date. */
+ *  US-evening export would be stamped with tomorrow's date. The year is
+ *  zero-padded to four digits so a pre-1000 year still sorts and parses as
+ *  the documented format. */
 export const localDateYmd = (now: Date = new Date()): string => {
-  const year = now.getFullYear();
+  const year = String(now.getFullYear()).padStart(4, '0');
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;

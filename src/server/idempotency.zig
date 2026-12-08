@@ -115,9 +115,16 @@ const Slot = struct {
     }
 
     fn live(self: *const Slot, now_ms: i64) bool {
+        // Exclusive window from `deadline_ms`, overflow-safe like the
+        // scheduler's `requestTimedOut`: a plain `now - deadline < ttl`
+        // wraps negative when monotonic ms sit near i64::MIN/MAX or the
+        // injected clock steps backward, and a negative gap reads as
+        // "inside the window", so an expired claim would never free.
+        const elapsed_ms = now_ms -% self.deadline_ms;
+        if (elapsed_ms < 0) return false;
         return switch (self.state) {
-            .in_flight => now_ms - self.deadline_ms < in_flight_ttl_ms,
-            .done => now_ms - self.deadline_ms < retention_ms,
+            .in_flight => elapsed_ms < in_flight_ttl_ms,
+            .done => elapsed_ms < retention_ms,
             .free => false,
         };
     }
@@ -362,6 +369,23 @@ test "completed key expires past the retention window" {
     try testing.expect(l.claim("a", test_route, test_owner, retention_ms) == .fresh);
 }
 
+test "a backwards clock step expires a claim instead of keeping it live" {
+    var l = Ledger.init(testing.allocator);
+    defer l.deinit();
+
+    // Claim at a large monotonic stamp, then read at a smaller one (an
+    // injected clock stepping backward, or a wrapped subtraction): the
+    // negative gap must not read as "fresh" forever.
+    _ = try claimKey(&l, "a", 1_000_000);
+    try testing.expectEqual(Claim{ .duplicate = {} }, l.claim("a", test_route, test_owner, 1_000_001));
+    try testing.expect(l.claim("a", test_route, test_owner, 999_999) == .fresh);
+
+    // Same for a completed key: past-window by wrap, not live.
+    const t = try claimKey(&l, "b", 1_000_000);
+    l.complete("b", test_route, test_owner, t, 1_000_000, "200 OK", "text/html", "hello");
+    try testing.expect(l.claim("b", test_route, test_owner, 0) == .fresh);
+}
+
 test "release frees a claim without a result" {
     var l = Ledger.init(testing.allocator);
     defer l.deinit();
@@ -459,26 +483,30 @@ test "ring eviction keeps a bounded replay set" {
     var l = Ledger.init(testing.allocator);
     defer l.deinit();
 
+    // Stamps increase monotonically (claim, then complete, then replay):
+    // a backwards stamp is an expired slot, not a live one to evict.
     for (0..capacity * 2) |i| {
         var buf: [16]u8 = undefined;
         const k = try std.mem.print(&buf, "k{d}", .{i});
-        const t = try claimKey(&l, k, 0);
-        l.complete(k, test_route, test_owner, t, 1, "200 OK", "text/html", "body");
+        const now: i64 = @intCast(i * 2);
+        const t = try claimKey(&l, k, now);
+        l.complete(k, test_route, test_owner, t, now + 1, "200 OK", "text/html", "body");
     }
     // The first `capacity` keys are gone; the newest `capacity` replay.
     // Claiming a live key leaves the ring untouched, so the replays are
     // asserted first: the fresh claims below evict live slots.
+    const replay_now: i64 = @intCast(capacity * 4);
     for (capacity..capacity * 2) |i| {
         var buf: [16]u8 = undefined;
         const k = try std.mem.print(&buf, "k{d}", .{i});
-        const c = l.claim(k, test_route, test_owner, 2);
+        const c = l.claim(k, test_route, test_owner, replay_now);
         try testing.expect(c == .replay);
         c.replay.deinit(testing.allocator);
     }
     for (0..capacity) |i| {
         var buf: [16]u8 = undefined;
         const k = try std.mem.print(&buf, "k{d}", .{i});
-        try testing.expect(l.claim(k, test_route, test_owner, 2) == .fresh);
+        try testing.expect(l.claim(k, test_route, test_owner, replay_now) == .fresh);
     }
 }
 
