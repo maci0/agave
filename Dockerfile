@@ -45,8 +45,8 @@ RUN set -eux; \
     # deb.debian.org. apt reads it alongside /etc/apt/sources.list, so leaving it in
     # place would keep floating live-repo versions in the build despite the pin.
     rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
-    printf 'deb http://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list; \
-    printf 'deb http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
+    printf 'deb https://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list; \
+    printf 'deb https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl xz-utils ca-certificates; \
@@ -195,8 +195,8 @@ RUN set -eux; \
     # Drop the base image's deb822 debian.sources (live deb.debian.org) so the
     # snapshot pin below is the only configured source.
     rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; \
-    printf 'deb http://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list; \
-    printf 'deb http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
+    printf 'deb https://snapshot.debian.org/archive/debian/%s bookworm main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list; \
+    printf 'deb https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl; \

@@ -384,6 +384,70 @@ class CheckPinsActionPinTest(unittest.TestCase):
         self.assertIn("golden_tests.yml setup-uv version", result.stderr)
 
 
+class CheckPinsAptHttpsTest(unittest.TestCase):
+    """Apt snapshot sources are HTTPS in both Dockerfile stages."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_https_sources_pass(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Apt HTTPS OK", result.stdout)
+
+    def test_plaintext_snapshot_source_fails(self) -> None:
+        """An http:// snapshot source has no TLS: the pinned day attests
+        nothing when a network attacker can serve different bytes at the
+        same pinned path."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        http_text = text.replace("deb https://snapshot.debian.org", "deb http://snapshot.debian.org", 1)
+        dockerfile.write_text(http_text, encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("apt sources must use https://", result.stderr)
+
+
+class CheckPinsWorkflowTokenScopeTest(unittest.TestCase):
+    """Every workflow is contents: read; every checkout drops its token."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_token_scope_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Workflow token scope OK", result.stdout)
+
+    def test_missing_top_level_permissions_fails(self) -> None:
+        """Without the top-level block the workflow inherits the repository
+        default token scope, which may be writable."""
+        docs = self.root / ".github/workflows/docs-check.yml"
+        text = docs.read_text(encoding="utf-8")
+        docs.write_text(text.replace("permissions:\n  contents: read\n", ""), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no top-level permissions:", result.stderr)
+
+    def test_checkout_without_persist_credentials_false_fails(self) -> None:
+        """A checkout that persists its token leaves it in git config for
+        every later step to reuse."""
+        ci = self.root / ".github/workflows/ci.yml"
+        text = ci.read_text(encoding="utf-8")
+        ci.write_text(text.replace("persist-credentials: false", "persist-credentials: true", 1), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("persist-credentials: false", result.stderr)
+
+
 class CheckPinsGlslangPinTest(unittest.TestCase):
     """The glslangValidator pin and docs/KERNELS.md restatement agree."""
 

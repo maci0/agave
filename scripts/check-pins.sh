@@ -122,6 +122,23 @@ if [[ "$epoch" != "$expected_epoch" ]]; then
 fi
 echo "Debian snapshot day OK: $from_day (SOURCE_DATE_EPOCH=$epoch)"
 
+# Apt sources must be HTTPS in both stages. The snapshot day pins which
+# packages apt resolves, but an http:// source has no TLS: a network attacker
+# (or a hostile mirror redirect) between builder and snapshot.debian.org can
+# serve different .deb bytes at the same pinned path, and the day pin then
+# attests nothing. Fetching over https authenticates the archive origin;
+# the pinned snapshot still decides the versions.
+if grep -q 'deb http://' Dockerfile; then
+    echo "check-pins: Dockerfile apt sources must use https:// (found deb http://); a pinned snapshot over plaintext HTTP attests nothing" >&2
+    exit 1
+fi
+https_sources="$(grep -c 'deb https://snapshot\.debian\.org' Dockerfile || true)"
+if [[ "$https_sources" != "4" ]]; then
+    echo "check-pins: Dockerfile must configure https snapshot sources in both stages (found $https_sources of 4)" >&2
+    exit 1
+fi
+echo "Apt HTTPS OK: 4 snapshot sources in both stages use https://"
+
 # Both stages must drop the base image's deb822 debian.sources, or apt
 # keeps resolving against live deb.debian.org and the pin does nothing.
 dropped="$(grep -c 'rm -f /etc/apt/sources.list.d/\*\.list /etc/apt/sources.list.d/\*\.sources' Dockerfile || true)"
@@ -684,6 +701,46 @@ if ((action_pin_fail)); then
     exit 1
 fi
 echo "Action pins OK: every external action in .github/workflows and .github/actions is pinned to a full commit SHA"
+
+# Token scope: every workflow must declare `permissions: contents: read` at
+# the top level, and every actions/checkout must set persist-credentials:
+# false. A missing top-level block inherits the repository default token
+# scope, which historically is permissive (write to contents, actions,
+# packages); a job that later needs one narrow grant (docker-build's
+# actions: write for the GHA build cache) spells it per-job while the
+# workflow default stays read-only. persist-credentials: false keeps the
+# checkout token out of the runner's git config, so a compromised build
+# step cannot reuse it after checkout. Both properties hold in every
+# workflow today only because every author remembered them; nothing
+# enforced them, so a new workflow copied from a tutorial would ship the
+# defaults silently. Scan every workflow file, same loop as the action
+# pins above, so a new file is covered without extending a list.
+gha_perm_fail=0
+for wf in .github/workflows/*.yml; do
+    [[ -e "$wf" ]] || continue
+    if ! grep -q '^permissions:' "$wf"; then
+        echo "check-pins: $wf has no top-level permissions: block; default token scope is repository-configured and may be writable" >&2
+        gha_perm_fail=1
+    elif ! grep -q '^permissions:$' "$wf"; then
+        echo "check-pins: $wf top-level permissions must be the block form with contents: read" >&2
+        gha_perm_fail=1
+    elif ! sed -n '/^permissions:/,/^[^[:space:]]/p' "$wf" | grep -q '^[[:space:]]*contents: read'; then
+        echo "check-pins: $wf top-level permissions must grant contents: read" >&2
+        gha_perm_fail=1
+    fi
+    while IFS= read -r checkout_line; do
+        [[ -n "$checkout_line" ]] || continue
+        checkout_lineno="$(printf '%s' "$checkout_line" | cut -d: -f1)"
+        if ! sed -n "${checkout_lineno},$((checkout_lineno + 3))p" "$wf" | grep -q 'persist-credentials: false'; then
+            echo "check-pins: $wf:$checkout_lineno actions/checkout must set persist-credentials: false" >&2
+            gha_perm_fail=1
+        fi
+    done <<<"$(grep -n 'uses: actions/checkout@' "$wf" || true)"
+done
+if ((gha_perm_fail)); then
+    exit 1
+fi
+echo "Workflow token scope OK: every workflow is contents: read and every checkout sets persist-credentials: false"
 
 # Every third-party requirement names one version. A range ("torch>=2.10",
 # "oxlint@^1.57.0", "~1.2") resolves to a different tree on every resolve, so
