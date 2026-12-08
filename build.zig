@@ -432,7 +432,9 @@ pub fn build(b: *std.Build) void {
     // was tested nowhere. This step is deliberately NOT part of `test` or
     // `check`: asserts that the ReleaseSafe suite relies on are no-ops
     // here by design, and folding it in would pay a second full compile
-    // on every gate. Run it before a release:
+    // on every local gate. CI's linux test job runs it (see ci.yml), so
+    // the shipped mode is covered on every push; locally run it before a
+    // release:
     //     zig build test-fast
     // -Dtest-filter applies here too, so one test can be re-run in the
     // shipped mode from the edit loop.

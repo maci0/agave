@@ -157,6 +157,7 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
     best = 0.0
     last_measured: dict[str, float] = {}
     run_keys: set[tuple[Any, Any, Any]] = set()
+    modes: set[Any] = set()
     for _ in range(BENCHMARK_REPEATS):
         measured = run_benchmark(binary, entry, root)
         run_keys.add(
@@ -166,6 +167,13 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
                 measured.get("clock_level") if isinstance(measured.get("clock_level"), str) else "unpinned",
             )
         )
+        modes.add(measured.get("build_mode"))
+        if measured.get("build_mode") != "ReleaseFast":
+            raise GateError(
+                f"{entry['name']}: benchmark answered build_mode {measured.get('build_mode')!r}, not 'ReleaseFast'; "
+                "refusing to gate or record a figure from a non-shipped build "
+                "(build with `zig build` and measure zig-out/bin/agave)"
+            )
         tokens = measured.get("decode_tokens")
         if tokens is None or float(tokens) <= 0:
             raise GateError(
@@ -189,6 +197,11 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         raise GateError(
             f"{entry['name']}: repeats answered on differing device/driver/clock keys {sorted(run_keys)!r}; "
             "refusing to take a best across keys"
+        )
+    if modes != {"ReleaseFast"}:
+        raise GateError(
+            f"{entry['name']}: repeats answered build_modes {sorted(repr(m) for m in modes)!r}; "
+            "refusing to take a best across build modes"
         )
     return best, last_measured
 
@@ -278,6 +291,13 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
         second = run_greedy(binary, entry, root)
         if first != second:
             failures.append(f"{entry['name']}: greedy generation differs between two runs at seed {DETERMINISM_SEED}")
+    # A stored baseline is a shipped-mode figure; refuse to gate it (or,
+    # with --update-baselines, overwrite it) against any other mode's run.
+    if entry.get("decode_tps") is not None and measured_json.get("build_mode") != "ReleaseFast":
+        raise GateError(
+            f"{entry['name']}: benchmark answered build_mode {measured_json.get('build_mode')!r}, not 'ReleaseFast'; "
+            "refusing to gate a stored baseline against a non-shipped build"
+        )
     return entry["name"], decode_tps, failures
 
 

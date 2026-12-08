@@ -4,7 +4,8 @@
 # Canonical for the CI golden-tests job (.github/workflows/golden_tests.yml).
 #
 # Each file is a `zig test` root that spawns the already-built zig-out/bin/agave
-# against a real model and diffs the output, so the whole loop (one process per
+# (ReleaseFast, the shipped binary) against a real model and diffs the output,
+# so the whole loop (one process per
 # file, group markers, a per-file PASS/FAIL line, one nonzero exit at the end)
 # lives here rather than in a `run:` block. Failures keep going so one broken
 # model does not hide the rest; the exit status is the verdict.
@@ -45,7 +46,11 @@ for test_file in "${test_files[@]}"; do
     # `out=$(...)` under `set -e` exits the script on a failing test, so the
     # status is captured via `||` (a list is exempt from `set -e`).
     test_rc=0
-    out="$(zig test "$test_file" --test-filter "$backend" 2>&1)" || test_rc=$?
+    # -OReleaseSafe matches test-file.sh: bare `zig test` defaults to Debug,
+    # which miscompiles the golden harness's child-spawn path on this pin.
+    # The binary under test stays ReleaseFast (zig build); only the harness
+    # that spawns it runs ReleaseSafe.
+    out="$(zig test -OReleaseSafe "$test_file" --test-filter "$backend" 2>&1)" || test_rc=$?
     echo "$out"
     if [[ $test_rc -ne 0 ]]; then
         rc=1

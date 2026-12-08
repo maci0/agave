@@ -117,6 +117,15 @@ jobs:
       - name: Run tests
         run: zig build test
 
+      # Shipped mode (ReleaseFast): `zig build test` never runs there, and
+      # ReleaseFast removes the safety checks it relies on, so a bug that
+      # only exists without them (release-only panic, miscompile, limit
+      # only the optimized build meets) was tested nowhere. This is the
+      # same main-suite compile as `zig build test` at .fast, so it shares
+      # the cache above and adds no second mode's link set.
+      - name: Run tests in shipped mode (ReleaseFast)
+        run: zig build test-fast
+
       # Backup and restore of the conversation store, the only state Agave
       # cannot regenerate. Kept in the Linux job because the script is the GNU
       # find/stat it is written against (docs/DURABILITY.md).

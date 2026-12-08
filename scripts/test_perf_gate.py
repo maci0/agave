@@ -68,7 +68,7 @@ class CheckEntry(unittest.TestCase):
 
     def helper(self, tps: float) -> dict[str, float]:
         # Shape of `agave --benchmark --json` (src/main.zig runBenchmark).
-        return {"decode_tps": tps, "decode_tokens": 512}
+        return {"decode_tps": tps, "decode_tokens": 512, "build_mode": "ReleaseFast"}
 
     def test_within_tolerance_passes(self) -> None:
         with patch.object(perf_gate, "run_benchmark", return_value=self.helper(96.0)):
@@ -106,8 +106,9 @@ class CheckEntry(unittest.TestCase):
         # floor every later run passes against.
         entry = dict(self.ENTRY)
         del entry["decode_tps"]
+        run = {"decode_tps": 0.0, "decode_tokens": 0, "build_mode": "ReleaseFast"}
         with (
-            patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": 0.0, "decode_tokens": 0}),
+            patch.object(perf_gate, "run_benchmark", return_value=run),
             self.assertRaises(perf_gate.GateError) as caught,
         ):
             perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
@@ -127,7 +128,7 @@ class CheckEntry(unittest.TestCase):
 
     def test_missing_decode_tps_is_refused(self) -> None:
         with (
-            patch.object(perf_gate, "run_benchmark", return_value={"decode_tokens": 512}),
+            patch.object(perf_gate, "run_benchmark", return_value={"decode_tokens": 512, "build_mode": "ReleaseFast"}),
             self.assertRaises(perf_gate.GateError) as caught,
         ):
             perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
@@ -135,8 +136,9 @@ class CheckEntry(unittest.TestCase):
 
     def test_non_finite_decode_tps_is_refused(self) -> None:
         for bad in (float("inf"), float("nan")):
+            run = {"decode_tps": bad, "decode_tokens": 512, "build_mode": "ReleaseFast"}
             with (
-                patch.object(perf_gate, "run_benchmark", return_value={"decode_tps": bad, "decode_tokens": 512}),
+                patch.object(perf_gate, "run_benchmark", return_value=run),
                 self.assertRaises(perf_gate.GateError) as caught,
             ):
                 perf_gate.check_entry(Path("agave"), self.ENTRY, Path("."), 5.0)
@@ -208,6 +210,31 @@ class CheckEntry(unittest.TestCase):
         ):
             perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
         self.assertIn("differing device/driver/clock keys", str(caught.exception))
+
+    def test_non_shipped_build_mode_is_refused(self) -> None:
+        # A figure from agave-debug (ReleaseSafe) beside a stored
+        # ReleaseFast baseline would gate shipped speed on an
+        # unoptimized build. The binary path alone cannot tell them
+        # apart, so the run's own build_mode must.
+        entry = dict(self.ENTRY)
+        run = {"decode_tps": 50.0, "decode_tokens": 512, "build_mode": "ReleaseSafe"}
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("ReleaseSafe", str(caught.exception))
+        self.assertIn("not 'ReleaseFast'", str(caught.exception))
+
+    def test_missing_build_mode_is_refused(self) -> None:
+        entry = dict(self.ENTRY)
+        run = {"decode_tps": 100.0, "decode_tokens": 512}
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=run),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("not 'ReleaseFast'", str(caught.exception))
 
     def test_identical_generation_passes(self) -> None:
         entry = dict(self.ENTRY, determinism=True)

@@ -14,7 +14,10 @@
 #   ./scripts/profile-server.sh agave [duration=30]
 #
 # Best for: capturing pure decode hotpath without model-load overhead.
-# Symbols: uses agave-debug or dsymutil'd agave for name resolution.
+# Symbols: dsymutil'd shipped (ReleaseFast) agave. Profiling agave-debug
+# (ReleaseSafe) here would measure a different program than the one that
+# ships, so this never swaps binaries; attach to the process the server
+# was actually started from.
 #
 # Metal GPU work shows up here as thread_start/IOGPUCommandQueue. Use
 # scripts/profile-gpu.sh for GPU-side hotpaths.

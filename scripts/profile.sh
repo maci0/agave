@@ -68,21 +68,27 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
-# Prefer agave-debug for DWARF symbols (ReleaseFast loses most names)
+# Profile the shipped binary as-is. Swapping zig-out/bin/agave for
+# agave-debug (ReleaseSafe) measured a program whose timing does not
+# predict the shipped ReleaseFast agave, and since agave-debug left the
+# default install the swap's `zig build` stopped producing it at all, so
+# a stale binary from an older build was profiled under the shipped
+# binary's name. Symbols instead come from a dSYM generated off the
+# ReleaseFast binary itself; an explicit agave-debug command is kept but
+# warned about, because its profile answers for ReleaseSafe only.
 CMD=("$@")
 for i in "${!CMD[@]}"; do
-    if [[ "${CMD[$i]}" == *"zig-out/bin/agave" && "${CMD[$i]}" != *"agave-debug"* ]]; then
-        echo "-> Building debug binary for symbol resolution..."
-        if ! zig build; then
-            echo "warning: zig build failed; profiling without agave-debug symbols" >&2
-        fi
-        DBG="$(dirname "${CMD[$i]}")/agave-debug"
-        if [[ -x "$DBG" ]]; then
-            CMD[i]="$DBG"
-            echo "  Switched to: $DBG"
-        fi
-        break
-    fi
+    case "${CMD[$i]}" in
+        *agave-debug*)
+            echo "warning: ${CMD[$i]} is ReleaseSafe (agave-debug); its profile does not predict the shipped ReleaseFast agave" >&2
+            ;;
+        *zig-out/bin/agave)
+            echo "-> Profiling shipped ReleaseFast binary as-is: ${CMD[$i]}"
+            if command -v dsymutil >/dev/null 2>&1 && [[ -x "${CMD[$i]}" && ! -d "${CMD[$i]}.dSYM" ]]; then
+                dsymutil "${CMD[$i]}" -o "${CMD[$i]}.dSYM" 2>/dev/null || true
+            fi
+            ;;
+    esac
 done
 
 [[ "$METAL" == true ]] && TEMPLATE="Metal System Trace"

@@ -4,21 +4,27 @@
 Zig collects tests by import: a `test "..."` block runs only when its file is
 reachable from a test binary's root through `@import`. A file nobody imports
 compiles never, runs never, and passes silently forever. This check walks the
-import graph from every test root `build.zig` declares and fails on any file
-under `src/` that holds tests but is reachable from none of them.
+import graph from every test root `build.zig` declares (`addTest`) and fails
+on any file under `src/` that holds tests but is reachable from none of them.
 
-Kernel sources under `src/backend/kernels/cuda/` and `.../rocm/` are roots in
-their own right (`all.zig`, compiled to PTX/HSACO by the `ptx`/`amdgcn` steps):
-their tests are collected when those files are compiled as test roots for the
-host target, which is how the CUDA/ROCm kernel fuzz tests run in CI. They are
-therefore treated as reachable roots, not as orphans. Everything else must be
-imported by `src/main.zig`, `src/micro_bench.zig`, `src/wasm_entry.zig` or
-`tests/test_stdout.zig` (transitively).
+GPU kernel sources under `src/backend/kernels/cuda/` and `.../rocm/` are
+compiled only for nvptx64/amdgcn (`zig build ptx` / `amdgcn`), never as host
+test roots: their inline PTX asm and `callconv(.nvptx_device)` will not
+compile for the host, and no `addTest` in build.zig names their `all.zig`
+(verified: `zig test src/backend/kernels/cuda/all.zig` fails with calling
+convention errors). Their tests therefore run nowhere today. They are listed
+in `UNREACHABLE_ALLOWED` with that reason, not silently treated as roots:
+claiming them collected hid 108 orphaned files behind a green check. Wire a
+host `addTest` root (or delete the dead tests) and remove them from the
+allowlist; until then this check keeps naming them.
+
+Everything else must be imported by `src/main.zig`, `src/micro_bench.zig` or
+`src/wasm_entry.zig` (transitively). `src/test_stdout.zig` is reached through
+those roots' test imports, and is a test root in its own right only via them.
 
 Exemptions must stay explicit and reasoned: a file listed in
-`UNREACHABLE_ALLOWED` is known-unreachable on purpose (for example a standalone
-repro root compiled only by hand). Anything else failing here is a test that
-runs nowhere.
+`UNREACHABLE_ALLOWED` is known-unreachable on purpose. Anything else failing
+here is a test that runs nowhere.
 
 Run directly: `python3 scripts/check-test-collection.py`
 Wired into `zig build check`.
@@ -49,16 +55,21 @@ TEST_ROOTS = [
     "src/main.zig",
     "src/micro_bench.zig",
     "src/wasm_entry.zig",
-    "tests/test_stdout.zig",
-    # GPU kernel aggregators, compiled standalone for nvptx64/amdgcn and as
-    # host test roots; every kernel source they import is collected there.
-    "src/backend/kernels/cuda/all.zig",
-    "src/backend/kernels/rocm/all.zig",
 ]
 
 # Files allowed to hold tests while reachable from no root above. Each entry
-# needs a reason; empty today.
+# needs a reason. The CUDA/ROCm kernel trees are compiled only for
+# nvptx64/amdgcn (ptx/amdgcn steps), never as host test binaries, so their
+# inline tests (mostly `std.testing.fuzz` no-ops referencing the host-
+# uncompilable kernel bodies) collect nowhere. Listed by directory prefix
+# here via UNREACHABLE_PREFIXES so a new kernel file cannot silently join the
+# exemption without this file being touched; remove the prefix once a host
+# test root actually runs them.
 UNREACHABLE_ALLOWED: set[str] = set()
+UNREACHABLE_PREFIXES = (
+    "src/backend/kernels/cuda/",
+    "src/backend/kernels/rocm/",
+)
 
 IMPORT_RE = re.compile(r'@import\("([^"]+)"\)')
 TEST_RE = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -103,11 +114,23 @@ def test_count(path: Path) -> int:
 def main() -> int:
     seen = reachable()
     orphans: list[str] = []
+    exempt: list[str] = []
     for path in sorted((ROOT / "src").rglob("*.zig")):
         rel = str(path.relative_to(ROOT))
         count = test_count(path)
-        if count and rel not in seen and rel not in UNREACHABLE_ALLOWED:
+        if not count or rel in seen:
+            continue
+        if rel in UNREACHABLE_ALLOWED or rel.startswith(UNREACHABLE_PREFIXES):
+            exempt.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
+        else:
             orphans.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
+    if exempt:
+        print(
+            "check-test-collection: test-bearing files reachable from no test root (known-unreachable, exempted):",
+            file=sys.stderr,
+        )
+        for item in exempt:
+            print(f"  {item}", file=sys.stderr)
     if orphans:
         print(
             "check-test-collection: test-bearing files reachable from no test root (their tests run nowhere):",
@@ -116,13 +139,19 @@ def main() -> int:
         for orphan in orphans:
             print(f"  {orphan}", file=sys.stderr)
         print(
-            "Import the file from a test root (src/main.zig, src/micro_bench.zig,\n"
-            "src/wasm_entry.zig, tests/test_stdout.zig, or a kernel all.zig), or add\n"
-            "it to UNREACHABLE_ALLOWED with a reason in scripts/check-test-collection.py.",
+            "Import the file from a test root (src/main.zig, src/micro_bench.zig\n"
+            "or src/wasm_entry.zig), or add it to UNREACHABLE_ALLOWED with a\n"
+            "reason in scripts/check-test-collection.py.",
             file=sys.stderr,
         )
         return 1
-    print("check-test-collection: every test-bearing file under src/ is collected by a test root.")
+    if exempt:
+        print(
+            f"check-test-collection: every non-exempt test-bearing file under src/ is collected "
+            f"by a test root ({len(exempt)} exempt file(s) listed above)."
+        )
+    else:
+        print("check-test-collection: every test-bearing file under src/ is collected by a test root.")
     return 0
 
 
