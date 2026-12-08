@@ -190,16 +190,19 @@ pub fn hasColorConflict(args: std.process.Args) bool {
     return seen_color and seen_no_color;
 }
 
-/// True when `--json` or `--output json` precedes the command.
+/// True when `--json` or `--output json` precedes the command. An explicit
+/// `--output` wins over `--json` regardless of order, matching
+/// `outputSelectsJson` on the run path: `--output text --json` is text.
 pub fn wantsJson(args: std.process.Args) bool {
     var iter = args.iterate();
     _ = iter.next();
     var json = false;
+    var seen_output = false;
     var word: ?[]const u8 = null;
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) break;
         if (std.mem.eql(u8, arg, "--json")) {
-            json = true;
+            if (!seen_output) json = true;
             continue;
         }
         const short_o = arg.len > 2 and arg[0] == '-' and arg[1] == 'o';
@@ -215,6 +218,7 @@ pub fn wantsJson(args: std.process.Args) bool {
             };
             // `agave calibrate --output` is the .cal path, not the format.
             if (word != null and std.mem.eql(u8, word.?, "calibrate")) continue;
+            seen_output = true;
             if (value) |got| {
                 if (parseMode(got)) |mode| json = std.mem.eql(u8, mode, "json");
             }
