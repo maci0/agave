@@ -842,6 +842,50 @@ test "simdAddF32 partial SIMD width" {
     }
 }
 
+fn f32SameBitsT(a: f32, b: f32) bool {
+    if (std.math.isNan(a) and std.math.isNan(b)) return true;
+    return @as(u32, @bitCast(a)) == @as(u32, @bitCast(b));
+}
+
+test "simdAddF32 lanes keep scalar bits on random and edge inputs" {
+    var prng = std.Random.DefaultPrng.init(4242);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 11, 16, 17, 100 };
+    for (lens) |n| {
+        var dst: [100]f32 = undefined;
+        var src: [100]f32 = undefined;
+        var want: [100]f32 = undefined;
+        for (0..n) |i| {
+            const pick = rand.int(u8) % 10;
+            dst[i] = switch (pick) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.inf(f32),
+                3 => -std.math.inf(f32),
+                4 => 1.0e30,
+                5 => -1.0e30,
+                else => rand.float(f32) * 200.0 - 100.0,
+            };
+            src[i] = switch (rand.int(u8) % 10) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.nan(f32),
+                else => rand.float(f32) * 200.0 - 100.0,
+            };
+            want[i] = dst[i] + src[i];
+        }
+        for (n..100) |i| {
+            dst[i] = 555.0;
+            src[i] = 666.0;
+            want[i] = 555.0;
+        }
+        simdAddF32(&dst, &src, n);
+        for (0..100) |i| {
+            try std.testing.expect(f32SameBitsT(want[i], dst[i]));
+        }
+    }
+}
+
 test "NCCL env names are read through the shared config accessor" {
     try std.testing.expectEqual(@as(?[]const u8, null), config.getenv("AGAVE_TEST_NONEXISTENT_ENV_VAR_12345"));
 }

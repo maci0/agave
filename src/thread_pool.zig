@@ -395,3 +395,97 @@ test "fuzz: ThreadPool parallelFor" {
         }
     }.f, .{});
 }
+
+/// Banded-output context: writes out[i] from i alone (no cross-band
+/// state), counts hits per index, and records which threads ran callbacks
+/// so a run that secretly stayed on one thread cannot pass.
+const BandedContext = struct {
+    out: []f32,
+    hits: []std.atomic.Value(u32),
+    calls: std.atomic.Value(usize) = .init(0),
+    tid0: std.atomic.Value(u64) = .init(0),
+    tid1: std.atomic.Value(u64) = .init(0),
+
+    fn expected(i: usize) f32 {
+        return @as(f32, @floatFromInt(i * 7 + 1)) * 0.25;
+    }
+
+    fn reset_batch(self: *BandedContext) void {
+        // Thread ids accumulate across batches: the first batch can be
+        // drained by the calling thread before cold workers wake, so the
+        // multi-thread assertion runs once after every batch (workers are
+        // hot by then) instead of per batch.
+        self.calls.store(0, .release);
+    }
+
+    fn callback(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+        const self: *BandedContext = @ptrCast(@alignCast(ctx_ptr));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        const tid = std.Thread.getCurrentId();
+        // Record up to two distinct callback threads, retrying weak CAS.
+        var tries: usize = 0;
+        while (tries < 16) : (tries += 1) {
+            const first = self.tid0.load(.acquire);
+            if (first == tid or self.tid1.load(.acquire) == tid) break;
+            if (first == 0) {
+                if (self.tid0.cmpxchgWeak(0, tid, .acq_rel, .acquire) == null) break;
+            } else if (self.tid1.load(.acquire) == 0) {
+                if (self.tid1.cmpxchgWeak(0, tid, .acq_rel, .acquire) == null) break;
+            } else break;
+        }
+        // Small fixed work per chunk so workers wake and claim bands
+        // before the calling thread drains the range alone.
+        for (0..4000) |_| std.atomic.spinLoopHint();
+        for (start..end) |i| {
+            self.out[i] = expected(i);
+            _ = self.hits[i].fetchAdd(1, .acq_rel);
+        }
+    }
+};
+
+test "parallelFor banded output equals one-thread output, every index once, over repeated batches" {
+    const allocator = std.testing.allocator;
+    var threaded = Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+
+    var pool = ThreadPool.init(4);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const total: usize = 257; // odd, not a multiple of the grain
+    const hits = try allocator.alloc(std.atomic.Value(u32), total);
+    defer allocator.free(hits);
+    for (0..total) |i| hits[i] = std.atomic.Value(u32).init(0);
+    const out = try allocator.alloc(f32, total);
+    defer allocator.free(out);
+
+    var ctx = BandedContext{ .out = out, .hits = hits };
+    // Warm-up batch: wakes the workers so later batches start hot.
+    pool.parallelFor(total, 4, @ptrCast(&ctx), BandedContext.callback);
+    for (0..total) |i| hits[i].store(0, .release);
+    ctx.reset_batch();
+    const batches: usize = 4;
+    for (0..batches) |batch| {
+        // Pre-fill with noise so an unwritten row cannot pass by accident.
+        for (0..total) |i| out[i] = 999.0 + @as(f32, @floatFromInt(batch));
+        ctx.reset_batch();
+        pool.parallelFor(total, 4, @ptrCast(&ctx), BandedContext.callback);
+
+        // More than one band per batch.
+        try std.testing.expect(ctx.calls.load(.acquire) > 1);
+
+        for (0..total) |i| {
+            try std.testing.expectEqual(BandedContext.expected(i), out[i]);
+        }
+        // Every index ran exactly batch+1 times across all batches: no
+        // job skipped, none run twice (including a worker still reading
+        // the previous batch fields).
+        for (0..total) |i| {
+            try std.testing.expectEqual(@as(u32, @intCast(batch + 1)), hits[i].load(.acquire));
+        }
+    }
+    // At least two distinct threads ran callbacks across the batches:
+    // fails if the banded path ever fell back to the calling thread alone.
+    try std.testing.expect(ctx.tid1.load(.acquire) != 0);
+}

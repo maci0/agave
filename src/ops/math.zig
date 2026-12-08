@@ -962,6 +962,88 @@ test "applyGelu" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.3990), buf[9], 0.001);
 }
 
+fn f32Bits(x: f32) u32 {
+    return @bitCast(x);
+}
+
+/// True when two f32s match as integer bits, with any NaN equal to any NaN.
+fn f32SameBits(a: f32, b: f32) bool {
+    if (std.math.isNan(a) and std.math.isNan(b)) return true;
+    return f32Bits(a) == f32Bits(b);
+}
+
+test "simdScaleF32 lanes keep scalar bits, spare lanes untouched" {
+    var prng = std.Random.DefaultPrng.init(1234);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 31 };
+    for (lens) |n| {
+        var buf: [31]f32 = undefined;
+        var want: [31]f32 = undefined;
+        for (0..n) |i| {
+            // Mix magnitudes, signs, zeros (both signs) and infinities.
+            const pick = rand.int(u8) % 8;
+            buf[i] = switch (pick) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => std.math.inf(f32),
+                3 => -3.5,
+                4 => 1.0e30,
+                else => rand.float(f32) * 200.0 - 100.0,
+            };
+            want[i] = buf[i] * @as(f32, -2.5);
+        }
+        // Poison spare lanes past n: scale must not touch them.
+        for (n..31) |i| {
+            buf[i] = 777.0;
+            want[i] = 777.0;
+        }
+        simdScaleF32(&buf, -2.5, n);
+        for (0..31) |i| {
+            try std.testing.expect(f32SameBits(want[i], buf[i]));
+        }
+    }
+}
+
+test "argmax matches scalar first-max on every lane layout" {
+    var prng = std.Random.DefaultPrng.init(99);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 23, 64 };
+    for (lens) |n| {
+        var buf_mem: [64]f32 = undefined;
+        for (0..n) |i| buf_mem[i] = rand.float(f32) * 10.0 - 5.0;
+        // Ties and NaNs at lane boundaries.
+        if (n > 8) {
+            buf_mem[0] = 42.0;
+            buf_mem[8] = 42.0;
+            buf_mem[15] = 42.0;
+        }
+        if (n > 3) buf_mem[3] = std.math.nan(f32);
+        if (n > 16) buf_mem[16] = std.math.nan(f32);
+        const got = argmax(buf_mem[0..n]);
+        // Scalar first-maximum reference over non-NaN values.
+        var want_idx: u32 = 0;
+        var want_val: f32 = -std.math.inf(f32);
+        var found = false;
+        for (0..n) |i| {
+            const v = buf_mem[i];
+            if (std.math.isNan(v)) continue;
+            if (!found or v > want_val) {
+                want_val = v;
+                want_idx = @intCast(i);
+                found = true;
+            }
+        }
+        if (!found) want_idx = 0;
+        try std.testing.expectEqual(want_idx, got);
+    }
+}
+
+test "argmax all-NaN and empty report index zero" {
+    const nans = [_]f32{ std.math.nan(f32), std.math.nan(f32), std.math.nan(f32) };
+    try std.testing.expectEqual(@as(u32, 0), argmax(&nans));
+    try std.testing.expectEqual(@as(u32, 0), argmax(&[_]f32{}));
+}
+
 test "sampleToken greedy" {
     var logits = [_]f32{ 1.0, 5.0, 2.0, 0.5 };
     var prng = std.Random.DefaultPrng.init(42);

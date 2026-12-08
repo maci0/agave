@@ -325,7 +325,14 @@ test "sdpaPrefillPaged on a thread pool matches the inline run" {
     const outs = try allocator.alloc(f32, 2 * q.len);
     defer allocator.free(outs);
     for (caches) |*c| c.init();
+    // Noise-prefill both outputs so an unwritten row cannot pass, then
+    // require the banded run to match the inline run bit for bit: each
+    // (token, head) item is computed by one thread from its own rows, so
+    // parallel scheduling must not change a single bit.
+    for (outs) |*o| o.* = 777.0;
     sdpaPrefillPaged(null, q.ptr, k.ptr, v.ptr, caches[0].view(0), outs.ptr, test_nh, test_nkv, test_hd, n_tok, 0.25, .causal);
     sdpaPrefillPaged(&pool, q.ptr, k.ptr, v.ptr, caches[1].view(0), outs[q.len..].ptr, test_nh, test_nkv, test_hd, n_tok, 0.25, .causal);
-    try std.testing.expectEqualSlices(f32, outs[0..q.len], outs[q.len..]);
+    const inline_bits = std.mem.sliceAsBytes(outs[0..q.len]);
+    const pooled_bits = std.mem.sliceAsBytes(outs[q.len..]);
+    try std.testing.expectEqualSlices(u8, inline_bits, pooled_bits);
 }
