@@ -168,15 +168,17 @@ const WGPUQueueDescriptor = extern struct {
 
 const WGPUDeviceLostCallbackInfo = extern struct {
     next_in_chain: ?*anyopaque = null,
-    mode: WGPUCallbackMode = 0,
-    callback: ?*anyopaque = null,
+    mode: WGPUCallbackMode = wgpu_callback_mode_allow_process_events,
+    /// webgpu.h: `void (*)(WGPUDeviceLostReason, WGPUStringView, void*, void*)`.
+    callback: ?*const fn (u32, WGPUStringView, ?*anyopaque, ?*anyopaque) callconv(.c) void = null,
     userdata1: ?*anyopaque = null,
     userdata2: ?*anyopaque = null,
 };
 
 const WGPUUncapturedErrorCallbackInfo = extern struct {
     next_in_chain: ?*anyopaque = null,
-    callback: ?*anyopaque = null,
+    /// webgpu.h: `void (*)(WGPUDevice, WGPUErrorType, WGPUStringView, void*, void*)`.
+    callback: ?*const fn (WGPUDevice, u32, WGPUStringView, ?*anyopaque, ?*anyopaque) callconv(.c) void = null,
     userdata1: ?*anyopaque = null,
     userdata2: ?*anyopaque = null,
 };
@@ -429,6 +431,13 @@ pub const WebGpuBackend = struct {
     uniform_slots: [max_uniform_slots]WGPUBuffer = @splat(null),
     uniform_used: u32 = 0,
 
+    // Set by the device-lost / uncaptured-error callbacks (registered in
+    // the device descriptor). sync() fails closed on either: after device
+    // loss every result read back is garbage, and an uncaptured validation
+    // error means some dispatch never ran as recorded.
+    device_lost: bool = false,
+    uncaptured_error: bool = false,
+
     // Device copies of f32 KV caches, keyed by host base address.
     kv_mirrors: std.AutoHashMapUnmanaged(usize, KvMirror) = .empty,
     // Device copies of the gathered paged KV and its block table.
@@ -617,6 +626,29 @@ pub const WebGpuBackend = struct {
         };
         var desc = WGPUDeviceDescriptor{
             .required_limits = @ptrCast(&limits),
+            .device_lost_callback_info = .{
+                .callback = struct {
+                    fn cb(_: u32, _: WGPUStringView, userdata1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                        const be: *WebGpuBackend = @ptrCast(@alignCast(userdata1));
+                        be.device_lost = true;
+                    }
+                }.cb,
+                .userdata1 = @ptrCast(self),
+            },
+            .uncaptured_error_callback_info = .{
+                .callback = struct {
+                    fn cb(_: WGPUDevice, err_type: u32, msg: WGPUStringView, userdata1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                        // WGPUErrorType_NoError is 0; anything else is a
+                        // validation, out-of-memory or internal failure.
+                        if (err_type == 0) return;
+                        const text: []const u8 = if (msg.data) |d| d[0..msg.length] else "";
+                        std.log.err("WebGPU uncaptured error (type {d}): {s}", .{ err_type, text });
+                        const be: *WebGpuBackend = @ptrCast(@alignCast(userdata1));
+                        be.uncaptured_error = true;
+                    }
+                }.cb,
+                .userdata1 = @ptrCast(self),
+            },
         };
         const cb_info = WGPURequestDeviceCallbackInfo{
             .mode = wgpu_callback_mode_allow_process_events,
@@ -2147,6 +2179,11 @@ pub const WebGpuBackend = struct {
     /// Submit pending GPU work, download dirty buffers to CPU, and recycle retired buffers.
     pub fn sync(self: *WebGpuBackend) void {
         self.submitPending();
+        _ = self.fn_device_poll(self.device, 1, null);
+        if (self.device_lost)
+            @panic("WebGPU device lost; results would be garbage, restart the run");
+        if (self.uncaptured_error)
+            @panic("WebGPU uncaptured error; a dispatch did not run as recorded");
         // Flush dirty buffers: download GPU results to CPU.
         // Deduplicate by pointer, only download the latest buffer for each CPU address.
         var di: u32 = self.dirty_count;

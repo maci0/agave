@@ -457,6 +457,15 @@ pub const CudaBackend = struct {
         return false;
     }
 
+    /// Like `cuCheck`, but panics on failure. For launch, sync and copy
+    /// calls whose failure leaves the caller reading host memory as if the
+    /// GPU had written it (device lost, context invalidated). Callers that
+    /// can fall back on a failed allocation keep using `cuCheck`.
+    fn cuCheckOrPanic(rc: c_int, comptime op: []const u8) void {
+        if (cuCheck(rc, op)) return;
+        std.debug.panic("CUDA {s} failed with error code {d}; no GPU context to continue on", .{ op, rc });
+    }
+
     // ── Init / Deinit ───────────────────────────────────────────
 
     /// Errors from `init`. KernelNotFound: a required kernel is missing from the PTX.
@@ -780,6 +789,7 @@ pub const CudaBackend = struct {
         const rc = self.cuMemcpyDtoH(ptr, dptr, size);
         if (rc != CUDA_SUCCESS) {
             std.log.err("CUDA D2H: rc={d} dptr={x} host={x} size={d}", .{ rc, dptr, @intFromPtr(ptr), size });
+            std.debug.panic("CUDA D2H copy failed with error code {d}; host buffer does not hold the GPU result", .{rc});
         }
     }
 
@@ -1184,7 +1194,7 @@ pub const CudaBackend = struct {
     pub fn flushActivations(self: *CudaBackend) void {
         // Drain deferred copy-backs first so no queued GEMV output is lost.
         self.drainBatchSyncs();
-        _ = cuCheck(self.cuStreamSynchronize(self.stream), "cuStreamSynchronize");
+        cuCheckOrPanic(self.cuStreamSynchronize(self.stream), "cuStreamSynchronize");
         var it = self.act_cache.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.state == .dirty) {
@@ -1258,7 +1268,7 @@ pub const CudaBackend = struct {
     }
 
     fn launch(self: *CudaBackend, func: CUfunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
-        _ = cuCheck(self.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, self.stream, params, null), "cuLaunchKernel");
+        cuCheckOrPanic(self.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, self.stream, params, null), "cuLaunchKernel");
     }
 
     // ── Weight size helper ──────────────────────────────────────

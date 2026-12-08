@@ -464,7 +464,7 @@ pub const RocmBackend = struct {
     }
 
     fn downloadFromDevice(self: *RocmBackend, dptr: DevicePtr, host_ptr: *anyopaque, size: usize) void {
-        _ = hipCheck(self.hipMemcpy(host_ptr, @ptrFromInt(dptr), size, hipMemcpyDeviceToHost), "hipMemcpy(DtoH)");
+        hipCheckOrPanic(self.hipMemcpy(host_ptr, @ptrFromInt(dptr), size, hipMemcpyDeviceToHost), "hipMemcpy(DtoH)");
     }
 
     /// Copy `size` host bytes into `slot`, growing it (2x) when too small.
@@ -689,7 +689,7 @@ pub const RocmBackend = struct {
 
     /// Sync GPU, download dirty buffers to host, mark all entries stale.
     pub fn flushActivations(self: *RocmBackend) void {
-        _ = hipCheck(self.hipDeviceSynchronize(), "hipDeviceSynchronize");
+        hipCheckOrPanic(self.hipDeviceSynchronize(), "hipDeviceSynchronize");
         var it = self.act_cache.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.state == .dirty) {
@@ -739,12 +739,21 @@ pub const RocmBackend = struct {
         return false;
     }
 
+    /// Like `hipCheck`, but panics on failure. For launch, sync and copy
+    /// calls whose failure leaves the caller reading host memory as if the
+    /// GPU had written it (device lost, context invalidated). Callers that
+    /// can fall back on a failed allocation keep using `hipCheck`.
+    fn hipCheckOrPanic(rc: c_int, comptime op: []const u8) void {
+        if (hipCheck(rc, op)) return;
+        std.debug.panic("ROCm {s} failed with error code {d}; no GPU context to continue on", .{ op, rc });
+    }
+
     /// Launch `func` on the null stream. Every kernel loads as optional at
     /// init; an op that reaches here with a kernel missing from the HSACO
     /// fails closed instead of logging a launch error and leaving garbage.
     fn launch(self: *RocmBackend, func: HipFunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
         if (func == null) @panic("ROCm: kernel missing from the embedded HSACO, rebuild with `zig build amdgcn`");
-        _ = hipCheck(self.hipLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, null, params, null), "hipLaunchKernel");
+        hipCheckOrPanic(self.hipLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, null, params, null), "hipLaunchKernel");
     }
 
     // ── Weight size helper ──────────────────────────────────────

@@ -1993,9 +1993,16 @@ pub const VulkanBackend = struct {
 
     fn submitPending(self: *VulkanBackend) void {
         if (!self.cmd_recording) return;
-        _ = vkCheck(self.vkEndCommandBuffer(self.cmd_buf), "vkEndCommandBuffer");
-        _ = self.vkResetFences(self.device, 1, &self.fence);
-        _ = vkCheck(self.vkQueueSubmit(self.queue, 1, &.{
+        // A failed end, submit or fence wait (device lost, out of memory)
+        // means the recorded dispatches never ran. Continuing would reset
+        // the descriptor pool and release pooled buffers as if it had, and
+        // the caller would read host memory that still holds the previous
+        // token's values. Fail closed, as with a missing kernel.
+        if (!vkCheck(self.vkEndCommandBuffer(self.cmd_buf), "vkEndCommandBuffer"))
+            @panic("Vulkan vkEndCommandBuffer failed, recorded dispatches did not run");
+        if (!vkCheck(self.vkResetFences(self.device, 1, &self.fence), "vkResetFences"))
+            @panic("Vulkan vkResetFences failed, cannot submit");
+        if (!vkCheck(self.vkQueueSubmit(self.queue, 1, &.{
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .pNext = null,
             .waitSemaphoreCount = 0,
@@ -2005,8 +2012,10 @@ pub const VulkanBackend = struct {
             .pCommandBuffers = &self.cmd_buf,
             .signalSemaphoreCount = 0,
             .pSignalSemaphores = null,
-        }, self.fence), "vkQueueSubmit");
-        _ = vkCheck(self.vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, ~@as(u64, 0)), "vkWaitForFences");
+        }, self.fence), "vkQueueSubmit"))
+            @panic("Vulkan vkQueueSubmit failed, recorded dispatches did not run");
+        if (!vkCheck(self.vkWaitForFences(self.device, 1, &self.fence, VK_TRUE, ~@as(u64, 0)), "vkWaitForFences"))
+            @panic("Vulkan vkWaitForFences failed, device lost or hung");
         self.cmd_recording = false;
         // Free all per-dispatch descriptor sets at once
         _ = self.vkResetDescriptorPool(self.device, self.desc_pool, 0);
