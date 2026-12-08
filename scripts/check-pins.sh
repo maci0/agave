@@ -673,6 +673,64 @@ if ! grep -q "glslangValidator (GLSLANG_PIN in the script, default ${glslang_pin
 fi
 echo "Glslang pin OK: $glslang_pin (scripts/check-shader-artifacts.sh, docs/KERNELS.md)"
 
+# The golden-tests Vulkan leg installs the LunarG SDK in CI
+# (scripts/install-vulkan-sdk.sh, called from golden_tests.yml). That pin is
+# the only spelling of the SDK version, so nothing reconciles it: dropping
+# the =${VULKAN_SDK_VERSION} suffix turns the leg back into a floating apt
+# install with no red check, the same hole the Zig SHA and glslang pins
+# above close for their tools. Require the one pinned assignment and the
+# one pinned install line.
+vulkan_sdk_pin="1.4.313.0~rc3-1lunarg24.04-1"
+vulkan_sdk_assignments="$(grep -c '^VULKAN_SDK_VERSION="' scripts/install-vulkan-sdk.sh || true)"
+vulkan_sdk_installs="$(grep -c 'vulkan-sdk=' scripts/install-vulkan-sdk.sh || true)"
+if [[ "$vulkan_sdk_assignments" != "1" || "$vulkan_sdk_installs" != "1" ]]; then
+    echo "check-pins: scripts/install-vulkan-sdk.sh must pin vulkan-sdk exactly once (found $vulkan_sdk_assignments assignment(s), $vulkan_sdk_installs pinned install line(s))" >&2
+    echo "check-pins: an unpinned vulkan-sdk install follows whatever LunarG republishes that day" >&2
+    exit 1
+fi
+vulkan_sdk_found="$(sed -n 's/^VULKAN_SDK_VERSION="\([^"]*\)".*/\1/p' scripts/install-vulkan-sdk.sh | head -n1)"
+if [[ -z "$vulkan_sdk_found" ]]; then
+    echo "check-pins: could not parse VULKAN_SDK_VERSION from scripts/install-vulkan-sdk.sh" >&2
+    exit 1
+fi
+if [[ "$vulkan_sdk_found" != "$vulkan_sdk_pin" ]]; then
+    echo "check-pins: scripts/install-vulkan-sdk.sh VULKAN_SDK_VERSION ($vulkan_sdk_found) != the pinned SDK ($vulkan_sdk_pin); bump both in the same change" >&2
+    exit 1
+fi
+echo "Vulkan SDK pin OK: $vulkan_sdk_pin (scripts/install-vulkan-sdk.sh)"
+
+# .python-version is the floor every Python gate reads (test-python.sh,
+# doctor.sh, check-docs.py's guard), and the PEP 723 headers on the gate
+# scripts restate it as requires-python. Nothing reconciled the restatements:
+# bumping .python-version leaves check-docs.py guarding the old floor and the
+# headers advertising it, so an interpreter at the old floor fails mid-import
+# on a new-floor-only name instead of at the floor check. Require every
+# spelling to name the .python-version value.
+py_floor="$(tr -d '[:space:]' < .python-version)"
+if [[ -z "$py_floor" ]]; then
+    echo "check-pins: could not parse .python-version" >&2
+    exit 1
+fi
+py_floor_minor="${py_floor#*.}"
+py_floor_minor="${py_floor_minor%%.*}"
+py_guard="(3, ${py_floor_minor#0})"
+py_header=">=${py_floor}"
+py_pin_fail=0
+for py_file in scripts/check-docs.py scripts/check-third-party-notices.py scripts/perf-gate.py scripts/xctrace_report.py; do
+    if ! grep -qF "# requires-python = \"${py_header}\"" "$py_file"; then
+        echo "check-pins: $py_file requires-python must be \"${py_header}\" (.python-version)" >&2
+        py_pin_fail=1
+    fi
+done
+if ! grep -qF "$py_guard" scripts/check-docs.py; then
+    echo "check-pins: scripts/check-docs.py version_info guard must name $py_guard (.python-version)" >&2
+    py_pin_fail=1
+fi
+if ((py_pin_fail)); then
+    exit 1
+fi
+echo "Python floor OK: $py_floor (.python-version, PEP 723 headers, check-docs.py guard)"
+
 # Every external action is pinned to a full commit SHA, not a tag or branch.
 # A tag is mutable upstream, so a `uses: actions/checkout@v7` step runs
 # whatever the tag points at on the day, and a retag or a compromised release

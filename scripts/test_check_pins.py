@@ -57,6 +57,12 @@ FIXTURE_FILES = (
     "scripts/product-version.sh",
     "scripts/check-reproducible.sh",
     "scripts/check-shader-artifacts.sh",
+    "scripts/install-vulkan-sdk.sh",
+    "scripts/check-docs.py",
+    "scripts/check-third-party-notices.py",
+    "scripts/perf-gate.py",
+    "scripts/xctrace_report.py",
+    ".python-version",
     "scripts/check-docker-image.sh",
     "docs/KERNELS.md",
     "docs/DS4_BENCHMARK.md",
@@ -570,6 +576,73 @@ class CheckPinsDockerfileFrontendTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("no syntax directive", result.stderr)
+
+
+class CheckPinsVulkanSdkPinTest(unittest.TestCase):
+    """The LunarG SDK install in the golden leg stays pinned."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_pin_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Vulkan SDK pin OK", result.stdout)
+
+    def test_unpinned_install_fails(self) -> None:
+        """Dropping the pinned suffix turns the golden Vulkan leg into a
+        floating apt install with no red check."""
+        script = self.root / "scripts/install-vulkan-sdk.sh"
+        text = script.read_text(encoding="utf-8")
+        text = text.replace('"vulkan-sdk=${VULKAN_SDK_VERSION}"', '"vulkan-sdk"')
+        script.write_text(text, encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must pin vulkan-sdk exactly once", result.stderr)
+
+    def test_drifted_pin_fails(self) -> None:
+        script = self.root / "scripts/install-vulkan-sdk.sh"
+        text = script.read_text(encoding="utf-8")
+        script.write_text(text.replace("1.4.313.0~rc3-1lunarg24.04-1", "9.9.9"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("VULKAN_SDK_VERSION", result.stderr)
+
+
+class CheckPinsPythonFloorTest(unittest.TestCase):
+    """Every Python floor spelling names .python-version."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_matching_floor_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Python floor OK", result.stdout)
+
+    def test_drifted_header_fails(self) -> None:
+        """Bumping .python-version without the PEP 723 headers leaves an
+        interpreter at the old floor failing mid-import."""
+        (self.root / ".python-version").write_text("3.12\n", encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires-python", result.stderr)
+
+    def test_drifted_guard_fails(self) -> None:
+        guard = self.root / "scripts/check-docs.py"
+        text = guard.read_text(encoding="utf-8")
+        guard.write_text(text.replace("(3, 11)", "(3, 10)"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("version_info guard", result.stderr)
 
 
 if __name__ == "__main__":
