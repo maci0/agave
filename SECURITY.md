@@ -71,7 +71,9 @@ writes over the binary:
   substitutes the effectively unlimited values `src/server/server.zig:154-155`.
   One global bucket, not per client (`src/server/rate_limiter.zig:58`). A
   server bound to a non-loopback address with a key and no rate-limit flags has
-  no compute quota. See T5.
+  no compute quota. See T5. Failed keys are still throttled on such a server:
+  an auth-only bucket (`auth_throttle_rpm` in `src/server/server.zig`) counts
+  401s and answers 429 once empty, without capping legitimate inference.
 - **`POST /v1/kv_cache` writes model state.** Any API-key holder can post a
   right-sized f32 blob and have it installed into a free KV sequence
   (`src/server/server.zig:782` `importKvState`; per-layer length bounds in

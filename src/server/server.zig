@@ -153,6 +153,9 @@ const method_not_allowed_anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"
 /// capacities so the configured limit is the effective constraint.
 const rate_limit_unlimited_rpm: u32 = 1_000_000;
 const rate_limit_unlimited_tpm: u32 = 100_000_000;
+/// Failed-key budget per minute for the auth-only throttle installed on
+/// keyed servers with no --rate-limit flags (CWE-307).
+const auth_throttle_rpm: u32 = 60;
 const scheduler_max_batch_size: usize = 8;
 const scheduler_timeout_sec: u32 = 120;
 const scheduler_poll_interval_ns: u64 = 1_000_000; // 1ms, matches scheduler_poll_ns in scheduler.zig
@@ -619,6 +622,9 @@ const Server = struct {
     request_manager: ?*scheduler.RequestManager = null,
     /// Global rate limiter (null = no rate limiting).
     rate_limiter: ?*RateLimiter = null,
+    /// Auth-only throttle for keyed servers with no `--rate-limit-*` flags:
+    /// counts failed keys without capping legitimate inference (CWE-307).
+    auth_limiter: ?*RateLimiter = null,
     /// API key for authentication (null = no auth).
     api_key: ?[]const u8 = null,
     /// Background scheduler thread (null when not using scheduler).
@@ -2296,10 +2302,17 @@ fn sendPreflightErrorEx(stream: http.TcpStream, path: []const u8, status: []cons
     sendJsonErrorEx(stream, status, "invalid_request_error", message, null, code);
 }
 
+/// Charge one failed key against every installed auth throttle.
+fn recordAuthFailureOnLimiters() void {
+    if (g_server.rate_limiter) |rl| rl.recordAuthFailure();
+    if (g_server.auth_limiter) |rl| rl.recordAuthFailure();
+}
+
 /// Send 401 Unauthorized response for invalid API key.
 fn send401(stream: http.TcpStream) void {
     g_server.metrics.recordAuthFailure();
-    if (g_server.rate_limiter) |rl| rl.recordAuthFailure();
+    recordAuthFailureOnLimiters();
+
     std.log.warn("req={d} authentication failed", .{log_request_id});
     const body = "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"authentication_error\",\"param\":null,\"code\":\"invalid_api_key\"}}";
     sendResponse(stream, "401 Unauthorized", "application/json", body);
@@ -2653,13 +2666,20 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // gate a valid key answered 200 inside the same window the 401s drained,
     // so the limiter slowed nothing (CWE-307).
     if (g_server.api_key != null) {
-        if (g_server.rate_limiter) |rl| {
-            if (rl.authRetryAfter()) |retry_after| {
-                logRequest(method, path);
-                send429(stream, retry_after);
-                logRequestDone(method, path, 429, elapsedMs(request_start));
-                return;
+        const auth_block: ?u32 = blk: {
+            if (g_server.rate_limiter) |rl| {
+                if (rl.authRetryAfter()) |ra| break :blk ra;
             }
+            if (g_server.auth_limiter) |rl| {
+                if (rl.authRetryAfter()) |ra| break :blk ra;
+            }
+            break :blk null;
+        };
+        if (auth_block) |retry_after| {
+            logRequest(method, path);
+            send429(stream, retry_after);
+            logRequestDone(method, path, 429, elapsedMs(request_start));
+            return;
         }
     }
     if (!authorizedForPath(g_server, path, req.headers)) {
@@ -2668,7 +2688,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // Anthropic clients need their error envelope; send401 emits the
             // OpenAI one, so the metric and log are recorded here.
             g_server.metrics.recordAuthFailure();
-            if (g_server.rate_limiter) |rl| rl.recordAuthFailure();
+            recordAuthFailureOnLimiters();
             std.log.warn("req={d} authentication failed", .{log_request_id});
             sendAnthropicError(stream, "401", "authentication_error", "Invalid API key");
         } else {
@@ -7785,6 +7805,15 @@ pub fn run(config: ServerConfig) !void {
     server.metrics.process_start_time.store(server.start_time, .monotonic);
 
     // Optional token-bucket rate limiter (null when both limits are 0).
+    // A keyed server with no rate flags still gets an auth-only throttle
+    // (CWE-307): without it, failed keys drain nothing and online guessing
+    // is unthrottled at line rate. The auth limiter never caps inference.
+    var auth_limiter_storage: RateLimiter = undefined;
+    if (api_key != null and config.rate_limit_rpm == 0 and config.rate_limit_tpm == 0) {
+        auth_limiter_storage = RateLimiter.init(auth_throttle_rpm, rate_limit_unlimited_tpm, io);
+        server.auth_limiter = &auth_limiter_storage;
+        std.log.info("server: auth throttle enabled (failed keys per minute={d})", .{auth_throttle_rpm});
+    }
     var rate_limiter_storage: RateLimiter = undefined;
     if (config.rate_limit_rpm > 0 or config.rate_limit_tpm > 0) {
         const rpm = if (config.rate_limit_rpm > 0) config.rate_limit_rpm else rate_limit_unlimited_rpm;
@@ -7872,7 +7901,7 @@ pub fn run(config: ServerConfig) !void {
 
     const t = getTimeComponents();
     var buf: [hdr_buf_size]u8 = undefined;
-    const msg = std.mem.print(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, model_name, backend_name, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null) "yes" else "no" }) catch "";
+    const msg = std.mem.print(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, model_name, backend_name, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null or server.auth_limiter != null) "yes" else "no" }) catch "";
     _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
 
     // Install graceful shutdown handlers for SIGTERM and SIGINT.

@@ -186,7 +186,12 @@ acquire_backup_lock() {
     # re-opening it truncates the shared lock file and then fails to lock).
     # A fresh process has no fd 9 for this file, so it opens one.
     if [[ ! -e "/proc/$$/fd/$lock_fd" || "$(readlink "/proc/$$/fd/$lock_fd" 2>/dev/null)" != "$dir/$LOCK_NAME" ]]; then
-        eval "exec ${lock_fd}>\"$dir/$LOCK_NAME\"" ||
+        # %q quotes the path for re-parsing by eval, so a backup dir holding
+        # shell metacharacters (spaces, quotes, $(...)) names a file instead
+        # of executing (CWE-78). The fd number is a fixed literal above.
+        local quoted_lock_path
+        printf -v quoted_lock_path '%q' "$dir/$LOCK_NAME"
+        eval "exec ${lock_fd}>${quoted_lock_path}" ||
             die "cannot open lock file $dir/$LOCK_NAME"
     fi
     if command -v flock >/dev/null 2>&1; then
