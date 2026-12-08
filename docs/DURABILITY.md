@@ -70,7 +70,11 @@ Other verified properties, so a future pass leaves them alone:
   copy is missing. It holds the store as it was *before* the delete, so
   restoring it brings back the erased conversation along with anything else
   that changed since; read it before installing it when that difference
-  matters.
+  matters. The live-path copy is kept for 24 hours
+  (`deleted_snapshot_retention_sec` in `src/server/conv_store.zig`): past
+  that window the next deletion reuses the oldest expired slot, so content
+  the user erased does not sit beside the live store indefinitely. The
+  backup tier keeps its own dated copies on `AGAVE_KEEP_SNAPSHOT`.
 - Any load failure other than corruption disables persistence for that run
   instead of overwriting the file with an empty list (`src/server/server.zig`,
   `loadConversationsLocked`). A store whose envelope version this build does
@@ -344,7 +348,7 @@ reinstates every conversation added or deleted since, and the pre-restore
 snapshot `restore` writes is the undo for putting the current store back. Read
 it first when the difference matters. `{store}.deleted` beside the live path is
 the same file before the backup tier has run, and `.deleted.N` holds the older
-ones.
+ones, each kept only inside the 24 hour retention window described above.
 
 ## Verify the restore path
 

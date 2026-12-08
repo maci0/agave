@@ -23,10 +23,15 @@
 //! taken earlier still holds them. Every destructive mutation therefore copies
 //! the store aside first, at `{path}.deleted[.N]` (`snapshotBeforeDelete`),
 //! which the backup tier carries like the other sidecars.
+//! That copy is personal data the user asked to erase, so it is kept only
+//! inside `deleted_snapshot_retention_sec` (24 hours): a later deletion
+//! reuses the oldest expired slot instead of letting erased content sit
+//! beside the live store indefinitely.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const durable = @import("../durable_file.zig");
+const sim_clock = @import("../sim_clock.zig");
 const json = @import("json.zig");
 const term = @import("../term.zig");
 const Message = @import("../chat_template.zig").Message;
@@ -326,8 +331,10 @@ fn preserveOverflow(path: []const u8, data: []const u8) void {
 ///
 /// Same slot rule as a quarantine or an overflow (`freeSidecarPath`): each
 /// deletion holds different history, so a second one takes `{path}.deleted.1`
-/// instead of overwriting the first, and a full set is reported rather than
-/// dropping one of them.
+/// instead of overwriting the first. A full set is reported rather than
+/// dropping one still inside `deleted_snapshot_retention_sec`; past that
+/// window the oldest copy is reused, so erased content is not retained
+/// beside the live store indefinitely.
 pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void {
     const data = readFile(allocator, path) catch |err| switch (err) {
         // No store yet: there is nothing to preserve.
@@ -353,9 +360,18 @@ pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void
     if (snapshotAlreadyKept(allocator, path, data)) return;
 
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dest = freeSidecarPath(&dest_buf, path, ".deleted") orelse {
-        std.log.err("conversation store: no free {s}.deleted[.n] name is left ({d} kept); this deletion is recoverable only from the backup tier", .{ path, max_sidecar_copies });
-        return;
+    const dest = freeSidecarPath(&dest_buf, path, ".deleted") orelse blk: {
+        // Every slot holds a copy inside the retention window, or none could
+        // be named at all. Reuse the oldest expired slot so erased content
+        // does not accumulate without bound beside the live store.
+        var expired_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const expired = oldestExpiredDeletedSidecar(&expired_buf, path) orelse {
+            std.log.warn("conversation store: no free {s}.deleted[.n] name is left that is past the {d}s retention window ({d} kept); this deletion is recoverable only from the backup tier", .{ path, deleted_snapshot_retention_sec, max_sidecar_copies });
+            return;
+        };
+        std.log.warn("conversation store: reusing expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ expired, deleted_snapshot_retention_sec });
+        @memcpy(dest_buf[0..expired.len], expired);
+        break :blk dest_buf[0..expired.len];
     };
     durable.replacePrivate(dest, data) catch |err| {
         std.log.err("conversation store: failed to preserve {s} ({}); this deletion is recoverable only from the backup tier", .{ dest, err });
@@ -590,12 +606,80 @@ fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
 /// of that state. Bounded, and a full set is reported rather than overwritten.
 const max_sidecar_copies: usize = 8;
 
+/// Retention window for a pre-deletion copy, in seconds (24 hours). A
+/// deletion is normally noticed within minutes of the request that caused it,
+/// so a day covers the undo case with room to spare. Past the window the copy
+/// is personal data the user asked to erase, kept indefinitely only by
+/// accident, so the next deletion reuses its slot instead of piling up a new
+/// one. The backup script rotates its own dated `conversations-deleted-*`
+/// copies on `AGAVE_KEEP_SNAPSHOT`; this window is the live-sidecar half.
+const deleted_snapshot_retention_sec: i64 = 24 * 60 * 60;
+
 fn sidecarExists(path: []const u8) bool {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return false;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     return std.c.access(@ptrCast(buf[0..path.len :0]), 0) == 0;
+}
+
+/// Modification time of `path` in Unix seconds, or null when it cannot be
+/// stat'ed. Retention is wall-clock work (erasure deadlines are wall-clock),
+/// so callers compare against `sim_clock.milliNow`, whose override drives
+/// the tests. Monotonic time would be meaningless across restarts.
+fn sidecarMtimeSec(path: []const u8) ?i64 {
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= path_buf.len) return null;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const c_path = path_buf[0..path.len :0];
+    if (comptime @import("builtin").os.tag == .linux) {
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            std.posix.AT.FDCWD,
+            @ptrCast(c_path),
+            std.os.linux.AT.EMPTY_PATH,
+            std.os.linux.STATX{ .MTIME = true },
+            &sx,
+        );
+        if (rc != 0) return null;
+        return sx.mtime.sec;
+    }
+    var st: std.posix.Stat = undefined;
+    if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, 0) != 0) return null;
+    return st.mtime();
+}
+
+/// Slot name of pre-deletion copy `n` for `path` ("{path}.deleted" for the
+/// first, "{path}.deleted.{n}" after), written into `buf`. Null when the
+/// name does not fit.
+fn deletedSidecarName(buf: []u8, path: []const u8, n: usize) ?[]u8 {
+    if (n == 0) return std.mem.print(buf, "{s}.deleted", .{path}) catch null;
+    return std.mem.print(buf, "{s}.deleted.{d}", .{ path, n }) catch null;
+}
+
+/// Oldest pre-deletion copy past `deleted_snapshot_retention_sec`, named in
+/// `buf`. Null when every kept copy is still inside the window. A copy whose
+/// mtime cannot be read is treated as retained: overwriting data whose age is
+/// unknown would trade a bounded leak for silent loss of the only copy.
+fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
+    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    var best_mtime: i64 = 0;
+    var best_len: usize = 0;
+    var found = false;
+    for (0..max_sidecar_copies) |n| {
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = deletedSidecarName(&name_buf, path, n) orelse continue;
+        const mtime = sidecarMtimeSec(name) orelse continue;
+        if (now - mtime < deleted_snapshot_retention_sec) continue;
+        if (found and mtime >= best_mtime) continue;
+        if (name.len > buf.len) continue;
+        @memcpy(buf[0..name.len], name);
+        best_len = name.len;
+        best_mtime = mtime;
+        found = true;
+    }
+    return if (found) buf[0..best_len] else null;
 }
 
 /// Every kept copy of the live-store bytes `data` already reserves: true when
@@ -1032,6 +1116,74 @@ test "snapshotBeforeDelete run twice on the same store keeps one copy" {
     const kept = try readFile(allocator, first_copy);
     defer allocator.free(kept);
     try std.testing.expectEqualStrings(raw, kept);
+}
+
+/// Set `path` mtime `sec` seconds before `sim_clock.milliNow`, for the
+/// retention tests. Linux uses utimensat; other targets use utime through
+/// std.c. Best-effort: a failure leaves the file at its write time, and the
+/// retention assertion then reports the mismatch instead of hiding it.
+fn backdateForTest(path: []const u8, sec: i64) void {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    const then: i64 = now - sec;
+    if (comptime @import("builtin").os.tag == .linux) {
+        const times = [_]std.os.linux.timespec{
+            .{ .sec = then, .nsec = 0 },
+            .{ .sec = then, .nsec = 0 },
+        };
+        _ = std.os.linux.syscall4(
+            .utimensat,
+            @as(usize, @bitCast(@as(i64, std.posix.AT.FDCWD))),
+            @intFromPtr(&buf),
+            @intFromPtr(&times),
+            0,
+        );
+        return;
+    }
+    var act: std.posix.utimbuf = .{ .actime = @intCast(then), .modtime = @intCast(then) };
+    _ = std.c.utime(@ptrCast(&buf), &act);
+}
+
+test "snapshotBeforeDelete reuses the oldest expired slot past the retention window" {
+    const allocator = std.testing.allocator;
+    sim_clock.setOverrideMs(sim_clock.milliNow());
+    defer sim_clock.setOverrideMs(null);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "deleted-retention.json");
+    defer deleteTestPath(path);
+    var name_bufs: [max_sidecar_copies][std.Io.Dir.max_path_bytes]u8 = undefined;
+    var names: [max_sidecar_copies][]u8 = undefined;
+    for (0..max_sidecar_copies) |n| {
+        names[n] = deletedSidecarName(&name_bufs[n], path, n).?;
+    }
+    defer for (names) |name| deleteTestPath(name);
+    // Fill every slot with distinct history, all fresh: no slot is free and
+    // none is expired, so a new snapshot must be refused.
+    try durable.replacePrivate(path, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
+    for (names, 0..) |name, n| {
+        var raw_buf: [128]u8 = undefined;
+        const raw = try std.mem.print(&raw_buf, "{{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[{{\"id\":9,\"title\":\"old-{d}\",\"messages\":[]}}]}}", .{n});
+        try durable.replacePrivate(name, raw);
+    }
+    snapshotBeforeDelete(allocator, path);
+    {
+        var expect_buf: [128]u8 = undefined;
+        const expect = try std.mem.print(&expect_buf, "{{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[{{\"id\":9,\"title\":\"old-0\",\"messages\":[]}}]}}", .{});
+        const kept = try readFile(allocator, names[0]);
+        defer allocator.free(kept);
+        try std.testing.expectEqualStrings(expect, kept);
+    }
+    // Age the first copy past the retention window and advance the clock so
+    // the comparison in `oldestExpiredDeletedSidecar` sees it as expired.
+    backdateForTest(names[0], deleted_snapshot_retention_sec + 3600);
+    sim_clock.advanceMs(3600 * 1000);
+    snapshotBeforeDelete(allocator, path);
+    const reused = try readFile(allocator, names[0]);
+    defer allocator.free(reused);
+    try std.testing.expectEqualStrings("{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}", reused);
 }
 
 test "snapshotBeforeDelete on a missing store writes nothing and does not fail" {
