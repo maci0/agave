@@ -15,7 +15,9 @@ export const HintChip = ({ children }: { children: ReactNode }) => (
   </span>
 );
 
-/** The one hint that is also a control. */
+/** The one hint that is also a control. The label starts with the visible
+ *  text, so voice control ("click /help for commands") still matches the
+ *  button's name (WCAG 2.5.3 Label in Name). */
 export const HintAction = ({ children, onClick, label }: { children: ReactNode; onClick: () => void; label: string }) => (
   <button
     type="button"

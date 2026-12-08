@@ -18,10 +18,12 @@ const CODE = 'rounded-xs bg-card px-1.5 py-0.5 font-mono text-xs whitespace-nowr
 
 const Row = ({ label, value, chip }: { label: string; value: string; chip?: boolean }) => (
   <div className="flex justify-between gap-4 border-b border-divider py-1.5 text-sm last:border-none">
-    <span className="text-faint">{label}</span>
-    <span className={cn('text-foreground', chip === true ? 'rounded-xs border border-border bg-card px-1.5 py-0.5 font-mono text-xs' : 'font-mono')}>
+    {/* A <dt> names the value beside it for a screen reader; a bare span
+        leaves "Enter" as an orphan value with no term (WCAG 1.3.1). */}
+    <dt className="text-faint">{label}</dt>
+    <dd className={cn('text-foreground', chip === true ? 'rounded-xs border border-border bg-card px-1.5 py-0.5 font-mono text-xs' : 'font-mono')}>
       {value}
-    </span>
+    </dd>
   </div>
 );
 /** A section heading inside the dialog. Sentence case, per the voice rules in
@@ -49,12 +51,16 @@ export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSiz
       </DialogTitle>
       <div className="text-sm leading-relaxed text-muted-foreground">
         <Section>System</Section>
-        <Row label="Model" value={modelName || 'n/a'} />
-        <Row label="Backend" value={backendName || 'n/a'} />
-        <Row label="API" value="OpenAI-compatible" />
+        <dl>
+          <Row label="Model" value={modelName || 'n/a'} />
+          <Row label="Backend" value={backendName || 'n/a'} />
+          <Row label="API" value="OpenAI-compatible" />
+        </dl>
         <Section>Context</Section>
-        <Row label="Window" value={ctxSize > 0 ? fmtCtx(ctxSize) : 'unknown'} />
-        <Row label="In use" value={kvUsed > 0 ? fmtCtx(kvUsed) : '0'} />
+        <dl>
+          <Row label="Window" value={ctxSize > 0 ? fmtCtx(ctxSize) : 'unknown'} />
+          <Row label="In use" value={kvUsed > 0 ? fmtCtx(kvUsed) : '0'} />
+        </dl>
         <Section>Privacy</Section>
         <p>
           Prompts and chats stay on this machine. Conversations are saved to{' '}
@@ -65,9 +71,11 @@ export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSiz
           memory only. The system prompt lives in this tab&apos;s session storage. No analytics, no telemetry.
         </p>
         <Section>Shortcuts</Section>
-        <Row label="Send" value="Enter" chip />
-        <Row label="New line" value="Shift+Enter" chip />
-        <Row label="Stop / close" value="Escape" chip />
+        <dl>
+          <Row label="Send" value="Enter" chip />
+          <Row label="New line" value="Shift+Enter" chip />
+          <Row label="Stop / close" value="Escape" chip />
+        </dl>
       </div>
     </DialogContent>
   </Dialog>

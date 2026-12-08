@@ -521,6 +521,14 @@
     background: var(--color-muted);
   }
 
+  /* summary is a keyboard control (Space/Enter) but matches none of the base
+     layer's focus selectors, so it took the browser default instead of the
+     one ring every other control wears (WCAG 2.4.7). */
+  .agave-prose .think-block summary:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+  }
+
   .agave-prose .think-block summary::marker {
     color: var(--color-primary);
   }
@@ -586,6 +594,15 @@
     background: var(--color-border-strong);
   }
 
+  /* A scrollable region a keyboard user can tab into (the conversation list)
+     must show where focus landed: the base ring draws outside the box, where
+     the region's own padding and the neighbouring column clip it. Inset keeps
+     the 2px primary outline (WCAG 2.4.7 / 2.4.11) inside the scrolled area. */
+  .agave-scroll:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+  }
+
   /* Secondary actions stay out of the way until their row, or the enclosing
      `group` (a message), is hovered or focused, and are always visible where hover does not exist. */
   .agave-reveal {
@@ -609,6 +626,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;

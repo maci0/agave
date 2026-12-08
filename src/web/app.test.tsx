@@ -789,7 +789,79 @@ test('the About dialog says what it does not know rather than showing a bare zer
   host.remove();
 });
 
-/** The props a `MessageList` renders the toasts with, for the live-region test. */
+test('the served sheet stills every element under reduced motion, not only its pseudos', () => {
+  /* The reduce block listed only pseudo elements, so the pulse-soft dot's
+     own animation ran at full speed for a reader who had asked for
+     stillness (WCAG 2.3.3 / 2.2.2). This reads the served sheet: editing
+     theme.css without rebuilding fails here as the freshness check reports. */
+  const block = /@media \(prefers-reduced-motion:reduce\)\{[^@]*?agave-reveal\{transition:none\}\}/u.exec(SERVED_STYLESHEET);
+  expect(block).not.toBeNull();
+  expect(present(block, 'reduced motion block')[0]).toContain('{*,:before,:after{');
+  expect(present(block, 'reduced motion block')[0]).toContain('animation-duration:.01ms');
+});
+
+test('the served sheet rings the think-block summary on keyboard focus', () => {
+  /* Summary is a keyboard control but matched none of the base focus
+     selectors, so it took the browser default instead of the one ring every
+     other control wears (WCAG 2.4.7). */
+  const matches = SERVED_STYLESHEET.match(/think-block summary:focus-visible\{[^}]*\}/gu);
+  expect(matches).toHaveLength(1);
+  expect(present(matches, 'think-block focus rule')[0]).toContain('outline:2px solid var(--color-primary)');
+});
+
+test('the conversation list is a keyboard stop with a name and an inset ring', async () => {
+  /* The list scrolled past its box on a short viewport with no keyboard
+     route to the rows below the fold (WCAG 2.1.1), and the base focus ring
+     draws outside the box where the column clips it (WCAG 2.4.7). */
+  const { Sidebar } = await import('./chat/components/sidebar');
+  const host = mountHost();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host);
+  root.render(<Sidebar conversations={[]} loadError={null} streaming={false} onSelect={VOID} onNew={VOID} onRetryLoad={VOID} onDelete={function () { return true; }} />);
+  await tick(2);
+  const list = present(host.querySelector<HTMLDivElement>('[role="region"]'), 'conversation list region');
+  expect(list.getAttribute('aria-label')).toBe('Conversation list');
+  expect(list.tabIndex).toBe(0);
+  expect(list.getAttribute('aria-describedby')).toBe('sidebar-scroll-hint');
+  expect(present(host.querySelector('#sidebar-scroll-hint'), 'scroll hint').textContent).toContain('Scrollable');
+  root.unmount();
+  host.remove();
+  const ring = SERVED_STYLESHEET.match(/\.agave-scroll:focus-visible\{[^}]*\}/gu);
+  expect(ring).toHaveLength(1);
+  expect(present(ring, 'scroll region focus rule')[0]).toContain('outline-offset:-2px');
+});
+
+test('the /help hint keeps its visible words in its accessible name', async () => {
+  /* The accessible name dropped the visible words, so voice control could
+     not say what it sees (WCAG 2.5.3). The name now starts with them. */
+  const { MessageList } = await import('./chat/components/message-list');
+  const host = mountHost();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host);
+  root.render(
+    <MessageList
+      bubbles={[]}
+      toasts={[]}
+      showStats={false}
+      vision={false}
+      streaming={false}
+      loading={false}
+      lastAssistantId={null}
+      onRegenerate={VOID}
+      onRendered={VOID}
+      onRunCommand={VOID}
+      onDismissToast={VOID}
+    />,
+  );
+  await tick(2);
+  const key = present(host.querySelector<HTMLButtonElement>('button[aria-label]'), 'help hint key');
+  expect(key.textContent).toContain('/help for commands');
+  expect(key.getAttribute('aria-label')).toContain('/help for commands');
+  root.unmount();
+  host.remove();
+});
+
+/** Props for the MessageList toast tests below. */
 const TOAST_PROPS = {
   bubbles: [],
   showStats: false,

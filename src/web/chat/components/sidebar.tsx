@@ -138,8 +138,19 @@ export const Sidebar = (props: SidebarProps) => (
         ) : null}
       </div>
     </div>
-    <div className="agave-scroll flex-1 overflow-y-auto p-2">
+    {/* TabIndex 0: the list scrolls past its box on a short viewport, and
+        without a keyboard stop there is no way to reach the rows below the
+        fold (WCAG 2.1.1). The hint names the region for the reader who lands
+        on it; .agave-scroll draws the inset ring (WCAG 2.4.7). */}
+    <div
+      className="agave-scroll flex-1 overflow-y-auto p-2"
+      tabIndex={0}
+      role="region"
+      aria-label="Conversation list"
+      aria-describedby="sidebar-scroll-hint"
+    >
       <ConversationList {...props} />
     </div>
+    <p id="sidebar-scroll-hint" className="sr-only">Scrollable conversation list. Use Tab to move through the conversations.</p>
   </div>
 );

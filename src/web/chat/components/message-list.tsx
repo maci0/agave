@@ -74,7 +74,7 @@ const TranscriptEmptyState = ({ vision, onRunCommand }: { vision: boolean; onRun
     line="Runs locally. Conversations stay on this machine."
     hints={
       <>
-        <HintAction label="Show the command list" onClick={function () { onRunCommand('/help'); }}>/help for commands</HintAction>
+        <HintAction label="/help for commands. Show the command list" onClick={function () { onRunCommand('/help'); }}>/help for commands</HintAction>
         <HintChip>Enter to send</HintChip>
         {vision ? <HintChip>Paste or drop an image</HintChip> : null}
       </>
@@ -200,6 +200,10 @@ const jumpToLatest = useCallback(() => {
   log.scrollTop = log.scrollHeight;
   nearBottom.current = true;
   setShowJump(false);
+  /* Pressing the key unmounts it. Focus must land on the log the key jumped
+     to, not fall to the body (WCAG 2.4.3): the same return the model panel
+     makes when it collapses under a focused Done. */
+  requestAnimationFrame(() => { ref.current?.focus(); });
 }, []);
 return (
   <div className="relative flex min-h-0 flex-1 flex-col">
