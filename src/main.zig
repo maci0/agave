@@ -841,9 +841,72 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         if (code != 0) failureExit();
         return true;
     }
-    if (std.mem.eql(u8, first, "version") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-v")) {
+    if (std.mem.eql(u8, first, "version")) {
+        // `version` takes no arguments after the output-format flags that
+        // precede it (`-o json`, `--json`, `--color`, `--no-color`).
+        // Reject trailing words/flags like pull/update/schema do, instead
+        // of silently printing the version for `version --bogus`.
+        var ver_iter = init_args.iterate();
+        clispec.skipThrough(&ver_iter, "version");
+        while (ver_iter.next()) |extra| {
+            if (std.mem.eql(u8, extra, "--output") or std.mem.eql(u8, extra, "-o")) {
+                const val = ver_iter.next() orelse {
+                    eprint("agave: --output requires auto, text, or json\n", .{});
+                    usageExit();
+                };
+                const v = if (val.len > 0 and val[0] == '=') val[1..] else val;
+                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
+                    eprint("agave: --output requires auto, text, or json\n", .{});
+                    usageExit();
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, extra, "--output=")) {
+                const v = extra["--output=".len..];
+                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
+                    eprint("agave: --output requires auto, text, or json\n", .{});
+                    usageExit();
+                }
+                continue;
+            }
+            if (extra.len > 2 and extra[0] == '-' and extra[1] == 'o') {
+                var v = extra[2..];
+                if (v.len > 0 and v[0] == '=') v = v[1..];
+                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
+                    eprint("agave: --output requires auto, text, or json\n", .{});
+                    usageExit();
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, extra, "--json") or std.mem.eql(u8, extra, "--no-color") or std.mem.eql(u8, extra, "--")) {
+                continue;
+            }
+            if (std.mem.eql(u8, extra, "--color")) {
+                const val = ver_iter.next() orelse {
+                    eprint("Error: --color requires a value\n", .{});
+                    eprint("Run 'agave --help' for more information.\n", .{});
+                    usageExit();
+                };
+                colorModeOrExit(val);
+                continue;
+            }
+            if (std.mem.startsWith(u8, extra, "--color=")) {
+                colorModeOrExit(extra["--color=".len..]);
+                continue;
+            }
+            eprint("Error: unexpected argument '{s}'\n", .{extra});
+            eprint("Run 'agave version --help' for more information.\n", .{});
+            usageExit();
+        }
         clispec.printVersionCommand(init_args);
         return true;
+    }
+    if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-v")) {
+        // Let parseCli validate the whole argv (unknown options, bad
+        // --color/--output values) before printing. commandWord returned
+        // the version flag itself, so fall through by returning false;
+        // parseCli's --version branch then runs the same checks.
+        return false;
     }
     if (std.mem.eql(u8, first, "pull")) {
         const exit_code = pull.run(allocator, init_args, g_io);
@@ -873,7 +936,21 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             printUsage();
             return true;
         };
-        if (helpTopicPrintUsage(sub)) return true;
+        // Reject extra args before printing usage, so stdout stays clean
+        // on the error path (mirrors pull/update/schema errors).
+        var is_topic = false;
+        for (help_topics) |topic| {
+            if (std.mem.eql(u8, sub, topic.name)) is_topic = true;
+        }
+        if (is_topic) {
+            if (args_iter.next()) |extra| {
+                eprint("Error: unexpected argument '{s}'\n", .{extra});
+                eprint("Run 'agave --help' for more information.\n", .{});
+                usageExit();
+            }
+            _ = helpTopicPrintUsage(sub);
+            return true;
+        }
         // Handle flags and self-referential "help help" gracefully
         if (std.mem.eql(u8, sub, "help") or
             std.mem.eql(u8, sub, "--help") or
@@ -916,6 +993,21 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     // Validate --color before --help/--version short-circuit, so a bad mode
     // fails the same way (`--color bogus --help` must not exit 0).
     if (res.option("color")) |cm| colorModeOrExit(cm);
+
+    // Reject unknown options / boolean-flag values before --help/--version
+    // short-circuit, so `agave --bogus --help` exits 2 instead of printing
+    // help to stdout with exit 0 (same order pull/calibrate use). Known
+    // flags with --help/--version (e.g. `--quiet --help`, `-qv`) still work.
+    if (res.flag("help") or res.flag("version")) {
+        if (res.option("color") != null and res.flag("no-color")) {
+            eprint("Error: conflicting --color and --no-color; use only one\n", .{});
+            eprint("Run 'agave --help' for more information.\n", .{});
+            usageExit();
+        }
+        rejectEqualsOnFlag(&res);
+        rejectUnknownOptions(&res);
+        rejectUnknownShortPositionals(&res);
+    }
 
     if (res.flag("help")) {
         printUsage();

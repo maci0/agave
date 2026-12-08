@@ -289,7 +289,7 @@ pub fn printSchemaUsage() void {
     writeStdout(
         \\Usage: agave schema [command]
         \\
-        \\Print the CLI Spec 0.3 document as JSON. Needs no model, no config,
+        \\Print the CLI Spec 0.4 document as JSON. Needs no model, no config,
         \\and no network. With a command name, print only that command.
         \\
         \\EXAMPLES:
