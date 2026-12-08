@@ -906,6 +906,11 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         eprint("{s}\n", .{msg});
         usageExit();
     }
+    if (clispec.hasColorConflict(init_args)) {
+        eprint("Error: conflicting --color and --no-color; use only one\n", .{});
+        eprint("Run 'agave --help' for more information.\n", .{});
+        usageExit();
+    }
     validatePrefixColor();
     const first = clispec.commandWord(init_args) orelse return false;
     if (std.mem.eql(u8, first, "schema")) {
@@ -924,7 +929,13 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         // --help`, so that spelling must work.
         var ver_iter = init_args.iterate();
         clispec.skipThrough(&ver_iter, "version");
+        var past_dashdash = false;
         while (ver_iter.next()) |extra| {
+            if (past_dashdash) {
+                eprint("Error: unexpected argument '{s}'\n", .{extra});
+                eprint("Run 'agave version --help' for more information.\n", .{});
+                usageExit();
+            }
             if (std.mem.eql(u8, extra, "--help") or std.mem.eql(u8, extra, "-h") or std.mem.eql(u8, extra, "help")) {
                 clispec.printVersionUsage();
                 return true;
@@ -958,7 +969,11 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 }
                 continue;
             }
-            if (std.mem.eql(u8, extra, "--json") or std.mem.eql(u8, extra, "--no-color") or std.mem.eql(u8, extra, "--")) {
+            if (std.mem.eql(u8, extra, "--")) {
+                past_dashdash = true;
+                continue;
+            }
+            if (std.mem.eql(u8, extra, "--json") or std.mem.eql(u8, extra, "--no-color")) {
                 continue;
             }
             if (std.mem.eql(u8, extra, "--color")) {
@@ -1082,6 +1097,17 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         if (res.option("color") != null and res.flag("no-color")) {
             eprint("Error: conflicting --color and --no-color; use only one\n", .{});
             eprint("Run 'agave --help' for more information.\n", .{});
+            usageExit();
+        }
+        if (res.option("output")) |raw| {
+            const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
+            if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
+                eprint("agave: --output requires auto, text, or json\n", .{});
+                usageExit();
+            }
+        }
+        if (res.missing_value != null and std.mem.eql(u8, res.missing_value.?, "output")) {
+            eprint("agave: --output requires auto, text, or json\n", .{});
             usageExit();
         }
         rejectEqualsOnFlag(&res);

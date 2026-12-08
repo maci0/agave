@@ -96,15 +96,16 @@ fn isGlobalFlag(arg: []const u8) bool {
 }
 
 fn isGlobalShortCluster(arg: []const u8) bool {
-    // `-q`, `-v`, `-h` and flag clusters like `-qv`: every letter must be a
-    // known boolean short (-q quiet, -v version, -h help, -V verbose, -d
-    // debug). Option shorts (-o, -n, -t, ...) are not clusters to skip here:
-    // -o is handled by the output scan below, others carry a value that the
-    // main parser owns, so they stay the scan word.
+    // `-q`, `-V`, `-d` clusters only. Clusters carrying `h` (help) or `v`
+    // (version) stay the scan word, like `--help`/`--version`: skipping them
+    // let the subcommand dispatch swallow `-h pull` (missing repo) and run
+    // `-h update`, where the long forms print global help/version. Option
+    // shorts (-o, -n, -t, ...) are not clusters to skip here: -o is handled
+    // by the output scan below, others carry a value the main parser owns.
     if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
     for (arg[1..]) |c| {
         switch (c) {
-            'q', 'v', 'h', 'V', 'd' => {},
+            'q', 'V', 'd' => {},
             else => return false,
         }
     }
@@ -157,6 +158,36 @@ pub fn badOutput(args: std.process.Args) ?[]const u8 {
 /// and the global flags main.zig accepts before a subcommand.
 pub fn commandWord(args: std.process.Args) ?[]const u8 {
     return scan(args).word;
+}
+
+/// True when a `--color` value token and `--no-color` both appear before the
+/// command word, or anywhere after `version`. `--color` and `--no-color` are
+/// a conflicting pair on the run path; subcommand dispatch must reject them
+/// too instead of silently dropping one.
+pub fn hasColorConflict(args: std.process.Args) bool {
+    var iter = args.iterate();
+    _ = iter.next();
+    var seen_no_color = false;
+    var seen_color = false;
+    var seen_version = false;
+    while (iter.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "version")) seen_version = true;
+        if (std.mem.eql(u8, arg, "--no-color")) seen_no_color = true;
+        if (std.mem.eql(u8, arg, "--color")) {
+            seen_color = true;
+            _ = iter.next();
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--color=")) seen_color = true;
+        if (seen_version) continue;
+        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+            _ = iter.next();
+            continue;
+        }
+        if (arg.len > 0 and arg[0] != '-') break;
+    }
+    return seen_color and seen_no_color;
 }
 
 /// True when `--json` or `--output json` precedes the command.
@@ -357,6 +388,7 @@ fn schemaPath(args: std.process.Args, storage: [][]const u8) ![]const []const u8
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help")) {
             return error.Help;
         }
+        if (std.mem.eql(u8, arg, "--")) continue;
         if (arg.len > 0 and arg[0] == '-') return error.BadFlag;
         if (count >= storage.len) return error.BadFlag;
         storage[count] = arg;
