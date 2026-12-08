@@ -50,7 +50,11 @@ export const DialogContent = ({ className, children, side = 'center', hideClose,
       {children}
       {hideClose === true ? null : (
         <Close
-          className="absolute end-4 top-4 inline-flex size-11 items-center justify-center rounded-sm text-faint transition-colors hover:bg-card hover:text-foreground"
+          /* Hover wash is --color-muted, the token every other hover fill uses
+             (Button ghost/plain, sidebar row, composer); bg-card here drifted
+             from that one token, the same drift theme.css records for the
+             think-block summary. */
+          className="absolute end-4 top-4 inline-flex size-11 items-center justify-center rounded-sm text-faint transition-colors hover:bg-muted hover:text-foreground"
           aria-label="Close dialog"
         >
           <CloseIcon className="size-5" aria-hidden="true" />

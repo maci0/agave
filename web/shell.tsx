@@ -369,7 +369,10 @@ const ShellHeader = ({ busy, hasMessages, onClear }: { busy: boolean; hasMessage
         <Mark />
         agave
       </h1>
-      <small className="text-sm text-faint">Init, parse and tokenize only. Text generation is blocked in this build.</small>
+      {/* Chrome beside the wordmark is mono at the xs step (Label, badges,
+          stats), never the prose size: a sans 13px note next to the mono
+          wordmark is a second type idea nobody chose. */}
+      <small className="font-mono text-xs text-faint">Init, parse and tokenize only. Text generation is blocked in this build.</small>
     </div>
         <Button
           type="button"
@@ -548,7 +551,7 @@ const Shell = () => {
             for the inline error: the line is the visible copy, the
             `#url-error` alert beside the field is the announced one, and
             the same sentence is never in two live regions at once. */}
-        <p className="bg-background px-gutter py-2 font-mono text-sm text-faint max-drawer:px-4">
+        <p className="bg-background px-gutter py-2 font-mono text-xs text-faint max-drawer:px-4">
           {loader.urlError ?? loader.status}
         </p>
         <ChatLog messages={chat.messages} sending={chat.sending} ready={loader.ready} />

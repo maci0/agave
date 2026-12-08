@@ -146,7 +146,9 @@ const CopyResponse = ({ text }: { text: string }) => {
   }, [text]);
   return (
     <button type="button" onClick={copy} aria-label={label === 'Copy' ? 'Copy response' : `Copy response: ${label}`} className={ACTION}>
-      <CopyIcon className="size-4" aria-hidden="true" />
+      {/* Size-3.5 beside 2xs text: the brand guide's message-action step
+          (docs/brand/README.md, Icons), not size-4, which is the toolbar step. */}
+      <CopyIcon className="size-3.5" aria-hidden="true" />
       {label}
     </button>
   );
@@ -161,7 +163,7 @@ const RegenerateButton = ({ retry, onRegenerate }: { retry: boolean; onRegenerat
     aria-label={retry ? 'Retry generating response' : 'Regenerate response'}
     className={retry ? ACTION.replace('agave-reveal ', '') : ACTION}
   >
-    <RegenerateIcon className="size-4" aria-hidden="true" />
+    <RegenerateIcon className="size-3.5" aria-hidden="true" />
     {retry ? 'Retry' : 'Regenerate'}
   </button>
 );
