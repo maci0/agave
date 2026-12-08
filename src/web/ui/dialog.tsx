@@ -1,6 +1,7 @@
 import {
   Close,
   Content,
+  Description,
   Overlay,
   Portal,
   Root,
@@ -68,6 +69,15 @@ export const DialogContent = ({ className, children, side = 'center', hideClose,
   </Portal>
 );
 
-export const DialogTitle = ({ className, ...props }: ComponentProps<typeof Title>) => (
-  <Title className={cn('flex items-center gap-2 font-mono text-lg font-semibold text-primary', className)} {...props} />
+export const DialogTitle = ({ className, children, ...props }: ComponentProps<typeof Title>) => (
+  <Title className={cn('flex items-center gap-2 font-mono text-lg font-semibold text-primary', className)} {...props}>{children}</Title>
+);
+
+/** The dialog's accessible description. Radix warns in the console and omits
+ *  `aria-describedby` when a dialog has neither a `Description` nor the
+ *  attribute (WCAG 4.1.2): nothing breaks for a screen reader, but the warning
+ *  is the only signal that the description slot was never decided. Prefer a
+ *  real description; pass empty text only when the title alone is intended. */
+export const DialogDescription = ({ className, children, ...props }: ComponentProps<typeof Description>) => (
+  <Description className={cn('text-sm text-muted-foreground', className)} {...props}>{children}</Description>
 );

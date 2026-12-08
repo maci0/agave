@@ -147,12 +147,18 @@ const demoteHeadings = (root: HTMLElement): void => {
 };
 
 const wrapTables = (root: HTMLElement): void => {
+  let index = 0;
   for (const table of root.querySelectorAll('table')) {
+    index += 1;
     const wrapper = document.createElement('div');
     wrapper.className = 'table-wrap';
     wrapper.setAttribute('tabindex', '0');
     wrapper.setAttribute('role', 'region');
-    wrapper.setAttribute('aria-label', 'Data table');
+    /* Every table used to be a landmark named "Data table", so a response
+       with three tables gave a screen reader three identically named regions
+       and no way to tell them apart (WCAG 2.4.6 / 4.1.2). Numbering keeps
+       each region distinct in landmark navigation. */
+    wrapper.setAttribute('aria-label', `Data table ${index}`);
     table.before(wrapper);
     wrapper.append(table);
     for (const header of table.querySelectorAll('th')) {
@@ -240,6 +246,13 @@ export const copyText = async (text: string): Promise<'copied' | 'failed'> => {
 const decorateCodeBlock = (block: Element): void => {
   const pre = block.parentElement;
   if (!pre || pre.querySelector('.copy-btn')) {return;}
+  /* A long code line scrolls inside the pre, which a keyboard user cannot
+     reach or scroll without a tab stop on it (WCAG 2.1.1 / 1.4.10): the
+     transcript scrolls with arrows once focused, so the pre takes the same
+     stop. `agave-scroll` draws the inset focus ring (.agave-scroll:focus-visible). */
+  if (!pre.hasAttribute('tabindex')) { pre.setAttribute('tabindex', '0'); }
+  if (!pre.classList.contains('agave-scroll')) { pre.classList.add('agave-scroll'); }
+  pre.setAttribute('aria-label', 'Code block');
   const lang = /language-(?<lang>\w+)/u.exec(block.className)?.groups?.lang ?? '';
   if (lang) {
     const label = document.createElement('span');

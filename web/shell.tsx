@@ -307,6 +307,9 @@ const useLogScroll = () => {
     log.scrollTop = log.scrollHeight;
     nearBottom.current = true;
     setShowJump(false);
+    /* Pressing the key unmounts it. Focus must land on the log the key jumped
+       to, not fall to the body (WCAG 2.4.3), as the serve UI does. */
+    requestAnimationFrame(() => { logRef.current?.focus(); });
   }, []);
   const onScroll = useCallback(() => {
     if (scrollFrame.current !== 0) {return;}
@@ -438,7 +441,12 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
             size="lg"
             className="flex-1"
             value={prompt}
-            disabled={!ready || (busy && !sending)}
+            /* Read-only, not disabled, while no model is loaded: a disabled
+               field leaves the tab order, so a keyboard or screen-reader user
+               never reaches the field that explains "Load a model first"
+               (WCAG 2.1.1 / 4.1.2). Read-only stays focusable and announces
+               its hint; typing is refused by the attribute. */
+            readOnly={!ready}
             title={promptTitle}
             aria-describedby="input-hint"
             aria-disabled={!ready || busy ? true : undefined}

@@ -188,6 +188,8 @@ const Message = memo(({ bubble, showStats, canRegenerate, onRegenerate, onRender
         className={cn('inline-flex items-center gap-1.5 px-1 font-mono text-xs font-medium', isUser ? 'text-faint' : 'text-primary')}
       >
         {isUser ? null : <Mark size="sm" />}
+        {/* Color alone never carries the speaker: user is faint, assistant is
+            primary. The words themselves are the cue (WCAG 1.4.1). */}
         {isUser ? 'You' : 'agave'}
       </span>
       <div

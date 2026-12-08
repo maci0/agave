@@ -140,7 +140,7 @@ const ConversationPanel = ({
   // Radix supplies the scrim, the focus trap and the inert backdrop.
   return (
     <Dialog open={drawerOpen} onOpenChange={onDrawerChange}>
-      <DialogContent id="sidebar" side="left" hideClose aria-labelledby="sidebar-heading">
+      <DialogContent id="sidebar" side="left" hideClose aria-labelledby="sidebar-heading" aria-describedby={undefined}>
         <Sidebar {...sidebarProps} onClose={function () { onDrawerChange(false); }} />
       </DialogContent>
     </Dialog>

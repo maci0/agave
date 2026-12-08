@@ -863,9 +863,12 @@ test('the served sheet rings the think-block summary on keyboard focus', () => {
   /* Summary is a keyboard control but matched none of the base focus
      selectors, so it took the browser default instead of the one ring every
      other control wears (WCAG 2.4.7). */
+  /* One author-color ring plus its forced-colors counterpart, which drops
+     author color for the system Highlight (WCAG 2.4.7 in forced-colors mode). */
   const matches = SERVED_STYLESHEET.match(/think-block summary:focus-visible\{[^}]*\}/gu);
-  expect(matches).toHaveLength(1);
+  expect(matches).toHaveLength(2);
   expect(present(matches, 'think-block focus rule')[0]).toContain('outline:2px solid var(--color-primary)');
+  expect(present(matches, 'think-block focus rule')[1]?.toLowerCase()).toContain('highlight');
 });
 
 test('the conversation list is a keyboard stop with a name and an inset ring', async () => {
@@ -885,9 +888,13 @@ test('the conversation list is a keyboard stop with a name and an inset ring', a
   expect(present(host.querySelector('#sidebar-scroll-hint'), 'scroll hint').textContent).toContain('Scrollable');
   root.unmount();
   host.remove();
+  /* The inset ring plus its forced-colors counterpart (see the think-block
+     test above): the author ring draws inside the clipped column, the forced
+     one keeps the inset offset with the system Highlight color. */
   const ring = SERVED_STYLESHEET.match(/\.agave-scroll:focus-visible\{[^}]*\}/gu);
-  expect(ring).toHaveLength(1);
+  expect(ring).toHaveLength(2);
   expect(present(ring, 'scroll region focus rule')[0]).toContain('outline-offset:-2px');
+  expect(present(ring, 'scroll region focus rule')[1]?.toLowerCase()).toContain('highlight');
 });
 
 test('the /help hint keeps its visible words in its accessible name', async () => {

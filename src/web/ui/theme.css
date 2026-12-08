@@ -652,6 +652,39 @@
     background: CanvasText;
   }
 
+  /* The custom focus ring and borders use author colors that forced-colors
+     mode drops, leaving keyboard focus invisible (WCAG 2.4.7 / 1.4.11).
+     Highlight is the system focus color; ButtonFace on the thumb keeps the
+     slider's value readable without author color. */
+  :where(button, a, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .agave-scroll:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .agave-prose .think-block summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  input[type="range"] {
+    accent-color: Highlight;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    background: ButtonFace;
+    border-color: ButtonText;
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    background: ButtonFace;
+    border-color: ButtonText;
+  }
+
   /* The faint placeholder sits below the forced palette's floor in high
      contrast themes, so the field reads as unlabeled until typed into. The
      label and hint carry the name; this keeps the prompt itself legible. */

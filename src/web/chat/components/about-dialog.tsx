@@ -1,4 +1,4 @@
-import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
 import { Mark } from '../../ui/icons';
 import { fmtCtx } from '../format';
 import { cn } from '../../ui/cn';
@@ -49,6 +49,7 @@ export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSiz
         <Mark />
         About Agave
       </DialogTitle>
+      <DialogDescription className="mb-2">Running configuration, context use, and where conversations are stored.</DialogDescription>
       <div className="text-sm leading-relaxed text-muted-foreground">
         <Section>System</Section>
         <dl>
