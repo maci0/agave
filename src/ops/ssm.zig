@@ -1,6 +1,7 @@
 //! SSM (State Space Model) utility kernels.
 //! Provides shared causal conv1d with SiLU activation and ring-buffer state, used by
-//! Qwen3.5 (DeltaNet) and Nemotron-H (Mamba-2) architectures.
+//! Qwen3.5 (DeltaNet) across CPU and GPU backends. The Mamba-2 recurrence below
+//! has tests only: its Nemotron-H/Nano callers were removed, so no model dispatches it.
 
 const std = @import("std");
 const math_ops = @import("math.zig");

@@ -167,9 +167,7 @@ Agave's tokenizer (`src/tokenizer/bpe.zig`) supports both:
 | Model | Vocab Size | Avg Tokens/Word | Encoding |
 |-------|:----------:|:---------------:|----------|
 | Qwen 3.5 | 248,320 | ~1.3 | BPE (GPT-2 style, byte-level) |
-| Gemma 3/4 | 262,144 | ~1.1 | SentencePiece |
-| GPT-OSS | 201,088 | ~1.3 | BPE |
-| GLM-4 | 154,880 | ~1.3 | BPE |
+| Gemma 4 | 262,144 | ~1.1 | SentencePiece |
 
 Larger vocabularies encode text more efficiently (fewer tokens per sentence) but increase the embedding table size, a 256K vocabulary with 4096-dim embeddings takes 4 GB in FP32.
 
@@ -271,7 +269,7 @@ Embedding lookup is so simple that CPU memcpy is faster than GPU **dispatch** ov
 
 The table may be **quantized** (compressed to lower **precision**, fewer bits per number, less accurate, formats like Q4_0 or BF16 to save memory). The implementation **dequantizes** (converts back to full precision) on the fly during the lookup.
 
-Gemma3 scales embeddings by `sqrt(n_embd)` after lookup, **amplifying the signal** (making the values larger to increase their influence) for its architecture.
+Gemma 4 scales embeddings by `sqrt(n_embd)` after lookup (`embd_scale` in `src/models/gemma4.zig`), **amplifying the signal** (making the values larger to increase their influence) for its architecture.
 
 ## Vocabulary Projection
 
@@ -279,7 +277,7 @@ At the end of the forward pass, we need to go back from a vector to token probab
 
 This is the **largest single GEMV** (matrix-vector multiply, multiplying a weight matrix by a single hidden state vector) in the model, for a 128K-token vocabulary, it's 128K output rows.
 
-For models with **tied embeddings** (Gemma3), the output weight matrix is the same as the embedding table (reusing the same parameters for both input and output), saving memory.
+For models with **tied embeddings** (such as Gemma 4 variants whose GGUF carries no separate output tensor), the output weight matrix is the same as the embedding table (reusing the same parameters for both input and output), saving memory.
 
 After projection, **argmax** (the operation that finds the index of the maximum value) over the logits gives the predicted next token ID.
 
@@ -308,7 +306,7 @@ flowchart LR
     Raw -->|"argmax"| Best
     Best --> Decode
 
-    subgraph TiedEmbed["Tied Embeddings (Gemma3)"]
+    subgraph TiedEmbed["Tied Embeddings (Gemma 4)"]
         direction LR
         Shared["Single weight matrix\n[vocab_size × n_embd]\nshared by input + output"]:::optional
         Saving["Memory saved:\nvocab_size × n_embd × dtype_bytes\n128K × 4096 × 2 bytes = 1 GB"]:::optional

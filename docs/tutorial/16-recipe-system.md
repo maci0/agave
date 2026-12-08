@@ -116,15 +116,12 @@ presets = [
       recipe: { name: "Gemma Q4 Metal", temperature: 0.7, top_p: 0.95,
                 repeat_penalty: 1.05, max_tokens: 1024 } },
 
-    # large MoE on Metal, conservative to avoid OOM
-    { arch_prefix: "gpt", backend: "Metal", quant: "",   # any quantization
-      recipe: { name: "GPT-OSS Metal", temperature: 0.5, top_p: 0.9,
-                max_tokens: 512, ctx_size: 2048 } },       # limit context to prevent OOM
+    # DeepSeek V4 Flash and Llama 4: backend-agnostic repeat-penalty defaults
+    { arch_prefix: "deepseek4", backend: "", quant: "",
+      recipe: { name: "DeepSeek V4 Flash", repeat_penalty: 1.0 } },
 
-    # GLM-4, needs repeat penalty to avoid greedy loops
-    { arch_prefix: "glm4", backend: "", quant: "",
-      recipe: { name: "GLM-4 generic", temperature: 0.7, repeat_penalty: 1.1,
-                max_tokens: 1024 } },
+    { arch_prefix: "llama4", backend: "", quant: "",
+      recipe: { name: "Llama 4 generic", repeat_penalty: 1.1 } },
 
     # CPU-only, smaller batches, lower context
     { arch_prefix: "", backend: "CPU", quant: "",         # any model
@@ -546,11 +543,11 @@ presets = [
 
 ```text
 recipe = {
-  name: "GPT-OSS Metal"
-  temperature: 0.5,   # set (model-specific optimal)
-  top_p: null,        # omit (user should choose based on use case)
-  max_tokens: 512,    # set (reasonable limit)
-  ctx_size: 2048,     # set (prevents OOM on 64GB machines)
+  name: "Qwen3.5 Q4 Metal"
+  temperature: 0.6,   # set (model-specific optimal)
+  top_p: 0.9,         # set
+  max_tokens: 1024,   # set (reasonable limit)
+  ctx_size: null,     # omit (use the model default)
 }
 ```
 
@@ -572,23 +569,20 @@ recipe = {
 
 **Rationale:** CPU is slower. Limit max_tokens for faster response. Lower ctx_size to fit in L3 cache.
 
-### GPT-OSS (MoE, Conservative)
+### DeepSeek V4 Flash (no repeat penalty)
 
 ```text
-{ arch_prefix: "gpt",
-  backend: "Metal",
+{ arch_prefix: "deepseek4",
+  backend: "",
   quant: "",
   recipe: {
-    name: "GPT-OSS Metal",
-    temperature: 0.5,   # lower temp for reasoning model
-    top_p: 0.9,
-    ctx_size: 2048,      # MoE uses more memory, limit context
-    max_tokens: 512,     # prevent excessive generation
+    name: "DeepSeek V4 Flash",
+    repeat_penalty: 1.0,
   },
 }
 ```
 
-**Rationale:** MoE models use more VRAM (8-16 experts). Limit context to prevent OOM. Lower temperature for reasoning tasks.
+**Rationale:** DeepSeek V4 Flash uses greedy decoding and the official chat sampling, so no V2 repeat penalty applies. The `deepseek_v4` and `dflash` prefixes carry the same recipe in `src/recipe.zig`.
 
 ## Advanced Features
 
@@ -634,10 +628,10 @@ test "recipe match exact":
     assert r.name == "Qwen3.5 Q4 Metal"
     assert approxEqual(r.temperature, 0.6)
 
-test "recipe match glm4 gets GLM-4 recipe":
-    r = Recipe.match("glm4", "CPU", "Q4_0") orelse Recipe.default
-    assert r.name == "GLM-4 generic"
-    assert approxEqual(r.repeat_penalty, 1.1)
+test "recipe match deepseek4 does not use V2 penalty":
+    r = Recipe.match("deepseek4", "CPU", "Q4") orelse Recipe.default
+    assert r.name == "DeepSeek V4 Flash"
+    assert approxEqual(r.repeat_penalty, 1.0)
 
 test "recipe match falls through to CPU generic":
     r = Recipe.match("unknown_cpu_arch", "CPU", "Q4_0") orelse Recipe.default
