@@ -269,6 +269,19 @@ fn eprint(comptime fmt: []const u8, args: anytype) void {
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 
+/// Copy `raw` into `buf` with control and escape bytes replaced by '?'.
+/// Remote listing names (GGUF/safetensors filenames, repo) are already
+/// allowlisted at parse time; this is the display-side guard so a crafted
+/// listing from a mirror or proxy cannot forge terminal/log lines
+/// (CWE-117) via `printFileList` stdout, which scripts consume.
+fn sanitizeDisplay(raw: []const u8, buf: []u8) []const u8 {
+    const n = @min(raw.len, buf.len);
+    for (raw[0..n], 0..) |c, i| {
+        buf[i] = if (c < 0x20 or c == 0x7f) '?' else c;
+    }
+    return buf[0..n];
+}
+
 /// Write bytes to a file handle via posix write.
 fn fileWrite(file: Io.File, bytes: []const u8) void {
     _ = std.posix.system.write(file.handle, bytes.ptr, bytes.len);
@@ -791,11 +804,13 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
         fileWrite(stdout, "GGUF:\n");
         for (files) |f| {
             const size_gb = @as(f64, @floatFromInt(f.size)) / bytes_per_gb;
+            var name_buf: [256]u8 = undefined;
+            const name = sanitizeDisplay(f.filename, &name_buf);
             var buf: [print_buf_size]u8 = undefined;
             if (f.size > 0) {
-                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ f.filename, size_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ name, size_gb }) catch continue);
             } else {
-                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{f.filename}) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{name}) catch continue);
             }
         }
     }
@@ -806,11 +821,13 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
         const total_gb = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gb;
         fileWrite(stdout, std.mem.print(&buf, "SafeTensors:  {d} shard(s)  ({d:.1} GB total)\n", .{ st.shards.len, total_gb }) catch "SafeTensors:\n");
         for (st.shards, st.shard_sizes) |shard, size| {
+            const shard_gb = @as(f64, @floatFromInt(size)) / bytes_per_gb;
+            var name_buf: [256]u8 = undefined;
+            const name = sanitizeDisplay(shard, &name_buf);
             if (size > 0) {
-                const shard_gb = @as(f64, @floatFromInt(size)) / bytes_per_gb;
-                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ shard, shard_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ name, shard_gb }) catch continue);
             } else {
-                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{shard}) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{name}) catch continue);
             }
         }
         if (st.has_config) fileWrite(stdout, "  config.json\n");
@@ -2630,4 +2647,10 @@ test "detectGgufShardCount rejects a count past max_gguf_shards" {
     try std.testing.expectError(error.TooManyShards, detectGgufShardCount("m-00001-of-4294967295.gguf"));
     try std.testing.expectEqual(@as(u32, max_gguf_shards), try detectGgufShardCount("m-00001-of-99999.gguf"));
     try std.testing.expectEqual(@as(u32, 0), try detectGgufShardCount("m-00001-of-00001.gguf"));
+}
+
+test "sanitizeDisplay blanks control and escape bytes" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a??b?[31mc?d", sanitizeDisplay("a\r\nb\x1b[31mc\x7fd", &buf));
+    try std.testing.expectEqualStrings("model.gguf", sanitizeDisplay("model.gguf", &buf));
 }
