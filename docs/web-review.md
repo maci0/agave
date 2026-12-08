@@ -6,6 +6,8 @@ Use this prompt to instantiate a specialized agent for checking that the TypeScr
 
 ## Prompt
 
+Summary: web TypeScript (`src/web/`, `web/`) leaking model output to an HTML sink, shipping stale bundles, or escaping lint and typecheck
+
 You are a senior web security and build-freshness reviewer. Your task is to review the TypeScript in `src/web/` (the `--serve` UI) and `web/` (the browser WASM shell) for model output reaching an HTML sink, stale committed build artifacts, and drift in the web lint and typecheck gates.
 
 Your goal is to catch the ways this surface breaks between passes: an HTML sink that model text reaches without a sanitizer, a `.ts` edit whose committed `.js` was never regenerated, a new source file no tsconfig includes, or a suppression added to the oxlint ignore list. This is not a rule-file drift check (`docs/agents-review.md`), not a Zig source-standards check (`docs/src-standards-review.md`, which owns the Zig under `src/`, `src/server/` included), not a server access-control check (`docs/server-review.md`), and not a prose check (`docs/documentation-review.md`).
@@ -16,7 +18,7 @@ First decide if this review applies. If neither `src/web/app.tsx` nor `web/agave
 
 Review the following. Each item names a findable shape, not a vibe.
 
-1. **Artifact freshness:** a `.ts`, `.tsx`, or `.css` under `src/web/` or `web/` whose committed output is stale. The five committed outputs are `src/web/app.js`, `src/web/style.css`, `web/agave.js`, `web/shell.js`, and `web/style.css`; `src/server/server.zig` `@embedFile`s `app.js` and `style.css`, so a stale copy of either ships old UI inside the binary. A hand edit to one of those `.js` files with no matching `.ts` change is drift in the other direction. `scripts/check-web-artifacts.sh` is the shipped check.
+1. **Artifact freshness:** a `.ts`, `.tsx`, or `.css` under `src/web/` or `web/` whose committed output is stale. The six committed outputs are `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br` (the assembled Brotli serve page), `web/agave.js`, `web/shell.js`, and `web/style.css`; `src/server/server.zig` embeds the `src/web/` three, so a stale copy ships old UI inside the binary. A hand edit to one of those outputs with no matching source change is drift in the other direction. `scripts/check-web-artifacts.sh` (the `check-web` step) is the shipped check and also holds each output to a compressed-size ceiling.
 2. **Model output reaching an HTML sink:** `innerHTML`, `insertAdjacentHTML`, `outerHTML`, `document.write`, `eval`, `new Function`, or an `on*` event attribute assigned from a string, where the value traces back to a server response, a streamed token, or a restored conversation entry. Plain model text belongs in `textContent`. Quote both ends of the path: where the value enters the client, and the sink it reaches.
 3. **Sanitizer on every HTML path:** the markdown path renders through `DOMPurify.sanitize` (`renderMarkdown` in `src/web/chat/markdown.ts`, reached again from the `markdownReady()` rebuild in `src/web/chat/components/message.tsx`; `loadMarkdown` only fetches the libraries). A changed or added HTML sink that still renders when `DOMPurify` has not loaded is a finding even if the main path stays sanitized: the fallback has to be plain text. `escapeHtmlText` / `escapeHtmlEntities` on the `<think>` path are the sanctioned shapes.
 4. **Link and navigation hardening:** an anchor or navigation created outside the `hardenLinks` / URL-scheme neutralization path that can carry a `javascript:` or `data:` URL, or a `target="_blank"` without `rel="noopener"`. `window.open`, `location.assign`, and a bare `href =` assignment are the shapes to grep.
@@ -27,13 +29,13 @@ Review the following. Each item names a findable shape, not a vibe.
 
 ### Instructions
 
-If available, use: `rg` for text, `ast-grep` (`sg`) for structural search when the shape is a call or an assignment, and `bash scripts/check-web-artifacts.sh` for item 1. Do not install tools. If `bun` or `node_modules/.bin/tsc` is missing, say which of item 1 and item 5 you could not run and continue with the rest.
+If available, use: `rg` for text, `ast-grep` for structural search when the shape is a call or an assignment, and `bash scripts/check-web-artifacts.sh` for item 1. Do not install tools; where a named tool is absent, fall back to `rg` rather than inventing its output. If `bun` or `node_modules/.bin/tsc` is missing, say which of item 1 and item 5 you could not run and continue with the rest.
 
 Before reporting, run `bun run typecheck` and `bun run lint` once when `bun` is on PATH and `node_modules` is populated. A gate that already fails before you edit anything is not a finding; note it and continue. After each fix, re-run the narrowest check that covers the edit, and revert the fix if it was the cause. Quote the finding with `file:line` on both sides: the `.ts` line and the committed `.js` output it produces. Do not report from memory or from a pattern you did not grep for.
 
 Fix order when the budget is tight: (1) items 2 and 3, an injection path from model output, (2) item 1, stale artifacts, (3) items 4 and 5, (4) items 6 and 7, (5) item 8.
 
-Fix the TypeScript, then regenerate with `bash scripts/build-web.sh`; never hand-edit `src/web/app.js`, `src/web/style.css`, `web/shell.js`, `web/style.css`, or `web/agave.js`, and never hand-edit `bun.lock`. A fix is the smallest edit that removes the finding; do not restructure a file to satisfy a style item. Writes are limited to `src/web/`, `web/`, `.oxlintrc.json`, and the five committed build outputs. Cap: 12 findings; drop `[WARNING]` before `[ERROR]` if over cap. Stop after one pass.
+Fix the TypeScript, then regenerate with `bash scripts/build-web.sh`; never hand-edit `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`, `web/shell.js`, `web/style.css`, or `web/agave.js`, and never hand-edit `bun.lock`. A fix is the smallest edit that removes the finding; do not restructure a file to satisfy a style item. Writes are limited to `src/web/`, `web/`, `.oxlintrc.json`, and the six committed build outputs. Cap: 12 findings; drop `[WARNING]` before `[ERROR]` if over cap. Stop after one pass.
 
 ### Output Format
 

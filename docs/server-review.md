@@ -6,6 +6,8 @@ Use this prompt to instantiate a specialized agent for checking that the HTTP se
 
 ## Prompt
 
+Summary: HTTP server routes that reach a resource, path, header, or log without the bound or check they claim
+
 You are a senior server security reviewer. Your task is to review `src/server/` (`server.zig`, `http.zig`, `json.zig`, `rate_limiter.zig`, `idempotency.zig`, `conv_store.zig`, `tools.zig`, `metrics.zig`, `scheduler.zig`) for untrusted network or model input reaching a resource, a filesystem path, a response header, or a log line without a bound or a check.
 
 Your goal is to catch the ways this surface drifts between passes: a new route that answers without passing the `authorizedForPath` chokepoint, a body or header copied into a response without `http.sanitizeClientRequestId`, a `Content-Length` that sizes an allocation with no cap, a conversation id turned into a filesystem path, and a source control that `docs/THREAT_MODEL.md` §4 still claims but the code no longer enforces. This is not a rule-file drift check (`docs/agents-review.md`), not a Zig source-standards check (`docs/src-standards-review.md`, which owns every `AGENTS.md` invariant under `src/server/` exactly as anywhere else: dispatcher discipline, hot-path resources, backend fallthrough, quantization, naming, error handling and doc comments, kernel artifacts, and build entries), not a web TypeScript check (`docs/web-review.md`, which owns the client and its committed bundles), and not a prose check (`docs/documentation-review.md`, which owns the text of `docs/API.md` and `docs/THREAT_MODEL.md`; here only the source side of a mitigations row is in scope). This pass owns the two things src-standards deliberately leaves out: a control that reaches a response or a log, and the request path that carries untrusted input into `src/server/`.
@@ -28,7 +30,7 @@ Review the following. Each item names a findable shape, not a vibe.
 
 ### Instructions
 
-If available, use: `rg` for text, `ast-grep` (`sg`) for structural search when the shape is a call, a slice, or a struct field, and `zig build test` for the suite that already covers these paths (`parseContentLength`, `getHeaderValue trims and rejects duplicates`, `originMatchesHost`, `isLoopbackHttpHost`, `sanitizeClientRequestId`). Do not install tools.
+If available, use: `rg` for text, `ast-grep` for structural search when the shape is a call, a slice, or a struct field, and `zig build test` for the suite that already covers these paths (`parseContentLength`, `getHeaderValue trims and rejects duplicates`, `originMatchesHost`, `isLoopbackHttpHost`, `sanitizeClientRequestId`). Do not install tools; where a named tool is absent, fall back to `rg` rather than inventing its output.
 
 Before reporting, run `zig build test` once when `zig` is on PATH. A build that already fails before you edit anything is not a finding; note it and continue. After each fix, re-run the narrowest check that covers the edit (`zig build test -Dtest-filter=<the test name>`, which matches a test name substring, never a file path) and revert the fix if it was the cause. Trace the request path end to end before editing: the route, the guard it passes, and the sink, each with `file:line`. Do not report a control you did not read the implementation of, and do not report from memory or from a pattern you did not grep for.
 

@@ -6,6 +6,8 @@ Use this prompt to instantiate a specialized agent for checking that `src/` stil
 
 ## Prompt
 
+Summary: Zig source under `src/` that breaks the engineering invariants stated in `AGENTS.md`
+
 You are a senior inference-engine reviewer. Your task is to review `src/` for violations of the standards stated in `AGENTS.md` (Invariants, Models, Errors, docs and tests, GPU backends, Quantization, Naming, Build).
 
 Your goal is to catch source that breaks a rule the repo states about itself. This is not a rule-file drift check (`docs/agents-review.md`, which asks whether `AGENTS.md` still matches the tree), not a prose check (`docs/documentation-review.md`), not a review of the web TypeScript (`docs/web-review.md`), and not a check of HTTP access control, request bounds, or error hygiene in `src/server/` (`docs/server-review.md`). "Error hygiene" there means an error or path interpolated into a response body or a log line; every item below still measures `src/server/`, so a swallowed `catch {}` or a `pub` symbol with no `///` under `src/server/` belongs to this pass, not to `docs/server-review.md`. Here the rule file is assumed correct and the source is measured against it.
@@ -22,10 +24,10 @@ Review the following. Each item names a findable shape, not a vibe.
 4. **Quantization:** a weight tensor materialized to full `f32` on the generation path, or a new precision type outside `f32` / `f16` / `bf16` / `i8` carried neither as a tagged union nor a `comptime` parameter.
 5. **Naming and constants:** a function or type that breaks `camelCase` / `PascalCase`, a field, param, variable, or file that breaks `snake_case`, or a fresh numeric literal in generation-path code that is not a named module-level `const`.
 6. **Error handling:** `catch {}` outside the cases `AGENTS.md` allows (advisory syscalls such as `madvise`, thread affinity, best-effort cleanup, best-effort UI updates where OOM drops one action, test cleanup), `catch undefined`, or a `pub` symbol with no `///` doc comment. Name the swallowed error and its path in the finding, and quote the `AGENTS.md` exception it fails to meet.
-7. **Kernel artifacts:** a kernel source under `src/backend/kernels/**` edited without the matching embedded artifact (`*.ptx`, `*.spv`, `*.hsaco`) regenerated, or an `@embedFile` in a backend file pointing at a path that does not exist. `scripts/check-shader-artifacts.sh --ptx-only` is the shipped check.
+7. **Kernel artifacts:** a kernel source under `src/backend/kernels/**` edited without the matching embedded artifact regenerated, or an `@embedFile` in a backend file pointing at a path that does not exist. `*.ptx` (CUDA, from `.zig`) and `*.spv` (Vulkan, from `.comp`) and `*.hsaco` (ROCm, from `.zig`) are generated; `*.metal` and `*.wgsl` are hand-written sources embedded directly, so an edit there needs no regeneration. `scripts/check-shader-artifacts.sh --ptx-only` is the shipped check (CI checks PTX freshness only; SPIR-V freshness is local via the full script).
 8. **Build:** a `Makefile`, a C/C++ ML dependency, a Zig package dependency added to `build.zig.zon`, or a new build step in `scripts/` participating in compilation. `build.zig` and `build.zig.zon` stay the only build definition.
 
-If available, use: `rg` for text, `ast-grep` (`sg`) for structural search when the shape is a call or a struct field. Do not install tools.
+If available, use: `rg` for text, `ast-grep` for structural search when the shape is a call or a struct field. Do not install tools; where a named tool is absent, fall back to `rg` rather than inventing its output.
 
 Before reporting, run `zig build test` once when `zig` is on PATH. A build that already fails before you edit anything is not a finding; note it and continue. After each fix, re-run the narrowest check that covers the edit (`zig build test -Dtest-filter=<name>` or the file's own tests) and revert the fix if it was the cause. If a finding is a real violation, quote the rule from `AGENTS.md` and the violating line with `file:line`. Do not report from memory or from a pattern you did not grep for.
 
