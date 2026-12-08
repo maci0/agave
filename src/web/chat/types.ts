@@ -66,6 +66,16 @@ export type Bubble = {
   phase: 'thinking' | 'streaming' | 'done' | 'error';
   error?: string;
   stats?: StreamStats;
+  /** Client-only reply (slash command output) that never reached the server
+   *  log. It must not offer Regenerate: the regenerate route pops the last
+   *  stored assistant turn, which is a different message. */
+  local?: boolean;
+  /** This turn was sent to the regenerate route, which already popped the
+   *  previous stored reply before generating. Its Retry may post there again
+   *  under the same key; a failed regular chat turn may not, because its user
+   *  turn was rolled back (or was never stored) and a regenerate would pop
+   *  the answer before it instead. */
+  fromRegenerate?: boolean;
 };
 
 /** A transient message under the log. Errors are alerts, everything else is a

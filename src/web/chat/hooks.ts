@@ -202,7 +202,7 @@ export const useBubbleLog = (): LogApi => {
 
   const dropLastAssistant = useCallback(() => {
     setBubbles((previous) => {
-      const index = previous.map((bubble) => bubble.role === 'assistant').lastIndexOf(true);
+      const index = previous.map((bubble) => bubble.role === 'assistant' && bubble.local !== true).lastIndexOf(true);
       return index === -1 ? previous : previous.filter((_bubble, at) => at !== index);
     });
   }, []);
@@ -229,7 +229,8 @@ export const useBubbleLog = (): LogApi => {
 
   const lastAssistantId = useMemo(() => {
     for (let index = bubbles.length - 1; index >= 0; index -= 1) {
-      if (bubbles[index]?.role === 'assistant') { return bubbles[index]?.id ?? null; }
+      const bubble = bubbles[index];
+      if (bubble?.role === 'assistant' && bubble.local !== true) { return bubble.id; }
     }
     return null;
   }, [bubbles]);
@@ -334,7 +335,9 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
     inFlight.current = true;
     const requestId = retryKey ?? newRequestId();
     if (retryKey === undefined) { failedKey.current = null; }
-    const turnId = log.addTurn({ role: 'assistant', text: '', phase: 'thinking' });
+    const turnBubble: Omit<Bubble, 'id'> = { role: 'assistant', text: '', phase: 'thinking' };
+    if (url === '/v1/chat/regenerate') { turnBubble.fromRegenerate = true; }
+    const turnId = log.addTurn(turnBubble);
     /* Start the markdown fetch alongside the request: by the last
        chunk, marked and DOMPurify are normally already in place. */
     void loadMarkdown();

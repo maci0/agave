@@ -1435,3 +1435,40 @@ test('a failed create retries under its first idempotency key', async () => {
   root.unmount();
   host.remove();
 });
+
+test('a slash reply is not the regenerate target, and its drop keeps the real answer', async () => {
+  /* Slash output is client-only: it never reached the server log. Offering
+     Regenerate on it posted to a route that pops the last stored assistant
+     turn, deleting the real answer above it and leaving the slash reply
+     standing as if it were the model output. The log now marks such replies
+     local, lastAssistantId skips them, and dropLastAssistant removes the
+     stored turn they were mistaken for. */
+  const { createRoot } = await import('react-dom/client');
+  const { useBubbleLog } = await import('./chat/hooks');
+  const host = mountHost();
+  const root = createRoot(host);
+  // SAFETY: the ref object is written only by the Probe below, which assigns the hook's log on every render, so it holds that log after the first mount.
+  const apiRef = { current: null as ReturnType<typeof useBubbleLog> | null };
+  const Probe = function Probe(): null {
+    apiRef.current = useBubbleLog();
+    return null;
+  };
+  root.render(<Probe />);
+  expect(await waitFor(() => apiRef.current !== null)).toBe(true);
+  const live = () => present(apiRef.current, 'bubble log');
+
+  live().append(live().allocate({ role: 'user', text: 'hello', phase: 'done' }));
+  live().append(live().allocate({ role: 'assistant', text: 'the real answer', phase: 'done' }));
+  live().append(live().allocate({ role: 'user', text: '/help', phase: 'done' }));
+  live().append(live().allocate({ role: 'assistant', text: 'Commands: ...', phase: 'done', local: true }));
+  expect(await waitFor(() => live().lastAssistantId !== null)).toBe(true);
+
+  const realAnswer = present(live().bubbles.find((bubble) => bubble.text === 'the real answer'), 'real answer bubble');
+  expect(live().lastAssistantId).toBe(realAnswer.id);
+
+  live().dropLastAssistant();
+  expect(await waitFor(() => live().bubbles.every((bubble) => bubble.text !== 'the real answer'))).toBe(true);
+  expect(live().bubbles.some((bubble) => bubble.local === true)).toBe(true);
+  root.unmount();
+  host.remove();
+});

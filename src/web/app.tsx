@@ -36,6 +36,7 @@ const HELP_TEXT = [
   '- `/stats`: Toggle generation statistics',
   '- `/context` / `/ctx`: Show context window usage',
   '- `/model`: Show model name',
+  '- `/regenerate`: Re-run the last message and replace its answer',
   '- `/help`: Show this help',
   '',
   '**Shortcuts:**',
@@ -49,7 +50,7 @@ const HELP_TEXT = [
 /** Every slash command `runSlash` accepts, for the unknown-command reply. One
  *  list, so the reply cannot name a command the handler refuses, and a typo a
  *  command away is pointed at it the way the REPL points at its own. */
-const SLASH_COMMANDS = ['/clear', '/reset', '/stats', '/context', '/ctx', '/model', '/help'] as const;
+const SLASH_COMMANDS = ['/clear', '/reset', '/stats', '/context', '/ctx', '/model', '/regenerate', '/help'] as const;
 
 /** Within two substitutions, or one insertion or deletion, of `b`. */
 const closeSlashMatch = (a: string, b: string): boolean => {
@@ -243,6 +244,22 @@ const regenerateKey = (turn: ReturnType<typeof useChatTurn>, bubbles: ReturnType
   return failedId !== null && last?.role === 'assistant' && last.phase === 'error' ? failedId : undefined;
 };
 
+/** Whether a regenerate can replay from this log. Needs a stored assistant
+ *  reply to pop (done, preceded by its user turn), a stored user turn at the
+ *  end (a failed send whose user turn survived), or a failed regenerate
+ *  (already popped, so its Retry replays under the same key). A failed
+ *  regular turn is none of those: its user turn was rolled back, so posting
+ *  there 400s or pops the answer before it. Client-only slash replies are
+ *  skipped: they were never stored. */
+const canRegenerateFrom = (bubbles: ReturnType<typeof useBubbleLog>['bubbles']): boolean => {
+  const stored = bubbles.filter((bubble) => bubble.local !== true);
+  const last = stored.at(-1);
+  if (last === undefined) {return false;}
+  if (last.role === 'user') {return true;}
+  if (last.phase === 'error' && last.fromRegenerate === true) {return true;}
+  return last.phase === 'done' && stored.at(-2)?.role === 'user';
+};
+
 /** The markdown export, the log downloaded as `agave-chat-<date>.md`. Defined
  *  after its caller here only because lint reads const order top-down; the
  *  call above runs after module init either way. */
@@ -250,7 +267,9 @@ const useExportConversation = ({ log, pushToast }: {
   log: ReturnType<typeof useBubbleLog>;
   pushToast: PushToast;
 }) => useCallback(() => {
-  const markdown = log.bubbles.map((bubble) =>
+  /* Local slash replies were never sent to the server, so an export that
+     carried them read as model output the conversation never had. */
+  const markdown = log.bubbles.filter((bubble) => bubble.local !== true).map((bubble) =>
     `## ${bubble.role === 'user' ? 'User' : 'Assistant'}\n\n${bubble.text.trim()}\n\n`
   ).join('');
   if (log.bubbles.length === 0) { pushToast('Nothing to export.', 'info'); return; }
@@ -281,9 +300,41 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
   pushToast: PushToast;
   focusComposer: () => void;
 }) => {
+  const regenerate = useCallback(() => {
+    /* Drop the reply only for a turn that will actually run. Popping first on a
+       refused duplicate would delete the live turn's bubble and leave no
+       request to replace it. `busy` reads the same latch `send` checks, so it
+       holds before the re-render that sets `turn.streaming`. The drop has to
+       precede `send`, which appends the new turn's own bubble.
+       Retry after a failure reuses the failed turn's key: the first attempt
+       already popped the server reply, so a fresh key would pop a second.
+
+       A regenerate needs a stored assistant reply to pop, or a stored user
+       turn at the end (a failed send whose user turn survived). A failed
+       regular turn is neither: its user turn was rolled back, so posting
+       there 400s, or pops the answer before it under the wrong question.
+       A failed regenerate already popped, so its Retry replays there under
+       the same key. Client-only slash replies are skipped throughout.
+       Refuse here and name the way onward instead of posting blind. */
+    if (turn.busy()) {return;}
+    if (!canRegenerateFrom(log.bubbles)) {
+      pushToast(log.bubbles.length === 0
+        ? 'Nothing to regenerate yet. Send a message first.'
+        : 'Nothing to regenerate from. Send a new message to continue.', 'info');
+      return;
+    }
+    const retryKey = regenerateKey(turn, log.bubbles);
+    log.dropLastAssistant();
+    turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate', retryKey);
+    /* The key that was pressed unmounts with the dropped reply, so focus
+       falls to the body unless it is moved here (WCAG 2.4.3): the composer
+       field, which stays editable mid-turn, is where the reader goes next. */
+    focusComposer();
+  }, [focusComposer, log, pushToast, settings.sampling, turn]);
+
   const runSlash = useCallback((text: string) => {
     const reply = function (message: string) {
-      log.append(log.allocate({ role: 'assistant', text: message, phase: 'done' }));
+      log.append(log.allocate({ role: 'assistant', text: message, phase: 'done', local: true }));
     };
     if (text === '/help') { reply(HELP_TEXT); return; }
     if (text === '/stats') { settings.toggleStats(); reply(`Statistics ${settings.showStats ? 'disabled' : 'enabled'}.`); return; }
@@ -298,6 +349,7 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
       return;
     }
     if (text === '/context' || text === '/ctx') { reportContext(reply, model); return; }
+    if (text === '/regenerate') { regenerate(); return; }
     /* Unknown command: give feedback like the REPL does, rather than
        silently sending the "/..." text to the model as a message. A mistyped
        command names the one it was probably meant to be, the way the REPL
@@ -305,7 +357,7 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     const suggestion = suggestSlashCommand(text);
     reply(`Unknown command: \`${text}\`\n\n${suggestion === null ? '' : `Did you mean \`${suggestion}\`?\n\n`}Type \`/help\` to see the available commands.`);
     announce(`Unknown command ${text}`);
-  }, [announce, convs, focusComposer, log, model, settings]);
+  }, [announce, convs, focusComposer, log, model, regenerate, settings]);
 
   const submitMessage = useCallback((text: string, attached: string | null) => {
     if (turn.busy()) {return;}
@@ -322,24 +374,6 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     focusComposer();
     if (text.startsWith('/')) { runSlash(text); } else { turn.send(chatRequestBody(text, attached, settings.sampling), 'Failed to get response'); }
   }, [focusComposer, image, log, pushToast, settings.sampling, turn]);
-
-  const regenerate = useCallback(() => {
-    /* Drop the reply only for a turn that will actually run. Popping first on a
-       refused duplicate would delete the live turn's bubble and leave no
-       request to replace it. `busy` reads the same latch `send` checks, so it
-       holds before the re-render that sets `turn.streaming`. The drop has to
-       precede `send`, which appends the new turn's own bubble.
-       Retry after a failure reuses the failed turn's key: the first attempt
-       already popped the server reply, so a fresh key would pop a second. */
-    if (turn.busy()) {return;}
-    const retryKey = regenerateKey(turn, log.bubbles);
-    log.dropLastAssistant();
-    turn.send(regenerateBody(settings.sampling), 'Failed to regenerate', '/v1/chat/regenerate', retryKey);
-    /* The key that was pressed unmounts with the dropped reply, so focus
-       falls to the body unless it is moved here (WCAG 2.4.3): the composer
-       field, which stays editable mid-turn, is where the reader goes next. */
-    focusComposer();
-  }, [focusComposer, log, settings.sampling, turn]);
 
   const exportConversation = useExportConversation({ log, pushToast });
 

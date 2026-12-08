@@ -494,3 +494,35 @@ test('cancelling a file load before the engine lands keeps the model out', async
   expect(await transcriptHolds('Model load cancelled.')).toBe(true);
   expect(gated.hasModel).toBe(false);
 }, 30_000);
+
+test('clear asks in the page, and cancel leaves the transcript standing', async () => {
+  /* A native confirm loses the reader's place, breaks the visual language,
+     and in an embedded frame often returns false without showing, so Clear
+     read as a dead key. The header now arms an in-page confirm: the first
+     press only asks, Cancel stands the transcript down, and only the
+     explicit confirm press clears it. */
+  stubEngineHost();
+  let nativeAsked = 0;
+  globalThis.confirm = function () { nativeAsked += 1; return true; };
+  await mountShell();
+
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+
+  clickButtonLabelled('Clear');
+  expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') !== null)).toBe(true);
+  expect(transcriptText()).toContain('Loaded: stub-model');
+  expect(nativeAsked).toBe(0);
+
+  clickButtonLabelled('Keep');
+  expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') === null)).toBe(true);
+  expect(transcriptText()).toContain('Loaded: stub-model');
+
+  clickButtonLabelled('Clear');
+  expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') !== null)).toBe(true);
+  clickButtonLabelled('Clear it');
+  expect(await waitFor(() => !transcriptText().includes('Loaded: stub-model'))).toBe(true);
+  expect(nativeAsked).toBe(0);
+}, 30_000);

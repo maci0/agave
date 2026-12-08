@@ -376,7 +376,29 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
  *  the disabled reasons. `disabled` while busy but always mounted:
  *  removing it on clear shifted the header layout and made the remaining
  *  controls jump. */
-const ShellHeader = ({ busy, hasMessages, onClear }: { busy: boolean; hasMessages: boolean; onClear: () => void }) => (
+/** The product line, and the control that clears the transcript.
+ *  Disabled on an empty transcript, matching the serve UI's clear key: an
+ *  enabled clear that silently does nothing (or asks to confirm nothing)
+ *  is the dead end the serve UI already names. A failed model load leaves
+ *  a transcript the reader still needs to clear, so `ready` must not join
+ *  the disabled reasons. `disabled` while busy but always mounted:
+ *  removing it on clear shifted the header layout and made the remaining
+ *  controls jump.
+ *
+ *  The first press arms an in-page confirmation instead of a native dialog:
+ *  a native `confirm()` loses the reader's place in the page, cannot be
+ *  styled to match, and in an embedded frame often returns false without
+ *  ever showing, so Clear read as a dead key. Arming swaps the single key
+ *  for Confirm and Cancel in the same spot, so nothing shifts; Cancel (or
+ *  Escape, handled by the shell) disarms with the transcript standing. */
+const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, onCancelClear }: {
+  busy: boolean;
+  hasMessages: boolean;
+  confirming: boolean;
+  onClear: () => void;
+  onConfirmClear: () => void;
+  onCancelClear: () => void;
+}) => (
   <header className="flex items-center justify-between gap-4 border-b border-divider bg-card px-gutter py-4 max-drawer:flex-wrap max-drawer:px-4 max-drawer:py-3">
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
       {/* No `tracking-tight`: the lockup's wordmark is outlined Adwaita Mono
@@ -391,17 +413,29 @@ const ShellHeader = ({ busy, hasMessages, onClear }: { busy: boolean; hasMessage
           wordmark is a second type idea nobody chose. */}
       <small className="font-mono text-xs text-faint">Init, parse and tokenize only. Text generation is blocked in this build.</small>
     </div>
-        <Button
-          type="button"
-          size="sm"
-          onClick={onClear}
-          title={hasMessages ? 'Clear conversation' : 'Nothing to clear'}
-          aria-label={hasMessages ? 'Clear conversation' : 'Nothing to clear. Clear conversation'}
-          disabled={busy || !hasMessages}
-        >
-            Clear
-          </Button>
-    </header>
+    {confirming ? (
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-xs text-faint">Clear this conversation?</span>
+        <Button type="button" size="sm" variant="destructiveSolid" onClick={onConfirmClear} aria-label="Confirm clear conversation">
+          Clear it
+        </Button>
+        <Button type="button" size="sm" onClick={onCancelClear} aria-label="Cancel clear conversation">
+          Keep
+        </Button>
+      </div>
+    ) : (
+      <Button
+        type="button"
+        size="sm"
+        onClick={onClear}
+        title={hasMessages ? 'Clear conversation' : 'Nothing to clear'}
+        aria-label={hasMessages ? 'Clear conversation' : 'Nothing to clear. Clear conversation'}
+        disabled={busy || !hasMessages}
+      >
+        Clear
+      </Button>
+    )}
+  </header>
 );
 
 type ComposerProps = {
@@ -534,16 +568,32 @@ const useShellChat = (engine: AgaveEngine) => {
     })();
   }, [addMessage, announce, engine, prompt, sending]);
 
-  const clearChat = useCallback((focus: () => void) => {
+  /* In-page confirmation state for the header Clear key. Arming only names
+     the state; the transcript clears on the explicit confirm press. */
+  const [confirmingClear, setConfirmingClear] = useState(false);
+
+  const requestClear = useCallback(() => {
+    if (sending || messages.length === 0) {return;}
+    setConfirmingClear(true);
+  }, [messages.length, sending]);
+
+  const cancelClear = useCallback(() => { setConfirmingClear(false); }, []);
+
+  const confirmClear = useCallback((focus: () => void) => {
     if (sending) {return;}
-    if (messages.length === 0) { return; }
-    if (!globalThis.confirm('Clear this conversation?')) {return;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
+    setConfirmingClear(false);
     setMessages([]);
     announce('Conversation cleared');
     focus();
-  }, [announce, messages.length, sending]);
+  }, [announce, sending]);
 
-  return { messages, prompt, setPrompt, sending, announcement, addMessage, send, clearChat };
+  /* A transcript that empties some other way (never today) or a turn that
+     starts while armed must not leave a confirm aimed at nothing: sending
+     disarms it, so the pending key cannot clear a turn that landed after
+     the press that armed it without a fresh look. */
+  useEffect(() => { if (sending) { setConfirmingClear(false); } }, [sending]);
+
+  return { messages, prompt, setPrompt, sending, announcement, addMessage, send, confirmingClear, requestClear, cancelClear, confirmClear };
 };
 
 const Shell = () => {
@@ -564,7 +614,14 @@ const Shell = () => {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
       <SkipLink href="#prompt">Skip to message input</SkipLink>
-      <ShellHeader busy={busy} hasMessages={chat.messages.length > 0} onClear={function () { chat.clearChat(loader.focusPrompt); }} />
+      <ShellHeader
+        busy={busy}
+        hasMessages={chat.messages.length > 0}
+        confirming={chat.confirmingClear}
+        onClear={chat.requestClear}
+        onConfirmClear={function () { chat.confirmClear(loader.focusPrompt); }}
+        onCancelClear={chat.cancelClear}
+      />
       <ModelBar loader={loader} />
       <main aria-label="Conversation" className="flex min-h-0 flex-1 flex-col">
         {/* Plain text, no live region. This line names a state on every
