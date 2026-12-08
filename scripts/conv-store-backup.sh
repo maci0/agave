@@ -71,6 +71,12 @@ KEEP="${AGAVE_KEEP:-14}"
 KEEP_SNAPSHOT="${AGAVE_KEEP_SNAPSHOT:-5}"
 MAX_AGE_HOURS="${AGAVE_MAX_AGE_HOURS:-26}"
 HOUR_SECONDS=3600
+# A beside-the-live-store tmp younger than this may be a server write still
+# in flight (write, fsync, rename), not a killed one. Deleting it mid-write
+# makes the rename that publishes it fail, losing the save the user was just
+# acked. The server's own load purge has no such guard because it runs
+# before its writers start; this hourly job runs alongside them.
+ORPHAN_TMP_MIN_AGE_SEC=3600
 
 # Set by --store PATH. Empty means "resolve from the environment", which is
 # what conv_store.defaultPath does. A server run with `--conv-store PATH` puts
@@ -558,9 +564,19 @@ do_backup() (
     # server load: a host that only ever runs backups would otherwise leave
     # torn history beside the live store forever. Only regular files the
     # server tmp naming matches; a symlink at that name is never removed.
-    local live_tmp
+    # Only tmps at least ORPHAN_TMP_MIN_AGE_SEC old: a younger one may be a
+    # server write still in flight on this host, and unlinking it makes the
+    # rename that publishes it fail, losing an acked save. The server's own
+    # load purge needs no such guard because it runs before its writers do.
+    local live_tmp live_tmp_mtime live_tmp_age_sec
     for live_tmp in "$live".tmp.*; do
         [[ -f "$live_tmp" && ! -L "$live_tmp" ]] || continue
+        live_tmp_mtime="$(mtime_of "$live_tmp")" || continue
+        live_tmp_age_sec=$(( $(date -u +%s) - ${live_tmp_mtime%%.*} ))
+        if (( live_tmp_age_sec < ORPHAN_TMP_MIN_AGE_SEC )); then
+            note "kept recent tmp $live_tmp (${live_tmp_age_sec}s old); it may be an in-flight server write, not an orphan"
+            continue
+        fi
         rm -f -- "$live_tmp" || die "cannot remove orphaned tmp $live_tmp beside the live store"
         note "removed orphaned tmp $live_tmp left by a killed server write"
     done

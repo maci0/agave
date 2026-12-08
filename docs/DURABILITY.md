@@ -54,7 +54,9 @@ Other verified properties, so a future pass leaves them alone:
 - A conversation store that fails to parse is quarantined by rename (or, if
   the rename fails, by writing a copy) to `{path}.corrupt` before the live path
   is reused, so a bad parse never destroys the only copy
-  (`src/server/conv_store.zig`). A second quarantine takes `{path}.corrupt.1`
+  (`src/server/conv_store.zig`). The rename is followed by a parent-directory
+  `fsync`: the quarantined bytes are the only copy, and without it a crash
+  could drop the new entry and resurrect the corrupt live path. A second quarantine takes `{path}.corrupt.1`
   rather than replacing the first: each holds a different store, and each is the
   only copy of it. Up to 8 slots per kind are kept, and a full set is reported
   with persistence disabled rather than overwriting one of them.

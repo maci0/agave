@@ -865,6 +865,13 @@ fn quarantine(allocator: Allocator, path: []const u8, data: []const u8) !void {
         });
         try durable.replacePrivate(dest, data);
     };
+    // The rename (if it landed) moved the only copy beyond the live path;
+    // sync the parent so a crash cannot resurrect the corrupt live path and
+    // drop the quarantined entry. Best-effort either way: the fallback copy
+    // already fsynced its own publish, and the live path is vacated.
+    durable.syncParent(dest) catch |err| {
+        std.log.warn("conversation store: could not fsync the directory holding {s} ({}); the quarantine rename may not survive a crash", .{ dest, err });
+    };
     std.log.warn("conversation store: quarantined corrupt file to {s}", .{dest});
 }
 
