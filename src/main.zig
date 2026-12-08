@@ -90,7 +90,18 @@ const tmp_path_buf_size = 256;
 /// 2fps would sit in RAM until the process exits.
 /// Returns a slice of `buf` or a static string; the caller owns neither.
 fn videoFrameBase(buf: []u8) []const u8 {
-    if (config.getenv("TMPDIR")) |dir| return dir;
+    return videoFrameBaseFor(buf, config.getenv("TMPDIR"));
+}
+
+/// TMPDIR resolution for `videoFrameBase`, split out so tests can pin the
+/// absolute-only rule without mutating the process environment.
+/// TMPDIR must be absolute, like XDG_CACHE_HOME: a relative value would
+/// make frames track the process cwd, so it falls through to the cache
+/// dir instead of silently winning.
+fn videoFrameBaseFor(buf: []u8, tmpdir: ?[]const u8) []const u8 {
+    if (tmpdir) |dir| {
+        if (std.Io.Dir.path.isAbsolute(dir)) return dir;
+    }
     return config.cacheDir(buf) orelse default_tmp_base;
 }
 
@@ -2608,11 +2619,11 @@ const usage_text =
     \\  AGAVE_VISION_DEBUG   Dump vision encoder intermediate buffers when set to 1
     \\  AGAVE_DF2_DEBUG      Dump DFlash2 speculation-round traces when set to 1
     \\                       (1 enables, 0 disables; any other value warns and stays off)
-    \\  TMPDIR               Base directory for extracted video frames (fallback: XDG_CACHE_HOME, platform cache dir)
+    \\  TMPDIR               Base directory for extracted video frames (absolute only; fallback: XDG_CACHE_HOME, platform cache dir)
     \\  HF_TOKEN             HuggingFace API token for private repos (used by pull)
     \\  HF_ENDPOINT          HuggingFace API base URL, for a mirror or air-gapped
     \\                       gateway (used by pull) [default: https://huggingface.co]
-    \\  HF_HOME              Custom HuggingFace cache directory (used by pull)
+    \\  HF_HOME              Custom HuggingFace cache directory (absolute only; used by pull)
     \\  XDG_CACHE_HOME       Cache base for pull, conversations, Vulkan pipeline cache (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
     \\  GITHUB_TOKEN         GitHub token for `agave update` rate limits (optional)
     \\                       Empty/whitespace is unset; update runs unauthenticated without it
@@ -6166,6 +6177,16 @@ test "closeMatch detects substitutions" {
     try std.testing.expect(closeMatch("bakcend", "backend")); // same len, 2 subs
     try std.testing.expect(!closeMatch("xyz", "temperature")); // completely different
     try std.testing.expect(!closeMatch("temperature", "temperature")); // exact match not a typo
+}
+
+test "videoFrameBase uses absolute TMPDIR only" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("/abs/tmp", videoFrameBaseFor(&buf, "/abs/tmp"));
+    const rel = videoFrameBaseFor(&buf, "relative/tmp");
+    try std.testing.expect(!std.mem.eql(u8, rel, "relative/tmp"));
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(rel));
+    const unset = videoFrameBaseFor(&buf, null);
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(unset));
 }
 
 test "insertionMatch detects missing char" {

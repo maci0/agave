@@ -177,11 +177,11 @@ examples below are the output of `agave --help`.
    AGAVE_VISION_DEBUG   Dump vision encoder intermediate buffers when set to 1
    AGAVE_DF2_DEBUG      Dump DFlash2 speculation-round traces when set to 1
                         (1 enables, 0 disables; any other value warns and stays off)
-   TMPDIR               Base directory for extracted video frames (fallback: XDG_CACHE_HOME, platform cache dir)
+   TMPDIR               Base directory for extracted video frames (absolute only; fallback: XDG_CACHE_HOME, platform cache dir)
    HF_TOKEN             HuggingFace API token for private repos (used by pull)
    HF_ENDPOINT          HuggingFace API base URL, for a mirror or air-gapped
                         gateway (used by pull) [default: https://huggingface.co]
-   HF_HOME              Custom HuggingFace cache directory (used by pull)
+   HF_HOME              Custom HuggingFace cache directory (absolute only; used by pull)
    XDG_CACHE_HOME       Cache base for pull, conversations, Vulkan pipeline cache (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
    GITHUB_TOKEN         GitHub token for `agave update` rate limits (optional)
                         Empty/whitespace is unset; update runs unauthenticated without it

@@ -303,7 +303,7 @@ pub fn printUsage() void {
         \\                         gateway [default: https://huggingface.co]
         \\                         Must start with http:// or https://; a trailing / is
         \\                         trimmed, anything else is rejected before any request
-        \\  HF_HOME              Custom HuggingFace cache directory
+        \\  HF_HOME              Custom HuggingFace cache directory (absolute only)
         \\  XDG_CACHE_HOME       XDG cache base (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
         \\
         \\EXAMPLES:
@@ -346,6 +346,16 @@ pub fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.It
     // Reject a malformed HF_ENDPOINT before any request, not on the first
     // network call, so a mirror typo names itself in the error.
     _ = hfApiBase() catch |err| return err;
+
+    // Reject a relative HF_HOME up front (like HF_ENDPOINT), not after
+    // the listing round-trip: it must be absolute or the download lands
+    // under the process cwd.
+    if (config.getenv("HF_HOME")) |hf_home| {
+        if (!std.Io.Dir.path.isAbsolute(hf_home)) {
+            eprint("Error: HF_HOME must be an absolute path, got '{s}'\n", .{hf_home});
+            return PullError.InvalidArgument;
+        }
+    }
 
     var past_options = false;
 
@@ -462,6 +472,24 @@ pub fn hfApiBase() PullError![]const u8 {
 fn resolveHfApiBase(val: ?[]const u8) PullError![]const u8 {
     const v = val orelse return hf_api_base_default;
     const trimmed = std.mem.trimEnd(u8, v, "/");
+    // Host check first: trimEnd above strips the scheme slashes of a bare
+    // `https://` down to `https:`, so the scheme test below would mislabel
+    // it a non-URL. A scheme prefix with no host is still a bad URL.
+    if (std.mem.startsWith(u8, trimmed, "https:") or std.mem.startsWith(u8, trimmed, "http:")) {
+        const after = if (std.mem.startsWith(u8, trimmed, "https:"))
+            trimmed["https:".len..]
+        else
+            trimmed["http:".len..];
+        // Host is the segment before the first `/` (after the scheme `//`):
+        // `http:///path` has an empty host, not host `path`.
+        const slashes = if (std.mem.startsWith(u8, after, "//")) after[2..] else after;
+        const path_at = std.mem.indexOfScalar(u8, slashes, '/') orelse slashes.len;
+        const host = std.mem.trim(u8, slashes[0..path_at], " \t\r\n");
+        if (host.len == 0) {
+            eprint("Error: HF_ENDPOINT must be an http(s) URL with a host, got '{s}'\n", .{v});
+            return PullError.InvalidArgument;
+        }
+    }
     if (!std.mem.startsWith(u8, trimmed, "https://") and !std.mem.startsWith(u8, trimmed, "http://")) {
         eprint("Error: HF_ENDPOINT must be an http(s) URL, got '{s}'\n", .{v});
         return PullError.InvalidArgument;
@@ -892,8 +920,15 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
     const repo_escaped = try replaceSlashes(allocator, repo);
     defer allocator.free(repo_escaped);
 
-    // HF_HOME takes highest precedence (e.g. /data/huggingface)
+    // HF_HOME takes highest precedence (e.g. /data/huggingface). Like
+    // XDG_CACHE_HOME it must be absolute: a relative value is rejected
+    // here instead of resolving under the process cwd, where a stray
+    // `HF_HOME=models` would download into the current directory.
     if (config.getenv("HF_HOME")) |hf_home| {
+        if (!std.Io.Dir.path.isAbsolute(hf_home)) {
+            eprint("Error: HF_HOME must be an absolute path, got '{s}'\n", .{hf_home});
+            return PullError.InvalidArgument;
+        }
         return allocator.print("{s}/hub/models--{s}", .{ hf_home, repo_escaped }) catch
             return error.OutOfMemory;
     }
@@ -2434,6 +2469,9 @@ test "HF_ENDPOINT overrides the API base and rejects a non-URL" {
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("hf-mirror.internal"));
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("ftp://huggingface.co"));
     try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("/"));
+    try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("https://"));
+    try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("https://  "));
+    try std.testing.expectError(PullError.InvalidArgument, resolveHfApiBase("http:///path"));
 }
 
 test "fuzz: HuggingFace API listing parser" {
