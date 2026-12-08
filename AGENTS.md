@@ -20,7 +20,7 @@ zig build docs-check               # docs link and count hygiene (scripts/check-
 zig build check-third-party        # THIRD_PARTY_NOTICES.md covers every package bundled into the committed web artifacts (CI fmt-check job)
 zig build check-test-collection    # every test-bearing file under src/ is reachable from a test root (scripts/check-test-collection.py; part of `zig build check`)
 zig build conv-store-backup-test   # conversation store backup + restore self-test (docs/DURABILITY.md)
-zig build lint-web                 # oxlint + tsc + UI smoke test + W3C (vnu) + ignorePatterns ratchet (needs bun 1.4.2, Java)
+zig build lint-web                 # oxlint + tsc + UI smoke test + W3C (vnu) + ignorePatterns ratchet (needs pinned bun, Java)
 zig build lint-shell               # shellcheck on scripts/*.sh
 zig build lint-python              # ruff check + format --check on scripts/, tests/, tools/, research/ Python
 zig build check-web                # committed bundles/stylesheets match a fresh bun + Tailwind build (in `lint-web`)
@@ -37,9 +37,7 @@ zig build run -- model.gguf "hi"   # run the ReleaseFast binary without installi
 ./zig-out/bin/agave model.gguf --serve
 ./zig-out/bin/agave model.gguf --backend cpu|webgpu|vulkan|cuda|rocm|metal
 zig build -Denable-<model>=false   # one per model; the flag slugs are not the display names, see Build
-zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu
-zig build -Denable-debug=true      # also install agave-debug (off by default; `zig build debug` builds it on demand)
-zig build -Denable-bench=true      # also install agave-bench (off by default; `zig build bench` builds it on demand)
+zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu. -Denable-debug/-Denable-bench=true also install agave-debug/agave-bench on the default target (off by default; `zig build debug`/`bench` build on demand)
 zig build test -Dtest-filter=<str> # substring filter, repeat to AND. Matches nothing: aborts (see build.zig `rejectEmptyTestFilters`).
 zig build test-file -- src/<file>.zig # every test in ONE file: the edit-test loop (scripts/test-file.sh). `zig test <src file>` dies with "import of file outside module path", so this bridges into src/ and cleans up after itself. Trailing args assert a test name exists; they do not filter.
 zig build wasm                     # browser WASM module into zig-out/web/ (agave.wasm + the index.html, style.css, agave.js, shell.js the page loads), not src/web/. Compile only, see Gotchas.
@@ -52,9 +50,9 @@ Every flag, including `--spec-mode`: `agave --help`, or the `cli_specs` table in
 
 After backend or model interface changes run `zig build`, not only `zig build test`.
 
-`zig build ci` is what a workstation reproduces. CI also runs, not in `zig build ci`: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build. Matrix: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md); index: [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
+`zig build ci` is what a workstation reproduces. CI also runs, not in `zig build ci`: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build, shipped-mode tests (`test-fast`). Matrix: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md); index: [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
 
-Dispatchers: `src/backend/backend.zig`, `src/models/model.zig`, `src/format/format.zig`, `src/tokenizer/tokenizer.zig`. `--serve` UI is `src/web/` (Preact in `app.tsx`, Tailwind 4 in `app.css`, shadcn primitives in `ui/`; `scripts/build-web.sh` bundles them into the committed `src/web/app.js` and `src/web/style.css`). Browser WASM shell is `web/` (Preact in `shell.tsx`, `shell.css`), not `src/web/`. Both surfaces reach Preact through the `vendor/react` shims, not through React.
+Dispatchers: `src/backend/backend.zig`, `src/models/model.zig`, `src/format/format.zig`, `src/tokenizer/tokenizer.zig`. `--serve` UI is `src/web/` (Preact in `app.tsx`, Tailwind 4 in `app.css`, shadcn primitives in `ui/`; `scripts/build-web.sh` bundles them into the committed `src/web/app.js`, `src/web/style.css`, and `src/web/app.html.br`). Browser WASM shell is `web/` (Preact in `shell.tsx`, `shell.css`), not `src/web/`. Both surfaces reach Preact through the `vendor/react` shims, not through React.
 
 ## Invariants
 
@@ -99,15 +97,15 @@ Every change must respect all of them.
 ### Build
 - Build system is `build.zig` + `build.zig.zon` only. Do not add a Makefile or C/C++ inference libraries. `scripts/` holds the profiling, lint, pin, web-bundle, and CI job helpers; `build.zig` shells out to its lint, pin, docs, and artifact checks, but the build graph itself is Zig-only. `tools/` is offline model-prep utilities (`tools/README.md`), never linked into `agave`; anything the build or CI must run goes in `scripts/`.
 - `build.zig.zon` has zero Zig package dependencies. Keep it that way. CLI is `src/cli.zig`. Terminal I/O is `src/term.zig` (posix + `std.unicode`, no libc, no `wcwidth`, no terminal frameworks).
-- Cross-compile must keep working, matching `.github/workflows/ci.yml`: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-macos` (Metal off), `x86_64-linux-musl`, `aarch64-linux-musl` (static, CPU-only), plus the separate `wasm32-freestanding` build.
+- Cross-compile must keep working, matching `.github/workflows/ci.yml`: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-macos` (Metal off), `x86_64-linux-musl`, `aarch64-linux-musl` (static, CPU-only), plus the separate `wasm32-freestanding` build. Musl targets are CPU-only: a bare musl build panics unless `-Denable-cuda=false -Denable-rocm=false -Denable-vulkan=false -Denable-webgpu=false`.
 - Production is ReleaseFast and stripped (unstripped binaries embed host paths). `agave-debug` and tests are ReleaseSafe: Debug optimize mode breaks linking with GCC 16 `.sframe`. Do not switch tests to ReleaseFast: that no-ops `std.debug.assert`.
-- One `-Denable-*` model flag per architecture: 7 architectures, plus the DFlash2 block-diffusion drafter. The slug is not the display name: `gemma4` (Gemma4), `diffusion-gemma` (DiffusionGemma), `qwen35` (Qwen3.5), `qwen4exp` (Qwen 3.8 Flash-Next GGUF), `qwen4-exp` (Qwen4-Exp SafeTensors), `deepseek4` (DeepSeek V4), `llama4` (Llama 4), `dflash2` (DFlash2 drafter).
+- One `-Denable-*` model flag per architecture: 7 architectures, plus the DFlash2 block-diffusion drafter. The slug is not the display name: `gemma4` (Gemma4), `diffusion-gemma` (DiffusionGemma), `qwen35` (Qwen3.5), `qwen4exp` (Qwen 3.8 Flash-Next GGUF), `qwen4-exp` (Qwen4-Exp SafeTensors), `deepseek4` (DeepSeek V4), `llama4` (Llama 4), `dflash2` (DFlash2 drafter). `-Denable-qwen4-exp` requires `-Denable-qwen35`: the SafeTensors arch runs on the Qwen3.5 implementation (`src/models/model.zig`).
 - Committed GPU kernel artifacts (`src/backend/kernels/**/*.ptx`, `.spv`, `.hsaco`, `.metal`, `.wgsl`) are `@embedFile`d and are *not* rebuilt by `zig build`. Editing a kernel source without regenerating its artifact ships stale GPU code. CI checks only PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`, job `kernel-artifacts`); SPIR-V, ROCm, Metal and WGSL freshness is local (full `scripts/check-shader-artifacts.sh` for SPIR-V). Regenerate and commit:
   - PTX: `zig build ptx -Dcuda-sm=sm_120`, copy `zig-out/ptx/*.ptx` into `src/backend/kernels/cuda/`. `cuda.zig` embeds `all.ptx` only, but the freshness script compares every committed `.ptx`; `fused_ffn_q8_0_sm120.ptx` is the one allowlisted orphan (no `.zig` source or `kernel_files` entry, in the script), so leave it unless you regenerate it by hand.
   - SPIR-V: `glslangValidator -V --target-env vulkan1.1` per `.comp` in `src/backend/kernels/vulkan/`.
   - ROCm: `zig build amdgcn`, copy `zig-out/rocm/kernels.hsaco` to `src/backend/kernels/rocm/kernels.hsaco`. The step also installs `zig-out/rocm/kernels.o` (relocatable ELF, for manual linking only); it is not the HSACO.
   - Metal and WGSL are hand-written; no compile step.
-- The committed web bundles are the same class of artifact: `src/web/app.js`, `src/web/style.css`, `web/shell.js`, `web/style.css`, and `web/agave.js` are bun + Tailwind outputs, `@embedFile`d by `src/server/server.zig` (app.js, style.css) or shipped as-is, and not rebuilt by `zig build`. Edit a `.tsx` or `.css` under `src/web/` or `web/` without `bash scripts/build-web.sh` (or `zig build build-web`) and you ship the old bundle; `zig build check-web` (via `lint-web`) byte-compares and fails.
+- The committed web bundles are the same class of artifact: `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`, `web/shell.js`, `web/style.css`, and `web/agave.js` are bun + Tailwind outputs, `@embedFile`d by `src/server/server.zig` (app.js, style.css, app.html.br) or shipped as-is, and not rebuilt by `zig build`. Edit a `.tsx` or `.css` under `src/web/` or `web/` without `bash scripts/build-web.sh` (or `zig build build-web`) and you ship the old bundle; `zig build check-web` (via `lint-web`) byte-compares and fails.
 
 ### Errors, docs, tests
 - Explicit error sets and `try`/`catch`. Never `catch undefined`. `catch {}` only where the failure provably cannot affect state (advisory syscalls like `madvise`, thread affinity, best-effort cleanup, best-effort UI updates where OOM drops one action) or in test cleanup; never to swallow an error that loses data or hides a failed operation.
@@ -144,26 +142,18 @@ Applies to committed markdown, code comments, commit messages and PR bodies.
 
 ## Zig 0.17
 
-The `.zigversion` pin is 0.17.1; `build.zig` panics on any other version. Rules below that restate the compiler error are worth keeping only where the error misleads (silent capability loss, removed syntax, cache poisoning).
+Pin is `.zigversion`; `build.zig` panics on any other version. Keep only rules the compiler does not state plainly (silent capability loss, deprecated spellings that still compile, cache poisoning).
 
-- `main()` takes `std.process.Init`: `init.io`, `init.gpa`, `init.minimal.args`. Thread `io` through all I/O.
-- Files: `Io.Dir.cwd().openFile(io, path, .{})`, `file.close(io)`, `file.readPositionalAll(io, buf, offset)`.
-- Stdout/stderr: `Io.File.stdout()` / `Io.File.stderr()`, write with `posix.system.write(file.handle, ...)`.
-- Durations: `sim_clock.monoMilli` / `sim_clock.monoNano` (CLOCK_MONOTONIC; override drives tests, and `--sim-clock-ms` drives a whole run). `sim_clock.milliNow` is REALTIME: logs, seeds, epoch only. Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
-- Futex: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
+- `main()` takes `std.process.Init` (`init.io`, `init.gpa`, `init.minimal.args`); thread `io` through all I/O. Files: `Io.Dir.cwd().openFile(io, path, .{})`, `file.close(io)`, `file.readPositionalAll(io, buf, offset)`. Stdout/stderr: `Io.File.stdout()` / `Io.File.stderr()`, write with `posix.system.write(file.handle, ...)`.
+- Durations: `sim_clock.monoMilli` / `monoNano` (MONOTONIC; `--sim-clock-ms` drives a whole run). `sim_clock.milliNow` is REALTIME: logs, seeds, epoch only. Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
+- Futex through `io`: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
 - Mutating code without an `Io` in scope (tokenizer, tiered KV cache, one-time init) locks with a `std.atomic.Value` spinlock, not `Io.Mutex` (tiered.zig `tier_lock`, bpe.zig `word_cache_lock`). `src/kvcache/prefetch.zig` holds an `Io` and uses `Io.Mutex`.
-- Allocators: `init.gpa`. `std.heap.DebugAllocator` is deprecated; its replacement `SafeAllocator` never reuses memory, so it does not belong in benchmarks or long runs.
-- Build: `mod.link_libc = true`, `mod.linkFramework("Metal", .{})` on Module, not Step.Compile.
-- `@Type()` is gone: `@Int()`, `@Enum()`, `@Struct()`, `@Union()`.
-- ArrayList: `.empty`, pass allocator to every method (`list.append(allocator, val)`).
-- **No `**` operator.** Array repeat is `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`). A repeated multi-byte string has no direct form: splat the unit and flatten, `const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`.
-- **No `errdefer |err|` capture.** Record what the handler needs as it is raised (see `replaceWithMode` in `src/durable_file.zig`).
+- Allocators: `init.gpa`. `SafeAllocator` never reuses memory: no benchmarks or long runs.
+- No `errdefer |err|` capture: record what the handler needs as it is raised (see `replaceWithMode` in `src/durable_file.zig`).
 - **`@hasDecl` sees only `pub` decls.** Every optional model method probed by the `Model.from` vtable must be `pub fn` or the capability silently turns off. Test mocks included. Probes live in `src/models/model.zig`.
-- `@typeInfo` is struct-of-arrays: `.@"struct".field_names` / `.field_types`, `.@"enum".field_names` / `.field_values`, `.@"fn".param_types`. No `.fields`, no `field.name` / `field.type`.
-- `allocator.dupeZ(T, m)` is `allocator.dupeSentinel(T, m, 0)`. `std.ascii.indexOfIgnoreCase` is `findIgnoreCase`.
-- Deprecated aliases (removed after 0.18), do not reintroduce: `std.fmt.bufPrint` is `std.mem.print`; `std.fmt.allocPrint(a, ...)` is `a.print(...)`; `std.mem.indexOf*` / `lastIndexOf*` are `find*` (`findScalar`, `findScalarLast`, `findLast`, ...); `std.fs.max_path_bytes` / `std.fs.path` are `std.Io.Dir.max_path_bytes` / `std.Io.Dir.path`; `@import("builtin").os` / `.cpu` / `.abi` are `builtin.target.os` / ...; `std.debug.runtime_safety` is `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` is `utf8ValidateSlice` (validate only) or `Utf8View` (decode).
-- `std.mem.copyForwards` is `@memmove`, which needs equal lengths: slice the destination (`@memmove(dst[0..src.len], src)`).
-- Ceil division is `@divCeil(a, b)`, not `(a + b - 1) / b`. Host code uses it; GPU/CPU kernel sources under `src/backend/kernels/` keep the manual form, because changing them regenerates committed artifacts and needs perf numbers.
+- Array repeat is `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`); a repeated multi-byte string: splat the unit and flatten, `const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`.
+- Deprecated aliases (removed after 0.18), do not reintroduce: `std.fmt.bufPrint` is `std.mem.print`; `std.fmt.allocPrint(a, ...)` is `a.print(...)`; `std.mem.indexOf*` / `lastIndexOf*` are `find*`; `std.fs.max_path_bytes` / `std.fs.path` are `std.Io.Dir.max_path_bytes` / `std.Io.Dir.path`; `@import("builtin").os` etc. are `builtin.target.os` etc.; `std.debug.runtime_safety` is `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` is `utf8ValidateSlice` (validate) or `Utf8View` (decode); `allocator.dupeZ(T, m)` is `allocator.dupeSentinel(T, m, 0)`; `std.ascii.indexOfIgnoreCase` is `findIgnoreCase`.
+- Ceil division is `@divCeil(a, b)` in host code; `src/backend/kernels/` keeps the manual form (regenerates committed artifacts, needs perf numbers).
 - `@bitCast` is logical-bit: int to `[N]u8` puts the least significant byte first on every target, and extern structs are rejected. For memory bytes use `std.mem.toBytes` / `@ptrCast`.
-- Optimize modes are lowercase: `.debug` / `.safe` / `.fast` / `.small`. The `.Debug` / `.ReleaseFast` spellings are aliases removed after 0.18. `std.builtin` is an alias of `std.lang`.
-- Build: `b.findProgram` poisons the configure cache (build.zig reruns on every `zig build`); use `b.findProgramLazy`, which returns a `LazyPath` and fails the step that needs it. `addOutputFileArg` is `addOutputFileArg2(path, .{})`. `b.build_root` is `b.root` (a `Cache.Path`, so `b.root.openDir(io, sub, .{})`); `if (b.args)` is `run.addPassthruArgs()`; `b.graph.zig_lib_directory` is gone, so a `Step.Compile.TestRunner` cannot name the stock runner and tests use the default.
+- Optimize modes are lowercase (`.debug` / `.safe` / `.fast` / `.small`); the `.Debug` / `.ReleaseFast` spellings are aliases removed after 0.18.
+- Build: `b.findProgram` poisons the configure cache (build.zig reruns every `zig build`); use `b.findProgramLazy`. `addOutputFileArg` is `addOutputFileArg2(path, .{})`; `b.build_root` is `b.root`; `if (b.args)` is `run.addPassthruArgs()`; tests use the default runner (`b.graph.zig_lib_directory` is gone).
