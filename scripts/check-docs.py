@@ -520,6 +520,9 @@ def check_docker_packaging() -> list[str]:
         'b.installFile("LICENSE", "share/doc/agave/copyright")',
         'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md")',
         'b.installFile("man/agave.1", "share/man/man1/agave.1")',
+        'b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service")',
+        'b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service")',
+        'b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer")',
     ):
         if want not in build:
             errors.append(f"build.zig: prefix install must ship {want}")
@@ -685,6 +688,12 @@ DOCS_CHECK_PATH_INPUTS = (
     "scripts/brand-glyphs.py",
     "THIRD_PARTY_NOTICES.md",
     "scripts/check-shader-artifacts.sh",
+    # check_docker_packaging verifies these three prefix paths; the unit
+    # contents themselves are not read, but a rename under scripts/systemd/
+    # would leave build.zig pointing at a missing file.
+    "scripts/systemd/agave.service",
+    "scripts/systemd/agave-conv-store-backup.service",
+    "scripts/systemd/agave-conv-store-backup.timer",
     "bun.lock",
     ".github/workflows/ci.yml",
     ".github/workflows/docs-check.yml",

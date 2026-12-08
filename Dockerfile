@@ -230,6 +230,12 @@ COPY --link --chmod=0644 man/agave.1 /usr/share/man/man1/agave.1
 #   -v agave-cache:/home/agave/.cache -v "$PWD/backups:/backups" \
 #   -e AGAVE_BACKUP_DIR=/backups agave:local backup
 COPY --link --chmod=0755 scripts/conv-store-backup.sh /usr/local/bin/conv-store-backup.sh
+# The systemd units a prefix install ships under share/systemd/system/, so a
+# host that extracts them from the image (docker cp) gets the same files
+# `zig build --prefix /usr/local` installs on the host.
+COPY --link --chmod=0644 scripts/systemd/agave.service /usr/share/systemd/system/agave.service
+COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.service /usr/share/systemd/system/agave-conv-store-backup.service
+COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.timer /usr/share/systemd/system/agave-conv-store-backup.timer
 
 # Writable workdir for non-root runtime (logs, temp files, bind-mount targets).
 WORKDIR /home/agave

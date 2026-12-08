@@ -326,6 +326,17 @@ pub fn build(b: *std.Build) void {
     // `zig build --prefix /usr/local` lands it where the unit looks.
     b.installBinFile("scripts/conv-store-backup.sh", "conv-store-backup.sh");
 
+    // The units themselves shipped nowhere a prefix install could find them:
+    // the documented host schedule (docs/DURABILITY.md) copied them by hand
+    // from a source checkout, and the `--serve` daemon had no unit at all,
+    // so a host running the server under systemd wrote a conversation
+    // store the backup timer could not cover. Ship all three under
+    // share/systemd/system/ next to the man page; the operator copies them
+    // into /etc/systemd/system/ (install -Dm0644) and enables them there.
+    b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");
+    b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service");
+    b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer");
+
     // ── Debug executable (opt-in install; `zig build debug` step) ───
     // ReleaseSafe keeps every safety check a Debug build has while linking
     // against modern system crt1.o (GCC 16 emits .sframe sections that

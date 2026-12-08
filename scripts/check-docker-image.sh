@@ -61,6 +61,17 @@ if ! grep -q '^\.TH AGAVE 1' < <(docker run --rm --entrypoint cat "$image" /usr/
 fi
 echo "Man page ok: /usr/share/man/man1/agave.1"
 
+# The systemd units ship in the image at the same paths the prefix install
+# uses under share/systemd/system/, so `docker cp` extraction and a host
+# prefix install deliver identical files.
+for unit in agave.service agave-conv-store-backup.service agave-conv-store-backup.timer; do
+    if ! docker run --rm --entrypoint test "$image" -s "/usr/share/systemd/system/$unit"; then
+        echo "::error::Runtime image missing systemd unit at /usr/share/systemd/system/$unit"
+        exit 1
+    fi
+    echo "systemd unit ok: /usr/share/systemd/system/$unit"
+done
+
 # HOME must be set in the image config (k8s/podman do not copy passwd HOME).
 home="$(docker inspect --format='{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^HOME=//p')"
 if [[ "$home" != "/home/agave" ]]; then

@@ -177,6 +177,9 @@ class PackagingInstallTest(unittest.TestCase):
                 'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
                 'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
                 'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+                'b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");\n'
+                'b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service");\n'
+                'b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer");\n'
             ),
             "LICENSE": "or (at your option) any later version.\n",
         }
@@ -197,6 +200,16 @@ class PackagingInstallTest(unittest.TestCase):
         errors = self._errors({"build.zig": build})
         self.assertTrue(any("share/doc/agave/copyright" in e for e in errors), errors)
         self.assertTrue(any("third-party-notices" in e for e in errors), errors)
+
+    def test_missing_prefix_systemd_unit_is_reported(self) -> None:
+        build = (
+            'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
+            'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
+            'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+        )
+        errors = self._errors({"build.zig": build})
+        self.assertTrue(any("share/systemd/system/agave.service" in e for e in errors), errors)
+        self.assertTrue(any("agave-conv-store-backup.timer" in e for e in errors), errors)
 
 
 class DocsWorkflowPathsTest(unittest.TestCase):

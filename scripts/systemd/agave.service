@@ -1,0 +1,123 @@
+# Agave inference server (`agave --serve`) as a system service. Companion to
+# agave-conv-store-backup.service: the timer in that pair backs up the store
+# this unit's process writes. Install after a prefix install, then:
+#
+#   install -Dm0644 /usr/local/share/systemd/system/agave.service \
+#     /etc/systemd/system/agave.service
+#   install -Dm0644 /usr/local/share/systemd/system/agave-conv-store-backup.service \
+#     /etc/systemd/system/agave-conv-store-backup.service
+#   install -Dm0644 /usr/local/share/systemd/system/agave-conv-store-backup.timer \
+#     /etc/systemd/system/agave-conv-store-backup.timer
+#   systemctl daemon-reload
+#   systemctl enable --now agave.service agave-conv-store-backup.timer
+#
+# Edit the settings marked below before enabling. A prefix install
+# (`zig build --prefix /usr/local`) ships all three units under
+# share/systemd/system/ next to the binary, the man page, and the GPL notice
+# under share/doc/agave/; copying them by hand from a source checkout works
+# the same way. Nothing here installs or starts anything on its own.
+# Runbook: docs/DURABILITY.md (store and backup tier).
+#
+# ExecStart names /usr/local/bin/agave. On a host where the prefix differs,
+# point it at <prefix>/bin/agave (systemd requires an absolute path). The
+# model path spelled out in ExecStart must name a real GGUF file or
+# SafeTensors directory the agave user can read, or the unit fails at model
+# load. It is spelled out rather than read from the environment (${AGAVE_MODEL}):
+# an empty value would drop the required positional argument and the server
+# would fail on a missing model instead.
+#
+# The account and its state directories do not exist until created, and a
+# missing one fails the unit at start rather than at first request:
+# User=agave gives 217/USER, and a missing /var/lib/agave gives 200/CHDIR.
+# On a host without a dedicated account:
+#
+#   useradd --system --home-dir /var/lib/agave --shell /usr/sbin/nologin agave
+#   install -d -o agave -g agave -m 0755 /var/lib/agave /srv/agave
+#
+# HOME is the account home: the conversation store, the
+# ~/.cache/huggingface model blobs, and the Vulkan pipeline cache all live
+# under it (HomeCache= below). ProtectHome= below leaves that home
+# read-only to the process and read-write through StateDirectory= and
+# CacheDirectory= only, which does not cover a plain HOME directory, so the
+# state and cache directories are named explicitly instead.
+[Unit]
+Description=Agave LLM inference server
+Documentation=https://github.com/maci0/agave
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+# The account the models and the store are owned by.
+User=agave
+Group=agave
+# Must name a GGUF file or a SafeTensors directory readable by User=.
+#Environment=AGAVE_MODEL=/srv/agave/model.gguf
+ExecStart=/usr/local/bin/agave /srv/agave/model.gguf --serve
+# Loopback by default, matching the CLI default. Uncomment only for LAN
+# access: agave refuses a non-loopback bind without AGAVE_API_KEY, and the
+# key must be set in a root-owned EnvironmentFile rather than here, where
+# every local user can read it.
+#Environment=AGAVE_HOST=0.0.0.0
+#EnvironmentFile=/etc/agave/agave.env
+WorkingDirectory=/var/lib/agave
+Environment=HOME=/var/lib/agave
+# StateDirectory= and CacheDirectory= create /var/lib/agave and
+# /var/cache/agave owned by the service user, mode 0700, before start, and
+# remove them only with the unit (systemd keeps state across restarts and
+# upgrades by default). AGAVE_STORE is not set: the default store path is
+# $HOME/.cache/agave/conversations.json (see man agave, FILES), which is
+# inside CacheDirectory=. Set AGAVE_STORE only when the server runs with
+# --conv-store PATH (see agave-conv-store-backup.service).
+StateDirectory=agave
+StateDirectoryMode=0700
+CacheDirectory=agave
+CacheDirectoryMode=0700
+# The server drains in-flight requests on SIGTERM and only exits when they
+# finish (see docker-compose.yml stop_grace_period): give the drain room
+# past the longest request instead of being SIGKILLed mid-stream. TimeoutStopSec
+# covers it; RestartSec is the pause before systemd restarts a crashed run.
+TimeoutStopSec=40s
+Restart=on-failure
+RestartSec=5s
+
+# The process loads models, binds one HTTP port, and writes its store, its
+# Hub blobs, and its pipeline cache. Nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=yes
+# Read-only model trees under /srv/agave by default; add the real model
+# directory when AGAVE_MODEL names one elsewhere. The store itself is
+# inside StateDirectory=/CacheDirectory=, writable through those two.
+ReadOnlyPaths=/srv/agave
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+# AF_INET for the HTTP listener, AF_UNIX for the POSIX-shm transport and the
+# notify socket some libc paths open. GPU backends reach their devices
+# through /dev nodes, not sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The embedded kernels are not JIT-compiled from the binary at runtime, so
+# W^X holds on the CPU path. A backend that compiles shaders to memory at
+# load time may need this relaxed; the comment in
+# agave-conv-store-backup.service makes the same judgment for the script.
+MemoryDenyWriteExecute=true
+# PrivateDevices= unshares /dev with a minimal devtmpfs; GPU backends need
+# their device nodes bind-mounted in. CPU-only runs need nothing here. Add
+# the node for the backend in use, for example:
+# DeviceAllow=/dev/dri/card* rw
+# DeviceAllow=/dev/nvidia* rw
+
+[Install]
+WantedBy=multi-user.target

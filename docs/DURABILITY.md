@@ -230,7 +230,9 @@ leaving a two-hour absolute gap. Edit `User=` and `AGAVE_BACKUP_DIR` in
 the service before enabling it, and create the account and the directory it
 names (`useradd --system` for the user, `install -d -o <user> -g <user> -m 0700`
 for the destination). A missing one fails the unit at start, not at the first
-backup. Nothing in this repository installs or starts them.
+backup. Nothing in this repository installs or starts them: a prefix install
+ships the script in `bin/` and the units under `share/systemd/system/`, and
+the operator copies the units into `/etc/systemd/system/` and enables them.
 
 The unit runs `/usr/local/bin/conv-store-backup.sh`. A prefix install
 (`zig build --prefix /usr/local`, and the container image) puts the script
@@ -247,8 +249,26 @@ systemctl daemon-reload
 systemctl enable --now agave-conv-store-backup.timer
 ```
 
-Without the first line every run fails 203/EXEC, which reads like a stopped
-backup job rather than a missing install.
+After a prefix install the same three units are at
+`/usr/local/share/systemd/system/` (script already in
+`/usr/local/bin/conv-store-backup.sh`). Without the script every run fails
+203/EXEC, which reads like a stopped backup job rather than a missing
+install.
+
+Running the server itself under systemd is `scripts/systemd/agave.service`
+(shipped to the same `share/systemd/system/` path): it defaults to a
+loopback bind, names the model path in `ExecStart`, and keeps the store
+under the service user's `HOME` so this timer covers it. Copy it alongside
+the two backup units, edit `AGAVE_MODEL` (the unit spells the path as
+`/srv/agave/model.gguf`; point `ReadOnlyPaths=` at the same tree), create
+the `agave` account, and enable all three:
+
+```bash
+install -Dm0644 /usr/local/share/systemd/system/agave.service \
+  /etc/systemd/system/agave.service
+systemctl daemon-reload
+systemctl enable --now agave.service agave-conv-store-backup.timer
+```
 
 ## Know whether the backup ran
 
