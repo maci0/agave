@@ -20,7 +20,7 @@ export const HintAction = ({ children, onClick, label }: { children: ReactNode; 
     type="button"
     onClick={onClick}
     aria-label={label}
-    className="inline-flex min-h-11 items-center justify-center rounded-lg border border-border bg-card px-3 py-1 font-mono text-2xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"
+    className="inline-flex min-h-11 items-center justify-center rounded-md border border-border bg-card px-3 py-1 font-mono text-2xs text-muted-foreground transition-colors hover:border-primary hover:text-primary"
   >
     {children}
   </button>

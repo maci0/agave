@@ -444,6 +444,7 @@ const known_endpoints = [_]KnownEndpoint{
     .{ .path = "/metrics", .allow = "GET, OPTIONS", .msg = "Use GET." },
     .{ .path = "/", .allow = "GET, OPTIONS", .msg = "Use GET." },
     .{ .path = "/favicon.ico", .allow = "GET, OPTIONS", .msg = "Use GET.", .auth = .public },
+    .{ .path = "/social-card.png", .allow = "GET, OPTIONS", .msg = "Use GET.", .auth = .public },
 };
 
 /// Auth policy for a request path. A path absent from `known_endpoints` is
@@ -1498,6 +1499,12 @@ const html_page = @embedFile("../web/head.html") ++
     @embedFile("../web/body.html") ++
     @embedFile("../web/app.js") ++
     "\n</script></body></html>\n";
+
+/// The brand social card (docs/brand/social-card.png, committed copy in
+/// src/web/) the head's og:image points at. Served so a link preview of the
+/// serve page resolves to the real card instead of falling back to nothing
+/// or to a crawler-generated grab.
+const social_card_png = @embedFile("../web/social-card.png");
 
 /// Wyhash walks the embedded page in 48-byte rounds; the default comptime
 /// branch quota (1000) is far below the ~400 KiB of head+css+body+app.js that
@@ -2747,6 +2754,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         var fav_buf: [short_hdr_buf_size]u8 = undefined;
         const fav_hdr = std.mem.print(&fav_buf, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ log_request_id, http.corsHeaders() }) catch return;
         stream.writeAll(fav_hdr) catch return;
+        return;
+    }
+
+    if (is_get and std.mem.eql(u8, path, "/social-card.png")) {
+        sendResponse(stream, "200 OK", "image/png", social_card_png);
         return;
     }
 
@@ -9667,13 +9679,17 @@ test "auth chokepoint denies every protected route" {
             },
             .public => {
                 public_paths += 1;
-                try std.testing.expectEqualStrings("/favicon.ico", ep.path);
+                // Sitting behind the chokepoint costs exactly these two: the
+                // no-content favicon stub and the static, state-free social
+                // card an og:image preview fetches.
+                try std.testing.expect(
+                    std.mem.eql(u8, ep.path, "/favicon.ico") or std.mem.eql(u8, ep.path, "/social-card.png"));
                 try std.testing.expect(authorizedForPath(&server, ep.path, bad));
             },
         }
     }
     try std.testing.expectEqual(@as(usize, 2), optional_paths);
-    try std.testing.expectEqual(@as(usize, 1), public_paths);
+    try std.testing.expectEqual(@as(usize, 2), public_paths);
 
     // A path with no table entry (typo, unrouted verb, future route) must not
     // be reachable unauthenticated by omission.

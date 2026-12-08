@@ -4,7 +4,7 @@ import { cn } from './cn';
 
 /** Badge: the header model name, the context-window counter, status pills. */
 const badgeVariants = cva(
-  'inline-flex max-w-50 items-center truncate rounded-lg border px-2.5 py-1 font-mono text-xs',
+  'inline-flex max-w-50 items-center truncate rounded-md border px-2.5 py-1 font-mono text-xs',
   {
     variants: {
       variant: {
