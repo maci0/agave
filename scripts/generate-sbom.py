@@ -20,6 +20,12 @@ This reads only in-tree lockfiles (no network, stdlib only):
   recorded; the virtual project roots are skipped).
 - GitHub Actions pinned by full commit SHA in `.github/workflows/*.yml`
   and `.github/actions/*/action.yml`.
+- Inline requirements that live in no lockfile at all (PEP 723 headers,
+  `bun add -g` header lines, and README `uv pip install` / `uv tool install`
+  pins), the same inventory `scripts/check-third-party-notices.py` enforces
+  against `THIRD_PARTY_NOTICES.md`. Without these, a package a script
+  installs by hand is invisible to a vulnerability scanner even though the
+  notices file names it.
 
 Output is deterministic for a given lockfile set: components sorted by
 purl, a fixed timestamp, and a serial number derived from the component
@@ -125,6 +131,65 @@ def parse_actions(root: Path) -> list[dict]:
     return list(seen.values())
 
 
+# Inline requirements in no lockfile: the same three header forms
+# `scripts/check-third-party-notices.py` reads (PEP 723 `dependencies`,
+# `bun add -g` specs, README `uv pip install` / `uv tool install` pins),
+# folded to `name==version`. Duplicated here rather than imported so the
+# generator stays runnable as a standalone `uv run` script with no repo
+# package on the path; the two readers must change together.
+PEP723_DEPENDENCIES = re.compile(r"^# dependencies = \[(?P<body>.*?)\]", re.MULTILINE | re.DOTALL)
+PEP723_MARKER = re.compile(r"^# /// script$", re.MULTILINE)
+GLOBAL_BUN_ADD = re.compile(r"bun add -g (?P<specs>[^\n*]+)")
+MANUAL_PIP_INSTALL = re.compile(r'uv pip install "([^"\s]+)"')
+UV_TOOL_INSTALL = re.compile(r"""uv tool install[ \t]+"?(?P<spec>[^\s"'`]+)""")
+
+
+def parse_inline_requirements(root: Path) -> list[dict]:
+    """Components from inline pins that no lockfile records."""
+    requirements: set[str] = set()
+    for base in ("scripts", "tools", "tests", "research"):
+        for path in sorted((root / base).rglob("*.py")):
+            if ".venv" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if not PEP723_MARKER.search(text):
+                continue
+            for body in PEP723_DEPENDENCIES.findall(text):
+                requirements.update(re.findall(r'"([^"]+)"', body))
+    for base in ("scripts", "tools", "docs", "web", "src"):
+        for path in sorted((root / base).rglob("*")):
+            if path.is_dir() or path.suffix not in (".mjs", ".js", ".ts", ".tsx"):
+                continue
+            for specs in GLOBAL_BUN_ADD.findall(path.read_text(encoding="utf-8", errors="replace")):
+                for spec in specs.split():
+                    at = spec.rfind("@")
+                    requirements.add(f"{spec[:at]}=={spec[at + 1:]}" if at > 0 else spec)
+    for base in ("research", "docs", "tools", "tests", "scripts"):
+        for path in sorted((root / base).rglob("*.md")):
+            if ".venv" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            requirements.update(MANUAL_PIP_INSTALL.findall(text))
+            requirements.update(UV_TOOL_INSTALL.findall(text))
+    components = []
+    for req in sorted(requirements):
+        if "==" not in req:
+            continue
+        name, _, version = req.partition("==")
+        purl = f"pkg:npm/{name}@{version}" if name.startswith("@") else f"pkg:pypi/{name}@{version}"
+        components.append(
+            {
+                "type": "library",
+                "bom-ref": purl,
+                "name": name,
+                "version": version,
+                "purl": purl,
+                "scope": "optional",
+            }
+        )
+    return components
+
+
 def build_sbom(root: Path) -> dict:
     """The full SBOM document for the current lockfiles."""
     by_purl: dict[str, dict] = {}
@@ -136,6 +201,11 @@ def build_sbom(root: Path) -> dict:
             for component in parse_uv_lock(lock):
                 by_purl.setdefault(component["bom-ref"], component)
     for component in parse_actions(root):
+        by_purl.setdefault(component["bom-ref"], component)
+    for component in parse_inline_requirements(root):
+        # A pin already resolved by a lockfile (numpy, the PyPI torch) is
+        # listed once, with its lockfile hash; only lockfile-less pins and
+        # distinct variants (the ROCm torch wheel) add a component.
         by_purl.setdefault(component["bom-ref"], component)
     components = [by_purl[purl] for purl in sorted(by_purl)]
 

@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:432a3d3e-d6f6-d985-a458-3857ef09f880",
+  "serialNumber": "urn:uuid:2fc7b431-2815-5c92-cc14-7ee920570f72",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -1308,6 +1308,14 @@
           "content": "K20DkRkUwDnxEYMBPcg3Y6voLkEy5p5QQmszZgLngKKiC7dzBR/aEuK3w1qlx2JWDUNH6FluahYdgR3BP+QbYw=="
         }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/@resvg/resvg-js@2.6.2",
+      "name": "@resvg/resvg-js",
+      "version": "2.6.2",
+      "purl": "pkg:npm/@resvg/resvg-js@2.6.2",
+      "scope": "optional"
     },
     {
       "type": "library",
@@ -2849,6 +2857,14 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/beautiful-mermaid@1.1.3",
+      "name": "beautiful-mermaid",
+      "version": "1.1.3",
+      "purl": "pkg:pypi/beautiful-mermaid@1.1.3",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/certifi@2026.10.23",
       "name": "certifi",
       "version": "2026.10.23",
@@ -3045,6 +3061,14 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/fonttools@4.66.0",
+      "name": "fonttools",
+      "version": "4.66.0",
+      "purl": "pkg:pypi/fonttools@4.66.0",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/fsspec@2026.2.0",
       "name": "fsspec",
       "version": "2026.2.0",
@@ -3224,6 +3248,14 @@
           "content": "5e60251d32ced5598972e4d5e06a2f044341f9291402551a3f6f0ec44f9299b0"
         }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/mlx-lm@0.31.1",
+      "name": "mlx-lm",
+      "version": "0.31.1",
+      "purl": "pkg:pypi/mlx-lm@0.31.1",
+      "scope": "optional"
     },
     {
       "type": "library",
@@ -3714,6 +3746,14 @@
           "content": "e808b63d616a43b326e1a5677d45a2e5babe7a8ce27edb03ddb48e7dd9b6d663"
         }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/torch@2.8.0+rocm6.4",
+      "name": "torch",
+      "version": "2.8.0+rocm6.4",
+      "purl": "pkg:pypi/torch@2.8.0+rocm6.4",
+      "scope": "optional"
     },
     {
       "type": "library",
