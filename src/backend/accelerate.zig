@@ -16,7 +16,6 @@ const is_macos = builtin.target.os.tag == .macos;
 // cblas constants (from Accelerate/vecLib/cblas.h)
 const CblasRowMajor: c_int = 101;
 const CblasNoTrans: c_int = 111;
-const CblasTrans: c_int = 112;
 
 // Import Accelerate BLAS functions via C ABI (resolved at link time)
 extern "c" fn cblas_sgemm(order: c_int, transa: c_int, transb: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c_ptr: [*]f32, ldc: c_int) void;

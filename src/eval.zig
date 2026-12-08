@@ -41,9 +41,7 @@ pub const EvalResult = struct {
     mean_nll: f32,
     /// Total continuation tokens scored.
     total_tokens: u32,
-    /// Total tokens where argmax matched ground truth.
-    total_correct: u32,
-    /// Argmax accuracy (total_correct / total_tokens).
+    /// Argmax accuracy.
     accuracy: f32,
     /// Number of cases that failed (forward error, missing tokens, etc.).
     n_failed: u32,
@@ -192,7 +190,6 @@ test "EvalResult print formats every field without a format-string panic" {
         .cases = &cases,
         .mean_nll = 1.5,
         .total_tokens = 10,
-        .total_correct = 7,
         .accuracy = 0.7,
         .n_failed = 0,
     };

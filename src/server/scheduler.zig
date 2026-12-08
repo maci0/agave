@@ -153,7 +153,6 @@ pub const Request = struct {
     enqueued_at: i64,
     prompt_tokens: u32,
     cached_prefix_len: u32 = 0,
-    cached_blocks: []const u32 = &[_]u32{},
     prompt_tokens_slice: []const u32 = &[_]u32{},
     block_table: []u32 = &[_]u32{}, // Physical block IDs for cache-aware scheduling and prefetching
     /// Current position in prompt prefill. When < prompt_tokens, the scheduler
@@ -527,7 +526,6 @@ pub const RequestManager = struct {
             .enqueued_at = now,
             .prompt_tokens = @intCast(prompt_tokens_slice.len),
             .cached_prefix_len = @intCast(prefix_match.matched),
-            .cached_blocks = prefix_match.blocks,
             .prompt_tokens_slice = prompt_tokens_slice,
             .allocator = self.allocator,
             // Handler publishes sampling via configureSchedulerSampling before

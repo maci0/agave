@@ -48,7 +48,6 @@ pub const Op = enum {
     rope,
     sdpa,
     sigmoid_mul,
-    silu_mul,
     gelu_mul,
     add,
     deltanet,

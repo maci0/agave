@@ -95,15 +95,12 @@ pub const Qwen35Model = struct {
     // Tensor parallelism
     tp_rank: u32 = 0,
     tp_degree: u32 = 1,
-    tp_peer_buf: ?[*]const f32 = null, // peer rank's partial output for all-reduce
     tp_row_shard_buf: []u8 = &.{}, // scratch for row-split weight column extraction
     tp_transport: ?*TransportMod.Transport = null, // network transport for distributed TP
     // Pipeline parallelism
     pp_rank: u32 = 0,
     pp_degree: u32 = 1,
     pp_transport: ?*TransportMod.Transport = null,
-    tp_kv_cache_rank1: ?PagedKvCache = null, // second KV cache for TP rank 1
-    tp_seq_table_rank1: ?SeqBlockTable = null,
 
     /// True when weights are MLX quantized (SafeTensors U32 packed).
     is_mlx: bool = false,

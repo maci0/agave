@@ -42,8 +42,6 @@ pub const CompiledTree = struct {
     position_ids: [max_budget]u32 = undefined,
     /// Ancestor bitmask: bit j set if flat node j is an ancestor of node i.
     ancestor_masks: [max_budget][8]u64 = undefined,
-    /// Parent index in flat array (-1 for root-level nodes).
-    parent_in_flat: [max_budget]i32 = undefined,
     /// Per-node child token→index map for O(1) lookup.
     child_tokens: [max_budget + 1][max_children_per_node]u32 = undefined,
     child_indices: [max_budget + 1][max_children_per_node]u32 = undefined,
@@ -214,7 +212,6 @@ pub const DDTreeBuilder = struct {
             const node = self.nodes[i];
             result.input_ids[i] = node.token_id;
             result.position_ids[i] = base_pos + node.depth;
-            result.parent_in_flat[i] = node.parent;
 
             // Build ancestor mask: walk parent chain
             @memset(&result.ancestor_masks[i], 0);

@@ -170,7 +170,6 @@ pub const ModelInfo = struct {
     system_mem: usize = 0, // Available system memory in bytes
     // Optional extended info
     format_name: []const u8 = "", // "GGUF v3", "SafeTensors"
-    batch_size: u32 = 0,
     mtp_depth: u32 = 0,
     has_vision: bool = false,
 
