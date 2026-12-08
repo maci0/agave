@@ -494,7 +494,7 @@ verify_store() {
     local size
     size="$(file_size "$file")"
     (( size <= MAX_STORE_BYTES )) ||
-        die "$file is $size bytes, over the $MAX_STORE_BYTES-byte limit the server loads within: the server would not read it back. Nothing has been changed."
+        die "$file is $size bytes, over the $MAX_STORE_BYTES-byte limit the server loads within: the server would not read it back"
     [[ "$(head -c 1 "$file")" == "{" ]] || die "not a JSON object: $file"
     grep -qx "$STORE_FORMAT_VERSION" < <(envelope_version "$file") ||
         die "no top-level \"version\":$STORE_FORMAT_VERSION envelope in $file (written by a different format version, or too damaged for the envelope to be read; inspect before restoring)"
@@ -565,7 +565,23 @@ do_backup() (
     dest="$dir/conversations-$(stamp).json"
     [[ -e "$dest" ]] && dest="${dest%.json}-$$.json"
     copy_atomic "$live" "$dest"
-    verify_store "$dest"
+    # A live store that does not verify (past the load cap is the way here:
+    # the server leaves such a file at the live path with persistence off)
+    # must not skip the rest of the run. Dying at the copy, as this did,
+    # stranded every sidecar beside a frozen store until an operator shrank
+    # the store by hand, stacked one unverified dated copy per run because
+    # prune never ran, and left the tier holding a copy nobody was told to
+    # distrust beyond the exit code. Keep the copy for inspection, copy the
+    # sidecars, prune, and fail at the end: the exit code is still the
+    # alert, and the tier holds the only copies of the state the live path
+    # no longer holds.
+    # Subshell: verify_store dies (exit, not return) on failure, which an
+    # `if !` cannot catch, the same reason do_check wraps it that way.
+    local backup_failed=0
+    if ! (verify_store "$dest"); then
+        backup_failed=1
+        note "kept $dest even though it does not verify; inspect $live before trusting this tier"
+    fi
     # The sidecars are the only remaining trace of state the server did not
     # keep at the live path: a store it could not parse, a store it loaded only
     # in part, and the store as it stood just before a conversation was deleted
@@ -617,7 +633,11 @@ do_backup() (
                 continue
             fi
             copy_atomic "$sidecar" "$sidecar_copy"
-            verify_store "$sidecar_copy" ||
+            # Subshell for the reason above: without it a sidecar that fails
+            # verify (a truncated quarantine copy is the realistic one)
+            # exits the run before the remaining slots and prune, which is
+            # the rest of the only-copies tier.
+            (verify_store "$sidecar_copy") ||
                 note "kept $sidecar_copy even though it does not verify; it is the only copy"
             note "backed up $suffix store $sidecar"
         done
@@ -625,6 +645,8 @@ do_backup() (
     prune "$dir"
     clean_stale_tmps "$dir"
     note "backed up $live -> $dest"
+    (( backup_failed == 0 )) ||
+        die "$dest does not verify (kept above); sidecars were still copied and old backups pruned, but the newest copy is not a restore candidate: inspect $live"
 )
 
 # Prune oldest first, never below one file in a tier, and only files this
@@ -1052,6 +1074,25 @@ do_self_test() {
     fi
     cmp -s "$store" "$backup" || {
         echo "conv-store-backup: self-test FAILED: the rejected oversize restore changed the live store" >&2
+        status=1
+    }
+
+    # An oversize LIVE store freezes persistence, so every hourly run meets
+    # it again: backup must still exit nonzero (the alert), but it has to
+    # copy the sidecars and prune on the way out. Dying at the copy stranded
+    # the only copies of quarantined and pre-deletion state beside a store
+    # that never shrinks on its own, and stacked an unverified dated copy
+    # per run with prune unreachable.
+    local oversize_live="$tmp/cache2/agave/conversations.json"
+    mkdir -p "$(dirname "$oversize_live")"
+    cp "$oversize" "$oversize_live"
+    printf '%s' '{"version":1,"active_id":1,"next_id":2,"conversations":[{"id":1,"title":"keepme","messages":[{"role":"user","content":"precious"}]}]}' >"$oversize_live.deleted"
+    if (AGAVE_BACKUP_DIR="$tmp/backups2" XDG_CACHE_HOME="$tmp/cache2" do_backup) >/dev/null 2>&1; then
+        echo "conv-store-backup: self-test FAILED: a backup of an oversize live store reported success" >&2
+        status=1
+    fi
+    grep -q . < <(find "$tmp/backups2" -name 'conversations-deleted-*.json' 2>/dev/null) || {
+        echo "conv-store-backup: self-test FAILED: an oversize live store stranded its pre-deletion sidecar" >&2
         status=1
     }
 
@@ -1492,7 +1533,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, oversize-live-still-copies-sidecars, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
     fi
     return "$status"
 }

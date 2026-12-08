@@ -36,10 +36,17 @@
 #
 # HOME is the account home: the conversation store, the
 # ~/.cache/huggingface model blobs, and the Vulkan pipeline cache all live
-# under it (HomeCache= below). ProtectHome= below leaves that home
-# read-only to the process and read-write through StateDirectory= and
-# CacheDirectory= only, which does not cover a plain HOME directory, so the
-# state and cache directories are named explicitly instead.
+# under it. ProtectHome= below leaves that home read-only to the process
+# and read-write through StateDirectory= and CacheDirectory= only, which
+# does not cover a plain HOME directory, so the state and cache
+# directories are named explicitly instead. XDG_CACHE_HOME is pinned to
+# $HOME/.cache below (after the EnvironmentFile= line, so that file cannot
+# move this process alone): systemd exposes CacheDirectory= as
+# $CACHE_DIRECTORY and does not set XDG_CACHE_HOME from it, so without the
+# pin the store path follows whatever XDG_CACHE_HOME or passwd HOME this
+# unit happens to inherit, and the backup unit resolves its own copy of
+# that guess. Pinning the same value in both units is what makes the
+# timer back up the file this process writes.
 [Unit]
 Description=Agave LLM inference server
 Documentation=https://github.com/maci0/agave
@@ -68,13 +75,26 @@ ExecStart=/usr/local/bin/agave /srv/agave/model.gguf --serve
 # or add its path to ReadWritePaths=, accepting that cache is lossy.
 WorkingDirectory=/var/lib/agave
 Environment=HOME=/var/lib/agave
+# Pinned after EnvironmentFile= above so that file cannot silently move
+# the store away from the path the backup unit reads. Change this only
+# together with the XDG_CACHE_HOME pin in agave-conv-store-backup.service,
+# or set AGAVE_STORE in both units when the server runs with
+# --conv-store PATH instead.
+Environment=XDG_CACHE_HOME=/var/lib/agave/.cache
 # StateDirectory= and CacheDirectory= create /var/lib/agave and
 # /var/cache/agave owned by the service user, mode 0700, before start, and
 # remove them only with the unit (systemd keeps state across restarts and
-# upgrades by default). AGAVE_STORE is not set: the default store path is
-# $HOME/.cache/agave/conversations.json (see man agave, FILES), which is
-# inside CacheDirectory=. Set AGAVE_STORE only when the server runs with
-# --conv-store PATH (see agave-conv-store-backup.service).
+# upgrades by default). The store itself is NOT in CacheDirectory=:
+# CacheDirectory= creates /var/cache/agave and exposes it as
+# $CACHE_DIRECTORY, and nothing here (or in systemd) turns that into
+# XDG_CACHE_HOME. With the pin above the default store path (see man
+# agave, FILES) is $XDG_CACHE_HOME/agave/conversations.json =
+# /var/lib/agave/.cache/agave/conversations.json, under the
+# StateDirectory= tree, writable through it. Set AGAVE_STORE only when
+# the server runs with --conv-store PATH (see
+# agave-conv-store-backup.service). CacheDirectory= still earns its
+# place: it owns /var/cache/agave mode 0700 for an HF_HOME placed there
+# (see the HF_HOME note above).
 StateDirectory=agave
 StateDirectoryMode=0700
 CacheDirectory=agave
@@ -94,8 +114,10 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=yes
 # Read-only model trees under /srv/agave by default; add the real model
-# directory when AGAVE_MODEL names one elsewhere. The store itself is
-# inside StateDirectory=/CacheDirectory=, writable through those two.
+# directory when AGAVE_MODEL names one elsewhere. The store itself sits
+# under StateDirectory= (the pinned XDG_CACHE_HOME above), writable
+# through it; CacheDirectory= covers only what an operator points at
+# $CACHE_DIRECTORY, such as HF_HOME.
 ReadOnlyPaths=/srv/agave
 PrivateDevices=true
 ProtectKernelTunables=true

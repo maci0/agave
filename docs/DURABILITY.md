@@ -262,7 +262,16 @@ install.
 Running the server itself under systemd is `scripts/systemd/agave.service`
 (shipped to the same `share/systemd/system/` path): it defaults to a
 loopback bind, names the model path in `ExecStart`, and keeps the store
-under the service user's `HOME` so this timer covers it. Copy it alongside
+under the service user's `HOME` so this timer covers it. Both units pin
+`XDG_CACHE_HOME=/var/lib/agave/.cache` (the server unit after its
+`EnvironmentFile=`, so that file cannot move the store alone): systemd
+exposes `CacheDirectory=` as `$CACHE_DIRECTORY` and does not derive
+`XDG_CACHE_HOME` from it, so an unpinned server and timer agree on the
+store path only while both guess `$HOME/.cache` from the same account,
+and an `XDG_CACHE_HOME` set for the server alone silently leaves the
+timer backing up a path nothing writes. `OnFailure=` sits in `[Unit]`
+for the same reason: in `[Service]` systemd ignores it, and a failed
+backup alerts nobody. Copy it alongside
 the two backup units, edit `AGAVE_MODEL` (the unit spells the path as
 `/srv/agave/model.gguf`; point `ReadOnlyPaths=` at the same tree), create
 the `agave` account, and enable all three:
@@ -484,7 +493,11 @@ character at a time, and `restore` refuses before it snapshots a good live
 store and overwrites it with a copy the server will not read. Reaching this
 limit needs roughly 64 MiB of conversation text, so it is a fault and not a
 routine path, which is exactly why it needed a check rather than an
-assumption.
+assumption. `backup` keeps the unverified copy for inspection and still
+exits nonzero, but does not stop there: it copies the sidecars and prunes
+before failing, so a store past the cap (which the server leaves frozen at
+the live path) does not strand the only copies of quarantined and
+pre-deletion state beside it, run after run.
 
 What the self-test does not cover: a restore into a store the current build
 rejects at load for a reason neither check can see. The load paths above mean
