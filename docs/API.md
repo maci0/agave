@@ -69,6 +69,7 @@ forwarded into the container.
 | `AGAVE_MODEL` | Model path inside the container (default `/models/model.gguf`) |
 | `AGAVE_MODELS_DIR` | Host directory mounted read-only at `/models` (default `./models`) |
 | `AGAVE_CACHE_DIR` | Host path or named volume backing `/home/agave/.cache` (default volume `agave-cache`) |
+| `AGAVE_BACKUP_DIR_HOST` | Host directory mounted at `/backups` for the `backup` compose profile (default `./backups`); the script refuses a backup dir on the store's own filesystem unless `AGAVE_ALLOW_SAME_FS=1`. The container-side `AGAVE_BACKUP_DIR=/backups` is set by compose, not the host. |
 
 ---
 

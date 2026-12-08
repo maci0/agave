@@ -132,6 +132,12 @@ fi
 if [[ ! "$MAX_AGE_HOURS" =~ ^[0-9]+$ ]]; then
     die "AGAVE_MAX_AGE_HOURS must be a non-negative integer, got '${MAX_AGE_HOURS}'"
 fi
+# Only 1 permits a same-filesystem backup_dir (assert_separate_fs). A value
+# like AGAVE_ALLOW_SAME_FS=true silently keeps the refusal on, so reject
+# it at load like the retention guards above instead of downstream.
+if [[ -n "${AGAVE_ALLOW_SAME_FS:-}" && "${AGAVE_ALLOW_SAME_FS}" != "0" && "${AGAVE_ALLOW_SAME_FS}" != "1" ]]; then
+    die "AGAVE_ALLOW_SAME_FS must be 0 or 1, got '${AGAVE_ALLOW_SAME_FS}'"
+fi
 # Strip trailing slashes the way config.trimTrailingSep does, keeping a
 # lone "/" intact: a HOME or XDG_CACHE_HOME ending in "/" is a common
 # shell habit, and appending "/agave/..." by concatenation then yields
@@ -1447,6 +1453,13 @@ do_self_test() {
     for bad_age in -1 abc '26h'; do
         if AGAVE_MAX_AGE_HOURS="$bad_age" "$self_path" path >/dev/null 2>&1; then
             echo "conv-store-backup: self-test FAILED: accepted AGAVE_MAX_AGE_HOURS='$bad_age'" >&2
+            status=1
+        fi
+    done
+
+    for bad_same_fs in true yes 2 '1 '; do
+        if AGAVE_ALLOW_SAME_FS="$bad_same_fs" "$self_path" path >/dev/null 2>&1; then
+            echo "conv-store-backup: self-test FAILED: accepted AGAVE_ALLOW_SAME_FS='$bad_same_fs'" >&2
             status=1
         fi
     done

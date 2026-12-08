@@ -1555,7 +1555,11 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             eprint("Warning: both --host and AGAVE_HOST set; using --host (AGAVE_HOST ignored)\n", .{});
         }
         if (port_cli != null and port_env != null) {
-            eprint("Warning: both --port and AGAVE_PORT set; using --port {d} (AGAVE_PORT ignored)\n", .{parsed_port});
+            if (!portValueUsable(port_env.?)) {
+                eprint("Warning: AGAVE_PORT='{s}' is not a valid port and is ignored (--port wins)\n", .{port_env.?});
+            } else {
+                eprint("Warning: both --port and AGAVE_PORT set; using --port {d} (AGAVE_PORT ignored)\n", .{parsed_port});
+            }
         }
     }
 
@@ -2045,6 +2049,14 @@ fn parseUintLabel(comptime T: type, s: ?[]const u8, label: []const u8) ?T {
 /// Env wins when nonempty; empty/whitespace env is unset so a CLI value still applies.
 fn preferredSecret(env_val: ?[]const u8, cli_val: ?[]const u8) ?[]const u8 {
     return config.nonemptyEnv(env_val) orelse cli_val;
+}
+
+/// True when `s` parses as a port in 1..65535. Used for the shadowed
+/// AGAVE_PORT check: an invalid value that loses to `--port` must warn,
+/// not silently pass or kill a run that never reads it.
+fn portValueUsable(s: []const u8) bool {
+    const p = std.fmt.parseInt(u16, s, 10) catch return false;
+    return p != 0;
 }
 
 /// UTF-8 BOM (EF BB BF), stripped at text ingestion: a piped or CLI prompt
@@ -6591,6 +6603,17 @@ test "preferredSecret empty env does not override CLI" {
     try std.testing.expect(preferredSecret(null, null) == null);
     try std.testing.expectEqualStrings("", preferredSecret(null, "").?);
     try std.testing.expectEqualStrings("key", preferredSecret("  key  ", "cli").?);
+}
+
+test "portValueUsable accepts 1..65535 only" {
+    try std.testing.expect(portValueUsable("49453"));
+    try std.testing.expect(portValueUsable("1"));
+    try std.testing.expect(portValueUsable("65535"));
+    try std.testing.expect(!portValueUsable("0"));
+    try std.testing.expect(!portValueUsable("99999"));
+    try std.testing.expect(!portValueUsable("abc"));
+    try std.testing.expect(!portValueUsable(""));
+    try std.testing.expect(!portValueUsable("-1"));
 }
 
 test "inFloatRange rejects NaN and out-of-range values" {
