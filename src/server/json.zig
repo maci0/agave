@@ -958,6 +958,8 @@ fn nextArrayObject(arr: []const u8, pos: *usize) ?[]const u8 {
 fn joinTextElements(allocator: Allocator, arr: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
+    // Decoded text is never longer than its raw form; arr.len bounds it.
+    try out.ensureTotalCapacity(allocator, arr.len);
     var pos: usize = 0;
     var first = true;
     while (nextArrayObject(arr, &pos)) |part| {
@@ -966,9 +968,9 @@ fn joinTextElements(allocator: Allocator, arr: []const u8) ![]u8 {
         const raw = extractField(part, "text") orelse "";
         const decoded = try jsonUnescapeOwned(allocator, raw);
         defer allocator.free(decoded);
-        if (!first) try out.append(allocator, '\n');
+        if (!first) out.appendAssumeCapacity('\n');
         first = false;
-        try out.appendSlice(allocator, decoded);
+        out.appendSliceAssumeCapacity(decoded);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -1001,6 +1003,9 @@ fn joinContentParts(allocator: Allocator, obj: []const u8) !?JoinedContent {
     if (arr.len == 0 or arr[0] != '[') return null;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
+    // Decoded text with plain joins is bounded by the array's raw length
+    // plus one separator per element; arr.len covers both.
+    try out.ensureTotalCapacity(allocator, arr.len);
     var tool_use_id: ?[]const u8 = null;
     var pos: usize = 0;
     var first = true;
@@ -1013,9 +1018,9 @@ fn joinContentParts(allocator: Allocator, obj: []const u8) !?JoinedContent {
         }
         const text = (try decodeContentValue(allocator, part, if (is_tool_result) "content" else "text")) orelse continue;
         defer allocator.free(text);
-        if (!first) try out.append(allocator, '\n');
+        if (!first) out.appendAssumeCapacity('\n');
         first = false;
-        try out.appendSlice(allocator, text);
+        out.appendSliceAssumeCapacity(text);
     }
     return .{ .text = try out.toOwnedSlice(allocator), .tool_use_id = tool_use_id };
 }

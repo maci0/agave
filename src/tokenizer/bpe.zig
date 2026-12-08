@@ -1118,28 +1118,29 @@ pub const BpeTokenizer = struct {
         for (tokens) |id| {
             if (id >= self.id_to_token.items.len) continue;
             const tok = self.id_to_token.items[id];
-            // Handle <0xNN> hex-byte tokens, emit raw byte
+            // Handle <0xNN> hex-byte tokens, emit raw byte (`result` is
+            // pre-sized to the sum of token lengths, so appendAssumeCapacity).
             if (tok.len == 6 and tok[0] == '<' and tok[1] == '0' and tok[2] == 'x' and tok[5] == '>') {
                 const byte = std.fmt.parseUnsigned(u8, tok[3..5], 16) catch |err| {
                     // Malformed byte token from a corrupt vocab: emitting its
                     // literal text makes corrupt output look like model text.
                     std.log.warn("bpe: malformed byte token '{s}' in vocab ({}); emitting it literally", .{ tok, err });
-                    try result.appendSlice(self.allocator, tok);
+                    result.appendSliceAssumeCapacity(tok);
                     continue;
                 };
-                try result.append(self.allocator, byte);
+                result.appendAssumeCapacity(byte);
                 continue;
             }
             // Replace ▁ (U+2581) with space, bulk-copy non-prefix segments
             var i: usize = 0;
             while (i < tok.len) {
                 if (i + spm_prefix.len <= tok.len and std.mem.eql(u8, tok[i..][0..spm_prefix.len], spm_prefix)) {
-                    try result.append(self.allocator, ' ');
+                    result.appendAssumeCapacity(' ');
                     i += spm_prefix.len;
                 } else {
                     const remaining = tok[i..];
                     const next = std.mem.find(u8, remaining, spm_prefix) orelse remaining.len;
-                    try result.appendSlice(self.allocator, remaining[0..next]);
+                    result.appendSliceAssumeCapacity(remaining[0..next]);
                     i += next;
                 }
             }

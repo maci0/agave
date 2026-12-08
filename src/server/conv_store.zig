@@ -722,21 +722,51 @@ fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
 /// burn the next slot on bytes that are already preserved: the failure looks
 /// like progress while a later, different event loses its last copy.
 fn sidecarBytesAlreadyKept(allocator: Allocator, path: []const u8, suffix: []const u8, data: []const u8) bool {
+    // Same content: a different length can never match, so skip the
+    // read+alloc for sidecars whose size differs from `data`.
+    const keptMatches = struct {
+        fn f(alloc: Allocator, source_path: []const u8, want: []const u8) bool {
+            const kept = sidecarSize(source_path) orelse return false;
+            if (kept != want.len) return false;
+            const bytes = readFile(alloc, source_path) catch return false;
+            defer alloc.free(bytes);
+            return std.mem.eql(u8, bytes, want);
+        }
+    }.f;
     var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first = std.mem.print(&first_buf, "{s}{s}", .{ path, suffix }) catch return true;
-    if (readFile(allocator, first)) |kept| {
-        defer allocator.free(kept);
-        if (std.mem.eql(u8, kept, data)) return true;
-    } else |_| {}
+    if (keptMatches(allocator, first, data)) return true;
     var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (1..max_sidecar_copies) |n| {
         const candidate = std.mem.print(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch continue;
-        if (readFile(allocator, candidate)) |kept| {
-            defer allocator.free(kept);
-            if (std.mem.eql(u8, kept, data)) return true;
-        } else |_| {}
+        if (keptMatches(allocator, candidate, data)) return true;
     }
     return false;
+}
+
+/// File size of `path`, or null when it cannot be stat'ed.
+fn sidecarSize(path: []const u8) ?usize {
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= path_buf.len) return null;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const c_path = path_buf[0..path.len :0];
+    if (comptime @import("builtin").os.tag == .linux) {
+        var sx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            std.posix.AT.FDCWD,
+            @ptrCast(c_path),
+            std.os.linux.AT.EMPTY_PATH,
+            std.os.linux.STATX{ .SIZE = true },
+            &sx,
+        );
+        if (rc != 0 or sx.size < 0) return null;
+        return @intCast(sx.size);
+    }
+    var st: std.posix.Stat = undefined;
+    if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, 0) != 0) return null;
+    if (st.size < 0) return null;
+    return @intCast(st.size);
 }
 
 /// First free `{path}{suffix}`, then the first free `{path}{suffix}.{n}` up to
