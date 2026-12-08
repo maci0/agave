@@ -8341,13 +8341,21 @@ test "chat UI head pulls no third-party asset" {
     // Every jsDelivr script is fetched on demand by the bundle (chat/markdown.ts
     // loadMarkdown / loadHighlightJs), so nothing third-party sits on the first
     // paint. The pinned URL is the marker that the deferred loader is shipped at
-    // all. The head may dns-prefetch the CDN hostname but must not fetch its assets.
+    // all. The head may warm the CDN origin (preconnect) and preload the two
+    // libraries the first response needs, but must not execute any of them:
+    // a preload fetches without running, so first paint still waits on nothing
+    // third-party.
     const head_end = std.mem.find(u8, html_page, "</head>").?;
     const head = html_page[0..head_end];
-    try std.testing.expect(std.mem.find(u8, head, "https://cdn.jsdelivr.net/npm/") == null);
-    try std.testing.expect(std.mem.find(u8, head, "rel=\"dns-prefetch\" href=\"https://cdn.jsdelivr.net\"") != null);
+    try std.testing.expect(std.mem.find(u8, head, "rel=\"preconnect\" href=\"https://cdn.jsdelivr.net\"") != null);
     try std.testing.expect(std.mem.find(u8, head, "<script src=") == null);
     try std.testing.expect(std.mem.find(u8, html_page, "https://cdn.jsdelivr.net/npm/marked@") != null);
+    // The preload hints name the same pinned URLs loadMarkdown fetches, with
+    // the same SRI hashes, so the bytes fetched in the head are the bytes the
+    // loader adopts. A drift between the two would fetch one body and run
+    // another, so pin them together here.
+    try std.testing.expect(std.mem.find(u8, head, "rel=\"preload\" href=\"https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js\" as=\"script\" integrity=\"sha384-zbcZAIxlvJtNE3Dp5nxLXdXtXyxwOdnILY1TDPVmKFhl4r4nSUG1r8bcFXGVa4Te\"") != null);
+    try std.testing.expect(std.mem.find(u8, head, "rel=\"preload\" href=\"https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js\" as=\"script\" integrity=\"sha384-46dPGH1XlTmj7bc50bqLjTdORXs/3EP2QpA/6EWbelYWOY9VGp+87RT61S3Mcslb\"") != null);
 }
 
 test "chat UI streams by appending and times out a stalled CDN script" {
