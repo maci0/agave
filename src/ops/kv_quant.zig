@@ -558,8 +558,18 @@ pub const KvQuantType = enum {
     /// CUDA/ROCm/Vulkan/WebGPU have no SDPA kernel for these layouts.
     /// Metal implements q8_0 GPU SDPA; DS4's default KV is q8_0, so discrete
     /// GPUs must use CPU SDPA or they panic on the generate path.
+    /// f16 is the CLI default KV type, but only Metal (and WebGPU decode,
+    /// which already special-cases it) dequantizes f16 in-kernel; CUDA,
+    /// ROCm and Vulkan panic on it. int8, fp8_e4m3, nvfp4 and the
+    /// planar/iso/rotor rotation layouts likewise have no discrete-GPU
+    /// SDPA kernel on any backend, so they route to CPU SDPA here instead
+    /// of reaching each backend's unsupported-type panic. Turbo{2,3,4} and
+    /// f32 keep their GPU kernels.
     pub fn discreteGpuUsesCpuSdpa(self: KvQuantType) bool {
-        return self.cpuSdpaOnly() or self == .q8_0;
+        return switch (self) {
+            .f32, .turbo2, .turbo3, .turbo4 => false,
+            else => true, // includes nvfp4_ds_mla (cpuSdpaOnly)
+        };
     }
 
     /// Returns true if this is any rotation-based quantization method (Turbo, Planar, Iso, or Rotor).
@@ -1911,6 +1921,19 @@ test "fromString" {
     try std.testing.expect(KvQuantType.q8_0.discreteGpuUsesCpuSdpa());
     try std.testing.expect(KvQuantType.nvfp4_ds_mla.discreteGpuUsesCpuSdpa());
     try std.testing.expect(!KvQuantType.f32.discreteGpuUsesCpuSdpa());
+    // f16 is the CLI default; only Metal dequantizes it in-kernel, so the
+    // discrete GPUs must CPU-route it or the default panics there.
+    try std.testing.expect(KvQuantType.f16.discreteGpuUsesCpuSdpa());
+    // Rotation layouts other than turbo have no GPU SDPA kernel anywhere.
+    try std.testing.expect(KvQuantType.planar4.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(KvQuantType.iso2.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(KvQuantType.rotor3.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(KvQuantType.int8.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(KvQuantType.fp8_e4m3.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(KvQuantType.nvfp4.discreteGpuUsesCpuSdpa());
+    // Turbo keeps its GPU kernel on the discrete backends.
+    try std.testing.expect(!KvQuantType.turbo2.discreteGpuUsesCpuSdpa());
+    try std.testing.expect(!KvQuantType.turbo4.discreteGpuUsesCpuSdpa());
     try std.testing.expect(KvQuantType.fromString("invalid") == null);
 }
 
