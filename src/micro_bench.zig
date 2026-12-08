@@ -535,7 +535,9 @@ const NanoTimer = struct {
         _ = std.posix.system.clock_gettime(.MONOTONIC, &now_ts);
         const start_ns: i128 = @as(i128, self.start_ts.sec) * 1_000_000_000 + self.start_ts.nsec;
         const now_ns: i128 = @as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec;
-        return @intCast(now_ns - start_ns);
+        const delta = now_ns - start_ns;
+        if (delta <= 0) return 0;
+        return @intCast(delta);
     }
 
     fn reset(self: *NanoTimer) void {

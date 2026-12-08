@@ -86,21 +86,21 @@ pub const PerfCounters = struct {
         const delta = nanoTimestamp() - t0;
         const elapsed: u64 = if (delta > 0) @intCast(@divFloor(delta, 1000)) else 0;
         const idx = @backingInt(op);
-        self.times_us[idx] += elapsed;
-        self.counts[idx] += 1;
+        self.times_us[idx] +%= elapsed;
+        self.counts[idx] +%= 1;
     }
 
     /// Increment the generated token count (used for per-token averaging in reports).
     /// Inlined to eliminate per-call overhead when profiling is disabled.
     pub inline fn addToken(self: *PerfCounters) void {
-        if (self.enabled) self.n_tokens += 1;
+        if (self.enabled) self.n_tokens +%= 1;
     }
 
     /// Print a table of per-op timing breakdown.
     pub fn report(self: *const PerfCounters) void {
         if (!self.enabled or self.n_tokens == 0) return;
         var total_us: u64 = 0;
-        for (self.times_us) |t| total_us += t;
+        for (self.times_us) |t| total_us +%= t;
         if (total_us == 0) return;
 
         var buf: [report_buf_size]u8 = undefined;

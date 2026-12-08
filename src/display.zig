@@ -253,11 +253,11 @@ fn mulAll(factors: []const u64) ?u64 {
 // ── Public Functions ─────────────────────────────────────────────
 
 /// Formats a byte count into a human-readable size with appropriate unit.
-/// Uses binary (1024-based) thresholds: returns "GB" for >= 1 GiB, "MB" for >= 1 MiB, "KB" otherwise.
+/// Uses binary (1024-based) thresholds: returns "GiB" for >= 1 GiB, "MiB" for >= 1 MiB, "KiB" otherwise.
 pub fn formatSize(size: usize) FormattedSize {
-    if (size >= bytes_per_gib) return .{ .val = @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(bytes_per_gib)), .unit = "GB" };
-    if (size >= bytes_per_mib) return .{ .val = @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(bytes_per_mib)), .unit = "MB" };
-    return .{ .val = @as(f64, @floatFromInt(size)) / 1024.0, .unit = "KB" };
+    if (size >= bytes_per_gib) return .{ .val = @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(bytes_per_gib)), .unit = "GiB" };
+    if (size >= bytes_per_mib) return .{ .val = @as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(bytes_per_mib)), .unit = "MiB" };
+    return .{ .val = @as(f64, @floatFromInt(size)) / 1024.0, .unit = "KiB" };
 }
 
 /// Formats a large number compactly: 152064 → "152K", 1000000 → "1M", 9200000000 → "9.2B".
@@ -919,7 +919,7 @@ pub const Display = struct {
         try jw.objectField("file_size");
         try jw.write(info.file_size_bytes);
         try jw.objectField("file_size_human");
-        // Format as "1.2GB"
+        // Format as "1.2GiB"
         {
             var sbuf: [file_size_buf_size]u8 = undefined;
             const stxt = std.mem.print(&sbuf, "{d:.1}{s}", .{ fsize.val, fsize.unit }) catch "?";
@@ -1014,15 +1014,15 @@ test "GenStats zero ms" {
 test "formatSize" {
     const kb = formatSize(512);
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), kb.val, 0.01);
-    try std.testing.expectEqualStrings("KB", kb.unit);
+    try std.testing.expectEqualStrings("KiB", kb.unit);
 
     const mb = formatSize(5 * 1024 * 1024);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), mb.val, 0.01);
-    try std.testing.expectEqualStrings("MB", mb.unit);
+    try std.testing.expectEqualStrings("MiB", mb.unit);
 
     const gb = formatSize(3 * 1024 * 1024 * 1024);
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), gb.val, 0.01);
-    try std.testing.expectEqualStrings("GB", gb.unit);
+    try std.testing.expectEqualStrings("GiB", gb.unit);
 }
 
 test "mulAll reports overflow instead of wrapping" {
@@ -1066,7 +1066,7 @@ test "bitsPerWeight zero params" {
 test "formatSize edge cases" {
     const gb = formatSize(1024 * 1024 * 1024);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), gb.val, 0.01);
-    try std.testing.expectEqualStrings("GB", gb.unit);
+    try std.testing.expectEqualStrings("GiB", gb.unit);
     const small = formatSize(512);
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), small.val, 0.01);
 }
@@ -1191,17 +1191,17 @@ test "OutputMode enum variants" {
 test "formatSize zero" {
     const result = formatSize(0);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.val, 0.01);
-    try std.testing.expectEqualStrings("KB", result.unit);
+    try std.testing.expectEqualStrings("KiB", result.unit);
 }
 
 test "formatSize just below each threshold stays in the lower unit" {
     // Boundary: 1 MiB - 1 and 1 GiB - 1 must not round up into MB/GB.
     const just_below_mb = formatSize(bytes_per_mib - 1);
-    try std.testing.expectEqualStrings("KB", just_below_mb.unit);
+    try std.testing.expectEqualStrings("KiB", just_below_mb.unit);
     try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(bytes_per_mib - 1)) / 1024.0, just_below_mb.val, 0.01);
 
     const just_below_gb = formatSize(bytes_per_gib - 1);
-    try std.testing.expectEqualStrings("MB", just_below_gb.unit);
+    try std.testing.expectEqualStrings("MiB", just_below_gb.unit);
     try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(bytes_per_gib - 1)) / @as(f64, @floatFromInt(bytes_per_mib)), just_below_gb.val, 0.01);
 }
 

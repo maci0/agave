@@ -90,7 +90,12 @@ fn metaFloatAsF32(f: f64) ?f32 {
 fn metaFloatAsU32(f: f64) ?u32 {
     if (!std.math.isFinite(f) or f < 0 or f > std.math.maxInt(u32)) return null;
     if (@floor(f) != f) return null;
-    return @intFromFloat(f);
+    // Above 2^53 the f64 cannot name every integer; rounding back through
+    // f32/f64 would silently change the dimension. Reject instead of
+    // accepting a value the float never held exactly.
+    const as_u64: u64 = @intFromFloat(f);
+    if (@as(f64, @floatFromInt(as_u64)) != f) return null;
+    return @intCast(as_u64);
 }
 
 // ── Public struct ─────────────────────────────────────────────────────────────

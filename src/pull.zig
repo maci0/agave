@@ -38,8 +38,8 @@ const hf_api_base_default = "https://huggingface.co";
 /// Prevents OOM from malicious server.
 const max_api_response_size: usize = 10 * 1024 * 1024;
 const progress_bar_width: usize = 30;
-const bytes_per_mb: f64 = 1024.0 * 1024.0;
-const bytes_per_gb: f64 = 1024.0 * 1024.0 * 1024.0;
+const bytes_per_mib: f64 = 1024.0 * 1024.0;
+const bytes_per_gib: f64 = 1024.0 * 1024.0 * 1024.0;
 
 const Io = std.Io;
 const stderr_file = Io.File.stderr();
@@ -728,8 +728,8 @@ pub fn selectModel(result: *const ListResult, quant: ?[]const u8) PullError!Sele
         eprint("Available files:\n", .{});
         for (result.files) |f| {
             if (f.size > 0) {
-                const size_gb = @as(f64, @floatFromInt(f.size)) / bytes_per_gb;
-                eprint("  {s}  ({d:.1} GB)\n", .{ f.filename, size_gb });
+                const size_gib = @as(f64, @floatFromInt(f.size)) / bytes_per_gib;
+                eprint("  {s}  ({d:.1} GiB)\n", .{ f.filename, size_gib });
             } else {
                 eprint("  {s}\n", .{f.filename});
             }
@@ -776,8 +776,8 @@ pub fn selectFile(files: []const GgufFile, quant: ?[]const u8) PullError!GgufFil
         eprint("Available files:\n", .{});
         for (files) |f| {
             if (f.size > 0) {
-                const size_gb = @as(f64, @floatFromInt(f.size)) / bytes_per_gb;
-                eprint("  {s}  ({d:.1} GB)\n", .{ f.filename, size_gb });
+                const size_gib = @as(f64, @floatFromInt(f.size)) / bytes_per_gib;
+                eprint("  {s}  ({d:.1} GiB)\n", .{ f.filename, size_gib });
             } else {
                 eprint("  {s}\n", .{f.filename});
             }
@@ -803,12 +803,12 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
     if (files.len > 0) {
         fileWrite(stdout, "GGUF:\n");
         for (files) |f| {
-            const size_gb = @as(f64, @floatFromInt(f.size)) / bytes_per_gb;
+            const size_gib = @as(f64, @floatFromInt(f.size)) / bytes_per_gib;
             var name_buf: [256]u8 = undefined;
             const name = sanitizeDisplay(f.filename, &name_buf);
             var buf: [print_buf_size]u8 = undefined;
             if (f.size > 0) {
-                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ name, size_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GiB)\n", .{ name, size_gib }) catch continue);
             } else {
                 fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{name}) catch continue);
             }
@@ -818,14 +818,14 @@ pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void 
     if (st_model) |st| {
         if (files.len > 0) fileWrite(stdout, "\n");
         var buf: [print_buf_size]u8 = undefined;
-        const total_gb = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gb;
-        fileWrite(stdout, std.mem.print(&buf, "SafeTensors:  {d} shard(s)  ({d:.1} GB total)\n", .{ st.shards.len, total_gb }) catch "SafeTensors:\n");
+        const total_gib = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gib;
+        fileWrite(stdout, std.mem.print(&buf, "SafeTensors:  {d} shard(s)  ({d:.1} GiB total)\n", .{ st.shards.len, total_gib }) catch "SafeTensors:\n");
         for (st.shards, st.shard_sizes) |shard, size| {
-            const shard_gb = @as(f64, @floatFromInt(size)) / bytes_per_gb;
+            const shard_gib = @as(f64, @floatFromInt(size)) / bytes_per_gib;
             var name_buf: [256]u8 = undefined;
             const name = sanitizeDisplay(shard, &name_buf);
             if (size > 0) {
-                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GB)\n", .{ name, shard_gb }) catch continue);
+                fileWrite(stdout, std.mem.print(&buf, "  {s}  ({d:.1} GiB)\n", .{ name, shard_gib }) catch continue);
             } else {
                 fileWrite(stdout, std.mem.print(&buf, "  {s}\n", .{name}) catch continue);
             }
@@ -1137,9 +1137,9 @@ fn percentDone(done: u64, total: u64) u8 {
 /// A stalled trickle (speed near zero) makes the quotient exceed u64
 /// range, where `@intFromFloat` is UB in ReleaseFast; saturate instead.
 /// Returns 0 when there is nothing left or no measurable speed.
-fn etaSeconds(remaining_bytes: u64, speed_mbps: f64) u64 {
-    if (remaining_bytes == 0 or !(speed_mbps > 0) or !std.math.isFinite(speed_mbps)) return 0;
-    const secs = @floor(@as(f64, @floatFromInt(remaining_bytes)) / (speed_mbps * bytes_per_mb));
+fn etaSeconds(remaining_bytes: u64, speed_mibps: f64) u64 {
+    if (remaining_bytes == 0 or !(speed_mibps > 0) or !std.math.isFinite(speed_mibps)) return 0;
+    const secs = @floor(@as(f64, @floatFromInt(remaining_bytes)) / (speed_mibps * bytes_per_mib));
     if (!(secs >= 0) or secs >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
     return @intFromFloat(secs);
 }
@@ -1439,7 +1439,7 @@ fn downloadFileOnce(
     var last_progress_bytes: u64 = downloaded;
 
     if (start_offset > 0) {
-        eprint("Resuming download from {d:.1} MB\n", .{@as(f64, @floatFromInt(start_offset)) / bytes_per_mb});
+        eprint("Resuming download from {d:.1} MiB\n", .{@as(f64, @floatFromInt(start_offset)) / bytes_per_mib});
     }
 
     // A stalled TCP connection would otherwise block readSliceShort forever,
@@ -1452,7 +1452,7 @@ fn downloadFileOnce(
     while (true) {
         const bytes_read = body_reader.readSliceShort(&read_buf) catch |err| {
             eprint("\nError: network read failed during download: {}\n", .{err});
-            eprint("  The connection stalled for over {d}s, or the network dropped. Re-run to resume from {d:.1} MB.\n", .{ download_stall_timeout_sec, @as(f64, @floatFromInt(downloaded)) / bytes_per_mb });
+            eprint("  The connection stalled for over {d}s, or the network dropped. Re-run to resume from {d:.1} MiB.\n", .{ download_stall_timeout_sec, @as(f64, @floatFromInt(downloaded)) / bytes_per_mib });
             return PullError.DownloadFailed;
         };
         if (bytes_read == 0) break;
@@ -1473,8 +1473,8 @@ fn downloadFileOnce(
             if (elapsed_ns >= progress_interval_ns or downloaded == total_size) {
                 const elapsed_secs = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
                 const bytes_since = downloaded - last_progress_bytes;
-                const speed_mbps = if (elapsed_secs > 0.0)
-                    @as(f64, @floatFromInt(bytes_since)) / bytes_per_mb / elapsed_secs
+                const speed_mibps = if (elapsed_secs > 0.0)
+                    @as(f64, @floatFromInt(bytes_since)) / bytes_per_mib / elapsed_secs
                 else
                     0.0;
 
@@ -1484,18 +1484,18 @@ fn downloadFileOnce(
                 const bar = progressBar(&bar_buf, pct);
 
                 const remaining_bytes = if (total_size > downloaded) total_size - downloaded else 0;
-                const eta_secs: u64 = etaSeconds(remaining_bytes, speed_mbps);
+                const eta_secs: u64 = etaSeconds(remaining_bytes, speed_mibps);
 
-                const downloaded_mb = @as(f64, @floatFromInt(downloaded)) / bytes_per_mb;
-                const total_mb = @as(f64, @floatFromInt(total_size)) / bytes_per_mb;
+                const downloaded_mib = @as(f64, @floatFromInt(downloaded)) / bytes_per_mib;
+                const total_mib = @as(f64, @floatFromInt(total_size)) / bytes_per_mib;
 
                 if (eta_secs > 0) {
-                    eprint("\r{s} {d:>3}%  {d:.1}/{d:.1} MB  {d:.1} MB/s  ETA {d}s  ", .{
-                        bar, pct, downloaded_mb, total_mb, speed_mbps, eta_secs,
+                    eprint("\r{s} {d:>3}%  {d:.1}/{d:.1} MiB  {d:.1} MiB/s  ETA {d}s  ", .{
+                        bar, pct, downloaded_mib, total_mib, speed_mibps, eta_secs,
                     });
                 } else {
-                    eprint("\r{s} {d:>3}%  {d:.1}/{d:.1} MB  {d:.1} MB/s  ", .{
-                        bar, pct, downloaded_mb, total_mb, speed_mbps,
+                    eprint("\r{s} {d:>3}%  {d:.1}/{d:.1} MiB  {d:.1} MiB/s  ", .{
+                        bar, pct, downloaded_mib, total_mib, speed_mibps,
                     });
                 }
 
@@ -1658,8 +1658,8 @@ fn pullGgufModel(
     list_result: *const ListResult,
     selected: GgufFile,
 ) (PullError || Allocator.Error)!void {
-    const size_gb = @as(f64, @floatFromInt(selected.size)) / bytes_per_gb;
-    eprint("Selected: {s} ({d:.1} GB)\n", .{ selected.filename, size_gb });
+    const size_gib = @as(f64, @floatFromInt(selected.size)) / bytes_per_gib;
+    eprint("Selected: {s} ({d:.1} GiB)\n", .{ selected.filename, size_gib });
 
     // Build cache paths (arena-allocated, freed together at function exit).
     var path_arena = std.heap.ArenaAllocator.init(allocator);
@@ -1709,7 +1709,7 @@ fn pullGgufModel(
                     break;
                 }
             }
-            const shard_gb = @as(f64, @floatFromInt(shard_size)) / bytes_per_gb;
+            const shard_gib = @as(f64, @floatFromInt(shard_size)) / bytes_per_gib;
             const shard_blob = pa.print("{s}/{s}", .{ blobs_dir, shard_name }) catch return error.OutOfMemory;
             const shard_link = pa.print("{s}/{s}", .{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
 
@@ -1719,7 +1719,7 @@ fn pullGgufModel(
             }
 
             if (!shard_done) {
-                eprint("  shard {d}/{d}: {s} ({d:.1} GB)\n", .{ shard_idx, total_shards, shard_name, shard_gb });
+                eprint("  shard {d}/{d}: {s} ({d:.1} GiB)\n", .{ shard_idx, total_shards, shard_name, shard_gib });
                 try downloadFile(allocator, args.repo, shard_name, shard_blob, args.token, shard_size);
                 eprint("  shard {d}/{d} complete.\n", .{ shard_idx, total_shards });
             }
@@ -1759,8 +1759,8 @@ fn pullSafeTensorsModel(
     list_result: *const ListResult,
     st: SafeTensorsModel,
 ) (PullError || Allocator.Error)!void {
-    const total_gb = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gb;
-    eprint("Selected: SafeTensors model ({d} shards, {d:.1} GB total)\n", .{ st.shards.len, total_gb });
+    const total_gib = @as(f64, @floatFromInt(st.total_size)) / bytes_per_gib;
+    eprint("Selected: SafeTensors model ({d} shards, {d:.1} GiB total)\n", .{ st.shards.len, total_gib });
 
     var path_arena = std.heap.ArenaAllocator.init(allocator);
     defer path_arena.deinit();
@@ -1974,7 +1974,7 @@ test "etaSeconds saturates instead of overflowing" {
     try std.testing.expectEqual(@as(u64, 0), etaSeconds(0, 10.0));
     try std.testing.expectEqual(@as(u64, 0), etaSeconds(100, 0));
     try std.testing.expectEqual(@as(u64, 0), etaSeconds(100, std.math.nan(f64)));
-    try std.testing.expectEqual(@as(u64, 1), etaSeconds(@as(u64, @intFromFloat(bytes_per_mb)), 1.0));
+    try std.testing.expectEqual(@as(u64, 1), etaSeconds(@as(u64, @intFromFloat(bytes_per_mib)), 1.0));
     // A near-zero speed over a huge remainder exceeds u64 seconds: saturate.
     try std.testing.expectEqual(std.math.maxInt(u64), etaSeconds(std.math.maxInt(u64), 1e-300));
 }

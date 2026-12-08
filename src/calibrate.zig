@@ -280,7 +280,13 @@ const BandAccumulator = struct {
         concentration: []f32,
     ) void {
         std.debug.assert(q_center_norm.len == self.n_bands);
-        std.debug.assert(self.count > 0);
+        if (self.count == 0) {
+            @memset(q_center_norm, 0);
+            @memset(q_center_phase, 0);
+            @memset(q_expected_norm, 0);
+            @memset(concentration, 0);
+            return;
+        }
         const inv_count: f32 = 1.0 / @as(f32, @floatFromInt(self.count));
 
         for (0..self.n_bands) |f| {

@@ -372,7 +372,7 @@ pub const Metrics = extern struct {
         try writer.print("# HELP {s} {s}\n# TYPE {s} histogram\n", .{ name, help, name });
         var cumulative: u64 = 0;
         inline for (fields, labels) |field, label| {
-            cumulative += @field(self, field).load(.monotonic);
+            cumulative +%= @field(self, field).load(.monotonic);
             try writer.print("{s}_bucket{{le=\"{s}\"}} {d}\n", .{ name, @as([]const u8, label), cumulative });
         }
         if (sum_divisor != 1.0) {

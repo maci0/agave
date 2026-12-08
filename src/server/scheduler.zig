@@ -335,8 +335,10 @@ fn prefillTarget(running: []const *Request) ?*Request {
 /// Formula: priority = α × cached_prefix_length − elapsed_ms
 /// Higher priority = better (should be scheduled sooner).
 fn requestPriority(req: *const Request, now: i64) i64 {
-    const cache_factor = comptime @as(i64, @intFromFloat(cache_priority_alpha * ms_per_second));
-    return @as(i64, req.cached_prefix_len) * cache_factor - (now - req.enqueued_at);
+    const cache_factor: i64 = comptime @as(i64, @intFromFloat(cache_priority_alpha * ms_per_second));
+    const cache_bonus: i64 = std.math.mul(i64, @as(i64, req.cached_prefix_len), cache_factor) catch std.math.maxInt(i64);
+    const elapsed: i64 = now -% req.enqueued_at;
+    return cache_bonus -% elapsed;
 }
 
 /// Total order for the waiting queue (ascending). Pop from the end admits first.
