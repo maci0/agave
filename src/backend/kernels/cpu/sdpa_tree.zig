@@ -240,10 +240,20 @@ test "sdpaTree 2-node chain with GQA" {
     sdpaTree(&q, prefix_k.ptr, prefix_v.ptr, &tree_k, &tree_v, &output, &masks, nh, nkv, hd, 1, 2, 1.0, .f32, .f32);
 
     const exp_n0h0_0 = 0.731 * 10 + 0.269 * 1;
-    try std.testing.expectApproxEqAbs(exp_n0h0_0, output[0], 0.1);
+    try std.testing.expectApproxEqAbs(exp_n0h0_0, output[0], 0.01);
 
     const exp_n1h0_0 = (10.0 + 1.0 + 5.0) / 3.0;
-    try std.testing.expectApproxEqAbs(exp_n1h0_0, output[1 * nh * hd + 0 * hd], 0.1);
+    try std.testing.expectApproxEqAbs(exp_n1h0_0, output[1 * nh * hd + 0 * hd], 0.01);
+
+    // Head 1 queries differ per node, so its row pins head indexing: a
+    // kernel that reused head 0's q for every head would pass the above.
+    // Node 0 head 1 (q=[0,1,0,0]): prefix and node 0 both score 0, uniform.
+    try std.testing.expectApproxEqAbs(@as(f32, 5.5), output[0 * nh * hd + 1 * hd], 0.01);
+    // Node 1 head 1 (q=[1,1,0,0]): prefix and node 1 score 1, node 0 scores 0;
+    // softmax weights are e/(2e+1), e/(2e+1), 1/(2e+1) over v = 10, 1, 5.
+    const e = @exp(@as(f32, 1.0));
+    const exp_n1h1_0 = (e * 10 + 1 + e * 5) / (2 * e + 1);
+    try std.testing.expectApproxEqAbs(exp_n1h1_0, output[1 * nh * hd + 1 * hd], 0.01);
 
     try std.testing.expect(output[0] != output[1 * nh * hd]);
 }

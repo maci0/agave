@@ -2475,7 +2475,8 @@ test "Backend.ropeBatched via CPU dispatch" {
 test "Backend.sync via CPU dispatch, no-op" {
     var cpu = CpuBackend{};
     const be = Backend{ .cpu = &cpu };
-    be.sync(); // Must not panic
+    be.sync(); // Must not panic, and dispatch must still reach the CPU backend.
+    try std.testing.expectEqualStrings("CPU", be.backendInfo().name);
 }
 
 test "Backend.beginBatch/endBatch via CPU dispatch, no-ops" {
@@ -2483,6 +2484,7 @@ test "Backend.beginBatch/endBatch via CPU dispatch, no-ops" {
     const be = Backend{ .cpu = &cpu };
     be.beginBatch();
     be.endBatch();
+    try std.testing.expectEqualStrings("CPU", be.backendInfo().name);
 }
 
 test "Backend.backendInfo via CPU dispatch" {
@@ -2624,6 +2626,7 @@ test "Backend.setThreadContext via CPU dispatch, no-op" {
     var cpu = CpuBackend{};
     const be = Backend{ .cpu = &cpu };
     be.setThreadContext(); // Must not panic, CpuBackend has no setThreadContext
+    try std.testing.expectEqualStrings("CPU", be.backendInfo().name);
 }
 
 test "Backend.invalidateActivation via CPU dispatch, no-op" {
@@ -2656,6 +2659,7 @@ test "Backend.invalidateDeviceKv via CPU dispatch, no-op" {
     var cpu = CpuBackend{};
     const be = Backend{ .cpu = &cpu };
     be.invalidateDeviceKv(); // CpuBackend has no kv_dev_cache
+    try std.testing.expectEqualStrings("CPU", be.backendInfo().name);
 }
 
 test "Backend.allReduceAdd via CPU dispatch, no-op" {

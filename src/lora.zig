@@ -331,9 +331,30 @@ test "lora handle dispose restores previous adapter" {
 
 test "lora handle dispose is idempotent" {
     const allocator = std.testing.allocator;
-    var handle = Handle{ .allocator = allocator };
+    var file = testGguf(allocator);
+    defer file.deinit();
+
+    const data = try allocator.alloc(f32, 2);
+    @memcpy(data, &[_]f32{ 3, 4 });
+    const key = try allocator.dupe(u8, "tok.weight");
+    try file.lora_overrides.put(allocator, key, .{
+        .data = data,
+        .n_dims = 1,
+        .dims = .{ 2, 0, 0, 0 },
+    });
+
+    var handle = Handle{ .allocator = allocator, .file = &file };
+    try handle.records.append(allocator, .{ .key = key, .prev = null });
     handle.dispose();
+    try std.testing.expectEqual(@as(u32, 0), file.lora_overrides.count());
+    try std.testing.expectEqual(@as(usize, 0), handle.records.items.len);
+    try std.testing.expect(handle.file == null);
+    // Second dispose must free nothing again (testing allocator catches a
+    // double free) and leave the emptied state untouched.
     handle.dispose();
+    try std.testing.expectEqual(@as(u32, 0), file.lora_overrides.count());
+    try std.testing.expectEqual(@as(usize, 0), handle.records.items.len);
+    try std.testing.expect(handle.file == null);
 }
 
 /// Allocator wrapper that fails every allocation once `budget` allocations
@@ -382,53 +403,64 @@ test "a failed apply rolls every override back" {
 
     // Fail at each allocation index in turn. Every failing run must publish
     // nothing; the first budget large enough to finish is the success case.
+    // A setup failure must fail the test, not skip the scenario: returning
+    // early would let the loop below pass without exercising a rollback.
+    var saw_failure = false;
+    var saw_success = false;
     var budget: usize = 0;
     while (budget < 16) : (budget += 1) {
         var base_gguf = testGguf(allocator);
         defer base_gguf.deinit();
-        base_gguf.tensors.put("p0.weight", .{
+        try base_gguf.tensors.put("p0.weight", .{
             .name = "p0.weight",
             .n_dims = 2,
             .dims = .{ n, k, 0, 0 },
             .ggml_type = .f32,
             .offset = 0,
             .abs_ptr = @ptrCast(&base_data),
-        }) catch return;
+        });
 
         var lora_gguf = testGguf(allocator);
         defer lora_gguf.deinit();
-        lora_gguf.metadata.put("adapter.type", .{ .string = "lora" }) catch return;
-        lora_gguf.tensors.put("p0.lora_a", .{
+        try lora_gguf.metadata.put("adapter.type", .{ .string = "lora" });
+        try lora_gguf.tensors.put("p0.lora_a", .{
             .name = "p0.lora_a",
             .n_dims = 2,
             .dims = .{ 2, k, 0, 0 },
             .ggml_type = .f32,
             .offset = 0,
             .abs_ptr = @ptrCast(&a_data),
-        }) catch return;
-        lora_gguf.tensors.put("p0.lora_b", .{
+        });
+        try lora_gguf.tensors.put("p0.lora_b", .{
             .name = "p0.lora_b",
             .n_dims = 2,
             .dims = .{ n, 2, 0, 0 },
             .ggml_type = .f32,
             .offset = 0,
             .abs_ptr = @ptrCast(&b_data),
-        }) catch return;
+        });
 
         var failing = FailingAfter{ .inner = allocator, .remaining = budget };
         const fa: std.mem.Allocator = .{ .vtable = &FailingAfter.vtable, .ptr = &failing };
         var applied = applyLoraGgufFile(fa, &base_gguf, &lora_gguf);
         if (applied) |*handle| {
+            saw_success = true;
+            try std.testing.expectEqual(@as(usize, 1), handle.records.items.len);
             handle.dispose();
             // The apply completed within budget; dispose must unmerge it.
-            if (base_gguf.lora_overrides.count() != 0) return error.OverrideSurvivedDispose;
+            try std.testing.expectEqual(@as(u32, 0), base_gguf.lora_overrides.count());
             break;
         } else |_| {
+            saw_failure = true;
             // A failed apply must publish nothing: no handle is returned, so
             // nothing ever calls dispose. Anything left here is a rollback gap.
-            if (base_gguf.lora_overrides.count() != 0) return error.OverrideSurvivedFailedApply;
+            try std.testing.expectEqual(@as(u32, 0), base_gguf.lora_overrides.count());
         }
     }
+    // Budget 0 must fail the apply's first allocation, and some budget must
+    // succeed, or the loop above never exercised either branch it claims.
+    try std.testing.expect(saw_failure);
+    try std.testing.expect(saw_success);
 }
 
 // ── Fuzzing ──────────────────────────────────────────────────────

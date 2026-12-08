@@ -1480,7 +1480,8 @@ test "fuzz: all grammar functions" {
 test "Grammar.parse simple rule count" {
     var g = try Grammar.parse(std.testing.allocator, "root ::= \"hello\"");
     defer g.deinit();
-    try std.testing.expect(g.rules.len >= 1);
+    try std.testing.expectEqual(@as(usize, 1), g.rules.len);
+    try std.testing.expectEqualStrings("root", g.rules[0].name);
 }
 
 test "GrammarState.acceptChar matches literal" {
@@ -1604,26 +1605,24 @@ test "Grammar.fromJsonSchema enum with non-string values" {
     const schema =
         \\{"type":"string","enum":[1,"active",true,null,42]}
     ;
-    var g = Grammar.fromJsonSchema(std.testing.allocator, schema) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return;
-    };
+    var g = try Grammar.fromJsonSchema(std.testing.allocator, schema);
     defer g.deinit();
-    // Must produce at least one rule with alternatives for all 5 values
-    try std.testing.expect(g.rules.len >= 1);
+    // Must produce at least one rule with alternatives for all 5 values.
+    // A parse failure here is the regression, not an acceptable outcome.
+    try expectAccepts(&g, "1");
+    try expectAccepts(&g, "\"active\"");
+    try expectAccepts(&g, "true");
+    try expectAccepts(&g, "null");
+    try expectAccepts(&g, "42");
 }
 
 test "Grammar.fromJsonSchema basic object" {
     const schema =
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}
     ;
-    var g = Grammar.fromJsonSchema(std.testing.allocator, schema) catch |err| {
-        // If schema conversion fails (non-trivial), just skip this test
-        if (err == error.OutOfMemory) return err;
-        return; // schema parse failures are acceptable edge cases
-    };
+    var g = try Grammar.fromJsonSchema(std.testing.allocator, schema);
     defer g.deinit();
-    try std.testing.expect(g.rules.len >= 1);
+    try expectAccepts(&g, "{\"name\":\"\"}");
 }
 
 fn expectAccepts(g: *const Grammar, text: []const u8) !void {
