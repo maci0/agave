@@ -121,6 +121,13 @@ export const writeDraft = (key: string, text: string): void => {
   sessionStorage.setItem(draftStorageKey(key), text);
 };
 
+/** Drop a conversation's draft, so deleting or clearing that conversation
+ *  does not leave its unsent text in sessionStorage under an id nobody
+ *  will read again. */
+export const clearDraft = (key: string): void => {
+  sessionStorage.removeItem(draftStorageKey(key));
+};
+
 export const readShowStats = (): boolean => localStorage.getItem(SHOW_STATS_KEY) === '1';
 
 export const writeShowStats = (on: boolean): void => {

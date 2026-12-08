@@ -22,6 +22,7 @@ import { renderMarkdown } from './chat/markdown';
    allows; see scripts/build-web.sh for the committed artifact's provenance. */
 import SERVED_STYLESHEET from './style.css' with { type: 'text' };
 import { fmtMegabytes, fmtNum, fmtPercent } from './chat/format';
+import { clearDraft, readDraft } from './chat/storage';
 import type { Bubble } from './chat/types';
 import type { ComposerProps } from './chat/components/composer';
 
@@ -526,6 +527,38 @@ test('a draft stays with its own conversation when switching chats', async () =>
 
   root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-a" />);
   expect(await waitFor(() => field.value === 'for chat a')).toBe(true);
+  root.unmount();
+  host.remove();
+});
+
+test('a deleted conversation draft does not resurrect on switch', async () => {
+  /* The delete handler drops the stored draft, but the composer still holds
+     the text live until the list reload switches draftKey; the switch must
+     not write it back under the deleted id. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-a" />);
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+  await tick();
+
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
+  // oxlint-disable-next-line typescript-eslint/unbound-method -- `.call` below binds the node, which is the point
+  const nativeSetter = present(Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set, 'textarea value setter');
+  // SAFETY: the descriptor is the DOM value setter of a textarea.
+  nativeSetter.call(field, 'for chat a');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick();
+  expect(readDraft('chat-a')).toBe('for chat a');
+
+  clearDraft('chat-a');
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-b" />);
+  expect(await waitFor(() => field.value === '')).toBe(true);
+  expect(readDraft('chat-a')).toBe('');
+
+  root.render(<Composer {...COMPOSER_PROPS} draftKey="chat-a" />);
+  expect(await waitFor(() => field.value === '')).toBe(true);
   root.unmount();
   host.remove();
 });

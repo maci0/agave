@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject, type Syntheti
 import { Button } from '../../ui/button';
 import { SettingsPanel } from './settings-panel';
 import { fmtTokensPerSecond } from '../format';
-import { readDraft, writeDraft } from '../storage';
+import { readDraft, writeDraft, clearDraft } from '../storage';
 import { cn } from '../../ui/cn';
 import type { Sampling } from '../types';
 
@@ -323,17 +323,37 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
 };
 
 /** The field text, stashed per conversation. Switching chats swaps in that
- *  chat's own draft; the outgoing text is kept, so nothing rides along. */
+ *  chat's own draft; the outgoing text is kept, so nothing rides along --
+ *  except when the outgoing conversation was deleted while its draft was
+ *  live: `clearDraft` runs in the delete handler, before the list reload
+ *  switches `draftKey`, so the switch effect must not write the live text
+ *  back under the deleted id. The deleted id is tracked here, the only
+ *  place that sees both the delete and the switch. */
 const useDraftText = (draftKey: string) => {
   const [text, setText] = useState(() => readDraft(draftKey));
   const draftKeyRef = useRef(draftKey);
+  /* Ids whose draft the delete handler dropped while this composer still
+     held their text live. Their switch writes nothing. */
+  const droppedKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (draftKeyRef.current === draftKey) {return;}
-    writeDraft(draftKeyRef.current, text);
+    const outgoing = draftKeyRef.current;
+    /* A deleted outgoing draft reads back empty even though `text` still
+       holds it: the handler cleared storage first. A live draft always
+       equals what `writeDraft` last stored (or `''` once sent or emptied,
+       which `writeDraft` removes too), so equality is the signal without
+       a second store. */
+    const outgoingStored = readDraft(outgoing);
+    if (outgoingStored !== text) {
+      droppedKeysRef.current.add(outgoing);
+      clearDraft(outgoing);
+    } else {
+      writeDraft(outgoing, text);
+    }
     draftKeyRef.current = draftKey;
     setText(readDraft(draftKey));
   }, [draftKey, text]);
-  const onText = useCallback((next: string) => { setText(next); writeDraft(draftKeyRef.current, next); }, [setText]);
+  const onText = useCallback((next: string) => { setText(next); if (!droppedKeysRef.current.has(draftKeyRef.current)) { writeDraft(draftKeyRef.current, next); } }, [setText]);
   return { text, onText };
 };
 

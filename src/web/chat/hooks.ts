@@ -21,7 +21,7 @@ import {
 } from './api';
 import { fmtMegabytes } from './format';
 import { loadMarkdown } from './markdown';
-import { clearStoredSystemPrompt, readSampling, readShowStats, writeSampling, writeShowStats } from './storage';
+import { clearDraft, clearStoredSystemPrompt, readSampling, readShowStats, writeSampling, writeShowStats } from './storage';
 import type { Bubble, ConvRecord, ModelRecord, Sampling, StreamStats, Toast } from './types';
 
 /** One paint per window: faster than the eye, far cheaper than one per token. */
@@ -385,7 +385,12 @@ const conversationLabel = (conversations: Array<ConvRecord>, id: string): string
 };
 
 /** Selecting, creating, clearing and deleting a conversation. */
-type ConversationActionsInput = ConversationsInput & { conversationsRef: { current: Array<ConvRecord> } };
+type ConversationActionsInput = ConversationsInput & {
+  conversationsRef: { current: Array<ConvRecord> };
+  /** Id of the active conversation (`'new'` before one exists), so a clear
+   *  can drop its draft; a delete names its own id. */
+  activeIdRef: { current: string };
+};
 
 const useOpenConversation = ({ announce, load, log, pushToast, setLoading }: ConversationActionsInput) => {
   const seq = useRef(0);
@@ -443,7 +448,7 @@ const useCreateConversation = ({ announce, conversationsRef, load, log, pushToas
 /* Returns whether the clear ran, so a caller that staged bubbles before
    asking (the `/clear` command) can tell a declined confirmation from a
    finished one the way `remove` already does for a declined delete. */
-const useClearConversation = ({ announce, load, log, pushToast }: ConversationActionsInput) =>
+const useClearConversation = ({ activeIdRef, announce, load, log, pushToast }: ConversationActionsInput) =>
   useCallback((retryKey?: string): boolean => {
     if (retryKey === undefined) {
       if (log.bubbles.length === 0) { return false; }
@@ -451,7 +456,7 @@ const useClearConversation = ({ announce, load, log, pushToast }: ConversationAc
     }
     const attempt = (requestId: string): void => {
       void clearServerConversation(requestId).then(
-        () => { log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
+        () => { clearDraft(activeIdRef.current); log.clear(); void load(); announce('Conversation cleared'); pushToast('Conversation cleared.', 'info'); },
         () => {
           log.clear();
           // Failure styling: every other failed action in the UI toasts in red.
@@ -461,7 +466,7 @@ const useClearConversation = ({ announce, load, log, pushToast }: ConversationAc
     };
     attempt(retryKey ?? newRequestId());
     return true;
-  }, [announce, load, log, pushToast]);
+  }, [activeIdRef, announce, load, log, pushToast]);
 
 const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: ConversationActionsInput) =>
   useCallback((id: string, retryKey?: string): boolean => {
@@ -469,7 +474,7 @@ const useDeleteConversation = ({ conversationsRef, load, log, pushToast }: Conve
     if (retryKey === undefined && !globalThis.confirm(`Delete "${label}"?`)) {return false;} // oxlint-disable-line no-alert -- native confirmation dialog is intentional UX
     const attempt = (requestId: string): void => {
       void deleteConversation(id, requestId).then(
-        (data) => { void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
+        (data) => { clearDraft(id); void load(); if (data.cleared === true) { log.clear(); } pushToast(`Deleted "${label}".`, 'info'); },
         () => { pushToast('Could not delete that conversation. Check that the server is running.', 'error', () => { attempt(requestId); }); },
       );
     };
@@ -499,10 +504,15 @@ export const useConversations = ({ log, announce, pushToast }: {
   /* True once a fetch has landed, so a later failure has a list to keep. */
   const loaded = useRef(false);
   const conversationsRef = useRef<Array<ConvRecord>>([]);
+  /* Mirror of the active id `app.tsx` derives from `conversations`, kept in
+     sync on every load so a clear reads the same id the composer drafts
+     under. `'new'` before the first load lands, matching `app.tsx`. */
+  const activeIdRef = useRef('new');
   const load = useCallback(async () => {
     try {
       const records = await loadConversations();
       conversationsRef.current = records;
+      activeIdRef.current = records.find((conversation) => conversation.active === true)?.id ?? 'new';
       setConversations(records);
       loaded.current = true;
       setLoadError(null);
@@ -518,7 +528,7 @@ export const useConversations = ({ log, announce, pushToast }: {
 
   useEffect(() => { void load(); }, [load]);
 
-  const actions = useConversationActions({ log, announce, pushToast, load, setLoading, conversationsRef });
+  const actions = useConversationActions({ log, announce, pushToast, load, setLoading, conversationsRef, activeIdRef });
 
   return { conversations, loadError, loading, load, ...actions };
 };

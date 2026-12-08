@@ -27,6 +27,7 @@
 //!     - Optional post-encoder LayerNorm (v.post_ln) for GGUF mmproj
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const math = std.math;
 const backend_mod = @import("../backend/backend.zig");
@@ -1532,14 +1533,20 @@ pub const VisionEncoder = struct {
 // ── Module-level helper functions ─────────────────────────────────
 
 /// Write `data` as raw f32 bytes to `filename` under `dir`, replacing any
-/// earlier contents.
+/// earlier contents. The dump derives from the user's image (patch
+/// embedding onward), so it is owner-only (0600), not world-readable:
+/// CREAT mode alone does not narrow a pre-existing file, so fchmod
+/// tightens it before any bytes land.
 fn writeDump(dir: std.posix.fd_t, filename: []const u8, data: []const f32) (std.posix.OpenError || error{WriteFailed})!void {
     const fd = try std.posix.openat(dir, filename, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = true,
-    }, 0o644);
+    }, 0o600);
     defer _ = std.posix.system.close(fd);
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding) {
+        if (std.c.fchmod(fd, 0o600) != 0) return error.WriteFailed;
+    }
     const bytes = std.mem.sliceAsBytes(data);
     var off: usize = 0;
     while (off < bytes.len) {
