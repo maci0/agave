@@ -4,7 +4,7 @@ Claims in this file are checked against source by the threat-model pass. If one
 disagrees with the code, the code wins; see the docs-vs-code check at the end of
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#4-mitigations-map).
 
-- **Last reviewed:** 2026-12-08 (follow-up after `46058b19`/`d01df811`: HTTP port collision with distributed ports noted; compose and peer-discovery anchors re-verified; binary hardening claims now in threat model). Prior: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`
+- **Last reviewed:** 2026-12-08 (pass after `48d2d168`: refs re-verified by symbol; `agave.service` confinement and the release SBOM gate recorded in the threat model, with the SBOM explicitly not a signature or digest pin). Prior: follow-up after `46058b19`/`d01df811` (HTTP port collision with distributed ports noted; compose and peer-discovery anchors re-verified; binary hardening claims now in threat model). Prior: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`
 
 ## Supported versions
 
