@@ -19,7 +19,7 @@ import { JumpToLatestIcon, Mark } from '../src/web/ui/icons';
 import { SkipLink } from '../src/web/ui/skip-link';
 import { cn } from '../src/web/ui/cn';
 import { friendlyGenerateError } from './load-errors';
-import { useModelLoader, type ModelLoader } from './use-model-loader';
+import { pickModelFile, useModelLoader, type ModelLoader } from './use-model-loader';
 import { fmtBytes, writingDirection } from '../src/web/chat/format';
 
 const MAX_TOKENS = 200;
@@ -124,11 +124,14 @@ const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
       className="absolute size-px overflow-hidden border-0 p-0 opacity-0"
       disabled={loader.busy}
       onChange={function (event) {
-        const file = event.target.files?.[0];
+        const { files } = event.target;
         /* Clear the field so choosing the same file again is still a change
            event: a rejected file is often re-picked after the reader fixes it. */
         event.target.value = '';
-        if (file !== undefined) { loader.loadFromBuffer(file); }
+        if (files === null || files.length === 0) { return; }
+        const picked = pickModelFile(files);
+        if ('refused' in picked) { loader.onReport(picked.refused, 'error'); return; }
+        loader.loadFromBuffer(picked.file, picked.ignored);
       }}
     />
   </label>

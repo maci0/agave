@@ -77,8 +77,10 @@ export const useToasts = (): Toaster => {
   return { toasts, pushToast, dismissToast };
 };
 
-/** The model the server has loaded, and the context window it reports. */
-export const useModelInfo = () => {
+/** The model the server has loaded, and the context window it reports.
+ *  `pushToast` reports a manual retry's outcome: the offline badge looked
+ *  identical before and after a failed retry, so the click read as a no-op. */
+export const useModelInfo = (pushToast?: PushToast) => {
   const [model, setModel] = useState<ModelRecord | null>(null);
   const [modelResolved, setModelResolved] = useState(false);
   const [context, setContext] = useState<{ used: number; max: number } | null>(null);
@@ -115,8 +117,15 @@ export const useModelInfo = () => {
 
   const retry = useCallback(() => {
     setModelResolved(false);
-    void refresh().then((record) => { if (record === null) { markOffline(); } });
-  }, [markOffline, refresh]);
+    void refresh().then((record) => {
+      if (record === null) {
+        markOffline();
+        pushToast?.('Still offline. Check that the server is running, then retry.');
+        return;
+      }
+      pushToast?.('Connected.', 'info');
+    });
+  }, [markOffline, pushToast, refresh]);
 
   return {
     model,

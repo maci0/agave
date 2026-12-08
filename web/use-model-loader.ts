@@ -38,12 +38,36 @@ export type ModelLoader = {
   onDrop: (event: DragEvent) => void;
   setUrl: (next: string) => void;
   loadFromUrl: () => void;
-  loadFromBuffer: (file: File) => void;
+  loadFromBuffer: (file: File, ignored?: Array<string>) => void;
   onReport: Report;
   focusPrompt: () => void;
 };
 
 const isGgufName = (name: string): boolean => name.toLowerCase().endsWith('.gguf');
+
+/** The file a drop or pick loads, and what was turned away.
+ *
+ *  One model loads at a time, so a drop carrying several files silently
+ *  took the first (and a non-GGUF first file refused the whole drop even
+ *  when a usable model rode along). The picker takes the first usable
+ *  GGUF and names every ignored file, so the one-model choice reads as a
+ *  choice instead of a silent loss. Exported for the shell smoke test. */
+export type PickedModel =
+  | { file: File; ignored: Array<string> }
+  | { refused: string };
+
+export const pickModelFile = (files: Iterable<File>): PickedModel => {
+  const dropped = [...files];
+  const usable = dropped.find((file) => isGgufName(file.name));
+  if (usable === undefined) {
+    return { refused: 'This is not a GGUF model file. Choose a file ending in .gguf.' };
+  }
+  return { file: usable, ignored: dropped.filter((file) => file !== usable).map((file) => file.name) };
+};
+
+/** The report copy for files a drop carried past the one that loaded. */
+export const ignoredModelsMessage = (ignored: Array<string>): string =>
+  `Only the first model was loaded. ${ignored.join(', ')} ignored. Drop one GGUF file at a time.`;
 
 const isGgufBuffer = (modelBytes: ArrayBuffer): boolean => {
   if (modelBytes.byteLength < GGUF_MAGIC.length) {return false;}
@@ -165,7 +189,7 @@ const useModelSources = (
     }, true);
   }, [engine, failUrl, initAndLoad, state, url]);
 
-  const loadFromBuffer = useCallback((file: File) => {
+  const loadFromBuffer = useCallback((file: File, ignored: Array<string> = []) => {
     /* A load is already running: the URL field, the Load key and the file
        input all disable while it does, but a drop carries no such gate, and
        `initAndLoad` mints a fresh controller over the old one, so the first
@@ -188,6 +212,7 @@ const useModelSources = (
       await engineReady();
       await engine.loadModel(modelBytes);
       setModelName(file.name);
+      if (ignored.length > 0) { onReport(ignoredModelsMessage(ignored), 'info'); }
     }, false);
   }, [engine, initAndLoad, onReport, state]);
 
@@ -205,7 +230,7 @@ const useSwallowStrayDrops = (onReport: Report): void => {
        here too would tell the reader the load they just made failed. */
     if (event.type === 'drop' && event.target instanceof Element && event.target.closest('label[for="file-input"]') !== null) {return;}
     if (event.dataTransfer?.types.includes('Files') === true) {
-      onReport('Drop the GGUF file on the model picker above.', 'error');
+      onReport('Drop the GGUF file on the model picker at the top of the screen.', 'error');
     }
   }, [onReport]);
 
@@ -253,8 +278,11 @@ export const useModelLoader = (engine: AgaveEngine, onReport: Report): ModelLoad
   const onDrop = useCallback((event: DragEvent) => {
     event.preventDefault();
     setDragOver(false);
-    if (event.dataTransfer.files.length > 0) { sources.loadFromBuffer(event.dataTransfer.files[0]); }
-  }, [sources]);
+    if (event.dataTransfer.files.length === 0) { return; }
+    const picked = pickModelFile(event.dataTransfer.files);
+    if ('refused' in picked) { onReport(picked.refused, 'error'); return; }
+    sources.loadFromBuffer(picked.file, picked.ignored);
+  }, [onReport, sources]);
   useSwallowStrayDrops(onReport);
 
   return {

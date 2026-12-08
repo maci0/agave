@@ -206,7 +206,7 @@ const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration
 /** Every state slice the shell renders, wired together. */
 const useChatState = (announce: Announce, focusComposer: () => void) => {
   const { toasts, pushToast, dismissToast } = useToasts();
-  const model = useModelInfo();
+  const model = useModelInfo(pushToast);
   const settings = useSettings(announce);
   const log = useBubbleLog();
   const convs = useConversations({ log, announce, pushToast });

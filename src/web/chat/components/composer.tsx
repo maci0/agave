@@ -9,6 +9,32 @@ import type { Sampling } from '../types';
 
 const COMPOSER_MAX_HEIGHT_PX = 200;
 
+/** The file a drop attaches, and what was turned away.
+ *
+ *  One image attaches per message, so a drop carrying several files took
+ *  the first and let the rest vanish unseen (and a non-image first file
+ *  refused the whole drop even when a usable image rode along). The picker
+ *  takes the first usable image and names every ignored file, so the
+ *  one-image choice reads as a choice instead of a silent loss. Exported
+ *  for the smoke test, which cannot deliver a synthetic drop to the form. */
+export type DroppedImage =
+  | { file: File; ignored: Array<string> }
+  | { refused: string };
+
+export const pickDroppedImage = (files: Iterable<File>, vision: boolean): DroppedImage => {
+  if (!vision) { return { refused: 'This model cannot view images.' }; }
+  const dropped = [...files];
+  const usable = dropped.find((file) => file.type.startsWith('image/'));
+  if (usable === undefined) {
+    return { refused: 'Only images can be attached here. JPEG, PNG, GIF, or WebP.' };
+  }
+  return { file: usable, ignored: dropped.filter((file) => file !== usable).map((file) => file.name) };
+};
+
+/** The toast copy for files a drop carried past the one that attached. */
+export const droppedIgnoredMessage = (ignored: Array<string>): string =>
+  `Only the first image was attached. ${ignored.join(', ')} ignored. Drop one image at a time.`;
+
 /** Exported so the smoke test can mount the real composer with one prop set
  *  rather than restating it and drifting from the component. */
 export type ComposerProps = {
@@ -96,16 +122,23 @@ const PromptField = (props: PromptFieldProps) => (
     }}
     onPaste={function (event) {
       /* Safari's DataTransferItemList is array-like without an iterator,
-         so it is copied to a real array before the scan. */
-      // oxlint-disable-next-line unicorn/no-useless-spread -- Safari has no iterator on this list
-      for (const item of [...event.clipboardData.items]) {
-        if (item.type.startsWith('image/')) {
-          event.preventDefault();
-          const pasted = item.getAsFile();
-          if (pasted !== null) { props.onImageFile(pasted, 'Image pasted'); }
-          return;
-        }
+         so it is copied to a real array before the scan. A paste carrying
+         files (a copied image, a file copied in Finder) that holds no
+         image used to do nothing at all: the field kept the clipboard
+         text, no preview appeared, and nothing said why. Routing the
+         pasted files through the drop picker names the refusal, and a
+         paste with no files at all (plain text) stays a normal paste. */
+      const items = [...event.clipboardData.items];
+      const pasted = items.map((item) => item.getAsFile()).filter((file): file is File => file !== null);
+      if (pasted.length === 0) { return; }
+      const picked = pickDroppedImage(pasted, props.vision);
+      if ('refused' in picked) {
+        props.onDropRejected(picked.refused);
+        return;
       }
+      event.preventDefault();
+      props.onImageFile(picked.file, 'Image pasted');
+      if (picked.ignored.length > 0) { props.onDropRejected(droppedIgnoredMessage(picked.ignored)); }
     }}
     // Min-width: 0 lets the field shrink below its intrinsic width.
     // The field is never disabled (the draft stays editable mid-turn).
@@ -247,8 +280,8 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
     if (event.target instanceof Element && event.target.closest('form[aria-label="Conversation"]') !== null) {return;}
     if (event.dataTransfer?.types.includes('Files') === true) {
       props.onDropRejected(props.vision
-        ? 'Drop the image on the message box below.'
-        : 'This model cannot view images. Send the file as text instead.');
+        ? 'Drop the image on the message box at the bottom of the screen.'
+        : 'This model cannot view images.');
     }
   }, [props]);
 
@@ -329,16 +362,13 @@ export const Composer = (props: ComposerProps) => {
         form.setDragOver(false);
         const { files } = event.dataTransfer;
         if (files.length === 0) { return; }
-        const [dropped] = files;
-        if (!props.vision) {
-          props.onDropRejected('This model cannot view images. Send the file as text instead.');
+        const picked = pickDroppedImage(files, props.vision);
+        if ('refused' in picked) {
+          props.onDropRejected(picked.refused);
           return;
         }
-        if (!dropped.type.startsWith('image/')) {
-          props.onDropRejected('Only images can be attached here. JPEG, PNG, GIF, or WebP.');
-          return;
-        }
-        props.onImageFile(dropped, 'Image dropped');
+        props.onImageFile(picked.file, 'Image dropped');
+        if (picked.ignored.length > 0) { props.onDropRejected(droppedIgnoredMessage(picked.ignored)); }
       }}
       className={cn(
         'relative z-10 border-t border-divider bg-card px-gutter pt-4 pb-5 transition-colors max-drawer:p-4',

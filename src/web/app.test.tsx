@@ -450,9 +450,28 @@ test('a file dropped outside the composer is swallowed and says where images go'
   });
   globalThis.dispatchEvent(event);
   expect(event.defaultPrevented).toBe(true);
-  expect(rejected).toEqual(['Drop the image on the message box below.']);
+  expect(rejected).toEqual(['Drop the image on the message box at the bottom of the screen.']);
   root.unmount();
   host.remove();
+});
+
+test('a multi-file drop attaches the first image and names the rest as ignored', async () => {
+  /* The drop took files[0] and let the others vanish: two photos dropped
+     together showed one preview with no sign the second was left behind,
+     and a non-image first file refused the whole drop even when a usable
+     image rode along. The picker takes the first usable image and names
+     every ignored file. Tested as a helper because happy-dom never
+     delivers a synthetic drop to the form (the shell tests hit the same
+     limit); the form handler is a thin call into this picker. */
+  const { pickDroppedImage } = await import('./chat/components/composer');
+  const good = new File(['x'], 'photo.png', { type: 'image/png' });
+  const other = new File(['y'], 'second.jpg', { type: 'image/jpeg' });
+  const textFile = new File(['z'], 'notes.txt', { type: 'text/plain' });
+  expect(pickDroppedImage([good, other], true)).toEqual({ file: good, ignored: ['second.jpg'] });
+  expect(pickDroppedImage([textFile, good], true)).toEqual({ file: good, ignored: ['notes.txt'] });
+  expect(pickDroppedImage([good], true)).toEqual({ file: good, ignored: [] });
+  expect(pickDroppedImage([textFile], true)).toEqual({ refused: 'Only images can be attached here. JPEG, PNG, GIF, or WebP.' });
+  expect(pickDroppedImage([good], false)).toEqual({ refused: 'This model cannot view images.' });
 });
 
 test('a slash command held with an image survives the refused submit', async () => {
@@ -1002,6 +1021,38 @@ test('the clear key names the dead end an empty log makes of it', async () => {
   await tick(2);
   expect(key.disabled).toBe(false);
   expect(key.getAttribute('title')).toBe('Clear conversation');
+  root.unmount();
+  host.remove();
+});
+
+test('a failed offline retry says it is still offline instead of changing nothing', async () => {
+  /* The badge read the same before and after a failed retry (unresolved
+     to unresolved), so the click looked like a no-op and the reader had no
+     signal to check the server. The retry now toasts the outcome. */
+  const { createRoot } = await import('react-dom/client');
+  const { useModelInfo } = await import('./chat/hooks');
+  const host = mountHost();
+  const root = createRoot(host);
+  const toasts: Array<string> = [];
+  // SAFETY: the stub rejects every route, which is all this hook calls.
+  globalThis.fetch = function (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> {
+    void _input;
+    void _init;
+    return Promise.reject(new Error('offline'));
+  } as typeof fetch;
+  // SAFETY: the Probe below assigns the hook retry callback on every render.
+  const apiRef = { current: null as { retry: () => void } | null };
+  const Probe = function Probe(): null {
+    const model = useModelInfo((text: string) => { toasts.push(text); });
+    apiRef.current = { retry: model.retry };
+    return null;
+  };
+  root.render(<Probe />);
+  await tick(4);
+  toasts.length = 0;
+  apiRef.current?.retry();
+  expect(await waitFor(() => toasts.length === 1)).toBe(true);
+  expect(toasts[0]).toContain('Still offline');
   root.unmount();
   host.remove();
 });

@@ -240,7 +240,7 @@ test('a file dropped outside the drop zone is swallowed and says where GGUF file
   });
   globalThis.dispatchEvent(event);
   expect(event.defaultPrevented).toBe(true);
-  expect(await transcriptHolds('Drop the GGUF file on the model picker above')).toBe(true);
+  expect(await transcriptHolds('Drop the GGUF file on the model picker at the top of the screen.')).toBe(true);
 }, 30_000);
 
 test('the composer hint does not promise a new line the single-line field cannot take', async () => {
@@ -366,6 +366,22 @@ test('opening Change model puts focus in the URL field the press was for', async
      that focus instead. The field this press was for is the one that must
      end up focused. */
   expect(await waitFor(() => document.activeElement === document.querySelector('#model-url'))).toBe(true);
+}, 30_000);
+
+test('a multi-file drop loads the first GGUF and names the rest as ignored', async () => {
+  /* The drop took files[0] and let the others vanish, and a non-GGUF first
+     file refused the whole drop even when a usable model rode along. The
+     picker takes the first usable GGUF and names every ignored file.
+     Tested as a helper because happy-dom never delivers a synthetic drop
+     to the label; the drop and picker handlers are thin calls into it. */
+  const { pickModelFile } = await import('../../web/use-model-loader');
+  const good = new File(['x'], 'model.gguf');
+  const other = new File(['y'], 'second.gguf');
+  const textFile = new File(['z'], 'notes.txt');
+  expect(pickModelFile([good, other])).toEqual({ file: good, ignored: ['second.gguf'] });
+  expect(pickModelFile([textFile, good])).toEqual({ file: good, ignored: ['notes.txt'] });
+  expect(pickModelFile([good])).toEqual({ file: good, ignored: [] });
+  expect(pickModelFile([textFile])).toEqual({ refused: 'This is not a GGUF model file. Choose a file ending in .gguf.' });
 }, 30_000);
 
 test('a file dropped while a load runs is refused, not loaded over it', async () => {
