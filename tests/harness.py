@@ -85,14 +85,12 @@ try:
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
     from rich.table import Table
     from rich import box
+
+    _rich_missing = False
 except ImportError:
-    sys.stderr.write(
-        "harness: the 'rich' package is required. From the repo root run:\n"
-        "  uv sync --directory tests\n"
-        "then:\n"
-        "  tests/.venv/bin/python tests/harness.py --help\n"
-    )
-    sys.exit(1)
+    _rich_missing = True
+    Console = Panel = Progress = SpinnerColumn = TextColumn = BarColumn = TimeElapsedColumn = Table = None  # type: ignore[assignment]
+    box = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +177,7 @@ PLATFORM_BACKENDS: dict[str, list[str]] = {
     "Linux": ["cuda", "vulkan", "cpu"],
 }
 
-console = Console()
+console = Console() if not _rich_missing else None  # type: ignore[assignment]
 
 
 @dataclass
@@ -1631,6 +1629,15 @@ def main() -> int:
 
     parser = build_parser()
     args = parser.parse_args()
+
+    if _rich_missing:
+        sys.stderr.write(
+            "harness: the 'rich' package is required. From the repo root run:\n"
+            "  uv sync --directory tests\n"
+            "then:\n"
+            "  tests/.venv/bin/python tests/harness.py --help\n"
+        )
+        return 1
 
     if args.binary:
         AGAVE_BIN = args.binary

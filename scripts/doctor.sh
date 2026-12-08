@@ -65,18 +65,44 @@ else
 fi
 
 # Java runs vnu (the vnu-jar dev dependency) for scripts/check-w3c.sh.
+# check-w3c.sh only tests presence, so an old runtime passes the gate check
+# here and then fails inside vnu; report the floor it actually needs.
+java_floor=11
 if command -v java >/dev/null 2>&1; then
-    ok java "$(java -version 2>&1 | head -n1) (vnu for check-w3c)"
+    java_ver="$(java -version 2>&1 | grep -o 'version "[0-9][0-9]*' | grep -o '[0-9][0-9]*' | head -n1)"
+    if [[ -n "$java_ver" && "$java_ver" -ge "$java_floor" ]]; then
+        ok java "$(java -version 2>&1 | head -n1) (vnu for check-w3c, need ${java_floor}+)"
+    elif [[ -n "$java_ver" ]]; then
+        gap java "found Java $java_ver, need ${java_floor}+ (zig build lint-web runs vnu)"
+    else
+        gap java "found unparsable java version, need ${java_floor}+ (zig build lint-web runs vnu)"
+    fi
 else
-    gap java "not on PATH (zig build lint-web runs vnu, which needs Java 11+)"
+    gap java "not on PATH (zig build lint-web runs vnu, which needs Java ${java_floor}+)"
 fi
 
-# Static shell analysis. lint-shell.sh owns the 0.9.0 floor and fails on a
-# mismatch, so this only reports what is installed.
+# Static shell analysis. lint-shell.sh owns the 0.9.0 floor its two optional
+# checks arrived in; below it the gate fails, so doctor must not call it ok.
+shellcheck_floor="0.9.0"
 if command -v shellcheck >/dev/null 2>&1; then
-    ok shellcheck "$(shellcheck --version | sed -n '2s/^version: //p') (floor enforced by lint-shell)"
+    sc_ver="$(shellcheck --version | sed -n '2s/^version: //p')"
+    # Field-wise dotted compare, same shape as lint-shell.sh's version_lt.
+    sc_old=0
+    IFS='.' read -r -a sc_parts <<<"$sc_ver"
+    IFS='.' read -r -a sc_floor_parts <<<"$shellcheck_floor"
+    for i in 0 1 2; do
+        l="${sc_parts[i]:-0}"; l="${l%%[^0-9]*}"; l="${l:-0}"
+        r="${sc_floor_parts[i]:-0}"
+        if ((10#$l < 10#$r)); then sc_old=1; break; fi
+        if ((10#$l > 10#$r)); then break; fi
+    done
+    if ((sc_old)); then
+        gap shellcheck "found $sc_ver, need $shellcheck_floor+ (zig build lint-shell)"
+    else
+        ok shellcheck "$sc_ver (floor $shellcheck_floor enforced by lint-shell)"
+    fi
 else
-    gap shellcheck "not on PATH (zig build lint-shell needs it)"
+    gap shellcheck "not on PATH (zig build lint-shell needs $shellcheck_floor+)"
 fi
 
 # ruff, resolved the way lint-python.sh resolves it: a PATH ruff already at
