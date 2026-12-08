@@ -628,7 +628,7 @@ Transports are selected via `--transport auto|tcp|shm|nccl`:
 - `auto`: shm for localhost, tcp for remote
 - `nccl`: NCCL over RoCE RDMA (requires libnccl2, ConnectX NICs)
 
-`TransportKind.rccl` (AMD's NCCL equivalent) is declared in `src/parallel/transport.zig` but has no CLI choice or implementation yet.
+`TransportKind.rccl` (AMD's NCCL equivalent) is declared in `src/parallel/transport.zig`; `--transport rccl` resolves to it and is rejected as not implemented, mirroring `rdma`/`udp`/`grpc`.
 
 UDP peer discovery (`src/parallel/peer_discovery.zig`) is a separate mechanism: rank 0 broadcasts a beacon and other ranks discover it automatically on the same subnet. It has no port of its own and reuses the parallel group's TCP data-port base (UDP 49454/49455 for tensor parallelism, 49455/49456 for pipeline parallelism).
 

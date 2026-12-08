@@ -109,13 +109,13 @@ examples below are the output of `agave --help`.
        --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
        --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
        --rank <N>            This node's rank for TP/PP/disagg [default: 0]
-       --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
+       --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]; rccl/rdma/udp/grpc rejected until implemented
        --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
  
  SPECULATIVE DECODING:
        --draft-model <PATH>  Draft model GGUF for speculative decoding
        --mtp-model <PATH>    MTP weight file (safetensors) for multi-token prediction
-       --spec-mode <MODE>    Speculative mode: auto, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash
+       --spec-mode <MODE>    Speculative mode: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash
    -K, --spec-tokens <N>     Draft tokens per speculation round [default: 5]
        --tree-budget <N>     DDTree node budget [default: 64]
        --draft-layers <N>    Layers for self-speculative draft [default: auto]

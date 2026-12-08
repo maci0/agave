@@ -32,7 +32,7 @@ const ExpertCache = @import("expert_cache.zig").ExpertCache;
 const Backend = backend_mod.Backend;
 const BackendState = backend_mod.BackendState;
 const BackendChoice = backend_mod.BackendChoice;
-const TransportChoice = enum { auto, tcp, shm, nccl, rdma, udp, grpc };
+const TransportChoice = enum { auto, tcp, shm, nccl, rccl, rdma, udp, grpc };
 const ThreadPool = @import("thread_pool.zig").ThreadPool;
 const Format = format_mod.Format;
 const GGUFFile = format_mod.GGUFFile;
@@ -566,7 +566,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "pp", .kind = .option, .help = "Pipeline parallelism stages [default: 1]." },
     .{ .long = "peers", .kind = .option, .help = "TP peer addresses for distributed inference (e.g. 192.168.0.212:9999)." },
     .{ .long = "rank", .kind = .option, .help = "This node's rank for TP/PP/disagg [default: 0]." },
-    .{ .long = "transport", .kind = .option, .help = "IPC transport: auto, tcp, shm, nccl [default: auto]. rdma/udp/grpc are rejected until implemented." },
+    .{ .long = "transport", .kind = .option, .help = "IPC transport: auto, tcp, shm, nccl [default: auto]. rccl/rdma/udp/grpc are rejected until implemented." },
     .{ .long = "ctx-size", .kind = .option, .help = "Context window size; 0 = full, auto = fit to memory [default: 4096 or model limit, whichever is smaller]." },
     .{ .long = "allow-cpu-fallback", .help = "Accepted for compatibility; not implemented. GPU backends fail closed on missing kernels (the flag only warns)." },
     .{ .long = "mmap", .help = "Skip the eager page-in warmup; weights stay mmap'd either way." },
@@ -607,7 +607,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "mtp-model", .kind = .option, .help = "Path to MTP weight file (safetensors) for multi-token prediction speculative decoding." },
     .{ .long = "spec-tokens", .short = 'K', .kind = .option, .help = "Draft tokens per speculation round [default: 5]." },
     .{ .long = "tree-budget", .kind = .option, .help = "DDTree node budget [default: 64]." },
-    .{ .long = "spec-mode", .kind = .option, .help = "Speculative mode: auto, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash [default: ddtree with --draft-model]." },
+    .{ .long = "spec-mode", .kind = .option, .help = "Speculative mode: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash [default: ddtree with --draft-model]." },
     .{ .long = "spec-token-map", .kind = .option, .help = "FR-Spec token frequency map file (one token ID per line). Restricts draft to high-frequency tokens for improved acceptance rate." },
     .{ .long = "draft-layers", .kind = .option, .help = "Layers for self-speculative draft [default: auto]." },
     .{ .long = "pflash-alpha", .kind = .option, .help = "PFlash block selection threshold (0.0-2.0) [default: 0.85]." },
@@ -1720,7 +1720,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
                 eprint("  Valid options: auto, tcp, shm, nccl\n", .{});
                 usageExit();
             };
-            if (choice == .rdma or choice == .udp or choice == .grpc) {
+            if (choice == .rccl or choice == .rdma or choice == .udp or choice == .grpc) {
                 eprint("Error: transport '{s}' is not implemented (use auto, tcp, shm, or nccl)\n", .{t});
                 usageExit();
             }
@@ -1754,6 +1754,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             const dm = res.option("draft-model");
             const sm = res.option("spec-mode");
             if (sm) |s| {
+                if (std.mem.eql(u8, s, "none")) break :blk SpecMode.none;
                 if (std.mem.eql(u8, s, "standard")) break :blk SpecMode.standard;
                 if (std.mem.eql(u8, s, "ddtree")) break :blk SpecMode.ddtree;
                 if (std.mem.eql(u8, s, "self")) break :blk SpecMode.self_spec;
@@ -1772,7 +1773,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
                 // DFlash CLI alias: the published checkpoints are DFlash2.
                 if (std.mem.eql(u8, s, "dflash")) break :blk SpecMode.dflash2;
                 if (std.mem.eql(u8, s, "auto")) break :blk if (dm != null) SpecMode.ddtree else SpecMode.ngram;
-                eprint("Error: unknown --spec-mode '{s}' (expected: auto, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)\n", .{s});
+                eprint("Error: unknown --spec-mode '{s}' (expected: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)\n", .{s});
                 usageExit();
             }
             break :blk if (dm != null) SpecMode.ddtree else SpecMode.none;
@@ -1895,6 +1896,7 @@ fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) error{Tr
         .tcp => .tcp,
         .shm => .shm,
         .nccl => .nccl,
+        .rccl => .rccl,
         .rdma, .udp, .grpc => error.TransportNotImplemented,
         .auto => {
             const is_local = std.mem.eql(u8, peers_str, "localhost") or std.mem.eql(u8, peers_str, "127.0.0.1");
@@ -2551,13 +2553,13 @@ const usage_text =
     \\      --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
     \\      --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
     \\      --rank <N>            This node's rank for TP/PP/disagg [default: 0]
-    \\      --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
+    \\      --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]; rccl/rdma/udp/grpc rejected until implemented
     \\      --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
     \\
     \\SPECULATIVE DECODING:
     \\      --draft-model <PATH>  Draft model GGUF for speculative decoding
     \\      --mtp-model <PATH>    MTP weight file (safetensors) for multi-token prediction
-    \\      --spec-mode <MODE>    Speculative mode: auto, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash
+    \\      --spec-mode <MODE>    Speculative mode: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash
     \\  -K, --spec-tokens <N>     Draft tokens per speculation round [default: 5]
     \\      --tree-budget <N>     DDTree node budget [default: 64]
     \\      --draft-layers <N>    Layers for self-speculative draft [default: auto]
@@ -6288,6 +6290,7 @@ test "resolveTransportKind explicit" {
     try std.testing.expectEqual(TransportMod.TransportKind.tcp, try resolveTransportKind(.tcp, "10.0.0.1"));
     try std.testing.expectEqual(TransportMod.TransportKind.shm, try resolveTransportKind(.shm, "10.0.0.1"));
     try std.testing.expectEqual(TransportMod.TransportKind.nccl, try resolveTransportKind(.nccl, "10.0.0.1"));
+    try std.testing.expectEqual(TransportMod.TransportKind.rccl, try resolveTransportKind(.rccl, "10.0.0.1"));
     try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.rdma, "10.0.0.1"));
     try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.udp, "10.0.0.1"));
     try std.testing.expectError(error.TransportNotImplemented, resolveTransportKind(.grpc, "10.0.0.1"));
@@ -6546,7 +6549,7 @@ test "fuzz: main.zig pure functions" {
             _ = peer_link.parsePeerAddr(ip_buf[0..s_len], smith.valueWithHash(u16, 2));
 
             // resolveTransportKind all choices (unimplemented transports return error, not exit)
-            const choices = [_]TransportChoice{ .auto, .tcp, .shm, .nccl, .rdma, .udp, .grpc };
+            const choices = [_]TransportChoice{ .auto, .tcp, .shm, .nccl, .rccl, .rdma, .udp, .grpc };
             for (choices) |c| {
                 _ = resolveTransportKind(c, "localhost") catch {};
                 _ = resolveTransportKind(c, "10.0.0.1") catch {};

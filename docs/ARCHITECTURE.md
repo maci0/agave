@@ -387,7 +387,7 @@ Browser inference entry point for running Agave in WebAssembly environments. Pro
 
 Speculative decoding runs in CLI generation only. `--serve` puts every request on the continuous-batching scheduler, which has no draft/verify loop, so `--draft-model` and `--spec-mode` have no effect there; the server logs a warning at startup when a draft model is loaded.
 
-Agave supports 15 speculative decoding modes via `--spec-mode` (including `auto` and the `medusa` alias for `mtp`):
+Agave supports speculative decoding modes via `--spec-mode` (including `auto`, `none`, and the `medusa` alias for `mtp`):
 
 | Module | Description |
 |--------|-------------|
@@ -408,6 +408,7 @@ Agave supports 15 speculative decoding modes via `--spec-mode` (including `auto`
 | `--spec-mode` | Draft source | Draft model required? |
 |---|---|---|
 | `auto` | DDTree with `--draft-model`, else n-gram | Conditional |
+| `none` | No speculative decoding | No |
 | `standard` | Separate draft model, greedy | Optional (self-draft) |
 | `ddtree` | Separate draft model, tree-based | Optional (self-draft) |
 | `self` | Target model with layer skip | No |
