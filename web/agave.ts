@@ -155,7 +155,12 @@ const fetchBuffer = async (
   label: string,
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> => {
-  const init: RequestInit | undefined = signal === undefined ? undefined : { signal };
+  /* `mode: 'cors'` matches the `crossorigin` on web/index.html's agave.wasm
+     preload, so the fetch reuses the preloaded response instead of downloading
+     the module a second time under a different request mode. Same-origin
+     default host keeps serving it; cross-origin hosts answer CORS as before. */
+  const init: RequestInit = { mode: 'cors' };
+  if (signal !== undefined) { init.signal = signal; }
   const response = await fetchOrThrow(url, init, code, label);
   if (!response.ok) {
     throw new AgaveError(

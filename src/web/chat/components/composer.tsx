@@ -214,11 +214,13 @@ const useComposerForm = (props: ComposerProps, text: string, setText: (next: str
     const element = area.current;
     if (!element) {return;}
     /* Re-measured when streaming flips too: the tok/s readout narrows the
-       field mid-turn, and the wrapped hint text would keep that height. The box
-       is border-box and scrollHeight excludes the border, so the border is
-       added back, or the field is 2px short and scrolls on its first line. */
-    element.style.height = 'auto';
+       field mid-turn, and the wrapped hint text would keep that height. Read
+       the border before clearing the height, so both layout reads share one
+       style flush instead of forcing a reflow between write and read. The
+       border does not depend on height, and scrollHeight excludes it, so it
+       is added back below or the field is 2px short and scrolls. */
     const border = element.offsetHeight - element.clientHeight;
+    element.style.height = 'auto';
     element.style.height = `${Math.min(element.scrollHeight + border, COMPOSER_MAX_HEIGHT_PX)}px`;
   }, [text, props.streaming]);
 

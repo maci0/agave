@@ -50,7 +50,10 @@
     }
   };
   var fetchBuffer = async (url, code, label, signal) => {
-    const init = signal === undefined ? undefined : { signal };
+    const init = { mode: "cors" };
+    if (signal !== undefined) {
+      init.signal = signal;
+    }
     const response = await fetchOrThrow(url, init, code, label);
     if (!response.ok) {
       throw new AgaveError(code, `Failed to download ${label} (HTTP ${String(response.status)})`, response.status);
