@@ -893,3 +893,18 @@ if [[ -n "$trusted_specs" ]]; then
     exit 1
 fi
 echo "Install-script allowlist OK: package.json trustedDependencies is empty, no dependency lifecycle script runs on install"
+
+# The Dockerfile syntax directive names the frontend BuildKit pulls before
+# anything in the file runs. A bare floating frontend tag resolves to
+# whatever is current that day; pin by exact version, like every other
+# tool in this file.
+syntax_pin="$(sed -n 's/^# syntax=docker\/dockerfile:\([^[:space:]]*\).*/\1/p' Dockerfile | head -n1)"
+if [[ -z "$syntax_pin" ]]; then
+    echo "check-pins: Dockerfile has no syntax directive; BuildKit would pull the floating frontend" >&2
+    exit 1
+fi
+if [[ ! "$syntax_pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "check-pins: Dockerfile syntax frontend '$syntax_pin' is not an exact X.Y.Z pin" >&2
+    exit 1
+fi
+echo "Dockerfile frontend OK: docker/dockerfile:$syntax_pin"

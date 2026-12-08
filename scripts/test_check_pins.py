@@ -527,5 +527,39 @@ class CheckPinsReproFlagsTest(unittest.TestCase):
         self.assertIn("ENABLE_QWEN4EXP=false", result.stderr)
 
 
+class CheckPinsDockerfileFrontendTest(unittest.TestCase):
+    """The syntax directive must name an exact frontend version."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_pinned_frontend_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Dockerfile frontend OK", result.stdout)
+
+    def test_floating_frontend_fails(self) -> None:
+        """A floating frontend tag resolves to whatever is current that
+        day, so the build that ran in CI is not described by this tree."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("docker/dockerfile:1.28.0", "docker/dockerfile:1"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not an exact X.Y.Z pin", result.stderr)
+
+    def test_missing_frontend_directive_fails(self) -> None:
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(text.replace("# syntax=docker/dockerfile:1.28.0\n", ""), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no syntax directive", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

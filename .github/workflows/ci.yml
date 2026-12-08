@@ -66,6 +66,12 @@ jobs:
       - name: Check Zig and Docker reproducibility pins agree
         run: scripts/check-pins.sh
 
+      # `zig build check` runs this too, but CI's test jobs only invoke
+      # `zig build test`: a test-bearing src/ file dropped from every test
+      # root's import graph would go green here while running nowhere.
+      - name: Every test-bearing file is collected by a test root
+        run: python3 scripts/check-test-collection.py
+
       # The product SemVer, read once here and handed to the docker-build job as
       # AGAVE_VERSION. LABEL cannot read files, so an image built without the
       # arg ships org.opencontainers.image.version="dev"; spelling the version
