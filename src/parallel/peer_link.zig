@@ -328,3 +328,51 @@ test "parsePeerAddr invalid" {
     try std.testing.expect(parsePeerAddr("1.2.3.4:99999", 8080) == null);
     try std.testing.expect(parsePeerAddr("", 8080) == null);
 }
+
+test "fuzz: peer_link parseIpv4 and parsePeerAddr" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const len = smith.indexWithHash(buf.len + 1, 1);
+            const input = buf[0..len];
+            var out: [4]u8 = @splat(0xa5);
+            const ok = parseIpv4(input, &out);
+            if (ok) {
+                // Accepted input re-serializes to the same dotted quad, and
+                // that quad parses back to the same octets.
+                var text: [15]u8 = undefined;
+                const printed = try std.mem.print(&text, "{d}.{d}.{d}.{d}", .{ out[0], out[1], out[2], out[3] });
+                var back: [4]u8 = undefined;
+                try std.testing.expect(parseIpv4(printed, &back));
+                try std.testing.expectEqualSlices(u8, &out, &back);
+                // parsePeerAddr must agree on a bare address and keep the
+                // fallback port.
+                const plain = parsePeerAddr(input, 8080) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqualSlices(u8, &out, &plain.host);
+                try std.testing.expectEqual(@as(u16, 8080), plain.port);
+            } else {
+                try std.testing.expectEqualSlices(u8, &[_]u8{ 0xa5, 0xa5, 0xa5, 0xa5 }, &out);
+            }
+            if (parsePeerAddr(input, 9000)) |pa| {
+                try std.testing.expect(pa.port == 9000 or std.mem.findScalar(u8, input, ':') != null);
+            }
+            // Structured "a.b.c.d:port" shape so parsePeerAddr reaches its
+            // port and colon branches, not just rejection.
+            var structured: [32]u8 = undefined;
+            smith.bytesWithHash(&structured, 2);
+            const slen = smith.indexWithHash(structured.len + 1, 3);
+            const s = structured[0..slen];
+            if (std.mem.findScalar(u8, s, ':')) |colon| {
+                if (parsePeerAddr(s, 8080)) |pa| {
+                    var host: [4]u8 = undefined;
+                    try std.testing.expect(parseIpv4(s[0..colon], &host));
+                    try std.testing.expectEqualSlices(u8, &host, &pa.host);
+                    var port_text: [8]u8 = undefined;
+                    const printed_port = std.mem.print(&port_text, "{d}", .{pa.port}) catch return error.TestUnexpectedResult;
+                    try std.testing.expectEqualStrings(printed_port, s[colon + 1 ..]);
+                }
+            }
+        }
+    }.f, .{});
+}

@@ -188,3 +188,67 @@ test "shapeHash separates orderings and lengths" {
     // Persisted in prefix headers: the value must not change.
     try std.testing.expectEqual(@as(u64, 11533168917208295407), shapeHash(&.{ 256, 256, 512 }));
 }
+
+test "fuzz: prefix_header read/write/compatible/shapeHash" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            var buf: [Header.size + 32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const base = Header{
+                .n_layers = smith.valueWithHash(u32, 1),
+                .n_tokens = smith.valueWithHash(u32, 2),
+                .head_dim = smith.valueWithHash(u32, 3),
+                .shape_hash = smith.valueWithHash(u64, 4),
+                .rope_theta_a = @bitCast(smith.valueWithHash(u32, 5)),
+                .rope_theta_b = @bitCast(smith.valueWithHash(u32, 6)),
+            };
+            if (smith.valueWithHash(u8, 7) & 1 == 0) _ = write(&buf, base);
+            const len = smith.indexWithHash(buf.len + 1, 8);
+            const src = buf[0..len];
+            var dst: [Header.size]u8 = @splat(0xa5);
+            var short_dst: [Header.size - 1]u8 = @splat(0xa5);
+            try std.testing.expect(write(&short_dst, base) == false);
+            try std.testing.expectEqual(@as(u8, 0xa5), short_dst[0]);
+            try std.testing.expect(write(&dst, base));
+            const back = read(&dst) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(base.n_layers, back.n_layers);
+            try std.testing.expectEqual(base.head_dim, back.head_dim);
+            try std.testing.expectEqual(base.shape_hash, back.shape_hash);
+            try std.testing.expectEqual(@as(u32, @bitCast(base.rope_theta_a)), @as(u32, @bitCast(back.rope_theta_a)));
+            try std.testing.expectEqual(@as(u32, @bitCast(base.rope_theta_b)), @as(u32, @bitCast(back.rope_theta_b)));
+            // NaN rope bases are never compatible, not even with themselves (==).
+            const self_compatible = base.rope_theta_a == base.rope_theta_a and base.rope_theta_b == base.rope_theta_b;
+            try std.testing.expect(back.compatible(base) == self_compatible);
+            try std.testing.expect(base.compatible(back) == self_compatible);
+            if (read(src)) |h| {
+                try std.testing.expectEqualSlices(u8, &magic, &h.magic);
+                try std.testing.expectEqual(@as(u32, version), h.version);
+                try std.testing.expect(src.len >= Header.size);
+                var again: [Header.size]u8 = undefined;
+                try std.testing.expect(write(&again, h));
+                const h2 = read(&again) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(h.compatible(h2), h.rope_theta_a == h.rope_theta_a and h.rope_theta_b == h.rope_theta_b);
+                try std.testing.expectEqual(h2.compatible(h), h.compatible(h2));
+                try std.testing.expectEqual(h.n_tokens, h2.n_tokens);
+                const other = Header{
+                    .n_layers = h.n_layers +% smith.valueWithHash(u32, 10),
+                    .n_tokens = h.n_tokens +% smith.valueWithHash(u32, 11),
+                    .head_dim = h.head_dim,
+                    .shape_hash = h.shape_hash,
+                    .rope_theta_a = h.rope_theta_a,
+                    .rope_theta_b = h.rope_theta_b,
+                };
+                try std.testing.expectEqual(h.compatible(other), other.compatible(h));
+                if (h.compatible(other)) try std.testing.expectEqual(h.n_layers, other.n_layers);
+            } else {
+                try std.testing.expect(len < Header.size or
+                    !std.mem.eql(u8, src[0..8], &magic) or
+                    std.mem.readInt(u32, src[8..12], .little) != version);
+            }
+            var dims: [4]usize = undefined;
+            for (&dims, 0..) |*d, i| d.* = smith.valueWithHash(usize, @truncate(20 + i));
+            const n_dims = smith.indexWithHash(dims.len + 1, 30);
+            try std.testing.expectEqual(shapeHash(dims[0..n_dims]), shapeHash(dims[0..n_dims]));
+        }
+    }.f, .{});
+}
