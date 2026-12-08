@@ -1259,7 +1259,23 @@ test "verifyDDTree with the maximum budget keeps the root inside the mask" {
         for (row, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i)) * 0.01;
         s.depth_slices[d] = row;
     }
-    _ = verifyDDTree(&s, &model, &model, 1, ddtree.max_budget, 0);
+    // Budget is clamped to max_budget - 1 for tree nodes plus the root, so
+    // the aug arrays indexed [0..total] with total = n_nodes + 1 stay in
+    // bounds; a max-budget overrun there traps or desyncs the result. The
+    // RecurrentMock has no forwardTree, so verifyDDTree falls back to the
+    // sequential walk. Its forward always returns 7, but the depth slices
+    // rank token 0 first at every depth: the child chain under token 0 is
+    // token 0 again, never 7, so nothing is accepted and 7 is reported as
+    // next_token after exactly one committed forward (kv 0 -> 1). Pinning
+    // that exact outcome (not just call-does-not-crash) means a walk that
+    // accepted token 0's chain, skipped the commit, or failed the round
+    // fails here. finishRound must also run exactly once.
+    const result = verifyDDTree(&s, &model, &model, 1, ddtree.max_budget, 0);
+    try std.testing.expect(!result.failed);
+    try std.testing.expectEqual(@as(u32, 0), result.accepted);
+    try std.testing.expectEqual(@as(u32, 7), result.next_token);
+    try std.testing.expectEqual(@as(u64, 1), s.total_rounds);
+    try std.testing.expectEqual(@as(usize, result.accepted + 1), model.kvSeqLen());
 }
 
 test "draftLookahead rewinds the target when no branch matches" {

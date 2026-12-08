@@ -1844,10 +1844,13 @@ test "extractIntField does not truncate a number past the scan cap" {
     body_buf[pos] = '}';
     pos += 1;
     const body = body_buf[0..pos];
-    const got = extractIntField(body, "n");
-    // Either the exact value or refusal is acceptable; the truncated
-    // prefix value 1 is not.
-    if (got) |v| try std.testing.expectEqual(@as(usize, 10), v);
+    // scanJsonNumberEnd refuses a number continuing past the 32-char cap,
+    // so the result must be null here, never the truncated prefix value 1
+    // (and never 10: the capped tail is not parsed). An unconditional null
+    // assertion fails if refusal regresses to a truncated parse; a
+    // conditional `if (got) |v| expectEqual(10, v)` passed even when got
+    // was null, asserting nothing.
+    try std.testing.expect(extractIntField(body, "n") == null);
 }
 
 test "formatFiniteF32 rejects Inf and NaN" {
