@@ -10,8 +10,8 @@ quantization, and other concepts, see [DOCUMENTATION.md](../../docs/DOCUMENTATIO
 
 ```bash
 cd research/kernels
-uv sync                    # torch + numpy + gguf (CUDA wheels on Linux x86_64; CPU on macOS)
-uv sync --extra bayesian   # Optuna for Bayesian parameter search
+uv sync --frozen                    # torch + numpy + gguf (CUDA wheels on Linux x86_64; CPU on macOS)
+uv sync --frozen --extra bayesian   # Optuna for Bayesian parameter search
 ```
 
 ---
@@ -189,7 +189,7 @@ Two strategies:
 - **hill-climb** (default), try each value, keep improvements, stop after
   `--patience` consecutive non-improvements
 - **bayesian**: uses Optuna to intelligently sample the search space
-  (install with `uv sync --extra bayesian`)
+  (install with `uv sync --frozen --extra bayesian`)
 
 ```bash
 uv run run.py auto softmax --backend cpu --patience 3
