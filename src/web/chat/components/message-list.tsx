@@ -37,7 +37,7 @@ const ToastItem = ({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
         'mx-auto flex w-full agave-measure items-center gap-2 rounded-lg border px-4.5 py-3 text-sm shadow-overlay',
         toast.level === 'error'
           ? 'border-destructive bg-destructive/10 text-destructive-foreground'
-          : 'border-border-strong bg-primary/10 text-muted-foreground',
+          : 'border-border-strong bg-popover text-muted-foreground',
       )}
     >
       <span className="flex-1">{toast.text}</span>

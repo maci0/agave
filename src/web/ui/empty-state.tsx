@@ -15,7 +15,7 @@ import { Mark } from './icons';
  * replaced by. The prompt will arrive at that edge too, and it moves less.
  */
 export const EmptyState = ({ title, line, hints }: { title: string; line: string; hints: ReactNode }) => (
-  <div className="m-auto w-full agave-measure px-5 py-10 text-start">
+  <div className="m-auto w-full agave-measure py-10 text-start">
     <Mark size="lg" />
     <h2 className="mb-2 font-mono text-lg font-semibold text-foreground">{title}</h2>
     <p className="mb-6 text-base text-muted-foreground">{line}</p>

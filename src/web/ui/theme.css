@@ -294,7 +294,7 @@
   .agave-prose h1,
   .agave-prose h2,
   .agave-prose h3 {
-    color: var(--color-primary);
+    color: var(--color-foreground);
     margin: 16px 0 8px;
     font-weight: 600;
   }

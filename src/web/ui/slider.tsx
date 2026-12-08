@@ -24,7 +24,9 @@ type SliderProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' 
  * The track and thumb take `rounded-pill`, the token on the radius ramp, not
  * Tailwind's `rounded-full`. The two are the same 999px today, but `--radius-pill`
  * is the one the brand guide documents, so shrinking or squaring the ramp moves
- * the slider with it. The track box is `h-11` (44px) so the whole control meets
+ * the slider with it. That pill is the ramp's one exception, reserved here and
+ * for the circular image remove: every other chrome control stays on the
+ * xs/sm/md/lg steps. The track box is `h-11` (44px) so the whole control meets
  * the 24px minimum target (WCAG 2.5.8); the thumb itself stays at 24px, the AA floor.
  */
 export const Slider = ({ className, value, onValueChange, ...props }: SliderProps) => (

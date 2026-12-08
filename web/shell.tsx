@@ -45,7 +45,7 @@ const ROLE_LABELS = { user: 'You', engine: 'Engine', error: 'Error' } as const;
 
 const BUBBLE = {
   user: 'w-auto max-w-4/5 rounded-ee-xs border-transparent bg-primary/10',
-  engine: 'border-border bg-card text-sm text-muted-foreground',
+  engine: 'border-divider bg-card text-sm text-muted-foreground',
   error: 'border-destructive bg-destructive/10 text-sm text-destructive-foreground',
 } as const;
 
@@ -374,7 +374,7 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => { focus(); }, [focus]);
   let hint = 'Enter to send';
-  if (!ready) { hint = 'Load a model first'; } else if (busy) { hint = 'Busy — wait for the current turn'; }
+  if (!ready) { hint = 'Load a model first'; } else if (busy) { hint = 'Busy: wait for the current turn'; }
   return (
     <>
       <form
@@ -418,7 +418,7 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
           </Button>
         </div>
       </form>
-      <p id="input-hint" className="px-gutter pt-2 pb-4 text-center font-mono text-xs text-faint max-drawer:px-4">
+      <p id="input-hint" className="mx-auto w-full agave-measure px-gutter pt-2 pb-4 font-mono text-xs text-faint max-drawer:px-4">
         {hint}
       </p>
     </>

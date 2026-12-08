@@ -2,9 +2,11 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import type { HTMLAttributes } from 'react';
 import { cn } from './cn';
 
-/** Badge: the header model name, the context-window counter, status pills. */
+/** Badge: the header model name, the context-window counter, status pills.
+ *  `rounded-sm`, not a pill: the radius ramp's pill is reserved for the
+ *  circular image remove, and a pill badge is the stock shadcn look. */
 const badgeVariants = cva(
-  'inline-flex max-w-50 items-center truncate rounded-md border px-2.5 py-1 font-mono text-xs',
+  'inline-flex max-w-50 items-center truncate rounded-sm border px-2.5 py-1 font-mono text-xs',
   {
     variants: {
       variant: {
