@@ -333,7 +333,7 @@ pub fn printUsage() void {
 /// the environment.
 ///
 /// Returns `null` if `--help` was requested (caller should exit cleanly).
-pub fn parseArgs(args_iter: *std.process.Args.Iterator) PullError!?PullArgs {
+pub fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.Iterator) PullError!?PullArgs {
     var result = PullArgs{
         .repo = "",
     };
@@ -366,7 +366,7 @@ pub fn parseArgs(args_iter: *std.process.Args.Iterator) PullError!?PullArgs {
             printUsage();
             return null;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            display_mod.printVersion();
+            clispec.printVersionCommand(process_args);
             return null;
         } else if (std.mem.eql(u8, arg, "--list") or std.mem.eql(u8, arg, "-l")) {
             result.list_only = true;
@@ -1821,7 +1821,7 @@ pub fn run(allocator: Allocator, process_args: std.process.Args, io: Io) u8 {
 
     // Both parse-time failures are usage errors: the message is already on
     // stderr, and scripts distinguish a bad invocation from a failed download.
-    const maybe_args = parseArgs(&args_iter) catch |err| switch (err) {
+    const maybe_args = parseArgs(process_args, &args_iter) catch |err| switch (err) {
         PullError.InvalidArgument, PullError.InvalidRepoFormat => return 2,
         else => {
             eprint("Error: {}\n", .{err});

@@ -478,7 +478,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
             printUsage();
             return 0;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            display_mod.printVersion();
+            clispec.printVersionCommand(process_args);
             return 0;
         } else if (std.mem.eql(u8, arg, "--check") or std.mem.eql(u8, arg, "-c")) {
             check_only = true;

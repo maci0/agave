@@ -105,7 +105,9 @@ pub fn printUsage() void {
 
 /// Parse command-line arguments for the `calibrate` sub-command.
 /// Returns null if --help or --version was requested (caller exits 0).
-fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
+/// Usage errors return error.Usage so `run` reports 2 and main appends the
+/// structured JSON error trailer; `std.process.exit` here would bypass it.
+fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.Iterator) error{Usage}!?CalibrateArgs {
     var result = CalibrateArgs{ .model_path = "" };
     var have_model = false;
     var past_double_dash = false;
@@ -115,7 +117,7 @@ fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
             if (have_model) {
                 eprint("Error: unexpected argument '{s}'\n", .{arg});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             result.model_path = arg;
             have_model = true;
@@ -131,7 +133,7 @@ fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
             printUsage();
             return null;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
-            display_mod.printVersion();
+            clispec.printVersionCommand(process_args);
             return null;
         } else if (std.mem.eql(u8, arg, "--tokens") or std.mem.startsWith(u8, arg, "--tokens=")) {
             const val = if (std.mem.startsWith(u8, arg, "--tokens="))
@@ -140,28 +142,28 @@ fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
                 args_iter.next() orelse {
                     eprint("Error: --tokens requires a value\n", .{});
                     eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                    std.process.exit(2);
+                    return error.Usage;
                 };
             if (val.len == 0) {
                 eprint("Error: --tokens requires a value\n", .{});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             if (val.len > 0 and val[0] == '-') {
                 eprint("Error: --tokens requires a value, got '{s}' (looks like a flag)\n", .{val});
                 eprint("  Example: agave calibrate model.gguf --tokens 2000\n", .{});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             result.n_tokens = std.fmt.parseInt(u32, val, 10) catch {
                 eprint("Error: --tokens value '{s}' is not a valid integer\n", .{val});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             };
             if (result.n_tokens == 0) {
                 eprint("Error: --tokens must be >= 1\n", .{});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
         } else if (std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=")) {
             const val = if (std.mem.startsWith(u8, arg, "--output="))
@@ -170,30 +172,30 @@ fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
                 args_iter.next() orelse {
                     eprint("Error: --output requires a path\n", .{});
                     eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                    std.process.exit(2);
+                    return error.Usage;
                 };
             if (val.len == 0) {
                 eprint("Error: --output requires a path\n", .{});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             if (val.len > 0 and val[0] == '-') {
                 eprint("Error: --output requires a path, got '{s}' (looks like a flag)\n", .{val});
                 eprint("  Example: agave calibrate model.gguf --output model.cal\n", .{});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             result.output = val;
         } else if (arg.len > 0 and arg[0] == '-') {
             eprint("Error: unknown option '{s}'\n", .{arg});
             eprint("  Valid options: --help, --version, --tokens, --output\n", .{});
             eprint("Run 'agave calibrate --help' for more information.\n", .{});
-            std.process.exit(2);
+            return error.Usage;
         } else {
             if (have_model) {
                 eprint("Error: unexpected argument '{s}'\n", .{arg});
                 eprint("Run 'agave calibrate --help' for more information.\n", .{});
-                std.process.exit(2);
+                return error.Usage;
             }
             result.model_path = arg;
             have_model = true;
@@ -204,7 +206,7 @@ fn parseArgs(args_iter: *std.process.Args.Iterator) ?CalibrateArgs {
         eprint("Error: missing model path\n", .{});
         eprint("Usage: agave calibrate <model.gguf|model-dir/>\n", .{});
         eprint("Run 'agave calibrate --help' for more information.\n", .{});
-        std.process.exit(2);
+        return error.Usage;
     }
 
     return result;
@@ -656,7 +658,7 @@ pub fn run(allocator: Allocator, process_args: std.process.Args, io: Io) u8 {
     var args_iter = process_args.iterate();
     clispec.skipThrough(&args_iter, "calibrate");
 
-    const maybe_args = parseArgs(&args_iter);
+    const maybe_args = parseArgs(process_args, &args_iter) catch return 2;
     var args = maybe_args orelse return 0; // --help or --version shown
 
     // Auto-derive output path from model path when --output not specified.

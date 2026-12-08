@@ -89,10 +89,10 @@ fn scan(args: std.process.Args) Scan {
             iter.next()
         else if (std.mem.startsWith(u8, arg, "--output="))
             arg["--output=".len..]
-        else if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o')
-            arg[2..]
-        else
-            null;
+        else if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') blk: {
+            const rest = arg[2..];
+            break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+        } else null;
         if (value != null or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=") or (arg.len > 2 and arg[0] == '-' and arg[1] == 'o')) {
             const got = value orelse {
                 out.bad = bad_output_msg;
@@ -139,8 +139,10 @@ pub fn wantsJson(args: std.process.Args) bool {
                 iter.next()
             else if (std.mem.startsWith(u8, arg, "--output="))
                 arg["--output=".len..]
-            else
-                arg[2..];
+            else blk: {
+                const rest = arg[2..];
+                break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+            };
             // `agave calibrate --output` is the .cal path, not the format.
             if (word != null and std.mem.eql(u8, word.?, "calibrate")) continue;
             if (value) |got| {
@@ -251,18 +253,26 @@ pub fn schemaMain(args: std.process.Args) u8 {
     var storage: [8][]const u8 = undefined;
     const path = schemaPath(args, &storage) catch |err| switch (err) {
         error.Help => {
-            writeStdout("usage: agave schema [command]\n");
+            printSchemaUsage();
             return 0;
         },
         error.BadFlag => {
-            writeStderr("usage: agave schema [command]\n");
+            writeStderr("Error: unknown option for 'agave schema'\n");
+            writeStderr("Usage: agave schema [command]\n");
+            writeStderr("Run 'agave schema --help' for more information.\n");
             return 2;
         },
     };
     var buf: [8192]u8 = undefined;
     const doc = renderSchema(&buf, display.version, path) catch |err| switch (err) {
         error.Unknown => {
-            writeStderr("unknown command path\n");
+            writeStderr("Error: unknown command path '");
+            for (path, 0..) |seg, idx| {
+                if (idx > 0) writeStderr(" ");
+                writeStderr(seg);
+            }
+            writeStderr("'\n");
+            writeStderr("Run 'agave schema --help' for more information.\n");
             return 2;
         },
         error.NoSpace => {
@@ -272,6 +282,36 @@ pub fn schemaMain(args: std.process.Args) u8 {
     };
     writeStdout(doc);
     return 0;
+}
+
+/// Prints `agave help schema` / `agave schema --help` to stdout.
+pub fn printSchemaUsage() void {
+    writeStdout(
+        \\Usage: agave schema [command]
+        \\
+        \\Print the CLI Spec 0.3 document as JSON. Needs no model, no config,
+        \\and no network. With a command name, print only that command.
+        \\
+        \\EXAMPLES:
+        \\  agave schema
+        \\  agave schema pull
+        \\
+    );
+}
+
+/// Prints `agave help version` to stdout.
+pub fn printVersionUsage() void {
+    writeStdout(
+        \\Usage: agave version
+        \\
+        \\Print the product version and exit. With --json or -o json before
+        \\the command, print a JSON object instead.
+        \\
+        \\EXAMPLES:
+        \\  agave version
+        \\  agave --json version
+        \\
+    );
 }
 
 /// Skip argv[0] and every token up to and including `word`.

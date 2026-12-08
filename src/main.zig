@@ -788,6 +788,8 @@ const help_topics = [_]struct { name: []const u8, usage: *const fn () void }{
     .{ .name = "pull", .usage = pull.printUsage },
     .{ .name = "calibrate", .usage = @import("calibrate.zig").printUsage },
     .{ .name = "update", .usage = @import("update.zig").printUsage },
+    .{ .name = "schema", .usage = clispec.printSchemaUsage },
+    .{ .name = "version", .usage = clispec.printVersionUsage },
 };
 
 /// Print the usage of the help topic named `sub`. Returns false when `sub` is
@@ -813,7 +815,9 @@ fn failureExit() noreturn {
 }
 
 fn outputSelectsJson(res: *const cli_mod.ParseResult) bool {
-    if (res.option("output")) |value| {
+    if (res.option("output")) |raw| {
+        // `-o=json`: the short-option parser keeps the `=`, clispec strips it.
+        const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
         if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
             eprint("agave: --output requires auto, text, or json\n", .{});
             usageExit();
@@ -909,6 +913,10 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     };
     defer res.deinit();
 
+    // Validate --color before --help/--version short-circuit, so a bad mode
+    // fails the same way (`--color bogus --help` must not exit 0).
+    if (res.option("color")) |cm| colorModeOrExit(cm);
+
     if (res.flag("help")) {
         printUsage();
         return null;
@@ -998,7 +1006,11 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     if (res.flag("list-devices")) {
         const discovery = @import("devices/discovery.zig");
         const device_list = discovery.enumerate();
-        discovery.printDeviceTable(&device_list);
+        if (json_mode) {
+            discovery.printDeviceJson(&device_list);
+        } else {
+            discovery.printDeviceTable(&device_list);
+        }
         return null;
     }
 

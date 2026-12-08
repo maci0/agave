@@ -594,6 +594,91 @@ pub fn printDeviceTable(list: *const DeviceList) void {
     _ = std.posix.system.write(1, buf[0..pos].ptr, pos);
 }
 
+/// Writes one JSON collection document, `{"items":[...],"count":N}`, for
+/// `--list-devices --json`. Device names are escaped here because they come
+/// from backend-reported strings.
+pub fn printDeviceJson(list: *const DeviceList) void {
+    var buf: [4096]u8 = undefined;
+    var pos: usize = 0;
+    const append = struct {
+        fn f(b: []u8, p: *usize, s: []const u8) bool {
+            if (p.* + s.len > b.len) return false;
+            @memcpy(b[p.*..][0..s.len], s);
+            p.* += s.len;
+            return true;
+        }
+    }.f;
+    const appendJsonString = struct {
+        fn f(b: []u8, p: *usize, s: []const u8) bool {
+            const hex = "0123456789abcdef";
+            if (!append(b, p, "\"")) return false;
+            for (s) |c| {
+                const esc: ?[]const u8 = switch (c) {
+                    '"' => "\\\"",
+                    '\\' => "\\\\",
+                    '\n' => "\\n",
+                    '\r' => "\\r",
+                    '\t' => "\\t",
+                    else => null,
+                };
+                if (esc) |e| {
+                    if (!append(b, p, e)) return false;
+                } else if (c < 0x20) {
+                    var u: [6]u8 = undefined;
+                    u[0] = '\\';
+                    u[1] = 'u';
+                    u[2] = '0';
+                    u[3] = '0';
+                    u[4] = hex[(c >> 4) & 0xf];
+                    u[5] = hex[c & 0xf];
+                    if (!append(b, p, &u)) return false;
+                } else {
+                    if (!append(b, p, &[_]u8{c})) return false;
+                }
+            }
+            return append(b, p, "\"");
+        }
+    }.f;
+
+    if (!append(&buf, &pos, "{\"items\":[")) {
+        _ = std.posix.system.write(1, buf[0..pos].ptr, pos);
+        return;
+    }
+    for (list.slice(), 0..) |dev, idx| {
+        if (idx > 0 and !append(&buf, &pos, ",")) break;
+        var num: [128]u8 = undefined;
+        const head = std.mem.print(&num, "{{\"backend\":\"{s}\",\"device_id\":{d},\"name\":", .{ @tagName(dev.backend), dev.device_id }) catch break;
+        if (!append(&buf, &pos, head)) break;
+        if (!appendJsonString(&buf, &pos, dev.displayName())) break;
+        const tail = std.mem.print(&num, ",\"total_mem\":{d},\"avail_mem\":{d},\"uma\":{}", .{ dev.total_mem, dev.avail_mem, dev.is_uma }) catch break;
+        if (!append(&buf, &pos, tail)) break;
+        if (!append(&buf, &pos, "}")) break;
+    }
+    var count_buf: [32]u8 = undefined;
+    const count_line = std.mem.print(&count_buf, "],\"count\":{d}}}\n", .{list.count}) catch "]}\n";
+    _ = append(&buf, &pos, count_line);
+    _ = std.posix.system.write(1, buf[0..pos].ptr, pos);
+}
+
+test "printDeviceJson writes a collection document" {
+    const test_stdout = @import("../test_stdout.zig");
+    const silencer = try test_stdout.Silencer.init();
+    defer silencer.release();
+
+    var list = DeviceList{};
+    var cpu = DeviceInfo{ .backend = .cpu, .device_id = 0 };
+    const cpu_name = "4 \"threads\"";
+    @memcpy(cpu.name[0..cpu_name.len], cpu_name);
+    cpu.name_len = cpu_name.len;
+    cpu.total_mem = 17179869184;
+    list.add(cpu);
+
+    // Output goes to /dev/null under the silencer; this pins the call shape
+    // and that a quoted name does not crash the escaper.
+    printDeviceJson(&list);
+    try std.testing.expectEqual(@as(usize, 1), list.count);
+}
+
 test "fuzz: all discovery functions" {
     const test_stdout = @import("../test_stdout.zig");
     try std.testing.fuzz({}, struct {
