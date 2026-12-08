@@ -33,16 +33,16 @@ is specified in [docs/API.md](docs/API.md) and implemented in
 
 The API key covers the HTTP listener only (default TCP 49453). The
 tensor-parallel, pipeline-parallel, and disaggregated data ports (TCP
-49454/49455/49456, `src/main.zig:201,203,205`) and UDP peer discovery are
+49454/49455/49456, `tp_discovery_port` `src/main.zig:201`, `pp_discovery_port` `src/main.zig:203`, `disagg_default_port` `src/main.zig:205`) and UDP peer discovery are
 separate listeners with no authentication, so a deployment that exposes
 them must rely on network-level isolation. See T1 in
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 
 Peer discovery has **no port of its own**: it reuses the parallel group's
 TCP data-port base. `discoverPeer` (`src/parallel/peer_discovery.zig:65`)
-takes that same base from `src/main.zig` (`:3638`, `:3664`); rank 0 binds
-UDP `port` on all interfaces (`discoverAsRank0` `src/parallel/peer_discovery.zig:102`; workers use `discoverAsWorker` `:377`) while broadcasting the beacon to UDP `port + 1`
-(`:127`). For tensor parallelism
+takes that same base from `src/main.zig` (`peer_discovery.discoverPeer` `src/main.zig:3651`, `:3677`); rank 0 binds
+UDP `port` on all interfaces (`discoverAsRank0` `src/parallel/peer_discovery.zig:102`; workers use `discoverAsWorker` `src/parallel/peer_discovery.zig:379`) while broadcasting the beacon to UDP `port + 1`
+(`src/parallel/peer_discovery.zig:129`). For tensor parallelism
 that is UDP 49454/49455; for pipeline parallelism, UDP 49455/49456. A
 firewall rule that allows 49454-49456 for TCP but denies UDP leaves
 discovery closed; a rule written against any other port number, including
@@ -59,7 +59,7 @@ trust domain. See T4, T9 in
 (`docker-compose.yml:32`) and requires `AGAVE_API_KEY` (`:36`). The
 distributed ports are not published by compose; a raw `docker run` of the
 image does not get that isolation. Nothing reserves 49454-49456 against
-`--port`/`AGAVE_PORT` (`src/main.zig:199,201,203,205`, port parse `src/main.zig:1453`):
+`--port`/`AGAVE_PORT` (`default_port` `src/main.zig:199`, port parse `src/main.zig:1459`):
 setting the HTTP port to a distributed port collides at bind on a
 TP/PP/disagg host instead of being refused up front.
 
@@ -70,8 +70,8 @@ controls an operator is likely to assume are on and are not; the last one
 writes over the binary:
 
 - **Workload rate limiting is off unless asked for.** `--rate-limit-rpm` and
-  `--rate-limit-tpm` both default to `0` (`src/main.zig:634-635`), which
-  substitutes the effectively unlimited values `src/server/server.zig:155-156`.
+  `--rate-limit-tpm` both default to `0` (`src/main.zig:634`), which
+  substitutes the effectively unlimited value `rate_limit_unlimited_rpm` `src/server/server.zig:155`.
   One global bucket, not per client (`src/server/rate_limiter.zig:58`). A
   server bound to a non-loopback address with a key and no rate-limit flags has
   no compute quota. See T5. Failed keys are still throttled on such a server:
@@ -87,7 +87,7 @@ writes over the binary:
   legitimate warm-start blob, and the next export hands it to any holder as
   if model-generated. No scheduled generation attends to
   imported KV (the scheduler starts each request at its own position,
-  `src/server/server.zig:5171` `setKvSeqLen`); the exposure is substitution of the
+  `model.setKvSeqLen(req.kv_position)` `src/server/scheduler.zig:866`, `:912`); the exposure is substitution of the
   exported blob rather than poisoned answers through the scheduler. Give
   import-only callers a separate key (none exist yet), or leave the route
   off on a multi-holder deployment. See T10 in
@@ -108,14 +108,14 @@ writes over the binary:
   (`nextAllowedToolCall` `src/server/server.zig:2143`). No key is involved
   in that, and holding the key does not reduce it. The server does stop
   the obvious versions: the tags are stripped from prompt text before the
-  model sees it (`collectControlTokens` `src/chat_template.zig:422`,
+  model sees it (`collectControlTokens` `src/chat_template.zig:424`,
   reasoning delimiters `:435-436`), a template failure fails closed with a
   500 instead of a raw fallback (`src/server/server.zig:3067`), only a tool the request
   declared survives the parse (`toolCallNameAllowed`
   `src/server/server.zig:2093`), arguments are checked against that tool's declared
   schema when it carries one (`declaredToolSchema` `src/server/server.zig:2177`, applied in
   `nextAllowedToolCall` `src/server/server.zig:2159`; `toolArgsConforming`
-  `src/server/json.zig:313`), and one turn returns at most 32 calls
+  `src/server/json.zig:316`), and one turn returns at most 32 calls
   (`max_tool_calls_per_response` `src/server/server.zig:122`). What remains is
   the part that matters: a caller that declares a shell or file-write tool
   and feeds untrusted text into the same prompt has given that text a
@@ -124,20 +124,20 @@ writes over the binary:
   server-side schema conformance narrows which argument shapes reach it, it does
   not authorize them. Model output rendered in the web UI likewise cannot load
   remote images: only `data:`/`blob:` image sources survive
-  (`nameImages` `src/web/chat/markdown.ts:194`). See T13 in
+  (`nameImages` `src/web/chat/markdown.ts:200`). See T13 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **Same-host multi-rank runs share fixed shm names.** `/agave_0to1` and
   `/agave_1to0` (`src/parallel/transport.zig` `setupShm` `:353`)
   are mode 0600, so any other process running as the same uid can read or
   inject tensors. See T6.
 - **`agave update` overwrites the installed binary.** It is the only code
-  path that writes a file the user then executes (`replaceVerified`
-  `src/update.zig:205`, `replaceExecutable` `:435`). The download must be
-  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:138`) and must
-  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:170`; verdict
-  `decide` `:189`), remote tag text with control bytes is rejected
-  (`tagSafe` `:249`, `InvalidTag`), and the asset and its parent directory
-  are fsynced before the success report (`syncFd` `:232,242`). The
+  path that writes a file the user then executes
+  (`replaceVerified` `src/update.zig:204`, `replaceExecutable` `src/update.zig:434`). The download must be
+  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:137`) and must
+  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:169`; verdict
+  `decide` `src/update.zig:188`), remote tag text with control bytes is rejected
+  (`tagSafe` `src/update.zig:248`, `InvalidTag`), and the asset and its parent directory
+  are fsynced before the success report (`syncFd` `src/durable_file.zig:109`, calls `src/update.zig:231`, `:242`). The
   sidecar is fetched from
   the same release in the same run and is not signed. That is transfer
   integrity, not publisher identity: anything that controls the release, the
