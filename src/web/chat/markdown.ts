@@ -174,8 +174,14 @@ const stripUrlIgnorables = (rawUrl: string): string =>
 
 const isSafeLinkHref = (href: string): boolean => {
   const stripped = stripUrlIgnorables(href);
+  /* Reject backslashes at the start: WHATWG URL parsing treats `\` like `/`
+   * in special schemes, so `/\evil.example`, `\\evil.example`, and `\/evil.example`
+   * navigate off-origin (CWE-79). The stripped form keeps the backslash. */
+  if (stripped.startsWith('\\') || stripped.startsWith('/\\') || stripped.startsWith('\\/')) { return false; } // oxlint-disable-line unicorn/prefer-string-raw -- single backslash cannot use String.raw template
   if (stripped.startsWith('#') || stripped.startsWith('/') || stripped.startsWith('?')) {
-    return !stripped.startsWith('//') || stripped.startsWith('///');
+    /* Any `//` prefix is protocol-relative, however many slashes follow:
+     * browsers collapse `///host` to `//host`. */
+    return !stripped.startsWith('//');
   }
   return /^(?:https?:|mailto:)/u.test(stripped);
 };

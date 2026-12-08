@@ -32,11 +32,7 @@ const UNSANITIZED_TEXT = '<img src=x onerror=alert(1)> and [a](javascript:alert(
 
 /** What a sanitizer that returns its input hands the DOM: the worst case
  *  `hardenLinks` exists to contain. */
-const LINK_PAYLOAD = '<a id="bad" href="javascript:alert(1)">bad</a>'
-  + '<a id="good" href="https://example.com/page">good</a>'
-  + '<a id="data" href="data:text/html;base64,PHNjcmlwdD4=">data</a>'
-  + '<a id="obfuscated" href="java\tscript:alert(1)">obfuscated</a>'
-  + '<a id="protocol-relative" href="//evil.example/x">pr</a>';
+const LINK_PAYLOAD = String.raw`<a id="bad" href="javascript:alert(1)">bad</a><a id="good" href="https://example.com/page">good</a><a id="data" href="data:text/html;base64,PHNjcmlwdD4=">data</a><a id="protocol-relative" href="//evil.example/x">pr</a><a id="triple-slash" href="///evil.example/x">ts</a><a id="slash-backslash" href="/\evil.example/x">sb</a><a id="backslashes" href="\\evil.example/x">bs</a><a id="obfuscated" href="java	script:alert(1)">obfuscated</a>`;
 
 const clearCdn = (): void => {
   Reflect.deleteProperty(globalThis, 'marked');
@@ -328,6 +324,9 @@ test('a link that survives the sanitizer loses its script scheme', () => {
     expect(markdownTarget.querySelector('#data')?.getAttribute('href')).toBeNull();
     expect(markdownTarget.querySelector('#obfuscated')?.getAttribute('href')).toBeNull();
     expect(markdownTarget.querySelector('#protocol-relative')?.getAttribute('href')).toBeNull();
+    expect(markdownTarget.querySelector('#triple-slash')?.getAttribute('href')).toBeNull();
+    expect(markdownTarget.querySelector('#slash-backslash')?.getAttribute('href')).toBeNull();
+    expect(markdownTarget.querySelector('#backslashes')?.getAttribute('href')).toBeNull();
     expect(markdownTarget.querySelector('#good')?.getAttribute('target')).toBe('_blank');
     expect(markdownTarget.querySelector('#good')?.getAttribute('rel')).toBe('noopener noreferrer');
   } finally {
