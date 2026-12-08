@@ -337,7 +337,7 @@ test('a link that survives the sanitizer loses its script scheme', () => {
 
 test('a bare image in model output still gets an accessible name', () => {
   Object.assign(globalThis, {
-    marked: { setOptions () { return undefined; }, parse () { return '<img src="https://example.com/x.png"><img src="https://example.com/y.png" alt="chart of losses">'; } },
+    marked: { setOptions () { return undefined; }, parse () { return '<img src="https://example.com/x.png"><img src="https://example.com/y.png" alt="chart of losses"><img src="data:image/png;base64,iVBORw0KGgo=" alt="attached">'; } },
     DOMPurify: { sanitize (dirty: string) { return dirty; } },
   });
   try {
@@ -348,6 +348,11 @@ test('a bare image in model output still gets an accessible name', () => {
     expect(images[0]?.getAttribute('loading')).toBe('lazy');
     expect(images[0]?.getAttribute('decoding')).toBe('async');
     expect(images[1]?.getAttribute('loading')).toBe('lazy');
+    /* Remote srcs stripped: model output must not make the browser fetch
+     * attacker-chosen URLs. Inline data images survive. */
+    expect(images[0]?.getAttribute('src')).toBeNull();
+    expect(images[1]?.getAttribute('src')).toBeNull();
+    expect(images[2]?.getAttribute('src')?.startsWith('data:image/png')).toBe(true);
   } finally {
     clearCdn();
   }

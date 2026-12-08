@@ -188,6 +188,11 @@ const isSafeLinkHref = (href: string): boolean => {
  *  competes with the turn in flight for bandwidth and decode. */
 const nameImages = (root: HTMLElement): void => {
   for (const image of root.querySelectorAll('img')) {
+    /* Model output is untrusted: a remote src makes the reader's browser
+     * fetch an attacker-chosen URL (tracking pixel, LAN probe). Only inline
+     * data and blob images, which the user attached, survive. */
+    const src = stripUrlIgnorables(image.getAttribute('src') ?? '');
+    if (!src.startsWith('data:') && !src.startsWith('blob:')) { image.removeAttribute('src'); }
     if (image.alt === '') { image.alt = 'Image in response'; }
     if (!image.hasAttribute('loading')) { image.loading = 'lazy'; }
     if (!image.hasAttribute('decoding')) { image.decoding = 'async'; }
