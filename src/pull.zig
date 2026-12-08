@@ -991,6 +991,12 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
         eprint("Error: HTTP request failed: {}\n", .{err});
         return PullError.HttpRequestFailed;
     };
+    // Redirects are followed internally and `req.uri` is the landing URI:
+    // an https listing must not downgrade to cleartext mid-chain.
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(req.uri.scheme, "https")) {
+        eprint("Error: refusing cleartext redirect from https\n", .{});
+        return PullError.HttpRequestFailed;
+    }
 
     var transfer_buf: [64 * 1024]u8 = undefined;
     const reader = response.reader(&transfer_buf);
@@ -1452,6 +1458,12 @@ fn downloadFileOnce(
         eprint("Error: download response failed: {}\n", .{err});
         return PullError.HttpRequestFailed;
     };
+    // Same downgrade guard as the listing fetch: model bytes must not
+    // arrive over cleartext after an https start.
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(req.uri.scheme, "https")) {
+        eprint("Error: refusing cleartext redirect from https\n", .{});
+        return PullError.DownloadFailed;
+    }
 
     const status = response.head.status;
     switch (status) {

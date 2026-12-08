@@ -84,8 +84,17 @@ pub fn thisTarget(buf: []u8) []const u8 {
     return targetTriple(buf, @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi));
 }
 
-/// Release asset name `agave-<tag>-<target>`, written into `buf`.
-pub fn writeAssetName(buf: []u8, tag: []const u8, target: []const u8) error{NameTooLong}![]const u8 {
+/// Release asset name `agave-<tag>-<target>`, written into `buf`. A tag
+/// carrying control bytes or path/URL metacharacters is refused here, at
+/// identifier construction, not only at print time (`tagSafe` in the
+/// status lines): `asset_name` is compared against the release listing
+/// and embedded in error lines, so a compromised feed must not be able to
+/// smuggle `/`, `\`, space, or controls through it.
+pub fn writeAssetName(buf: []u8, tag: []const u8, target: []const u8) error{ NameTooLong, InvalidTag }![]const u8 {
+    if (!tagSafe(tag)) return error.InvalidTag;
+    for (tag) |c| {
+        if (c == '/' or c == '\\' or c == ' ') return error.InvalidTag;
+    }
     return std.mem.print(buf, "agave-{s}-{s}", .{ tag, target }) catch return error.NameTooLong;
 }
 
@@ -469,6 +478,14 @@ fn fetchBody(
     var redirect_buf: [8 * 1024]u8 = undefined;
     var response = try req.receiveHead(&redirect_buf);
 
+    // The client follows redirects internally; `req.uri` is where they
+    // landed. An https URL (the release API, every trusted asset) must not
+    // silently downgrade to cleartext for the binary or its checksum
+    // sidecar: refuse before reading a body over plaintext.
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(req.uri.scheme, "https")) {
+        return error.HttpStatus;
+    }
+
     const status_code = @backingInt(response.head.status);
     if (status_code >= 400) return error.HttpStatus;
 
@@ -789,6 +806,13 @@ test "update: comparison and install lines use the release wording" {
     try std.testing.expectError(error.InvalidTag, formatNewRelease(&buf, "v1\nforged", "0.7.0"));
     try std.testing.expectError(error.InvalidTag, formatCurrent(&buf, "agave", "0.7.0", "v1\x1b[31m"));
     try std.testing.expectError(error.InvalidTag, formatInstalled(&buf, "v1\rx", "/tmp/agave"));
+    // The asset identifier rejects the same bytes at construction, not only
+    // at print time: a tag with controls, a separator, or a space must not
+    // reach the listing comparison or an error line.
+    try std.testing.expectError(error.InvalidTag, writeAssetName(&buf, "v1\nforged", "x86_64-linux-gnu"));
+    try std.testing.expectError(error.InvalidTag, writeAssetName(&buf, "v1/../evil", "x86_64-linux-gnu"));
+    try std.testing.expectError(error.InvalidTag, writeAssetName(&buf, "v1\\evil", "x86_64-linux-gnu"));
+    try std.testing.expectError(error.InvalidTag, writeAssetName(&buf, "v1 evil", "x86_64-linux-gnu"));
 }
 
 test "update: checksum match replaces a copy; mismatch, missing sidecar, and a bad url do not" {
