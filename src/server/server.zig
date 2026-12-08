@@ -233,9 +233,13 @@ fn sleepNs(ns: u64) void {
     sim_clock.sleepNs(ns);
 }
 
-/// Seconds since epoch for log timestamps (injectable via sim_clock).
+/// Whole seconds since epoch for log/created stamps (injectable via
+/// sim_clock). Floor division, not truncation: a fractional pre-epoch
+/// instant (-500ms) belongs to the previous second (-1), matching
+/// getTimeComponents, so `created` never reads a second ahead of the
+/// log line for the same instant.
 fn timestamp() i64 {
-    return @divTrunc(sim_clock.milliNow(), 1000);
+    return @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
 }
 
 /// Process uptime in whole seconds from two monotonic-ms stamps.
@@ -8274,6 +8278,16 @@ test "getTimeComponents wraps pre-epoch timestamps" {
     try std.testing.expectEqual(@as(u64, 0), epoch.hours);
     try std.testing.expectEqual(@as(u64, 0), epoch.minutes);
     try std.testing.expectEqual(@as(u64, 0), epoch.seconds);
+
+    // Fractional pre-epoch instants floor to the previous second, not
+    // toward zero: -500ms is 23:59:59.500 of the prior day, so the
+    // whole-second stamp is -1 (23:59:59), not 0 (00:00:00).
+    sim_clock.setOverrideMs(-500);
+    const frac_before = getTimeComponents();
+    try std.testing.expectEqual(@as(u64, 23), frac_before.hours);
+    try std.testing.expectEqual(@as(u64, 59), frac_before.minutes);
+    try std.testing.expectEqual(@as(u64, 59), frac_before.seconds);
+    try std.testing.expectEqual(@as(i64, -1), timestamp());
 
     sim_clock.setOverrideMs(3_661_000); // 1h 1m 1s
     const later = getTimeComponents();

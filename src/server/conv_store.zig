@@ -668,7 +668,9 @@ fn deletedSidecarName(buf: []u8, path: []const u8, n: usize) ?[]u8 {
 /// store past its window. Best-effort: an unreadable mtime keeps the copy,
 /// and a failed unlink is retried on the next load.
 fn purgeExpiredDeletedSnapshots(path: []const u8) void {
-    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    // Floor: mtime seconds are floor epoch seconds; truncating a
+    // fractional pre-epoch `now` would read one second younger.
+    const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
     for (0..max_sidecar_copies) |n| {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const name = deletedSidecarName(&name_buf, path, n) orelse continue;
@@ -693,7 +695,7 @@ fn deleteSidecarFile(path: []const u8) void {
 /// mtime cannot be read is treated as retained: overwriting data whose age is
 /// unknown would trade a bounded leak for silent loss of the only copy.
 fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
-    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
     var best_mtime: i64 = 0;
     var best_len: usize = 0;
     var found = false;
@@ -1187,7 +1189,7 @@ fn backdateForTest(path: []const u8, sec: i64) void {
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
     const then: i64 = now - sec;
     if (comptime @import("builtin").os.tag == .linux) {
         const times = [_]std.os.linux.timespec{
