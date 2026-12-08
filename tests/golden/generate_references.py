@@ -54,7 +54,7 @@ def generate_llamacpp_reference(model_name: str, model_path: str, prompt: str) -
         "--no-display-prompt",
     ]
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     output_text = result.stdout.strip()
 
     if not output_text:
@@ -90,7 +90,7 @@ def main():
             ref = generate_llamacpp_reference(model_name, model_path, PROMPTS[model_name])
 
             output_file = output_dir / f"{model_name}_llamacpp.json"
-            with open(output_file, "w") as f:
+            with open(output_file, "w", encoding="utf-8") as f:
                 json.dump(ref, f, indent=2)
             print(f"  Wrote {output_file}")
             generated += 1

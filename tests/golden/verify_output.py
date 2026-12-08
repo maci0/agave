@@ -23,7 +23,7 @@ def load_reference(model_name: str, ref_backend: str) -> dict[str, Any]:
     ref_file = ref_dir / f"{model_name}_{ref_backend}.json"
     if not ref_file.exists():
         raise FileNotFoundError(f"Reference not found: {ref_file}")
-    with open(ref_file) as f:
+    with open(ref_file, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -119,7 +119,7 @@ def main():
 
     # Load Agave output
     try:
-        with open(agave_output_file) as f:
+        with open(agave_output_file, encoding="utf-8") as f:
             agave_data = json.load(f)
     except FileNotFoundError:
         print(f"FAIL: Agave output file not found: {agave_output_file}", file=sys.stderr)

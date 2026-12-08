@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const config = @import("config.zig");
 const durable = @import("durable_file.zig");
 const clispec = @import("clispec.zig");
+const term = @import("term.zig");
 
 const version = @import("build_options").version;
 
@@ -513,7 +514,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     const repo = repo_arg orelse default_repo;
     var api_buf: [240]u8 = undefined;
     const api = releaseApiUrl(&api_buf, repo) catch {
-        const shown = repo[0..@min(repo.len, 80)];
+        const shown = term.utf8BytePrefix(repo, 80);
         var msg: [160]u8 = undefined;
         const line = std.mem.print(&msg, "Error: want owner/repo, not a URL (got '{s}')\n", .{shown}) catch
             "Error: want owner/repo, not a URL\n";

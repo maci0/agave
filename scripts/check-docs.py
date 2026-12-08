@@ -396,6 +396,8 @@ def _tags_at_head() -> list[str] | None:
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )

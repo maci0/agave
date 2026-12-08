@@ -269,17 +269,46 @@ fn eprint(comptime fmt: []const u8, args: anytype) void {
     _ = std.posix.system.write(stderr_file.handle, text.ptr, text.len);
 }
 
-/// Copy `raw` into `buf` with control and escape bytes replaced by '?'.
+/// Copy `raw` into `buf` with control codepoints replaced by '?'.
 /// Remote listing names (GGUF/safetensors filenames, repo) are already
 /// allowlisted at parse time; this is the display-side guard so a crafted
 /// listing from a mirror or proxy cannot forge terminal/log lines
 /// (CWE-117) via `printFileList` stdout, which scripts consume.
+/// Decodes per codepoint, so the C1 range (U+0080..U+009F, two UTF-8 bytes
+/// a byte filter passes) is blanked too, and clips on a character boundary:
+/// a name longer than `buf` never leaves half a multi-byte character.
+/// Invalid bytes become '?' one at a time, keeping the output valid UTF-8.
 fn sanitizeDisplay(raw: []const u8, buf: []u8) []const u8 {
-    const n = @min(raw.len, buf.len);
-    for (raw[0..n], 0..) |c, i| {
-        buf[i] = if (c < 0x20 or c == 0x7f) '?' else c;
+    var i: usize = 0;
+    var out: usize = 0;
+    while (i < raw.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > raw.len or !std.unicode.utf8ValidateSlice(raw[i..][0..seq_len])) {
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
+            i += 1;
+            continue;
+        }
+        if (out + seq_len > buf.len) break;
+        var it = std.unicode.Utf8View.initUnchecked(raw[i..][0..seq_len]).iterator();
+        const cp = it.nextCodepoint().?;
+        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) {
+            buf[out] = '?';
+            out += 1;
+        } else {
+            @memcpy(buf[out..][0..seq_len], raw[i..][0..seq_len]);
+            out += seq_len;
+        }
+        i += seq_len;
     }
-    return buf[0..n];
+    return buf[0..out];
 }
 
 /// Write bytes to a file handle via posix write.
@@ -2658,4 +2687,21 @@ test "sanitizeDisplay blanks control and escape bytes" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("a??b?[31mc?d", sanitizeDisplay("a\r\nb\x1b[31mc\x7fd", &buf));
     try std.testing.expectEqualStrings("model.gguf", sanitizeDisplay("model.gguf", &buf));
+    // C1 U+0085/U+009B are two UTF-8 bytes (C2 85/C2 9B) a byte filter passes.
+    try std.testing.expectEqualStrings("a?b?c", sanitizeDisplay("a\xc2\x85b\xc2\x9bc", &buf));
+    // Invalid byte becomes '?' so output stays valid UTF-8.
+    const inv = sanitizeDisplay("a\xffb", &buf);
+    try std.testing.expectEqualStrings("a?b", inv);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(inv));
+}
+
+test "sanitizeDisplay clips on a character boundary" {
+    var buf: [256]u8 = undefined;
+    const raw = comptime blk: {
+        const a: [255]u8 = @splat('a');
+        break :blk std.mem.sliceAsBytes(&a) ++ "\xc3\xa9";
+    }; // 255 ASCII + é (2 bytes) = 257
+    const out = sanitizeDisplay(raw, &buf);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expectEqual(@as(usize, 255), out.len);
 }

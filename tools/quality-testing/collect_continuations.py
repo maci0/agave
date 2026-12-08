@@ -61,7 +61,7 @@ def collect_one(endpoint, model, prompt, api_key, max_tokens):
     # construction and the urlopen alike.
     req = urllib.request.Request(  # noqa: S310 - endpoint scheme checked above
         endpoint,
-        data=json.dumps(body).encode(),
+        data=json.dumps(body).encode("utf-8"),
         headers=headers,
         method="POST",
     )
@@ -126,7 +126,7 @@ def is_done(results, prompt, model):
 def write_results(path, results, order):
     """Atomically rewrite the JSONL ledger. A crash leaves the previous one."""
     tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w") as f:
+    with tmp.open("w", encoding="utf-8") as f:
         for prompt in order:
             record = results.get(prompt)
             if record is not None:

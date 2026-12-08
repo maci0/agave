@@ -589,7 +589,10 @@ pub const Display = struct {
 
         const append = struct {
             fn f(buf: *[out_buf_size]u8, pos: *usize, s: []const u8) void {
-                const n = @min(s.len, buf.len - pos.*);
+                // Clip on a character boundary: a byte cap inside a
+                // multi-byte sequence (box parts, model name) would emit
+                // invalid UTF-8 to the terminal.
+                const n = term.utf8BytePrefix(s, buf.len - pos.*).len;
                 @memcpy(buf[pos.*..][0..n], s[0..n]);
                 pos.* += n;
             }

@@ -549,7 +549,9 @@ def run_model_info(
     )
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+        )
         if proc.returncode != 0:
             result.status = "fail"
             result.error_message = _truncate(proc.stdout + proc.stderr, 500)
@@ -628,7 +630,9 @@ def run_inference(
     )
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+        )
         result.exit_code = proc.returncode
 
         if proc.returncode != 0:
@@ -726,7 +730,9 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
     result = BenchResult(backend=backend, status="error")
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+        )
         result.raw_output = proc.stdout + proc.stderr
         result.status = "pass" if proc.returncode == 0 else "fail"
         if proc.returncode != 0:
@@ -827,7 +833,9 @@ def run_smoke(
     )
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+        )
         result.exit_code = proc.returncode
 
         if proc.returncode < 0:
@@ -886,7 +894,16 @@ def run_smoke(
 def run_zig_tests(timeout: int) -> tuple[str, int]:
     cmd = ["zig", "build", "test"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(AGAVE_ROOT), check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=str(AGAVE_ROOT),
+            check=False,
+        )
         return proc.stdout + proc.stderr, proc.returncode
     except subprocess.TimeoutExpired:
         return f"Timed out after {timeout}s", 1
@@ -920,7 +937,7 @@ def save_golden(result: RunResult, model: ModelInfo) -> None:
         "tokens_per_sec": result.tokens_per_sec,
         "timestamp": utc_timestamp(),
     }
-    with open(gp, "w") as f:
+    with open(gp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
@@ -930,7 +947,7 @@ def check_golden(result: RunResult, model: ModelInfo) -> str:
     if not gp.exists():
         return "no_golden"
     try:
-        with open(gp) as f:
+        with open(gp, encoding="utf-8") as f:
             golden = json.load(f)
         golden_text = golden.get("output_text", "")
         # Fuzzy match: first N chars should match (models may vary slightly due to sampling)
@@ -1002,7 +1019,9 @@ def profile_with_instruments(
     ]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 30, check=False
+        )
         if proc.returncode == 0 and trace_path.exists():
             return trace_path
         console.print(f"  [red]Instruments failed: {_truncate(proc.stderr, 200)}[/]")
@@ -1025,7 +1044,7 @@ def compare_to_baseline(
     if not baseline_path.exists():
         return []
 
-    with open(baseline_path) as f:
+    with open(baseline_path, encoding="utf-8") as f:
         baseline_data = json.load(f)
 
     baseline_map = {}
@@ -2063,7 +2082,7 @@ def main() -> int:
     if args.save:
         args.save.parent.mkdir(parents=True, exist_ok=True)
         data = results_to_json(inference_results, bench_results, model_info_results, repeat_stats, meta)
-        with open(args.save, "w") as f:
+        with open(args.save, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         console.print(f"[dim]Results saved to {args.save}[/]")
 

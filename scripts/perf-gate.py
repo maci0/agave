@@ -145,7 +145,9 @@ def run_benchmark(binary: Path, entry: dict[str, Any], root: Path) -> dict[str, 
         str(entry["backend"]),
     ]
     cmd += [str(a) for a in entry.get("args", [])]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT_S, check=False
+    )
     if proc.returncode != 0:
         raise GateError(f"{entry['name']}: benchmark exited {proc.returncode}\n{proc.stderr.strip()}")
     for raw in reversed(proc.stdout.splitlines()):
@@ -177,7 +179,9 @@ def run_greedy(binary: Path, entry: dict[str, Any], root: Path) -> str:
         str(DETERMINISM_TOKENS),
     ]
     cmd += [str(a) for a in entry.get("args", [])]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT_S, check=False
+    )
     if proc.returncode != 0:
         raise GateError(f"{entry['name']}: generation exited {proc.returncode}\n{proc.stderr.strip()}")
     return proc.stdout
@@ -450,7 +454,7 @@ def main() -> int:
         for entry in entries:
             if entry["name"] in measured:
                 entry["decode_tps"] = round(measured[entry["name"]], 1)
-        baselines_path.write_text(json.dumps({"entries": entries}, indent=2) + "\n")
+        baselines_path.write_text(json.dumps({"entries": entries}, indent=2) + "\n", encoding="utf-8")
         print(f"perf-gate: wrote {len(measured)} measured baselines to {BASELINES}")
         for note in skipped:
             print(f"perf-gate: skipped {note}")

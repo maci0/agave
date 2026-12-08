@@ -184,7 +184,7 @@ def main() -> int:
     if not out.is_absolute():
         out = root / out
     bom = build_sbom(root)
-    out.write_text(json.dumps(bom, indent=2) + "\n")
+    out.write_text(json.dumps(bom, indent=2) + "\n", encoding="utf-8")
     print(f"generate-sbom: wrote {out} ({len(bom['components'])} components)")
     return 0
 

@@ -119,7 +119,7 @@ def main():
         "good_file": args.good_file,
         "bad_file": args.bad_file,
     }
-    meta_path.write_text(json.dumps(meta, indent=2))
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Wrote {meta_path}")
 
 
