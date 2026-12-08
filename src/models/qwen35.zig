@@ -120,6 +120,7 @@ pub const Qwen35Model = struct {
     shared_expert_ff_dim: u32 = 0,
 
     hidden: []f32 = &.{},
+    hidden_pre_norm: []f32 = &.{},
     hidden2: []f32 = &.{},
     q_buf: []f32 = &.{},
     k_buf: []f32 = &.{},
@@ -205,7 +206,6 @@ pub const Qwen35Model = struct {
 
     // ── MTP (Multi-Token Prediction) ──────────────────────────
     n_mtp_layers: u32 = 0,
-    mtp_hidden_pre_norm: []f32 = &.{},
     mtp_concat_buf: []f32 = &.{},
     mtp_logits_buf: []f32 = &.{},
     mtp_kv_keys: []u8 = &.{},
@@ -476,6 +476,8 @@ pub const Qwen35Model = struct {
         const conv_ch = self.ssmConvChannels();
         self.hidden = try allocator.alloc(f32, self.n_embd);
         errdefer allocator.free(self.hidden);
+        self.hidden_pre_norm = try allocator.alloc(f32, self.n_embd);
+        errdefer allocator.free(self.hidden_pre_norm);
         self.hidden2 = try allocator.alloc(f32, self.n_embd);
         errdefer allocator.free(self.hidden2);
         self.q_buf = try allocator.alloc(f32, if (self.has_gate) qd * 2 else qd);
@@ -544,13 +546,11 @@ pub const Qwen35Model = struct {
         }
 
         // MTP buffers: flat KV cache for single transformer layer
-        errdefer if (self.mtp_hidden_pre_norm.len > 0) allocator.free(self.mtp_hidden_pre_norm);
         errdefer if (self.mtp_concat_buf.len > 0) allocator.free(self.mtp_concat_buf);
         errdefer if (self.mtp_logits_buf.len > 0) allocator.free(self.mtp_logits_buf);
         errdefer if (self.mtp_kv_keys.len > 0) allocator.free(self.mtp_kv_keys);
         errdefer if (self.mtp_kv_values.len > 0) allocator.free(self.mtp_kv_values);
         if (self.n_mtp_layers > 0) {
-            self.mtp_hidden_pre_norm = try allocator.alloc(f32, self.n_embd);
             self.mtp_concat_buf = try allocator.alloc(f32, self.n_embd * 2);
             self.mtp_logits_buf = try allocator.alloc(f32, self.vocab_size);
             const kvd_bytes = std.math.mul(usize, @as(usize, self.n_head_kv) * @as(usize, self.head_dim), @sizeOf(f32)) catch return error.OutOfMemory;
@@ -730,6 +730,7 @@ pub const Qwen35Model = struct {
         self.be.sync();
         for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
         self.allocator.free(self.hidden);
+        self.allocator.free(self.hidden_pre_norm);
         self.allocator.free(self.hidden2);
         self.allocator.free(self.q_buf);
         self.allocator.free(self.k_buf);
@@ -759,7 +760,6 @@ pub const Qwen35Model = struct {
             if (self.pf_positions.len > 0) pa.free(self.pf_positions);
         }
         if (self.n_mtp_layers > 0) {
-            self.allocator.free(self.mtp_hidden_pre_norm);
             self.allocator.free(self.mtp_concat_buf);
             self.allocator.free(self.mtp_logits_buf);
             self.allocator.free(self.mtp_kv_keys);
@@ -1666,11 +1666,11 @@ pub const Qwen35Model = struct {
 
         if (self.is_safetensors) {
             self.be.rmsNorm(self.hidden2.ptr, enorm_w, self.mtp_concat_buf.ptr, e, self.rms_eps);
-            self.be.rmsNorm(self.mtp_hidden_pre_norm.ptr, hnorm_w, self.mtp_concat_buf.ptr + e, e, self.rms_eps);
+            self.be.rmsNorm(self.hidden_pre_norm.ptr, hnorm_w, self.mtp_concat_buf.ptr + e, e, self.rms_eps);
             self.be.sync();
         } else {
             rmsNormPlusOne(self.hidden2, self.mtp_concat_buf[0..e], enorm_w, e, self.rms_eps);
-            rmsNormPlusOne(self.mtp_hidden_pre_norm, self.mtp_concat_buf[e..][0..e], hnorm_w, e, self.rms_eps);
+            rmsNormPlusOne(self.hidden_pre_norm, self.mtp_concat_buf[e..][0..e], hnorm_w, e, self.rms_eps);
         }
 
         // 3. eh_proj: [2*n_embd] → [n_embd]
@@ -1977,11 +1977,11 @@ pub const Qwen35Model = struct {
             // Last stage: runs output projection below, sends token back to rank 0
         }
 
-        // Save pre-norm hidden state for MTP heads before final norm destroys it
-        if (self.n_mtp_layers > 0) {
-            self.be.sync();
-            @memcpy(self.mtp_hidden_pre_norm, self.hidden[0..self.n_embd]);
-        }
+        // Save pre-norm hidden state before final norm destroys it. The MTP
+        // heads read this buffer, and Model.getPreNormHiddenState() exposes
+        // it to EAGLE-3 drafters (same field Gemma4 saves in its forward()).
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden[0..self.n_embd]);
 
         // Fuse final FFN residual (hidden2) into output norm.
         const nw = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
@@ -2063,6 +2063,8 @@ pub const Qwen35Model = struct {
         const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden[0..e]);
 
         const nw = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
         self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden.ptr, e, self.rms_eps);

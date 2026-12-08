@@ -168,6 +168,7 @@ pub const Qwen4ExpModel = struct {
     compress_ratios: []u32 = &.{},
 
     hidden: []f32 = &.{},
+    hidden_pre_norm: []f32 = &.{},
     hidden2: []f32 = &.{},
     res_hc: []f32 = &.{},
     hc_lo: []f32 = &.{},
@@ -601,6 +602,7 @@ pub const Qwen4ExpModel = struct {
 
         const fields = .{
             .{ &self.hidden, e },
+            .{ &self.hidden_pre_norm, e },
             .{ &self.hidden2, e },
             .{ &self.res_hc, hc_dim },
             .{ &self.hc_lo, self.hc_low_rank },
@@ -725,15 +727,14 @@ pub const Qwen4ExpModel = struct {
     pub fn deinit(self: *Qwen4ExpModel) void {
         const a = self.allocator;
         inline for (.{
-            &self.hidden,       &self.hidden2,      &self.res_hc,        &self.hc_lo,
-            &self.hc_gate,      &self.hc_inject,    &self.q_buf,         &self.k_buf,
-            &self.v_buf,        &self.gate_buf,     &self.attn_out,      &self.scores_buf,
-            &self.ff_buf1,      &self.ff_buf2,      &self.moe_out,       &self.router_logits,
-            &self.logits_buf,   &self.ssm_qkv_buf,  &self.ssm_z_buf,     &self.ssm_alpha_buf,
-            &self.ssm_beta_buf, &self.ssm_conv_out, &self.idx_q_buf,     &self.idx_k_buf,
-            &self.idx_pooled,   &self.idx_scores,   &self.ple_emb,       &self.ple_key,
-            &self.ple_value,    &self.ple_query,    &self.ple_gated,     &self.ple_conv_in,
-            &self.ple_conv_out, &self.ple_conv_w,   &self.ple_conv_hist,
+            &self.hidden,        &self.hidden_pre_norm, &self.hidden2,      &self.res_hc,       &self.hc_lo,
+            &self.hc_gate,       &self.hc_inject,       &self.q_buf,        &self.k_buf,        &self.v_buf,
+            &self.gate_buf,      &self.attn_out,        &self.scores_buf,   &self.ff_buf1,      &self.ff_buf2,
+            &self.moe_out,       &self.router_logits,   &self.logits_buf,   &self.ssm_qkv_buf,  &self.ssm_z_buf,
+            &self.ssm_alpha_buf, &self.ssm_beta_buf,    &self.ssm_conv_out, &self.idx_q_buf,    &self.idx_k_buf,
+            &self.idx_pooled,    &self.idx_scores,      &self.ple_emb,      &self.ple_key,      &self.ple_value,
+            &self.ple_query,     &self.ple_gated,       &self.ple_conv_in,  &self.ple_conv_out, &self.ple_conv_w,
+            &self.ple_conv_hist,
         }) |buf| {
             if (buf.len > 0) a.free(buf.*);
         }
@@ -1341,6 +1342,8 @@ pub const Qwen4ExpModel = struct {
         self.kv_seq_len += 1;
         if (!want_logits) return 0;
         try self.hcMixHead();
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden);
         // A GGUF with tied embeddings has no output.weight.
         const ow = self.fmt.getTensor("output.weight") orelse self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
         self.gemvW(self.hidden.ptr, ow, self.logits_buf.ptr, self.vocab_size, self.n_embd);

@@ -1231,6 +1231,8 @@ pub const Gemma4Model = struct {
 
         // Final: rmsNorm + logits on the LAST token only
         @memcpy(self.hidden, last_hidden);
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden);
 
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
         self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);

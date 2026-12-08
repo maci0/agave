@@ -363,7 +363,8 @@ pub fn dflash2HybridNgram(
 /// `pre_norm` selects EAGLE-3 conditioning: the residual stream BEFORE the final
 /// rmsNorm instead of the post-output-norm hidden state. That preserves magnitude
 /// information normalization discards, a richer signal for the draft model. The
-/// target must save hidden_pre_norm in its forward() (currently Gemma4);
+/// target must save hidden_pre_norm in its forward() (Gemma4, DiffusionGemma,
+/// Qwen35, Llama4, DeepSeek4, and Qwen4Exp all do);
 /// otherwise this falls back to the post-norm getHiddenState().
 pub fn draftEagle(state: *SpecState, target_model: Model, draft_model: Model, last_token: u32, pre_norm: bool) u32 {
     // Step 0: get target model's hidden state from the PREVIOUS target forward pass.
@@ -382,7 +383,7 @@ pub fn draftEagle(state: *SpecState, target_model: Model, draft_model: Model, la
         n += 1;
         // For subsequent draft steps, condition on the DRAFT model's own hidden state.
         // This implements the autoregressive chaining in EAGLE-1.
-        context_hidden = draft_model.getHiddenState();
+        context_hidden = if (pre_norm) draft_model.getPreNormHiddenState() else draft_model.getHiddenState();
     }
     state.n_draft = n;
     return n;
@@ -401,7 +402,7 @@ pub fn draftEagleWithLogits(state: *SpecState, target_model: Model, draft_model:
         };
         tok = saveDraftStep(state, draft_model, n);
         n += 1;
-        context_hidden = draft_model.getHiddenState();
+        context_hidden = if (pre_norm) draft_model.getPreNormHiddenState() else draft_model.getHiddenState();
     }
     state.n_draft = n;
     return n;

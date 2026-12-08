@@ -122,6 +122,7 @@ pub const Llama4Model = struct {
 
     // ── Working buffers ─────────────────────────────────────────
     hidden: []f32 = &.{},
+    hidden_pre_norm: []f32 = &.{},
     hidden2: []f32 = &.{},
     q_buf: []f32 = &.{},
     k_buf: []f32 = &.{},
@@ -280,6 +281,8 @@ pub const Llama4Model = struct {
 
         self.hidden = try allocator.alloc(f32, n_embd);
         errdefer allocator.free(self.hidden);
+        self.hidden_pre_norm = try allocator.alloc(f32, n_embd);
+        errdefer allocator.free(self.hidden_pre_norm);
         self.hidden2 = try allocator.alloc(f32, n_embd);
         errdefer allocator.free(self.hidden2);
         self.q_buf = try allocator.alloc(f32, qkv_dim);
@@ -345,6 +348,7 @@ pub const Llama4Model = struct {
     pub fn deinit(self: *Llama4Model) void {
         self.be.sync();
         self.allocator.free(self.hidden);
+        self.allocator.free(self.hidden_pre_norm);
         self.allocator.free(self.hidden2);
         self.allocator.free(self.q_buf);
         self.allocator.free(self.k_buf);
@@ -415,6 +419,8 @@ pub const Llama4Model = struct {
         // Final norm -> logits -> argmax
         t = self.perf.start();
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden);
         self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
@@ -458,6 +464,8 @@ pub const Llama4Model = struct {
         const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
         @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden);
 
         const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
         self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, e, self.rms_eps);

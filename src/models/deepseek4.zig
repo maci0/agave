@@ -337,6 +337,7 @@ pub const Ds4Model = struct {
 
     // Attention buffers
     hidden: []f32 = &.{}, // [n_embd]
+    hidden_pre_norm: []f32 = &.{}, // [n_embd]
     hidden2: []f32 = &.{}, // [n_embd]
     flat_norm: []f32 = &.{}, // [n_hc * n_embd] for HC rms norm
     q_compressed: []f32 = &.{}, // [q_lora_rank]
@@ -564,6 +565,8 @@ pub const Ds4Model = struct {
         errdefer allocator.free(self.hc_comb);
         self.hidden = try allocator.alloc(f32, e);
         errdefer allocator.free(self.hidden);
+        self.hidden_pre_norm = try allocator.alloc(f32, e);
+        errdefer allocator.free(self.hidden_pre_norm);
         self.hidden2 = try allocator.alloc(f32, e);
         errdefer allocator.free(self.hidden2);
         self.flat_norm = try allocator.alloc(f32, n_hc * e);
@@ -916,15 +919,15 @@ pub const Ds4Model = struct {
         for (self.norm_cache[0..self.norm_cache_len]) |e| self.allocator.free(e.data);
         const a = self.allocator;
         inline for (.{
-            &self.hc_state,       &self.new_hc,           &self.hc_mixes,       &self.hc_pre_w,      &self.hc_post_w,
-            &self.hc_comb,        &self.hidden,           &self.hidden2,        &self.flat_norm,     &self.q_compressed,
-            &self.q_full,         &self.kv_proj,          &self.scores_buf,     &self.attn_out,      &self.lora_out,
-            &self.attn_result,    &self.ff_gate,          &self.ff_up,          &self.ff_down,       &self.expert_accum,
-            &self.expert_scratch, &self.ff_gate_scratch,  &self.ff_up_scratch,  &self.router_logits, &self.logits_buf,
-            &self.kv_k_bytes,     &self.csa_comp_kv,      &self.csa_comp_score, &self.csa_k,         &self.csa_score_scratch,
-            &self.lid_comp_k,     &self.lid_query,        &self.lid_head_w,     &self.lid_scores,    &self.rope_cos_buf,
-            &self.rope_sin_buf,   &self.gpu_slot_weights, &self.expert_pool,    &self.gpu_top_ids,   &self.gpu_top_weights,
-            &self.mtp_hidden_buf, &self.mtp_kv_cache,     &self.mtp_hc_state,
+            &self.hc_state,          &self.new_hc,         &self.hc_mixes,         &self.hc_pre_w,       &self.hc_post_w,
+            &self.hc_comb,           &self.hidden,         &self.hidden_pre_norm,  &self.hidden2,        &self.flat_norm,
+            &self.q_compressed,      &self.q_full,         &self.kv_proj,          &self.scores_buf,     &self.attn_out,
+            &self.lora_out,          &self.attn_result,    &self.ff_gate,          &self.ff_up,          &self.ff_down,
+            &self.expert_accum,      &self.expert_scratch, &self.ff_gate_scratch,  &self.ff_up_scratch,  &self.router_logits,
+            &self.logits_buf,        &self.kv_k_bytes,     &self.csa_comp_kv,      &self.csa_comp_score, &self.csa_k,
+            &self.csa_score_scratch, &self.lid_comp_k,     &self.lid_query,        &self.lid_head_w,     &self.lid_scores,
+            &self.rope_cos_buf,      &self.rope_sin_buf,   &self.gpu_slot_weights, &self.expert_pool,    &self.gpu_top_ids,
+            &self.gpu_top_weights,   &self.mtp_hidden_buf, &self.mtp_kv_cache,     &self.mtp_hc_state,
         }) |buf| a.free(buf.*);
         if (self.lid_topk_ids.len > 0) a.free(self.lid_topk_ids);
         if (self.tensor_overrides_inited) {
@@ -2291,6 +2294,8 @@ pub const Ds4Model = struct {
 
         // Final norm + LM head, single GPU command buffer, single sync
         const norm_w = try self.getTensorReq("output_norm.weight");
+        self.be.sync();
+        @memcpy(self.hidden_pre_norm, self.hidden);
         self.cpu.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w, e), self.hidden.ptr, e, self.rms_eps);
         const lm = try self.getTensorReq("output.weight");
         self.doGemv(self.hidden.ptr, lm, self.logits_buf.ptr, self.vocab_size, e);
