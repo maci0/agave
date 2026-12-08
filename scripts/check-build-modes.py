@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Guard build-mode mixing: timing figures only from the shipped mode.
+
+Section 4 of the build review: a command that takes a timing, benchmark or
+profile figure must run the shipped (ReleaseFast) binary, and a bare
+`zig test` defaults to Debug, which miscompiles or mismeasures where the
+suite needs ReleaseSafe. This checks the commands CI and scripts actually
+run, not prose: every shell or YAML `zig test` invocation names an optimize
+mode, every Python argv-form `zig test` does too, and no timing command
+names `agave-debug`. The binaries themselves still warn (src/main.zig,
+src/micro_bench.zig) and perf-gate.py still refuses non-ReleaseFast
+answers; this guard keeps a new call site from quietly producing an
+unoptimized figure before it reaches those gates.
+
+Run directly: `python3 scripts/check-build-modes.py`
+Wired into `zig build check`.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+def find_root() -> Path:
+    for candidate in Path(__file__).resolve().parents:
+        if (candidate / "build.zig.zon").is_file():
+            return candidate
+    sys.exit("check-build-modes: no build.zig.zon found above this script")
+
+
+ROOT = find_root()
+
+SCAN_DIRS = ("scripts", ".github/workflows", "tests")
+SELF = {"scripts/check-build-modes.py", "scripts/test_check_build_modes.py"}
+
+TIMING_FLAGS = ("--benchmark", "--frontier-bench", "--profile")
+DEBUG_BINARY = "agave-debug"
+
+# A `zig test` in command position in shell/YAML: start of line or after a
+# separator, `$(`, `run:` or `=`. Prose mentions (docstrings, comments)
+# do not match. Comments are stripped first.
+SHELL_TEST_RE = re.compile(r"(?:^|[\s;|&(\$=:])zig\s+test\b")
+# Python argv form: ["zig", "test", ...] or ['zig', 'test', ...].
+PY_TEST_RE = re.compile(r"""\[["']zig["']\s*,\s*["']test["']""")
+
+
+def strip_comment(line: str) -> str:
+    if line.lstrip().startswith("#"):
+        return ""
+    # Inline comment in shell/YAML. URLs contain no " #", code rarely does.
+    return line.split(" #", 1)[0]
+
+
+def has_mode(text: str) -> bool:
+    if any(mode in text for mode in ("-OReleaseSafe", "-ODebug", "-OReleaseFast", "-OReleaseSmall")):
+        return True
+    return "zig build" in text and " test" in text
+
+
+def violations_for(path: Path, rel: str) -> list[str]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    errors: list[str] = []
+    is_python = path.suffix == ".py"
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw if is_python else strip_comment(raw)
+        if not line.strip():
+            continue
+        snippet = raw.strip()[:120]
+        if is_python:
+            if PY_TEST_RE.search(line) and not has_mode(line):
+                errors.append(f"{rel}:{lineno}: bare zig test argv defaults to Debug; name -OReleaseSafe: {snippet}")
+            continue
+        if SHELL_TEST_RE.search(line):
+            # Multi-line commands: mode may sit on the next line of the
+            # same invocation (test-file.sh wraps with a trailing `\`).
+            window = line
+            if not has_mode(window):
+                errors.append(
+                    f"{rel}:{lineno}: zig test names no optimize mode and defaults "
+                    f"to Debug; use -OReleaseSafe (or zig build test): {snippet}"
+                )
+        if any(flag in line for flag in TIMING_FLAGS) and DEBUG_BINARY in line:
+            errors.append(
+                f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "
+                f"not the shipped ReleaseFast agave: {snippet}"
+            )
+        if DEBUG_BINARY in line and "agave-bench" in line:
+            errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
+    return errors
+
+
+def main() -> int:
+    errors: list[str] = []
+    for base in SCAN_DIRS:
+        root = ROOT / base
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in {".sh", ".py", ".yml", ".yaml"}:
+                continue
+            rel = str(path.relative_to(ROOT))
+            if rel in SELF:
+                continue
+            errors.extend(violations_for(path, rel))
+    if errors:
+        for err in errors:
+            print(f"check-build-modes: {err}", file=sys.stderr)
+        return 1
+    print("check-build-modes: every zig test names its mode; no timing command uses agave-debug")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

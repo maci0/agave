@@ -695,5 +695,33 @@ class CheckPinsPythonFloorTest(unittest.TestCase):
         self.assertIn("version_info guard", result.stderr)
 
 
+class CheckPinsStripTest(unittest.TestCase):
+    """Unstripping the shipped module alone must fail, even when other
+    modules keep .strip = true."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "tree"
+        self.root.mkdir()
+        self.fixture = CheckPinsFixture(self.root)
+
+    def test_strip_present_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Hardening OK", result.stdout)
+
+    def test_unstripped_agave_module_fails(self) -> None:
+        build = self.root / "build.zig"
+        text = build.read_text(encoding="utf-8")
+        start = text.index("const mod_rel =")
+        end = text.index("});", start)
+        text = text[:start] + text[start:end].replace(".strip = true,", "") + text[end:]
+        build.write_text(text, encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("mod_rel must keep .strip = true", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ zig build check-third-party        # THIRD_PARTY_NOTICES.md covers every package
 zig build check-sbom               # sbom.cdx.json matches bun.lock, uv.lock trees and pinned Actions (CI fmt-check job)
 zig build build-sbom               # regenerate committed sbom.cdx.json from lockfiles
 zig build check-test-collection    # every test-bearing file under src/ is reachable from a test root (scripts/check-test-collection.py; part of `zig build check`)
+zig build check-build-modes         # every zig test names its mode; no timing command uses agave-debug (scripts/check-build-modes.py; part of `zig build check`)
 zig build conv-store-backup-test   # conversation store backup + restore self-test (docs/DURABILITY.md)
 zig build lint-web                 # oxlint + tsc + UI smoke test + oxlint plugin tests + W3C (vnu) + ignorePatterns ratchet (needs pinned bun, Node 22+, Java)
 zig build lint-shell               # shellcheck on scripts/*.sh

@@ -40,9 +40,9 @@
 #   scripts/test-file.sh src/ops/kv_quant.zig              # every test in the file
 #   scripts/test-file.sh src/ops/kv_quant.zig wht32        # refuse unless a test matches
 #
-# Ceiling: this roots a module at src/, so it works for a file under src/ (every
+# ceiling: this roots a module at src/, so it works for a file under src/ (every
 # file that has inline tests today). A file outside src/ is already its own
-# root and needs no bridge: `zig test tests/models/test_gemma4.zig --test-filter CPU`.
+# root and needs no bridge: `zig test -OReleaseSafe tests/models/test_gemma4.zig --test-filter CPU`.
 set -euo pipefail
 export LC_ALL=C TZ=UTC
 
@@ -79,7 +79,7 @@ case "$target" in
         echo "test-file: '$target' is not a file directly under src/." >&2
         echo "  A Zig module only reaches files under its root's directory, so the bridge" >&2
         echo "  has to sit in src/. Tests outside src/ are their own root already:" >&2
-        echo "    zig test tests/models/test_gemma4.zig --test-filter CPU" >&2
+        echo "    zig test -OReleaseSafe tests/models/test_gemma4.zig --test-filter CPU" >&2
         usage
         exit 2
         ;;

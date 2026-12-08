@@ -26,6 +26,7 @@ fi
 # The suites the repo actually has, one path each so a new one is added here
 # rather than discovered by a grep over the tree.
 suites=(
+    scripts/test_check_build_modes.py
     scripts/test_check_docs.py
     scripts/test_check_third_party_notices.py
     scripts/test_check_pins.py

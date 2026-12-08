@@ -790,6 +790,16 @@ pub fn build(b: *std.Build) void {
         const test_collection_step = b.step("check-test-collection", "Every test-bearing file under src/ is collected by a test root");
         test_collection_step.dependOn(&test_collection_cmd.step);
 
+        // A timing figure from a non-shipped mode predicts nothing, and a
+        // bare `zig test` defaults to Debug. This scans the call sites CI
+        // and scripts run, so a new one cannot quietly mix modes.
+        const build_modes_cmd = pythonCmd(b, python3, "check-build-modes");
+        build_modes_cmd.addArg("scripts/check-build-modes.py");
+        build_modes_cmd.setCwd(repo_cwd);
+        build_modes_cmd.has_side_effects = true;
+        const build_modes_step = b.step("check-build-modes", "Every zig test names its mode; no timing command uses agave-debug");
+        build_modes_step.dependOn(&build_modes_cmd.step);
+
         const lint_web_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-web.sh" });
         pinEnv(lint_web_cmd);
         lint_web_cmd.setCwd(repo_cwd);
@@ -898,6 +908,7 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(third_party_step);
         check_step.dependOn(sbom_check_step);
         check_step.dependOn(test_collection_step);
+        check_step.dependOn(build_modes_step);
         check_step.dependOn(test_step);
         check_step.dependOn(test_python_step);
         check_step.dependOn(conv_backup_step);

@@ -297,7 +297,7 @@ class TestEndToEnd(unittest.TestCase):
             self.skipTest("no build_options module; run `zig build` once")
 
         direct = subprocess.run(
-            ["zig", "test", "src/ops/kv_quant.zig"],
+            ["zig", "test", "-OReleaseSafe", "src/ops/kv_quant.zig"],
             cwd=REPO,
             capture_output=True,
             text=True,

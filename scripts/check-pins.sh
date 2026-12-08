@@ -1059,11 +1059,14 @@ if ! grep -q 'compile\.pie = true' build.zig; then
     echo "check-pins: build.zig linkPlatform must set compile.pie = true on Linux/macOS; a non-PIE ET_EXEC ships without ASLR" >&2
     exit 1
 fi
-# ReleaseFast (agave) and WASM modules must stay stripped: an unstripped ELF
-# embeds host paths and breaks the byte-identical rebuild gate.
-rel_strip="$(grep -c '\.strip = true' build.zig || true)"
-if [[ "$rel_strip" -lt 2 ]]; then
-    echo "check-pins: build.zig must keep .strip = true on the ReleaseFast and WASM modules (found $rel_strip); unstripped binaries embed host paths" >&2
-    exit 1
-fi
+# Every ReleaseFast and ReleaseSmall module must stay stripped: an unstripped
+# ELF embeds host paths and breaks the byte-identical rebuild gate. Check
+# each such module block, not a global count, so dropping strip from the
+# shipped agave module while bench or PTX keep theirs still fails here.
+for mod_var in mod_rel mod_bench wasm_mod; do
+    if ! grep -A4 "const $mod_var =" build.zig | grep -q '\.strip = true'; then
+        echo "check-pins: build.zig $mod_var must keep .strip = true; unstripped binaries embed host paths" >&2
+        exit 1
+    fi
+done
 echo "Hardening OK: PIE + stack-protector in linkPlatform, ReleaseFast/WASM stripped (RELRO/BIND_NOW follow from PIE in Zig's ELF linker)"
