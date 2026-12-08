@@ -4,7 +4,7 @@ Claims in this file are checked against source by the threat-model pass. If one
 disagrees with the code, the code wins; see the docs-vs-code check at the end of
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#4-mitigations-map).
 
-- **Last reviewed:** 2026-11-05
+- **Last reviewed:** 2026-12-08
 
 ## Supported versions
 
@@ -39,10 +39,11 @@ them must rely on network-level isolation. See T1 in
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 
 Peer discovery has **no port of its own**: it reuses the parallel group's
-TCP data-port base. `discoverPeer` takes that same base from
-`src/main.zig` (`src/parallel/peer_discovery.zig:65`), and rank 0 binds
-UDP `port` while broadcasting the beacon to UDP `port + 1`, where workers
-bind (`src/parallel/peer_discovery.zig:104,127`). For tensor parallelism
+TCP data-port base. `discoverPeer` (`src/parallel/peer_discovery.zig:65`)
+takes that same base from `src/main.zig` (`:3371`, `:3397`); rank 0 binds
+UDP `port` with `INADDR_ANY` (`src/parallel/peer_discovery.zig:102`,
+`discoverAsWorker` `:377`) while broadcasting the beacon to UDP `port + 1`
+(`:127`). For tensor parallelism
 that is UDP 49454/49455; for pipeline parallelism, UDP 49455/49456. A
 firewall rule that allows 49454-49456 for TCP but denies UDP leaves
 discovery closed; a rule written against any other port number, including
@@ -55,8 +56,8 @@ the server accepts. On a single-key deployment, every holder is inside one
 trust domain. See T4, T9 in
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 
-`docker-compose.yml` publishes the API port on 127.0.0.1 only
-(`docker-compose.yml:36`) and requires `AGAVE_API_KEY` (`:40`). The
+`docker-compose.yml` publishes the API port on 127.0.0.1 by default
+(`docker-compose.yml:31-32`) and requires `AGAVE_API_KEY` (`:36`). The
 distributed ports are not published by compose; a raw `docker run` of the
 image does not get that isolation.
 
@@ -67,37 +68,44 @@ controls an operator is likely to assume are on and are not; the last one
 writes over the binary:
 
 - **Rate limiting is off unless asked for.** `--rate-limit-rpm` and
-  `--rate-limit-tpm` both default to `0` (`src/main.zig:679,681`), which
-  substitutes the effectively unlimited values `src/server/server.zig:142-143`.
-  One global bucket, not per client (`src/server/rate_limiter.zig:58-61`). A
+  `--rate-limit-tpm` both default to `0` (`src/main.zig:586-587`), which
+  substitutes the effectively unlimited values `src/server/server.zig:154-155`.
+  One global bucket, not per client (`src/server/rate_limiter.zig:58`). A
   server bound to a non-loopback address with a key and no rate-limit flags has
   no compute quota. See T5.
 - **`POST /v1/kv_cache` writes model state.** Any API-key holder can post a
-  right-sized f32 blob and have it installed as the live KV cache
-  (`src/server/server.zig:3068`; per-layer length bounds in
-  `src/models/gemma4.zig:1654`). Lengths are checked, provenance is not, so
-  injected hidden state is indistinguishable from a legitimate warm-start
-  blob and every later answer on that slot is computed over it. Give
-  import-only callers a separate key, or leave the route off on a
-  multi-holder deployment. See T10 in
+  right-sized f32 blob and have it installed into a free KV sequence
+  (`src/server/server.zig:781` `importKvState`; per-layer length bounds in
+  `importKvPrefix` `src/models/gemma4.zig:1787`). Lengths are checked,
+  provenance is not, so injected hidden state is indistinguishable from a
+  legitimate warm-start blob, and the next export hands it to any holder as
+  if model-generated. Under `--serve` no scheduled generation attends to
+  imported KV (the scheduler starts each request at its own position,
+  `src/server/scheduler.zig:893`); the exposure is substitution of the
+  exported blob rather than poisoned answers through the scheduler. Give
+  import-only callers a separate key (none exist yet), or leave the route
+  off on a multi-holder deployment. See T10 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **`--kv-tiers vram+ram+ssd` writes KV to disk.** Demoted
-  blocks are written to the `--kv-ssd-path` file, created mode 0600 and
-  tightened on every open (`src/kvcache/tiered.zig:245,549`), matching the
-  conversation store (`src/durable_file.zig:152`). An unclean shutdown
-  leaves it in place (the delete is a teardown step, `src/kvcache/tiered.zig:344`).
+  blocks are written to the `--kv-ssd-path` file, created mode 0600
+  (`ssd_file_mode` `src/kvcache/tiered.zig:39`, `openSpill` `:105`) and
+  tightened on every open (`:120`), matching the conversation store
+  (`private_file_mode` `src/durable_file.zig:158`). An unclean shutdown
+  leaves it in place (the delete is a teardown step, `deinit`
+  `src/kvcache/tiered.zig:337`).
   Point the tier at a private path, or leave it off. See T11.
 - **The API key does not constrain what text reaches a prompt, and text
   becomes tool calls.** Anyone who can get a string into a prompt -- a
   retrieved document, a shared conversation, a page someone pastes in --
   can try to make the model emit a `<tool_call>` block, which the server
   parses and hands back for the *caller* to execute
-  (`src/server/server.zig:1715`). No key is involved in that, and holding
-  the key does not reduce it. The server does stop the obvious versions:
-  the tags are stripped from prompt text before the model sees it
-  (`src/chat_template.zig:445-446`), only a tool the request declared
-  survives the parse (`src/server/server.zig:1725-1729`), and one turn
-  returns at most 32 calls (`src/server/server.zig:1830`). What remains is
+  (`nextAllowedToolCall` `src/server/server.zig:1991`). No key is involved
+  in that, and holding the key does not reduce it. The server does stop
+  the obvious versions: the tags are stripped from prompt text before the
+  model sees it (`src/chat_template.zig:445-446`), only a tool the request
+  declared survives the parse (`toolCallNameAllowed`
+  `src/server/server.zig:1945`), and one turn returns at most 32 calls
+  (`max_tool_calls_per_response` `src/server/server.zig:121`). What remains is
   the part that matters: a caller that declares a shell or file-write tool
   and feeds untrusted text into the same prompt has given that text a
   trigger, and nothing in this repository turns that off. Per-tool
@@ -105,13 +113,15 @@ writes over the binary:
   tools belong on the caller. See T13 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **Same-host multi-rank runs share fixed shm names.** `/agave_0to1` and
-  `/agave_1to0` (`src/parallel/transport.zig:333-334`) are mode 0600, so any
-  other process running as the same uid can read or inject tensors. See T6.
+  `/agave_1to0` (`src/parallel/transport.zig:331-332`, `setupShm` `:329`)
+  are mode 0600, so any other process running as the same uid can read or
+  inject tensors. See T17.
 - **`agave update` overwrites the installed binary.** It is the only code
-  path that writes a file the user then executes (`src/update.zig:194,364`).
-  The download must be HTTPS on a GitHub host (`trustedGithubUrl`
-  `src/update.zig:128`) and must match a `.sha256` sidecar
-  (`checksumMatches` `src/update.zig:160`), but the sidecar is fetched from
+  path that writes a file the user then executes (`replaceVerified`
+  `src/update.zig:204`, `replaceExecutable` `:386`). The download must be
+  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:137`) and must
+  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:169`; verdict
+  `decide` `:188`), but the sidecar is fetched from
   the same release in the same run and is not signed. That is transfer
   integrity, not publisher identity: anything that controls the release, the
   repo, or the network position between you and GitHub controls the bytes
