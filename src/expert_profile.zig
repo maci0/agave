@@ -304,3 +304,44 @@ test "ExpertProfile.loadJson rejects an unparsable count instead of shifting the
     file.close(io);
     try std.testing.expectError(error.InvalidProfileJson, ExpertProfile.loadJson(std.testing.allocator, path));
 }
+
+test "fuzz: loadJson over hostile profile JSON" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            const allocator = std.testing.allocator;
+            const io = std.testing.io;
+            // loadJson is a whole-file parser over operator-supplied JSON:
+            // header fields size the counts matrix, layer rows fill it.
+            // Half the runs use a valid small profile; the rest are raw
+            // fuzz bytes (header rejection, oversized dims, bad counts).
+            var path_buf: [64]u8 = undefined;
+            const path = std.mem.print(&path_buf, "test_expert_fuzz_{d}.json", .{std.c.getpid()}) catch return;
+            defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+            var buf: [512]u8 = undefined;
+            smith.bytesWithHash(&buf, 0xE17);
+            const valid = "{\n  \"n_layers\": 2,\n  \"n_experts\": 3,\n  \"total_tokens\": 7,\n  \"layers\": [\n    [1, 2, 3],\n    [4, 5, 6]\n  ]\n}\n";
+            var body: []const u8 = undefined;
+            if (smith.valueWithHash(u8, 0xE18) & 1 == 0) {
+                body = valid;
+            } else {
+                const n = smith.indexWithHash(buf.len + 1, 0xE19);
+                body = buf[0..n];
+            }
+            const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch return;
+            file.writePositionalAll(io, body, 0) catch {
+                file.close(io);
+                return;
+            };
+            file.close(io);
+
+            var loaded = ExpertProfile.loadJson(allocator, path) catch return;
+            defer loaded.deinit(allocator);
+            // Success invariants: dims bounded by init caps, matrix sized to
+            // match.
+            try std.testing.expect(loaded.n_layers > 0 and loaded.n_layers <= max_layers);
+            try std.testing.expect(loaded.n_experts > 0 and loaded.n_experts <= max_experts);
+            try std.testing.expectEqual(@as(usize, loaded.n_layers) * loaded.n_experts, loaded.counts.len);
+        }
+    }.f, .{});
+}

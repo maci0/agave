@@ -630,6 +630,9 @@ pub fn readCalFile(allocator: Allocator, io: Io, path: []const u8) ![]kv_evict.T
     const rope_theta: f32 = @bitCast(std.mem.readInt(u32, header_buf[16..20], .little));
 
     const total_heads = std.math.mul(usize, @as(usize, n_layers), n_q_heads) catch return error.InvalidFormat;
+    // Zero heads would succeed with backing arrays no caller can reach
+    // (entries share them through cal[0]), leaking every allocation.
+    if (total_heads == 0) return error.InvalidFormat;
     const band_count = std.math.mul(usize, total_heads, n_bands) catch return error.InvalidFormat;
 
     // Read data arrays (header is 28 bytes: magic(4) + version(4) + fields(20))
@@ -1011,23 +1014,93 @@ test "fuzz: all calibrate functions" {
             // -- printUsage: no args, just writes usage text to stdout --
             printUsage();
 
-            // -- readCalFile: needs Io + file path; will error on random/nonexistent paths --
+            // -- readCalFile (structure-aware) --
+            // A random path never reaches the parser: open fails first. Build
+            // a file with valid magic/version and fuzzer-chosen dims, theta,
+            // and payload length (exact, truncated, or trailing), so header
+            // validation, size-before-alloc, ropeFrequencies, and the entry
+            // slicing all run. Dims are kept small when payload bytes exist;
+            // oversized dims ride along on truncated bodies, where the size
+            // check must reject before any large allocation.
             {
                 const allocator = std.testing.allocator;
-                var path_buf: [16]u8 = undefined;
-                smith.bytesWithHash(&path_buf, 0xCA11);
-                // Construct a short random path; readCalFile will fail on open, which is fine
-                const cal = readCalFile(allocator, std.testing.io, &path_buf) catch return;
-                // If it somehow succeeds, free the result properly
-                if (cal.len > 0) {
-                    allocator.free(cal[0].rope_freqs);
-                    const total = cal.len * cal[0].n_bands;
-                    allocator.free(cal[0].q_center_norm.ptr[0..total]);
-                    allocator.free(cal[0].q_center_phase.ptr[0..total]);
-                    allocator.free(cal[0].q_expected_norm.ptr[0..total]);
-                    allocator.free(cal[0].concentration.ptr[0..total]);
+                const io = std.testing.io;
+                var body: [512]u8 = undefined;
+                smith.bytesWithHash(&body, 0xCA11);
+                @memcpy(body[0..4], &cal_magic);
+                std.mem.writeInt(u32, body[4..8], cal_version, .little);
+                const small = smith.valueWithHash(u8, 0xCA12) & 1 == 0;
+                const n_layers: u32 = if (small) smith.valueWithHash(u8, 0xCA13) % 4 else smith.valueWithHash(u32, 0xCA13);
+                const n_q_heads: u32 = if (small) smith.valueWithHash(u8, 0xCA14) % 4 else smith.valueWithHash(u32, 0xCA14);
+                const n_bands: u32 = if (small) smith.valueWithHash(u8, 0xCA15) % 4 else smith.valueWithHash(u32, 0xCA15);
+                std.mem.writeInt(u32, body[8..12], n_layers, .little);
+                std.mem.writeInt(u32, body[12..16], n_q_heads, .little);
+                std.mem.writeInt(u32, body[16..20], smith.valueWithHash(u32, 0xCA16), .little); // head_dim, ignored
+                std.mem.writeInt(u32, body[20..24], n_bands, .little);
+                // Mostly finite thetas so ropeFrequencies runs; sometimes raw bits.
+                const theta: f32 = if (smith.valueWithHash(u8, 0xCA17) & 1 == 0)
+                    @floatFromInt(@as(u32, smith.valueWithHash(u16, 0xCA18)) + 1)
+                else
+                    @bitCast(smith.valueWithHash(u32, 0xCA18));
+                std.mem.writeInt(u32, body[24..28], @bitCast(theta), .little);
+                const heads_opt = std.math.mul(usize, n_layers, n_q_heads) catch null;
+                const band_count: usize = blk: {
+                    const heads = heads_opt orelse break :blk std.math.maxInt(usize);
+                    break :blk std.math.mul(usize, heads, n_bands) catch std.math.maxInt(usize);
+                };
+                // Exact file size for the claimed dims: header + 4 f32 arrays.
+                const exact_opt: ?usize = blk: {
+                    if (band_count == std.math.maxInt(usize)) break :blk null;
+                    const payload = std.math.mul(usize, band_count, 16) catch break :blk null;
+                    break :blk std.math.add(usize, 28, payload) catch null;
+                };
+                // mode 0: exact size. mode 1: random truncation. mode 2:
+                // exact size when it fits on disk, else random truncation --
+                // garbage payload bytes in either case.
+                const mode = smith.valueWithHash(u8, 0xCA19) % 3;
+                var file_len: usize = undefined;
+                if (mode == 0) {
+                    file_len = exact_opt orelse smith.indexWithHash(body.len + 1, 0xCA1A);
+                    if (exact_opt == null or file_len > body.len) file_len = smith.indexWithHash(body.len + 1, 0xCA1A);
+                } else if (mode == 1) {
+                    file_len = smith.indexWithHash(body.len + 1, 0xCA1A);
+                } else {
+                    file_len = if (exact_opt) |e| @min(e, body.len) else smith.indexWithHash(body.len + 1, 0xCA1A);
                 }
-                allocator.free(cal);
+                var path_buf: [64]u8 = undefined;
+                const path = std.mem.print(&path_buf, "test_cal_fuzz_{d}.cal", .{std.c.getpid()}) catch return;
+                const file = Io.Dir.cwd().createFile(io, path, .{}) catch return;
+                file.writePositionalAll(io, body[0..file_len], 0) catch {
+                    file.close(io);
+                    return;
+                };
+                file.close(io);
+                defer Io.Dir.cwd().deleteFile(io, path) catch {};
+                var cal = readCalFile(allocator, io, path) catch return;
+                defer {
+                    if (cal.len > 0) {
+                        allocator.free(cal[0].rope_freqs);
+                        const total = cal.len * cal[0].n_bands;
+                        allocator.free(cal[0].q_center_norm.ptr[0..total]);
+                        allocator.free(cal[0].q_center_phase.ptr[0..total]);
+                        allocator.free(cal[0].q_expected_norm.ptr[0..total]);
+                        allocator.free(cal[0].concentration.ptr[0..total]);
+                    }
+                    allocator.free(cal);
+                }
+                const heads = heads_opt orelse return error.TestUnexpectedResult;
+                try std.testing.expect(heads > 0);
+                try std.testing.expectEqual(heads, cal.len);
+                try std.testing.expectEqual(@as(usize, n_bands), cal[0].n_bands);
+                try std.testing.expectEqual(@as(usize, n_bands) * 2 / 2, cal[0].rope_freqs.len);
+                // Every entry's slices stay inside the shared backing arrays,
+                // in entry order.
+                for (cal, 0..) |entry, i| {
+                    try std.testing.expectEqual(@as(usize, n_bands), entry.q_center_norm.len);
+                    try std.testing.expectEqual(@as(usize, n_bands), entry.concentration.len);
+                    try std.testing.expect(entry.q_center_norm.ptr == cal[0].q_center_norm.ptr + i * n_bands);
+                    try std.testing.expect(entry.rope_freqs.ptr == cal[0].rope_freqs.ptr);
+                }
             }
 
             // -- run: calls std.process.exit on bad args, so verify at comptime only --
