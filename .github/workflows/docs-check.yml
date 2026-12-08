@@ -153,6 +153,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # scripts/check-docs.py and the notices gate run on the exact pinned
+      # interpreter here too, not the runner image's floating python3: the
+      # same release ci.yml's fmt-check and python-tests jobs install.
+      # Bump this pin and python_ci_pin in check-pins.sh together.
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.12.20"
+
+      - name: Install pinned Python
+        run: uv python install 3.12.16
+
       - name: Run docs checks
         run: python3 scripts/check-docs.py
 

@@ -655,17 +655,39 @@ fi
 echo "Uv pin OK: $uv_pin (setup-uv in every workflow job)"
 
 # The CI Python interpreter is an exact patch pin, not the runner image's
-# floating python3: the python-tests job installs this release with
-# `uv python install`, and this check keeps the workflow spelling and the
-# pin from drifting. (.python-version itself stays the local floor that
-# doctor.sh and test-python.sh enforce; CI installs the exact patch above
-# the floor so a runner image bump cannot move the suites silently.)
+# floating python3: every hosted job that invokes `python3 scripts/...`
+# installs this release with `uv python install` first (ci.yml fmt-check and
+# python-tests, docs-check.yml check-docs), and this check keeps every
+# workflow spelling and the pin from drifting. A job that runs the bare
+# runner python3 without installing the pin is the hole this closes: a
+# runner image bump silently moves it to a new interpreter while the
+# python-tests job stays pinned. (.python-version itself stays the local
+# floor that doctor.sh and test-python.sh enforce; CI installs the exact
+# patch above the floor so a runner image bump cannot move the suites
+# silently.)
 python_ci_pin="3.12.16"
-if ! grep -q "uv python install ${python_ci_pin}" .github/workflows/ci.yml; then
-    echo "check-pins: ci.yml python-tests job must run 'uv python install ${python_ci_pin}'; bump the pin in both files together" >&2
-    exit 1
-fi
-echo "Python pin OK: $python_ci_pin (ci.yml python-tests job via uv python install; .python-version remains the local floor)"
+for wf in .github/workflows/*.yml; do
+    [[ -e "$wf" ]] || continue
+    if grep -q 'python3 scripts/' "$wf"; then
+        if ! grep -q "uv python install ${python_ci_pin}" "$wf"; then
+            echo "check-pins: $wf runs 'python3 scripts/...' without 'uv python install ${python_ci_pin}'; install the pinned interpreter before the first python3 step, bump the pin in both files together" >&2
+            exit 1
+        fi
+    fi
+done
+# Every `uv python install` spelling in every workflow must name this same
+# pin, so a job cannot bump only its own interpreter silently.
+for wf in .github/workflows/*.yml; do
+    [[ -e "$wf" ]] || continue
+    while IFS= read -r ci_py_pin; do
+        [[ -n "$ci_py_pin" ]] || continue
+        if [[ "$ci_py_pin" != "$python_ci_pin" ]]; then
+            echo "check-pins: $wf uv python install ($ci_py_pin) != the Python pin ($python_ci_pin); bump both in the same change" >&2
+            exit 1
+        fi
+    done <<<"$(sed -n 's/^[[:space:]]*run: uv python install \([0-9][0-9.]*\)[[:space:]]*$/\1/p' "$wf")"
+done
+echo "Python pin OK: $python_ci_pin (every workflow job running python3 scripts/... installs it via uv python install; .python-version remains the local floor)"
 
 # glslangValidator pin for the committed SPIR-V set. SPIR-V word 2 embeds
 # the generator, so the byte-compare in check-shader-artifacts.sh is only

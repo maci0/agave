@@ -61,6 +61,14 @@ jobs:
         with:
           version: "0.12.20"
 
+      # The python3 steps below (test collection, third-party notices, SBOM)
+      # must run on the exact pinned interpreter, not the runner image's
+      # floating python3: the same release the python-tests job installs.
+      # Bump this pin and python_ci_pin in check-pins.sh together (check-pins
+      # fails on any `uv python install` spelling that drifts from it).
+      - name: Install pinned Python
+        run: uv python install 3.12.16
+
       # Shared with `zig build check` (scripts/check-pins.sh), so a green local
       # gate cannot disagree with CI on the reproducibility pins.
       - name: Check Zig and Docker reproducibility pins agree
@@ -599,6 +607,7 @@ jobs:
       # the exact release below with `uv python install`, so a runner image
       # bump cannot silently move the suites to a new interpreter.
       # test-python.sh keeps its .python-version floor guard for local runs.
+      # The fmt-check job installs the same release for its python3 steps.
       # Bump this pin and python_ci_pin in check-pins.sh together.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
