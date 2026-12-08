@@ -2065,6 +2065,7 @@ pub const VulkanBackend = struct {
 
     /// output[i] = input[i] * weight[i] * rsqrt(sum_sq / n + eps)
     pub fn rmsNorm(self: *VulkanBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const in_buf = self.getInputBuf(input, sz);
         const w_vk = self.getOrUpload(@ptrCast(weight), sz);
@@ -2078,6 +2079,7 @@ pub const VulkanBackend = struct {
 
     /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
     pub fn silu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(input, sz);
         const o_buf = self.getOutputBuf(output, sz);
@@ -2090,6 +2092,7 @@ pub const VulkanBackend = struct {
 
     /// GELU activation: output[i] = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
     pub fn gelu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(input, sz);
         const o_buf = self.getOutputBuf(output, sz);
@@ -2102,6 +2105,7 @@ pub const VulkanBackend = struct {
 
     /// out[i] = a[i] + b[i]
     pub fn add(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
@@ -2142,6 +2146,7 @@ pub const VulkanBackend = struct {
 
     /// Scaled accumulate: dst[i] += src[i] * scale.
     pub fn addScaled(self: *VulkanBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const s_buf = self.getInputBuf(src, sz);
         const d_buf = self.getInPlaceBuf(dst, sz);
@@ -2154,6 +2159,7 @@ pub const VulkanBackend = struct {
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
     pub fn rmsNormAdd(self: *VulkanBackend, a: [*]const f32, weight: [*]const f32, b: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(a, sz);
         const w_vk = self.getOrUpload(@ptrCast(weight), sz);
@@ -2167,6 +2173,7 @@ pub const VulkanBackend = struct {
 
     /// Fused add + rmsNorm.
     pub fn addRmsNorm(self: *VulkanBackend, a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInPlaceBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
@@ -2181,6 +2188,7 @@ pub const VulkanBackend = struct {
 
     /// out[i] = a[i] * b[i]
     pub fn mul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
@@ -2194,6 +2202,7 @@ pub const VulkanBackend = struct {
 
     /// In-place softmax. Single-dispatch fused kernel with subgroup reduction.
     pub fn softmax(self: *VulkanBackend, data: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const d_buf = self.getInPlaceBuf(data, sz);
 
@@ -2205,6 +2214,7 @@ pub const VulkanBackend = struct {
 
     /// Rotary Position Embedding (in-place).
     pub fn rope(self: *VulkanBackend, x: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
+        if (n_heads == 0 or rope_dim == 0) return;
         const total = n_heads * head_dim;
         const sz = total * @sizeOf(f32);
         const x_buf = self.getInPlaceBuf(x, sz);
@@ -2335,6 +2345,7 @@ pub const VulkanBackend = struct {
 
     /// L2 normalize in-place. Single-dispatch fused kernel.
     pub fn l2Norm(self: *VulkanBackend, x: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const x_buf = self.getInPlaceBuf(x, sz);
 
@@ -2513,6 +2524,7 @@ pub const VulkanBackend = struct {
 
     /// In-place sigmoid-gated multiply.
     pub fn sigmoidMul(self: *VulkanBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const d_buf = self.getInPlaceBuf(data, sz);
         const g_buf = self.getInputBuf(gate, sz);
@@ -2524,6 +2536,7 @@ pub const VulkanBackend = struct {
 
     /// Fused SiLU + multiply.
     pub fn siluMul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
@@ -2544,6 +2557,7 @@ pub const VulkanBackend = struct {
 
     /// Fused GELU + multiply.
     pub fn geluMul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
@@ -2556,6 +2570,7 @@ pub const VulkanBackend = struct {
 
     /// In-place per-head rmsNorm.
     pub fn rmsNormMulti(self: *VulkanBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
+        if (n_heads == 0 or head_dim == 0) return;
         const total = n_heads * head_dim;
         const sz = total * @sizeOf(f32);
         const wsz = head_dim * @sizeOf(f32);
@@ -2579,6 +2594,7 @@ pub const VulkanBackend = struct {
 
     /// Deinterleave paired data into two separate output buffers.
     pub fn deinterleave(self: *VulkanBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
+        if (n_pairs == 0 or stride == 0) return;
         const total = n_pairs * stride;
         const sz = total * @sizeOf(f32);
         const in_buf = self.getInputBuf(input, sz * 2);
@@ -2592,6 +2608,7 @@ pub const VulkanBackend = struct {
 
     /// Split concatenated Q+gate per-head data into separate arrays.
     pub fn splitQGate(self: *VulkanBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, head_dim: usize, n_heads: usize) void {
+        if (head_dim == 0 or n_heads == 0) return;
         const total = n_heads * head_dim;
         const sz = total * @sizeOf(f32);
         const qg_buf = self.getInputBuf(qg, sz * 2);
@@ -3120,6 +3137,33 @@ test "VulkanBackend rmsNorm" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.4606), output[1], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5477), output[2], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 4.3818), output[3], 0.01);
+}
+
+test "VulkanBackend elementwise ops are no-ops on empty input" {
+    // Uninitialized backend: guards must return before any GPU call.
+    var be = VulkanBackend{};
+    var buf: [4]f32 = .{ 1, 2, 3, 4 };
+    be.silu(&buf, &buf, 0);
+    be.gelu(&buf, &buf, 0);
+    be.add(&buf, &buf, &buf, 0);
+    be.mul(&buf, &buf, &buf, 0);
+    be.softmax(&buf, 0);
+    be.rmsNorm(&buf, &buf, &buf, 0, 1e-6);
+    be.l2Norm(&buf, 0, 1e-6);
+    be.sigmoidMul(&buf, &buf, 0);
+    be.siluMul(&buf, &buf, &buf, 0);
+    be.geluMul(&buf, &buf, &buf, 0);
+    be.addScaled(&buf, &buf, 1.0, 0);
+    be.rmsNormAdd(&buf, &buf, &buf, 0, 1e-6);
+    be.addRmsNorm(&buf, &buf, &buf, &buf, 0, 1e-6);
+    be.rmsNormMulti(&buf, &buf, 0, 4, 1e-6);
+    be.rmsNormMulti(&buf, &buf, 2, 0, 1e-6);
+    be.deinterleave(&buf, &buf, &buf, 0, 2);
+    be.deinterleave(&buf, &buf, &buf, 2, 0);
+    be.splitQGate(&buf, &buf, &buf, 0, 2);
+    be.rope(&buf, 0, 0, 4, 4, 10000.0);
+    be.rope(&buf, 0, 2, 4, 0, 10000.0);
+    try std.testing.expectEqual([_]f32{ 1, 2, 3, 4 }, buf);
 }
 
 test "VulkanBackend softmax" {

@@ -887,6 +887,7 @@ pub const RocmBackend = struct {
 
     /// output[i] = input[i] * weight[i] * rsqrt(mean(x^2) + eps)
     pub fn rmsNorm(self: *RocmBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_w = self.getNormWeightBuf(weight, sz);
@@ -906,6 +907,7 @@ pub const RocmBackend = struct {
 
     /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
     pub fn silu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_out = self.getOutputBuf(output, sz);
@@ -918,6 +920,7 @@ pub const RocmBackend = struct {
 
     /// GELU activation
     pub fn gelu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_out = self.getOutputBuf(output, sz);
@@ -930,6 +933,7 @@ pub const RocmBackend = struct {
 
     /// Element-wise add
     pub fn add(self: *RocmBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -945,6 +949,7 @@ pub const RocmBackend = struct {
     /// result with `weight` into `output`. Falls back to separate add + rmsNorm when
     /// the fused HSA kernel is unavailable.
     pub fn addRmsNorm(self: *RocmBackend, a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         if (self.fn_add_rms_norm == null) {
             self.add(a, b, a, n);
             self.rmsNorm(a, weight, output, n, eps);
@@ -966,6 +971,7 @@ pub const RocmBackend = struct {
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
     pub fn rmsNormAdd(self: *RocmBackend, a: [*]const f32, weight: [*]const f32, b: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         if (self.fn_rms_norm_add == null)
             @panic("ROCm rmsNormAdd: kernel not loaded");
         const sz = n * @sizeOf(f32);
@@ -1006,6 +1012,7 @@ pub const RocmBackend = struct {
     /// Scaled accumulate: dst[i] += src[i] * scale.
     /// CPU fallback, n_embd-sized, negligible vs GEMV dispatch overhead.
     pub fn addScaled(self: *RocmBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
+        if (n == 0) return;
         self.flushActivations();
         const V8 = @Vector(8, f32);
         const sv: V8 = @splat(scale);
@@ -1019,6 +1026,7 @@ pub const RocmBackend = struct {
 
     /// Element-wise mul
     pub fn mul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1032,6 +1040,7 @@ pub const RocmBackend = struct {
 
     /// In-place softmax
     pub fn softmax(self: *RocmBackend, data: [*]f32, n: usize) void {
+        if (n == 0) return;
         var d_data = self.getInPlaceBuf(data, n * @sizeOf(f32));
 
         var n_u32: u32 = @intCast(n);
@@ -1041,6 +1050,7 @@ pub const RocmBackend = struct {
 
     /// Rotary Position Embedding (in-place)
     pub fn rope(self: *RocmBackend, x: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
+        if (n_heads == 0 or rope_dim == 0) return;
         var d_x = self.getInPlaceBuf(x, n_heads * head_dim * @sizeOf(f32));
 
         var pos_u32: u32 = @intCast(pos);
@@ -1075,6 +1085,7 @@ pub const RocmBackend = struct {
 
     /// L2 normalize in-place.
     pub fn l2Norm(self: *RocmBackend, x: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         var d_x = self.getInPlaceBuf(x, n * @sizeOf(f32));
 
         var n_u32: u32 = @intCast(n);
@@ -1146,6 +1157,7 @@ pub const RocmBackend = struct {
 
     /// In-place sigmoid-gated multiply: data[i] *= sigmoid(gate[i])
     pub fn sigmoidMul(self: *RocmBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
+        if (n == 0) return;
         if (self.fn_sigmoid_mul == null)
             @panic("ROCm sigmoidMul: kernel not loaded, rebuild HSACO");
         const sz = n * @sizeOf(f32);
@@ -1165,6 +1177,7 @@ pub const RocmBackend = struct {
 
     /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i]
     pub fn siluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         if (self.fn_silu_mul == null) {
             self.silu(a, out, n);
             _ = self.hipDeviceSynchronize();
@@ -1196,6 +1209,7 @@ pub const RocmBackend = struct {
 
     /// Sequential GELU + multiply: out[i] = gelu(a[i]) * b[i] (two dispatches, not fused).
     pub fn geluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         if (self.fn_gelu_mul == null) {
             self.gelu(a, out, n);
             self.mul(out, b, out, n);
@@ -1218,6 +1232,7 @@ pub const RocmBackend = struct {
 
     /// In-place per-head rmsNorm.
     pub fn rmsNormMulti(self: *RocmBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
+        if (n_heads == 0 or head_dim == 0) return;
         const sz = n_heads * head_dim * @sizeOf(f32);
         var d_data = self.getInPlaceBuf(data, sz);
         var d_w = self.getNormWeightBuf(weight, head_dim * @sizeOf(f32));
@@ -1236,6 +1251,7 @@ pub const RocmBackend = struct {
 
     /// Deinterleave paired data: [A0(stride), B0(stride), ...] → [A0, A1, ...] [B0, B1, ...]
     pub fn deinterleave(self: *RocmBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
+        if (n_pairs == 0 or stride == 0) return;
         const total = n_pairs * stride;
         const sz = total * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz * 2);
@@ -1257,6 +1273,7 @@ pub const RocmBackend = struct {
 
     /// Split concatenated Q+gate per-head data into separate arrays.
     pub fn splitQGate(self: *RocmBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, hd: usize, nh: usize) void {
+        if (hd == 0 or nh == 0) return;
         const total = nh * hd;
         const sz = total * @sizeOf(f32);
         var d_qg = self.getInputBuf(qg, sz * 2);

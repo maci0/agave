@@ -1076,6 +1076,7 @@ pub const WebGpuBackend = struct {
 
     /// Element-wise SiLU activation: output[i] = input[i] * sigmoid(input[i]).
     pub fn silu(self: *WebGpuBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
@@ -1094,6 +1095,7 @@ pub const WebGpuBackend = struct {
 
     /// Element-wise GELU activation: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715*x^3))).
     pub fn gelu(self: *WebGpuBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
@@ -1134,16 +1136,19 @@ pub const WebGpuBackend = struct {
 
     /// Element-wise addition: out[i] = a[i] + b[i].
     pub fn add(self: *WebGpuBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_add, a, b, out, n);
     }
 
     /// Element-wise multiplication: out[i] = a[i] * b[i].
     pub fn mul(self: *WebGpuBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_mul, a, b, out, n);
     }
 
     /// Fused SiLU×mul (SwiGLU): out[i] = silu(a[i]) * b[i].
     pub fn siluMul(self: *WebGpuBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_silu_mul, a, b, out, n);
     }
 
@@ -1157,11 +1162,13 @@ pub const WebGpuBackend = struct {
 
     /// Fused GELU×mul (GeGLU): out[i] = gelu(a[i]) * b[i].
     pub fn geluMul(self: *WebGpuBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_gelu_mul, a, b, out, n);
     }
 
     /// RMS normalization with learned scale.
     pub fn rmsNorm(self: *WebGpuBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const w_buf = self.getOrUpload(@ptrCast(weight), size);
@@ -1183,6 +1190,7 @@ pub const WebGpuBackend = struct {
 
     /// Softmax over n elements in-place.
     pub fn softmax(self: *WebGpuBackend, data: [*]f32, n: usize) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const data_buf = self.getOrUpload(@ptrCast(data), size);
 
@@ -1200,6 +1208,7 @@ pub const WebGpuBackend = struct {
 
     /// Rotary position embedding (RoPE) applied in-place.
     pub fn rope(self: *WebGpuBackend, data: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
+        if (n_heads == 0 or rope_dim == 0) return;
         const total_elems = n_heads * head_dim;
         const size = total_elems * @sizeOf(f32);
         const data_buf = self.getOrUpload(@ptrCast(data), size);
@@ -1329,6 +1338,7 @@ pub const WebGpuBackend = struct {
 
     /// L2 normalization in-place: data[i] /= sqrt(sum(data^2) + eps).
     pub fn l2Norm(self: *WebGpuBackend, data: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const data_buf = self.getOrUpload(@ptrCast(data), size);
 
@@ -1346,6 +1356,7 @@ pub const WebGpuBackend = struct {
 
     /// Fused residual add + RMS norm: data[i] += residual[i], then out = rmsNorm(data, weight, eps).
     pub fn addRmsNorm(self: *WebGpuBackend, data: [*]f32, residual: [*]const f32, weight: [*]const f32, out: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         // data is read_write: add residual in-place, then normalize into out
         const data_buf = self.getOrUpload(@ptrCast(data), size);
@@ -1372,6 +1383,7 @@ pub const WebGpuBackend = struct {
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
     pub fn rmsNormAdd(self: *WebGpuBackend, a: [*]const f32, weight: [*]const f32, b: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const a_buf = self.getOrUpload(@ptrCast(a), size);
         const w_buf = self.getOrUpload(@ptrCast(weight), size);
@@ -1391,6 +1403,7 @@ pub const WebGpuBackend = struct {
 
     /// Scaled addition: dst[i] += src[i] * scale.
     pub fn addScaled(self: *WebGpuBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         const src_buf = self.getOrUpload(@ptrCast(src), size);
         const dst_buf = self.getOrUpload(@ptrCast(dst), size);
@@ -1408,6 +1421,7 @@ pub const WebGpuBackend = struct {
 
     /// Element-wise sigmoid gating: data[i] *= sigmoid(gate[i]).
     pub fn sigmoidMul(self: *WebGpuBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
+        if (n == 0) return;
         const size = n * @sizeOf(f32);
         // data is read_write (result written back in place)
         const data_buf = self.getOrUpload(@ptrCast(data), size);
@@ -1427,6 +1441,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn deinterleave(self: *WebGpuBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
+        if (n_pairs == 0 or stride == 0) return;
         const in_size = n_pairs * stride * 2 * @sizeOf(f32);
         const out_size = n_pairs * stride * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), in_size);
@@ -1450,6 +1465,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn splitQGate(self: *WebGpuBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, head_dim: usize, n_heads: usize) void {
+        if (head_dim == 0 or n_heads == 0) return;
         const total_elems = n_heads * head_dim;
         const in_size = total_elems * 2 * @sizeOf(f32);
         const out_size = total_elems * @sizeOf(f32);
@@ -1473,6 +1489,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn rmsNormMulti(self: *WebGpuBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
+        if (n_heads == 0 or head_dim == 0) return;
         const total_elems = n_heads * head_dim;
         const size = total_elems * @sizeOf(f32);
         const w_size = head_dim * @sizeOf(f32);

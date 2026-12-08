@@ -1248,6 +1248,7 @@ pub const MetalBackend = struct {
     /// committing pending GPU work; above it, one fused dispatch
     /// (sum-of-squares and normalize in one threadgroup).
     pub fn rmsNorm(self: *MetalBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         if (n <= rms_norm_cpu_max_elems) {
             if (self.active_cmd != null) self.sync();
             var cpu = CpuBackend{ .pool = self.pool };
@@ -1275,6 +1276,7 @@ pub const MetalBackend = struct {
     /// Fused add + rms_norm: a[i] = a[i] + b[i], output[i] = rms_norm(a+b, weight, eps).
     /// Single dispatch replaces separate add + rmsNorm (saves one dispatch + barrier).
     pub fn addRmsNorm(self: *MetalBackend, a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const a_ref = self.getBufRef(@ptrCast(a), n * @sizeOf(f32));
         const b_ref = self.getBufRef(@ptrCast(b), n * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(weight), n * @sizeOf(f32));
@@ -1297,6 +1299,7 @@ pub const MetalBackend = struct {
     /// Fused rmsNorm + accumulate: b[i] += norm(a, weight, eps)[i].
     /// Replaces rmsNorm(a, weight, a) + add(b, a, b), saves one dispatch per post-FFN norm boundary.
     pub fn rmsNormAdd(self: *MetalBackend, a: [*]const f32, weight: [*]const f32, b: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const a_ref = self.getBufRef(@ptrCast(a), n * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(weight), n * @sizeOf(f32));
         const b_ref = self.getBufRef(@ptrCast(b), n * @sizeOf(f32));
@@ -1346,6 +1349,7 @@ pub const MetalBackend = struct {
 
     /// output[i] = input[i] * sigmoid(input[i])
     pub fn silu(self: *MetalBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchUnaryOp(self.pipe_silu, input, output, n);
     }
 
@@ -1353,6 +1357,7 @@ pub const MetalBackend = struct {
 
     /// GELU activation: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715*x³)))
     pub fn gelu(self: *MetalBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchUnaryOp(self.pipe_gelu, input, output, n);
     }
 
@@ -1361,6 +1366,7 @@ pub const MetalBackend = struct {
     /// out[i] = silu(a[i]) * b[i], fused SwiGLU activation.
     /// Replaces separate silu + mul dispatches (2 dispatches → 1).
     pub fn siluMul(self: *MetalBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_silu_mul, a, b, out, n);
     }
 
@@ -1377,6 +1383,7 @@ pub const MetalBackend = struct {
 
     /// out[i] = gelu(a[i]) * b[i], fused GeGLU activation.
     pub fn geluMul(self: *MetalBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_gelu_mul, a, b, out, n);
     }
 
@@ -2041,6 +2048,7 @@ pub const MetalBackend = struct {
     /// elements), using the same weight vector. Single dispatch:
     /// n_heads threadgroups × head_dim threads (capped at 256).
     pub fn rmsNormMulti(self: *MetalBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
+        if (n_heads == 0 or head_dim == 0) return;
         const total = n_heads * head_dim;
         const d_ref = self.getBufRef(@ptrCast(data), total * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(weight), head_dim * @sizeOf(f32));
@@ -2062,6 +2070,7 @@ pub const MetalBackend = struct {
 
     /// data[i] *= sigmoid(gate[i]), in-place sigmoid-gated multiply.
     pub fn sigmoidMul(self: *MetalBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_sigmoid_mul, @ptrCast(data), gate, data, n);
     }
 
@@ -2071,6 +2080,7 @@ pub const MetalBackend = struct {
     /// For each pair h: out_a[h*stride..+stride] = input[h*2*stride..+stride],
     ///                  out_b[h*stride..+stride] = input[h*2*stride+stride..+stride].
     pub fn deinterleave(self: *MetalBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
+        if (n_pairs == 0 or stride == 0) return;
         const total = n_pairs * stride;
         const in_ref = self.getBufRef(@ptrCast(input), n_pairs * 2 * stride * @sizeOf(f32));
         const a_ref = self.getBufRef(@ptrCast(out_a), total * @sizeOf(f32));
@@ -2092,6 +2102,7 @@ pub const MetalBackend = struct {
     /// Input layout: [Q0..Q_{hd-1}, G0..G_{hd-1}] × nh heads.
     /// Output: q_out[nh*hd], g_out[nh*hd].
     pub fn splitQGate(self: *MetalBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, hd: usize, nh: usize) void {
+        if (hd == 0 or nh == 0) return;
         const total = nh * hd;
         const in_ref = self.getBufRef(@ptrCast(qg), nh * hd * 2 * @sizeOf(f32));
         const q_ref = self.getBufRef(@ptrCast(q_out), total * @sizeOf(f32));
@@ -2111,6 +2122,7 @@ pub const MetalBackend = struct {
 
     /// out[i] = a[i] + b[i]
     pub fn add(self: *MetalBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_add, a, b, out, n);
     }
 
@@ -2147,6 +2159,7 @@ pub const MetalBackend = struct {
 
     /// dst[i] += src[i] * scale
     pub fn addScaled(self: *MetalBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
+        if (n == 0) return;
         const src_ref = self.getBufRef(@ptrCast(src), n * @sizeOf(f32));
         const dst_ref = self.getBufRef(@ptrCast(dst), n * @sizeOf(f32));
         const s = scale;
@@ -2163,6 +2176,7 @@ pub const MetalBackend = struct {
 
     /// out[i] = a[i] * b[i]
     pub fn mul(self: *MetalBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         self.dispatchBinaryOp(self.pipe_mul, a, b, out, n);
     }
 
@@ -2173,6 +2187,7 @@ pub const MetalBackend = struct {
     /// All three passes share one command buffer, single commit instead of three.
     /// Uses scratch_buf as two adjacent f32 slots: [0..4]=max, [4..8]=sum.
     pub fn softmax(self: *MetalBackend, data: [*]f32, n: usize) void {
+        if (n == 0) return;
         // For very small n the GPU dispatch overhead isn't worth it.
         if (n < softmax_cpu_threshold) {
             var cpu = self.cpuFallback();
@@ -2214,6 +2229,7 @@ pub const MetalBackend = struct {
     /// Apply rotary position embedding in-place.
     /// Grid = n_heads × rope_dim / 2 threads; each thread rotates one (re, im) pair.
     pub fn rope(self: *MetalBackend, x: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
+        if (n_heads == 0 or rope_dim == 0) return;
         self.active_pipeline_label = "rope";
         const total = n_heads * head_dim;
         const x_ref = self.getBufRef(@ptrCast(x), total * @sizeOf(f32));
@@ -2261,6 +2277,7 @@ pub const MetalBackend = struct {
     /// Two-pass: (1) sum-of-squares via rms_norm_ss kernel, (2) l2_norm_apply.
     /// Both passes share one command buffer, single commit instead of two.
     pub fn l2Norm(self: *MetalBackend, x: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const x_ref = self.getBufRef(@ptrCast(x), n * @sizeOf(f32));
 
         const n_val: u32 = @intCast(n);

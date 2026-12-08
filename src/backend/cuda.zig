@@ -1329,6 +1329,7 @@ pub const CudaBackend = struct {
 
     /// In-place sigmoid-gated multiply: data[i] *= sigmoid(gate[i]).
     pub fn sigmoidMul(self: *CudaBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_data = self.getInPlaceBuf(data, sz);
         var d_gate = self.getInputBuf(gate, sz);
@@ -1341,6 +1342,7 @@ pub const CudaBackend = struct {
 
     /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i].
     pub fn siluMul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1362,6 +1364,7 @@ pub const CudaBackend = struct {
 
     /// Fused GELU + multiply: out[i] = gelu(a[i]) * b[i].
     pub fn geluMul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1627,6 +1630,7 @@ pub const CudaBackend = struct {
     /// In-place per-head rmsNorm: n_heads independent heads, each head_dim elements.
     /// Reuses the batched rmsNorm kernel (one block per head, shared weight).
     pub fn rmsNormMulti(self: *CudaBackend, data: [*]f32, weight: [*]const f32, n_heads: usize, head_dim: usize, eps: f32) void {
+        if (n_heads == 0 or head_dim == 0) return;
         var d_data = self.getInPlaceBuf(data, n_heads * head_dim * @sizeOf(f32));
         var d_w = self.getInputBuf(weight, head_dim * @sizeOf(f32));
         // in-place: input == output
@@ -1642,6 +1646,7 @@ pub const CudaBackend = struct {
 
     /// Deinterleave paired data into two separate output buffers.
     pub fn deinterleave(self: *CudaBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
+        if (n_pairs == 0 or stride == 0) return;
         const total = n_pairs * stride;
         var d_in = self.getInputBuf(input, total * 2 * @sizeOf(f32));
         var d_a = self.getOutputBuf(out_a, total * @sizeOf(f32));
@@ -1659,6 +1664,7 @@ pub const CudaBackend = struct {
 
     /// Split concatenated Q+gate per-head data into separate arrays.
     pub fn splitQGate(self: *CudaBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, hd: usize, nh: usize) void {
+        if (hd == 0 or nh == 0) return;
         const total = nh * hd;
         const sz = total * @sizeOf(f32);
         var d_qg = self.getInputBuf(qg, sz * 2);
@@ -1761,6 +1767,7 @@ pub const CudaBackend = struct {
 
     /// output[i] = input[i] * weight[i] * rsqrt(mean(x^2) + eps)
     pub fn rmsNorm(self: *CudaBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         // Force re-upload of weight, models may reuse the same buffer for different
@@ -1786,6 +1793,7 @@ pub const CudaBackend = struct {
 
     /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
     pub fn silu(self: *CudaBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_out = self.getOutputBuf(output, sz);
@@ -1798,6 +1806,7 @@ pub const CudaBackend = struct {
 
     /// GELU activation
     pub fn gelu(self: *CudaBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_out = self.getOutputBuf(output, sz);
@@ -1810,6 +1819,7 @@ pub const CudaBackend = struct {
 
     /// Element-wise add
     pub fn add(self: *CudaBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1823,6 +1833,7 @@ pub const CudaBackend = struct {
 
     /// Fused add + rmsNorm: a[i] += b[i], output = rmsNorm(a, weight, eps).
     pub fn addRmsNorm(self: *CudaBackend, a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInPlaceBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1845,6 +1856,7 @@ pub const CudaBackend = struct {
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
     pub fn rmsNormAdd(self: *CudaBackend, a: [*]const f32, weight: [*]const f32, b: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         if (self.act_cache.getPtr(@intFromPtr(weight))) |act| act.state = .stale;
@@ -1878,6 +1890,7 @@ pub const CudaBackend = struct {
 
     /// Scaled accumulate: dst[i] += src[i] * scale.
     pub fn addScaled(self: *CudaBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_src = self.getInputBuf(src, sz);
         var d_dst = self.getInPlaceBuf(dst, sz);
@@ -1894,6 +1907,7 @@ pub const CudaBackend = struct {
 
     /// Element-wise mul
     pub fn mul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
@@ -1907,6 +1921,7 @@ pub const CudaBackend = struct {
 
     /// In-place softmax
     pub fn softmax(self: *CudaBackend, data: [*]f32, n: usize) void {
+        if (n == 0) return;
         var d_data = self.getInPlaceBuf(data, n * @sizeOf(f32));
 
         var n_u32: u32 = @intCast(n);
@@ -1916,6 +1931,7 @@ pub const CudaBackend = struct {
 
     /// Rotary Position Embedding (in-place)
     pub fn rope(self: *CudaBackend, x: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
+        if (n_heads == 0 or rope_dim == 0) return;
         var d_x = self.getInPlaceBuf(x, n_heads * head_dim * @sizeOf(f32));
 
         var pos_u32: u32 = @intCast(pos);
@@ -1950,6 +1966,7 @@ pub const CudaBackend = struct {
 
     /// L2 normalize in-place.
     pub fn l2Norm(self: *CudaBackend, x: [*]f32, n: usize, eps: f32) void {
+        if (n == 0) return;
         var d_x = self.getInPlaceBuf(x, n * @sizeOf(f32));
 
         var n_u32: u32 = @intCast(n);
