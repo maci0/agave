@@ -33,7 +33,7 @@ is specified in [docs/API.md](docs/API.md) and implemented in
 
 The API key covers the HTTP listener only (default TCP 49453). The
 tensor-parallel, pipeline-parallel, and disaggregated data ports (TCP
-49454/49455/49456, `src/main.zig:173,175,177`) and UDP peer discovery are
+49454/49455/49456, `src/main.zig:201,203,205`) and UDP peer discovery are
 separate listeners with no authentication, so a deployment that exposes
 them must rely on network-level isolation. See T1 in
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
@@ -59,7 +59,7 @@ trust domain. See T4, T9 in
 (`docker-compose.yml:32`) and requires `AGAVE_API_KEY` (`:36`). The
 distributed ports are not published by compose; a raw `docker run` of the
 image does not get that isolation. Nothing reserves 49454-49456 against
-`--port`/`AGAVE_PORT` (`src/main.zig:171,173,175,177`, port parse `:1340`):
+`--port`/`AGAVE_PORT` (`src/main.zig:199,201,203,205`, port parse `src/main.zig:1453`):
 setting the HTTP port to a distributed port collides at bind on a
 TP/PP/disagg host instead of being refused up front.
 
@@ -70,24 +70,24 @@ controls an operator is likely to assume are on and are not; the last one
 writes over the binary:
 
 - **Workload rate limiting is off unless asked for.** `--rate-limit-rpm` and
-  `--rate-limit-tpm` both default to `0` (`src/main.zig:594-595`), which
-  substitutes the effectively unlimited values `src/server/server.zig:154-155`.
+  `--rate-limit-tpm` both default to `0` (`src/main.zig:634-635`), which
+  substitutes the effectively unlimited values `src/server/server.zig:155-156`.
   One global bucket, not per client (`src/server/rate_limiter.zig:58`). A
   server bound to a non-loopback address with a key and no rate-limit flags has
   no compute quota. See T5. Failed keys are still throttled on such a server:
-  an auth-only bucket (`auth_throttle_rpm` `src/server/server.zig:158`)
+  an auth-only bucket (`auth_throttle_rpm` `src/server/server.zig:159`)
   counts 401s and, once empty, answers 429 before credential checks
   (`authRetryAfter` `src/server/rate_limiter.zig:185`, gate
-  `src/server/server.zig:2669`), without capping legitimate inference.
+  `src/server/server.zig:2756`), without capping legitimate inference.
 - **`POST /v1/kv_cache` writes model state.** Any API-key holder can post a
   right-sized f32 blob and have it installed into a free KV sequence
-  (`src/server/server.zig:788` `importKvState`; per-layer length bounds in
+  (`src/server/server.zig:802` `importKvState`; per-layer length bounds in
   `importKvPrefix` `src/models/gemma4.zig:1789`). Lengths are checked,
   provenance is not, so injected hidden state is indistinguishable from a
   legitimate warm-start blob, and the next export hands it to any holder as
   if model-generated. No scheduled generation attends to
   imported KV (the scheduler starts each request at its own position,
-  `src/server/server.zig:4989` `setKvSeqLen`); the exposure is substitution of the
+  `src/server/server.zig:5102` `setKvSeqLen`); the exposure is substitution of the
   exported blob rather than poisoned answers through the scheduler. Give
   import-only callers a separate key (none exist yet), or leave the route
   off on a multi-holder deployment. See T10 in
@@ -105,20 +105,26 @@ writes over the binary:
   retrieved document, a shared conversation, a page someone pastes in --
   can try to make the model emit a `<tool_call>` block, which the server
   parses and hands back for the *caller* to execute
-  (`nextAllowedToolCall` `src/server/server.zig:2014`). No key is involved
+  (`nextAllowedToolCall` `src/server/server.zig:2076`). No key is involved
   in that, and holding the key does not reduce it. The server does stop
   the obvious versions: the tags are stripped from prompt text before the
   model sees it (`collectControlTokens` `src/chat_template.zig:422`,
   reasoning delimiters `:435-436`), a template failure fails closed with a
-  500 instead of a raw fallback (`src/server/server.zig:2899`), only a tool the request
+  500 instead of a raw fallback (`src/server/server.zig:3000`), only a tool the request
   declared survives the parse (`toolCallNameAllowed`
-  `src/server/server.zig:1968`), and one turn returns at most 32 calls
-  (`max_tool_calls_per_response` `src/server/server.zig:121`). What remains is
+  `src/server/server.zig:2026`), arguments are checked against that tool's declared
+  schema when it carries one (`declaredToolSchema` `src/server/server.zig:2110`, applied in
+  `nextAllowedToolCall` `src/server/server.zig:2092`; `toolArgsConforming`
+  `src/server/json.zig:307`), and one turn returns at most 32 calls
+  (`max_tool_calls_per_response` `src/server/server.zig:122`). What remains is
   the part that matters: a caller that declares a shell or file-write tool
   and feeds untrusted text into the same prompt has given that text a
   trigger, and nothing in this repository turns that off. Per-tool
-  authorization, argument validation, and confirmation for irreversible
-  tools belong on the caller. See T13 in
+  authorization and confirmation for irreversible tools belong on the caller;
+  server-side schema conformance narrows which argument shapes reach it, it does
+  not authorize them. Model output rendered in the web UI likewise cannot load
+  remote images: only `data:`/`blob:` image sources survive
+  (`nameImages` `src/web/chat/markdown.ts:189`). See T13 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **Same-host multi-rank runs share fixed shm names.** `/agave_0to1` and
   `/agave_1to0` (`src/parallel/transport.zig` `setupShm` `:355`)
