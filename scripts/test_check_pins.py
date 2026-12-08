@@ -697,6 +697,22 @@ class CheckPinsFetchTimeoutTest(unittest.TestCase):
         self.assertIn("curl", result.stderr)
         self.assertIn("--max-time", result.stderr)
 
+    def test_unbounded_dockerfile_curl_fails(self) -> None:
+        """The Dockerfile toolchain fetch builds the shipped image: dropping
+        its bound leaves a hung ziglang.org holding the docker-build job
+        until its 60-minute timeout. The fixture stages Dockerfile, so
+        removing the flags must fail the same way scripts/ does."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(
+            text.replace("--connect-timeout 10 --max-time 300 ", ""),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Dockerfile", result.stderr)
+        self.assertIn("--max-time", result.stderr)
+
 
 class CheckPinsGlslangPinTest(unittest.TestCase):
     """The glslangValidator pin and docs/KERNELS.md restatement agree."""

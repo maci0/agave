@@ -922,9 +922,12 @@ echo "Workflow token scope OK: every workflow is contents: read and every checko
 # changelog curl carried none of it, so a manual refresh could wait on a
 # dead host indefinitely. Requiring the flags on every curl line in scripts/
 # (the one shell tree lint-shell gates) keeps a future fetch from dropping
-# them unnoticed; the workflow inline fetch is checked beside them.
+# them unnoticed; the workflow inline fetch and the Dockerfile toolchain
+# fetch are checked beside them (the Dockerfile fetch builds the image the
+# docker-build job ships, so a hung ziglang.org held that job for its full
+# 60-minute timeout with no bound at all).
 fetch_bounds_fail=0
-for fetch_file in scripts/*.sh .github/workflows/ci.yml; do
+for fetch_file in scripts/*.sh .github/workflows/ci.yml Dockerfile; do
     [[ -e "$fetch_file" ]] || continue
     while IFS= read -r curl_line; do
         [[ -n "$curl_line" ]] || continue
@@ -941,7 +944,7 @@ done
 if ((fetch_bounds_fail)); then
     exit 1
 fi
-echo "Network fetch bounds OK: every curl in scripts/ and ci.yml carries --connect-timeout and --max-time"
+echo "Network fetch bounds OK: every curl in scripts/, ci.yml and Dockerfile carries --connect-timeout and --max-time"
 
 # Every third-party requirement names one version. A range ("torch>=2.10",
 # "oxlint@^1.57.0", "~1.2") resolves to a different tree on every resolve, so

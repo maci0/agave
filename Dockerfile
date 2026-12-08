@@ -82,7 +82,7 @@ RUN ZIG_VER="${ZIG_VERSION:-$(tr -d '[:space:]' </tmp/agave.zigversion)}" && \
     elif [ "$ARCH" = "aarch64" ]; then EXPECTED_SHA256="$ZIG_SHA256_AARCH64"; \
     else echo "Unsupported architecture: $ARCH" && exit 1; fi && \
     echo "Installing Zig ${ZIG_VER} (${ARCH})" && \
-    curl -fsSL --retry 3 --retry-all-errors "$ZIG_URL" -o /tmp/zig.tar.xz && \
+    curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 300 "$ZIG_URL" -o /tmp/zig.tar.xz && \
     echo "${EXPECTED_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - && \
     mkdir -p /usr/local/zig && \
     tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1 --no-same-owner && \
@@ -260,7 +260,7 @@ ENV AGAVE_PORT=49453 \
 # Probe assumes --serve. One-shot inference should pass --no-healthcheck.
 # start-period covers slow model load before probes count as failures.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-    CMD curl -sf http://localhost:$${AGAVE_PORT:-49453}/ready || exit 1
+    CMD curl -sf --connect-timeout 5 --max-time 10 http://localhost:$${AGAVE_PORT:-49453}/ready || exit 1
 
 # Binds all interfaces for container networking. --serve requires AGAVE_API_KEY
 # (or --api-key) because non-loopback binds are rejected without auth.
