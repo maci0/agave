@@ -2480,6 +2480,7 @@ fn parseDType(s: []const u8) DType {
     if (std.mem.eql(u8, s, "U32")) return .mlx_q;
     // FP8 E4M3, used by compressed-tensors NVFP4 scale tensors.
     if (std.mem.eql(u8, s, "F8_E4M3")) return .fp8_e4m3;
+    if (std.mem.eql(u8, s, "F8_E5M2")) return .fp8_e5m2;
     // U8, packed FP4 bytes, used by compressed-tensors NVFP4 weight_packed tensors.
     if (std.mem.eql(u8, s, "U8")) return .nvfp4;
     // I32, GPTQ packed INT4 weights (8 nibbles per i32 word).
@@ -2493,7 +2494,7 @@ fn storageElemBytes(dtype: DType) ?u64 {
     return switch (dtype) {
         .f32, .mlx_q, .gptq => 4,
         .f16, .bf16 => 2,
-        .fp8_e4m3, .nvfp4 => 1,
+        .fp8_e4m3, .fp8_e5m2, .nvfp4 => 1,
         else => null,
     };
 }
@@ -3516,6 +3517,7 @@ test "parseDType complete mapping" {
         .{ "U32", .mlx_q },
         .{ "U8", .nvfp4 },
         .{ "F8_E4M3", .fp8_e4m3 },
+        .{ "F8_E5M2", .fp8_e5m2 },
         .{ "I32", .gptq },
     };
     for (expected) |e| {

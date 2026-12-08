@@ -228,6 +228,7 @@ pub const MtpWeights = struct {
         if (std.mem.eql(u8, s, "F16")) return .f16;
         if (std.mem.eql(u8, s, "BF16")) return .bf16;
         if (std.mem.eql(u8, s, "F8_E4M3")) return .fp8_e4m3;
+        if (std.mem.eql(u8, s, "F8_E5M2")) return .fp8_e5m2;
         if (std.mem.eql(u8, s, "F8_E8M0")) return .unknown; // scale type
         if (std.mem.eql(u8, s, "I8")) return .unknown; // MXFP4 packed
         return .unknown;
@@ -377,7 +378,7 @@ test "fuzz: mtp safetensors header, no trap and no out-of-image tensor" {
                 "mtp.0.attn.wq_a.weight", "mtp.0.main_proj.scale",
                 "mtp.2.ffn.w1.weight",    "out.0.weight",
             };
-            const dtypes = [_][]const u8{ "F32", "F16", "BF16", "F8_E4M3", "I8", "MXFP4" };
+            const dtypes = [_][]const u8{ "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "I8", "MXFP4" };
             const name = names[smith.indexWithHash(names.len, 0)];
             const dtype = dtypes[smith.indexWithHash(dtypes.len, 1)];
             const d0 = smith.valueWithHash(u8, 2) % 8;

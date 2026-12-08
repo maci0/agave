@@ -602,7 +602,7 @@ pub const KvQuantType = enum {
         if (eql(s, "int8") or eql(s, "i8")) return .int8;
         if (eql(s, "fp8") or eql(s, "fp8_e4m3")) return .fp8_e4m3;
         if (eql(s, "nvfp4") or eql(s, "fp4")) return .nvfp4;
-        if (eql(s, "nvfp4_ds_mla")) return .nvfp4_ds_mla;
+        if (eql(s, "nvfp4_ds_mla") or eql(s, "nvfp4-mla")) return .nvfp4_ds_mla;
         if (eql(s, "turbo2") or eql(s, "tq2")) return .turbo2;
         if (eql(s, "turbo3") or eql(s, "tq3")) return .turbo3;
         if (eql(s, "turbo4") or eql(s, "tq4")) return .turbo4;
@@ -1903,6 +1903,8 @@ test "fromString" {
     try std.testing.expectEqual(KvQuantType.nvfp4, KvQuantType.fromString("fp4").?);
     try std.testing.expectEqual(KvQuantType.nvfp4_ds_mla, KvQuantType.fromString("nvfp4_ds_mla").?);
     try std.testing.expectEqual(KvQuantType.nvfp4_ds_mla, KvQuantType.fromString("NVFP4_DS_MLA").?);
+    try std.testing.expectEqual(KvQuantType.nvfp4_ds_mla, KvQuantType.fromString("nvfp4-mla").?);
+    try std.testing.expectEqual(KvQuantType.nvfp4_ds_mla, KvQuantType.fromString(KvQuantType.nvfp4_ds_mla.name()).?);
     try std.testing.expectEqual(@as(f32, 5.9375), KvQuantType.nvfp4_ds_mla.bitsPerElement());
     try std.testing.expect(KvQuantType.nvfp4_ds_mla.cpuSdpaOnly());
     try std.testing.expect(!KvQuantType.nvfp4.cpuSdpaOnly());
