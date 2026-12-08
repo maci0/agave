@@ -23,7 +23,7 @@ is either downloaded content or derived numbers with no free-text field.
 | --- | --- | --- |
 | Server conversations | `<cache>/agave/conversations.json` (cache = absolute `$XDG_CACHE_HOME`, else `$HOME/Library/Caches` on macOS, else `$HOME/.cache`) (override with `--conv-store <path>`) | owner-only mode 0600, written atomically (`src/server/conv_store.zig`, `src/durable_file.zig:152,163`) |
 | Store sidecars | `<path>.corrupt` (a corrupt store moved aside), `<path>.overflow` (the part past the load caps) | same 0600 handling; a store an older build left world-readable is narrowed to 0600 on load (`src/server/conv_store.zig:210,215`) |
-| Browser UI state | `localStorage`: temperature, top_p, max_tokens, stats toggle. `sessionStorage`: the system prompt | origin-scoped by the browser, never sent anywhere. The system prompt was moved out of `localStorage` and the legacy key is deleted on first read (`src/web/chat/storage.ts:29,36`) |
+| Browser UI state | `localStorage`: temperature, top_p, max_tokens, stats toggle. `sessionStorage`: the system prompt, per-conversation composer drafts (`agave_draft:<id>`) | origin-scoped by the browser, never sent anywhere. The system prompt was moved out of `localStorage` and the legacy key is deleted on first read (`src/web/chat/storage.ts:31,36`). A draft is removed when its conversation is deleted or cleared (`clearDraft` `src/web/chat/storage.ts:127`, called from `src/web/chat/hooks.ts:459,477`), so unsent text does not linger under a dead id |
 | REPL history | process memory only, up to 256 lines, wiped on eviction and on `/clear` (`src/readline.zig:12,59,76`) | never written to disk |
 | Request logs | stderr | method, sanitized path, request id, status, duration. No prompt, reply, header value, or key (`src/server/server.zig:1221,1236`) |
 | Prometheus metrics | `/metrics`, in memory | counters and histograms only, no free-text labels |
@@ -69,8 +69,10 @@ past a cap is preserved in `<path>.overflow` rather than silently dropped
   `.corrupt`, `.overflow`, and `.deleted` sidecars.
 - Keep nothing on disk in the first place: start the server with
   `--no-conv-store`. Conversations then live in memory and are gone on exit.
-- Clear the browser side: the system prompt disappears with the tab, and the
-  sampling keys are removable from `localStorage`.
+- Clear the browser side: the system prompt and any composer drafts
+disappear with the tab (a deleted or cleared conversation's draft is
+removed immediately), and the sampling keys are removable from
+`localStorage`.
 
 Deletion wipes the freed buffers rather than leaving prompt text in the
 allocator freelist, in memory (`src/readline.zig:59,76`,

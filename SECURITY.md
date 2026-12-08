@@ -124,7 +124,7 @@ writes over the binary:
   server-side schema conformance narrows which argument shapes reach it, it does
   not authorize them. Model output rendered in the web UI likewise cannot load
   remote images: only `data:`/`blob:` image sources survive
-  (`nameImages` `src/web/chat/markdown.ts:189`). See T13 in
+  (`nameImages` `src/web/chat/markdown.ts:195`). See T13 in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 - **Same-host multi-rank runs share fixed shm names.** `/agave_0to1` and
   `/agave_1to0` (`src/parallel/transport.zig` `setupShm` `:355`)
