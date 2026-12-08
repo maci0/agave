@@ -4,7 +4,10 @@ import { cn } from './cn';
 
 /** Badge: the header model name, the context-window counter, status pills.
  *  `rounded-sm`, not a pill: the radius ramp's pill is reserved for the
- *  circular image remove, and a pill badge is the stock shadcn look. */
+ *  circular image remove, and a pill badge is the stock shadcn look.
+ *  `warning` text is --color-destructive-foreground (the light clay red,
+ *  4.7:1 on the wash), not --color-primary-foreground (the ink on a solid
+ *  primary key), which would fall below 4.5:1 on the same wash. */
 const badgeVariants = cva(
   'inline-flex max-w-50 items-center truncate rounded-sm border px-2.5 py-1 font-mono text-xs',
   {

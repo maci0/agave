@@ -29,8 +29,9 @@ type DialogContentProps = ComponentProps<typeof Content> & {
 
 /** The centered card. Only top and left are pinned: `inset-1/2` would also
  *  pin bottom and right at 50%, which collapses the box to zero height. */
+/* Width is the --container-dialog token; the 85dvh cap has no token of its own. */
 const centerClass =
-  'top-1/2 left-1/2 w-[min(480px,90vw)] max-h-[85dvh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg p-7';
+  'top-1/2 left-1/2 w-dialog max-h-[85dvh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-lg p-7';
 
 const overlayClass =
   'fixed inset-0 z-40 bg-scrim transition-opacity duration-fast data-[state=closed]:opacity-0 data-[state=open]:opacity-100';

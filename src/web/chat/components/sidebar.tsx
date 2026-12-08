@@ -19,9 +19,11 @@ export type SidebarProps = {
 };
 
 /** The non-list states of the sidebar: loading, empty, and the retry after a
- *  failed fetch. */
+ *  failed fetch. Inline-start aligned like the rows they replace: a centered
+ *  block is the stock resting state of every generated list, and here it would
+ *  also jump sideways when the first conversation loads. */
 const ListState = ({ children }: { children: ReactNode }) => (
-  <div className="px-3 py-5 text-center font-mono text-xs text-faint">{children}</div>
+  <div className="px-3 py-5 font-mono text-xs text-faint">{children}</div>
 );
 
 const RetryState = ({ message, onRetry }: { message: string; onRetry: () => void }) => (

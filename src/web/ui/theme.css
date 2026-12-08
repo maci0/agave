@@ -118,6 +118,9 @@
      UI and `px-8` in the shell, an 8px drift between two surfaces built to
      read as one product. One token, and `px-gutter` follows it. */
   --spacing-gutter: 24px;
+  /* Centered dialogs: the one box that sizes to the viewport rather than to
+     a spacing step, so it takes its own token instead of an arbitrary value. */
+  --container-dialog: min(480px, 90vw);
 
   --animate-pulse-soft: pulse-soft 1.2s ease-in-out infinite;
 

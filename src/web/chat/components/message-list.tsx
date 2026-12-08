@@ -34,6 +34,11 @@ const ToastItem = ({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
       onFocus={function () { setPaused(true); }}
       onBlur={function () { setPaused(false); }}
       className={cn(
+        /* The toast text starts at the transcript's inline-start edge (the same
+           `.agave-measure` the turns read from), not centered over it: a centered
+           floating notice is the stock chat-UI tell, and it would slide sideways
+           against the column it is announcing. Layout centers the box; the
+           content stays on the measure's leading edge. */
         'mx-auto flex w-full agave-measure items-center gap-2 rounded-lg border px-4.5 py-3 text-sm shadow-overlay',
         toast.level === 'error'
           ? 'border-destructive bg-destructive/10 text-destructive-foreground'
