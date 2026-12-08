@@ -40,11 +40,10 @@ fi
 # test-python.sh together instead of leaving a stale 3.11 literal here.
 py_floor="$(tr -d '[:space:]' < .python-version)"
 if command -v python3 >/dev/null 2>&1; then
-    py_ok="$(PY_FLOOR="$py_floor" python3 -c 'import os,sys; f=tuple(map(int,os.environ["PY_FLOOR"].split(".")[:2])); print(sys.version_info[:2] >= f)' 2>/dev/null || echo False)"
-    if [[ "$py_ok" == "True" ]]; then
-        ok python3 "$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))') (need ${py_floor}+)"
+    if python3 scripts/python_floor.py meets "$py_floor" 2>/dev/null; then
+        ok python3 "$(python3 scripts/python_floor.py version) (need ${py_floor}+)"
     else
-        gap python3 "$(python3 -c 'import sys; print(sys.version.split()[0])') is older than ${py_floor} (.python-version)"
+        gap python3 "$(python3 scripts/python_floor.py version) is older than ${py_floor} (.python-version)"
     fi
 else
     gap python3 "not on PATH (zig build check needs Python ${py_floor}+)"

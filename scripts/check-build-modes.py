@@ -59,11 +59,38 @@ def has_mode(text: str) -> bool:
     return "zig build" in text and " test" in text
 
 
+def _logical_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Join backslash-continued lines, keeping the first physical line number.
+
+    A mode flag on the continuation line of a wrapped `zig test` invocation
+    belongs to that invocation, so it must be judged together.
+    """
+    out: list[tuple[int, str]] = []
+    buf = ""
+    start = 1
+    for lineno, raw in enumerate(lines, 1):
+        stripped = raw.rstrip()
+        if not buf:
+            start = lineno
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        out.append((start, buf + stripped))
+        buf = ""
+    if buf:
+        out.append((start, buf))
+    return out
+
+
 def violations_for(path: Path, rel: str) -> list[str]:
     text = path.read_text(encoding="utf-8", errors="replace")
     errors: list[str] = []
     is_python = path.suffix == ".py"
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    raw_lines = text.splitlines()
+    # Shell/YAML invocations may wrap across `\`-continued lines; judge the
+    # joined logical line. Python argv stays per physical line.
+    indexed: list[tuple[int, str]] = list(enumerate(raw_lines, 1)) if is_python else _logical_lines(raw_lines)
+    for lineno, raw in indexed:
         line = raw if is_python else strip_comment(raw)
         if not line.strip():
             continue
@@ -72,15 +99,24 @@ def violations_for(path: Path, rel: str) -> list[str]:
             if PY_TEST_RE.search(line) and not has_mode(line):
                 errors.append(f"{rel}:{lineno}: bare zig test argv defaults to Debug; name -OReleaseSafe: {snippet}")
             continue
-        if SHELL_TEST_RE.search(line):
-            # Multi-line commands: mode may sit on the next line of the
-            # same invocation (test-file.sh wraps with a trailing `\`).
-            window = line
+        for match in SHELL_TEST_RE.finditer(line):
+            # Judge the rest of this invocation only: a mode flag belonging
+            # to a later `zig test` on the same line must not clear this one.
+            window = line[match.start() :]
+            # Cut at the next command separator so the window cannot reach
+            # past this invocation into a following one.
+            cut = len(window)
+            for sep in (";", "|", "&&"):
+                pos = window.find(sep)
+                if pos != -1:
+                    cut = min(cut, pos)
+            window = window[:cut]
             if not has_mode(window):
                 errors.append(
                     f"{rel}:{lineno}: zig test names no optimize mode and defaults "
                     f"to Debug; use -OReleaseSafe (or zig build test): {snippet}"
                 )
+                break
         if any(flag in line for flag in TIMING_FLAGS) and DEBUG_BINARY in line:
             errors.append(
                 f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "

@@ -150,7 +150,9 @@ def main() -> int:
         print("Error: set --api-key or API_KEY env var", file=sys.stderr)
         sys.exit(2)
 
-    prompts = Path(args.prompts).read_text(encoding="utf-8-sig").strip().split("\n")
+    # Blank lines are not prompts: an empty prompt file would otherwise
+    # collect one empty-string request, and a stray blank line bills a call.
+    prompts = [line for line in Path(args.prompts).read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     out_path = Path(args.out)
     # Prompt order is the ledger's order, so a resumed file reads like one
     # uninterrupted run.

@@ -18,8 +18,8 @@ fi
 # a mid-suite ImportError (e.g. datetime.UTC). CI reaches this via the runner
 # python3; the floor is the pin file, same as doctor.sh reads.
 py_floor="$(tr -d '[:space:]' < .python-version)"
-if ! PY_FLOOR="$py_floor" python3 -c 'import os,sys; f=tuple(map(int,os.environ["PY_FLOOR"].split(".")[:2])); sys.exit(0 if sys.version_info[:2] >= f else 1)'; then
-    echo "test-python: python3 $(python3 -c 'import sys; print(sys.version.split()[0])') is older than ${py_floor} (.python-version)" >&2
+if ! python3 scripts/python_floor.py meets "$py_floor"; then
+    echo "test-python: python3 $(python3 scripts/python_floor.py version) is older than ${py_floor} (.python-version)" >&2
     exit 1
 fi
 

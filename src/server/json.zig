@@ -1351,7 +1351,7 @@ pub fn urlDecode(allocator: Allocator, input: []const u8) ![]u8 {
         if (input[i] == '+') {
             result.appendAssumeCapacity(' ');
             i += 1;
-        } else if (input[i] == '%' and i + 2 <= input.len - 1) {
+        } else if (input[i] == '%' and i + 2 < input.len) {
             const hi = hexVal(input[i + 1]);
             const lo = hexVal(input[i + 2]);
             if (hi != null and lo != null) {
