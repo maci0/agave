@@ -515,6 +515,14 @@ def check_docker_packaging() -> list[str]:
         errors.append('Dockerfile: OCI licenses label must be "GPL-3.0-or-later" (LICENSE is GPLv3 or later)')
     if "LICENSE /usr/share/doc/agave/copyright" not in dockerfile:
         errors.append("Dockerfile: must COPY LICENSE to /usr/share/doc/agave/copyright")
+    build = (ROOT / "build.zig").read_text(encoding="utf-8", errors="replace")
+    for want in (
+        'b.installFile("LICENSE", "share/doc/agave/copyright")',
+        'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md")',
+        'b.installFile("man/agave.1", "share/man/man1/agave.1")',
+    ):
+        if want not in build:
+            errors.append(f"build.zig: prefix install must ship {want}")
     if "HOME=/home/agave" not in dockerfile:
         errors.append("Dockerfile: must set ENV HOME=/home/agave for non-Docker OCI runtimes")
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8", errors="replace")

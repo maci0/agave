@@ -294,6 +294,14 @@ pub fn build(b: *std.Build) void {
     // (scripts/gen-manpage.sh), so it cannot contradict `agave --help`.
     b.installFile("man/agave.1", "share/man/man1/agave.1");
 
+    // The GPL notice and the notices for the third-party code bundled into
+    // the embedded web UI must accompany the binary in every install tree.
+    // The man page names share/doc/agave/copyright, and the Docker image
+    // already ships both files there; a prefix install without them left
+    // that path dangling and shipped the UI bundles headerless.
+    b.installFile("LICENSE", "share/doc/agave/copyright");
+    b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");
+
     // ── Debug executable (also built by default) ─────────────────
     // ReleaseSafe keeps every safety check a Debug build has while linking
     // against modern system crt1.o (GCC 16 emits .sframe sections that

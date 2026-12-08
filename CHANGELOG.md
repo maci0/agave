@@ -11,6 +11,9 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Fixed
+- A prefix install (`zig build --prefix <dir>`) now ships the GPL text and third-party notices under `share/doc/agave/`, as the man page and the Docker image already promised. The binary and man page alone shipped before.
+
 ## [0.16.1] - 2026-12-04
 
 ### Changed

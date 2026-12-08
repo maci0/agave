@@ -161,6 +161,44 @@ class VersionConsistencyTest(unittest.TestCase):
         )
 
 
+class PackagingInstallTest(unittest.TestCase):
+    """Prefix installs and the Docker image must ship the same notices."""
+
+    def _errors(self, overrides: dict[str, str] | None = None) -> list[str]:
+        files = {
+            "Dockerfile": (
+                'LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"\n'
+                "COPY LICENSE /usr/share/doc/agave/copyright\n"
+                "ENV HOME=/home/agave\n"
+            ),
+            "docker-compose.yml": "    environment:\n      HOME: /home/agave\n",
+            ".dockerignore": "*.log\n",
+            "build.zig": (
+                'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
+                'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
+                'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+            ),
+            "LICENSE": "or (at your option) any later version.\n",
+        }
+        if overrides:
+            files.update(overrides)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in files.items():
+                (root / rel).write_text(text, encoding="utf-8")
+            with patch.object(check_docs, "ROOT", root):
+                return check_docs.check_docker_packaging()
+
+    def test_complete_tree_reports_nothing(self) -> None:
+        self.assertEqual(self._errors(), [])
+
+    def test_missing_prefix_copyright_is_reported(self) -> None:
+        build = 'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+        errors = self._errors({"build.zig": build})
+        self.assertTrue(any("share/doc/agave/copyright" in e for e in errors), errors)
+        self.assertTrue(any("third-party-notices" in e for e in errors), errors)
+
+
 class DocsWorkflowPathsTest(unittest.TestCase):
     """The docs-check path filter must cover every file check-docs.py reads."""
 
