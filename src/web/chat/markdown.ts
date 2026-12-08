@@ -183,10 +183,14 @@ const isSafeLinkHref = (href: string): boolean => {
 /** Give every rendered image an accessible name. Model output can emit a bare
  *  `![](url)` with no alt: the image then announces as its filename or stays
  *  silent, so the reader never learns a picture was there. The name states
- *  what the picture is without inventing what it shows. */
+ *  what the picture is without inventing what it shows. Also defer off-screen
+ *  images: a restored history can carry many, and loading them eagerly
+ *  competes with the turn in flight for bandwidth and decode. */
 const nameImages = (root: HTMLElement): void => {
   for (const image of root.querySelectorAll('img')) {
     if (image.alt === '') { image.alt = 'Image in response'; }
+    if (!image.hasAttribute('loading')) { image.loading = 'lazy'; }
+    if (!image.hasAttribute('decoding')) { image.decoding = 'async'; }
   }
 };
 

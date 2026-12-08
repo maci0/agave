@@ -345,6 +345,9 @@ test('a bare image in model output still gets an accessible name', () => {
     const images = markdownTarget.querySelectorAll('img');
     expect(images[0]?.getAttribute('alt')).toBe('Image in response');
     expect(images[1]?.getAttribute('alt')).toBe('chart of losses');
+    expect(images[0]?.getAttribute('loading')).toBe('lazy');
+    expect(images[0]?.getAttribute('decoding')).toBe('async');
+    expect(images[1]?.getAttribute('loading')).toBe('lazy');
   } finally {
     clearCdn();
   }
