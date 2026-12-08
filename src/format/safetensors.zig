@@ -2301,10 +2301,10 @@ fn dupeString(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) 
     return copy;
 }
 
-const json_mod = @import("../server/json.zig");
+const json_mod = @import("json_string.zig");
 
 /// Duplicate a JSON string value, unescaping \\, \", \n, \t, \r, \b, \f, \/, and \uXXXX.
-/// Delegates to the server JSON unescaper so lone/invalid surrogates decode
+/// Delegates to the shared JSON unescaper (`json_string.zig`) so lone/invalid surrogates decode
 /// identically everywhere (U+FFFD), instead of a second copy emitting '?'.
 fn dupeUnescaped(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
     const result = try json_mod.jsonUnescapeOwned(allocator, s);
@@ -3405,7 +3405,7 @@ test "dupeUnescaped lone high surrogate" {
     }
 
     // Lone high surrogate with no low surrogate following → U+FFFD (EF BF BD),
-    // matching `server/json.zig` `jsonUnescapeInto`.
+    // matching `format/json_string.zig` `jsonUnescapeInto`.
     const result = try dupeUnescaped(allocator, &owned, "\\uD83Dhello");
     try std.testing.expectEqualSlices(u8, "\xEF\xBF\xBDhello", result);
 }
