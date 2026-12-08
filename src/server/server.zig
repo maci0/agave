@@ -2608,13 +2608,17 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         return;
     }
 
-    // CORS preflight, return path-specific allowed methods
+    // CORS preflight, return path-specific allowed methods. An
+    // unauthenticated caller gets the generic allow list on every path, so
+    // preflight cannot enumerate routes the 401 chokepoint hides.
     if (std.mem.eql(u8, method, "OPTIONS")) {
         var allow_methods: []const u8 = "GET, POST, OPTIONS";
-        for (known_endpoints) |ep| {
-            if (std.mem.eql(u8, path, ep.path)) {
-                allow_methods = ep.allow;
-                break;
+        if (authorizedForPath(g_server, path, req.headers)) {
+            for (known_endpoints) |ep| {
+                if (std.mem.eql(u8, path, ep.path)) {
+                    allow_methods = ep.allow;
+                    break;
+                }
             }
         }
         var opts_buf: [hdr_buf_size]u8 = undefined;

@@ -2187,6 +2187,7 @@ fn f32ToBf16(f: f32) u16 {
 /// and has no null bytes.
 fn isSafeShardName(name: []const u8) bool {
     if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".")) return false;
     if (std.mem.find(u8, name, "..") != null) return false;
     if (std.mem.findScalar(u8, name, '/') != null) return false;
     if (std.mem.findScalar(u8, name, '\\') != null) return false;
@@ -3902,6 +3903,7 @@ test "isSafeShardName" {
     try std.testing.expect(!isSafeShardName("foo/bar.safetensors"));
     try std.testing.expect(!isSafeShardName("foo\\bar.safetensors"));
     try std.testing.expect(!isSafeShardName(".."));
+    try std.testing.expect(!isSafeShardName("."));
     try std.testing.expect(!isSafeShardName("model..safetensors"));
 }
 

@@ -175,11 +175,41 @@ fn replaceWithMode(path: []const u8, data: []const u8, file_mode: std.posix.mode
     const tmp_path = try tmpPath(&tmp_buf, path);
 
     if (injectIfArmed(.open)) |mode| return faultError(mode);
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{
+    // EXCL|NOFOLLOW refuse a pre-planted symlink at the predictable tmp
+    // path. A leftover from a crashed earlier write (same pid, same path)
+    // is unlinked and retried once, but only when it is a regular file:
+    // a symlink is never followed or unlinked here, it fails closed.
+    const fd = std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
         .TRUNC = true,
-    }, file_mode);
+    }, file_mode) catch |err| blk: {
+        if (err != error.PathAlreadyExists) return err;
+        const existing = std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = true,
+        }, 0) catch return err;
+        defer closeFd(existing);
+        const is_reg: bool = if (comptime builtin.target.os.tag == .linux) reg: {
+            var st: std.os.linux.Statx = undefined;
+            const rc = std.os.linux.statx(existing, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .MODE = true }, &st);
+            break :reg rc == 0 and (st.mode & 0o170000) == 0o100000;
+        } else reg: {
+            var st: std.c.Stat = undefined;
+            break :reg std.c.fstat(existing, &st) == 0 and (st.mode & 0o170000) == 0o100000;
+        };
+        if (!is_reg) return err;
+        deletePath(tmp_path);
+        break :blk std.posix.openat(std.posix.AT.FDCWD, tmp_path, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+            .TRUNC = true,
+        }, file_mode) catch return err;
+    };
     var fd_open = true;
     // Zig 0.17 removed the `errdefer |err|` capture, so the crash case is
     // recorded as it is raised instead of being inspected during unwind.
