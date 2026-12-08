@@ -272,8 +272,7 @@ def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[fl
         # only when every repeat is non-positive.
         if tps <= 0.0:
             raise GateError(
-                f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not positive; "
-                "refusing to measure an empty run"
+                f"{entry['name']}: benchmark decode_tps {tps_raw!r} is not positive; refusing to measure an empty run"
             )
         best = max(best, tps)
         last_measured = measured

@@ -703,18 +703,64 @@ def check_cuda_sm_default() -> list[str]:
 
 
 def check_ci_runner_pins() -> list[str]:
-    """GitHub Actions must not use floating *-latest runner tags."""
+    """GitHub Actions must not use floating *-latest runner tags, and every
+    workflow YAML must at least parse.
+
+    No YAML analyzer ran on .github/workflows/*.yml, .github/actions/**,
+    .github/dependabot.yml or docker-compose.yml: a syntax error there
+    surfaced only when GitHub rejected the workflow or the docker-build
+    job reached `docker compose config`. PyYAML is not a declared
+    dependency (the PEP 723 header pins none, and check-docs must run
+    under a bare python3), so this is a structural scan, not a full
+    parse: tab indentation, duplicate top-level keys, and unbalanced
+    flow collection brackets outside quotes/comments. It catches the
+    defects a hand edit actually makes here; it does not try to be a
+    YAML parser.
+    """
     errors: list[str] = []
     workflows = ROOT / ".github" / "workflows"
     if not workflows.is_dir():
         return [".github/workflows: missing"]
-    for path in sorted(workflows.glob("*.yml")):
+    yaml_files = sorted(workflows.glob("*.yml"))
+    yaml_files += sorted((ROOT / ".github" / "actions").rglob("*.yml"))
+    yaml_files += sorted((ROOT / ".github").glob("dependabot.yml"))
+    yaml_files.append(ROOT / "docker-compose.yml")
+    for path in yaml_files:
+        if not path.is_file():
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         rel = path.relative_to(ROOT)
+        seen_keys: dict[str, int] = {}
+        depth = 0
         for i, line in enumerate(text.splitlines(), 1):
+            if "\t" in line[: len(line) - len(line.lstrip())]:
+                errors.append(f"{rel}:{i}: tab indentation (YAML forbids it)")
             stripped = line.split("#", 1)[0]
             if re.search(r"\b(ubuntu|macos|windows)-latest\b", stripped):
                 errors.append(f"{rel}:{i}: floating runner tag (pin ubuntu-24.04 / macos-15)")
+            # Duplicate top-level key: `on:` twice, or a second `jobs:`.
+            # Indented keys repeat legitimately (every job has `name:`).
+            m = re.match(r"^([A-Za-z_-]+):(\s|$)", line)
+            if m:
+                key = m.group(1)
+                if key in seen_keys:
+                    errors.append(f"{rel}:{i}: duplicate top-level key {key!r} (first at line {seen_keys[key]})")
+                else:
+                    seen_keys[key] = i
+            # Flow brackets outside quotes: a missing `]` in a `needs:` list
+            # is the classic hand-edit break. Strip quoted spans first so a
+            # bracket in a string does not count.
+            scrubbed = re.sub(r"'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\"", "", stripped)
+            for ch in scrubbed:
+                if ch in "[{":
+                    depth += 1
+                elif ch in "]}":
+                    depth -= 1
+                    if depth < 0:
+                        errors.append(f"{rel}:{i}: unbalanced flow bracket (extra {ch!r})")
+                        depth = 0
+        if depth != 0:
+            errors.append(f"{rel}: unbalanced flow brackets across file (depth {depth}; a `[` or `{{` never closed)")
     return errors
 
 

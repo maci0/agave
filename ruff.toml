@@ -127,6 +127,56 @@ select = [
     "S506", # yaml.load without SafeLoader
     "S602", # popen(shell=True)
     "S608", # SQL built by string formatting
+    # Remaining bandit codes, each proven clean (`ruff check --select <code> .`
+    # reports zero; S320/S410 are removed in this ruff and cannot be selected).
+    # S2xx/S3xx are the cryptographic and weak-random checks, S5xx TLS, S6xx
+    # subprocess variants beyond S602, S7xx template/Django. Enabling them
+    # closes the gaps S101-S608 left: a new weak hash or `eval` merged unseen
+    # before because its code was never selected.
+    "S102", # exec used
+    "S103", # bad file permissions
+    "S104", # binding to all interfaces
+    "S107", # hardcoded password in function default
+    "S108", # insecure temp directory
+    "S113", # request without timeout
+    "S201", # flask debug mode
+    "S202", # tarfile extraction without filter
+    "S302", # telnetlib telnet
+    "S303", # weak hash (md5/sha1 for security)
+    "S304", # weak crypto cipher
+    "S305", # insecure cipher mode
+    "S306", # weak crypto key
+    "S307", # eval
+    "S308", # markupsafe soft_str
+    "S311", # weak random for security
+    "S312", # configparser read of untrusted file
+    "S313", # xml bad entity expansion
+    "S314", # xml bad defusedxml import missing
+    "S315", # xml bad sax
+    "S316", # xml striptags
+    "S317", # xmlbad minidom use
+    "S318", # xml etree use
+    "S319", # xml lxml use
+    "S321", # ftplib
+    "S323", # ssl unverified context
+    "S502", # ssl bad version
+    "S503", # ssl bad cert
+    "S504", # ssl weak cipher
+    "S505", # crypto weak key size
+    "S507", # ssh subtler: bad host key policy
+    "S508", # ssh no host key check
+    "S509", # django debug
+    "S601", # subprocess shell=True variant (paramiko exec)
+    "S604", # subprocess shell=True with any_function_call
+    "S605", # subprocess start shell
+    "S606", # subprocess popen with shell=True (start process)
+    "S609", # subprocess shell=True with format string
+    "S610", # django extra where clause
+    "S611", # django raw SQL
+    "S612", # logging config dict
+    "S701", # jinja2 autoescape off
+    "S702", # jinja2 from_string
+    "S704", # jinja2 sandbox escape
     # flake8-2020 (YTT): `sys.version` string slicing/comparison bugs. Whole
     # group clean (`ruff check --isolated --select YTT .` reports zero).
     "YTT",

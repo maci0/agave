@@ -207,7 +207,11 @@ def report_gpu(args: argparse.Namespace) -> int:
         # lets a caller chain (profile-gpu.sh) read an unlabelled or absent
         # capture as a verified zero-cost run. Refuse it, like profile.sh
         # refuses an empty time-profile export.
-        print("xctrace_report: no labeled agave GPU data (empty capture is a failure, not an idle GPU); ensure requests were sent during recording.", file=sys.stderr)
+        print(
+            "xctrace_report: no labeled agave GPU data (empty capture is a failure,"
+            " not an idle GPU); ensure requests were sent during recording.",
+            file=sys.stderr,
+        )
         print(f"Interactive: open '{args.trace}' (Metal System Trace, GPU timeline)")
         return 1
 

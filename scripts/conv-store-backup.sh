@@ -834,7 +834,7 @@ do_drill() {
     [[ -n "$newest" ]] || die "no dated backup in $dir to drill (the backup job has never produced one)"
     verify_store "$newest"
     scratch="$(mktemp -d "$dir/.drill.XXXXXX")" || die "cannot create drill scratch dir in $dir"
-    # shellcheck disable=SC2064
+    # shellcheck disable=SC2064  # trap must expand $scratch when it fires, not now
     trap 'rm -rf -- "$scratch"' EXIT
     local target="$scratch/conversations.json"
     copy_atomic "$newest" "$target"

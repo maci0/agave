@@ -33,14 +33,12 @@ def run_gpu(xml: str) -> subprocess.CompletedProcess[str]:
 
 class ReportGpu(unittest.TestCase):
     def test_empty_gpu_export_is_refused(self) -> None:
-        proc = run_gpu('<trace><row><duration>100000</duration></row></trace>')
+        proc = run_gpu("<trace><row><duration>100000</duration></row></trace>")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("empty capture is a failure, not an idle GPU", proc.stderr)
 
     def test_labeled_gpu_interval_passes(self) -> None:
-        proc = run_gpu(
-            '<trace><row><duration>100000</duration><formatted-label fmt="gemv_q8_0"/></row></trace>'
-        )
+        proc = run_gpu('<trace><row><duration>100000</duration><formatted-label fmt="gemv_q8_0"/></row></trace>')
         self.assertEqual(proc.returncode, 0)
         self.assertIn("gemv_q8_0", proc.stdout)
 

@@ -333,6 +333,44 @@ class DocsWorkflowPathsTest(unittest.TestCase):
         self.assertTrue(any("docs-check.yml" in e for e in errors), errors)
 
 
+class YamlStructureTest(unittest.TestCase):
+    """check_ci_runner_pins also gates workflow YAML structure (no parser dep)."""
+
+    def _errors(self, files: dict[str, str]) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf = root / ".github" / "workflows"
+            wf.mkdir(parents=True)
+            (wf / "ci.yml").write_text(
+                "name: CI\non:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n", encoding="utf-8"
+            )
+            for rel, text in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            with patch.object(check_docs, "ROOT", root):
+                return check_docs.check_ci_runner_pins()
+
+    def test_clean_tree_reports_nothing(self) -> None:
+        self.assertEqual(self._errors({}), [])
+
+    def test_unbalanced_flow_bracket_is_reported(self) -> None:
+        errors = self._errors({".github/workflows/ci.yml": "name: CI\njobs:\n  a:\n    needs: [b\n"})
+        self.assertTrue(any("unbalanced flow brackets" in e for e in errors), errors)
+
+    def test_duplicate_top_level_key_is_reported(self) -> None:
+        errors = self._errors({".github/workflows/ci.yml": "name: CI\nname: Again\n"})
+        self.assertTrue(any("duplicate top-level key" in e for e in errors), errors)
+
+    def test_tab_indentation_is_reported(self) -> None:
+        errors = self._errors({"docker-compose.yml": "services:\n\tbad: 1\n"})
+        self.assertTrue(any("tab indentation" in e for e in errors), errors)
+
+    def test_bracket_inside_quotes_is_ignored(self) -> None:
+        errors = self._errors({".github/workflows/ci.yml": 'name: "CI [draft]"\non:\n  push:\n'})
+        self.assertEqual(errors, [], errors)
+
+
 class EmDashTest(unittest.TestCase):
     def _errors(self, files: dict[str, str]) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
