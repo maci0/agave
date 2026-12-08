@@ -24,9 +24,9 @@
 //! the store aside first, at `{path}.deleted[.N]` (`snapshotBeforeDelete`),
 //! which the backup tier carries like the other sidecars.
 //! That copy is personal data the user asked to erase, so it is kept only
-//! inside `deleted_snapshot_retention_sec` (24 hours): a later deletion
-//! reuses the oldest expired slot instead of letting erased content sit
-//! beside the live store indefinitely.
+//! inside `deleted_snapshot_retention_sec` (24 hours): load purges copies
+//! past that window, and a later deletion reuses the oldest expired slot
+//! instead of letting erased content sit beside the live store indefinitely.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -253,6 +253,7 @@ fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8)
 /// live file left in place. OutOfMemory and I/O errors leave the live file in
 /// place (error.QuarantineFailed if a corrupt file could not be preserved).
 pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
+    purgeExpiredDeletedSnapshots(path);
     restrictToOwner(path);
     const data = readFile(allocator, path) catch |err| {
         if (err == error.FileNotFound) return error.FileNotFound;
@@ -656,6 +657,32 @@ fn sidecarMtimeSec(path: []const u8) ?i64 {
 fn deletedSidecarName(buf: []u8, path: []const u8, n: usize) ?[]u8 {
     if (n == 0) return std.mem.print(buf, "{s}.deleted", .{path}) catch null;
     return std.mem.print(buf, "{s}.deleted.{d}", .{ path, n }) catch null;
+}
+
+/// Remove every pre-deletion copy past `deleted_snapshot_retention_sec`.
+/// Slot reuse alone only drops an expired copy when a later deletion fills
+/// every slot, so a single expired copy otherwise sits beside the live
+/// store past its window. Best-effort: an unreadable mtime keeps the copy,
+/// and a failed unlink is retried on the next load.
+fn purgeExpiredDeletedSnapshots(path: []const u8) void {
+    const now = @divTrunc(sim_clock.milliNow(), 1000);
+    for (0..max_sidecar_copies) |n| {
+        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const name = deletedSidecarName(&name_buf, path, n) orelse continue;
+        const mtime = sidecarMtimeSec(name) orelse continue;
+        if (now - mtime < deleted_snapshot_retention_sec) continue;
+        deleteSidecarFile(name);
+        std.log.warn("conversation store: removed expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ name, deleted_snapshot_retention_sec });
+    }
+}
+
+/// Unlink `path`. Best-effort: the caller owns any retry.
+fn deleteSidecarFile(path: []const u8) void {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = std.c.unlink(@ptrCast(buf[0..path.len :0]));
 }
 
 /// Oldest pre-deletion copy past `deleted_snapshot_retention_sec`, named in
@@ -1184,6 +1211,29 @@ test "snapshotBeforeDelete reuses the oldest expired slot past the retention win
     const reused = try readFile(allocator, names[0]);
     defer allocator.free(reused);
     try std.testing.expectEqualStrings("{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}", reused);
+}
+
+test "load purges expired pre-deletion copies and keeps fresh ones" {
+    const allocator = std.testing.allocator;
+    sim_clock.setOverrideMs(sim_clock.milliNow());
+    defer sim_clock.setOverrideMs(null);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "deleted-purge.json");
+    defer deleteTestPath(path);
+    var old_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var fresh_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const old_copy = deletedSidecarName(&old_buf, path, 0).?;
+    const fresh_copy = deletedSidecarName(&fresh_buf, path, 1).?;
+    defer deleteTestPath(old_copy);
+    defer deleteTestPath(fresh_copy);
+    try durable.replacePrivate(path, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
+    try durable.replacePrivate(old_copy, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
+    try durable.replacePrivate(fresh_copy, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
+    backdateForTest(old_copy, deleted_snapshot_retention_sec + 3600);
+    var snap = try load(allocator, path);
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(?u32, null), testPathMode(old_copy));
+    try std.testing.expect(testPathMode(fresh_copy) != null);
 }
 
 test "snapshotBeforeDelete on a missing store writes nothing and does not fail" {

@@ -157,9 +157,9 @@ const parseFrame = (payload: string): StreamFrame | null => {
     // A frame that does not match is dropped by the field checks below.
     // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- narrowed by the contract above
     return JSON.parse(payload) as StreamFrame;
-  } catch (error) { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- one malformed SSE frame must not kill the stream
-    // oxlint-disable-next-line no-console -- stream diagnostics; toasts would spam the UI per token
-    console.warn('SSE parse:', error);
+  } catch { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- one malformed SSE frame must not kill the stream
+    // Intentionally no console report: the SyntaxError embeds the malformed payload,
+    // A streamed token fragment carrying model output must stay out of the console.
     return null;
   }
 };
