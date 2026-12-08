@@ -908,3 +908,28 @@ if [[ ! "$syntax_pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 echo "Dockerfile frontend OK: docker/dockerfile:$syntax_pin"
+
+# Hardening and path-leak guard for the shipped binary. linkPlatform() sets
+# PIE and stack-protector, and the ReleaseFast module strips, which is what
+# keeps host absolute paths out of the artifact (see scripts/check-reproducible.sh).
+# Nothing asserted those stay set: dropping pie, stack_protector, or strip in
+# a build.zig refactor ships a non-PIE, unstripped binary that still passes
+# every test. Assert the source spellings here so the regression is red in
+# fmt-check beside the other pin checks. RELRO/BIND_NOW follow from PIE in
+# Zig's ELF linker and are named so a future linker-flag change keeps them.
+if ! grep -q 'mod\.stack_protector = true' build.zig; then
+    echo "check-pins: build.zig linkPlatform must set mod.stack_protector = true; the shipped binary parses attacker-controlled GGUF headers without canaries otherwise" >&2
+    exit 1
+fi
+if ! grep -q 'compile\.pie = true' build.zig; then
+    echo "check-pins: build.zig linkPlatform must set compile.pie = true on Linux/macOS; a non-PIE ET_EXEC ships without ASLR" >&2
+    exit 1
+fi
+# ReleaseFast (agave) and WASM modules must stay stripped: an unstripped ELF
+# embeds host paths and breaks the byte-identical rebuild gate.
+rel_strip="$(grep -c '\.strip = true' build.zig || true)"
+if [[ "$rel_strip" -lt 2 ]]; then
+    echo "check-pins: build.zig must keep .strip = true on the ReleaseFast and WASM modules (found $rel_strip); unstripped binaries embed host paths" >&2
+    exit 1
+fi
+echo "Hardening OK: PIE + stack-protector in linkPlatform, ReleaseFast/WASM stripped (RELRO/BIND_NOW follow from PIE in Zig's ELF linker)"

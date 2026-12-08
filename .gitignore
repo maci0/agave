@@ -11,6 +11,8 @@ src/zz_test_file_root.zig
 # Python virtual environment
 .venv/
 __pycache__/
+# Ruff cache written by scripts/lint-python.sh; machine-local, never commit.
+.ruff_cache/
 
 # IDE configuration
 .opencode/

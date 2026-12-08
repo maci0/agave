@@ -16,6 +16,7 @@ zig-out-linux/
 /tests/
 /web/
 __pycache__/
+.ruff_cache/
 
 # Review / planning outputs (not needed in image)
 /outputs/

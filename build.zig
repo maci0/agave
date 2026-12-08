@@ -76,15 +76,27 @@ pub fn build(b: *std.Build) void {
     // found", and configure stays cacheable (`findProgram` poisons the
     // configure cache, rerunning build.zig on every `zig build`).
     const python3 = b.findProgramLazy(.{ .names = &.{"python3"} });
+    // Every external Run/system step inherits the caller's locale, timezone
+    // and hash seed unless pinned here. The shell scripts re-export LC_ALL/TZ
+    // themselves, but `zig fmt` and the python3 steps reached through
+    // addSystemCommand do not, so a host running en_US/Asia/Tokyo could sort,
+    // format dates, or iterate dicts differently from CI. Pin once, apply to
+    // every step below, so local and CI `zig build check` cannot diverge on
+    // ambient environment.
+    const pinEnv = struct {
+        fn pin(cmd: *std.Build.Step.Run) void {
+            cmd.setEnvironmentVariable("LC_ALL", "C");
+            cmd.setEnvironmentVariable("TZ", "UTC");
+            cmd.setEnvironmentVariable("PYTHONHASHSEED", "0");
+            cmd.setEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+        }
+    }.pin;
     const pythonCmd = struct {
         /// Run step with python3 as argv[0] and a pinned locale, timezone and hash seed.
         fn create(owner: *std.Build, py: std.Build.LazyPath, name: []const u8) *std.Build.Step.Run {
             const cmd = std.Build.Step.Run.create(owner, name);
             cmd.addFileArg(py);
-            cmd.setEnvironmentVariable("LC_ALL", "C");
-            cmd.setEnvironmentVariable("TZ", "UTC");
-            cmd.setEnvironmentVariable("PYTHONHASHSEED", "0");
-            cmd.setEnvironmentVariable("PYTHONIOENCODING", "utf-8");
+            pinEnv(cmd);
             return cmd;
         }
     }.create;
@@ -681,12 +693,14 @@ pub fn build(b: *std.Build) void {
     const fmt_paths = [_][]const u8{ "src/", "tests/", "build.zig", "build.zig.zon" };
     {
         const fmt_apply = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt" });
+        pinEnv(fmt_apply);
         fmt_apply.setCwd(repo_cwd);
         fmt_apply.addArgs(&fmt_paths);
         fmt_apply.has_side_effects = true;
         b.step("fmt", "Apply zig fmt to the paths CI checks").dependOn(&fmt_apply.step);
 
         const fmt_check_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check" });
+        pinEnv(fmt_check_cmd);
         fmt_check_cmd.setCwd(repo_cwd);
         fmt_check_cmd.addArgs(&fmt_paths);
         fmt_check_cmd.has_side_effects = true;
@@ -742,12 +756,14 @@ pub fn build(b: *std.Build) void {
         test_collection_step.dependOn(&test_collection_cmd.step);
 
         const lint_web_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-web.sh" });
+        pinEnv(lint_web_cmd);
         lint_web_cmd.setCwd(repo_cwd);
         lint_web_cmd.has_side_effects = true;
         const lint_web_step = b.step("lint-web", "oxlint + tsc (CI lint-web job)");
         lint_web_step.dependOn(&lint_web_cmd.step);
 
         const lint_shell_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-shell.sh" });
+        pinEnv(lint_shell_cmd);
         lint_shell_cmd.setCwd(repo_cwd);
         lint_shell_cmd.has_side_effects = true;
         const lint_shell_step = b.step("lint-shell", "shellcheck (CI lint-shell job)");
@@ -757,6 +773,7 @@ pub fn build(b: *std.Build) void {
         // them, so a missing one surfaces as a failure partway through a long
         // gate. This reports the whole list in one short run first.
         const doctor_cmd = b.addSystemCommand(&.{ "bash", "scripts/doctor.sh" });
+        pinEnv(doctor_cmd);
         doctor_cmd.setCwd(repo_cwd);
         doctor_cmd.has_side_effects = true;
         b.step("doctor", "Report whether this machine can run `zig build ci`, and what is missing").dependOn(&doctor_cmd.step);
@@ -767,6 +784,7 @@ pub fn build(b: *std.Build) void {
         // contributor looking for a single-file loop finds it. Args pass
         // through: `zig build test-file -- src/ops/kv_quant.zig [substring]`.
         const test_file_cmd = b.addSystemCommand(&.{ "bash", "scripts/test-file.sh" });
+        pinEnv(test_file_cmd);
         test_file_cmd.setCwd(repo_cwd);
         test_file_cmd.has_side_effects = true;
         test_file_cmd.addPassthruArgs();
@@ -776,11 +794,13 @@ pub fn build(b: *std.Build) void {
         // web TypeScript. check-web only byte-compares against a fresh build,
         // so without this step the regeneration command lives only in docs.
         const build_web_cmd = b.addSystemCommand(&.{ "bash", "scripts/build-web.sh" });
+        pinEnv(build_web_cmd);
         build_web_cmd.setCwd(repo_cwd);
         build_web_cmd.has_side_effects = true;
         b.step("build-web", "Regenerate committed browser bundles (scripts/build-web.sh)").dependOn(&build_web_cmd.step);
 
         const lint_python_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-python.sh" });
+        pinEnv(lint_python_cmd);
         lint_python_cmd.setCwd(repo_cwd);
         lint_python_cmd.has_side_effects = true;
         const lint_python_step = b.step("lint-python", "ruff (CI lint-python job)");
@@ -789,6 +809,7 @@ pub fn build(b: *std.Build) void {
         // The Python suites under scripts/ and tools/ are stdlib-only and
         // network-free, and a suite nothing runs cannot catch a regression.
         const test_python_cmd = b.addSystemCommand(&.{ "bash", "scripts/test-python.sh" });
+        pinEnv(test_python_cmd);
         test_python_cmd.setCwd(repo_cwd);
         test_python_cmd.has_side_effects = true;
         const test_python_step = b.step("test-python", "Python unit tests under scripts/ and tools/ (CI python-tests job)");
@@ -799,6 +820,7 @@ pub fn build(b: *std.Build) void {
         // against a scratch store, so the runbook in docs/DURABILITY.md is
         // exercised rather than described.
         const conv_backup_cmd = b.addSystemCommand(&.{ "bash", "scripts/conv-store-backup.sh", "--self-test" });
+        pinEnv(conv_backup_cmd);
         conv_backup_cmd.setCwd(repo_cwd);
         conv_backup_cmd.has_side_effects = true;
         const conv_backup_step = b.step("conv-store-backup-test", "Conversation store backup + restore self-test (docs/DURABILITY.md)");
@@ -808,6 +830,7 @@ pub fn build(b: *std.Build) void {
         // bun + Tailwind outputs, @embedFile'd or shipped as-is. CI's lint-web
         // job regenerates and byte-compares them.
         const web_artifacts_cmd = b.addSystemCommand(&.{ "bash", "scripts/check-web-artifacts.sh" });
+        pinEnv(web_artifacts_cmd);
         web_artifacts_cmd.setCwd(repo_cwd);
         web_artifacts_cmd.has_side_effects = true;
         const web_artifacts_step = b.step("check-web", "Committed browser bundles and stylesheets match a fresh build (CI lint-web job)");
@@ -817,6 +840,7 @@ pub fn build(b: *std.Build) void {
         // CI's fmt-check job runs the same script, so the pins that make a
         // Docker build reproducible fail locally too, not only after a push.
         const check_pins_cmd = b.addSystemCommand(&.{ "bash", "scripts/check-pins.sh" });
+        pinEnv(check_pins_cmd);
         check_pins_cmd.setCwd(repo_cwd);
         check_pins_cmd.has_side_effects = true;
         const check_pins_step = b.step("check-pins", "Zig / Debian / SOURCE_DATE_EPOCH pins agree (CI fmt-check job)");
@@ -826,6 +850,7 @@ pub fn build(b: *std.Build) void {
         // compiles the engine twice and needs its own CI job, not every
         // contributor's gate.
         const reproducible_cmd = b.addSystemCommand(&.{ "bash", "scripts/check-reproducible.sh" });
+        pinEnv(reproducible_cmd);
         reproducible_cmd.setCwd(repo_cwd);
         reproducible_cmd.has_side_effects = true;
         const reproducible_step = b.step("check-reproducible", "Build twice from different paths and byte-compare (CI reproducible-build job)");
