@@ -319,7 +319,12 @@ pub fn nextCluster(s: []const u8, i: usize) Cluster {
 }
 
 /// Longest prefix of `s` with byte length ≤ `max_bytes` that does not split a
-/// UTF-8 sequence. Invalid trailing bytes that cannot complete a character are
+/// UTF-8 sequence, and does not end inside a grapheme cluster either: a cut
+/// after the base letter of an NFD `e` plus combining acute would leave plain
+/// `e` where the text had `é`, and a cut between a ZWJ chain or a regional
+/// indicator pair would leave half a glyph. The cluster walk (`nextCluster`)
+/// is the authority for where a user-perceived character ends, the same rule
+/// `displayWidth` uses. Invalid trailing bytes that cannot complete a character are
 /// dropped, and an invalid interior byte ends the prefix before it: a cut
 /// after `a\xffb` must not return the invalid bytes as a valid title string.
 /// Used by display truncation and metadata sanitization.
@@ -361,6 +366,24 @@ pub fn utf8BytePrefix(s: []const u8, max_bytes: usize) []const u8 {
         if (i + seq_len > len) return s[0..i];
         if (!std.unicode.utf8ValidateSlice(s[i..][0..seq_len])) return s[0..i];
         i += seq_len;
+    }
+    // A codepoint-clean cut can still land inside a grapheme cluster that
+    // continues past `cap` in the full string (the combining mark of an NFD
+    // letter, the second half of a flag, a ZWJ-joined emoji). Walk clusters
+    // over the whole string and keep only whole clusters that fit, so the
+    // prefix never ends mid-cluster by changing or halving a character.
+    // Invalid bytes already ended the prefix above; `nextCluster` steps them
+    // one at a time, so this walk always advances.
+    if (len < s.len) {
+        var cluster_end: usize = 0;
+        var ci: usize = 0;
+        while (ci < len) {
+            const cluster = nextCluster(s, ci);
+            if (cluster.end > len) break;
+            cluster_end = cluster.end;
+            ci = cluster.end;
+        }
+        len = cluster_end;
     }
     return s[0..len];
 }
@@ -1049,6 +1072,22 @@ test "utf8BytePrefix does not split multi-byte characters" {
     // Interior invalid byte before an ASCII cut: prefix ends before it.
     try std.testing.expectEqualStrings("a", utf8BytePrefix("a\xffb", 3));
     try std.testing.expect(std.unicode.utf8ValidateSlice(utf8BytePrefix("a\xffb", 3)));
+}
+
+test "utf8BytePrefix does not end inside a grapheme cluster" {
+    // NFD e + combining acute (U+0301): cap 5 keeps the base letter alone
+    // under a codepoint cut, which reads as plain e. Grapheme cut drops it.
+    try std.testing.expectEqualStrings("caf", utf8BytePrefix("cafe\xcc\x81", 5));
+    try std.testing.expectEqualStrings("cafe\xcc\x81", utf8BytePrefix("cafe\xcc\x81", 6));
+    // Regional indicator pair: cap after the first indicator must not keep
+    // half a flag.
+    try std.testing.expectEqualStrings("", utf8BytePrefix("\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5", 4));
+    try std.testing.expectEqualStrings("a", utf8BytePrefix("a\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5", 5));
+    // ZWJ chain: a cut after the first emoji plus its ZWJ must not keep a
+    // dangling joiner or half the sequence.
+    const family = "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9";
+    try std.testing.expectEqualStrings("", utf8BytePrefix(family, 7));
+    try std.testing.expectEqualStrings(family, utf8BytePrefix(family, family.len));
 }
 
 test "displayWidth ZWJ emoji sequence is one glyph" {

@@ -130,11 +130,14 @@ pub const SamplingParams = struct {
     /// Store a stop sequence, decoding JSON escapes (`"\\n"` → newline) into
     /// inline storage. Falls back to the raw slice when there are no escapes or
     /// the decoded form exceeds `stop_seq_max_len` (raw matching still works
-    /// for escape-free sequences).
+    /// for escape-free sequences). The cap is on the decoded byte length, not
+    /// the raw length: a `\uXXXX` escape is six raw bytes for at most four
+    /// decoded bytes, so gating on raw length dropped every stop whose
+    /// escaped spelling ran past 64 bytes even when its decoded form fit
+    /// (twenty `\u00e9` sequences decode to 40 bytes and must stop).
     fn setStopSeq(self: *SamplingParams, idx: usize, raw: []const u8) void {
         self.stop[idx] = raw;
         if (std.mem.findScalar(u8, raw, '\\') == null) return;
-        if (raw.len > stop_seq_max_len) return;
         const decoded = jsonUnescapeInto(&self.stop_storage[idx], raw) orelse return;
         self.stop[idx] = decoded;
     }
@@ -2242,6 +2245,25 @@ test "matchesStop" {
     try std.testing.expect(s.matchesStop("hello world END"));
     try std.testing.expect(!s.matchesStop("hello world"));
     try std.testing.expect(s.matchesStop("END"));
+}
+
+test "parseSampling decodes long escaped stop whose decoded form fits" {
+    // Twenty \u00e9 escapes: 120 raw bytes, 40 decoded bytes. Gating on raw
+    // length left the raw backslash spelling in place, which never matches
+    // generated text ending in the decoded characters.
+    var s = SamplingParams{};
+    parseSampling(&s, "{\"stop\":[\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9" ++
+        "\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9" ++
+        "\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9" ++
+        "\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"]}");
+    try std.testing.expectEqual(@as(u32, 1), s.n_stop);
+    const expected: [20][2]u8 = @splat(.{ 0xc3, 0xa9 });
+    try std.testing.expectEqualStrings(std.mem.sliceAsBytes(&expected), s.stop[0].?);
+    var haystack_buf: [44]u8 = undefined;
+    @memcpy(haystack_buf[0..4], "text");
+    @memcpy(haystack_buf[4..], std.mem.sliceAsBytes(&expected));
+    try std.testing.expect(s.matchesStop(&haystack_buf));
+    try std.testing.expect(!s.matchesStop("text"));
 }
 
 test "matchesStop ignores empty sequence" {

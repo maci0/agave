@@ -49,7 +49,7 @@ def find_root() -> Path:
 
 def parse_bun_lock(root: Path) -> list[dict]:
     """Components from bun.lock (JSONC with trailing commas)."""
-    text = (root / "bun.lock").read_text()
+    text = (root / "bun.lock").read_text(encoding="utf-8")
     data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
     components = []
     for value in data.get("packages", {}).values():
@@ -78,7 +78,7 @@ def parse_bun_lock(root: Path) -> list[dict]:
 def parse_uv_lock(path: Path) -> list[dict]:
     """Components from one uv.lock (virtual project root excluded)."""
     components = []
-    for block in re.split(r"\n\[\[package\]\]\n?", path.read_text())[1:]:
+    for block in re.split(r"\n\[\[package\]\]\n?", path.read_text(encoding="utf-8"))[1:]:
         name_match = re.search(r'^name = "([^"]+)"', block, re.MULTILINE)
         if not name_match:
             continue
@@ -111,7 +111,7 @@ def parse_actions(root: Path) -> list[dict]:
     paths = sorted((root / ".github" / "workflows").glob("*.yml"))
     paths += sorted((root / ".github" / "actions").glob("*/action.yml"))
     for path in paths:
-        for match in re.finditer(r"uses:\s*([\w./-]+)@([0-9a-f]{40})", path.read_text()):
+        for match in re.finditer(r"uses:\s*([\w./-]+)@([0-9a-f]{40})", path.read_text(encoding="utf-8")):
             name, sha = match.group(1), match.group(2)
             purl = f"pkg:githubactions/{name}@{sha}"
             seen[purl] = {
@@ -139,11 +139,11 @@ def build_sbom(root: Path) -> dict:
         by_purl.setdefault(component["bom-ref"], component)
     components = [by_purl[purl] for purl in sorted(by_purl)]
 
-    zon = (root / "build.zig.zon").read_text()
+    zon = (root / "build.zig.zon").read_text(encoding="utf-8")
     version_match = re.search(r'\.version = "([^"]+)"', zon)
     version = version_match.group(1) if version_match else "0.0.0"
 
-    digest = hashlib.sha256("\n".join(c["bom-ref"] for c in components).encode()).hexdigest()
+    digest = hashlib.sha256("\n".join(c["bom-ref"] for c in components).encode(encoding="utf-8")).hexdigest()
     serial = str(uuid.UUID(digest[:32]))
     return {
         "bomFormat": "CycloneDX",
@@ -169,7 +169,7 @@ def main() -> int:
     args = sys.argv[1:]
     root = find_root()
     if args[:1] == ["--check"]:
-        expected = (root / "sbom.cdx.json").read_text()
+        expected = (root / "sbom.cdx.json").read_text(encoding="utf-8")
         actual = json.dumps(build_sbom(root), indent=2) + "\n"
         if actual != expected:
             print(
