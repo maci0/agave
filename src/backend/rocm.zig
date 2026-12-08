@@ -762,6 +762,7 @@ pub const RocmBackend = struct {
     /// init; an op that reaches here with a kernel missing from the HSACO
     /// fails closed instead of logging a launch error and leaving garbage.
     fn launch(self: *RocmBackend, func: HipFunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
+        if (grid == 0) return;
         if (func == null) @panic("ROCm: kernel missing from the embedded HSACO, rebuild with `zig build amdgcn`");
         hipCheckOrPanic(self.hipLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, null, params, null), "hipLaunchKernel");
     }
@@ -775,6 +776,7 @@ pub const RocmBackend = struct {
     /// y[n] = W[n,k] @ x[k]. GPU kernels for F32, BF16, F16, Q8_0, Q4_0,
     /// Q4_K, Q5_K, Q6_K, FP8_E4M3, FP8_E5M2; other dtypes panic.
     pub fn gemv(self: *RocmBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const func = switch (w.dtype) {
             .f32 => self.fn_gemv_f32,
             .bf16 => self.fn_gemv_bf16,
@@ -826,6 +828,7 @@ pub const RocmBackend = struct {
 
     /// GPTQ INT4 GEMV: y[row] = dot(dequant(qweight[row,:]), x)
     pub fn gemvGptq(self: *RocmBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_gptq orelse @panic("ROCm gemvGptq: kernel not loaded");
         const words_per_row = k / 8;
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
@@ -849,6 +852,7 @@ pub const RocmBackend = struct {
 
     /// AWQ INT4 GEMV: y[col] = sum_k dequant(qweight[k, col]) * x[k]
     pub fn gemvAwq(self: *RocmBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_awq orelse @panic("ROCm gemvAwq: kernel not loaded");
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
@@ -873,6 +877,7 @@ pub const RocmBackend = struct {
     /// w_q: uint8 [n_out, k_in/2], scale/zero: bf16 [n_out, k_in/group_size].
     /// Dequant: w = (nibble - zero) * scale. Kernel uses NR=4 row parallelism.
     pub fn gemvHqq(self: *RocmBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_hqq orelse @panic("ROCm gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
         const n_groups = @divCeil(k, group_size);
@@ -1001,6 +1006,7 @@ pub const RocmBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *RocmBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
+        if (out_dim == 0) return;
         const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
         const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         var d_x = self.getInputBuf(x, in_dim * @sizeOf(f32));
@@ -1091,6 +1097,7 @@ pub const RocmBackend = struct {
 
     /// Embedding lookup, CPU is faster than GPU dispatch for single-row read.
     pub fn embLookup(self: *RocmBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        if (dim == 0) return;
         self.flushActivations();
         self.cpu.embLookup(table, token_id, output, dim);
         self.invalidateAct(output);
@@ -1109,6 +1116,7 @@ pub const RocmBackend = struct {
 
     /// NVFP4 SafeTensors GEMV.
     pub fn gemvNvfp4St(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(w_packed), n * k / 2);
         var d_s = self.getOrUpload(@ptrCast(w_scale), n * k / 16);
@@ -1125,6 +1133,7 @@ pub const RocmBackend = struct {
     /// MLX affine quantized GEMV. Only the 4-bit, group-64 kernel exists on
     /// ROCm; any other bit width or group size panics.
     pub fn gemvMlxQ(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         if (bits != 4 or gs != mlx_ops.mlx_group_size)
             std.debug.panic("ROCm MLX GEMV: no kernel for bits={d} group_size={d} (only 4-bit, group {d})", .{ bits, gs, mlx_ops.mlx_group_size });
         const gpr = @divCeil(k, mlx_ops.mlx_group_size);
@@ -1143,12 +1152,14 @@ pub const RocmBackend = struct {
         self.launch(self.fn_gemv_mlx_q4, @intCast(n), block_size, reduction_smem, &params);
     }
     pub fn gemvMlxQGpu(self: *RocmBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, b: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
     }
 
     /// MXFP4 SafeTensors GEMV. The ROCm kernel decodes FP8 E4M3 scales over
     /// groups of 16 only; `gs` 0 means that default. Anything else panics.
     pub fn gemvMxfp4St(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, scale_fmt: mlx_ops.Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         if ((gs != 0 and gs != mlx_ops.mxfp4_group_size) or scale_fmt != .fp8_e4m3)
             std.debug.panic("ROCm MXFP4 GEMV: no kernel for group_size={d} scale={s} (only {d}, fp8_e4m3)", .{ gs, @tagName(scale_fmt), mlx_ops.mxfp4_group_size });
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));

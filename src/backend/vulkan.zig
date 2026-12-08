@@ -1901,6 +1901,7 @@ pub const VulkanBackend = struct {
     /// `max_workgroups_per_dim`. Shaders that index by workgroup must use
     /// `gl_WorkGroupID.y * 65535 + gl_WorkGroupID.x`.
     fn dispatchWorkgroups(self: *VulkanBackend, n_groups: u32) void {
+        if (n_groups == 0) return;
         const gy = @divCeil(n_groups, max_workgroups_per_dim);
         const gx = @min(n_groups, max_workgroups_per_dim);
         self.vkCmdDispatch(self.cmd_buf, gx, gy, 1);
@@ -2045,6 +2046,7 @@ pub const VulkanBackend = struct {
 
     /// y[n] = W[n,k] @ x[k]. Native GPU dispatch for supported dtypes.
     pub fn gemv(self: *VulkanBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const pipe = switch (w.dtype) {
             .f32 => self.pipe_gemv_f32,
             .q8_0 => self.pipe_gemv_q8_0,
@@ -2140,6 +2142,7 @@ pub const VulkanBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
+        if (out_dim == 0) return;
         const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
         const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         const x_sz = in_dim * @sizeOf(f32);
@@ -2265,6 +2268,7 @@ pub const VulkanBackend = struct {
 
     /// Embedding lookup via GPU shader (eliminates CPU fallback).
     pub fn embLookup(self: *VulkanBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        if (dim == 0) return;
         const output_sz = dim * @sizeOf(f32);
         self.syncHostRanges(&.{}, &.{HostRange.of(output, output_sz)});
         const dtype_id: u32 = switch (table.dtype) {
@@ -2322,6 +2326,7 @@ pub const VulkanBackend = struct {
         conv_ch: usize,
         d_conv: usize,
     ) void {
+        if (conv_ch == 0 or d_conv == 0) return;
         const conv_ch_sz = conv_ch * @sizeOf(f32);
         const state_sz = (d_conv - 1) * conv_ch * @sizeOf(f32);
         const conv_w_sz = d_conv * conv_ch * @sizeOf(f32);
@@ -2379,6 +2384,7 @@ pub const VulkanBackend = struct {
 
     /// NVFP4 SafeTensors GEMV.
     pub fn gemvNvfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
         const nk = std.math.mul(usize, n, k) catch return;
         const w_sz = nk / 2;
@@ -2402,6 +2408,7 @@ pub const VulkanBackend = struct {
     /// MLX affine quantized GEMV. Only the 4-bit, group-64 shader exists on
     /// Vulkan; any other bit width or group size panics.
     pub fn gemvMlxQ(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         if (bits != 4 or gs != mlx_ops.mlx_group_size)
             std.debug.panic("Vulkan MLX GEMV: no shader for bits={d} group_size={d} (only 4-bit, group {d})", .{ bits, gs, mlx_ops.mlx_group_size });
         const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
@@ -2427,6 +2434,7 @@ pub const VulkanBackend = struct {
         self.downloadF32(y_pool.mem, y, n);
     }
     pub fn gemvMlxQGpu(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, b: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
     }
 
@@ -2434,6 +2442,7 @@ pub const VulkanBackend = struct {
     /// Weights are uploaded through the activation pool, not the weight cache,
     /// so SSD-streamed expert slices at reused host addresses stay coherent.
     pub fn gemvMxfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         const group_size: u32 = @intCast(@max(gs, mxfp4_min_group_size));
         const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch return) / @as(usize, group_size);
         const wpg = @as(usize, group_size) / 8;
@@ -2461,11 +2470,13 @@ pub const VulkanBackend = struct {
         self.downloadF32(y_pool.mem, y, n);
     }
     pub fn gemvMxfp4StGpu(self: *VulkanBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
     /// GPTQ INT4 GEMV on Vulkan GPU.
     pub fn gemvGptq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const words_per_row = k / 8;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
@@ -2493,6 +2504,7 @@ pub const VulkanBackend = struct {
 
     /// AWQ INT4 GEMV on Vulkan GPU.
     pub fn gemvAwq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = k * (n / 8) * @sizeOf(u32);
@@ -2520,6 +2532,7 @@ pub const VulkanBackend = struct {
     /// HQQ INT4 GEMV on Vulkan GPU.
     /// w_q: packed uint8 nibbles [n * k/2], scale/zero: bf16 packed two-per-u32 [n * k/group_size].
     pub fn gemvHqq(self: *VulkanBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const wq_sz = n * (k / 2); // bytes: 2 nibbles per byte

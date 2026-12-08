@@ -984,6 +984,7 @@ pub const MetalBackend = struct {
     /// Dispatch threadgroups with a memory barrier (unless batch_mode is active,
     /// in which case the barrier is deferred until endBatch).
     fn endEncodeThreadgroups(self: *MetalBackend, enc: objc.id, n_groups: usize, tg_size: usize) void {
+        if (n_groups == 0) return;
         objc.msgSend(void, enc, objc.sel("dispatchThreadgroups:threadsPerThreadgroup:"), .{
             mtlSize1D(n_groups), mtlSize1D(tg_size),
         });
@@ -992,6 +993,7 @@ pub const MetalBackend = struct {
 
     /// Dispatch grid_size threads (1-D) with conditional barrier.
     fn endEncode1D(self: *MetalBackend, enc: objc.id, pipeline: objc.id, grid_size: usize) void {
+        if (grid_size == 0) return;
         const max_tpg = objc.msgSend(
             objc.NSUInteger,
             pipeline,
@@ -1105,6 +1107,7 @@ pub const MetalBackend = struct {
     /// y[n] = W[n,k] @ x[k].  Dispatches a Metal kernel per supported dtype.
     /// IQ2_XXS uses a native Metal kernel. Other IQ2/IQ3/IQ1 codebook formats are not yet implemented.
     pub fn gemv(self: *MetalBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         // Label the encoder so kernel names appear in Metal System Trace (xctrace GPU profiling)
         self.active_pipeline_label = switch (w.dtype) {
             .f32 => "gemv_f32",
@@ -1371,6 +1374,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
+        if (n_ff == 0) return;
         const w_bytes = weightBytes(.q8_0, n_ff, n_embd);
         const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
         const gate_ref = self.getBufRef(w_gate, w_bytes);
@@ -2101,6 +2105,7 @@ pub const MetalBackend = struct {
     /// Transposed GEMV: y[out_dim] = W^T @ x[in_dim] for Q8_0 3D multi-head weights.
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     pub fn gemvT(self: *MetalBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
+        if (out_dim == 0) return;
         const x_ref = self.getBufRef(@ptrCast(x), in_dim * @sizeOf(f32));
         const blocks_per_row = @divCeil(out_dim, simd_width);
         const w_bytes = in_dim * blocks_per_row * q8_0_block_bytes;
@@ -2236,6 +2241,7 @@ pub const MetalBackend = struct {
 
     /// Embedding lookup is a single-row read; CPU is faster than GPU dispatch overhead.
     pub fn embLookup(self: *MetalBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        if (dim == 0) return;
         if (self.active_cmd != null) self.sync();
         var cpu = CpuBackend{ .pool = self.pool };
         cpu.embLookup(table, token_id, output, dim);
@@ -2276,6 +2282,7 @@ pub const MetalBackend = struct {
     /// Weight nibbles and FP8 E4M3 scales are in separate buffers.
     /// One threadgroup per output row, 256 threads per threadgroup.
     pub fn gemvNvfp4St(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const w_bytes = n * (k / 2);
         const s_bytes = n * (k / 16);
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
@@ -2301,6 +2308,7 @@ pub const MetalBackend = struct {
     /// `gemvMlxQGpu` is the native-Metal path for the 3-buffer MLX-Q layout
     /// (packed u32 weights + bf16 scales + bf16 biases, group_size=64).
     pub fn gemvMlxQ(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         if (self.active_cmd != null) self.sync();
         var cpu = CpuBackend{ .pool = self.pool };
         cpu.gemvMlxQ(x, weight, scales, biases, y, n, k, bits, gs);
@@ -2312,6 +2320,7 @@ pub const MetalBackend = struct {
     /// access the data without page-fault risk from OS eviction.
     /// Verified: produces L0 norms identical to CPU (hidden2=1.92, q_comp=1.21).
     pub fn gemvMlxQGpu(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         const actual_gs: u32 = if (gs > 0) gs else 64;
         const gpr: usize = (k + @as(usize, actual_gs) - 1) / @as(usize, actual_gs);
         const wpg: usize = @as(usize, actual_gs) * @as(usize, bits) / 32;
@@ -2347,6 +2356,7 @@ pub const MetalBackend = struct {
 
     /// GPU-native MXFP4 SafeTensors GEMV for heap-resident weight data.
     pub fn gemvMxfp4StGpu(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         const gpr: usize = @divCeil(k, gs);
         const wpg: usize = gs / 8;
         const w_bytes = n * gpr * wpg * 4;
@@ -2376,6 +2386,7 @@ pub const MetalBackend = struct {
     /// U32-packed nibbles with FP8 E4M3 per-group scales (no bias).
     /// group_size=16, 2 words per group (8 nibbles per word × 2 = 16 values).
     pub fn gemvMxfp4St(self: *MetalBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         if (self.active_cmd != null) self.sync();
         var cpu = CpuBackend{ .pool = self.pool };
         cpu.gemvMxfp4St(x, weight, scale, y, n, k, gs, sf);
@@ -2383,6 +2394,7 @@ pub const MetalBackend = struct {
 
     /// GPTQ INT4 GEMV on Metal GPU.
     pub fn gemvGptq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const words_per_row = k / 8;
         const n_groups = @divCeil(k, group_size);
 
@@ -2411,6 +2423,7 @@ pub const MetalBackend = struct {
     /// HQQ INT4 GEMV on Metal GPU.
     /// w_q: [n, k/2] packed nibbles; scale/zero: [n, k/group_size] bf16 stored as u8 pairs.
     pub fn gemvHqq(self: *MetalBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
 
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
@@ -2437,6 +2450,7 @@ pub const MetalBackend = struct {
 
     /// AWQ INT4 GEMV on Metal GPU.
     pub fn gemvAwq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
 

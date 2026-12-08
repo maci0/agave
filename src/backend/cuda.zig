@@ -1283,6 +1283,7 @@ pub const CudaBackend = struct {
     }
 
     fn launch(self: *CudaBackend, func: CUfunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
+        if (grid == 0) return;
         if (func == null) @panic("CUDA: kernel missing from the embedded PTX, rebuild with `zig build ptx -Dcuda-sm=sm_120`");
         cuCheckOrPanic(self.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, self.stream, params, null), "cuLaunchKernel");
     }
@@ -1296,6 +1297,7 @@ pub const CudaBackend = struct {
     /// y[n] = W[n,k] @ x[k]. GPU kernels for F32, BF16, F16, Q8_0, Q4_0,
     /// Q4_K, Q5_K, Q6_K, FP8_E4M3, FP8_E5M2; unsupported dtypes panic.
     pub fn gemv(self: *CudaBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         // UMA (sm_121): PTX register spilling corrupts q4/q5/q6 GEMV output; CPU path is required.
         const func = switch (w.dtype) {
             .f32 => self.fn_gemv_f32,
@@ -1434,6 +1436,7 @@ pub const CudaBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
+        if (n_ff == 0) return;
         self.fusedFfnGateUp(self.fn_fused_ffn_q8, .q8_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
@@ -1447,21 +1450,25 @@ pub const CudaBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
+        if (n_ff == 0) return;
         self.fusedFfnGateUp(self.fn_fused_ffn_gelu_q8, .q8_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN gate+up GEMV with SiLU for Q4_K weights.
     pub fn fusedFfnGateUpSiluQ4K(self: *CudaBackend, x: [*]const f32, w_gate: [*]const u8, w_up: [*]const u8, ff_out: [*]f32, n_ff: usize, n_embd: usize) void {
+        if (n_ff == 0) return;
         self.fusedFfnGateUp(self.fn_fused_ffn_q4k, .q4_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN gate+up GEMV with SiLU for Q5_K weights.
     pub fn fusedFfnGateUpSiluQ5K(self: *CudaBackend, x: [*]const f32, w_gate: [*]const u8, w_up: [*]const u8, ff_out: [*]f32, n_ff: usize, n_embd: usize) void {
+        if (n_ff == 0) return;
         self.fusedFfnGateUp(self.fn_fused_ffn_q5k, .q5_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN gate+up GEMV with SiLU for Q6_K weights.
     pub fn fusedFfnGateUpSiluQ6K(self: *CudaBackend, x: [*]const f32, w_gate: [*]const u8, w_up: [*]const u8, ff_out: [*]f32, n_ff: usize, n_embd: usize) void {
+        if (n_ff == 0) return;
         self.fusedFfnGateUp(self.fn_fused_ffn_q6k, .q6_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
@@ -1889,6 +1896,7 @@ pub const CudaBackend = struct {
 
     /// Transposed GEMV: y[out_dim] = W^T @ x[in_dim] for Q8_0 3D weights.
     pub fn gemvT(self: *CudaBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
+        if (out_dim == 0) return;
         const w_bytes = (out_dim * in_dim / quant.quant_block_elems) * quant.q8_0_block_bytes;
         var d_x = self.getInputBuf(x, in_dim * @sizeOf(f32));
         var d_w = self.getOrUpload(w, w_bytes);
@@ -1977,6 +1985,7 @@ pub const CudaBackend = struct {
 
     /// Embedding lookup, CPU is faster than GPU dispatch for single-row read.
     pub fn embLookup(self: *CudaBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        if (dim == 0) return;
         self.flushActivations();
         self.cpu.embLookup(table, token_id, output, dim);
         self.invalidateAct(output);
@@ -1995,6 +2004,7 @@ pub const CudaBackend = struct {
 
     /// NVFP4 SafeTensors GEMV: packed nibbles + FP8 E4M3 scales, group_size=16.
     pub fn gemvNvfp4St(self: *CudaBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(weight, n * (k / 2));
         var d_s = self.getOrUpload(scale, n * (k / 16));
@@ -2068,6 +2078,7 @@ pub const CudaBackend = struct {
 
     /// MLX affine quantized GEMV: packed int (4/6/8-bit) + BF16 scales/biases, group_size=64.
     pub fn gemvMlxQ(self: *CudaBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         const mlx_group_size: usize = mlx_ops.mlx_group_size;
         if (gs != mlx_group_size) std.debug.panic("CUDA MLX GEMV: no kernel for group_size={d} (only {d})", .{ gs, mlx_group_size });
         const gpr = @divCeil(k, mlx_group_size);
@@ -2098,6 +2109,7 @@ pub const CudaBackend = struct {
         self.syncGemvOutput(y, n);
     }
     pub fn gemvMlxQGpu(self: *CudaBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, b: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
     }
 
@@ -2105,6 +2117,7 @@ pub const CudaBackend = struct {
     /// Group size and scale format come from the caller (16/E4M3 for NVIDIA
     /// MXFP4, 32/E8M0 for MLX community experts and DeepSeek-V4-Flash-0731).
     pub fn gemvMxfp4St(self: *CudaBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs_in: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         const mxfp4_gs: usize = if (gs_in > 0) gs_in else mlx_ops.mxfp4_group_size;
         const gpr = @divCeil(k, mxfp4_gs);
         const wpg: usize = mxfp4_gs * 4 / 32; // nibbles per group / 8 per word
@@ -2131,6 +2144,7 @@ pub const CudaBackend = struct {
         self.syncGemvOutput(y, n);
     }
     pub fn gemvMxfp4StGpu(self: *CudaBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: @import("../ops/mlx.zig").Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
@@ -2218,6 +2232,7 @@ pub const CudaBackend = struct {
 
     /// GPTQ INT4 GEMV on CUDA GPU.
     pub fn gemvGptq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_gptq orelse @panic("CUDA gemvGptq: kernel not loaded");
         const words_per_row = k / 8;
         const n_groups = @divCeil(k, group_size);
@@ -2241,6 +2256,7 @@ pub const CudaBackend = struct {
 
     /// AWQ INT4 GEMV on CUDA GPU.
     pub fn gemvAwq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_awq orelse @panic("CUDA gemvAwq: kernel not loaded");
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
@@ -2266,6 +2282,7 @@ pub const CudaBackend = struct {
     /// w_q: uint8 [n_out, k_in/2], scale/zero: bf16 [n_out, k_in/group_size].
     /// Dequant: w = (nibble - zero) * scale. Kernel uses NR=4 row parallelism.
     pub fn gemvHqq(self: *CudaBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const func = self.fn_gemv_hqq orelse @panic("CUDA gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
         const n_groups = @divCeil(k, group_size);

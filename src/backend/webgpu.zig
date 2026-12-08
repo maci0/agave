@@ -1035,6 +1035,7 @@ pub const WebGpuBackend = struct {
     /// Central dispatch: create bind group, encode compute pass into deferred encoder.
     /// Accumulates dispatches, submit happens at submitPending()/sync().
     fn dispatchCompute(self: *WebGpuBackend, pipe: PipelineInfo, entries: []const WGPUBindGroupEntry, workgroups_x: u32) void {
+        if (workgroups_x == 0) return;
         var bg_desc = WGPUBindGroupDescriptor{
             .layout = pipe.bind_group_layout,
             .entry_count = entries.len,
@@ -1277,6 +1278,7 @@ pub const WebGpuBackend = struct {
     /// move a vocab table to the device for it, which is the same call Metal
     /// makes.
     pub fn embLookup(self: *WebGpuBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
+        if (dim == 0) return;
         const row_dtype: DType = switch (table.dtype) {
             .f32 => .f32,
             .q8_0 => .q8_0,
@@ -1296,6 +1298,7 @@ pub const WebGpuBackend = struct {
 
     /// General matrix-vector multiply: y[n] = W[n,k] @ x[k]. Dispatches by quant type.
     pub fn gemv(self: *WebGpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const x_size = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemv: size overflows usize");
         const y_size = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("WebGPU gemv: size overflows usize");
         const x_buf = self.getOrUpload(@ptrCast(x), x_size);
@@ -1768,6 +1771,7 @@ pub const WebGpuBackend = struct {
     /// W is stored as [in_dim rows, out_dim cols] in Q8_0 blocks.
     /// One workgroup per output element, threads stride over input rows.
     pub fn gemvT(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, y: [*]f32, out_dim: usize, in_dim: usize) void {
+        if (out_dim == 0) return;
         const blocks_per_row = @divCeil(out_dim, backend_mod.quant_block_elems);
         const row_bytes = blocks_per_row * backend_mod.q8_0_block_bytes;
         const x_size = in_dim * @sizeOf(f32);
@@ -1798,6 +1802,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvNvfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+        if (n == 0) return;
         const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
         const nk = std.math.mul(usize, n, k) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
         const w_sz = nk / 2;
@@ -1829,6 +1834,7 @@ pub const WebGpuBackend = struct {
 
     /// MLX affine GEMV. Only the 4-bit, group-size-64 shader exists; other shapes panic.
     pub fn gemvMlxQ(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, w_biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
+        if (n == 0) return;
         if (bits != 4 or gs != mlx_ops.mlx_group_size)
             std.debug.panic("WebGPU gemvMlxQ: unsupported bits={d} group_size={d}", .{ bits, gs });
         const x_sz = k * @sizeOf(f32);
@@ -1874,6 +1880,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvMxfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
+        if (n == 0) return;
         const group_size: u32 = @intCast(@max(gs, mxfp4_min_group_size));
         const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch @panic("WebGPU gemvMxfp4St: size overflows usize")) / @as(usize, group_size);
         const wpg = @as(usize, group_size) / 8;
@@ -1937,6 +1944,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvGptq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const words_per_row = k / 8;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
@@ -1973,6 +1981,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn gemvAwq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const w_sz = k * (n / 8) * @sizeOf(u32);
@@ -2010,6 +2019,7 @@ pub const WebGpuBackend = struct {
     /// HQQ INT4 GEMV on WebGPU.
     /// w_q: packed uint8 nibbles [n * k/2], scale/zero: bf16 packed two-per-u32 [n * k/group_size].
     pub fn gemvHqq(self: *WebGpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
         const x_sz = k * @sizeOf(f32);
         const wq_sz = n * (k / 2); // packed nibbles: 2 per byte
@@ -2055,6 +2065,7 @@ pub const WebGpuBackend = struct {
     }
 
     pub fn causalConv1dSilu(self: *WebGpuBackend, x: [*]const f32, state: [*]f32, conv_w: [*]const f32, conv_bias: ?[*]const f32, output: [*]f32, conv_ch: usize, d_conv: usize) void {
+        if (conv_ch == 0 or d_conv == 0) return;
         const ch_sz = conv_ch * @sizeOf(f32);
         const state_sz = (d_conv - 1) * conv_ch * @sizeOf(f32);
         const w_sz = d_conv * conv_ch * @sizeOf(f32);
