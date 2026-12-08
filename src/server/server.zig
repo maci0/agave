@@ -181,29 +181,38 @@ fn nanoTimestamp() i96 {
     return sim_clock.nanoNow();
 }
 
-/// PRNG seed from request params, falling back to the injectable clock.
+/// PRNG seed from request params, falling back to the injectable clock
+/// only under a pinned clock; otherwise OS entropy.
+///
+/// A wall-clock seed repeats for two requests in the same nanosecond
+/// only by luck, but it is predictable across processes and repeats
+/// exactly after an NTP step backward lands on a previously seen
+/// nanosecond. Live entropy does not repeat and does not depend on
+/// where the wall clock happens to sit; the effective seed is logged
+/// (`noteAutoSeed`), so a run stays replayable by passing it back.
+/// Under `--sim-clock-ms` the virtual value alone seeds, so replays of
+/// one simulated timeline stay byte-identical.
 fn prngSeedFromSampling(sampling: SamplingParams) u64 {
-    return sampling.seed orelse @as(u64, @truncate(@as(u96, @bitCast(nanoTimestamp()))));
+    if (sampling.seed) |seed| return seed;
+    if (sim_clock.isOverridden()) {
+        return @as(u64, @truncate(@as(u96, @bitCast(nanoTimestamp()))));
+    }
+    var buf: [8]u8 = undefined;
+    g_server.io.random(&buf);
+    return std.mem.readInt(u64, &buf, .little);
 }
 
-/// 2^64 / φ, mixes request id into a clock-derived seed so concurrent
-/// scheduler admits at the same virtual millisecond do not share one PRNG stream.
-const prng_seed_mix_golden: u64 = 0x9E3779B97F4A7C15;
-
 /// Effective scheduler PRNG seed: honor explicit `sampling.seed`, otherwise
-/// derive from sim_clock and request id (not the enqueue-time id alone).
+/// derive from `prngSeedFromSampling`.
 ///
-/// The request id is handed out per connection thread, so its value depends on
-/// the order the kernel happened to accept connections in. Mixing it in makes
-/// an auto-seed depend on host scheduling, which a replay cannot reproduce, so
-/// under a clock override the seed is the virtual-clock value alone: a run then
-/// samples from one stream seeded by the simulated timeline, and replaying the
-/// same timeline replays the same tokens.
+/// Live entropy already decorrelates concurrent admits, so no request-id
+/// mixing is needed (the id also depends on connection arrival order).
+/// Under a clock override the virtual-clock value alone seeds, so a run
+/// samples from one stream seeded by the simulated timeline, and replaying
+/// the same timeline replays the same tokens.
 fn schedulerPrngSeed(req_id: u64, sampling: SamplingParams) u64 {
-    const base = prngSeedFromSampling(sampling);
-    if (sampling.seed != null) return base;
-    if (sim_clock.isOverridden()) return base;
-    return base ^ (req_id *% prng_seed_mix_golden);
+    _ = req_id;
+    return prngSeedFromSampling(sampling);
 }
 
 /// True when a sampled request used a clock-derived seed that is not in
@@ -8324,6 +8333,9 @@ test "recordStreamLatency samples failed streams only" {
 }
 
 test "prngSeedFromSampling uses sim_clock when seed omitted" {
+    // Under a pinned clock the seed is the virtual value alone, so two
+    // requests admitted at the same virtual millisecond get the same
+    // replayable stream regardless of connection arrival order.
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_700_000_000_000);
     const sampling = SamplingParams{};
@@ -8331,18 +8343,22 @@ test "prngSeedFromSampling uses sim_clock when seed omitted" {
     const expected: u64 = @truncate(@as(u96, @bitCast(@as(i96, 1_700_000_000_000) * 1_000_000)));
     try std.testing.expectEqual(expected, seed);
     try std.testing.expectEqual(@as(u64, 99), schedulerPrngSeed(0, .{ .seed = 99 }));
-    // Under an override the seed is the virtual clock alone, so two requests
-    // admitted at the same virtual millisecond get the same replayable stream
-    // regardless of connection arrival order.
     try std.testing.expectEqual(seed, schedulerPrngSeed(7, sampling));
     try std.testing.expectEqual(seed, schedulerPrngSeed(1024, sampling));
 
-    // With the wall clock restored the request id decorrelates concurrent
-    // requests, whose timestamps can collide. The wall clock keeps running
-    // between the two reads, so only the decorrelation is checked, not the
-    // exact value.
+    // With the live clock restored the seed comes from OS entropy, not
+    // the wall clock: two draws differ (a wall-clock seed can repeat
+    // after an NTP step backward), and neither equals the pinned value.
     sim_clock.setOverrideMs(null);
+    var srv: Server = undefined;
+    srv.io = std.testing.io;
+    g_server = &srv;
+    defer g_server = undefined;
     const wall = SamplingParams{};
+    const live_a = prngSeedFromSampling(wall);
+    const live_b = prngSeedFromSampling(wall);
+    try std.testing.expect(live_a != live_b);
+    try std.testing.expect(live_a != expected);
     try std.testing.expect(schedulerPrngSeed(7, wall) != schedulerPrngSeed(8, wall));
 }
 

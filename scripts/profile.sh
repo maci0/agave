@@ -94,7 +94,10 @@ done
 [[ "$METAL" == true ]] && TEMPLATE="Metal System Trace"
 
 TS=$(date +%Y%m%d_%H%M%S)
-TRACE_FILE="${OUTPUT:-$ROOT/.scratch/agave-${TS}.trace}"
+# A wall-clock second-resolution stamp repeats for two runs in the same
+# second (and across an NTP step backward); xctrace would overwrite the
+# first trace. Suffix with the pid so concurrent runs stay distinct.
+TRACE_FILE="${OUTPUT:-$ROOT/.scratch/agave-${TS}-$$.trace}"
 TMP_XML=$(mktemp "$ROOT/.scratch/agave-profile-XXXXXXXXXX")
 trap 'rm -f "$TMP_XML"' EXIT
 

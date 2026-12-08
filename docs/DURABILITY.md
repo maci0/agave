@@ -306,6 +306,15 @@ exceed the real backup interval to be meaningful.
 
 ```cron
 # Hourly backup, freshness checked every run: a nonzero exit is the alert.
+# Pin CRON_TZ=UTC: an unpinned hourly entry follows the host zone, so across a
+# fall-back DST transition the repeated local hour fires twice (two absolute
+# hours apart, or one hour apart for a wall-clock minute inside the repeated
+# hour) and across spring-forward a wall-clock hour is skipped entirely.
+# The hourly cadence is an elapsed-time promise, not a local wall-clock one,
+# and UTC has no DST gaps or repeats. `CRON_TZ` is honored by cronie and
+# Vixie cron; busybox crond ignores it, so set TZ=UTC in the crontab-wide
+# environment there instead.
+CRON_TZ=UTC
 17 * * * * AGAVE_BACKUP_DIR=/mnt/backup/agave $HOME/agave/scripts/conv-store-backup.sh backup
 23 * * * * AGAVE_BACKUP_DIR=/mnt/backup/agave $HOME/agave/scripts/conv-store-backup.sh check
 ```

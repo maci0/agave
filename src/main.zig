@@ -113,10 +113,29 @@ fn milliTimestamp() i64 {
     return sim_clock.monoMilli();
 }
 
-/// Nanoseconds since epoch (wall clock): PRNG seed derivation and
-/// process-unique tags where cross-process uniqueness matters.
+/// Nanoseconds since epoch (wall clock): PRNG seed derivation under a
+/// pinned clock, and process-unique tags where cross-process uniqueness
+/// matters. Live seeds draw OS entropy instead (see `autoSeed`).
 fn nanoTimestamp() i96 {
     return sim_clock.nanoNow();
+}
+
+/// Automatic `--seed` when the user omitted one.
+///
+/// OS entropy, not the wall clock: a wall-clock seed repeats exactly
+/// after an NTP step backward revisits a nanosecond, and is guessable
+/// across processes launched in the same instant. The effective seed is
+/// printed (`[seed] ... (auto; pass --seed to reproduce)`), so a run
+/// stays replayable by passing it back. Under `--sim-clock-ms` the
+/// virtual value seeds alone, so one simulated timeline replays
+/// byte-identically.
+fn autoSeed() u64 {
+    if (sim_clock.isOverridden()) {
+        return @as(u64, @truncate(@as(u96, @bitCast(nanoTimestamp()))));
+    }
+    var buf: [8]u8 = undefined;
+    g_io.random(&buf);
+    return std.mem.readInt(u64, &buf, .little);
 }
 
 /// Elapsed microseconds between two `sim_clock.monoNano()` samples.
@@ -1731,7 +1750,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             };
         },
         .no_kv_cache = res.flag("no-kv-cache"),
-        .seed = parseU64(res.option("seed"), "seed") orelse @as(u64, @truncate(@as(u96, @bitCast(nanoTimestamp())))),
+        .seed = parseU64(res.option("seed"), "seed") orelse autoSeed(),
         .seed_explicit = res.option("seed") != null,
         .kv_type_k = blk: {
             if (res.option("kv-type-k")) |s| break :blk kvTypeOrExit(s, "--kv-type-k");
@@ -6443,6 +6462,23 @@ test "sim clock override is opt-in and drives every reader" {
 
     sim_clock.setOverrideMs(null);
     try std.testing.expect(!sim_clock.isOverridden());
+}
+
+test "autoSeed draws entropy live and the virtual clock when pinned" {
+    defer sim_clock.setOverrideMs(null);
+    g_io = std.testing.io;
+
+    sim_clock.setOverrideMs(1_700_000_000_000);
+    const pinned_expected: u64 = @truncate(@as(u96, @bitCast(@as(i96, 1_700_000_000_000) * 1_000_000)));
+    try std.testing.expectEqual(pinned_expected, autoSeed());
+
+    // Live draws come from OS entropy: two differ, and neither is the
+    // pinned virtual value a wall-clock seed could revisit after a step.
+    sim_clock.setOverrideMs(null);
+    const live_a = autoSeed();
+    const live_b = autoSeed();
+    try std.testing.expect(live_a != live_b);
+    try std.testing.expect(live_a != pinned_expected);
 }
 
 test "preferredSecret empty env does not override CLI" {

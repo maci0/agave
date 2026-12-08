@@ -23,7 +23,7 @@ mkdir -p "$ROOT/.scratch"
 
 TARGET="${1:-agave}"
 DURATION="${2:-25}"
-OUTPUT="${3:-$ROOT/.scratch/agave-gpu-$(date +%Y%m%d_%H%M%S).trace}"
+OUTPUT="${3:-$ROOT/.scratch/agave-gpu-$(date +%Y%m%d_%H%M%S)-$$.trace}"
 
 echo "=================================================="
 echo "agave GPU profiling (Metal System Trace)"

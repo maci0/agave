@@ -68,6 +68,7 @@ import dataclasses
 import io
 import json
 import math
+import os
 import platform
 import re
 import shutil
@@ -968,10 +969,18 @@ def profile_with_instruments(
 
     trace_dir = AGAVE_ROOT / "tests" / "traces"
     trace_dir.mkdir(exist_ok=True)
-    # Nanosecond stamp, not int(time.time()): two profiles launched in the same
-    # second wrote the same name and the second xctrace overwrote the first
-    # trace. Also wall-clock-derived, so an NTP step can repeat a value.
-    trace_path = trace_dir / f"{model.arch}_{model.quant}_{backend}_{time.time_ns()}.trace"
+    # Monotonic nanosecond stamp plus a boot-unique pid, not a wall-clock
+    # stamp: an NTP step backward repeats a wall value and the second
+    # xctrace overwrites the first trace. monotonic_ns still repeats
+    # across reboots on a fast machine, so the pid keeps names unique
+    # within one boot, and the suffix loop keeps them unique on disk
+    # even after a reboot that lands one boot's readings on another's.
+    trace_stamp = f"{time.monotonic_ns()}-{os.getpid()}"
+    trace_path = trace_dir / f"{model.arch}_{model.quant}_{backend}_{trace_stamp}.trace"
+    suffix = 0
+    while trace_path.exists():
+        suffix += 1
+        trace_path = trace_dir / f"{model.arch}_{model.quant}_{backend}_{trace_stamp}-{suffix}.trace"
 
     cmd = [
         "xctrace",
