@@ -4,7 +4,7 @@ Claims in this file are checked against source by the threat-model pass. If one
 disagrees with the code, the code wins; see the docs-vs-code check at the end of
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#4-mitigations-map).
 
-- **Last reviewed:** 2026-12-08 (pass after `48d2d168`: refs re-verified by symbol; `agave.service` confinement and the release SBOM gate recorded in the threat model, with the SBOM explicitly not a signature or digest pin). Prior: follow-up after `46058b19`/`d01df811` (HTTP port collision with distributed ports noted; compose and peer-discovery anchors re-verified; binary hardening claims now in threat model). Prior: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`
+- **Last reviewed:** 2026-12-08 (pass after `07a46502`: every `path:line` ref re-resolved by symbol against the code; the HSTS claim dropped (the listener sends none on plain HTTP, `src/server/http.zig:433-435`), update tag and cleartext-redirect refusals recorded. Prior: pass after `48d2d168`: refs re-verified by symbol; `agave.service` confinement and the release SBOM gate recorded in the threat model, with the SBOM explicitly not a signature or digest pin). Prior: follow-up after `46058b19`/`d01df811` (HTTP port collision with distributed ports noted; compose and peer-discovery anchors re-verified; binary hardening claims now in threat model). Prior: `gemma4` KV-import anchor re-resolved to the function after `79af73d6`
 
 ## Supported versions
 
@@ -59,7 +59,7 @@ trust domain. See T4, T9 in
 (`docker-compose.yml:32`) and requires `AGAVE_API_KEY` (`:36`). The
 distributed ports are not published by compose; a raw `docker run` of the
 image does not get that isolation. Nothing reserves 49454-49456 against
-`--port`/`AGAVE_PORT` (`default_port` `src/main.zig:199`, port parse `src/main.zig:1479`):
+`--port`/`AGAVE_PORT` (`default_port` `src/main.zig:199`, port parse `src/main.zig:1478`):
 setting the HTTP port to a distributed port collides at bind on a
 TP/PP/disagg host instead of being refused up front.
 
@@ -100,14 +100,14 @@ writes over the binary:
   leaves it in place (the delete is a teardown step, `deinit`
   `src/kvcache/tiered.zig:337`).
   Point the tier at a private path, or leave it off. See T11.
-- **CLI output to a terminal is control-wiped.** Remote filenames, tags, and error text printed by `agave update` and `pull` pass through `wipeControls` (`src/update.zig:334`, applied by `writeErr` `src/update.zig:377` and `writeOut` `src/update.zig:383`), so a hostile release or listing name cannot inject terminal escapes into the operator's shell. Paths that reach a log are likewise capped and sanitized (`sanitizePathForLog` `src/display.zig:332`); server access logs strip the query before logging (`splitPathQuery` `src/server/http.zig:280`).
-- **Conversation backup now proves restores and alerts on failure.** The scheduled backup runs `backup`, `check`, then a restore `drill` (`do_drill` `scripts/conv-store-backup.sh:829`) that copies the newest backup to a scratch store, verifies it, and byte-compares it without touching the live store; a failed run fires the `[Unit]` `OnFailure=` alert (`scripts/systemd/agave-conv-store-backup.service:45`) to a greppable journal line rather than compressing silently. Retention expiry is clock-step safe (`retentionExpired` `src/server/conv_store.zig:755`, i128 gap), so a backward clock step cannot make a future-stamped sidecar immortal or expire the only copy early. See T7 in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary) and `docs/DURABILITY.md`.
+- **CLI output to a terminal is control-wiped.** Remote filenames, tags, and error text printed by `agave update` and `pull` pass through `wipeControls` (`src/update.zig:343`, applied by `writeErr` `src/update.zig:386` and `writeOut` `src/update.zig:392`), so a hostile release or listing name cannot inject terminal escapes into the operator's shell. Paths that reach a log are likewise capped and sanitized (`sanitizePathForLog` `src/display.zig:331`); server access logs strip the query before logging (`splitPathQuery` `src/server/http.zig:280`).
+- **Conversation backup now proves restores and alerts on failure.** The scheduled backup runs `backup`, `check`, then a restore `drill` (`do_drill` `scripts/conv-store-backup.sh:858`) that copies the newest backup to a scratch store, verifies it, and byte-compares it without touching the live store; a failed run fires the `[Unit]` `OnFailure=` alert (`scripts/systemd/agave-conv-store-backup.service:45`) to a greppable journal line rather than compressing silently. Retention expiry is clock-step safe (`retentionExpired` `src/server/conv_store.zig:757`, i128 gap), so a backward clock step cannot make a future-stamped sidecar immortal or expire the only copy early. See T7 in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary) and `docs/DURABILITY.md`.
 - **The API key does not constrain what text reaches a prompt, and text
   becomes tool calls.** Anyone who can get a string into a prompt -- a
   retrieved document, a shared conversation, a page someone pastes in --
   can try to make the model emit a `<tool_call>` block, which the server
   parses and hands back for the *caller* to execute
-  (`nextAllowedToolCall` `src/server/server.zig:2167`). No key is involved
+  (`nextAllowedToolCall` `src/server/server.zig:2186`). No key is involved
   in that, and holding the key does not reduce it. The server does stop
   the obvious versions: the tags are stripped from prompt text before the
   model sees it (`collectControlTokens` `src/chat_template.zig:459`,
@@ -115,8 +115,8 @@ writes over the binary:
   500 instead of a raw fallback (`src/server/server.zig:3067`; per-source caps `max_message_bytes` `src/chat_template.zig:31`, `max_tool_result_bytes` `src/chat_template.zig:16`, `max_tool_def_bytes` `src/chat_template.zig:43`, `max_tool_call_id_bytes` `src/chat_template.zig:36`, applied in `messageBody` `src/chat_template.zig:540` and `writeToolDef` `src/chat_template.zig:263`), only a tool the request
   declared survives the parse (`toolCallNameAllowed`
   `src/server/server.zig:2117`), arguments are checked against that tool's declared
-  schema when it carries one (`declaredToolSchema` `src/server/server.zig:2201`, applied in
-  `nextAllowedToolCall` `src/server/server.zig:2167`; `toolArgsConforming`
+  schema when it carries one (`declaredToolSchema` `src/server/server.zig:2202`, applied in
+  `nextAllowedToolCall` `src/server/server.zig:2186`; `toolArgsConforming`
   `src/server/json.zig:316`), and one turn returns at most 32 calls
   (`max_tool_calls_per_response` `src/server/server.zig:122`). What remains is
   the part that matters: a caller that declares a shell or file-write tool
@@ -134,12 +134,12 @@ writes over the binary:
   inject tensors. See T6.
 - **`agave update` overwrites the installed binary.** It is the only code
   path that writes a file the user then executes
-  (`replaceVerified` `src/update.zig:204`, `replaceExecutable` `src/update.zig:485`). The download must be
-  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:137`) and must
-  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:169`; verdict
-  `decide` `src/update.zig:188`), remote tag text with control bytes is rejected
-  (`tagSafe` `src/update.zig:248`, `InvalidTag`), and the asset and its parent directory
-  are fsynced before the success report (`syncFd` `src/durable_file.zig:109`, calls `src/update.zig:231`, `:242`). The
+  (`replaceVerified` `src/update.zig:213`, `replaceExecutable` `src/update.zig:502`). The download must be
+  HTTPS on a GitHub host (`trustedGithubUrl` `src/update.zig:146`) and must
+  match a `.sha256` sidecar (`checksumMatches` `src/update.zig:178`; an https request that redirects to cleartext is refused, `src/update.zig:485`; verdict
+  `decide` `src/update.zig:197`), remote tag text with control bytes is rejected
+  (`tagSafe` `src/update.zig:257`, `InvalidTag`; also refused at asset-name construction, `writeAssetName` `src/update.zig:93`), and the asset and its parent directory
+  are fsynced before the success report (`syncFd` `src/durable_file.zig:109`, calls `src/update.zig:240`, `src/update.zig:251`). The
   sidecar is fetched from
   the same release in the same run and is not signed. That is transfer
   integrity, not publisher identity: anything that controls the release, the
