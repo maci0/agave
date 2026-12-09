@@ -132,6 +132,14 @@ pub fn decodePng(allocator: Allocator, data: []const u8) ImageError!PngImage {
 
     const bpp: usize = if (color_type == color_type_rgba) rgba_channels else rgb_channels;
 
+    const h: usize = height;
+    const w: usize = width;
+    const scanline_len = std.math.mul(usize, w, bpp) catch return error.InvalidImageSize;
+    const raw_size = std.math.mul(usize, h, std.math.add(usize, 1, scanline_len) catch
+        return error.InvalidImageSize) catch return error.InvalidImageSize;
+
+    if (raw_size > max_decompressed_size) return error.InvalidImageSize;
+
     var idat_chunks: std.ArrayList([]const u8) = .empty;
     defer idat_chunks.deinit(allocator);
 
@@ -147,10 +155,14 @@ pub fn decodePng(allocator: Allocator, data: []const u8) ImageError!PngImage {
 
     if (idat_chunks.items.len == 0) return error.NoImageData;
 
+    // Deflate never expands by more than a few percent, so compressed data
+    // far past the expected output is a bomb: refuse it before allocating,
+    // not after the decompressor has consumed it.
     var total_idat_size: usize = 0;
     for (idat_chunks.items) |chunk_data| {
         total_idat_size = std.math.add(usize, total_idat_size, chunk_data.len) catch return error.InvalidImageSize;
     }
+    if (total_idat_size > raw_size + raw_size / 16 + 64) return error.InvalidImageSize;
 
     const idat_buf = allocator.alloc(u8, total_idat_size) catch return error.OutOfMemory;
     defer allocator.free(idat_buf);
@@ -161,14 +173,6 @@ pub fn decodePng(allocator: Allocator, data: []const u8) ImageError!PngImage {
             offset += chunk_data.len;
         }
     }
-
-    const h: usize = height;
-    const w: usize = width;
-    const scanline_len = std.math.mul(usize, w, bpp) catch return error.InvalidImageSize;
-    const raw_size = std.math.mul(usize, h, std.math.add(usize, 1, scanline_len) catch
-        return error.InvalidImageSize) catch return error.InvalidImageSize;
-
-    if (raw_size > max_decompressed_size) return error.InvalidImageSize;
 
     const decompressed = decompressZlib(allocator, idat_buf, raw_size) catch return error.DecompressionFailed;
     defer allocator.free(decompressed);
@@ -279,7 +283,9 @@ pub fn decodePpm(data: []const u8) ImageError!PpmImage {
     const hdr = try parsePpmHeader(data);
     const src_pixels: usize = std.math.mul(usize, std.math.mul(usize, @as(usize, hdr.width), hdr.height) catch
         return error.InvalidImageSize, rgb_channels) catch return error.InvalidImageSize;
-    if (hdr.data_start + src_pixels > data.len) return error.InvalidImageSize;
+    // Checked add: a raw sum wraps on 32-bit usize and passes the bound.
+    const needed = std.math.add(usize, hdr.data_start, src_pixels) catch return error.InvalidImageSize;
+    if (needed > data.len) return error.InvalidImageSize;
 
     return .{
         .pixels = data[hdr.data_start..][0..src_pixels],
@@ -860,4 +866,14 @@ test "decodePpm rejects maxval outside 1..255" {
     try std.testing.expectError(error.InvalidImageFormat, decodePpm("P6\n1 1\n0\n\x00\x00\x00"));
     const ok = try decodePpm("P6\n1 1\n255\n\x01\x02\x03");
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, ok.pixels);
+}
+
+test "decodePpm rejects a pixel run past the end of the buffer" {
+    // Header claims 4096x4096 but only three pixel bytes follow: the bounds
+    // check must not wrap on the way to the comparison.
+    var buf: [64]u8 = undefined;
+    const hdr = "P6\n4096 4096\n255\n";
+    @memcpy(buf[0..hdr.len], hdr);
+    @memset(buf[hdr.len..], 0);
+    try std.testing.expectError(error.InvalidImageSize, decodePpm(buf[0 .. hdr.len + 3]));
 }
