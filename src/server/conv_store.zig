@@ -943,14 +943,6 @@ fn testPathSuffix(buf: []u8, path: []const u8, suffix: []const u8) []u8 {
     return std.mem.print(buf, "{s}{s}", .{ path, suffix }) catch unreachable;
 }
 
-fn deleteTestPath(path: []const u8) void {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (path.len >= buf.len) return;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    _ = std.c.unlink(@ptrCast(buf[0..path.len :0]));
-}
-
 /// Permission bits of `path`, or `null` when it cannot be stat'ed.
 fn testPathMode(path: []const u8) ?u32 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -980,9 +972,9 @@ test "a saved store is owner-only, and a store an older agave left wide is tight
     const allocator = std.testing.allocator;
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "mode.json");
-    defer deleteTestPath(path);
+    defer deleteSidecarFile(path);
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     const msgs = [_]Message{.{ .role = .user, .content = "my address is 1 Main St" }};
     const convs = [_]ConvView{.{ .id = 1, .title = "t", .messages = &msgs }};
@@ -1003,10 +995,10 @@ test "load removes orphaned tmps from killed writes and keeps other files" {
     const allocator = std.testing.allocator;
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "orphan.json");
-    defer deleteTestPath(path);
+    defer deleteSidecarFile(path);
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = testPathSuffix(&tmp_buf, path, ".tmp.424242");
-    defer deleteTestPath(tmp_path);
+    defer deleteSidecarFile(tmp_path);
 
     const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
     const convs = [_]ConvView{.{ .id = 1, .title = "t", .messages = &msgs }};
@@ -1043,9 +1035,9 @@ test "load caps conversations at the save cap instead of dropping silently" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "capped.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".overflow"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".overflow"));
 
     // One more conversation than the server will ever write, as a hand-edited
     // or externally written store can carry.
@@ -1077,9 +1069,9 @@ test "load keeps conversation ids unique and preserves the dropped record" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "dupid.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".overflow"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".overflow"));
 
     // A hand-edited store carrying the same id twice: the second record is
     // unreachable behind the first, so it cannot be kept.
@@ -1111,17 +1103,17 @@ test "load run twice on a capped store keeps one overflow copy" {
     var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first_copy = std.mem.print(&first_buf, "{s}.overflow", .{path}) catch unreachable;
     const second_copy = std.mem.print(&second_buf, "{s}.overflow.1", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(first_copy);
-    defer deleteTestPath(second_copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(first_copy);
+    defer deleteSidecarFile(second_copy);
     const raw =
         \\{"version":1,"active_id":2,"next_id":3,"conversations":[
         \\{"id":2,"title":"first","messages":[]},
         \\{"id":2,"title":"second","messages":[]}]}
     ;
     try durable.replacePrivate(path, raw);
-    deleteTestPath(first_copy);
-    deleteTestPath(second_copy);
+    deleteSidecarFile(first_copy);
+    deleteSidecarFile(second_copy);
     var snap1 = try load(allocator, path);
     defer snap1.deinit();
     var snap2 = try load(allocator, path);
@@ -1138,8 +1130,8 @@ test "load clips an over-long non-ASCII title on a character boundary" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "utf8_title.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     // 47 ASCII bytes then a 3-byte "世": the cap of 48 lands inside it.
     const raw = "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":" ++
@@ -1158,9 +1150,9 @@ test "save/load round-trips conversations and tool ids" {
     const path = testPath(&path_buf, "roundtrip.json");
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var corrupt_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&tmp_buf, path, tmpSuffix()));
-    defer deleteTestPath(testPathSuffix(&corrupt_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&tmp_buf, path, tmpSuffix()));
+    defer deleteSidecarFile(testPathSuffix(&corrupt_buf, path, ".corrupt"));
 
     const msgs = [_]Message{
         .{ .role = .user, .content = "hello \"world\"" },
@@ -1191,8 +1183,8 @@ test "load quarantines corrupt store" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "corrupt.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     try durable.replacePrivate(path, "{\"not\": \"a store\"}");
     try std.testing.expectError(error.CorruptStore, load(allocator, path));
@@ -1213,9 +1205,9 @@ test "a second corrupt store does not overwrite the first quarantine" {
     var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first_copy = std.mem.print(&first_buf, "{s}.corrupt", .{path}) catch unreachable;
     const second_copy = std.mem.print(&second_buf, "{s}.corrupt.1", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(first_copy);
-    defer deleteTestPath(second_copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(first_copy);
+    defer deleteSidecarFile(second_copy);
 
     const first_raw = "{\"first\": 1}";
     try durable.replacePrivate(path, first_raw);
@@ -1245,9 +1237,9 @@ test "quarantine run twice on identical corrupt bytes keeps one copy" {
     var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first_copy = std.mem.print(&first_buf, "{s}.corrupt", .{path}) catch unreachable;
     const second_copy = std.mem.print(&second_buf, "{s}.corrupt.1", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(first_copy);
-    defer deleteTestPath(second_copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(first_copy);
+    defer deleteSidecarFile(second_copy);
 
     const raw = "{\"not\": \"a store\"}";
     // First corrupt load quarantines by rename, vacating the live path.
@@ -1287,7 +1279,7 @@ test "sidecar slots are bounded and never overwritten" {
     for (0..max_sidecar_copies) |n| {
         const index = try sidecarIndexSuffix(n, &index_buf);
         const name = std.mem.print(&name_buf, "{s}.corrupt{s}", .{ path, index }) catch unreachable;
-        deleteTestPath(name);
+        deleteSidecarFile(name);
     }
 }
 
@@ -1299,9 +1291,9 @@ test "snapshotBeforeDelete keeps the store a deletion is about to destroy" {
     var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first_copy = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch unreachable;
     const second_copy = std.mem.print(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(first_copy);
-    defer deleteTestPath(second_copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(first_copy);
+    defer deleteSidecarFile(second_copy);
 
     const raw = "{\"version\":1,\"active_id\":1,\"next_id\":2,\"conversations\":[{\"id\":1,\"title\":\"doomed\",\"messages\":[{\"role\":\"user\",\"content\":\"keep me\"}]}]}";
     try durable.replacePrivate(path, raw);
@@ -1333,9 +1325,9 @@ test "snapshotBeforeDelete run twice on the same store keeps one copy" {
     var second_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const first_copy = std.mem.print(&first_buf, "{s}.deleted", .{path}) catch unreachable;
     const second_copy = std.mem.print(&second_buf, "{s}.deleted.1", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(first_copy);
-    defer deleteTestPath(second_copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(first_copy);
+    defer deleteSidecarFile(second_copy);
 
     const raw = "{\"version\":1,\"active_id\":1,\"next_id\":2,\"conversations\":[{\"id\":1,\"title\":\"doomed\",\"messages\":[{\"role\":\"user\",\"content\":\"keep me\"}]}]}";
     try durable.replacePrivate(path, raw);
@@ -1343,8 +1335,8 @@ test "snapshotBeforeDelete run twice on the same store keeps one copy" {
     // A retried deletion (double-click, client retry after a lost response)
     // reads the same live bytes the first run already copied, so the second
     // run must not burn the next bounded slot on identical history.
-    deleteTestPath(first_copy);
-    deleteTestPath(second_copy);
+    deleteSidecarFile(first_copy);
+    deleteSidecarFile(second_copy);
     snapshotBeforeDelete(allocator, path);
     snapshotBeforeDelete(allocator, path);
     try std.testing.expect(sidecarExists(first_copy));
@@ -1389,13 +1381,13 @@ test "snapshotBeforeDelete reuses the oldest expired slot past the retention win
     defer sim_clock.setOverrideMs(null);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "deleted-retention.json");
-    defer deleteTestPath(path);
+    defer deleteSidecarFile(path);
     var name_bufs: [max_sidecar_copies][std.Io.Dir.max_path_bytes]u8 = undefined;
     var names: [max_sidecar_copies][]u8 = undefined;
     for (0..max_sidecar_copies) |n| {
         names[n] = deletedSidecarName(&name_bufs[n], path, n).?;
     }
-    defer for (names) |name| deleteTestPath(name);
+    defer for (names) |name| deleteSidecarFile(name);
     // Fill every slot with distinct history, all fresh: no slot is free and
     // none is expired, so a new snapshot must be refused.
     try durable.replacePrivate(path, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
@@ -1428,13 +1420,13 @@ test "load purges expired pre-deletion copies and keeps fresh ones" {
     defer sim_clock.setOverrideMs(null);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "deleted-purge.json");
-    defer deleteTestPath(path);
+    defer deleteSidecarFile(path);
     var old_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var fresh_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const old_copy = deletedSidecarName(&old_buf, path, 0).?;
     const fresh_copy = deletedSidecarName(&fresh_buf, path, 1).?;
-    defer deleteTestPath(old_copy);
-    defer deleteTestPath(fresh_copy);
+    defer deleteSidecarFile(old_copy);
+    defer deleteSidecarFile(fresh_copy);
     try durable.replacePrivate(path, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
     try durable.replacePrivate(old_copy, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
     try durable.replacePrivate(fresh_copy, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
@@ -1462,7 +1454,7 @@ test "snapshotBeforeDelete on a missing store writes nothing and does not fail" 
     const path = testPath(&path_buf, "nosnapshot.json");
     var copy_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const copy = std.mem.print(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
-    defer deleteTestPath(copy);
+    defer deleteSidecarFile(copy);
 
     // Nothing to preserve, so this is a no-op rather than a failure the
     // delete path has to handle.
@@ -1480,8 +1472,8 @@ test "a deleted conversation survives in the pre-deletion snapshot" {
     const path = testPath(&path_buf, "afterdelete.json");
     var copy_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const copy = std.mem.print(&copy_buf, "{s}.deleted", .{path}) catch unreachable;
-    defer deleteTestPath(path);
-    defer deleteTestPath(copy);
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(copy);
 
     try save(allocator, path, 1, 2, &.{
         .{ .id = 1, .title = "gone", .messages = &.{.{ .role = .user, .content = "why" }} },
@@ -1504,8 +1496,8 @@ test "load quarantines a store whose ids overflow u32" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "wideid.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     // extractIntField yields any usize, so a hand-edited store decodes this
     // cleanly. It must be treated as corruption, not truncated or @intCast.
@@ -1520,8 +1512,8 @@ test "load quarantines a store truncated mid-object" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "truncated.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     // The array closes but the conversation object before it never does:
     // loading that as a whole conversation would let the next save rewrite the
@@ -1542,8 +1534,8 @@ test "load leaves a newer store in place instead of quarantining it" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "future.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     const future = "{\"version\": 99, \"active_id\": 0, \"next_id\": 2, \"conversations\": []}";
     try durable.replace(path, future);
@@ -1560,8 +1552,8 @@ test "load OOM does not quarantine a valid store" {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = testPath(&path_buf, "oom.json");
     var suf_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    defer deleteTestPath(path);
-    defer deleteTestPath(testPathSuffix(&suf_buf, path, ".corrupt"));
+    defer deleteSidecarFile(path);
+    defer deleteSidecarFile(testPathSuffix(&suf_buf, path, ".corrupt"));
 
     const msgs = [_]Message{
         .{ .role = .user, .content = "keep me" },
