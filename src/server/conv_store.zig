@@ -76,16 +76,18 @@ pub fn freeMessages(allocator: Allocator, messages: []const Message) void {
     }
 }
 
+/// Wipe and free one owned slice of user text (message content, title,
+/// tool-call id). Every free of a slice that holds user text goes through here,
+/// so no path leaves it in the allocator freelist.
+fn wipeFree(allocator: Allocator, owned: []u8) void {
+    @memset(owned, 0);
+    allocator.free(owned);
+}
+
 /// Wipe and free one loaded message. See `freeMessages`.
 pub fn freeMessage(allocator: Allocator, msg: Message) void {
-    const content = @constCast(msg.content);
-    @memset(content, 0);
-    allocator.free(content);
-    if (msg.tool_call_id) |tcid| {
-        const owned = @constCast(tcid);
-        @memset(owned, 0);
-        allocator.free(owned);
-    }
+    wipeFree(allocator, @constCast(msg.content));
+    if (msg.tool_call_id) |tcid| wipeFree(allocator, @constCast(tcid));
 }
 
 /// Owned snapshot of the conversation list.
@@ -95,10 +97,12 @@ pub const Snapshot = struct {
     next_id: u32,
     conversations: []LoadedConv,
 
-    /// Free titles, message contents, and the conversation slice.
+    /// Free titles, message contents, and the conversation slice. Titles are
+    /// capped user-editable text from the store, so they are wiped like the
+    /// messages.
     pub fn deinit(self: *Snapshot) void {
         for (self.conversations) |*conv| {
-            self.allocator.free(conv.title);
+            wipeFree(self.allocator, conv.title);
             freeMessages(self.allocator, conv.messages);
             self.allocator.free(conv.messages);
         }
@@ -144,7 +148,7 @@ pub fn save(
         return err;
     };
     const bytes = try encode(allocator, active_id, next_id, convs);
-    defer allocator.free(bytes);
+    defer wipeFree(allocator, bytes);
     try durable.replacePrivate(path, bytes);
 }
 
@@ -267,7 +271,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
         if (err == error.FileNotFound) return error.FileNotFound;
         return err;
     };
-    defer allocator.free(data);
+    defer wipeFree(allocator, data);
 
     const result = parse(allocator, data) catch |err| {
         // OOM is not corruption: quarantining would rename a valid store away
@@ -363,7 +367,7 @@ pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void
             return;
         },
     };
-    defer allocator.free(data);
+    defer wipeFree(allocator, data);
 
     // A retry of the same deletion reads the same live bytes the first run
     // already kept; taking the next slot would burn one of the bounded copies
@@ -460,7 +464,7 @@ fn parse(allocator: Allocator, data: []const u8) !ParseResult {
     var seen_len: usize = 0;
     errdefer {
         for (convs.items) |*conv| {
-            allocator.free(conv.title);
+            wipeFree(allocator, conv.title);
             freeMessages(allocator, conv.messages);
             allocator.free(conv.messages);
         }
@@ -497,7 +501,7 @@ fn parse(allocator: Allocator, data: []const u8) !ParseResult {
         seen_len += 1;
         const title_raw = json.extractField(obj, "title") orelse "";
         const title_un = try json.jsonUnescapeOwned(allocator, title_raw);
-        defer allocator.free(title_un);
+        defer wipeFree(allocator, title_un);
         // The writer clips titles on a character boundary, but this file is
         // user-editable, so clip again on load: a hand-edited title over the
         // cap must not reach the UI as a half-encoded character.
@@ -602,7 +606,7 @@ fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
     if (fsize > max_store_bytes) return error.StoreTooLarge;
 
     const buf = try allocator.alloc(u8, fsize);
-    errdefer allocator.free(buf);
+    errdefer wipeFree(allocator, buf);
     var got: usize = 0;
     while (got < fsize) {
         const n = std.posix.read(fd, buf[got..]) catch return error.ReadFailed;
