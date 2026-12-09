@@ -42,7 +42,7 @@ const HELP_TEXT = [
   '**Shortcuts:**',
   '- `Enter`: Send message',
   '- `Shift+Enter`: New line',
-  '- `Escape`: Stop generation or close dialog',
+  '- `Escape`: Stop generation, or close the topmost panel, question or dialog',
   '',
   'Use the settings panel to configure temperature, top-p, max tokens, and system prompt.',
 ].join('\n');
@@ -494,11 +494,13 @@ const ChatApp = () => {
     loadError: convs.loadError,
     streaming: turn.streaming,
     onSelect (id) { convs.open(id); closeDrawer(); focusComposer(); },
-    /* Arming a delete asks in the page; the drawer stays open so the row
-       the reader pressed is still in front of them when the question
-       appears. Confirming closes the drawer (`onAfterConfirm` on the log
-       panel); cancelling leaves it open where the row is. */
-    onDelete (id) { convs.requestDelete(id); return true; },
+    /* Arming a delete asks in the page, in the confirm bar over the
+       transcript. The question has to be in front of the reader, so the
+       drawer closes as it is asked: as a modal sheet it kept the page
+       behind it inert, and the bar (with the row it was about) was
+       unreachable until the reader found the drawer's own close key.
+       Cancelling leaves the drawer shut; the row is one menu press away. */
+    onDelete (id) { closeDrawer(); convs.requestDelete(id); return true; },
     onNew () { convs.startNew(); closeDrawer(); focusComposer(); },
     onRetryLoad () { void convs.load(); },
   };

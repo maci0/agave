@@ -390,7 +390,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
  *  styled to match, and in an embedded frame often returns false without
  *  ever showing, so Clear read as a dead key. Arming swaps the single key
  *  for Confirm and Cancel in the same spot, so nothing shifts; Cancel (or
- *  Escape, handled by the shell) disarms with the transcript standing. */
+ *  Escape) disarms with the transcript standing. */
 const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, onCancelClear }: {
   busy: boolean;
   hasMessages: boolean;
@@ -514,6 +514,21 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
   );
 };
 
+/** Escape disarms an armed question, as it is on the serve UI (the Escape
+ *  ladder in src/web/app.tsx) and as the Clear comment promises: the drawer and
+ *  panel dialogs on both surfaces close on it, and a question showing only two
+ *  keys should too. Its own hook to keep `useShellChat` under the line budget. */
+const useEscapeToCancel = (armed: boolean, cancel: () => void): void => {
+  useEffect(() => {
+    if (!armed) { return undefined; }
+    const controller = new AbortController();
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { cancel(); }
+    }, { signal: controller.signal });
+    return function () { controller.abort(); };
+  }, [armed, cancel]);
+};
+
 /** The transcript, the composer, and the send and clear actions. */
 const useShellChat = (engine: AgaveEngine) => {
   const [messages, setMessages] = useState<Array<Message>>([]);
@@ -586,6 +601,8 @@ const useShellChat = (engine: AgaveEngine) => {
     announce('Conversation cleared');
     focus();
   }, [announce, sending]);
+
+  useEscapeToCancel(confirmingClear, cancelClear);
 
   /* A transcript that empties some other way (never today) or a turn that
      starts while armed must not leave a confirm aimed at nothing: sending

@@ -520,6 +520,15 @@ test('clear asks in the page, and cancel leaves the transcript standing', async 
   expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') === null)).toBe(true);
   expect(transcriptText()).toContain('Loaded: stub-model');
 
+  /* Escape is the way out every other layer of the shell offers, and the
+     Clear comment promises it: the armed question used to answer only its two
+     keys. Arming again and pressing Escape must stand the transcript down. */
+  clickButtonLabelled('Clear');
+  expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') !== null)).toBe(true);
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') === null)).toBe(true);
+  expect(transcriptText()).toContain('Loaded: stub-model');
+
   clickButtonLabelled('Clear');
   expect(await waitFor(() => document.querySelector('button[aria-label="Confirm clear conversation"]') !== null)).toBe(true);
   clickButtonLabelled('Clear it');

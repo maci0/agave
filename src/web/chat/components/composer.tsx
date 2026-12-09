@@ -436,7 +436,7 @@ export const Composer = (props: ComposerProps) => {
         fileInput={form.fileInput}
       />
       <p id="input-hint" className="mx-auto mt-2 w-full agave-measure font-mono text-2xs text-faint">
-        {props.streaming ? 'Esc stop' : 'Enter send · Shift+Enter new line · Esc stop · /help commands'}
+        {props.streaming ? 'Esc stop' : 'Enter send · Shift+Enter new line · /help commands'}
       </p>
     </form>
   );
