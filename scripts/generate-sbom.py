@@ -163,7 +163,7 @@ def parse_inline_requirements(root: Path) -> list[dict]:
             for specs in GLOBAL_BUN_ADD.findall(path.read_text(encoding="utf-8", errors="replace")):
                 for spec in specs.split():
                     at = spec.rfind("@")
-                    requirements.add(f"{spec[:at]}=={spec[at + 1:]}" if at > 0 else spec)
+                    requirements.add(f"{spec[:at]}=={spec[at + 1 :]}" if at > 0 else spec)
     for base in ("research", "docs", "tools", "tests", "scripts"):
         for path in sorted((root / base).rglob("*.md")):
             if ".venv" in path.parts:

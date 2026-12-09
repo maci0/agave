@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:9b7dc373-01d3-d4b8-f8ca-f718fa9a79b6",
+  "serialNumber": "urn:uuid:eaf46b77-d062-6591-1bf8-55461014f759",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -3707,15 +3707,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:pypi/tilelang@0.1.15",
+      "bom-ref": "pkg:pypi/tilelang@0.1.16",
       "name": "tilelang",
-      "version": "0.1.15",
-      "purl": "pkg:pypi/tilelang@0.1.15",
+      "version": "0.1.16",
+      "purl": "pkg:pypi/tilelang@0.1.16",
       "scope": "required",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "dcffc9aa8d4cd086dd93090f5afeeaa38aa621d2bb80998c4e5f5ee07be116aa"
+          "content": "d742f040d2bc310b94882cf08981225501acadd166fdccd0c86f308fdfcfbb71"
         }
       ]
     },
@@ -3864,6 +3864,20 @@
         {
           "alg": "SHA-256",
           "content": "928c29b58c4eb62106da51c1914f6a4a55d0441f8f48a81b9da07950434a8946"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/z3-solver@4.15.8.0",
+      "name": "z3-solver",
+      "version": "4.15.8.0",
+      "purl": "pkg:pypi/z3-solver@4.15.8.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fbb5ebb43e4f59335d415fc78074000953dcf9963b7ad2230fa68293ca25e9cb"
         }
       ]
     }
