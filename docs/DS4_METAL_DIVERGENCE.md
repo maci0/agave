@@ -101,7 +101,7 @@ Forward Pass (--backend metal, MLX-Q SafeTensors):
   self.be = Metal Backend (used only for init, not in hot path)
 ```
 
-The one kernel compiles into a Metal pipeline (1 of the 104 in `n_pipelines`) and `MetalBackend.sdpaInner` dispatches it when the KV/head-dim matches, but the DS4 hot path does not reach it: `Ds4Model` routes SDPA through its dedicated `CpuBackend` (`computeBackend()`), so the kernel serves other models that call `MetalBackend.sdpa` with turbo KV at hd=512, not DS4 itself.
+The one kernel compiles into a Metal pipeline (1 of the 120 in `n_pipelines`) and `MetalBackend.sdpaInner` dispatches it when the KV/head-dim matches, but the DS4 hot path does not reach it: `Ds4Model` routes SDPA through its dedicated `CpuBackend` (`computeBackend()`), so the kernel serves other models that call `MetalBackend.sdpa` with turbo KV at hd=512, not DS4 itself.
 
 ---
 
