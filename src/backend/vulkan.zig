@@ -1329,8 +1329,8 @@ pub const VulkanBackend = struct {
         self.pipe_embedding = try self.createPipeline(spv_embedding, 3, 12);
         // Conv1d: 4 bufs (input, state, conv_w, output), 8 bytes push (conv_ch, d_conv)
         self.pipe_conv1d = try self.createPipeline(spv_conv1d, 5, 12);
-        // DeltaNet recurrence: 9 bufs, 24 bytes push (6 x u32/f32)
-        self.pipe_deltanet = try self.createPipeline(spv_deltanet, 9, 24);
+        // DeltaNet recurrence: 9 bufs, 32 bytes push (8 x u32/f32)
+        self.pipe_deltanet = try self.createPipeline(spv_deltanet, 9, 32);
         // sdpaTree: 7 bufs, 24 bytes push (nh, nkv, hd, prefix_len, n_nodes, scale)
         self.pipe_sdpa_tree = try self.createPipeline(spv_sdpa_tree, 7, 24);
 
@@ -2868,8 +2868,8 @@ pub const VulkanBackend = struct {
         self.uploadBuffer(z_pool.mem, @ptrCast(z_buf), v_sz);
         self.uploadBuffer(state_pool.mem, @ptrCast(ssm_state.ptr), state_sz);
 
-        const Params = extern struct { nvh: u32, nkh: u32, hkd_v: u32, hvd_v: u32, q_scale: f32, rms_eps: f32 };
-        const params = Params{ .nvh = @intCast(num_v), .nkh = @intCast(num_k), .hkd_v = @intCast(hkd), .hvd_v = @intCast(hvd), .q_scale = p.q_scale, .rms_eps = p.rms_eps };
+        const Params = extern struct { nvh: u32, nkh: u32, hkd_v: u32, hvd_v: u32, q_scale: f32, rms_eps: f32, k_head_tiled: u32, out_gate_sigmoid: u32 };
+        const params = Params{ .nvh = @intCast(num_v), .nkh = @intCast(num_k), .hkd_v = @intCast(hkd), .hvd_v = @intCast(hvd), .q_scale = p.q_scale, .rms_eps = p.rms_eps, .k_head_tiled = @intFromBool(p.k_head_tiled), .out_gate_sigmoid = @intFromBool(p.out_gate_sigmoid) };
         const bufs = [_]VkBuf{ q_pool, k_pool, v_pool, gate_pool, beta_pool, z_pool, norm_vk, state_pool, out_buf };
         const sizes = [_]usize{ q_sz, q_sz, v_sz, gate_sz, gate_sz, v_sz, norm_sz, state_sz, v_sz };
         self.dispatch(self.pipe_deltanet, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(num_v));
@@ -2878,6 +2878,15 @@ pub const VulkanBackend = struct {
     }
 
     /// Submit all pending dispatches and download dirty activations to host.
+    /// Whether `gemv` has a kernel for `dt`. False exactly for the codebook
+    /// dtypes its dispatch panics on; a model routes those to the CPU.
+    pub fn hasGemvKernel(_: *const VulkanBackend, dt: backend_mod.DType) bool {
+        return switch (dt) {
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => false,
+            else => true,
+        };
+    }
+
     pub fn sync(self: *VulkanBackend) void {
         self.flushActivations();
     }

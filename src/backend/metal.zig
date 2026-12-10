@@ -13,6 +13,7 @@ const std = @import("std");
 const objc = @import("objc.zig");
 const backend_mod = @import("backend.zig");
 const TensorData = backend_mod.TensorData;
+const math_ops = @import("../ops/math.zig");
 const DType = backend_mod.DType;
 const CpuBackend = @import("cpu.zig").CpuBackend;
 const KvQuantType = backend_mod.KvQuantType;
@@ -26,10 +27,13 @@ const msl_source = @embedFile("kernels/metal/common.metal") ++
     @embedFile("kernels/metal/norm.metal") ++
     @embedFile("kernels/metal/rope.metal") ++
     @embedFile("kernels/metal/gemv.metal") ++
+    @embedFile("kernels/metal/gemv_iq.metal") ++
     @embedFile("kernels/metal/gemm.metal") ++
     @embedFile("kernels/metal/sdpa.metal") ++
     @embedFile("kernels/metal/sdpa_tree.metal") ++
     @embedFile("kernels/metal/deltanet.metal") ++
+    @embedFile("kernels/metal/hc.metal") ++
+    @embedFile("kernels/metal/moe.metal") ++
     @embedFile("kernels/metal/gemv_tiled.metal") ++
     @embedFile("kernels/metal/megakernel.metal") ++
     @embedFile("kernels/metal/mega_common.metal") ++
@@ -114,14 +118,47 @@ const scratch_buf_bytes: usize = 4 * @sizeOf(f32);
 const q4_0_nr: usize = 4;
 /// Number of output rows processed per threadgroup in Q8_0 GEMV (must match q8_0_nr in gemv.metal).
 const q8_0_nr: usize = 4;
-/// Number of output rows processed per threadgroup in Q4_K/Q5_K/Q6_K GEMV (must match q4_k_nr in gemv.metal).
-const q4_k_nr: usize = 2;
+/// Output rows per threadgroup in Q4_K/Q5_K/Q6_K GEMV, one simdgroup each
+/// (must match kq_nr in gemv.metal).
+const kquant_nr: usize = 4;
+
+/// Lanes per row in Q4_K/Q5_K/Q6_K GEMV: the smallest power of two covering
+/// the row's 64-element units, at most 32 (must match kq_lanes in gemv.metal).
+fn kquantLanes(k: usize) usize {
+    return laneGroup(@divCeil(k, quant_super_block_elems) * 4);
+}
+
+/// The smallest power of two covering `units`, at most `simd_width`
+/// (must match nt_lanes in gemm.metal).
+fn laneGroup(units: usize) usize {
+    var w: usize = simd_width;
+    while (w > 1 and w / 2 >= units) w /= 2;
+    return w;
+}
+
+/// Most tokens one multi-token GEMV dispatch carries (GEMM_NT in gemm.metal).
+const gemm_nt_max: usize = 8;
+/// Widest batch the narrow gemm_nt4_* kernels take (index 0 of `pipe_gemm_*`).
+const gemm_nt_narrow: usize = 4;
+/// Rows per lane group in the multi-token GEMV (GEMM_NR in gemm.metal).
+const gemm_nt_rows: usize = 2;
 /// Number of output rows processed per threadgroup in Q2_K GEMV (must match q2_k_nr in gemv.metal).
 const q2_k_nr: usize = 2;
 /// Number of output rows processed per threadgroup in Q3_K GEMV (must match q3_k_nr in gemv.metal).
 const q3_k_nr: usize = 2;
 /// Number of output rows processed per threadgroup in BF16 GEMV (must match bf16_nr in gemv.metal).
 const bf16_nr: usize = 2;
+/// Number of output rows per threadgroup in the codebook (IQ1/IQ2/IQ3) GEMV kernels
+/// (must match iq_nr in gemv_iq.metal).
+const iq_codebook_nr: usize = 8;
+/// Rows each simdgroup of a `gemv_*_id` expert kernel computes from one x
+/// load; matches `iq_expert_rows` in gemv_iq.metal.
+const iq_expert_rows: usize = 4;
+/// Comptime branch budget for the loops that walk every `pipe_` field.
+const pipe_scan_quota: u32 = 4000;
+/// Router limits of `moe_route` (must match moe.metal).
+const moe_max_experts: usize = 1024;
+const moe_max_active: usize = 16;
 /// Number of output rows processed per threadgroup in F16 GEMV (must match f16_nr in gemv.metal).
 const f16_nr: usize = 2;
 /// Elements per small quantization block (Q4_0, Q8_0, etc.).
@@ -163,8 +200,16 @@ const BufRef = struct {
 /// Cached Metal buffer info, keyed by page-aligned base address.
 const BufferInfo = struct {
     metal_buf: objc.id,
+    /// Bytes from the key's page to the end of `metal_buf`.
     len: usize,
+    /// Byte offset of the key's page inside `metal_buf`. Nonzero marks an
+    /// alias: a page inside an enclosing wrapper, which this entry does not own.
+    base_off: usize = 0,
 };
+
+/// Pages `getBufRef` walks back from an uncached page looking for a cached
+/// wrapper that already covers the request (16 MiB at 16 KiB pages).
+const enclosing_walk_pages: usize = 1024;
 
 /// Metal GPU backend state.
 pub const MetalBackend = struct {
@@ -216,8 +261,14 @@ pub const MetalBackend = struct {
     pipe_gemv_tq1_0: objc.id,
     pipe_gemv_tq2_0: objc.id,
     pipe_gemv_iq2_xxs: objc.id,
-    pipe_gemm_f32: objc.id,
-    pipe_gemm_bf16: objc.id,
+    pipe_gemv_iq2_xs: objc.id,
+    pipe_gemv_iq2_s: objc.id,
+    pipe_gemv_iq3_xxs: objc.id,
+    pipe_gemv_iq3_s: objc.id,
+    pipe_gemv_iq1_s: objc.id,
+    pipe_gemv_iq1_m: objc.id,
+    pipe_gemm_f32: [2]objc.id,
+    pipe_gemm_bf16: [2]objc.id,
     /// See sdpaStatsRefs: where the SDPA kernels put their per-head softmax
     /// stats when nobody asked for them.
     sdpa_stats_scratch_max: [sdpa_max_heads]f32 = @splat(0),
@@ -226,9 +277,9 @@ pub const MetalBackend = struct {
     /// caller's alpha/beta inputs, so those stay untouched for a re-run.
     dn_gate_scratch: [max_deltanet_v_heads]f32 = @splat(0),
     dn_beta_scratch: [max_deltanet_v_heads]f32 = @splat(0),
-    pipe_gemm_q8_0: objc.id,
+    pipe_gemm_q8_0: [2]objc.id,
     pipe_gemm_q4_0: objc.id,
-    pipe_gemm_q4_k: objc.id,
+    pipe_gemm_q4_k: [2]objc.id,
     pipe_gemm_q6_k: objc.id,
     pipe_gemm_q5_k: objc.id,
     pipe_rope_batched: objc.id,
@@ -256,6 +307,22 @@ pub const MetalBackend = struct {
     pipe_dn_conv1d: objc.id,
     pipe_dn_l2_norm: objc.id,
     pipe_dn_recurrence: objc.id,
+    pipe_dn_conv1d_batch: objc.id,
+    pipe_dn_recurrence_batch: objc.id,
+    pipe_hc_grouped_rms: objc.id,
+    pipe_hc_scaled_silu: objc.id,
+    pipe_hc_collapse: objc.id,
+    pipe_hc_combine: objc.id,
+    pipe_gemv_iq2_xxs_id: objc.id,
+    pipe_gemv_iq2_xs_id: objc.id,
+    pipe_gemv_iq2_s_id: objc.id,
+    pipe_gemv_iq3_xxs_id: objc.id,
+    pipe_gemv_iq3_s_id: objc.id,
+    pipe_gemv_iq1_s_id: objc.id,
+    pipe_gemv_iq1_m_id: objc.id,
+    pipe_moe_route: objc.id,
+    pipe_moe_weighted_sum: objc.id,
+    pipe_add_sigmoid_dot: objc.id,
     pipe_fused_ffn_q8: objc.id,
     pipe_fused_ffn_q4_k: objc.id,
     pipe_fused_ffn_q4_0: objc.id,
@@ -331,6 +398,8 @@ pub const MetalBackend = struct {
     dispatch_count: u32 = 0,
     barrier_count: u32 = 0,
     sync_count: u32 = 0,
+    /// Summed GPU execution time of committed command buffers, seconds.
+    gpu_time_s: f64 = 0,
     profile_counters: bool = false,
 
     // ── Init / deinit ─────────────────────────────────────────
@@ -445,6 +514,12 @@ pub const MetalBackend = struct {
             .pipe_gemv_tq1_0 = undefined,
             .pipe_gemv_tq2_0 = undefined,
             .pipe_gemv_iq2_xxs = undefined,
+            .pipe_gemv_iq2_xs = undefined,
+            .pipe_gemv_iq2_s = undefined,
+            .pipe_gemv_iq3_xxs = undefined,
+            .pipe_gemv_iq3_s = undefined,
+            .pipe_gemv_iq1_s = undefined,
+            .pipe_gemv_iq1_m = undefined,
             .pipe_gemm_f32 = undefined,
             .pipe_gemm_bf16 = undefined,
             .pipe_gemm_q8_0 = undefined,
@@ -477,6 +552,22 @@ pub const MetalBackend = struct {
             .pipe_dn_conv1d = undefined,
             .pipe_dn_l2_norm = undefined,
             .pipe_dn_recurrence = undefined,
+            .pipe_dn_conv1d_batch = undefined,
+            .pipe_dn_recurrence_batch = undefined,
+            .pipe_hc_grouped_rms = undefined,
+            .pipe_hc_scaled_silu = undefined,
+            .pipe_hc_collapse = undefined,
+            .pipe_hc_combine = undefined,
+            .pipe_gemv_iq2_xxs_id = undefined,
+            .pipe_gemv_iq2_xs_id = undefined,
+            .pipe_gemv_iq2_s_id = undefined,
+            .pipe_gemv_iq3_xxs_id = undefined,
+            .pipe_gemv_iq3_s_id = undefined,
+            .pipe_gemv_iq1_s_id = undefined,
+            .pipe_gemv_iq1_m_id = undefined,
+            .pipe_moe_route = undefined,
+            .pipe_moe_weighted_sum = undefined,
+            .pipe_add_sigmoid_dot = undefined,
             .pipe_fused_ffn_q8 = undefined,
             .pipe_fused_ffn_q4_k = undefined,
             .pipe_fused_ffn_q4_0 = undefined,
@@ -554,13 +645,19 @@ pub const MetalBackend = struct {
         self.pipe_gemv_tq1_0 = built.add(try self.makePipeline("gemv_tq1_0"));
         self.pipe_gemv_tq2_0 = built.add(try self.makePipeline("gemv_tq2_0"));
         self.pipe_gemv_iq2_xxs = built.add(try self.makePipeline("gemv_iq2_xxs"));
-        self.pipe_gemm_f32 = built.add(try self.makePipeline("gemm_f32"));
-        self.pipe_gemm_bf16 = built.add(try self.makePipeline("gemm_bf16"));
-        self.pipe_gemm_q8_0 = built.add(try self.makePipeline("gemm_q8_0"));
+        self.pipe_gemv_iq2_xs = built.add(try self.makePipeline("gemv_iq2_xs"));
+        self.pipe_gemv_iq2_s = built.add(try self.makePipeline("gemv_iq2_s"));
+        self.pipe_gemv_iq3_xxs = built.add(try self.makePipeline("gemv_iq3_xxs"));
+        self.pipe_gemv_iq3_s = built.add(try self.makePipeline("gemv_iq3_s"));
+        self.pipe_gemv_iq1_s = built.add(try self.makePipeline("gemv_iq1_s"));
+        self.pipe_gemv_iq1_m = built.add(try self.makePipeline("gemv_iq1_m"));
+        self.pipe_gemm_f32 = .{ built.add(try self.makePipeline("gemm_nt4_f32")), built.add(try self.makePipeline("gemm_nt8_f32")) };
+        self.pipe_gemm_bf16 = .{ built.add(try self.makePipeline("gemm_nt4_bf16")), built.add(try self.makePipeline("gemm_nt8_bf16")) };
+        self.pipe_gemm_q8_0 = .{ built.add(try self.makePipeline("gemm_nt4_q8_0")), built.add(try self.makePipeline("gemm_nt8_q8_0")) };
         self.pipe_gemm_q4_0 = built.add(try self.makePipeline("gemm_q4_0"));
-        self.pipe_gemm_q4_k = built.add(try self.makePipeline("gemm_q4_k"));
-        self.pipe_gemm_q6_k = built.add(try self.makePipeline("gemm_q6_k"));
-        self.pipe_gemm_q5_k = built.add(try self.makePipeline("gemm_q5_k"));
+        self.pipe_gemm_q4_k = .{ built.add(try self.makePipeline("gemm_nt4_q4_k")), built.add(try self.makePipeline("gemm_nt8_q4_k")) };
+        self.pipe_gemm_q6_k = built.add(try self.makePipeline("gemm_nt4_q6_k"));
+        self.pipe_gemm_q5_k = built.add(try self.makePipeline("gemm_nt4_q5_k"));
         self.pipe_rope_batched = built.add(try self.makePipeline("rope_batched_f32"));
         self.pipe_sdpa_prefill = built.add(try self.makePipeline("sdpa_prefill_fa2"));
         self.pipe_copy_f32 = built.add(try self.makePipeline("copy_f32"));
@@ -586,6 +683,22 @@ pub const MetalBackend = struct {
         self.pipe_dn_conv1d = built.add(try self.makePipeline("deltanet_conv1d"));
         self.pipe_dn_l2_norm = built.add(try self.makePipeline("deltanet_l2_norm"));
         self.pipe_dn_recurrence = built.add(try self.makePipeline("deltanet_recurrence"));
+        self.pipe_dn_conv1d_batch = built.add(try self.makePipeline("deltanet_conv1d_batch"));
+        self.pipe_dn_recurrence_batch = built.add(try self.makePipeline("deltanet_recurrence_batch"));
+        self.pipe_hc_grouped_rms = built.add(try self.makePipeline("hc_grouped_rms"));
+        self.pipe_hc_scaled_silu = built.add(try self.makePipeline("hc_scaled_silu"));
+        self.pipe_hc_collapse = built.add(try self.makePipeline("hc_collapse"));
+        self.pipe_hc_combine = built.add(try self.makePipeline("hc_combine"));
+        self.pipe_gemv_iq2_xxs_id = built.add(try self.makePipeline("gemv_iq2_xxs_id"));
+        self.pipe_gemv_iq2_xs_id = built.add(try self.makePipeline("gemv_iq2_xs_id"));
+        self.pipe_gemv_iq2_s_id = built.add(try self.makePipeline("gemv_iq2_s_id"));
+        self.pipe_gemv_iq3_xxs_id = built.add(try self.makePipeline("gemv_iq3_xxs_id"));
+        self.pipe_gemv_iq3_s_id = built.add(try self.makePipeline("gemv_iq3_s_id"));
+        self.pipe_gemv_iq1_s_id = built.add(try self.makePipeline("gemv_iq1_s_id"));
+        self.pipe_gemv_iq1_m_id = built.add(try self.makePipeline("gemv_iq1_m_id"));
+        self.pipe_moe_route = built.add(try self.makePipeline("moe_route"));
+        self.pipe_moe_weighted_sum = built.add(try self.makePipeline("moe_weighted_sum"));
+        self.pipe_add_sigmoid_dot = built.add(try self.makePipeline("add_sigmoid_dot"));
         self.pipe_fused_ffn_q8 = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q8"));
         self.pipe_fused_ffn_q4_k = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q4_k"));
         self.pipe_fused_ffn_q4_0 = built.add(try self.makePipeline("fused_ffn_gate_up_silu_q4_0"));
@@ -609,14 +722,18 @@ pub const MetalBackend = struct {
     }
 
     /// Number of MSL compute pipelines compiled at init: one per non-optional
-    /// `pipe_` field (`pipe_mega_auto` is built later, on demand). A literal so
+    /// `pipe_` field, two for a `[2]objc.id` pair (`pipe_mega_auto` is built
+    /// later, on demand). A literal so
     /// scripts/check-docs.py can compare it with docs/KERNELS.md; the comptime
     /// block below keeps it equal to the field count.
-    pub const n_pipelines: u32 = 94;
+    pub const n_pipelines: u32 = 120;
     comptime {
+        @setEvalBranchQuota(pipe_scan_quota);
         var count: u32 = 0;
         for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |name, T| {
-            if (T == objc.id and std.mem.startsWith(u8, name, "pipe_")) count += 1;
+            if (!std.mem.startsWith(u8, name, "pipe_")) continue;
+            if (T == objc.id) count += 1;
+            if (T == [2]objc.id) count += 2;
         }
         std.debug.assert(count == n_pipelines);
     }
@@ -772,6 +889,7 @@ pub const MetalBackend = struct {
     /// Release all cached buffers, pipeline states, the scratch buffer, and free the cache map.
     /// Call this when the MetalBackend is no longer needed.
     pub fn deinit(self: *MetalBackend) void {
+        @setEvalBranchQuota(pipe_scan_quota);
         // Release all compute pipeline states created during init.
         inline for (@typeInfo(MetalBackend).@"struct".field_names, @typeInfo(MetalBackend).@"struct".field_types) |field_name, field_type| {
             if (comptime std.mem.startsWith(u8, field_name, "pipe_")) {
@@ -788,7 +906,7 @@ pub const MetalBackend = struct {
         for (self.pending_release.items) |buf| release(buf);
         self.pending_release.deinit(self.allocator);
         var it = self.buf_cache.valueIterator();
-        while (it.next()) |info| release(info.metal_buf);
+        while (it.next()) |info| if (info.base_off == 0) release(info.metal_buf);
         self.buf_cache.deinit();
         var it_s = self.stable_cache.valueIterator();
         while (it_s.next()) |info| release(info.metal_buf);
@@ -799,7 +917,7 @@ pub const MetalBackend = struct {
     /// first enabled to clear any stale references from prior model loads.
     pub fn flushBufferCache(self: *MetalBackend) void {
         var it = self.buf_cache.valueIterator();
-        while (it.next()) |info| release(info.metal_buf);
+        while (it.next()) |info| if (info.base_off == 0) release(info.metal_buf);
         self.buf_cache.clearRetainingCapacity();
     }
 
@@ -811,7 +929,11 @@ pub const MetalBackend = struct {
     /// the parent buffer instead of creating isolated copies.
     ///
     /// Cached by page-aligned base address. Subsequent calls for the same page
-    /// skip ObjC allocation entirely.
+    /// skip ObjC allocation entirely. An uncached page inside a cached wrapper
+    /// (a per-token row of a batch buffer) reuses that wrapper through an alias
+    /// entry: two wrappers over the same memory see each other's GPU writes
+    /// only after `sync` (test "MetalBackend.deltaNet matches CPU"). A page no
+    /// cached wrapper covers still gets its own wrapper.
     fn getBufRef(self: *MetalBackend, ptr: *const anyopaque, len: usize) BufRef {
         const addr = @intFromPtr(ptr);
         const aligned_base = addr & ~(@as(usize, page_size - 1));
@@ -840,13 +962,20 @@ pub const MetalBackend = struct {
 
         // Check cache for this page-aligned base
         if (self.buf_cache.get(aligned_base)) |cached| {
-            if (cached.len >= needed) return .{ .buf = cached.metal_buf, .offset = offset };
-            // Buffer too small (e.g. KV cache grew), release old, recreate below
-            if (!self.deferCachedRelease(cached.metal_buf)) {
-                return self.oneShotCopy(ptr, len);
+            if (cached.len >= needed) return .{ .buf = cached.metal_buf, .offset = cached.base_off + offset };
+            if (cached.base_off != 0) {
+                // An alias too short for this request: drop it, keep its owner.
+                _ = self.buf_cache.remove(aligned_base);
+            } else {
+                // Buffer too small (e.g. KV cache grew), release old, recreate below
+                if (!self.deferCachedRelease(cached.metal_buf)) {
+                    return self.oneShotCopy(ptr, len);
+                }
+                _ = self.buf_cache.remove(aligned_base);
+                self.dropAliases(cached.metal_buf);
             }
-            _ = self.buf_cache.remove(aligned_base);
         }
+        if (self.enclosingRef(aligned_base, needed)) |ref| return .{ .buf = ref.buf, .offset = ref.offset + offset };
 
         const aligned_len = (needed + page_size - 1) & ~(@as(usize, page_size - 1));
         const aligned_ptr: *const anyopaque = @ptrFromInt(aligned_base);
@@ -863,6 +992,34 @@ pub const MetalBackend = struct {
         // writes into a copy never reach host memory.
         std.log.err("Metal newBufferWithBytesNoCopy rejected {x}+{d}", .{ aligned_base, aligned_len });
         @panic("Metal: cannot wrap host memory for GPU access");
+    }
+
+    /// A cached wrapper covering `needed` bytes from `aligned_base`, found by
+    /// walking back up to `enclosing_walk_pages` pages, with an alias entry
+    /// cached for `aligned_base`. The offset is that of `aligned_base`.
+    fn enclosingRef(self: *MetalBackend, aligned_base: usize, needed: usize) ?BufRef {
+        var back: usize = 1;
+        while (back <= enclosing_walk_pages and back * page_size <= aligned_base) : (back += 1) {
+            const dist = back * page_size;
+            const info = self.buf_cache.get(aligned_base - dist) orelse continue;
+            if (dist + needed > info.len) continue;
+            const alias = BufferInfo{ .metal_buf = info.metal_buf, .len = info.len - dist, .base_off = info.base_off + dist };
+            // Without the alias the next call walks again; the result is the same.
+            self.buf_cache.put(aligned_base, alias) catch {};
+            return .{ .buf = alias.metal_buf, .offset = alias.base_off };
+        }
+        return null;
+    }
+
+    /// Remove every alias entry into `buf` (its owner entry is going away).
+    fn dropAliases(self: *MetalBackend, buf: objc.id) void {
+        while (true) {
+            var it = self.buf_cache.iterator();
+            const key = while (it.next()) |kv| {
+                if (kv.value_ptr.base_off != 0 and kv.value_ptr.metal_buf == buf) break kv.key_ptr.*;
+            } else return;
+            _ = self.buf_cache.remove(key);
+        }
     }
 
     /// Get a BufRef for weight data using makeBuffer (copy to Metal-managed memory).
@@ -886,7 +1043,7 @@ pub const MetalBackend = struct {
         }
         // Also check buf_cache (from getBufRef calls for same data)
         if (self.buf_cache.get(aligned_base)) |cached| {
-            if (cached.len >= needed) return .{ .buf = cached.metal_buf, .offset = offset };
+            if (cached.len >= needed) return .{ .buf = cached.metal_buf, .offset = cached.base_off + offset };
         }
 
         // Copy data to Metal-managed buffer (triggers CPU page faults for mmap'd pages)
@@ -991,6 +1148,25 @@ pub const MetalBackend = struct {
         self.insertBarrier(enc);
     }
 
+    /// Dispatch a `width` x `height` thread grid, `width`-major threadgroups.
+    fn endEncode2D(self: *MetalBackend, enc: objc.id, pipeline: objc.id, width: usize, height: usize) void {
+        if (width == 0 or height == 0) return;
+        const max_tpg = objc.msgSend(objc.NSUInteger, pipeline, objc.sel("maxTotalThreadsPerThreadgroup"), .{});
+        objc.msgSend(void, enc, objc.sel("dispatchThreads:threadsPerThreadgroup:"), .{
+            objc.MTLSize{ .width = width, .height = height, .depth = 1 }, mtlSize1D(@min(max_tpg, width)),
+        });
+        self.insertBarrier(enc);
+    }
+
+    /// Dispatch a `gx` x `gy` threadgroup grid of `tg_size` threads each.
+    fn endEncodeThreadgroups2D(self: *MetalBackend, enc: objc.id, gx: usize, gy: usize, tg_size: usize) void {
+        if (gx == 0 or gy == 0) return;
+        objc.msgSend(void, enc, objc.sel("dispatchThreadgroups:threadsPerThreadgroup:"), .{
+            objc.MTLSize{ .width = gx, .height = gy, .depth = 1 }, mtlSize1D(tg_size),
+        });
+        self.insertBarrier(enc);
+    }
+
     /// Dispatch grid_size threads (1-D) with conditional barrier.
     fn endEncode1D(self: *MetalBackend, enc: objc.id, pipeline: objc.id, grid_size: usize) void {
         if (grid_size == 0) return;
@@ -1026,6 +1202,11 @@ pub const MetalBackend = struct {
         if (self.active_cmd) |cmd| {
             objc.msgSend(void, cmd, objc.sel("commit"), .{});
             objc.msgSend(void, cmd, objc.sel("waitUntilCompleted"), .{});
+            if (self.profile_counters) {
+                const t0 = objc.msgSend(f64, cmd, objc.sel("GPUStartTime"), .{});
+                const t1 = objc.msgSend(f64, cmd, objc.sel("GPUEndTime"), .{});
+                self.gpu_time_s += t1 - t0;
+            }
             self.active_cmd = null;
         }
         if (self.autorelease_pool) |pool| {
@@ -1081,6 +1262,7 @@ pub const MetalBackend = struct {
         if (slice.len == 0) return;
         const addr = @intFromPtr(slice.ptr);
         if (self.buf_cache.fetchRemove(addr)) |entry| {
+            self.dropAliases(entry.value.metal_buf);
             release(entry.value.metal_buf);
         }
         const byte_len = slice.len;
@@ -1130,7 +1312,12 @@ pub const MetalBackend = struct {
             .tq1_0 => "gemv_tq1_0",
             .tq2_0 => "gemv_tq2_0",
             .iq2_xxs => "gemv_iq2_xxs",
-            .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("Metal GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU kernel"),
+            .iq2_xs => "gemv_iq2_xs",
+            .iq2_s => "gemv_iq2_s",
+            .iq3_xxs => "gemv_iq3_xxs",
+            .iq3_s => "gemv_iq3_s",
+            .iq1_s => "gemv_iq1_s",
+            .iq1_m => "gemv_iq1_m",
             else => "gemv",
         };
         const pipeline: objc.id = switch (w.dtype) {
@@ -1154,10 +1341,19 @@ pub const MetalBackend = struct {
             .tq1_0 => self.pipe_gemv_tq1_0,
             .tq2_0 => self.pipe_gemv_tq2_0,
             .iq2_xxs => self.pipe_gemv_iq2_xxs,
-            .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("Metal GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU kernel"),
+            .iq2_xs => self.pipe_gemv_iq2_xs,
+            .iq2_s => self.pipe_gemv_iq2_s,
+            .iq3_xxs => self.pipe_gemv_iq3_xxs,
+            .iq3_s => self.pipe_gemv_iq3_s,
+            .iq1_s => self.pipe_gemv_iq1_s,
+            .iq1_m => self.pipe_gemv_iq1_m,
             else => std.debug.panic("Metal GEMV: unsupported dtype {s}, add a GPU kernel", .{@tagName(w.dtype)}),
         };
 
+        switch (w.dtype) {
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => if (k % quant_super_block_elems != 0) @panic("Metal GEMV: codebook kernels need k divisible by 256"),
+            else => {},
+        }
         const w_bytes = weightBytes(w.dtype, n, k);
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
         const w_ref = self.getBufRef(@ptrCast(w.data), w_bytes);
@@ -1176,7 +1372,7 @@ pub const MetalBackend = struct {
         // Adaptive threadgroup size: match block count to avoid idle threads.
         // Block-based formats have nb blocks/row; threads beyond nb are wasted.
         const tg = gemvThreadgroupSize(w.dtype, k);
-        const n_groups = gemvThreadgroups(w.dtype, n);
+        const n_groups = gemvThreadgroups(w.dtype, n, k);
         self.endEncodeThreadgroups(enc, n_groups, tg);
     }
 
@@ -1188,7 +1384,11 @@ pub const MetalBackend = struct {
             // 32-element block formats
             .q4_0, .q4_1, .q5_0, .q8_0, .iq4_nl => @divCeil(k, quant_block_elems),
             // 256-element superblock formats
-            .q4_k, .q5_k, .q6_k, .q2_k, .q3_k, .iq4_xs, .iq2_xxs => @divCeil(k, quant_super_block_elems),
+            .q2_k, .q3_k, .iq4_xs => @divCeil(k, quant_super_block_elems),
+            // One simdgroup per row, kquant_nr rows per threadgroup.
+            .q4_k, .q5_k, .q6_k => kquant_nr * simd_width,
+            // One simdgroup per row, iq_codebook_nr rows per threadgroup.
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => iq_codebook_nr * simd_width,
             // MLX 4-bit: 64-element groups, each thread processes one group
             .mlx_q => @divCeil(k, mlx_group_size),
             // Element-level formats, always fully utilized at 256 threads
@@ -1201,15 +1401,16 @@ pub const MetalBackend = struct {
 
     /// Number of threadgroups to dispatch for GEMV. Multi-row kernels
     /// (e.g. Q4_0 with NR=4) process multiple output rows per threadgroup.
-    fn gemvThreadgroups(dtype: DType, n: usize) usize {
+    fn gemvThreadgroups(dtype: DType, n: usize, k: usize) usize {
         return switch (dtype) {
             .q4_0 => @divCeil(n, q4_0_nr),
             .q8_0 => @divCeil(n, q8_0_nr),
-            .q4_k, .q5_k, .q6_k => @divCeil(n, q4_k_nr),
+            .q4_k, .q5_k, .q6_k => @divCeil(n, kquant_nr * (simd_width / kquantLanes(k))),
             .q2_k => @divCeil(n, q2_k_nr),
             .q3_k => @divCeil(n, q3_k_nr),
             .bf16 => @divCeil(n, bf16_nr),
             .f16 => @divCeil(n, f16_nr),
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @divCeil(n, iq_codebook_nr),
             else => n,
         };
     }
@@ -2574,7 +2775,7 @@ pub const MetalBackend = struct {
             setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 4);
 
             const tg = gemvThreadgroupSize(op.w.dtype, k);
-            const n_groups = gemvThreadgroups(op.w.dtype, op.n);
+            const n_groups = gemvThreadgroups(op.w.dtype, op.n, k);
             if (is_last) {
                 self.endEncodeThreadgroups(enc, n_groups, tg);
             } else {
@@ -2584,6 +2785,195 @@ pub const MetalBackend = struct {
                 if (self.profile_counters) self.dispatch_count += 1;
             }
         }
+    }
+
+    // ── Hyper-connection streams (qwen4exp) ──────────────────
+
+    /// `out[s*e+i] = x[s*e+i] * rsqrt(mean_i x[s*e+i]^2 + eps) * w[s*e+i]` for
+    /// each of `hc` streams of `e` floats. `x`, `w` and `out` are whole buffers.
+    pub fn hcGroupedRms(self: *MetalBackend, x: [*]const f32, w: [*]const f32, out: [*]f32, e: usize, hc: usize, eps: f32, n_tok: usize) void {
+        const total = e * hc * @sizeOf(f32);
+        const x_ref = self.getBufRef(@ptrCast(x), n_tok * total);
+        const w_ref = self.getBufRef(@ptrCast(w), total);
+        const out_ref = self.getBufRef(@ptrCast(out), n_tok * total);
+        const e_val: u32 = @intCast(e);
+        const enc = self.getEncoder(self.pipe_hc_grouped_rms);
+        setBuf(enc, x_ref, 0);
+        setBuf(enc, w_ref, 1);
+        setBuf(enc, out_ref, 2);
+        setBytes(enc, @ptrCast(&e_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&eps), @sizeOf(f32), 4);
+        self.endEncodeThreadgroups2D(enc, hc, n_tok, threadgroup_size);
+    }
+
+    /// `x[i] = silu(x[i] * scale)` in place over `n` floats in each of
+    /// `n_tok` rows `stride` floats apart.
+    pub fn hcScaledSilu(self: *MetalBackend, x: [*]f32, n: usize, scale: f32, n_tok: usize, stride: usize) void {
+        const x_ref = self.getBufRef(@ptrCast(x), ((n_tok - 1) * stride + n) * @sizeOf(f32));
+        const n_val: u32 = @intCast(n);
+        const stride_val: u32 = @intCast(stride);
+        const enc = self.getEncoder(self.pipe_hc_scaled_silu);
+        setBuf(enc, x_ref, 0);
+        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 1);
+        setBytes(enc, @ptrCast(&scale), @sizeOf(f32), 2);
+        setBytes(enc, @ptrCast(&stride_val), @sizeOf(u32), 3);
+        self.endEncode2D(enc, self.pipe_hc_scaled_silu, n, n_tok);
+    }
+
+    /// `out[i] = (1/hc) * sum_s gate[s*e+i] * sigmoid(up[s*e+i])`.
+    pub fn hcCollapse(self: *MetalBackend, gate: [*]const f32, up: [*]const f32, out: [*]f32, e: usize, hc: usize, n_tok: usize) void {
+        const total = n_tok * e * hc * @sizeOf(f32);
+        const g_ref = self.getBufRef(@ptrCast(gate), total);
+        const u_ref = self.getBufRef(@ptrCast(up), total);
+        const o_ref = self.getBufRef(@ptrCast(out), n_tok * e * @sizeOf(f32));
+        const e_val: u32 = @intCast(e);
+        const hc_val: u32 = @intCast(hc);
+        const enc = self.getEncoder(self.pipe_hc_collapse);
+        setBuf(enc, g_ref, 0);
+        setBuf(enc, u_ref, 1);
+        setBuf(enc, o_ref, 2);
+        setBytes(enc, @ptrCast(&e_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&hc_val), @sizeOf(u32), 4);
+        self.endEncode2D(enc, self.pipe_hc_collapse, e, n_tok);
+    }
+
+    /// `res[s*e+i] += block[i] * 2 * sigmoid(inject[s] / hc)` for `n_tok`
+    /// tokens: res rows e*hc apart, block rows e, inject rows `inject_stride`.
+    pub fn hcCombine(self: *MetalBackend, res: [*]f32, block: [*]const f32, inject: [*]const f32, e: usize, hc: usize, n_tok: usize, inject_stride: usize) void {
+        const r_ref = self.getBufRef(@ptrCast(res), n_tok * e * hc * @sizeOf(f32));
+        const b_ref = self.getBufRef(@ptrCast(block), n_tok * e * @sizeOf(f32));
+        const i_ref = self.getBufRef(@ptrCast(inject), ((n_tok - 1) * inject_stride + hc) * @sizeOf(f32));
+        const is_val: u32 = @intCast(inject_stride);
+        const e_val: u32 = @intCast(e);
+        const hc_val: u32 = @intCast(hc);
+        const enc = self.getEncoder(self.pipe_hc_combine);
+        setBuf(enc, r_ref, 0);
+        setBuf(enc, b_ref, 1);
+        setBuf(enc, i_ref, 2);
+        setBytes(enc, @ptrCast(&e_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&hc_val), @sizeOf(u32), 4);
+        setBytes(enc, @ptrCast(&is_val), @sizeOf(u32), 5);
+        self.endEncode2D(enc, self.pipe_hc_combine, e * hc, n_tok);
+    }
+
+    // ── Batched MoE decode ───────────────────────────────────
+
+    /// Whether `gemvExperts` has an expert-indexed kernel for `dt`.
+    pub fn hasExpertKernel(_: *const MetalBackend, dt: DType) bool {
+        return switch (dt) {
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => true,
+            else => false,
+        };
+    }
+
+    /// For each of `n_slots` slots s: `y[s*n..][0..n] = W_e . x_s`, where `W_e`
+    /// is expert `ids[s]` of the stacked tensor `w` (`expert_stride` bytes
+    /// apart) and `x_s = x + (s / x_group) * x_stride` (0 shares one input). `ids` is a
+    /// GPU-written buffer of `n_experts` u32; `w` covers all `n_experts`.
+    /// Panics on a dtype `hasExpertKernel` rejects or k not divisible by 256.
+    pub fn gemvExperts(self: *MetalBackend, x: [*]const f32, x_stride: usize, x_group: usize, w: TensorData, n_experts: usize, expert_stride: usize, ids: [*]const u32, n_slots: usize, y: [*]f32, n: usize, k: usize) void {
+        std.debug.assert(x_group > 0);
+        const pipeline: objc.id = switch (w.dtype) {
+            .iq2_xxs => self.pipe_gemv_iq2_xxs_id,
+            .iq2_xs => self.pipe_gemv_iq2_xs_id,
+            .iq2_s => self.pipe_gemv_iq2_s_id,
+            .iq3_xxs => self.pipe_gemv_iq3_xxs_id,
+            .iq3_s => self.pipe_gemv_iq3_s_id,
+            .iq1_s => self.pipe_gemv_iq1_s_id,
+            .iq1_m => self.pipe_gemv_iq1_m_id,
+            else => std.debug.panic("Metal gemvExperts: no expert kernel for {s}", .{@tagName(w.dtype)}),
+        };
+        if (k % quant_super_block_elems != 0) @panic("Metal gemvExperts: codebook kernels need k divisible by 256");
+        const x_ref = self.getBufRef(@ptrCast(x), (((n_slots - 1) / x_group) * x_stride + k) * @sizeOf(f32));
+        const w_ref = self.getBufRef(@ptrCast(w.data), n_experts * expert_stride);
+        const y_ref = self.getBufRef(@ptrCast(y), n_slots * n * @sizeOf(f32));
+        const ids_ref = self.getBufRef(@ptrCast(ids), n_slots * @sizeOf(u32));
+        const n_val: u32 = @intCast(n);
+        const k_val: u32 = @intCast(k);
+        const stride_val: u64 = expert_stride;
+        const xs_val: u32 = @intCast(x_stride);
+        const xg_val: u32 = @intCast(x_group);
+        const enc = self.getEncoder(pipeline);
+        setBuf(enc, x_ref, 0);
+        setBuf(enc, w_ref, 1);
+        setBuf(enc, y_ref, 2);
+        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 4);
+        setBuf(enc, ids_ref, 5);
+        setBytes(enc, @ptrCast(&stride_val), @sizeOf(u64), 6);
+        setBytes(enc, @ptrCast(&xs_val), @sizeOf(u32), 7);
+        setBytes(enc, @ptrCast(&xg_val), @sizeOf(u32), 8);
+        objc.msgSend(void, enc, objc.sel("dispatchThreadgroups:threadsPerThreadgroup:"), .{
+            objc.MTLSize{ .width = @divCeil(n, iq_codebook_nr * iq_expert_rows), .height = n_slots, .depth = 1 },
+            mtlSize1D(iq_codebook_nr * simd_width),
+        });
+        self.insertBarrier(enc);
+    }
+
+    /// `ids[0..k]` = indices of the k largest `logits` (lowest index wins a
+    /// tie), `weights[0..k]` = their softmax renormalized over the k.
+    /// n_exp <= 1024, k <= 16 (moe.metal). `n_tok` tokens: logits rows
+    /// n_exp apart, ids and weights rows k apart.
+    pub fn moeRoute(self: *MetalBackend, logits: [*]const f32, ids: [*]u32, weights: [*]f32, n_exp: usize, k: usize, n_tok: usize) void {
+        std.debug.assert(n_exp <= moe_max_experts and k <= moe_max_active);
+        const l_ref = self.getBufRef(@ptrCast(logits), n_tok * n_exp * @sizeOf(f32));
+        const i_ref = self.getBufRef(@ptrCast(ids), n_tok * k * @sizeOf(u32));
+        const w_ref = self.getBufRef(@ptrCast(weights), n_tok * k * @sizeOf(f32));
+        const n_val: u32 = @intCast(n_exp);
+        const k_val: u32 = @intCast(k);
+        const enc = self.getEncoder(self.pipe_moe_route);
+        setBuf(enc, l_ref, 0);
+        setBuf(enc, i_ref, 1);
+        setBuf(enc, w_ref, 2);
+        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 4);
+        self.endEncodeThreadgroups(enc, n_tok, threadgroup_size);
+    }
+
+    /// `out[i] = sum_s weights[s] * y[s*e + i]` over k slots, for `n_tok`
+    /// tokens (y rows k*e apart, weights k, out e).
+    pub fn moeWeightedSum(self: *MetalBackend, y: [*]const f32, weights: [*]const f32, out: [*]f32, e: usize, k: usize, n_tok: usize) void {
+        const y_ref = self.getBufRef(@ptrCast(y), n_tok * k * e * @sizeOf(f32));
+        const w_ref = self.getBufRef(@ptrCast(weights), n_tok * k * @sizeOf(f32));
+        const o_ref = self.getBufRef(@ptrCast(out), n_tok * e * @sizeOf(f32));
+        const e_val: u32 = @intCast(e);
+        const k_val: u32 = @intCast(k);
+        const enc = self.getEncoder(self.pipe_moe_weighted_sum);
+        setBuf(enc, y_ref, 0);
+        setBuf(enc, w_ref, 1);
+        setBuf(enc, o_ref, 2);
+        setBytes(enc, @ptrCast(&e_val), @sizeOf(u32), 3);
+        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 4);
+        self.endEncode2D(enc, self.pipe_moe_weighted_sum, e, n_tok);
+    }
+
+    /// `dst[i] += src[i] * sigmoid(gw . x)` over `k` inputs, f32 `gw`, for
+    /// `n_tok` tokens (src/dst rows n apart, x rows k apart).
+    pub fn addSigmoidDot(self: *MetalBackend, src: [*]const f32, dst: [*]f32, gw: [*]const f32, x: [*]const f32, n: usize, k: usize, n_tok: usize) void {
+        const s_ref = self.getBufRef(@ptrCast(src), n_tok * n * @sizeOf(f32));
+        const d_ref = self.getBufRef(@ptrCast(dst), n_tok * n * @sizeOf(f32));
+        const g_ref = self.getBufRef(@ptrCast(gw), k * @sizeOf(f32));
+        const x_ref = self.getBufRef(@ptrCast(x), n_tok * k * @sizeOf(f32));
+        const n_val: u32 = @intCast(n);
+        const k_val: u32 = @intCast(k);
+        const enc = self.getEncoder(self.pipe_add_sigmoid_dot);
+        setBuf(enc, s_ref, 0);
+        setBuf(enc, d_ref, 1);
+        setBuf(enc, g_ref, 2);
+        setBuf(enc, x_ref, 3);
+        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 4);
+        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 5);
+        self.endEncodeThreadgroups2D(enc, @divCeil(n, threadgroup_size), n_tok, threadgroup_size);
+    }
+
+    /// `dst[0..n] = src[0..n]` on the GPU, ordered with the surrounding dispatches.
+    pub fn copyF32(self: *MetalBackend, src: [*]const f32, dst: [*]f32, n: usize) void {
+        const s_ref = self.getBufRef(@ptrCast(src), n * @sizeOf(f32));
+        const d_ref = self.getBufRef(@ptrCast(dst), n * @sizeOf(f32));
+        const enc = self.getEncoder(self.pipe_copy_f32);
+        setBuf(enc, s_ref, 0);
+        setBuf(enc, d_ref, 1);
+        self.endEncode1D(enc, self.pipe_copy_f32, n);
     }
 
     // ── Sync ─────────────────────────────────────────────────
@@ -2610,6 +3000,11 @@ pub const MetalBackend = struct {
     /// Call before CPU code reads from buffers written by GPU ops.
     /// On Apple Silicon's unified memory, this is the only synchronization
     /// needed, zero-copy buffers mean no data transfer, just a fence.
+    /// Whether `gemv` has a kernel for `dt`. Metal covers every codebook dtype.
+    pub fn hasGemvKernel(_: *const MetalBackend, _: backend_mod.DType) bool {
+        return true;
+    }
+
     pub fn sync(self: *MetalBackend) void {
         // Fast path: skip all work when no GPU commands or pending releases.
         if (self.active_cmd == null and self.active_enc == null) {
@@ -2632,6 +3027,7 @@ pub const MetalBackend = struct {
         self.dispatch_count = 0;
         self.barrier_count = 0;
         self.sync_count = 0;
+        self.gpu_time_s = 0;
         self.profile_counters = true;
     }
 
@@ -2779,8 +3175,8 @@ pub const MetalBackend = struct {
             const f32_values: [*]f32 = @ptrCast(@alignCast(values.ptr));
             const k_ref = self.getBufRef(@ptrCast(k_new), kvd * @sizeOf(f32));
             const v_ref = self.getBufRef(@ptrCast(v_new), kvd * @sizeOf(f32));
-            const keys_ref = self.getBufRef(@ptrCast(f32_keys), sl * kvd * @sizeOf(f32));
-            const vals_ref = self.getBufRef(@ptrCast(f32_values), sl * kvd * @sizeOf(f32));
+            const keys_ref = self.getBufRef(@ptrCast(f32_keys), keys.len);
+            const vals_ref = self.getBufRef(@ptrCast(f32_values), values.len);
             const enc = self.getEncoder(self.pipe_kv_append);
             setBuf(enc, k_ref, 0);
             setBuf(enc, v_ref, 1);
@@ -2808,8 +3204,8 @@ pub const MetalBackend = struct {
             const f32_keys: [*]f32 = @ptrCast(@alignCast(keys.ptr));
             const f32_values: [*]f32 = @ptrCast(@alignCast(values.ptr));
             const q_ref = self.getBufRef(@ptrCast(q), nh * hd * @sizeOf(f32));
-            const keys_ref = self.getBufRef(@ptrCast(f32_keys), sl * kvd * @sizeOf(f32));
-            const vals_ref = self.getBufRef(@ptrCast(f32_values), sl * kvd * @sizeOf(f32));
+            const keys_ref = self.getBufRef(@ptrCast(f32_keys), keys.len);
+            const vals_ref = self.getBufRef(@ptrCast(f32_values), values.len);
             const out_ref = self.getBufRef(@ptrCast(output), nh * hd * @sizeOf(f32));
             const enc = self.getEncoder(sdpa_pipe);
             setBuf(enc, q_ref, 0);
@@ -3033,66 +3429,90 @@ pub const MetalBackend = struct {
     // ── Batched prefill ops ────────────────────────────────────
 
     /// GEMM: Y[n_tok × n_out] = X[n_tok × n_in] @ W[n_out × n_in]^T.
-    /// One threadgroup per output row. Weight reused across TILE_T=8 tokens.
-    /// Threadgroup size matched to block count for full thread utilization.
     pub fn gemm(self: *MetalBackend, x: [*]const f32, w: TensorData, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
+        self.gemmStrided(x, n_in, w, y, n_tok, n_out, n_in);
+    }
+
+    /// `gemm` with token rows `x_stride` floats apart (a multiple of 4).
+    /// F32, BF16, Q8_0 and Q4_K/Q5_K/Q6_K run the multi-token GEMV, up to
+    /// `gemm_nt_max` tokens per weight pass. Packed Q4_0 rows run the tiled
+    /// GEMM; everything else loops the GEMV.
+    pub fn gemmStrided(self: *MetalBackend, x: [*]const f32, x_stride: usize, w: TensorData, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
+        std.debug.assert(x_stride >= n_in and x_stride % 4 == 0);
         if (n_tok <= 1) {
             self.gemv(x, w, y, n_out, n_in);
             return;
         }
-        // Split-K small-batch: for very small n_tok (spec decode tree verification, 2-3 tokens),
-        // issue parallel GEMV calls (one per token) rather than the tiled GEMM. The GEMM kernel
-        // uses TILE_T=8, with < 4 tokens, the tiles are mostly empty and GEMV is ~25% faster
-        // per-token on M-series (MLX v0.31.2 benchmark). Batch the dispatches to reuse the
-        // same command buffer; Metal schedules them concurrently on the GPU.
-        // F16 has no GEMM kernel (`gemm_bf16` decodes every weight as bf16),
-        // so it takes the same per-token GEMV loop, which has an f16 kernel.
-        if (n_tok <= 3 or w.dtype == .f16) {
-            self.beginBatch();
-            for (0..n_tok) |t| {
-                self.gemv(x + t * n_in, w, y + t * n_out, n_out, n_in);
-            }
-            self.endBatch();
-            return;
-        }
-
-        const pipeline: objc.id = switch (w.dtype) {
+        const nt_pipes: ?[2]objc.id = switch (w.dtype) {
             .f32 => self.pipe_gemm_f32,
             .bf16 => self.pipe_gemm_bf16,
             .q8_0 => self.pipe_gemm_q8_0,
-            .q4_0 => self.pipe_gemm_q4_0,
             .q4_k => self.pipe_gemm_q4_k,
-            .q6_k => self.pipe_gemm_q6_k,
-            .q5_k => self.pipe_gemm_q5_k,
-            else => {
-                self.beginBatch();
-                for (0..n_tok) |t| {
-                    self.gemv(x + t * n_in, w, y + t * n_out, n_out, n_in);
-                }
-                self.endBatch();
-                return;
-            },
+            // Narrow only: `chunk` keeps these at gemm_nt_narrow tokens.
+            .q5_k => .{ self.pipe_gemm_q5_k, self.pipe_gemm_q5_k },
+            .q6_k => .{ self.pipe_gemm_q6_k, self.pipe_gemm_q6_k },
+            else => null,
         };
-
-        const w_bytes = weightBytes(w.dtype, n_out, n_in);
+        if (nt_pipes) |pipes| {
+            const units = switch (w.dtype) {
+                .q4_k, .q5_k, .q6_k => @divCeil(n_in, quant_super_block_elems) * 4,
+                else => @divCeil(n_in, quant_block_elems),
+            };
+            const n_groups = @divCeil(n_out, kquant_nr * (simd_width / laneGroup(units)) * gemm_nt_rows);
+            const w_ref = self.getBufRef(@ptrCast(w.data), weightBytes(w.dtype, n_out, n_in));
+            const n_out_val: u32 = @intCast(n_out);
+            const n_in_val: u32 = @intCast(n_in);
+            const xs_val: u32 = @intCast(x_stride);
+            // Measured: an eight-token Q5_K/Q6_K pass costs as much as two
+            // four-token passes, so they have only the narrow kernel.
+            const chunk: usize = if (w.dtype == .q5_k or w.dtype == .q6_k) gemm_nt_narrow else gemm_nt_max;
+            // Every chunk binds the base wrappers at an offset: a chunk pointer
+            // past a page boundary would resolve to its own wrapper, which
+            // Metal's per-buffer hazard tracking does not order against a
+            // later whole-buffer reader.
+            const x_base = self.getBufRef(@ptrCast(x), ((n_tok - 1) * x_stride + n_in) * @sizeOf(f32));
+            const y_base = self.getBufRef(@ptrCast(y), n_tok * n_out * @sizeOf(f32));
+            var t0: usize = 0;
+            while (t0 < n_tok) : (t0 += chunk) {
+                const nt = @min(chunk, n_tok - t0);
+                const nt_val: u32 = @intCast(nt);
+                const pipeline = pipes[@intFromBool(nt > gemm_nt_narrow)];
+                const x_ref: BufRef = .{ .buf = x_base.buf, .offset = x_base.offset + t0 * x_stride * @sizeOf(f32) };
+                const y_ref: BufRef = .{ .buf = y_base.buf, .offset = y_base.offset + t0 * n_out * @sizeOf(f32) };
+                const enc = self.getEncoder(pipeline);
+                setBuf(enc, x_ref, 0);
+                setBuf(enc, w_ref, 1);
+                setBuf(enc, y_ref, 2);
+                setBytes(enc, @ptrCast(&n_out_val), @sizeOf(u32), 3);
+                setBytes(enc, @ptrCast(&n_in_val), @sizeOf(u32), 4);
+                setBytes(enc, @ptrCast(&nt_val), @sizeOf(u32), 5);
+                setBytes(enc, @ptrCast(&xs_val), @sizeOf(u32), 6);
+                self.endEncodeThreadgroups(enc, n_groups, kquant_nr * simd_width);
+            }
+            return;
+        }
+        // The tiled kernel wastes most of its TILE_T=8 tile below 4 tokens,
+        // where independent GEMVs (no barriers between them) are faster.
+        if (w.dtype != .q4_0 or n_tok <= 3 or x_stride != n_in) {
+            self.beginBatch();
+            for (0..n_tok) |t| self.gemv(x + t * x_stride, w, y + t * n_out, n_out, n_in);
+            self.endBatch();
+            return;
+        }
         const x_ref = self.getBufRef(@ptrCast(x), n_tok * n_in * @sizeOf(f32));
-        const w_ref = self.getBufRef(@ptrCast(w.data), w_bytes);
+        const w_ref = self.getBufRef(@ptrCast(w.data), weightBytes(w.dtype, n_out, n_in));
         const y_ref = self.getBufRef(@ptrCast(y), n_tok * n_out * @sizeOf(f32));
-
         const n_out_val: u32 = @intCast(n_out);
         const n_in_val: u32 = @intCast(n_in);
         const n_tok_val: u32 = @intCast(n_tok);
-
-        const enc = self.getEncoder(pipeline);
+        const enc = self.getEncoder(self.pipe_gemm_q4_0);
         setBuf(enc, x_ref, 0);
         setBuf(enc, w_ref, 1);
         setBuf(enc, y_ref, 2);
         setBytes(enc, @ptrCast(&n_out_val), @sizeOf(u32), 3);
         setBytes(enc, @ptrCast(&n_in_val), @sizeOf(u32), 4);
         setBytes(enc, @ptrCast(&n_tok_val), @sizeOf(u32), 5);
-
-        const tg = gemvThreadgroupSize(w.dtype, n_in);
-        self.endEncodeThreadgroups(enc, n_out, tg);
+        self.endEncodeThreadgroups(enc, n_out, gemvThreadgroupSize(w.dtype, n_in));
     }
 
     /// Batched RMSNorm: GPU dispatch using rms_norm_fused_f32 with n_tok threadgroups.
@@ -3464,10 +3884,88 @@ pub const MetalBackend = struct {
             setBytes(enc, @ptrCast(&nv_val), @sizeOf(u32), 12);
             setBytes(enc, @ptrCast(&qs_val), @sizeOf(f32), 13);
             setBytes(enc, @ptrCast(&eps_val), @sizeOf(f32), 14);
-            const use_grouped: u32 = if (p.kqv_order) 1 else 0;
-            setBytes(enc, @ptrCast(&use_grouped), @sizeOf(u32), 15);
+            const k_head_tiled: u32 = @intFromBool(p.k_head_tiled);
+            setBytes(enc, @ptrCast(&k_head_tiled), @sizeOf(u32), 15);
+            const out_gate_sigmoid: u32 = @intFromBool(p.out_gate_sigmoid);
+            setBytes(enc, @ptrCast(&out_gate_sigmoid), @sizeOf(u32), 16);
             const rec_tg_size: usize = @min(threadgroup_size, @max(simd_width, (head_v_dim + simd_width - 1) & ~(simd_width - 1)));
             self.endEncodeThreadgroups(enc, num_v_heads, rec_tg_size);
+        }
+    }
+
+    /// `deltaNet` for `n_tok` consecutive tokens of one layer in two
+    /// dispatches. Token t reads row `qkvz + t * row_stride`
+    /// ([conv input (conv_ch) | z (num_v_heads * head_v_dim)]; the conv
+    /// output overwrites the conv input) and `ba + t * ba_stride`
+    /// ([beta | alpha], num_v_heads each), and writes
+    /// `output + t * out_stride`. With `ckpt` set, the conv and SSM states
+    /// after tokens 0..n_ckpt-1 are also written there, `ckpt.stride` floats
+    /// per token. Same per-token math and reduction order as `deltaNet`.
+    pub fn deltaNetBatch(
+        self: *MetalBackend,
+        qkvz: [*]f32,
+        row_stride: usize,
+        ba: [*]const f32,
+        ba_stride: usize,
+        output: [*]f32,
+        out_stride: usize,
+        conv_state: [*]f32,
+        ssm_state: []f32,
+        ssm_a: [*]const f32,
+        dt_bias: [*]const f32,
+        conv_w: [*]const f32,
+        ssm_norm_w: [*]const f32,
+        p: backend_mod.DeltaNetParams,
+        n_tok: usize,
+        ckpt: ?backend_mod.DeltaNetCkpt,
+    ) void {
+        std.debug.assert(n_tok > 0);
+        const conv_ch: usize = p.conv_ch;
+        const nv: usize = p.num_v_heads;
+        const hvd: usize = p.head_v_dim;
+        const hist: usize = p.d_conv - 1;
+        if (nv > max_deltanet_v_heads) @panic("Metal deltaNetBatch: num_v_heads exceeds max_deltanet_v_heads");
+        const n_ckpt: usize = if (ckpt) |c| c.n else 0;
+        const ck_stride: usize = if (ckpt) |c| c.stride else 0;
+        const qkvz_ref = self.getBufRef(@ptrCast(qkvz), ((n_tok - 1) * row_stride + conv_ch + nv * hvd) * @sizeOf(f32));
+        const cs_ref = self.getBufRef(@ptrCast(conv_state), hist * conv_ch * @sizeOf(f32));
+        const state_ref = self.getBufRef(@ptrCast(ssm_state.ptr), ssm_state.len * @sizeOf(f32));
+        // Without checkpoints the kernels never touch these; bind the live states.
+        const ckc_ref = if (ckpt) |c| self.getBufRef(@ptrCast(c.conv), ((n_ckpt - 1) * ck_stride + hist * conv_ch) * @sizeOf(f32)) else cs_ref;
+        const cks_ref = if (ckpt) |c| self.getBufRef(@ptrCast(c.ssm), ((n_ckpt - 1) * ck_stride + ssm_state.len) * @sizeOf(f32)) else state_ref;
+        const u = struct {
+            fn v(x: usize) u32 {
+                return @intCast(x);
+            }
+        }.v;
+        {
+            const vals = [_]u32{ u(conv_ch), p.d_conv, u(row_stride), u(n_tok), u(n_ckpt), u(ck_stride) };
+            const enc = self.getEncoder(self.pipe_dn_conv1d_batch);
+            setBuf(enc, qkvz_ref, 0);
+            setBuf(enc, cs_ref, 1);
+            setBuf(enc, self.getBufRef(@ptrCast(conv_w), conv_ch * p.d_conv * @sizeOf(f32)), 2);
+            setBuf(enc, ckc_ref, 3);
+            for (&vals, 4..) |*val, i| setBytes(enc, @ptrCast(val), @sizeOf(u32), @intCast(i));
+            self.endEncodeThreadgroups(enc, @divCeil(conv_ch, threadgroup_size), threadgroup_size);
+        }
+        {
+            const enc = self.getEncoder(self.pipe_dn_recurrence_batch);
+            setBuf(enc, qkvz_ref, 0);
+            setBuf(enc, self.getBufRef(@ptrCast(ba), ((n_tok - 1) * ba_stride + 2 * nv) * @sizeOf(f32)), 1);
+            setBuf(enc, state_ref, 2);
+            setBuf(enc, self.getBufRef(@ptrCast(ssm_a), nv * @sizeOf(f32)), 3);
+            setBuf(enc, self.getBufRef(@ptrCast(dt_bias), nv * @sizeOf(f32)), 4);
+            setBuf(enc, self.getBufRef(@ptrCast(ssm_norm_w), hvd * @sizeOf(f32)), 5);
+            setBuf(enc, self.getBufRef(@ptrCast(output), ((n_tok - 1) * out_stride + nv * hvd) * @sizeOf(f32)), 6);
+            setBuf(enc, cks_ref, 7);
+            const head = [_]u32{ u(hvd), p.head_k_dim, p.num_k_heads, u(nv) };
+            for (&head, 8..) |*val, i| setBytes(enc, @ptrCast(val), @sizeOf(u32), @intCast(i));
+            const fl = [_]f32{ p.q_scale, p.rms_eps };
+            for (&fl, 12..) |*val, i| setBytes(enc, @ptrCast(val), @sizeOf(f32), @intCast(i));
+            const tail = [_]u32{ @intFromBool(p.k_head_tiled), @intFromBool(p.out_gate_sigmoid), u(conv_ch), u(row_stride), u(ba_stride), u(out_stride), u(n_tok), u(n_ckpt), u(ck_stride), @intFromBool(p.kqv_order) };
+            for (&tail, 14..) |*val, i| setBytes(enc, @ptrCast(val), @sizeOf(u32), @intCast(i));
+            const rec_tg_size: usize = @min(threadgroup_size, @max(simd_width, (hvd + simd_width - 1) & ~(simd_width - 1)));
+            self.endEncodeThreadgroups(enc, nv, rec_tg_size);
         }
     }
 };
@@ -3718,10 +4216,9 @@ test "Metal gemvThreadgroupSize calculations" {
     try testing.expectEqual(@as(usize, 32), MetalBackend.gemvThreadgroupSize(.q4_0, 256));
     // Q4_0: k=8192 means 256 blocks -> capped at threadgroup_size=256
     try testing.expectEqual(@as(usize, 256), MetalBackend.gemvThreadgroupSize(.q4_0, 8192));
-    // Q4_K: 256-element superblocks, k=256 means 1 block -> 32 (SIMD minimum)
-    try testing.expectEqual(@as(usize, 32), MetalBackend.gemvThreadgroupSize(.q4_k, 256));
-    // Q4_K: k=4096 means 16 blocks -> 32
-    try testing.expectEqual(@as(usize, 32), MetalBackend.gemvThreadgroupSize(.q4_k, 4096));
+    // Q4_K: kquant_nr simdgroups at every k (lane groups split rows, not threads)
+    try testing.expectEqual(kquant_nr * simd_width, MetalBackend.gemvThreadgroupSize(.q4_k, 256));
+    try testing.expectEqual(kquant_nr * simd_width, MetalBackend.gemvThreadgroupSize(.q4_k, 4096));
     // f32: always 256
     try testing.expectEqual(@as(usize, 256), MetalBackend.gemvThreadgroupSize(.f32, 1024));
     // bf16: always 256
@@ -3733,22 +4230,27 @@ test "Metal gemvThreadgroups calculations" {
     const testing = std.testing;
 
     // Q4_0 with NR=4
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_0, 1));
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_0, 4));
-    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.q4_0, 5));
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_0, 1, 4096));
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_0, 4, 4096));
+    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.q4_0, 5, 4096));
 
-    // Q4_K with NR=2
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_k, 1));
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_k, 2));
-    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.q4_k, 3));
+    // Q4_K: 4 simdgroups per threadgroup, one row each at k >= 2048
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_k, 4, 2048));
+    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.q4_k, 5, 2048));
+    // k = 256 is 4 units: 4 lanes per row, 8 rows per simdgroup, 32 per threadgroup
+    try testing.expectEqual(@as(usize, 4), kquantLanes(256));
+    try testing.expectEqual(@as(usize, 16), kquantLanes(900));
+    try testing.expectEqual(@as(usize, 32), kquantLanes(2048));
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.q4_k, 32, 256));
+    try testing.expectEqual(@as(usize, 256), MetalBackend.gemvThreadgroups(.q4_k, 8192, 256));
 
     // BF16 with NR=2
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.bf16, 1));
-    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.bf16, 2));
-    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.bf16, 3));
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.bf16, 1, 4096));
+    try testing.expectEqual(@as(usize, 1), MetalBackend.gemvThreadgroups(.bf16, 2, 4096));
+    try testing.expectEqual(@as(usize, 2), MetalBackend.gemvThreadgroups(.bf16, 3, 4096));
 
     // f32: 1 threadgroup per output row
-    try testing.expectEqual(@as(usize, 100), MetalBackend.gemvThreadgroups(.f32, 100));
+    try testing.expectEqual(@as(usize, 100), MetalBackend.gemvThreadgroups(.f32, 100, 4096));
 }
 
 test "Metal tuning constants are valid" {
@@ -3763,7 +4265,7 @@ test "Metal tuning constants are valid" {
 
     try testing.expect(q4_0_nr > 0);
     try testing.expect(q8_0_nr > 0);
-    try testing.expect(q4_k_nr > 0);
+    try testing.expect(kquant_nr > 0);
     try testing.expect(q2_k_nr > 0);
     try testing.expect(q3_k_nr > 0);
     try testing.expect(bf16_nr > 0);
@@ -3782,7 +4284,7 @@ test "Metal tuning constants are valid" {
 
 test "Metal n_pipelines count" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 94), MetalBackend.n_pipelines);
+    try std.testing.expectEqual(@as(u32, 118), MetalBackend.n_pipelines);
 }
 
 // ── Helper to get a Metal backend or skip the test ──────────────
@@ -3795,6 +4297,304 @@ fn getTestBackend() !MetalBackend {
 }
 
 // ── Per-function behavioral tests ─────────────────────────────────
+
+/// Three decode steps of `deltaNet` on Metal and on CPU from the same inputs;
+/// output and recurrent state must agree after every step.
+fn expectDeltaNetMatchesCpu(tiled_sigmoid: bool) !void {
+    var metal = try getTestBackend();
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+    const a = std.testing.allocator;
+    const nk = 16;
+    const nv = 32;
+    const hk = 128;
+    const hv = 128;
+    const d_conv = 4;
+    const conv_ch = 2 * nk * hk + nv * hv;
+    const p = backend_mod.DeltaNetParams{
+        .conv_ch = conv_ch,
+        .d_conv = d_conv,
+        .d_inner = nv * hv,
+        .num_k_heads = nk,
+        .head_k_dim = hk,
+        .num_v_heads = nv,
+        .head_v_dim = hv,
+        .q_scale = 1.0 / @sqrt(@as(f32, hk)),
+        .rms_eps = 1e-6,
+        .k_head_tiled = tiled_sigmoid,
+        .out_gate_sigmoid = tiled_sigmoid,
+    };
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    // conv_in, z, alpha, beta, ssm_a, dt_bias, conv_w, norm_w: shared inputs.
+    const conv_w = try a.alloc(f32, conv_ch * d_conv);
+    defer a.free(conv_w);
+    for (conv_w) |*v| v.* = r.float(f32) - 0.5;
+    var ssm_a: [nv]f32 = undefined;
+    var dt_bias: [nv]f32 = undefined;
+    var norm_w: [hv]f32 = undefined;
+    for (&ssm_a) |*v| v.* = -r.float(f32);
+    for (&dt_bias) |*v| v.* = r.float(f32) - 0.5;
+    for (&norm_w) |*v| v.* = r.float(f32) + 0.5;
+    // Per-backend state and scratch.
+    var bufs: [2]struct { conv_state: []f32, ssm: []f32, conv_out: []f32, out: []f32 } = undefined;
+    for (&bufs) |*b| {
+        b.conv_state = try a.alloc(f32, conv_ch * (d_conv - 1));
+        @memset(b.conv_state, 0);
+        b.ssm = try a.alloc(f32, nv * hv * hk);
+        @memset(b.ssm, 0);
+        b.conv_out = try a.alloc(f32, conv_ch);
+        b.out = try a.alloc(f32, nv * hv);
+    }
+    defer for (&bufs) |*b| {
+        a.free(b.conv_state);
+        a.free(b.ssm);
+        a.free(b.conv_out);
+        a.free(b.out);
+    };
+    const src = try a.alloc(f32, conv_ch + nv * hv);
+    defer a.free(src);
+    const conv_in = try a.alloc(f32, conv_ch + nv * hv);
+    defer a.free(conv_in);
+    var src_ab: [2 * nv]f32 = undefined;
+    var ab: [2 * nv]f32 = undefined;
+    for (0..3) |_| {
+        for (src) |*v| v.* = r.float(f32) * 2 - 1;
+        for (&src_ab) |*v| v.* = r.float(f32) * 2 - 1;
+        // The GPU writes the inputs whole, as the model's merged GEMVs do; z
+        // rides behind conv_in and beta/alpha share one buffer. z sits pages
+        // into conv_in, so it reads through its own wrapper: sync first
+        // (getBufRef). Without the sync z reads stale zeros.
+        @memset(conv_in, 0);
+        @memset(&ab, 0);
+        metal.addScaled(src.ptr, conv_in.ptr, 1.0, conv_in.len);
+        metal.addScaled(&src_ab, &ab, 1.0, ab.len);
+        metal.sync();
+        metal.deltaNet(conv_in.ptr, bufs[0].conv_out.ptr, conv_in.ptr + conv_ch, ab[nv..].ptr, &ab, bufs[0].out.ptr, bufs[0].conv_state.ptr, bufs[0].ssm, &ssm_a, &dt_bias, conv_w.ptr, &norm_w, p);
+        metal.sync();
+        cpu.deltaNet(src.ptr, bufs[1].conv_out.ptr, src.ptr + conv_ch, src_ab[nv..].ptr, &src_ab, bufs[1].out.ptr, bufs[1].conv_state.ptr, bufs[1].ssm, &ssm_a, &dt_bias, conv_w.ptr, &norm_w, p);
+        for (bufs[1].out, bufs[0].out) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+        for (bufs[1].ssm, bufs[0].ssm) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+    }
+}
+
+test "MetalBackend.addSigmoidDot matches dst += src * sigmoid(gw . x)" {
+    var metal = try getTestBackend();
+    defer metal.deinit();
+    const a = std.heap.page_allocator;
+    const n = 2048 + 5; // a partial last threadgroup
+    const k = 2048;
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    const src = try a.alloc(f32, n);
+    defer a.free(src);
+    const dst = try a.alloc(f32, n);
+    defer a.free(dst);
+    const gw = try a.alloc(f32, k);
+    defer a.free(gw);
+    const x = try a.alloc(f32, k);
+    defer a.free(x);
+    for (src) |*v| v.* = r.float(f32) - 0.5;
+    for (dst) |*v| v.* = r.float(f32) - 0.5;
+    for (gw) |*v| v.* = (r.float(f32) - 0.5) * 0.1;
+    for (x) |*v| v.* = r.float(f32) - 0.5;
+    var want: [n]f32 = undefined;
+    var dot: f32 = 0;
+    for (gw, x) |g, xv| dot += g * xv;
+    const s = 1.0 / (1.0 + @exp(-dot));
+    for (&want, src, dst) |*w, sv, dv| w.* = dv + sv * s;
+    metal.addSigmoidDot(src.ptr, dst.ptr, gw.ptr, x.ptr, n, k, 1);
+    metal.sync();
+    for (want, dst) |w, got| try std.testing.expectApproxEqAbs(w, got, 1e-5);
+}
+
+test "MetalBackend.gemmStrided multi-token GEMV matches CPU per-token GEMV" {
+    var metal = try getTestBackend();
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+    const a = std.heap.page_allocator;
+    const n_tok = gemm_nt_max + 1; // a full chunk and a partial one
+    const n = 4 * gemm_nt_rows * kquant_nr + 3; // a partial last row group
+    const k = 512 + 64; // a partial K-quant super-block
+    const xs = k + 4;
+    var prng = std.Random.DefaultPrng.init(5);
+    const r = prng.random();
+    const x = try a.alloc(f32, n_tok * xs);
+    defer a.free(x);
+    for (x) |*v| v.* = r.float(f32) - 0.5;
+    const want = try a.alloc(f32, n_tok * n);
+    defer a.free(want);
+    const got = try a.alloc(f32, n_tok * n);
+    defer a.free(got);
+    // Scales a small fixed f16 (0.0625), so random bytes stay finite.
+    const scale_lo: u8 = 0x00;
+    const scale_hi: u8 = 0x2C;
+    // One weight buffer for every dtype: a freed and reallocated page can be
+    // served the cached Metal wrapper of its previous mapping.
+    const w_all = try a.alloc(u8, backend_mod.weightBytes(.f32, n, k));
+    defer a.free(w_all);
+    for ([_]DType{ .q4_k, .q5_k, .q6_k, .q8_0, .f32, .bf16 }) |dt| {
+        const w = w_all[0..backend_mod.weightBytes(dt, n, k)];
+        r.bytes(w);
+        switch (dt) {
+            .q4_k, .q5_k => {
+                const bb: usize = if (dt == .q4_k) 144 else 176;
+                var i: usize = 0;
+                while (i < w.len) : (i += bb) {
+                    w[i] = scale_lo;
+                    w[i + 1] = scale_hi;
+                    w[i + 2] = scale_lo;
+                    w[i + 3] = scale_hi;
+                }
+            },
+            .q6_k => {
+                var i: usize = 0;
+                while (i < w.len) : (i += 210) {
+                    w[i + 208] = scale_lo;
+                    w[i + 209] = scale_hi;
+                }
+            },
+            .q8_0 => {
+                var i: usize = 0;
+                while (i < w.len) : (i += 34) {
+                    w[i] = scale_lo;
+                    w[i + 1] = scale_hi;
+                }
+            },
+            .f32 => for (std.mem.bytesAsSlice(f32, w)) |*v| {
+                v.* = r.float(f32) - 0.5;
+            },
+            .bf16 => for (std.mem.bytesAsSlice(u16, w)) |*v| {
+                v.* = @truncate(@as(u32, @bitCast(r.float(f32) - 0.5)) >> 16);
+            },
+            else => unreachable,
+        }
+        const td = TensorData{ .data = w.ptr, .dtype = dt };
+        for (0..n_tok) |t| cpu.gemv(x.ptr + t * xs, td, want.ptr + t * n, n, k);
+        @memset(got, std.math.nan(f32));
+        metal.gemmStrided(x.ptr, xs, td, got.ptr, n_tok, n, k);
+        metal.sync();
+        for (want, got) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-3 * @max(1.0, @abs(wv)));
+    }
+}
+
+test "MetalBackend batched MoE (moeRoute, gemvExperts, moeWeightedSum) matches a CPU expert loop" {
+    var metal = try getTestBackend();
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+    const a = std.testing.allocator;
+    const n_exp = 16;
+    const top_k = 4;
+    const e = 512; // input width, whole IQ2_XXS super-blocks
+    const ff = 64; // expert rows
+    const bpb = backend_mod.iq2_xxs_block_bytes;
+    const stride = ff * (e / quant_super_block_elems) * bpb;
+    const w = try a.alloc(u8, n_exp * stride);
+    defer a.free(w);
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    r.bytes(w);
+    // Pin every block's f16 scale finite (0x2100 ~ 0.0098).
+    var off: usize = 0;
+    while (off < w.len) : (off += bpb) {
+        w[off] = 0x00;
+        w[off + 1] = 0x21;
+    }
+    var x: [e]f32 = undefined;
+    for (&x) |*v| v.* = r.float(f32) * 2 - 1;
+    var logits: [n_exp]f32 = undefined;
+    for (&logits) |*v| v.* = r.float(f32) * 4 - 2;
+
+    // CPU reference: softmax top-k, renormalized, weighted expert sum.
+    var p: [n_exp]f32 = undefined;
+    const mx = std.mem.max(f32, &logits);
+    var tot: f32 = 0;
+    for (&p, logits) |*pi, l| {
+        pi.* = @exp(l - mx);
+        tot += pi.*;
+    }
+    var top_ids: [top_k]usize = undefined;
+    var top_p: [top_k]f32 = undefined;
+    math_ops.topKExperts(&p, top_k, &top_ids, &top_p);
+    var sel: f32 = 0;
+    for (top_p) |v| sel += v;
+    var want: [ff]f32 = @splat(0);
+    for (top_ids, top_p) |ei, pv| {
+        var yo: [ff]f32 = undefined;
+        cpu.gemv(&x, .{ .data = w.ptr + ei * stride, .dtype = .iq2_xxs }, &yo, ff, e);
+        for (&want, yo) |*o, v| o.* += v * (pv / sel);
+    }
+
+    var ids: [top_k]u32 = undefined;
+    var weights: [top_k]f32 = undefined;
+    var ys: [top_k * ff]f32 = undefined;
+    var got: [ff]f32 = undefined;
+    metal.moeRoute(&logits, &ids, &weights, n_exp, top_k, 1);
+    metal.gemvExperts(&x, 0, 1, .{ .data = w.ptr, .dtype = .iq2_xxs }, n_exp, stride, &ids, top_k, &ys, ff, e);
+    metal.moeWeightedSum(&ys, &weights, &got, ff, top_k, 1);
+    metal.sync();
+    // topKExperts does not order its picks; compare the selected set.
+    for (top_ids) |want_id| try std.testing.expect(std.mem.findScalar(u32, &ids, @intCast(want_id)) != null);
+    for (want, got) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+}
+
+test "MetalBackend gemvExperts with repeated experts matches CPU per slot" {
+    var metal = try getTestBackend();
+    defer metal.deinit();
+    var cpu = CpuBackend{};
+    const a = std.testing.allocator;
+    const n_exp = 4;
+    const e = 512;
+    const ff = 24; // not a multiple of iq_codebook_nr
+    const x_group = 2;
+    // Expert 1 fills 11 slots: more than one 8-slot group.
+    var ids = [_]u32{ 1, 3, 1, 1, 0, 1, 1, 3, 1, 1, 1, 2, 1, 1, 1 };
+    const n_slots = ids.len;
+    const n_x = (n_slots + x_group - 1) / x_group;
+    var prng = std.Random.DefaultPrng.init(23);
+    const r = prng.random();
+    var xs: [n_x * e]f32 = undefined;
+    for (&xs) |*v| v.* = r.float(f32) * 2 - 1;
+    const Case = struct { dtype: DType, bpb: usize };
+    const cases = [_]Case{
+        .{ .dtype = .iq2_xxs, .bpb = backend_mod.iq2_xxs_block_bytes },
+        .{ .dtype = .iq2_xs, .bpb = backend_mod.iq2_xs_block_bytes },
+        .{ .dtype = .iq2_s, .bpb = backend_mod.iq2_s_block_bytes },
+        .{ .dtype = .iq3_xxs, .bpb = backend_mod.iq3_xxs_block_bytes },
+    };
+    // One buffer for every case: a freed and remapped allocation at the same
+    // address would reuse a cached no-copy wrapper of the old pages.
+    const max_bpb = backend_mod.iq3_xxs_block_bytes;
+    const w_all = try a.alloc(u8, n_exp * ff * (e / quant_super_block_elems) * max_bpb);
+    defer a.free(w_all);
+    for (cases) |c| {
+        const stride = ff * (e / quant_super_block_elems) * c.bpb;
+        const w = w_all[0 .. n_exp * stride];
+        r.bytes(w);
+        // Pin every block's leading f16 scale finite (0x2100 ~ 0.0098).
+        var off: usize = 0;
+        while (off < w.len) : (off += c.bpb) {
+            w[off] = 0x00;
+            w[off + 1] = 0x21;
+        }
+        var got: [n_slots * ff]f32 = undefined;
+        metal.gemvExperts(&xs, e, x_group, .{ .data = w.ptr, .dtype = c.dtype }, n_exp, stride, &ids, n_slots, &got, ff, e);
+        metal.sync();
+        for (ids, 0..) |id, s| {
+            var want: [ff]f32 = undefined;
+            cpu.gemv(xs[(s / x_group) * e ..].ptr, .{ .data = w.ptr + id * stride, .dtype = c.dtype }, &want, ff, e);
+            for (want, got[s * ff ..][0..ff]) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-3);
+        }
+    }
+}
+
+test "MetalBackend.deltaNet matches CPU (grouped heads, SiLU gate)" {
+    try expectDeltaNetMatchesCpu(false);
+}
+
+test "MetalBackend.deltaNet matches CPU (tiled heads, sigmoid gate)" {
+    try expectDeltaNetMatchesCpu(true);
+}
 
 test "MetalBackend.deviceName" {
     var be = try getTestBackend();

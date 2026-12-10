@@ -80,11 +80,23 @@ pub const Arch = enum {
         };
     }
 
-    /// Layer-count-aware template selection. Gemma 4 12B (48 layers) uses
-    /// `gemma4_unified` with a thinking-channel prefix; E2B/E4B use plain `gemma4`.
-    pub fn chatTemplateForLayers(self: Arch, n_layers: u32) ChatTemplate {
+    /// Template for a loaded checkpoint. Gemma 4 12B (48 layers) uses
+    /// `gemma4_unified` with a thinking-channel prefix; E2B/E4B use plain
+    /// `gemma4`. Qwen4 shares the `qwen4exp` GGUF arch with Qwen 3.8
+    /// Flash-Next and is told apart by `tokenizer.ggml.pre` = `qwen4`, the
+    /// key llama.cpp keys its Qwen4 tokenizer on. `tokenizer_pre` is "" when
+    /// the file has none.
+    pub fn chatTemplateFor(self: Arch, n_layers: u32, tokenizer_pre: []const u8) ChatTemplate {
         if (self == .gemma4 and n_layers >= 48) return ChatTemplate.gemma4_unified;
+        if (self == .qwen4exp and std.mem.eql(u8, tokenizer_pre, qwen4_tokenizer_pre)) return ChatTemplate.qwen4;
         return self.chatTemplate();
+    }
+
+    /// Display name of the template `chatTemplateFor` picks.
+    pub fn templateNameFor(self: Arch, n_layers: u32, tokenizer_pre: []const u8) []const u8 {
+        if (self == .gemma4 and n_layers >= 48) return "gemma4_unified";
+        if (self == .qwen4exp and std.mem.eql(u8, tokenizer_pre, qwen4_tokenizer_pre)) return "qwen4";
+        return self.templateName();
     }
 
     /// Short name of the chat template for this architecture (for display).
@@ -167,6 +179,9 @@ pub const Arch = enum {
         };
     }
 };
+
+/// `tokenizer.ggml.pre` of a Qwen4 GGUF (llama.cpp `src/llama-vocab.cpp`).
+pub const qwen4_tokenizer_pre = "qwen4";
 
 // ── Shared token ID defaults ─────────────────────────────────────
 
@@ -296,12 +311,22 @@ test "Arch.chatTemplate returns correct template per arch" {
     try std.testing.expectEqual(ChatTemplate.chatml, Arch.dflash2.chatTemplate());
 }
 
-test "Arch.chatTemplateForLayers gemma4 12B uses unified" {
-    try std.testing.expectEqual(ChatTemplate.gemma4_unified, Arch.gemma4.chatTemplateForLayers(48));
-    try std.testing.expectEqual(ChatTemplate.gemma4_unified, Arch.gemma4.chatTemplateForLayers(49));
-    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.gemma4.chatTemplateForLayers(47));
-    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.gemma4.chatTemplateForLayers(0));
-    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.diffusion_gemma.chatTemplateForLayers(48));
+test "Arch.chatTemplateFor gemma4 12B uses unified" {
+    try std.testing.expectEqual(ChatTemplate.gemma4_unified, Arch.gemma4.chatTemplateFor(48, ""));
+    try std.testing.expectEqual(ChatTemplate.gemma4_unified, Arch.gemma4.chatTemplateFor(49, ""));
+    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.gemma4.chatTemplateFor(47, ""));
+    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.gemma4.chatTemplateFor(0, ""));
+    try std.testing.expectEqual(ChatTemplate.gemma4, Arch.diffusion_gemma.chatTemplateFor(48, ""));
+    try std.testing.expectEqualStrings("gemma4_unified", Arch.gemma4.templateNameFor(48, ""));
+}
+
+test "Arch.chatTemplateFor picks Qwen4 by tokenizer pre on qwen4exp only" {
+    try std.testing.expectEqual(ChatTemplate.qwen4, Arch.qwen4exp.chatTemplateFor(40, "qwen4"));
+    try std.testing.expectEqual(ChatTemplate.qwen35, Arch.qwen4exp.chatTemplateFor(48, "qwen35"));
+    try std.testing.expectEqual(ChatTemplate.qwen35, Arch.qwen4exp.chatTemplateFor(48, ""));
+    try std.testing.expectEqual(ChatTemplate.qwen35, Arch.qwen35.chatTemplateFor(40, "qwen4"));
+    try std.testing.expectEqualStrings("qwen4", Arch.qwen4exp.templateNameFor(40, "qwen4"));
+    try std.testing.expectEqualStrings("qwen35", Arch.qwen4exp.templateNameFor(48, "qwen35"));
 }
 
 test "Arch.templateName returns non-empty strings" {

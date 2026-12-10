@@ -908,6 +908,9 @@ pub const RequestManager = struct {
                 // This request's own KV sequence, then its position in it.
                 if (!useKvSlot(model, req)) break :prefill;
                 model.setKvSeqLen(req.kv_position);
+                // setKvSeqLen rewinds attention KV only. Recurrent state (DeltaNet
+                // conv/SSM, PLE history) still holds the previous request's end.
+                if (req.prefill_pos == 0 and req.kv_position == 0 and model.ssmStateBytes() > 0) model.resetCache();
 
                 if (req.prefill_pos == 0 and req.kv_position == 0 and self.bos_token_id > 0) {
                     _ = model.forward(self.bos_token_id) catch |err| {
@@ -1240,6 +1243,24 @@ test "step forwards BOS before the prompt" {
     var model = Model.from(MockModel, &mock_model);
     try manager.step(&model, &[_]u32{});
     try std.testing.expectEqual(@as(?u32, 7), mock_model.first_forwarded);
+}
+
+test "step clears recurrent state when a request starts its prefill" {
+    // setKvSeqLen(0) rewinds attention KV only; a DeltaNet model would
+    // otherwise prefill on top of the previous request's SSM state.
+    const allocator = std.testing.allocator;
+    const prompt = [_]u32{ 1, 2, 3 };
+    for ([_]usize{ 0, 64 }, [_]u32{ 0, 1 }) |ssm_bytes, want_resets| {
+        var metrics = Metrics{};
+        var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+        defer manager.deinit();
+        markSamplingReady(try manager.enqueue(&prompt, 4));
+        var mock_model = MockModel{ .ssm_bytes = ssm_bytes };
+        var model = Model.from(MockModel, &mock_model);
+        try manager.step(&model, &[_]u32{}); // prefill
+        try manager.step(&model, &[_]u32{}); // decode: no second reset
+        try std.testing.expectEqual(want_resets, mock_model.resets);
+    }
 }
 
 test "step reports whether it ran a forward, so the loop sleeps only when idle" {
@@ -1916,6 +1937,10 @@ const MockModel = struct {
     n_visual_tokens: u32 = 0,
     image_pad_token_id: u32 = 0,
     visual_token_idx: u32 = 0,
+    /// Recurrent-state size `ssmStateBytes` reports; 0 = attention-only.
+    ssm_bytes: usize = 0,
+    /// resetCache calls.
+    resets: u32 = 0,
 
     pub fn forward(self: *MockModel, token: u32) !u32 {
         if (self.first_forwarded == null) self.first_forwarded = token;
@@ -1929,7 +1954,13 @@ const MockModel = struct {
         return last;
     }
 
-    pub fn resetCache(_: *MockModel) void {}
+    pub fn resetCache(self: *MockModel) void {
+        self.resets += 1;
+    }
+
+    pub fn ssmStateBytes(self: *const MockModel) usize {
+        return self.ssm_bytes;
+    }
 
     pub fn cancel(_: *MockModel) void {}
 

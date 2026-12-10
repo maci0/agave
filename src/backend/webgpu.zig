@@ -2179,7 +2179,7 @@ pub const WebGpuBackend = struct {
         self.uploadToBuffer(state_pool.buf, @ptrCast(ssm_state.ptr), state_sz);
         const out_buf = self.createOutputBuf(v_sz);
 
-        const Params = extern struct { num_v_heads_v: u32, num_k_heads_v: u32, head_k_dim_v: u32, head_v_dim_v: u32, q_scale_v: f32, rms_eps_v: f32 };
+        const Params = extern struct { num_v_heads_v: u32, num_k_heads_v: u32, head_k_dim_v: u32, head_v_dim_v: u32, q_scale_v: f32, rms_eps_v: f32, k_head_tiled_v: u32, out_gate_sigmoid_v: u32 };
         const params = Params{
             .num_v_heads_v = @intCast(num_v_heads),
             .num_k_heads_v = @intCast(num_k_heads),
@@ -2187,6 +2187,8 @@ pub const WebGpuBackend = struct {
             .head_v_dim_v = @intCast(head_v_dim),
             .q_scale_v = p.q_scale,
             .rms_eps_v = p.rms_eps,
+            .k_head_tiled_v = @intFromBool(p.k_head_tiled),
+            .out_gate_sigmoid_v = @intFromBool(p.out_gate_sigmoid),
         };
         const params_buf = self.createUniformBuf(Params, params);
 
@@ -2222,6 +2224,15 @@ pub const WebGpuBackend = struct {
     }
 
     /// Submit pending GPU work, download dirty buffers to CPU, and recycle retired buffers.
+    /// Whether `gemv` has a kernel for `dt`. False exactly for the codebook
+    /// dtypes its dispatch panics on; a model routes those to the CPU.
+    pub fn hasGemvKernel(_: *const WebGpuBackend, dt: backend_mod.DType) bool {
+        return switch (dt) {
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => false,
+            else => true,
+        };
+    }
+
     pub fn sync(self: *WebGpuBackend) void {
         self.submitPending();
         _ = self.fn_device_poll(self.device, 1, null);

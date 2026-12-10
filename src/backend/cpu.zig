@@ -684,6 +684,14 @@ pub const CpuBackend = struct {
     }
 
     /// No-op on CPU, operations are immediately visible.
+    /// Whether `gemv` has a kernel for `dt`: false where `gemvSeq` panics.
+    pub fn hasGemvKernel(_: *const CpuBackend, dt: DType) bool {
+        return switch (dt) {
+            .q5_1, .mlx_q, .gptq, .awq, .hqq, .unknown => false,
+            else => true,
+        };
+    }
+
     pub fn sync(_: *CpuBackend) void {}
 
     /// No-op on CPU.

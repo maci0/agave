@@ -567,6 +567,7 @@ pub const GGUFFile = struct {
             .q4_1 => .q4_1,
             .q4_k => .q4_k,
             .q5_0 => .q5_0,
+            .q5_1 => .q5_1,
             .q5_k => .q5_k,
             .q6_k => .q6_k,
             .q8_0 => .q8_0,
@@ -1383,6 +1384,7 @@ test "ggmlToDType complete mapping" {
         .{ .q4_1, .q4_1 },
         .{ .q4_k, .q4_k },
         .{ .q5_0, .q5_0 },
+        .{ .q5_1, .q5_1 },
         .{ .q5_k, .q5_k },
         .{ .q6_k, .q6_k },
         .{ .q8_0, .q8_0 },
@@ -1409,7 +1411,7 @@ test "ggmlToDType complete mapping" {
         try std.testing.expectEqual(m[1], GGUFFile.ggmlToDType(m[0]));
     }
     // Types that map to unknown (unsupported integer and fp64 types)
-    const unknown_types = [_]GGMLType{ .i8, .i16, .i32, .i64, .f64, .q5_1, .q8_1 };
+    const unknown_types = [_]GGMLType{ .i8, .i16, .i32, .i64, .f64, .q8_1 };
     for (unknown_types) |t| {
         try std.testing.expectEqual(DType.unknown, GGUFFile.ggmlToDType(t));
     }

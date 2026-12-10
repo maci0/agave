@@ -24,16 +24,20 @@ pub const DeltaNetParams = struct {
     /// True when the RMSNormGated output uses sigmoid(z) instead of SiLU(z).
     /// Qwen3.8-Flash-Next (qwen4exp) GDN; Qwen3.5 keeps the default SiLU path.
     out_gate_sigmoid: bool = false,
+    /// True when V head `h` reads K/Q head `h % num_k_heads` (ggml broadcast order).
+    /// llama.cpp's converter reorders qwen4exp V heads into this tiled order; false
+    /// keeps HuggingFace repeat_interleave (`h * num_k_heads / num_v_heads`).
+    k_head_tiled: bool = false,
 };
 
 /// Maximum number of SSM v-heads supported by DeltaNet stack buffers.
 pub const max_deltanet_v_heads: usize = 128;
 
-/// Map a V-head index onto its K/Q head using HuggingFace/llama.cpp repeat_interleave.
-/// Qwen3.8-27B: 48 V heads / 16 K heads → groups of 3 (h=0,1,2 → k=0).
-pub fn groupedKHead(h: usize, num_k_heads: usize, num_v_heads: usize) usize {
+/// Map a V-head index onto its K/Q head. Grouped (repeat_interleave): Qwen3.8-27B
+/// 48 V / 16 K heads → h=0,1,2 → k=0. Tiled: h → h % num_k_heads.
+pub fn kHeadFor(h: usize, num_k_heads: usize, num_v_heads: usize, tiled: bool) usize {
     if (num_k_heads == 0 or num_v_heads == 0) return 0;
-    return h * num_k_heads / num_v_heads;
+    return if (tiled) h % num_k_heads else h * num_k_heads / num_v_heads;
 }
 
 /// Process a single DeltaNet v-head: recurrence + gated output.
@@ -45,7 +49,7 @@ pub fn deltaNetHead(h: usize, gate_vals: *const [max_deltanet_v_heads]f32, beta_
     const num_v_heads: usize = p.num_v_heads;
     const decay = @exp(gate_vals[h]);
     const beta_h = beta_vals_arr[h];
-    const kh = groupedKHead(h, num_k_heads, num_v_heads);
+    const kh = kHeadFor(h, num_k_heads, num_v_heads, p.k_head_tiled);
     const s_off = h * head_v_dim * head_k_dim;
     const k_base = kh * head_k_dim;
     const decay_v: V8 = @splat(decay);
@@ -135,18 +139,19 @@ pub fn deltaNetHead(h: usize, gate_vals: *const [max_deltanet_v_heads]f32, beta_
 
 const testing = std.testing;
 
-test "groupedKHead repeat_interleave not modulo" {
-    // 4 V heads, 2 K heads: groups of 2, not h%2.
-    try testing.expectEqual(@as(usize, 0), groupedKHead(0, 2, 4));
-    try testing.expectEqual(@as(usize, 0), groupedKHead(1, 2, 4));
-    try testing.expectEqual(@as(usize, 1), groupedKHead(2, 2, 4));
-    try testing.expectEqual(@as(usize, 1), groupedKHead(3, 2, 4));
+test "kHeadFor grouped is repeat_interleave, tiled is modulo" {
+    // 4 V heads, 2 K heads: grouped 0,0,1,1; tiled 0,1,0,1.
+    for ([_]usize{ 0, 0, 1, 1 }, [_]usize{ 0, 1, 0, 1 }, 0..) |g, t, h| {
+        try testing.expectEqual(g, kHeadFor(h, 2, 4, false));
+        try testing.expectEqual(t, kHeadFor(h, 2, 4, true));
+    }
     // Qwen3.8-27B: 48 V / 16 K → groups of 3.
-    try testing.expectEqual(@as(usize, 0), groupedKHead(0, 16, 48));
-    try testing.expectEqual(@as(usize, 0), groupedKHead(2, 16, 48));
-    try testing.expectEqual(@as(usize, 1), groupedKHead(3, 16, 48));
-    try testing.expectEqual(@as(usize, 15), groupedKHead(47, 16, 48));
-    try testing.expectEqual(@as(usize, 0), groupedKHead(0, 0, 48));
+    try testing.expectEqual(@as(usize, 0), kHeadFor(2, 16, 48, false));
+    try testing.expectEqual(@as(usize, 1), kHeadFor(3, 16, 48, false));
+    try testing.expectEqual(@as(usize, 15), kHeadFor(47, 16, 48, false));
+    // Qwen4-35B-A3B GGUF: 32 V / 16 K, tiled.
+    try testing.expectEqual(@as(usize, 1), kHeadFor(17, 16, 32, true));
+    try testing.expectEqual(@as(usize, 0), kHeadFor(0, 0, 48, true));
 }
 
 /// Build a minimal DeltaNetParams for testing with the given dimensions.

@@ -677,7 +677,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "diffusion-confidence", .kind = .option, .help = "Token acceptance confidence threshold for diffusion (0.0-1.0) [default: 0.5]." },
     // Diagnostics
     .{ .long = "verbose", .short = 'V', .help = "Show technical details (params, load times, EOG)." },
-    .{ .long = "debug", .short = 'd', .help = "Enable debug logging (token IDs, layer timing); implies --verbose." },
+    .{ .long = "debug", .short = 'd', .help = "Enable debug logging (token IDs with top-2 logprobs, layer timing); implies --verbose." },
     .{ .long = "json", .help = "Output results as JSON (implies --quiet). Same as --output json." },
     .{ .long = "output", .short = 'o', .kind = .option, .help = "Output format: auto, text, or json [default: auto]. auto stays text when piped. Place it before the command." },
     .{ .long = "model-info", .help = "Print model metadata and exit (supports --json)." },
@@ -2802,7 +2802,7 @@ const usage_text =
     \\
     \\DIAGNOSTICS:
     \\  -V, --verbose          Show technical details (params, load times, EOG)
-    \\  -d, --debug            Enable debug logging (token IDs, layer timing); implies --verbose
+    \\  -d, --debug            Enable debug logging (token IDs with top-2 logprobs, layer timing); implies --verbose
     \\      --json             Output results as JSON (implies --quiet). Same as --output json
     \\  -o, --output <FMT>     Output format: auto, text, or json [default: auto].
     \\                         auto stays text on a pipe. Place it before the command.
@@ -3118,6 +3118,7 @@ pub fn main(init: std.process.Init) !void {
         .load_ms = load_ms,
         .warmup_ms = 0, // updated after preload
         .system_mem = backend_mod.detectSystemMem(),
+        .tokenizer_pre = fmt.getMetaStr("tokenizer.ggml.pre") orelse "",
     };
 
     // ── Recipe defaults ─────────────────────────────────────────
@@ -3301,7 +3302,7 @@ pub fn main(init: std.process.Init) !void {
         tok.tok_kind = tok_kind;
 
         // Add EOG tokens defined by the chat template (use n_layers for gemma4 variant selection)
-        const tmpl = arch.chatTemplateForLayers(disp_info.n_layers);
+        const tmpl = arch.chatTemplateFor(disp_info.n_layers, disp_info.tokenizer_pre);
         for (tmpl.eog_tokens) |eog_name| {
             if (tok.special_tokens.get(eog_name)) |id| {
                 if (!isEogToken(id, eog) and eog.len < eog.ids.len) {
@@ -3374,7 +3375,7 @@ pub fn main(init: std.process.Init) !void {
         .eos_id = eos_id,
         .bos_id = bos_id,
         .n_eog = eog.len,
-        .template_name = arch.templateName(),
+        .template_name = arch.templateNameFor(disp_info.n_layers, disp_info.tokenizer_pre),
         .format_name = format_name,
         .init_ms = 0, // filled by initAndRun
     };
@@ -4382,15 +4383,16 @@ fn initAndRun(
         }
         const draft_arch_str = draft_fmt.getMetaStr("general.architecture") orelse
             draft_fmt.getMetaStr("model_type") orelse "unknown";
-        var draft_arch = Arch.detect(draft_arch_str) orelse {
-            eprint("Error: unsupported draft model architecture '{s}'\n", .{draft_arch_str});
-            return false;
-        };
-        // HF DFlash2 checkpoints declare model_type "qwen3"; fingerprint them
-        // by their selector codebooks so they route to the dflash2 drafter.
-        if (draft_arch == .qwen35 and draft_fmt.getTensor("candidate_selector.predecessor_codebook") != null) {
-            draft_arch = .dflash2;
-        }
+        // HF DFlash2 checkpoints declare model_type "qwen3" (or a qwen3.5
+        // name); fingerprint them by their selector codebooks so they route
+        // to the dflash2 drafter.
+        const draft_arch: Arch = if (draft_fmt.getTensor("candidate_selector.predecessor_codebook") != null)
+            .dflash2
+        else
+            Arch.detect(draft_arch_str) orelse {
+                eprint("Error: unsupported draft model architecture '{s}'\n", .{draft_arch_str});
+                return false;
+            };
         if (!draft_arch.isEnabled()) {
             eprint("Error: draft model arch {s} disabled at compile time\n", .{draft_arch.displayName()});
             return false;
@@ -4506,7 +4508,7 @@ fn initAndRun(
             .allocator = allocator,
             .model = &model_if,
             .tokenizer = &tok_if,
-            .chat_template = arch.chatTemplateForLayers(minfo.n_layers),
+            .chat_template = arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre),
             .model_name = minfo.name,
             .backend_name = minfo.be_name,
             .port = cli.port,
@@ -4580,7 +4582,7 @@ fn initAndRun(
                 std.log.info("Decode node connected. Prefilling...", .{});
 
                 if (effective_prompt) |prompt| {
-                    const tmpl = arch.chatTemplateForLayers(minfo.n_layers);
+                    const tmpl = arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre);
                     // Fail closed: generating from the raw prompt would skip
                     // role framing and control-token stripping silently.
                     const formatted = tmpl.format(allocator, null, prompt) catch |err| {
@@ -4667,7 +4669,7 @@ fn initAndRun(
         }
     } else if (effective_prompt) |prompt| {
         if (arch == .diffusion_gemma) {
-            generateDiffusion(allocator, &model_if, tok, cli, tok_kind, arch, prompt, !g_quiet);
+            generateDiffusion(allocator, &model_if, tok, cli, tok_kind, arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre), prompt, !g_quiet);
         } else {
             // DFlash2 drafter + feature reader, resolved once where storage lives.
             const df2_ptr = if (comptime build_options.enable_dflash2)
@@ -4752,7 +4754,7 @@ fn runRepl(
         history.deinit(allocator);
     }
 
-    const template = arch.chatTemplateForLayers(minfo.n_layers);
+    const template = arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre);
 
     while (true) {
         print("\n", .{});
@@ -4937,11 +4939,10 @@ fn generateDiffusion(
     tok: *BpeTokenizer,
     cli: *const CliArgs,
     tok_kind: TokenizerKind,
-    arch: Arch,
+    template: ChatTemplate,
     prompt: []const u8,
     show_stats: bool,
 ) void {
-    const template = arch.chatTemplateForLayers(model.nLayers());
     // Fail closed: generating from the raw prompt would skip role framing
     // and control-token stripping silently.
     const formatted = template.format(allocator, cli.system_prompt, prompt) catch |err| {
@@ -5151,13 +5152,13 @@ fn generateAndPrint(
     pflash_scorer: ?*Model,
 ) void {
     if (draft_model) |dm| {
-        generateSpeculative(allocator, mdl, dm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch, prompt, show_stats);
+        generateSpeculative(allocator, mdl, dm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre), prompt, show_stats);
     } else if (pflash_scorer) |sm| {
         // Scorer-only pflash: the scorer fills the draft slot for prefill
         // scoring; decode stays on the target (target == draft guards).
-        generateSpeculative(allocator, mdl, sm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch, prompt, show_stats);
+        generateSpeculative(allocator, mdl, sm, pflash_scorer, df2, feat_reader, tok, cli, tok_kind, eog, arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre), prompt, show_stats);
     } else {
-        const response = generateAndPrintInner(allocator, mdl, tok, cli, tok_kind, eog, arch.chatTemplateForLayers(minfo.n_layers), prompt, true, false, show_stats, minfo, display, false, img_tokens, n_visual_tokens);
+        const response = generateAndPrintInner(allocator, mdl, tok, cli, tok_kind, eog, arch.chatTemplateFor(minfo.n_layers, minfo.tokenizer_pre), prompt, true, false, show_stats, minfo, display, false, img_tokens, n_visual_tokens);
         if (response) |r| allocator.free(r);
     }
 }
@@ -5176,12 +5177,11 @@ fn generateSpeculative(
     cli: *const CliArgs,
     tok_kind: TokenizerKind,
     eog: anytype,
-    arch: Arch,
+    template: ChatTemplate,
     prompt: []const u8,
     show_stats: bool,
 ) void {
     const emit = emitGeneratedTokens(cli);
-    const template = arch.chatTemplateForLayers(target.nLayers());
     // Fail closed: generating from the raw prompt would skip role framing
     // and control-token stripping silently.
     const formatted = template.format(allocator, cli.system_prompt, prompt) catch |err| {
@@ -6103,7 +6103,15 @@ fn generateAndPrintInner(
             // Re-argmax after masking or penalty
             next = math_ops.argmax(logits);
         }
-        dbg("gen step {d}: token={d}", .{ gi, next });
+        if (g_debug) {
+            // Top-2 margin shows whether a cross-backend greedy split is a near-tie.
+            var top_ids: [2]u32 = undefined;
+            var top_lp: [2]f32 = undefined;
+            const n_top = math_ops.topLogProbs(logits, 2, &top_ids, &top_lp);
+            if (n_top == 2) {
+                dbg("gen step {d}: token={d} top2={d}:{d:.4},{d}:{d:.4}", .{ gi, next, top_ids[0], top_lp[0], top_ids[1], top_lp[1] });
+            } else dbg("gen step {d}: token={d}", .{ gi, next });
+        }
         if (isEogToken(next, eog)) {
             hit_eog = true;
             break;

@@ -563,7 +563,22 @@ inline float q4_k_block_dot(device const uchar* bp, device const float* x, uint 
 // NR=2: each threadgroup processes 2 output rows, sharing x vector loads.
 // For Q4_K, NR=2 is optimal because each superblock has more work (144 bytes,
 // 4 sub-groups) than Q8_0 (34 bytes), so 2 rows saturate the ALU better than 4.
-constant uint q4_k_nr = 2;
+
+
+
+// kq_nr simdgroups per threadgroup (kq_nr * 32 threads, shared by Q4_K,
+// Q5_K and Q6_K). Lanes stride over 64-element units, four per super-block.
+// A row with fewer than 32 units gets the smallest power-of-two lane group
+// that covers them (kq_lanes), so a simdgroup serves 32 / w rows and no lane
+// idles at small k. A unit that runs past k is clipped element by element.
+constant uint kq_nr = 4;
+
+inline uint kq_lanes(uint k) {
+    const uint units = ((k + 255) / 256) * 4;
+    uint w = 32;
+    while (w > 1 && w / 2 >= units) w /= 2;
+    return w;
+}
 
 kernel void gemv_q4_k(
     device const float* x [[buffer(0)]],
@@ -571,133 +586,175 @@ kernel void gemv_q4_k(
     device float* y       [[buffer(2)]],
     constant uint& n      [[buffer(3)]],
     constant uint& k      [[buffer(4)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint tid      [[thread_index_in_threadgroup]],
-    uint tg_size  [[threads_per_threadgroup]])
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    const uint bpb = 144;
-    const uint bs = 256;
-    uint nb = (k + bs - 1) / bs;
-    uint row_base = tgid * q4_k_nr;
-    if (row_base >= n) return;
-    uint nr_active = min(q4_k_nr, n - row_base);
-
-    float sum0 = 0.0f, sum1 = 0.0f;
-
-    for (uint b = tid; b < nb; b += tg_size) {
-        uint bk = b * bs;
-        device const uchar* bp0 = W + (row_base * nb + b) * bpb;
-        device const uchar* bp1 = W + ((row_base + 1) * nb + b) * bpb;
-
-        float d0    = float(as_type<half>(ushort(bp0[0] | (uint(bp0[1]) << 8))));
-        float dmin0 = float(as_type<half>(ushort(bp0[2] | (uint(bp0[3]) << 8))));
-        device const uchar* sc0 = bp0 + 4;
-        device const uchar* qs0 = bp0 + 16;
-
-        float d1 = 0.0f, dmin1 = 0.0f;
-        device const uchar* sc1 = bp0 + 4;
-        device const uchar* qs1 = bp0 + 16;
-        if (nr_active > 1) {
-            d1    = float(as_type<half>(ushort(bp1[0] | (uint(bp1[1]) << 8))));
-            dmin1 = float(as_type<half>(ushort(bp1[2] | (uint(bp1[3]) << 8))));
-            sc1 = bp1 + 4;
-            qs1 = bp1 + 16;
-        }
-
-        for (uint g = 0; g < 4; g++) {
-            uint gi_lo = bk + g * 64;
-            uint gi_hi = gi_lo + 32;
-            uint ql_off = g * 32;
-
-            if (gi_lo + 63 < k) {
-                // Preload x into registers, shared between both rows
-                float4 xv_lo[8], xv_hi[8];
-                float x_sum_lo = 0.0f, x_sum_hi = 0.0f;
-                float x_amax = 0.0f;
-                for (uint l = 0; l < 32; l += 4) {
-                    float4 v = *(device const float4*)(x + gi_lo + l);
-                    xv_lo[l / 4] = v;
-                    x_sum_lo += v.x + v.y + v.z + v.w;
-                    float4 a = abs(v);
-                    x_amax = max(x_amax, max(max(a.x, a.y), max(a.z, a.w)));
-                }
-                for (uint l = 0; l < 32; l += 4) {
-                    float4 v = *(device const float4*)(x + gi_hi + l);
-                    xv_hi[l / 4] = v;
-                    x_sum_hi += v.x + v.y + v.z + v.w;
-                    float4 a = abs(v);
-                    x_amax = max(x_amax, max(max(a.x, a.y), max(a.z, a.w)));
-                }
-
-                // Sparse skip: all 64 input values are near-zero → skip weight processing
-                if (x_amax < 0.005f) continue;
-
-                // Row 0
-                uint sc0_lo, m0_lo, sc0_hi, m0_hi;
-                getScaleMinK4(g * 2, sc0, sc0_lo, m0_lo);
-                getScaleMinK4(g * 2 + 1, sc0, sc0_hi, m0_hi);
-                // Fused lo+hi loops: halves qs reads by processing both nibbles in one pass.
-                float q_dot_lo = 0.0f, q_dot_hi = 0.0f;
-                float r1_dot_lo = 0.0f, r1_dot_hi = 0.0f;
-                uint sc1_lo = 0, m1_lo = 0, sc1_hi = 0, m1_hi = 0;
-                if (nr_active > 1) { getScaleMinK4(g * 2, sc1, sc1_lo, m1_lo); getScaleMinK4(g * 2 + 1, sc1, sc1_hi, m1_hi); }
-                for (uint l = 0; l < 32; l += 4) {
-                    uchar q0 = qs0[ql_off+l], q1 = qs0[ql_off+l+1], q2 = qs0[ql_off+l+2], q3 = qs0[ql_off+l+3];
-                    float4 qvlo = float4(q0&0xF, q1&0xF, q2&0xF, q3&0xF);
-                    float4 qvhi = float4(q0>>4, q1>>4, q2>>4, q3>>4);
-                    q_dot_lo += dot(xv_lo[l/4], qvlo);
-                    q_dot_hi += dot(xv_hi[l/4], qvhi);
-                    if (nr_active > 1) {
-                        uchar r0 = qs1[ql_off+l], r1 = qs1[ql_off+l+1], r2 = qs1[ql_off+l+2], r3 = qs1[ql_off+l+3];
-                        r1_dot_lo += dot(xv_lo[l/4], float4(r0&0xF, r1&0xF, r2&0xF, r3&0xF));
-                        r1_dot_hi += dot(xv_hi[l/4], float4(r0>>4, r1>>4, r2>>4, r3>>4));
-                    }
-                }
-                sum0 += d0 * float(sc0_lo) * q_dot_lo - dmin0 * float(m0_lo) * x_sum_lo
-                      + d0 * float(sc0_hi) * q_dot_hi - dmin0 * float(m0_hi) * x_sum_hi;
-                if (nr_active > 1) {
-                    sum1 += d1 * float(sc1_lo) * r1_dot_lo - dmin1 * float(m1_lo) * x_sum_lo
-                          + d1 * float(sc1_hi) * r1_dot_hi - dmin1 * float(m1_hi) * x_sum_hi;
-                }
-            } else {
-                // Boundary: scalar fallback
-                for (uint l = 0; l < 32; l++) {
-                    uint gi = gi_lo + l;
-                    if (gi >= k) break;
-                    uint sc_lo0, m_lo0;
-                    getScaleMinK4(g * 2, sc0, sc_lo0, m_lo0);
-                    sum0 += x[gi] * (d0 * float(sc_lo0) * float(qs0[ql_off + l] & 0xF) - dmin0 * float(m_lo0));
-                    if (nr_active > 1) {
-                        uint sc_lo1, m_lo1;
-                        getScaleMinK4(g * 2, sc1, sc_lo1, m_lo1);
-                        sum1 += x[gi] * (d1 * float(sc_lo1) * float(qs1[ql_off + l] & 0xF) - dmin1 * float(m_lo1));
-                    }
-                }
-                for (uint l = 0; l < 32; l++) {
-                    uint gi = gi_hi + l;
-                    if (gi >= k) break;
-                    uint sc_hi0, m_hi0;
-                    getScaleMinK4(g * 2 + 1, sc0, sc_hi0, m_hi0);
-                    sum0 += x[gi] * (d0 * float(sc_hi0) * float(qs0[ql_off + l] >> 4) - dmin0 * float(m_hi0));
-                    if (nr_active > 1) {
-                        uint sc_hi1, m_hi1;
-                        getScaleMinK4(g * 2 + 1, sc1, sc_hi1, m_hi1);
-                        sum1 += x[gi] * (d1 * float(sc_hi1) * float(qs1[ql_off + l] >> 4) - dmin1 * float(m_hi1));
-                    }
-                }
+    const uint w = kq_lanes(k);
+    const uint row = (tgid * kq_nr + sg) * (32 / w) + lane / w;
+    const uint li = lane % w;
+    if (row >= n) return;
+    const uint nb = (k + 255) / 256;
+    device const uchar* rw = W + row * nb * 144;
+    float sum = 0.0f;
+    // Unit (b, g): sub-blocks 2g (low nibbles) and 2g+1 (high nibbles).
+    for (uint u = li; u < nb * 4; u += w) {
+        const uint b = u >> 2;
+        const uint g = u & 3;
+        device const uchar* bp = rw + b * 144;
+        const float d    = float(as_type<half>(ushort(bp[0] | (uint(bp[1]) << 8))));
+        const float dmin = float(as_type<half>(ushort(bp[2] | (uint(bp[3]) << 8))));
+        uint sc_lo, m_lo, sc_hi, m_hi;
+        getScaleMinK4(2 * g, bp + 4, sc_lo, m_lo);
+        getScaleMinK4(2 * g + 1, bp + 4, sc_hi, m_hi);
+        device const uchar* q = bp + 16 + 32 * g;
+        const uint base = b * 256 + g * 64;
+        float dl = 0.0f, dh = 0.0f, sl = 0.0f, sh = 0.0f;
+        if (base + 64 <= k) {
+            for (uint i = 0; i < 32; i += 4) {
+                const uchar4 qb = uchar4(*(device const packed_uchar4*)(q + i));
+                const float4 xl = *(device const float4*)(x + base + i);
+                const float4 xh = *(device const float4*)(x + base + 32 + i);
+                dl += dot(xl, float4(qb & uchar4(0xF)));
+                dh += dot(xh, float4(qb >> uchar4(4)));
+                sl += xl.x + xl.y + xl.z + xl.w;
+                sh += xh.x + xh.y + xh.z + xh.w;
+            }
+        } else {
+            for (uint i = 0; i < 32; i++) {
+                if (base + i < k) { dl += x[base + i] * float(q[i] & 0xF); sl += x[base + i]; }
+                if (base + 32 + i < k) { dh += x[base + 32 + i] * float(q[i] >> 4); sh += x[base + 32 + i]; }
             }
         }
+        sum += d * (float(sc_lo) * dl + float(sc_hi) * dh) - dmin * (float(m_lo) * sl + float(m_hi) * sh);
     }
+    // xor offsets below w stay inside the lane group; a group exits as a whole.
+    for (uint off = w / 2; off > 0; off >>= 1) sum += simd_shuffle_xor(sum, off);
+    if (li == 0) y[row] = sum;
+}
 
-    threadgroup float shared[8];
-    sum0 = threadgroup_reduce_sum(sum0, shared, tid, tg_size);
-    if (tid == 0) y[row_base] = sum0;
-
-    if (nr_active > 1) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        sum1 = threadgroup_reduce_sum(sum1, shared, tid, tg_size);
-        if (tid == 0) y[row_base + 1] = sum1;
+kernel void gemv_q5_k(
+    device const float* x [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device float* y       [[buffer(2)]],
+    constant uint& n      [[buffer(3)]],
+    constant uint& k      [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint w = kq_lanes(k);
+    const uint row = (tgid * kq_nr + sg) * (32 / w) + lane / w;
+    const uint li = lane % w;
+    if (row >= n) return;
+    const uint nb = (k + 255) / 256;
+    device const uchar* rw = W + row * nb * 176;
+    float sum = 0.0f;
+    // Unit (b, g): as Q4_K, plus a fifth bit from qh bits 2g and 2g+1.
+    for (uint u = li; u < nb * 4; u += w) {
+        const uint b = u >> 2;
+        const uint g = u & 3;
+        device const uchar* bp = rw + b * 176;
+        const float d    = float(as_type<half>(ushort(bp[0] | (uint(bp[1]) << 8))));
+        const float dmin = float(as_type<half>(ushort(bp[2] | (uint(bp[3]) << 8))));
+        uint sc_lo, m_lo, sc_hi, m_hi;
+        getScaleMinK4(2 * g, bp + 4, sc_lo, m_lo);
+        getScaleMinK4(2 * g + 1, bp + 4, sc_hi, m_hi);
+        device const uchar* qh = bp + 16;
+        device const uchar* q = bp + 48 + 32 * g;
+        const uint base = b * 256 + g * 64;
+        float dl = 0.0f, dh = 0.0f, sl = 0.0f, sh = 0.0f;
+        if (base + 64 <= k) {
+            const uchar4 lo_bit = uchar4(1u << (2 * g));
+            const uchar4 hi_bit = uchar4(2u << (2 * g));
+            for (uint i = 0; i < 32; i += 4) {
+                const uchar4 qb = uchar4(*(device const packed_uchar4*)(q + i));
+                const uchar4 hb = uchar4(*(device const packed_uchar4*)(qh + i));
+                const float4 ql = float4(qb & uchar4(0xF)) + select(float4(0.0f), float4(16.0f), (hb & lo_bit) != uchar4(0));
+                const float4 qhv = float4(qb >> uchar4(4)) + select(float4(0.0f), float4(16.0f), (hb & hi_bit) != uchar4(0));
+                const float4 xl = *(device const float4*)(x + base + i);
+                const float4 xh = *(device const float4*)(x + base + 32 + i);
+                dl += dot(xl, ql);
+                dh += dot(xh, qhv);
+                sl += xl.x + xl.y + xl.z + xl.w;
+                sh += xh.x + xh.y + xh.z + xh.w;
+            }
+        } else {
+            for (uint i = 0; i < 32; i++) {
+                const uint vl = (q[i] & 0xF) | (((qh[i] >> (2 * g)) & 1u) << 4);
+                const uint vh = (q[i] >> 4) | (((qh[i] >> (2 * g + 1)) & 1u) << 4);
+                if (base + i < k) { dl += x[base + i] * float(vl); sl += x[base + i]; }
+                if (base + 32 + i < k) { dh += x[base + 32 + i] * float(vh); sh += x[base + 32 + i]; }
+            }
+        }
+        sum += d * (float(sc_lo) * dl + float(sc_hi) * dh) - dmin * (float(m_lo) * sl + float(m_hi) * sh);
     }
+    // xor offsets below w stay inside the lane group; a group exits as a whole.
+    for (uint off = w / 2; off > 0; off >>= 1) sum += simd_shuffle_xor(sum, off);
+    if (li == 0) y[row] = sum;
+}
+
+kernel void gemv_q6_k(
+    device const float* x [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device float* y       [[buffer(2)]],
+    constant uint& n      [[buffer(3)]],
+    constant uint& k      [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint w = kq_lanes(k);
+    const uint row = (tgid * kq_nr + sg) * (32 / w) + lane / w;
+    const uint li = lane % w;
+    if (row >= n) return;
+    const uint nb = (k + 255) / 256;
+    device const uchar* rw = W + row * nb * 210;
+    float sum = 0.0f;
+    // Unit (b, h, c): half h of the super-block (128 elements), lanes
+    // l in [16c, 16c + 16) of its four 32-element rows (scales c, c+2, c+4, c+6).
+    for (uint u = li; u < nb * 4; u += w) {
+        const uint b = u >> 2;
+        const uint h = (u >> 1) & 1;
+        const uint c = u & 1;
+        device const uchar* bp = rw + b * 210;
+        const float d = float(as_type<half>(ushort(bp[208] | (uint(bp[209]) << 8))));
+        device const uchar* ql = bp + 64 * h;
+        device const uchar* qh = bp + 128 + 32 * h;
+        device const char* sc = (device const char*)(bp + 192 + 8 * h);
+        const uint base = b * 256 + 128 * h;
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+        if (base + 128 <= k) {
+            for (uint l = 16 * c; l < 16 * c + 16; l += 4) {
+                const uchar4 q0 = uchar4(*(device const packed_uchar4*)(ql + l));
+                const uchar4 q1 = uchar4(*(device const packed_uchar4*)(ql + l + 32));
+                const uchar4 hb = uchar4(*(device const packed_uchar4*)(qh + l));
+                const float4 v1 = float4((q0 & uchar4(0xF)) | ((hb & uchar4(3)) << uchar4(4))) - 32.0f;
+                const float4 v2 = float4((q1 & uchar4(0xF)) | (((hb >> uchar4(2)) & uchar4(3)) << uchar4(4))) - 32.0f;
+                const float4 v3 = float4((q0 >> uchar4(4)) | (((hb >> uchar4(4)) & uchar4(3)) << uchar4(4))) - 32.0f;
+                const float4 v4 = float4((q1 >> uchar4(4)) | (((hb >> uchar4(6)) & uchar4(3)) << uchar4(4))) - 32.0f;
+                a1 += dot(*(device const float4*)(x + base + l), v1);
+                a2 += dot(*(device const float4*)(x + base + l + 32), v2);
+                a3 += dot(*(device const float4*)(x + base + l + 64), v3);
+                a4 += dot(*(device const float4*)(x + base + l + 96), v4);
+            }
+        } else {
+            for (uint l = 16 * c; l < 16 * c + 16; l++) {
+                const int v1 = int((ql[l] & 0xF) | ((qh[l] & 3u) << 4)) - 32;
+                const int v2 = int((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                const int v3 = int((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                const int v4 = int((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                if (base + l < k) a1 += x[base + l] * float(v1);
+                if (base + l + 32 < k) a2 += x[base + l + 32] * float(v2);
+                if (base + l + 64 < k) a3 += x[base + l + 64] * float(v3);
+                if (base + l + 96 < k) a4 += x[base + l + 96] * float(v4);
+            }
+        }
+        sum += d * (float(sc[c]) * a1 + float(sc[c + 2]) * a2 + float(sc[c + 4]) * a3 + float(sc[c + 6]) * a4);
+    }
+    // xor offsets below w stay inside the lane group; a group exits as a whole.
+    for (uint off = w / 2; off > 0; off >>= 1) sum += simd_shuffle_xor(sum, off);
+    if (li == 0) y[row] = sum;
 }
 
 // ── Q2_K GEMV ────────────────────────────────────────────────
@@ -954,8 +1011,6 @@ kernel void gemv_q3_k(
 // 256 values per super-block, 210 bytes.
 // Layout: { uchar ql[128]; uchar qh[64]; char scales[16]; half d; }
 
-constant uint q6_k_nr = 2;
-
 inline float q6_k_block_dot(device const uchar* bp, device const float* x, uint k, uint bk) {
     float d = float(as_type<half>(ushort(bp[208] | (uint(bp[209]) << 8))));
     float sum = 0.0f;
@@ -1004,58 +1059,11 @@ inline float q6_k_block_dot(device const uchar* bp, device const float* x, uint 
     return sum;
 }
 
-kernel void gemv_q6_k(
-    device const float* x [[buffer(0)]],
-    device const uchar* W [[buffer(1)]],
-    device float* y       [[buffer(2)]],
-    constant uint& n      [[buffer(3)]],
-    constant uint& k      [[buffer(4)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint tid      [[thread_index_in_threadgroup]],
-    uint tg_size  [[threads_per_threadgroup]])
-{
-    const uint bpb = 210;
-    const uint bs = 256;
-    uint nb = (k + bs - 1) / bs;
-    uint row_base = tgid * q6_k_nr;
-    if (row_base >= n) return;
-    uint nr_active = min(q6_k_nr, n - row_base);
 
-    float sum0 = 0.0f, sum1 = 0.0f;
-
-    for (uint b = tid; b < nb; b += tg_size) {
-        uint bk = b * bs;
-
-        // Sparse skip: check if all 256 input values are near-zero
-        float bmax = 0.0f;
-        uint check_end = min(bs, k - bk);
-        for (uint i = 0; i < check_end; i += 4) {
-            float4 v = abs(*(device const float4*)(x + bk + i));
-            bmax = max(bmax, max(max(v.x, v.y), max(v.z, v.w)));
-        }
-        if (bmax < 0.005f) continue;
-
-        sum0 += q6_k_block_dot(W + (row_base * nb + b) * bpb, x, k, bk);
-        if (nr_active > 1)
-            sum1 += q6_k_block_dot(W + ((row_base + 1) * nb + b) * bpb, x, k, bk);
-    }
-
-    threadgroup float shared[8];
-    sum0 = threadgroup_reduce_sum(sum0, shared, tid, tg_size);
-    if (tid == 0) y[row_base] = sum0;
-
-    if (nr_active > 1) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        sum1 = threadgroup_reduce_sum(sum1, shared, tid, tg_size);
-        if (tid == 0) y[row_base + 1] = sum1;
-    }
-}
 
 // ── Q5_K GEMV ────────────────────────────────────────────────
 // 256 values per super-block, 176 bytes.
 // Layout: { half d; half dmin; uchar scales[12]; uchar qh[32]; uchar qs[128]; }
-
-constant uint q5_k_nr = 2;
 
 inline float q5_k_block_dot(device const uchar* bp, device const float* x, uint k, uint bk) {
     float d    = float(as_type<half>(ushort(bp[0] | (uint(bp[1]) << 8))));
@@ -1102,52 +1110,7 @@ inline float q5_k_block_dot(device const uchar* bp, device const float* x, uint 
     return sum;
 }
 
-kernel void gemv_q5_k(
-    device const float* x [[buffer(0)]],
-    device const uchar* W [[buffer(1)]],
-    device float* y       [[buffer(2)]],
-    constant uint& n      [[buffer(3)]],
-    constant uint& k      [[buffer(4)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint tid      [[thread_index_in_threadgroup]],
-    uint tg_size  [[threads_per_threadgroup]])
-{
-    const uint bpb = 176;
-    const uint bs = 256;
-    uint nb = (k + bs - 1) / bs;
-    uint row_base = tgid * q5_k_nr;
-    if (row_base >= n) return;
-    uint nr_active = min(q5_k_nr, n - row_base);
 
-    float sum0 = 0.0f, sum1 = 0.0f;
-
-    for (uint b = tid; b < nb; b += tg_size) {
-        uint bk = b * bs;
-
-        // Sparse skip: check if all 256 input values are near-zero
-        float bmax = 0.0f;
-        uint check_end = min(bs, k - bk);
-        for (uint i = 0; i < check_end; i += 4) {
-            float4 v = abs(*(device const float4*)(x + bk + i));
-            bmax = max(bmax, max(max(v.x, v.y), max(v.z, v.w)));
-        }
-        if (bmax < 0.005f) continue;
-
-        sum0 += q5_k_block_dot(W + (row_base * nb + b) * bpb, x, k, bk);
-        if (nr_active > 1)
-            sum1 += q5_k_block_dot(W + ((row_base + 1) * nb + b) * bpb, x, k, bk);
-    }
-
-    threadgroup float shared[8];
-    sum0 = threadgroup_reduce_sum(sum0, shared, tid, tg_size);
-    if (tid == 0) y[row_base] = sum0;
-
-    if (nr_active > 1) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        sum1 = threadgroup_reduce_sum(sum1, shared, tid, tg_size);
-        if (tid == 0) y[row_base + 1] = sum1;
-    }
-}
 
 // ── MLX Q6 GEMV ─────────────────────────────────────────────
 // MLX affine 6-bit quantization: group_size=64, 12 u32 words per group.
@@ -2136,199 +2099,6 @@ kernel void gemv_hqq(
     threadgroup float shared[8];
     acc = threadgroup_reduce_sum(acc, shared, tid, tg_size);
     if (tid == 0) y[row] = acc;
-}
-
-// ── IQ2_XXS GEMV ────────────────────────────────────────────
-// 256 values per super-block, 66 bytes.
-// Layout: { half d (2); uchar qs[64]; }
-// 8 groups of 32 elements. Per group (8 bytes at qs[gi..gi+8]):
-//   qs[gi+0..gi+4] = 4 codebook indices into iq2xxs_grid (256 entries of u64, 8 int8 values each)
-//   qs[gi+4..gi+8] = uint32 aux: bits 28-31=sub-scale(0-15), 4×7-bit ksigns_iq2xs indices
-// Dequant: dl = d * (0.5 + sub_scale) * 0.25; grid values ∈ {8,25,43}; sign from ksigns_iq2xs lookup.
-// Dispatch: one threadgroup per output row, 256 threads.
-
-// IQ2_XXS codebook: 256 entries × 8 bytes. Each entry packs 8 int8 weight values.
-// Values ∈ {0x08=8, 0x19=25, 0x2b=43}. Signs applied separately via ksigns_iq2xs.
-constant ulong iq2xxs_grid[256] = {
-    0x0808080808080808UL, 0x080808080808082bUL, 0x0808080808081919UL, 0x0808080808082b08UL,
-    0x0808080808082b2bUL, 0x0808080808190819UL, 0x0808080808191908UL, 0x08080808082b0808UL,
-    0x08080808082b082bUL, 0x08080808082b2b08UL, 0x08080808082b2b2bUL, 0x0808080819080819UL,
-    0x0808080819081908UL, 0x0808080819190808UL, 0x0808080819192b08UL, 0x08080808192b0819UL,
-    0x08080808192b1908UL, 0x080808082b080808UL, 0x080808082b08082bUL, 0x080808082b082b2bUL,
-    0x080808082b2b082bUL, 0x0808081908080819UL, 0x0808081908081908UL, 0x0808081908190808UL,
-    0x0808081908191919UL, 0x0808081919080808UL, 0x080808192b081908UL, 0x080808192b192b08UL,
-    0x0808082b08080808UL, 0x0808082b0808082bUL, 0x0808082b082b082bUL, 0x0808082b2b08082bUL,
-    0x0808190808080819UL, 0x0808190808081908UL, 0x0808190808190808UL, 0x08081908082b0819UL,
-    0x08081908082b1908UL, 0x0808190819080808UL, 0x080819081908082bUL, 0x0808190819082b08UL,
-    0x08081908192b0808UL, 0x080819082b080819UL, 0x080819082b081908UL, 0x080819082b190808UL,
-    0x080819082b2b1908UL, 0x0808191908080808UL, 0x080819190808082bUL, 0x0808191908082b08UL,
-    0x08081919082b0808UL, 0x080819191908192bUL, 0x08081919192b2b19UL, 0x080819192b080808UL,
-    0x080819192b190819UL, 0x0808192b08082b19UL, 0x0808192b08190808UL, 0x0808192b19080808UL,
-    0x0808192b2b081908UL, 0x0808192b2b2b1908UL, 0x08082b0808080808UL, 0x08082b0808081919UL,
-    0x08082b0808082b08UL, 0x08082b0808191908UL, 0x08082b08082b2b08UL, 0x08082b0819080819UL,
-    0x08082b0819081908UL, 0x08082b0819190808UL, 0x08082b081919082bUL, 0x08082b082b082b08UL,
-    0x08082b1908081908UL, 0x08082b1919080808UL, 0x08082b2b0808082bUL, 0x08082b2b08191908UL,
-    0x0819080808080819UL, 0x0819080808081908UL, 0x0819080808190808UL, 0x08190808082b0819UL,
-    0x0819080819080808UL, 0x08190808192b0808UL, 0x081908082b081908UL, 0x081908082b190808UL,
-    0x081908082b191919UL, 0x0819081908080808UL, 0x0819081908082b08UL, 0x08190819082b0808UL,
-    0x0819081919190808UL, 0x0819081919192b2bUL, 0x081908192b080808UL, 0x0819082b082b1908UL,
-    0x0819082b19081919UL, 0x0819190808080808UL, 0x0819190808082b08UL, 0x08191908082b0808UL,
-    0x08191908082b1919UL, 0x0819190819082b19UL, 0x081919082b080808UL, 0x0819191908192b08UL,
-    0x08191919192b082bUL, 0x0819192b08080808UL, 0x0819192b0819192bUL, 0x08192b0808080819UL,
-    0x08192b0808081908UL, 0x08192b0808190808UL, 0x08192b0819080808UL, 0x08192b082b080819UL,
-    0x08192b1908080808UL, 0x08192b1908081919UL, 0x08192b192b2b0808UL, 0x08192b2b19190819UL,
-    0x082b080808080808UL, 0x082b08080808082bUL, 0x082b080808082b2bUL, 0x082b080819081908UL,
-    0x082b0808192b0819UL, 0x082b08082b080808UL, 0x082b08082b08082bUL, 0x082b0819082b2b19UL,
-    0x082b081919082b08UL, 0x082b082b08080808UL, 0x082b082b0808082bUL, 0x082b190808080819UL,
-    0x082b190808081908UL, 0x082b190808190808UL, 0x082b190819080808UL, 0x082b19081919192bUL,
-    0x082b191908080808UL, 0x082b191919080819UL, 0x082b1919192b1908UL, 0x082b192b2b190808UL,
-    0x082b2b0808082b08UL, 0x082b2b08082b0808UL, 0x082b2b082b191908UL, 0x082b2b2b19081908UL,
-    0x1908080808080819UL, 0x1908080808081908UL, 0x1908080808190808UL, 0x1908080808192b08UL,
-    0x19080808082b0819UL, 0x19080808082b1908UL, 0x1908080819080808UL, 0x1908080819082b08UL,
-    0x190808081919192bUL, 0x19080808192b0808UL, 0x190808082b080819UL, 0x190808082b081908UL,
-    0x190808082b190808UL, 0x1908081908080808UL, 0x19080819082b0808UL, 0x19080819192b0819UL,
-    0x190808192b080808UL, 0x190808192b081919UL, 0x1908082b08080819UL, 0x1908082b08190808UL,
-    0x1908082b19082b08UL, 0x1908082b1919192bUL, 0x1908082b192b2b08UL, 0x1908190808080808UL,
-    0x1908190808082b08UL, 0x19081908082b0808UL, 0x190819082b080808UL, 0x190819082b192b19UL,
-    0x190819190819082bUL, 0x19081919082b1908UL, 0x1908192b08080808UL, 0x19082b0808080819UL,
-    0x19082b0808081908UL, 0x19082b0808190808UL, 0x19082b0819080808UL, 0x19082b0819081919UL,
-    0x19082b1908080808UL, 0x19082b1919192b08UL, 0x19082b19192b0819UL, 0x19082b192b08082bUL,
-    0x19082b2b19081919UL, 0x19082b2b2b190808UL, 0x1919080808080808UL, 0x1919080808082b08UL,
-    0x1919080808190819UL, 0x1919080808192b19UL, 0x19190808082b0808UL, 0x191908082b080808UL,
-    0x191908082b082b08UL, 0x1919081908081908UL, 0x191908191908082bUL, 0x191908192b2b1908UL,
-    0x1919082b2b190819UL, 0x191919082b190808UL, 0x191919082b19082bUL, 0x1919191908082b2bUL,
-    0x1919192b08080819UL, 0x1919192b19191908UL, 0x19192b0808080808UL, 0x19192b0808190819UL,
-    0x19192b0808192b19UL, 0x19192b08192b1908UL, 0x19192b1919080808UL, 0x19192b2b08082b08UL,
-    0x192b080808081908UL, 0x192b080808190808UL, 0x192b080819080808UL, 0x192b0808192b2b08UL,
-    0x192b081908080808UL, 0x192b081919191919UL, 0x192b082b08192b08UL, 0x192b082b192b0808UL,
-    0x192b190808080808UL, 0x192b190808081919UL, 0x192b191908190808UL, 0x192b19190819082bUL,
-    0x192b19192b081908UL, 0x192b2b081908082bUL, 0x2b08080808080808UL, 0x2b0808080808082bUL,
-    0x2b08080808082b2bUL, 0x2b08080819080819UL, 0x2b0808082b08082bUL, 0x2b08081908081908UL,
-    0x2b08081908192b08UL, 0x2b08081919080808UL, 0x2b08082b08190819UL, 0x2b08190808080819UL,
-    0x2b08190808081908UL, 0x2b08190808190808UL, 0x2b08190808191919UL, 0x2b08190819080808UL,
-    0x2b081908192b0808UL, 0x2b08191908080808UL, 0x2b0819191908192bUL, 0x2b0819192b191908UL,
-    0x2b08192b08082b19UL, 0x2b08192b19080808UL, 0x2b08192b192b0808UL, 0x2b082b080808082bUL,
-    0x2b082b1908081908UL, 0x2b082b2b08190819UL, 0x2b19080808081908UL, 0x2b19080808190808UL,
-    0x2b190808082b1908UL, 0x2b19080819080808UL, 0x2b1908082b2b0819UL, 0x2b1908190819192bUL,
-    0x2b1908192b080808UL, 0x2b19082b19081919UL, 0x2b19190808080808UL, 0x2b191908082b082bUL,
-    0x2b19190819081908UL, 0x2b19191919190819UL, 0x2b192b082b080819UL, 0x2b192b19082b0808UL,
-    0x2b2b08080808082bUL, 0x2b2b080819190808UL, 0x2b2b08082b081919UL, 0x2b2b081908082b19UL,
-    0x2b2b082b08080808UL, 0x2b2b190808192b08UL, 0x2b2b2b0819190808UL, 0x2b2b2b1908081908UL,
-};
-
-// IQ2_XXS/IQ3_XXS sign lookup table: 128 entries.
-// Maps 7-bit index → 8-bit sign mask (bit j set → negate element j).
-constant uchar ksigns_iq2xs[128] = {
-    0,   129, 130, 3,   132, 5,   6,   135, 136, 9,   10,  139, 12,  141, 142, 15,
-    144, 17,  18,  147, 20,  149, 150, 23,  24,  153, 154, 27,  156, 29,  30,  159,
-    160, 33,  34,  163, 36,  165, 166, 39,  40,  169, 170, 43,  172, 45,  46,  175,
-    48,  177, 178, 51,  180, 53,  54,  183, 184, 57,  58,  187, 60,  189, 190, 63,
-    192, 65,  66,  195, 68,  197, 198, 71,  72,  201, 202, 75,  204, 77,  78,  207,
-    80,  209, 210, 83,  212, 85,  86,  215, 216, 89,  90,  219, 92,  221, 222, 95,
-    96,  225, 226, 99,  228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
-    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
-};
-
-// Dot product of 8 x-elements against a u64 grid entry with sign mask.
-// Grid entry packs 8 int8 values; sign mask bit j set → negate element j.
-inline float iq2_dot8(device const float* x_ptr, ulong grid_val, uchar sign_byte, float dl) {
-    float sum = 0.0f;
-    for (uint j = 0; j < 8; j++) {
-        char w = char((grid_val >> (j * 8)) & 0xFF);
-        float sign = (sign_byte & (1u << j)) ? -1.0f : 1.0f;
-        sum += x_ptr[j] * float(w) * sign;
-    }
-    return sum * dl;
-}
-
-kernel void gemv_iq2_xxs(
-    device const float* x [[buffer(0)]],
-    device const uchar* W [[buffer(1)]],
-    device float* y       [[buffer(2)]],
-    constant uint& n      [[buffer(3)]],
-    constant uint& k      [[buffer(4)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint tid      [[thread_index_in_threadgroup]],
-    uint tg_size  [[threads_per_threadgroup]])
-{
-    if (tgid >= n) return;
-
-    const uint bpb = 66;   // bytes per block (f16 d + 64 bytes qs)
-    const uint qk  = 256;  // elements per super-block
-    uint nb = (k + qk - 1) / qk;
-    float sum = 0.0f;
-
-    for (uint b = tid; b < nb; b += tg_size) {
-        uint bk = b * qk;
-
-        // Sparse skip: check if all 256 input values are near-zero
-        float bmax = 0.0f;
-        uint check_end = min(qk, k - bk);
-        for (uint i = 0; i < check_end; i += 4) {
-            float4 v = abs(*(device const float4*)(x + bk + i));
-            bmax = max(bmax, max(max(v.x, v.y), max(v.z, v.w)));
-        }
-        if (bmax < 0.005f) continue;
-
-        device const uchar* bp = W + (tgid * nb + b) * bpb;
-
-        // Read f16 scale from first 2 bytes (little-endian)
-        float d = float(as_type<half>(ushort(bp[0] | (uint(bp[1]) << 8))));
-        device const uchar* qs = bp + 2;
-
-        // 8 groups of 32 elements, each group uses 8 bytes of qs
-        for (uint group = 0; group < 8; group++) {
-            uint gi = group * 8;
-            uint yi = group * 32;
-
-            // Read aux u32 from qs[gi+4..gi+8] (little-endian)
-            uint aux = uint(qs[gi + 4]) | (uint(qs[gi + 5]) << 8) |
-                       (uint(qs[gi + 6]) << 16) | (uint(qs[gi + 7]) << 24);
-
-            // Sub-block scale: dl = d * (0.5 + sub_scale) * 0.25
-            float dl = d * (0.5f + float(aux >> 28)) * 0.25f;
-
-            // 4 codebook lookups, each producing 8 weights
-            uchar sb0 = ksigns_iq2xs[(aux >>  0) & 0x7F];
-            uchar sb1 = ksigns_iq2xs[(aux >>  7) & 0x7F];
-            uchar sb2 = ksigns_iq2xs[(aux >> 14) & 0x7F];
-            uchar sb3 = ksigns_iq2xs[(aux >> 21) & 0x7F];
-
-            ulong g0 = iq2xxs_grid[qs[gi + 0]];
-            ulong g1 = iq2xxs_grid[qs[gi + 1]];
-            ulong g2 = iq2xxs_grid[qs[gi + 2]];
-            ulong g3 = iq2xxs_grid[qs[gi + 3]];
-
-            uint base = bk + yi;
-            if (base + 32 <= k) {
-                // Full group: dot product for all 4×8=32 elements
-                sum += iq2_dot8(x + base,      g0, sb0, dl);
-                sum += iq2_dot8(x + base + 8,  g1, sb1, dl);
-                sum += iq2_dot8(x + base + 16, g2, sb2, dl);
-                sum += iq2_dot8(x + base + 24, g3, sb3, dl);
-            } else {
-                // Partial last group: bounds-checked scalar path
-                for (uint j = 0; j < 8; j++) {
-                    char w0 = char((g0 >> (j * 8)) & 0xFF);
-                    char w1 = char((g1 >> (j * 8)) & 0xFF);
-                    char w2 = char((g2 >> (j * 8)) & 0xFF);
-                    char w3 = char((g3 >> (j * 8)) & 0xFF);
-                    float s0 = (sb0 & (1u << j)) ? -1.0f : 1.0f;
-                    float s1 = (sb1 & (1u << j)) ? -1.0f : 1.0f;
-                    float s2 = (sb2 & (1u << j)) ? -1.0f : 1.0f;
-                    float s3 = (sb3 & (1u << j)) ? -1.0f : 1.0f;
-                    if (base + j      < k) sum += x[base + j]      * dl * float(w0) * s0;
-                    if (base + j + 8  < k) sum += x[base + j + 8]  * dl * float(w1) * s1;
-                    if (base + j + 16 < k) sum += x[base + j + 16] * dl * float(w2) * s2;
-                    if (base + j + 24 < k) sum += x[base + j + 24] * dl * float(w3) * s3;
-                }
-            }
-        }
-    }
-
-    threadgroup float shared[8];
-    sum = threadgroup_reduce_sum(sum, shared, tid, tg_size);
-    if (tid == 0) y[tgid] = sum;
 }
 
 // ── Bit-exact MLX Q4 GEMV (matches CPU mlxGemvQ4Rows) ─────────

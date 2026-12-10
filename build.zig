@@ -665,6 +665,19 @@ pub fn build(b: *std.Build) void {
                 validate_step.dependOn(&run.step);
             }
         }
+        // Codebook kernels need k divisible by 256 (Metal panics otherwise), so
+        // they run once at a whole number of super-blocks. Backends without a
+        // codebook GEMV kernel route it to CPU and compare CPU with itself.
+        const codebook_kernels = [_][]const u8{
+            "gemv_iq2_xxs", "gemv_iq2_xs", "gemv_iq2_s", "gemv_iq3_xxs",
+            "gemv_iq3_s",   "gemv_iq1_s",  "gemv_iq1_m",
+        };
+        for (codebook_kernels) |kern| {
+            const run = b.addRunArtifact(exe_bench);
+            run.addArgs(&.{ kern, "--backend", validate_backend, "--n", "1024", "--k", "1024", "--iters", "3", "--warmup-ms", "0", "--validate" });
+            run.expectExitCode(0);
+            validate_step.dependOn(&run.step);
+        }
     }
 
     // ── WASM build (browser inference) ──────────────────────────

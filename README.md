@@ -359,7 +359,7 @@ Launch without a prompt argument for multi-turn chat:
 | `/system` | Show current system prompt |
 | `/stats` | Toggle generation statistics display |
 | `/verbose` | Toggle technical details (params, EOG tokens) |
-| `/debug` | Toggle debug logging (token IDs, layer timing) |
+| `/debug` | Toggle debug logging (token IDs with top-2 logprobs, layer timing) |
 | `/model` | Show model information |
 | `/help` | Show REPL help |
 | `/quit`, `/exit`, `/q` | Exit |
@@ -479,7 +479,7 @@ agave [OPTIONS] <model> [prompt]
       --cache-type-v <TYPE> Alias for --kv-type-v
   -V, --verbose            Show technical details (params, load times, EOG)
       --allow-cpu-fallback Not implemented; GPU backends fail closed (flag only warns)
-  -d, --debug              Enable debug logging (token IDs, layer timing); implies --verbose
+  -d, --debug              Enable debug logging (token IDs with top-2 logprobs, layer timing); implies --verbose
       --json               Output results as JSON (implies --quiet). Same as --output json
   -o, --output <FMT>       Output format: auto, text, or json [default: auto]. auto stays text on a pipe
       --model-info         Print model metadata and exit (combine with --json)

@@ -10,6 +10,8 @@ struct Params {
     head_v_dim: u32,
     q_scale: f32,
     rms_eps: f32,
+    k_head_tiled: u32,
+    out_gate_sigmoid: u32,
 }
 
 // Combined buffers to stay within 8 storage buffer limit:
@@ -36,8 +38,8 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>) {
 
     let decay = exp(gate_beta[h]);
     let beta_h = gate_beta[nvh + h];
-    // HF / llama.cpp: repeat_interleave grouping (h * n_k / n_v).
-    let kh = select(0u, h * nkh / nvh, nkh != 0u && nvh != 0u);
+    // Grouped: HF repeat_interleave (h * n_k / n_v). Tiled: ggml broadcast (h % n_k).
+    let kh = select(0u, select(h * nkh / nvh, h % nkh, params.k_head_tiled != 0u), nkh != 0u && nvh != 0u);
     let s_off = h * hvd * hkd;
     let k_base = kh * hkd;
     let qk_stride = nkh * hkd; // Q at [0..stride), K at [stride..2*stride)
@@ -80,7 +82,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>) {
     for (var vi = 0u; vi < hvd; vi = vi + 1u) {
         let normed = output[off + vi] * ssm_norm_w[vi] * inv_rms;
         let z = z_buf[off + vi];
-        let silu_z = z / (1.0 + exp(-z));
-        output[off + vi] = normed * silu_z;
+        let sig = 1.0 / (1.0 + exp(-z));
+        output[off + vi] = normed * select(z * sig, sig, params.out_gate_sigmoid != 0u);
     }
 }

@@ -56,6 +56,8 @@ pub const nvfp4_block_elems: usize = 16;
 pub const q4_1_block_bytes: usize = 20;
 /// Q5_0: f16 scale + 4B high bits + 16B quants = 22 bytes per 32-element block.
 pub const q5_0_block_bytes: usize = 22;
+/// Q5_1: f16 scale + f16 min + 4B high bits + 16B quants = 24 bytes per 32-element block.
+pub const q5_1_block_bytes: usize = 24;
 /// Q2_K: 84 bytes per 256-element super-block.
 pub const q2_k_block_bytes: usize = 84;
 /// Q3_K: 110 bytes per 256-element super-block.
@@ -108,6 +110,7 @@ pub fn gemvRowBytes(dtype: DType, k: usize) usize {
         .q4_0 => nb *| q4_0_block_bytes,
         .q4_1 => nb *| q4_1_block_bytes,
         .q5_0 => nb *| q5_0_block_bytes,
+        .q5_1 => nb *| q5_1_block_bytes,
         .q8_0 => nb *| q8_0_block_bytes,
         .q2_k => nsb *| q2_k_block_bytes,
         .q3_k => nsb *| q3_k_block_bytes,
@@ -378,6 +381,29 @@ pub fn dequantToF32(output: []f32, data: [*]const u8, dtype: DType, n: usize) vo
                     output[b * quant_block_elems + j] = scale * @as(f32, @floatFromInt(v_lo));
                     if (b * quant_block_elems + j + quant_block_elems / 2 < n) {
                         output[b * quant_block_elems + j + quant_block_elems / 2] = scale * @as(f32, @floatFromInt(v_hi));
+                    }
+                }
+            }
+        },
+        .q5_1 => {
+            // Q5_1: 24 bytes/32 elements. f16 scale + f16 min + u32 high bits
+            // + 16 nibble bytes. value = scale * (nibble | (high_bit << 4)) + min
+            // (ggml dequantize_row_q5_1).
+            const n_blocks = @divCeil(n, quant_block_elems);
+            for (0..n_blocks) |b| {
+                const blk = data[b * q5_1_block_bytes ..];
+                const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, blk[0..2], .little))));
+                const min_v: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, blk[2..4], .little))));
+                const qh = std.mem.readInt(u32, blk[4..8], .little);
+                const nibbles = blk[8..];
+                const count = @min(quant_block_elems, n - b * quant_block_elems);
+                for (0..@min(quant_block_elems / 2, count)) |j| {
+                    const byte = nibbles[j];
+                    const hb_lo: u8 = @truncate((qh >> @intCast(j)) & 1);
+                    const hb_hi: u8 = @truncate((qh >> @intCast(j + 16)) & 1);
+                    output[b * quant_block_elems + j] = scale * @as(f32, @floatFromInt((byte & 0xF) | (hb_lo << 4))) + min_v;
+                    if (b * quant_block_elems + j + quant_block_elems / 2 < n) {
+                        output[b * quant_block_elems + j + quant_block_elems / 2] = scale * @as(f32, @floatFromInt((byte >> 4) | (hb_hi << 4))) + min_v;
                     }
                 }
             }
@@ -815,6 +841,22 @@ test "dequantToF32 q4_1" {
     dequantToF32(&output, &block, .q4_1, quant_block_elems);
     for (0..quant_block_elems) |i| {
         const expected: f32 = if (i < quant_block_elems / 2) 1.0 else 13.0;
+        try std.testing.expectApproxEqAbs(expected, output[i], 0.01);
+    }
+}
+
+test "dequantToF32 q5_1" {
+    // 24 bytes/32 elements: f16 scale + f16 min + u32 qh + 16 nibble bytes.
+    // Bytes 0xF3, qh bits 0..15 set, 16..31 clear: lo (3|16)-2 = 17, hi 15-2 = 13.
+    var block: [q5_1_block_bytes]u8 align(2) = undefined;
+    std.mem.writeInt(u16, block[0..2], 0x3C00, .little); // f16 scale = 1.0
+    std.mem.writeInt(u16, block[2..4], 0xC000, .little); // f16 min = -2.0
+    std.mem.writeInt(u32, block[4..8], 0x0000FFFF, .little);
+    for (8..q5_1_block_bytes) |i| block[i] = 0xF3;
+    var output: [quant_block_elems]f32 = undefined;
+    dequantToF32(&output, &block, .q5_1, quant_block_elems);
+    for (0..quant_block_elems) |i| {
+        const expected: f32 = if (i < quant_block_elems / 2) 17.0 else 13.0;
         try std.testing.expectApproxEqAbs(expected, output[i], 0.01);
     }
 }
