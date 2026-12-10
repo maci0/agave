@@ -1,15 +1,10 @@
 # Mixed-Quantization Expert Splicing
 
-Create mixed-quantization GGUF files where selected layers use higher-precision
-routed experts while the rest of the model stays at a smaller quantization.
+Build mixed-quantization GGUFs with higher-precision routed experts in selected layers while keeping the rest at a smaller base quant.
 
 ## Why
 
-MoE models (DeepSeek V4, Qwen 3.5 35B, GPT-OSS, Llama 4) route tokens to a
-small subset of experts per layer. Upgrading only those experts from e.g.
-IQ2_XXS to Q4_K improves output quality with minimal size increase, since
-non-expert tensors (shared experts, projections, routing weights) remain at the
-base quantization.
+MoE models (DeepSeek V4, Qwen 3.5 35B, GPT-OSS, Llama 4) activate few experts per layer. Upgrading only routed experts (e.g. IQ2_XXS to Q4_K) improves quality with small size growth while shared experts, projections, and routers stay at the base quant.
 
 ## Usage
 
@@ -32,13 +27,9 @@ python3 splice_mixed_experts.py \
 
 ## How it works
 
-1. Parses both GGUF files to extract tensor metadata and data offsets.
-2. For each tensor in the specified layers, checks if the name matches the
-   routed-expert pattern (`blk.N.ffn_*.weight` where the tensor belongs to
-   an expert slot).
-3. Copies matching tensors from the donor file; all other tensors come from
-   the base file.
-4. Writes a new GGUF with merged metadata and tensor data.
+1. Parse tensor metadata and offsets from both GGUFs.
+2. Copy tensors matching routed experts (`blk.N.ffn_*.weight` for expert slots) in the selected layers from the donor; copy all other tensors from the base.
+3. Write the merged GGUF.
 
 ## Attribution
 

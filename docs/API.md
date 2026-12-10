@@ -2,10 +2,7 @@
 
 **Tutorial:** [Server / HTTP API](tutorial/23-server-http-api.md)
 
-Product version **0.17.0** (0.x SemVer: breaking HTTP/CLI changes may land without a
-major bump; see [CHANGELOG](../CHANGELOG.md) and
-[Versioning & Releases](CONTRIBUTING.md#versioning--releases)).
-`system_fingerprint` and `/health` `version` report this string.
+Product version **0.17.0** (0.x SemVer: breaking HTTP/CLI changes may land without a major bump; see [CHANGELOG](../CHANGELOG.md) and [Versioning & Releases](CONTRIBUTING.md#versioning--releases)). Reported in `system_fingerprint` and `/health` `version`.
 
 Start the server:
 ```bash
@@ -18,9 +15,7 @@ agave model.gguf --serve --ctx-size auto      # auto-fit context to available me
 # Or: AGAVE_API_KEY=mysecret AGAVE_PORT=9090 agave model.gguf --serve
 ```
 
-Cross-origin browser calls without an API key are rejected (`403`,
-`cross_origin_forbidden`). `/v1/embeddings` returns `501` (not a stability promise).
-See [Versioning & Releases](CONTRIBUTING.md#versioning--releases).
+Cross-origin browser calls without an API key return `403` (`cross_origin_forbidden`). `/v1/embeddings` returns `501` (not a stability promise; see [Versioning & Releases](CONTRIBUTING.md#versioning--releases)).
 
 ---
 
@@ -28,48 +23,37 @@ See [Versioning & Releases](CONTRIBUTING.md#versioning--releases).
 
 | Variable | Description |
 |----------|-------------|
-| `AGAVE_API_KEY` | API key for authentication (preferred over `--api-key` to avoid process-list exposure). Empty/whitespace is unset and does not override `--api-key`. |
-| `AGAVE_HOST` | Bind address (default: `127.0.0.1`). Empty/whitespace is unset. `--host` wins when both are set. |
-| `AGAVE_PORT` | Listen port (default: `49453`). Empty/whitespace is unset. `--port` wins when both are set. |
-| `HF_TOKEN` | Hugging Face token for private model downloads (`agave pull`). Empty/whitespace is unset. |
-| `HF_ENDPOINT` | Hugging Face API base URL for `agave pull` (default `https://huggingface.co`). Must start with `http://` or `https://`; a trailing `/` is trimmed. Use it for a mirror or an air-gapped gateway. Empty/whitespace is unset. |
-| `HF_HOME` | Hugging Face cache directory (default: `<cache>/huggingface`, see `XDG_CACHE_HOME`/`HOME` below). Absolute only; a relative value is rejected at startup. |
-| `GITHUB_TOKEN` | GitHub token used by `agave update` to avoid API rate limits when checking for or installing a release. Empty/whitespace is unset; `update` runs unauthenticated without it. |
-| `XDG_CACHE_HOME` | Base cache directory when `HF_HOME` is not set, absolute only (a relative value is ignored). Also the conversation store location (`$XDG_CACHE_HOME/agave/conversations.json`) and the base for extracted video frames. |
-| `HOME` | Fallback base directory when `XDG_CACHE_HOME` is unset or relative (`$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS). `USERPROFILE` is the fallback when `HOME` is unset (Windows-hosted shell). |
-| `TMPDIR` | Base directory for extracted video frames, taking precedence over `XDG_CACHE_HOME` and `HOME`. Absolute only; a relative value is ignored. |
-| `AGAVE_VISION_DEBUG` | Dump vision encoder intermediate buffers when set to `1` (`0` disables, any other value warns and stays off) |
-| `AGAVE_DF2_DEBUG` | Dump DFlash2 speculation-round traces when set to `1` (`0` disables, any other value warns and stays off) |
-| `TERM` | Terminal type. `dumb` disables color and decorations; every other value is auto (color on a TTY). |
-| `NO_COLOR` | Disable colored terminal output (respects [no-color.org](https://no-color.org) convention). Empty/whitespace is unset, so `NO_COLOR=` keeps auto behavior. |
+| `AGAVE_API_KEY` | API key for auth (preferred over `--api-key` to avoid process-list exposure). Blank/unset does not override `--api-key`. |
+| `AGAVE_HOST` | Bind address (default: `127.0.0.1`). `--host` wins when both are set. |
+| `AGAVE_PORT` | Listen port (default: `49453`). `--port` wins when both are set. |
+| `HF_TOKEN` | Hugging Face token for private downloads (`agave pull`). |
+| `HF_ENDPOINT` | Hugging Face API base URL for `agave pull` (default `https://huggingface.co`; for mirrors or air-gapped gateways). Must start with `http://` or `https://`; trailing `/` trimmed. |
+| `HF_HOME` | Hugging Face cache directory (default: `<cache>/huggingface`; see `XDG_CACHE_HOME`/`HOME`). Absolute only; relative values fail startup. |
+| `GITHUB_TOKEN` | GitHub token for `agave update` rate limits; runs unauthenticated if unset. |
+| `XDG_CACHE_HOME` | Base cache dir when `HF_HOME` unset (absolute only; relative ignored). Also locates conversation store (`$XDG_CACHE_HOME/agave/conversations.json`) and extracted video frames. |
+| `HOME` | Fallback base dir when `XDG_CACHE_HOME` unset/relative (`$HOME/.cache` on Linux, `$HOME/Library/Caches` on macOS). `USERPROFILE` is fallback when `HOME` unset (Windows-hosted shell). |
+| `TMPDIR` | Base dir for extracted video frames; overrides `XDG_CACHE_HOME` and `HOME` (absolute only; relative ignored). |
+| `AGAVE_VISION_DEBUG` | Set `1` to dump vision encoder intermediate buffers (`0` disables; other values warn and stay off). |
+| `AGAVE_DF2_DEBUG` | Set `1` to dump DFlash2 speculation-round traces (`0` disables; other values warn and stay off). |
+| `TERM` | `dumb` disables color and decorations; other values use auto (color on TTY). |
+| `NO_COLOR` | Disable color ([no-color.org](https://no-color.org)). Blank (`NO_COLOR=`) keeps auto behavior. |
 
-Every variable above resolves missing, empty, and whitespace-only values the
-same way, so a sourced `.env.example` (which leaves values blank) behaves
-exactly like an unset variable. Two accessors do that, with the same rule:
+Missing, empty, and whitespace-only values resolve identically as unset (so a sourced `.env.example` with blank values behaves as unset) via two trimming accessors:
 
-- `config.getenv` (`src/config.zig`), which reads the environment directly and
-  applies the trim. Used by `pull` (`HF_TOKEN`, `HF_HOME`, `HF_ENDPOINT`),
-  `update` (`GITHUB_TOKEN`), the conversation store, the Vulkan pipeline cache,
-  and the video-frame temp root.
-- The parsed environment map `main` receives at startup, read with
-  `config.nonemptyEnv`, which applies the same trim inline (`src/main.zig`).
-  Used by every `AGAVE_*` variable and by `TERM`/`NO_COLOR`, which go through
-  `termIsDumbValue` / `noColorValue` in `src/display.zig` (both trim via
-  `config.nonemptyEnv`), so both accessors agree on "unset".
+- `config.getenv` (`src/config.zig`): reads the environment directly for `pull` (`HF_TOKEN`, `HF_HOME`, `HF_ENDPOINT`), `update` (`GITHUB_TOKEN`), conversation store, Vulkan pipeline cache, and video-frame temp root.
+- `config.nonemptyEnv` (`src/main.zig`): trims the startup environment map for all `AGAVE_*` vars and `TERM`/`NO_COLOR` (via `termIsDumbValue` / `noColorValue` in `src/display.zig`).
 
 ### Docker Compose variables
 
-`docker-compose.yml` substitutes these itself. Except `AGAVE_PORT` (forwarded
-to the process as well), they are not read by the `agave` process and are never
-forwarded into the container.
+Substituted by `docker-compose.yml`; except `AGAVE_PORT`, not read by or forwarded into `agave`.
 
 | Variable | Description |
 |----------|-------------|
-| `AGAVE_HOST_BIND` | Host address published to the container port (default `127.0.0.1`, loopback only) |
-| `AGAVE_MODEL` | Model path inside the container (default `/models/model.gguf`) |
-| `AGAVE_MODELS_DIR` | Host directory mounted read-only at `/models` (default `./models`) |
+| `AGAVE_HOST_BIND` | Published host address for container port (default `127.0.0.1`, loopback only) |
+| `AGAVE_MODEL` | Model path inside container (default `/models/model.gguf`) |
+| `AGAVE_MODELS_DIR` | Host dir mounted read-only at `/models` (default `./models`) |
 | `AGAVE_CACHE_DIR` | Host path or named volume backing `/home/agave/.cache` (default volume `agave-cache`) |
-| `AGAVE_BACKUP_DIR_HOST` | Host directory mounted at `/backups` for the `backup` compose profile (default `./backups`); the script refuses a backup dir on the store's own filesystem unless `AGAVE_ALLOW_SAME_FS=1`. The container-side `AGAVE_BACKUP_DIR=/backups` is set by compose, not the host. |
+| `AGAVE_BACKUP_DIR_HOST` | Host dir mounted at `/backups` for the `backup` compose profile (default `./backups`); refuses same filesystem as store unless `AGAVE_ALLOW_SAME_FS=1`. Container `AGAVE_BACKUP_DIR=/backups` is set by compose. |
 
 ---
 
@@ -77,9 +61,9 @@ forwarded into the container.
 
 ### GET /
 
-Serves the built-in web chat UI (single-page HTML). Requires authentication when `--api-key` is set. The UI communicates with the server via `POST /v1/chat` (streaming HTML responses).
+Serves the built-in web chat UI (single-page HTML; calls `POST /v1/chat` for streaming HTML responses). Requires auth when `--api-key` is set.
 
-The document is gzip-compressed when `Accept-Encoding` includes `gzip` (`Vary: Accept-Encoding`). `ETag` is a content hash (`-gzip` suffix when encoded); a matching `If-None-Match` returns `304`. `Cache-Control` is `private, no-cache` so browsers revalidate instead of keeping a stale UI across binary upgrades. API JSON responses still send `Cache-Control: no-store`.
+Gzip-compressed when `Accept-Encoding` includes `gzip` (`Vary: Accept-Encoding`). Uses a content-hash `ETag` (`-gzip` suffix when encoded; matching `If-None-Match` returns `304`) and `Cache-Control: private, no-cache` for upgrade revalidation. API JSON responses send `Cache-Control: no-store`.
 
 ### POST /v1/chat/completions
 
@@ -97,8 +81,8 @@ curl http://localhost:49453/v1/chat/completions -d '{
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| messages | array | required | `[{"role": "user/system/assistant", "content": "..."}]`, content can be a string or an array of content parts (see [Vision](#vision)) |
-| max_tokens | int | 512 | Maximum tokens to generate, capped at 4096 (also accepts `max_completion_tokens`) |
+| messages | array | required | `[{"role": "user/system/assistant", "content": "..."}]`; `content` is a string or content-part array (see [Vision](#vision)) |
+| max_tokens | int | 512 | Max generated tokens, capped at 4096 (alias: `max_completion_tokens`) |
 | temperature | float | 0 | 0 = greedy, >0 = sampling |
 | top_k | int | 0 | Top-k filtering, 0 = disabled |
 | top_p | float | 1.0 | Nucleus sampling threshold |
@@ -106,7 +90,7 @@ curl http://localhost:49453/v1/chat/completions -d '{
 | frequency_penalty | float | 0 | Penalize by token frequency in output [-2, 2] |
 | presence_penalty | float | 0 | Penalize tokens that appeared at all [-2, 2] |
 | repetition_penalty | float | 1.0 | Multiplicative penalty for repeated tokens (>1 = penalize) |
-| seed | int | random | PRNG seed for reproducible output. When omitted, the server draws a seed from OS entropy (or the pinned `--sim-clock-ms` virtual clock when one is set) and logs `req=N seed=S (auto; pass seed to reproduce)` so a sampled run can be replayed |
+| seed | int | random | PRNG seed for reproducibility. If omitted, drawn from OS entropy (or pinned `--sim-clock-ms`) and logged as `req=N seed=S (auto; pass seed to reproduce)` |
 | stop | string/array | null | Stop sequence(s): `"stop": "\n"` or `"stop": ["\n", "END"]` |
 | xtc_probability | float | 0 | XTC sampling: probability of excluding top tokens [0, 1] |
 | xtc_threshold | float | 0.1 | XTC sampling: probability threshold for exclusion [0, 1] |
@@ -116,13 +100,13 @@ curl http://localhost:49453/v1/chat/completions -d '{
 | mirostat_tau | float | 5.0 | Mirostat target entropy (surprise) |
 | mirostat_eta | float | 0.1 | Mirostat learning rate |
 | logit_bias | object | null | Token ID → bias mapping: `{"123": 5.0, "456": -2.0}` (max 16 entries) |
-| logprobs | bool | false | Return log probabilities for output tokens (streaming only) |
-| top_logprobs | int | null | Number of top token log probabilities to return per position, 0-20 (streaming only). Omitting it still returns the sampled token's own `logprob` with an empty `top_logprobs` list. The array is shorter than the requested count when fewer distinct candidates exist (for example when `min_p` or XTC masks every token but one), so read it by length, not by padding |
-| n | int | 1 | Number of completions (only n=1 supported, n>1 returns 400) |
-| truncation_side | string | "right" | Which side of the prompt to drop when it exceeds the context window: `"right"` drops the tail, `"left"` drops the beginning (preserves recency) |
-| user | string | null | OpenAI compatibility only; accepted but ignored (not logged; often holds PII) |
+| logprobs | bool | false | Return output token log probabilities (streaming only) |
+| top_logprobs | int | null | Top token logprobs per position, 0-20 (streaming only). Omitting returns only the sampled token's `logprob` with empty `top_logprobs`. Shorter than requested when fewer distinct candidates survive (e.g. `min_p`/XTC masking); read by length, not padding |
+| n | int | 1 | Completions count (only n=1 supported; n>1 returns 400) |
+| truncation_side | string | "right" | Side dropped when prompt exceeds context: `"right"` drops tail, `"left"` drops beginning (keeps recency) |
+| user | string | null | Accepted for OpenAI compatibility and ignored (not logged; often PII) |
 | stream | bool | false | Server-Sent Events streaming |
-| stream_options | object | null | `{"include_usage": true/false}`, gate usage chunk in streaming (usage included by default when omitted) |
+| stream_options | object | null | `{"include_usage": true/false}` to toggle streaming usage chunk (included by default) |
 | grammar | string | null | GBNF grammar for constrained decoding |
 | json_schema | string | null | JSON schema for structured output |
 | response_format | object | null | `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` |
@@ -146,9 +130,9 @@ curl http://localhost:49453/v1/chat/completions -d '{
 }
 ```
 
-`finish_reason` is `"stop"` (natural stop or stop sequence), `"length"` (max_tokens reached), or `"tool_calls"` (model invoked a tool, see [Tool Calling](#tool-calling)).
+`finish_reason`: `"stop"` (natural stop or stop sequence), `"length"` (`max_tokens` reached), or `"tool_calls"` (see [Tool Calling](#tool-calling)).
 
-For thinking models, any `<think>...</think>` section is split out of the response and returned as a separate `reasoning_content` field on the message (`"message": {"role": "assistant", "reasoning_content": "...", "content": "..."}`); the field is omitted when the model produced no reasoning.
+For thinking models, `<think>...</think>` splits into `reasoning_content` on the message (`"message": {"role": "assistant", "reasoning_content": "...", "content": "..."}`), omitted when empty.
 
 ### POST /v1/completions
 
@@ -161,10 +145,7 @@ curl http://localhost:49453/v1/completions -d '{
 }'
 ```
 
-Same sampling parameters as chat completions. Prompt is raw text (no chat template).
-`prompt` must be a string; an array or object returns `400` (`code: invalid_value`).
-`n` is accepted for compatibility; only `n=1` is supported, and `n > 1` returns
-`400` (`code: n_not_supported`).
+Same sampling parameters as chat completions. `prompt` is raw text (no chat template) and must be a string (array/object returns `400`, `code: invalid_value`). Only `n=1` is supported (`n > 1` returns `400`, `code: n_not_supported`).
 
 **Response:**
 ```json
@@ -190,11 +171,7 @@ curl http://localhost:49453/v1/responses -d '{
 }'
 ```
 
-Same sampling parameters as chat completions. Token limit accepts OpenAI
-`max_output_tokens`, then `max_tokens`, then `max_completion_tokens`. `input`
-must be a string; an array or object returns `400` (`code: invalid_value`).
-`n` is accepted for compatibility; only `n=1` is supported, and `n > 1` returns
-`400` (`code: n_not_supported`).
+Same sampling parameters as chat completions. Token limit checks `max_output_tokens`, then `max_tokens`, then `max_completion_tokens`. `input` must be a string (array/object returns `400`, `code: invalid_value`). Only `n=1` is supported (`n > 1` returns `400`, `code: n_not_supported`).
 
 **Response:**
 ```json
@@ -211,7 +188,7 @@ must be a string; an array or object returns `400` (`code: invalid_value`).
 }
 ```
 
-`stop_reason` is `"stop"` (natural stop) or `"max_tokens"` (limit reached).
+`stop_reason`: `"stop"` (natural stop) or `"max_tokens"` (limit reached).
 
 ### POST /v1/messages
 
@@ -229,15 +206,15 @@ curl http://localhost:49453/v1/messages -d '{
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| messages | array | required | `[{"role": "user/assistant", "content": "..."}]`; `content` may also be an array of content parts, and a `tool_result` part becomes a tool turn (capped at 16 KiB of text) |
-| system | string or array | null | System prompt (separate from messages, per Anthropic format); an array of `{"type": "text"}` blocks is joined in order |
-| max_tokens | int | 512 | Maximum tokens to generate, capped at 4096 |
+| messages | array | required | `[{"role": "user/assistant", "content": "..."}]`; `content` may be a content-part array (`tool_result` parts become tool turns, capped at 16 KiB of text) |
+| system | string or array | null | System prompt (separate from `messages`); an array of `{"type": "text"}` blocks is joined in order |
+| max_tokens | int | 512 | Max generated tokens, capped at 4096 |
 | stop_sequences | array | null | Stop sequence(s) |
 | stream | bool | false | Server-Sent Events streaming |
 | tools | array | null | Flat Anthropic format: `[{"name", "description", "input_schema"}]` |
 | tool_choice | string | auto | `auto`, `any`/`tool` (must call a tool), or `none` |
 
-All sampling parameters from `/v1/chat/completions` (temperature, top_k, top_p, min_p, penalties, seed, etc.) are also accepted, including its `n` handling: `n` above 1 returns `400` (`code: n_not_supported`). Errors on this route use the Anthropic envelope, which has no `code` field; the status line and `error.type` carry the same meaning as elsewhere.
+Accepts all `/v1/chat/completions` sampling parameters, including `n > 1` -> `400` (`code: n_not_supported`). Errors use the Anthropic envelope (no `code` field; HTTP status and `error.type` carry the equivalent meaning).
 
 **Response:**
 ```json
@@ -253,40 +230,25 @@ All sampling parameters from `/v1/chat/completions` (temperature, top_k, top_p, 
 }
 ```
 
-`stop_reason` is `"end_turn"` (natural stop), `"max_tokens"` (limit reached), or `"tool_use"` (the model emitted `<tool_call>` output; each parsed call becomes a `tool_use` content block). Streaming with tools emits one content block per tool call (`input_json_delta` carries the arguments); unparseable tool-call payloads degrade to plain text output.
+`stop_reason`: `"end_turn"` (natural stop), `"max_tokens"` (limit reached), or `"tool_use"` (parsed `<tool_call>` output becomes `tool_use` blocks). Streaming with tools emits one content block per call (`input_json_delta` carries arguments); unparseable tool calls degrade to plain text.
 
 ### POST /v1/chat
 
-Built-in web UI chat endpoint (form-encoded). Used by the web interface at `/` when the server is running. Accepts `message`, `max_tokens`, `temperature`, `top_k`, `top_p`, `stream`, `system`, and `image` fields. Successful responses are HTML fragments for the web UI. Validation failures (missing `message`, oversize message, failed image decode, image on a non-vision model) return the same JSON error envelope as `/v1/chat/completions` (`400`, `code` such as `missing_required_parameter`, `message_too_long`, `image_decode_failed`, `vision_not_supported`).
+Form-encoded chat endpoint used by the web UI at `/`. Accepts `message`, `max_tokens`, `temperature`, `top_k`, `top_p`, `stream`, `system`, and `image`. Returns HTML fragments on success; validation errors (missing/oversize `message`, failed image decode, image on non-vision model) return the `/v1/chat/completions` JSON error envelope (`400`, e.g. `missing_required_parameter`, `message_too_long`, `image_decode_failed`, `vision_not_supported`).
 
-This route appends the user turn to the conversation and persists it, so it honors `X-Request-Id` as an idempotency key. See [Idempotency](#idempotency) below.
+Appends and persists the user turn, honoring `X-Request-Id` as an idempotency key (see [Idempotency](#idempotency)). A tokenizer failure rolls back the user message and returns `500` (`type: server_error`).
 
-A tokenizer failure while preparing the turn rolls the user message back and
-answers `500` (`type: server_error`), so the request never ends without a
-response.
-
-A non-streaming generation that fails after the turn was persisted (a forward error, an
-enqueue error, a grammar failure) answers `500` rather than `200`, and the key
-records that `500`. The turn is already stored, so the claim cannot be released:
-a retry would append the user turn a second time. Collapsing the retry onto the
-recorded `500` is what keeps it from doing either that or replaying a success
-the first attempt never produced.
+If non-streaming generation fails after persistence (forward, enqueue, or grammar error), the server returns and records `500` under the key without releasing the claim, so retries neither append a duplicate turn nor replay a false `200`.
 
 ### POST /v1/chat/regenerate
 
-Regenerate the last assistant response in the active conversation. Rolls back the last assistant message, resets the KV cache, and generates a new response. Supports streaming via `stream=1`.
+Regenerates the last assistant reply in the active conversation by rolling it back, resetting KV cache, and generating again. Form-encoded body accepts `max_tokens`, `temperature`, `top_k`, `top_p`, `stream` (`stream=1`), and `system`.
 
 ```bash
 curl -X POST http://localhost:49453/v1/chat/regenerate -d 'stream=1&max_tokens=200'
 ```
 
-Uses form-encoded body. Accepts `max_tokens`, `temperature`, `top_k`, `top_p`, `stream`, and `system` fields. Always operates on the currently active conversation. Every call rolls back one assistant message, so it honors `X-Request-Id` as an idempotency key: see [Idempotency](#idempotency) below. A tokenizer failure puts the popped assistant message back and answers `500` (`type: server_error`).
-
-A non-streaming generation that fails after the assistant message was popped answers `500`
-rather than `200`, and the key records that `500`. The popped message is already
-replaced in the conversation, so the claim cannot be released: a retry would
-roll back a second reply. Collapsing the retry onto the recorded `500` is what
-keeps it from doing either that or replaying a false success.
+Honors `X-Request-Id` as an idempotency key (see [Idempotency](#idempotency)). A tokenizer failure restores the popped message and returns `500` (`type: server_error`). If non-streaming generation fails after the pop, the server returns and records `500` under the key without releasing the claim, so retries neither pop a second reply nor replay a false success.
 
 ### GET|POST /v1/conversations
 
@@ -299,10 +261,7 @@ curl http://localhost:49453/v1/conversations
 # [{"id":1,"title":"Chat 1","active":true,"count":4}]
 ```
 
-**POST**, Create, select, or delete conversations via form-encoded `action` field.
-`action` defaults to `new` when absent, so a POST with no body creates a
-conversation; any other unrecognised value returns `400`
-(`code: unknown_conversation_action`).
+**POST**: Create, select, or delete via form-encoded `action` (defaults to `new` when omitted; unrecognized values return `400`, `code: unknown_conversation_action`).
 
 ```bash
 # Create a new conversation
@@ -318,60 +277,23 @@ curl -X POST http://localhost:49453/v1/conversations -d 'action=delete&id=1'
 # {"ok":true,"cleared":false}
 ```
 
-Select and delete require a positive integer `id`. Missing `id` returns `400`
-(`code: missing_required_parameter`); `id=0` or a non-numeric value returns
-`400` (`code: invalid_value`) unless noted for delete below. Unknown `id`
-returns `404` (`code: conversation_not_found`). For `delete` only, an absent
-id below the next allocatable id is answered `{"ok":true,"cleared":false}`:
-ids are issued monotonically and never reused, so such an id was deleted, and
-a retry after a lost response converges on the first success. `cleared`
-reports whether the reply to be shown belonged to the deleted conversation;
-on this already-gone path it is always `false`.
+Select and delete require a positive integer `id`: missing returns `400` (`code: missing_required_parameter`); `id=0` or non-numeric returns `400` (`code: invalid_value`); unknown returns `404` (`code: conversation_not_found`). Exception for `delete`: an absent id below the next allocatable id (ids are monotonic and never reused) returns `{"ok":true,"cleared":false}` so retries after a lost response converge; `cleared` indicates whether the displayed reply belonged to the deleted conversation (`false` on already-gone ids).
 
-A stored tool turn also carries `tool_call_id`, the same field the store writes
-to disk, so a client that posts a selected conversation back keeps the pairing
-between a tool result and the assistant tool call it answers.
+Stored tool turns include `tool_call_id` (matching on-disk storage) so reposting a selected conversation preserves tool-call/result pairing.
 
-`action=new` allocates an id and persists a row, so it honors `X-Request-Id` as
-an idempotency key. `select` does not: it converges on the same id. `delete`
-honors it too, and also converges without a key: an absent id below the next
-allocatable id was deleted, so its retry answers the same success. See
-[Idempotency](#idempotency) below.
+`action=new` and `action=delete` honor `X-Request-Id` (see [Idempotency](#idempotency)); `delete` also converges without a key as above, and `select` is naturally idempotent.
 
-Limits: maximum 100 concurrent conversations, 1000 messages per conversation.
-Titles are opaque (`Chat {id}`), never derived from user message content. The
-OpenAI `user` request field is ignored (often an email or username). Message
-text is zeroed in RAM on delete/clear.
+Limits: 100 concurrent conversations, 1000 messages each. Titles are opaque (`Chat {id}`), never derived from message text. The OpenAI `user` field is ignored. Message text is zeroed in RAM on delete/clear.
 
-**Durability:** the web-UI conversation list is written to
-`$XDG_CACHE_HOME/agave/conversations.json` when `XDG_CACHE_HOME` is absolute
-(fallback `~/Library/Caches/agave/conversations.json` on macOS, `~/.cache/agave/conversations.json` elsewhere;
-override with `--conv-store PATH`, disable with `--no-conv-store`). Saves use a sibling
-`.tmp.<pid>` file (`.<counter>` under `--sim-clock-ms`), `fsync`, and rename, so
-a crash cannot truncate the live file and a second server on the same path
-cannot truncate this one's write. On startup the server loads that file;
-a corrupt file is renamed to `{path}.corrupt` and the server starts empty
-rather than overwriting the only copy; a file written in a newer envelope
-version is left alone and persistence stays off for the run. Instance restart
-RPO is the last
-completed mutation (create/select/delete, user message, assistant reply, clear).
-KV cache and prefix cache are not in this file: after restore, the next request
-re-prefills. Docker Compose mounts `/home/agave/.cache` on a named volume
-(`agave-cache`, or `AGAVE_CACHE_DIR`) so container replace does not drop the
-store. `docker compose down -v` deletes that volume.
+**Durability:** Stored at `$XDG_CACHE_HOME/agave/conversations.json` when `XDG_CACHE_HOME` is absolute (fallback `~/Library/Caches/agave/conversations.json` on macOS, `~/.cache/agave/conversations.json` elsewhere; override `--conv-store PATH`, disable `--no-conv-store`). Atomic saves write sibling `.tmp.<pid>` (`.<counter>` under `--sim-clock-ms`), `fsync`, and rename, preventing crash truncation or concurrent-writer clobbering. On startup, a corrupt file is renamed `{path}.corrupt` and the server starts empty; a newer envelope version is left alone with persistence off for the run. Restart RPO is the last completed mutation (create/select/delete, user message, assistant reply, clear). KV and prefix caches are excluded and re-prefill after restore. Docker Compose mounts `/home/agave/.cache` on `agave-cache` (or `AGAVE_CACHE_DIR`) across container replacement; `docker compose down -v` deletes it.
 
 ### POST /v1/embeddings
 
-Not implemented. Returns `501` (`code: not_implemented`). Experimental stub:
-not part of the supported HTTP contract until a changelog entry ships a real
-implementation.
+Not implemented; returns `501` (`code: not_implemented`). Experimental stub outside the supported HTTP contract until a changelog entry ships a real implementation.
 
 ### POST /v1/systemone
 
-Answer typed decision questions about a state. Nothing is generated: each
-question is one prefill, and the answer is the softmax over the question's
-label tokens in the first position's logits. `usage.output_tokens` is
-therefore always `0`.
+Answers typed decision questions about a `state` via one prefill per question, taking softmax over each question's label tokens in the first position's logits (`usage.output_tokens` is always `0`). No streaming.
 
 ```bash
 POST /v1/systemone
@@ -401,37 +323,23 @@ POST /v1/systemone
 }
 ```
 
-`state` is a string, object or array; an object or array is passed to the
-model as raw JSON rather than flattened. `questions` is keyed by caller-chosen
-names, and each key comes back as a key in `answers`.
+`state` is a string, object, or array (objects/arrays pass as raw JSON). `questions` keys map 1:1 to `answers` keys.
 
 | Type | `criteria` | Answer |
 |------|-----------|--------|
-| `noul` | none | `noul`: probability the answer is yes |
+| `noul` | none | `noul`: yes probability |
 | `choice` | object mapping value to description, 2 to 26 entries | `choice`, `confidence`, `probabilities` per value |
-| `score` | array of levels, lowest first, 2 to 10 entries. An element is a string or `{"label": ..., "description": ...}` | `score` (probability-weighted mean of the level indices), `confidence`, `legend`, `probabilities` per index |
+| `score` | array of levels (lowest first, 2 to 10 entries; string or `{"label": ..., "description": ...}`) | `score` (probability-weighted mean of level indices), `confidence`, `legend`, `probabilities` per index |
 
-A `score` lands between levels: a model split evenly between level 0 and
-level 1 scores `0.5`, not `0` or `1`.
+`score` is continuous across levels (an even 0/1 split scores `0.5`).
 
-Limits are 1 to 64 questions, 2 to 26 choices and 2 to 10 score levels; past
-any of them the request is `400` (`code: invalid_value`). So is an unknown
-`type`, a repeated choice value, a `state` and question that overflow the 32
-KiB prompt buffer, and a label the model's tokenizer does not render as a
-single token.
+Limits: 1 to 64 questions, 2 to 26 choices, 2 to 10 score levels. Exceeding limits, unknown `type`, duplicate choice values, overflowing the 32 KiB prompt buffer, or a label not tokenizing to a single token all return `400` (`code: invalid_value`).
 
-Labels are `yes`/`no` for `noul`, `A`, `B`, `C`, … in request order for
-`choice`, and `0`, `1`, `2`, … for `score`. Probabilities are normalised over
-those labels alone, not the vocabulary, so a confidence does not move with how
-talkative the model is.
-
-Each question is a separate read that resets the KV cache, so a
-`/v1/systemone` call invalidates any cached prompt prefix. There is no
-streaming.
+Labels: `yes`/`no` (`noul`), `A` through `Z` in request order (`choice`), `0` through `9` (`score`). Softmax normalizes over those labels only, independent of vocabulary verbosity. Each question resets the KV cache, invalidating any cached prompt prefix.
 
 ### POST /v1/tokenize
 
-Count tokens for a text string or messages array. Accepts `text`, `content`, or `messages` (applies the model's chat template before counting). A non-string `text` or `content` returns `400` (`code: invalid_value`); when none of the three is present, `400` (`code: missing_required_parameter`).
+Counts tokens for `text`, `content`, or `messages` (applies chat template). Non-string `text`/`content` returns `400` (`code: invalid_value`); omitting all three returns `400` (`code: missing_required_parameter`).
 
 ```bash
 curl http://localhost:49453/v1/tokenize -d '{"text": "Hello world"}'
@@ -443,11 +351,7 @@ curl http://localhost:49453/v1/tokenize -d '{"messages": [{"role": "user", "cont
 
 ### POST /v1/detokenize
 
-Convert token IDs back to text. `tokens` must be an array of non-negative
-integers of at most 4096 entries; a missing or empty array returns `400`
-(`code: missing_required_parameter`), and a non-array value, a non-integer
-element, or an oversized array returns `400` (`code: invalid_value`). A
-malformed array is rejected whole rather than decoded up to the bad element.
+Decodes token IDs to text. `tokens` must be an array of at most 4096 non-negative integers; missing/empty returns `400` (`code: missing_required_parameter`), while non-array, non-integer elements, or >4096 entries return `400` (`code: invalid_value`) and reject the whole array.
 
 ```bash
 curl http://localhost:49453/v1/detokenize -d '{"tokens": [9906, 1917]}'
@@ -469,15 +373,11 @@ curl http://localhost:49453/v1/models
   "vocab_size":248320,"vision":false,"mtp_depth":0}]}
 ```
 
-Additional fields beyond OpenAI spec: `backend` (compute backend), `kv_seq_len` (current KV cache position), `ctx_size` (max context), `n_layers`/`n_embd`/`vocab_size` (model dimensions), `vision` (multimodal support), `mtp_depth` (MTP prediction depth, 0=none).
+Extra fields beyond OpenAI spec: `backend`, `kv_seq_len` (current KV position), `ctx_size` (max context), `n_layers`/`n_embd`/`vocab_size` (model dimensions), `vision` (multimodal support), `mtp_depth` (MTP prediction depth, `0`=none).
 
 ### GET /health
 
-Liveness probe (no auth required). Returns HTTP 200 for `"ok"` and `"degraded"` states, HTTP 503 only when `"shutting_down"`. Use `/ready` instead if your load balancer should stop routing traffic on degraded state.
-
-Returns status, uptime, active connections, KV cache utilization, and request counters. Status is `"ok"`, `"degraded"` (KV pressure or high error rate), or `"shutting_down"`. `uptime_s` is elapsed process time from a monotonic clock, not a wall-clock difference, so an NTP step cannot zero or inflate it. When `--api-key` is configured and no valid auth header is provided, returns only `{"status":"...", "reason":"..."}` (no model/version/backend details) to prevent fingerprinting.
-
-The `sleeping` field is `true` when the server has been idle longer than `--sleep-after`; it auto-clears on the next request.
+Liveness probe (no auth). Returns `200` for `"ok"` and `"degraded"` (KV pressure or high error rate), `503` only for `"shutting_down"` (use `/ready` to stop routing on degraded). Reports status, monotonic `uptime_s` (immune to NTP steps), active connections, KV occupancy, request counters, and `sleeping` (`true` after `--sleep-after` idle, auto-clears on next request). When `--api-key` is configured without valid auth, returns only `{"status":"...", "reason":"..."}` to prevent fingerprinting.
 
 ```json
 {"status":"ok","reason":"none","version":"0.17.0","model":"model-name","backend":"metal",
@@ -489,15 +389,13 @@ The `sleeping` field is `true` when the server has been idle longer than `--slee
 
 ### GET /ready
 
-Readiness probe (no auth required). Returns 200 with `"status":"ready"` when healthy. Returns 503 with `"status":"degraded"` (KV cache pressure or high error rate) or `"status":"shutting_down"` during shutdown.
-
-When `--api-key` is configured and no valid auth header is provided, returns only `{"status":"..."}` (plus `reason` when degraded), matching the minimal `/health` behavior.
+Readiness probe (no auth). Returns `200` (`"status":"ready"`) when healthy, `503` when `"degraded"` (KV pressure or high error rate) or `"shutting_down"`. Without valid auth when `--api-key` is configured, returns only `{"status":"..."}` (plus `reason` when degraded).
 
 ```json
 {"status":"ready","queue_depth":0,"kv_cache_used":100,"kv_cache_total":8192}
 ```
 
-The error-rate test counts server faults (`agave_requests_failed_total`: 5xx and inference failures, with client 4xx tracked apart) over the requests that have settled **since the last healthy snapshot**, not since process start. `reason` is `"high_error_rate"` at 50% of at least 10 settled requests in that window, or `"kv_pressure"` at 90% KV cache occupancy. Because the window rebases on every healthy reading, an early burst of failures stops degrading the server once enough later requests have settled, and a fresh burst degrades it again.
+Degraded triggers: `reason: "kv_pressure"` at 90% KV cache occupancy, or `reason: "high_error_rate"` when server faults (`agave_requests_failed_total`: 5xx and inference failures; 4xx tracked apart) reach 50% of at least 10 requests settled **since the last healthy snapshot**. Rebasing on every healthy reading lets recovery clear old bursts and re-trigger on new ones.
 
 Degraded response (503):
 ```json
@@ -511,11 +409,7 @@ Shutdown response (503):
 
 ### GET /metrics
 
-Prometheus-format metrics: request count, latency, throughput, TTFT, token counts.
-
-`agave_up` is liveness (the process answered the scrape). `agave_ready` is 1 when `GET /ready` would return 200 and 0 when the server is degraded (KV pressure or high server-fault error rate) or shutting down.
-
-Requires authentication when `--api-key` or `AGAVE_API_KEY` is set (returns 401 otherwise). No auth when neither is configured.
+Prometheus metrics: request count, latency, throughput, TTFT, token counts. `agave_up` indicates liveness; `agave_ready` is `1` when `GET /ready` would return `200` and `0` when degraded (KV pressure or high server-fault error rate) or shutting down. Requires auth when `--api-key` or `AGAVE_API_KEY` is set (`401` otherwise).
 
 ---
 
@@ -557,24 +451,15 @@ curl localhost:49453/v1/chat/completions -d '{
 
 ### When constrained output is not produced
 
-JSON mode stops generation at the first point where the braces balance. If the
-model instead runs out of `max_tokens` with the object still open, or keeps
-opening braces past the 64-level nesting cap, the response is returned with
-`finish_reason: "length"` rather than `"stop"`. The body is still the partial
-text the model produced: **a `json_object` response is not guaranteed to parse**.
-Check `finish_reason` before decoding the content. JSON schema and GBNF
-grammar are enforced during decoding, so a schema or grammar that compiles
-cannot produce an incomplete document; use those when the caller parses the
-answer.
+JSON mode stops at the first balanced brace. If `max_tokens` is hit while open, or nesting exceeds 64 levels, it returns partial text with `finish_reason: "length"` instead of `"stop"`: **a `json_object` response is not guaranteed to parse**, so check `finish_reason` before decoding. JSON schema and GBNF grammar enforce constraints during decoding; use them when guaranteed valid output is required.
 
-A single turn also returns at most 32 tool calls. A model that keeps emitting
-tool-call tags has the remainder dropped, and the count is logged server-side.
+At most 32 tool calls are returned per turn; excess tool-call tags are dropped and the count is logged server-side.
 
 ---
 
 ## Vision
 
-Send images to multimodal models via base64 data URIs in the OpenAI content array format. Requires a model with vision support (Gemma 4, Qwen 3.5 vision) loaded with `--mmproj` or a model that includes a built-in vision encoder.
+Send images to multimodal models (Gemma 4 via SigLIP-2, Qwen 3.5 vision via ViT, with `--mmproj` or built-in vision encoder) as base64 data URIs in the OpenAI `content` array (one image per request; `"type": "text"` for prompt, `"type": "image_url"` for image).
 
 ```bash
 curl http://localhost:49453/v1/chat/completions -d '{
@@ -589,17 +474,15 @@ curl http://localhost:49453/v1/chat/completions -d '{
 }'
 ```
 
-The `content` field can be either a string (text only) or an array of content parts. Text parts (`"type": "text"`) provide the prompt; image parts (`"type": "image_url"`) provide the image as a base64 data URI. Only one image per request is supported. The image is processed by the vision encoder (SigLIP-2 for Gemma 4, ViT for Qwen 3.5) and injected as visual tokens at the appropriate position in the prompt.
+HTTP(S) URLs are not fetched: a non-data-URI `image_url` or Anthropic image `source` returns `400` (`code: image_decode_failed`). Sending an image to a non-vision model returns `400` (`code: vision_not_supported`).
 
-HTTP(S) image URLs are not fetched. A request that includes an `image_url` or Anthropic image `source` that is not a base64 data URI returns `400` (`code: image_decode_failed`). A request that includes an image when the loaded model has no vision encoder returns `400` (`code: vision_not_supported`) rather than dropping the image.
-
-Supported image formats over HTTP: PNG only (JPEG is rejected; convert to PNG first). The CLI `--image` path also accepts PPM P6. Maximum resolution depends on the model (Gemma 4 E2B/E4B: 224×224, Gemma 4 26B: 768×768, Qwen 3.5 vision: model metadata / native).
+HTTP accepts PNG only (JPEG rejected); CLI `--image` also accepts PPM P6. Max resolution is model-dependent (Gemma 4 E2B/E4B: 224×224; Gemma 4 26B: 768×768; Qwen 3.5 vision: model metadata / native).
 
 ---
 
 ## Tool Calling
 
-OpenAI-compatible function/tool calling. Tools are injected into the system prompt; the model decides when to call them. Parsed `<tool_call>` payloads whose `name` is not in the request `tools` list or the process-level registry are dropped (the response falls back to plain text if nothing remains). `arguments` is held to the API contract that it is a JSON object: a payload the model truncated mid-object, or one whose `arguments` is a bare scalar, emits `{}` and logs a warning rather than a half-written string a client cannot parse. A JSON string that decodes to an object is unwrapped. Tool-result messages are capped at 16 KiB and chat-template control tokens in user, assistant, and tool content are stripped so they cannot close a role turn. Assistant turns are stripped because they hold earlier model output, which an injection can steer the model into emitting role markers.
+OpenAI-compatible tool calling injects definitions into the system prompt. Parsed `<tool_call>` names absent from request `tools` and the process registry are dropped (falling back to plain text if none remain). `arguments` must be a JSON object: truncated payloads or bare scalars emit `{}` with a warning, and JSON strings encoding an object are unwrapped. Tool results are capped at 16 KiB. Chat-template control tokens are stripped from user, tool, and assistant content (including assistant turns, since prompt injection can steer prior model output to emit role markers).
 
 **Request with tools:**
 ```bash
@@ -655,28 +538,24 @@ curl http://localhost:49453/v1/chat/completions -d '{
 | `"none"` | Tools stripped from prompt, no tool calls |
 | `"required"` | Model instructed to call at least one tool |
 
-Streaming with tools is supported, tool calls are emitted as delta chunks with `tool_calls` array, followed by `finish_reason: "tool_calls"`.
+Streaming emits `tool_calls` delta chunks followed by `finish_reason: "tool_calls"`.
 
 ---
 
 ## Prompt Prefix Caching
 
-Consecutive API requests that share a common token prefix automatically reuse the KV cache from the previous request. When a chat application sends the full conversation history with each request (the standard OpenAI API pattern), only the new messages are prefilled, the system prompt and earlier messages remain in cache.
-
-This is automatic and transparent, no API changes needed. The server logs prefix cache hits:
+Consecutive requests sharing a token prefix automatically reuse KV cache so only new messages prefill. Hits log as:
 ```
 Prefix cache hit: 1847/2103 tokens reused
 ```
 
-Cache is invalidated when the prompt prefix changes (e.g., switching conversations or modifying the system prompt). Works with both streaming and non-streaming requests.
+Invalidated when the prefix changes (e.g. conversation switch or system prompt edit). Works for streaming and non-streaming.
 
 ### Cross-Instance KV Cache Sharing
 
-For deployments with multiple agave instances serving the same model, KV cache prefixes can be transferred between instances:
+Transfer KV cache prefixes between instances serving the same model:
 
-**Wire format** (not the disk `checkpoint.KVC` header): a 40-byte header, then
-`layer₀_K | layer₀_V | layer₁_K | layer₁_V | …` as little-endian f32.
-Per-layer K/V length is `n_tokens × kvd_layer × 4` bytes (`kvd` may differ across layers on dual-attention / MLA models).
+**Wire format** (not the disk `checkpoint.KVC` header): a 40-byte header, then `layer₀_K | layer₀_V | layer₁_K | layer₁_V | …` as little-endian f32. Per-layer K/V length is `n_tokens × kvd_layer × 4` bytes (`kvd` may differ across layers on dual-attention / MLA models).
 
 | Offset | Size | Field |
 |-------:|-----:|-------|
@@ -690,27 +569,18 @@ Per-layer K/V length is `n_tokens × kvd_layer × 4` bytes (`kvd` may differ acr
 | 36 | 4 | first RoPE base the stored keys were rotated with |
 | 40 | 4 | second RoPE base (architectures with one base repeat it) |
 
-Import refuses a blob whose magic, version, layer count, layer-0 width, shape
-hash or RoPE bases disagree with the loaded model. The body is untrusted, and
-without those fields a prefix from a different architecture, cache geometry or
-RoPE base restores cleanly and then decodes nonsense.
+Import rejects untrusted blobs whose magic, version, layer count, layer-0 width, shape hash, or RoPE bases disagree with the loaded model. Keys retain their exported positional rotations and no backend has a rope-delta kernel, so prefixes restore only at their exported offset; header checks reject mismatches rather than repairing them.
 
-Stored keys carry the rotation of the positions they were exported from, and
-no backend has a rope-delta kernel, so a prefix only restores at the offset it
-was taken from. The header turns a mismatch into a rejection; it does not
-repair one.
+Supported only on architectures implementing `exportKvPrefix` / `importKvPrefix` (currently Gemma 4). Export elsewhere returns `501` (`code: not_implemented`); import returns `400` (`code: kv_import_failed`), also covering size, header, or `n_tokens` mismatches. Blobs omit prompt token IDs, so a later OpenAI-style request with `reset` still re-prefills unless local prefix-cache IDs already match.
 
-Only architectures that implement `exportKvPrefix` / `importKvPrefix` support this (currently Gemma 4). Export on any other architecture returns `501` (`code: not_implemented`); import returns `400` (`code: kv_import_failed`), which also covers a blob whose size, header or `n_tokens` does not match.
-The blob does **not** include prompt token IDs, so a following OpenAI-style request with `reset` still re-prefills unless the server already holds matching prefix-cache IDs from a prior local generation.
-
-**Export**, serialize `N` tokens of KV cache as a binary blob (`n_tokens` is a required query parameter):
+**Export**: serialize `N` tokens of KV cache (`n_tokens` required):
 ```bash
 GET /v1/kv_cache?n_tokens=512
 → 200 OK  Content-Type: application/octet-stream
    <binary KV data>
 ```
 
-**Import**, restore KV cache from a blob (sets `kv_seq_len = N`, clears prefix-cache token IDs, sets `kv_valid`). Honors `X-Request-Id` as an idempotency key (see [Idempotency](#idempotency) below): import overwrites the live KV state, so a retry with the same key replays the recorded response instead of clobbering state advanced since the first import; a `400 kv_import_failed` releases the key so the retry can run. Use a fresh key per import:
+**Import**: restore KV cache (sets `kv_seq_len = N`, clears prefix-cache token IDs, sets `kv_valid`). Honors `X-Request-Id` (see [Idempotency](#idempotency)) so retries replay instead of clobbering newer state; `400 kv_import_failed` releases the key. Use a fresh key per import:
 ```bash
 POST /v1/kv_cache?n_tokens=512
 Content-Type: application/octet-stream
@@ -718,36 +588,17 @@ Content-Type: application/octet-stream
 → 200 OK  {"imported":512}
 ```
 
-**Under `--serve`'s scheduler** each request owns a KV sequence (one on most
-architectures, several on Gemma 4) and prefills from position 0, so there is
-no single live cache. Export and import each claim a sequence no running
-request owns, and admission pauses until they release it:
+**Under `--serve`'s scheduler**, each request owns a KV sequence (one on most architectures, multiple on Gemma 4) and prefills from position 0. Export and import claim an idle sequence while admission pauses:
 
-- Export reads the most recently released sequence: the one a finished
-  request, a grammar or JSON-mode generation, or an import left behind. While
-  a running request holds that sequence, export waits for it to finish.
-- Import restores into a free sequence (waiting while every sequence is busy)
-  and leaves it as the most recently released one, so a following export
-  returns the imported prefix until a request reuses that sequence.
-- No request generates from imported KV: scheduled requests and grammar or
-  JSON-mode generations all re-prefill their prompt from position 0, so the
-  `kv_valid` an import sets has no effect while the scheduler runs. Import is
-  a staging area for a later export, not a warm start.
+- Export reads the most recently released sequence (from a finished request, grammar/JSON generation, or import), waiting if currently held.
+- Import restores into a free sequence (waiting if all are busy) and marks it most recently released for subsequent exports until reused.
+- Scheduled requests and grammar/JSON generations always re-prefill from position 0, so `kv_valid` has no effect under the scheduler; import stages KV for export rather than warm-starting inference.
 
-Missing `n_tokens` returns `400` (`code: missing_required_parameter`). Present
-but non-positive or non-numeric `n_tokens` returns `400` (`code: invalid_value`).
-Exporting more tokens than the cache (under the scheduler, the sequence export
-reads) currently holds (`n_tokens` > current
-`kv_seq_len`) also returns `400` (`code: invalid_value`).
+Missing `n_tokens` returns `400` (`code: missing_required_parameter`); non-positive, non-numeric, or `n_tokens` > current `kv_seq_len` (for the sequence export reads under the scheduler) returns `400` (`code: invalid_value`).
 
-`/v1/kv_cache` and `/v1/kv_cache/info` require authentication if `--api-key` or
-`AGAVE_API_KEY` is configured. Use case: compute system-prompt KV on one instance,
-distribute to a fleet for warm-start generation without redundant prefill.
-Warm-start that skips prefill on the API path needs matching prompt token IDs in
-the blob (not yet in the wire format); today import is coherent for chat
-continuation / `kv_valid` and for orchestrators that manage prefill themselves.
+`/v1/kv_cache` and `/v1/kv_cache/info` require auth when `--api-key` or `AGAVE_API_KEY` is configured. Warm-start skipping prefill on the API path needs prompt token IDs in the blob (not yet in the wire format); today import supports chat continuation / `kv_valid` and orchestrators managing prefill externally.
 
-**Metadata**, lightweight KV state query for external orchestrators (`GET` only; not shadowed by `/v1/kv_cache`):
+**Metadata** (`GET` only; not shadowed by `/v1/kv_cache`):
 ```bash
 GET /v1/kv_cache/info
 → 200 OK
@@ -760,13 +611,13 @@ GET /v1/kv_cache/info
 }
 ```
 
-`prefix_hash` is the FNV-1a hash of the cached prefix token IDs, use it for fast remote matching to route requests to the most cache-warm instance without full KV export.
+`prefix_hash` is the FNV-1a hash of cached prefix token IDs for cache-aware routing without full KV export.
 
 ---
 
 ## Thinking Budget
 
-For reasoning models (DeepSeek R1, QwQ, Gemma 4 thinking variants), limit the number of thinking tokens:
+Cap thinking tokens for reasoning models (DeepSeek R1, QwQ, Gemma 4 thinking variants):
 
 ```bash
 # Anthropic API format
@@ -783,7 +634,7 @@ curl http://localhost:49453/v1/chat/completions -d '{
 }
 ```
 
-When the model generates more than `budget_tokens` tokens inside `<think>...</think>`, it is nudged out of the thinking phase by applying a strong positive logit bias to the `</think>` token. This caps reasoning time without hard-stopping mid-thought.
+Past `budget_tokens` inside `<think>...</think>`, a strong positive logit bias on `</think>` nudges reasoning to close without hard-stopping mid-thought.
 
 ---
 
@@ -818,13 +669,9 @@ All endpoints return JSON error bodies on failure.
 {"error": {"message": "Missing or empty messages array", "type": "invalid_request_error", "param": "messages", "code": "missing_required_parameter"}}
 ```
 
-`param` names the offending field or query key when known; otherwise `null`.
-`code` is a stable machine-readable string when known (for example `missing_required_parameter`, `n_not_supported`, `invalid_api_key`, `method_not_allowed`, `unknown_endpoint`, `conversation_not_found`, `request_too_large`, `malformed_request`, `invalid_value`, `rate_limit_exceeded`, `duplicate_request`, `not_implemented`, `cross_origin_forbidden`, `host_forbidden`, `message_too_long`, `image_decode_failed`, `vision_not_supported`, `kv_import_failed`, `unknown_conversation_action`, `no_active_conversation`, `no_user_message`, `conversation_limit_reached`, `conversation_message_limit`, `server_overloaded`); otherwise `null`.
+`param` names the offending field or query key when known (else `null`). `code` is a stable machine-readable string when known (e.g. `missing_required_parameter`, `n_not_supported`, `invalid_api_key`, `method_not_allowed`, `unknown_endpoint`, `conversation_not_found`, `request_too_large`, `malformed_request`, `invalid_value`, `rate_limit_exceeded`, `duplicate_request`, `not_implemented`, `cross_origin_forbidden`, `host_forbidden`, `message_too_long`, `image_decode_failed`, `vision_not_supported`, `kv_import_failed`, `unknown_conversation_action`, `no_active_conversation`, `no_user_message`, `conversation_limit_reached`, `conversation_message_limit`, `server_overloaded`), else `null`.
 
-Failures raised before routing (malformed request, oversized body, rejected
-Host, cross-origin request, failed auth) use the envelope of the route the
-request addressed, so a `/v1/messages` client never receives an OpenAI-shaped
-error for a 400, 401, 403, or 413.
+Pre-routing errors (malformed request, oversized body, rejected `Host`, cross-origin, failed auth) use the addressed route's envelope, so `/v1/messages` clients never receive OpenAI-shaped 400/401/403/413 errors.
 
 **Anthropic format** (`/v1/messages` only):
 ```json
@@ -860,101 +707,49 @@ Also accepts Anthropic-style `X-API-Key` header:
 curl -H "X-API-Key: mysecret" http://localhost:49453/v1/messages -d '...'
 ```
 
-Returns 401 if key missing or wrong. No auth required when neither `--api-key`
-nor `AGAVE_API_KEY` is set. If both are set, `AGAVE_API_KEY` is used and the
-CLI value is ignored.
+Returns `401` on missing/invalid key. Auth is disabled when neither `--api-key` nor `AGAVE_API_KEY` is set; if both are set, `AGAVE_API_KEY` wins.
 
 ---
 
 ## Idempotency
 
-`POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` with
-`action=new` or `action=delete`, `POST /v1/kv_cache` (KV prefix import), the destructive
-chat commands `/clear` and `/reset`, and the stateless generation routes
-`POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, and
-`POST /v1/messages` change state or charge the rate limiter: a client that
-retries after a lost response would otherwise append a second user turn,
-roll back a second assistant message, create a second conversation,
-re-import a prefix over state advanced since the first import, re-clear
-the conversation and burn another snapshot sidecar copy, or generate (and
-rate-limit charge) a second time. Those routes
-accept the sanitized `X-Request-Id` header (up to 64 characters of
-`A-Za-z0-9-_.`) as an idempotency key: one key per logical operation,
-reused across retries.
+Mutating or rate-limit-charged routes honor the sanitized `X-Request-Id` header (up to 64 chars of `A-Za-z0-9-_.`) as an idempotency key (one key per logical operation, reused across retries): `POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` (`action=new`, `action=delete`), `POST /v1/kv_cache` (KV prefix import), destructive chat commands `/clear` and `/reset`, and stateless generation routes `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, and `POST /v1/messages`. This prevents retries after lost responses from duplicating turns, popping a second reply, creating duplicate conversations, clobbering newer KV state, re-clearing (and burning another snapshot sidecar copy), or double-generating / double-charging rate limits.
 
 | Situation | Result |
 |-----------|--------|
 | First request with a key | Runs normally, response recorded under the key |
-| Same key while the first is still running | `409`, `code` `duplicate_request` |
-| Same key within the replay window, non-streaming | Original response re-sent, `Idempotent-Replay: true` |
-| Same key, first non-streaming attempt stored a failed generation | Replayed with the recorded `500`, `Idempotent-Replay: true` (the turn is already stored, so the retry must not re-run or re-append) |
-| Same key within the replay window, `stream=1` | `409`, `code` `duplicate_request` (streamed bytes are not buffered) |
-| Same key after the replay window | Runs again as a new operation |
-| No `X-Request-Id` header | Runs normally, nothing is recorded |
+| Same key while first is in flight | `409`, `code` `duplicate_request` |
+| Same key within replay window, non-streaming | Original response re-sent, `Idempotent-Replay: true` |
+| Same key, first non-streaming attempt recorded a failed generation | Replayed with recorded `500`, `Idempotent-Replay: true` (turn already stored; retry must not re-run or re-append) |
+| Same key within replay window, `stream=1` | `409`, `code` `duplicate_request` (streamed bytes not buffered) |
+| Same key after replay window | Runs as a new operation |
+| No `X-Request-Id` header | Runs normally, nothing recorded |
 
-The ledger keeps the 64 most recent keys and holds a replayed response for one
-hour, so storage is bounded and an abandoned request cannot block its own
-retries. Claims are also scoped to the principal that presented the key: on a
-server with `--api-key` configured, the scope is a digest of the credential
-the request presented (only a credential that matched the configured key
-counts), so the same `X-Request-Id` from a different credential runs as its
-own operation instead of replaying or suppressing the first. With no
-`--api-key`, or with no credential presented, all callers share the anonymous
-scope. A key that collides with an unrelated operation by the same caller is
-still the caller's responsibility: generate one per logical request, not per
-attempt.
+The ledger holds the 64 most recent keys with a 1-hour replay window. When `--api-key` is configured, claims are scoped by a digest of the presented valid credential so different credentials do not collide; otherwise all callers share the anonymous scope. Same-caller collisions remain the caller's responsibility (generate one key per logical request, not per attempt).
 
-A full ledger reclaims the oldest completed key, never one still running:
-freeing a live claim would let its owner's retry run the same mutation a second
-time while the first is in flight. With all 64 keys in flight the next request
-runs without a claim, and the server logs `replay ledger full`; that request
-loses its own retry protection until a slot frees, so a retry of it is not
-deduplicated. Keep concurrent mutating requests under 64 rather than relying on
-the key alone.
+A full ledger reclaims the oldest completed key, never an in-flight claim. If all 64 keys are in flight, the next request runs unclaimed, logs `replay ledger full`, and loses retry deduplication until a slot frees; keep concurrent mutating requests under 64.
 
-The bundled chat UI mints a key per send, per regenerate, and per new chat
-(`newRequestId` in `src/web/chat/api.ts`). A failed turn keeps its key, and
-Retry reuses it (`failedRequestId` in `src/web/chat/hooks.ts`), so a retry
-after the server persisted the turn collapses onto the recorded failure
-instead of appending a second turn or popping a second reply.
+The bundled chat UI mints a key per send, regenerate, and new chat (`newRequestId` in `src/web/chat/api.ts`) and reuses it on Retry (`failedRequestId` in `src/web/chat/hooks.ts`) so persisted failures collapse onto the recorded failure.
 
-`POST /v1/kv_cache` (KV prefix import) and the destructive chat commands
-`/clear` and `/reset` also honor `X-Request-Id`: import overwrites the live
-KV state, and `/clear`/`/reset` wipe the KV cache and the conversation's
-messages, so a retry after a lost response would otherwise clobber state
-advanced since the first run or burn another snapshot sidecar copy. Both run
-through the ledger like the turn they finalize: a retry while in flight is
-`409 duplicate_request`, a retry within the replay window replays the
-recorded response. A failed import (`400 kv_import_failed`) releases the key
-so the retry can run. The read-only chat commands `/model` and `/help` stay
-outside the ledger.
-
-The generation routes record a streamed attempt with an empty body, so a
-keyed retry of a stream is `409 duplicate_request` rather than a second
-(streamed) generation; a key whose pre-generation validation failed
-(400/429/500 before any token ran) is released, so a corrected retry with
-the same key runs as new. Every other route is stateless or naturally
-idempotent: `select` converges on the same id. A retry of it repeats no
-side effect.
+Streamed generation attempts record an empty body so keyed retries return `409 duplicate_request`. Keys are released (allowing a retry as new) on failed KV import (`400 kv_import_failed`) and pre-generation validation failures (`400`/`429`/`500` before any token runs). Read-only chat commands (`/model`, `/help`) and naturally idempotent/stateless routes (e.g. `select`) stay outside the ledger.
 
 ---
 
 ## Response Headers
-All responses include these headers:
+
+All responses include:
 
 | Header | Description |
 |--------|-------------|
-| `X-Request-Id` | Server monotonic request counter for log correlation (matches `req=N` in handler and scheduler logs). Inbound `X-Request-Id` is not reused as this value; a sanitized copy is logged as `xid=` so proxy/client IDs still grep. |
+| `X-Request-Id` | Monotonic server request counter for log correlation (matches `req=N` in handler/scheduler logs). Inbound `X-Request-Id` is not echoed here; a sanitized copy logs as `xid=`. |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `DENY` |
 | `Referrer-Policy` | `no-referrer` |
 | `Permissions-Policy` | Disables geolocation, microphone, camera, accelerometer, gyroscope |
-| `Content-Security-Policy` | Restrictive CSP: `default-src 'none'`, inline scripts and styles, plus scripts from `cdn.jsdelivr.net` for the web UI's markdown and highlighting libraries |
-| `Cache-Control` | `no-store` on API, SSE, and error responses. `GET /` (chat UI) uses `private, no-cache` plus `ETag` / `Vary: Accept-Encoding`. |
-| `Connection` | `close` on every response, SSE included. Each connection serves one request; open a new one per request. |
+| `Content-Security-Policy` | `default-src 'none'`, inline scripts/styles, plus scripts from `cdn.jsdelivr.net` for web UI markdown/highlighting |
+| `Cache-Control` | `no-store` on API, SSE, and error responses. `GET /` (chat UI) uses `private, no-cache` with `ETag` / `Vary: Accept-Encoding`. |
+| `Connection` | `close` on every response (including SSE); open a new connection per request. |
 
-Rate-limited responses (429) and connection-capacity responses (503 with
-`code` `server_overloaded`) include `Retry-After` with seconds until the next
-request is allowed.
+`429` (rate limit) and `503` (`code` `server_overloaded`) responses include `Retry-After` in seconds.
 
-When no `--api-key` is configured, the server rejects (403) requests whose `Host` is not loopback (`localhost`, `127.0.0.0/8`, `::1`) so a public name that DNS-rebinds to the process cannot drive the API. Cross-origin browser requests (mismatched `Origin` vs `Host`) are also rejected to prevent CSRF against a local `--serve`, as are requests carrying `Sec-Fetch-Site: cross-site`. The `Sec-Fetch-Site` check covers the requests `Origin` cannot see: a cross-site HTML form POST omits `Origin` in some browsers and a cross-site form GET never sends one, so `Origin` alone would let a hostile page drive the mutating routes. Clients that send neither header (curl, SDKs, health probes) are unaffected. Same-origin use of the embedded UI on `http://127.0.0.1` or `http://localhost` is unchanged. CORS `Access-Control-Allow-Origin` is not emitted; use a reverse proxy if a separate web origin must call the API.
+Without `--api-key`, the server rejects (`403`) non-loopback `Host` headers (`localhost`, `127.0.0.0/8`, `::1`, mitigating DNS rebinding), mismatched `Origin` vs `Host`, and `Sec-Fetch-Site: cross-site` (covering cross-site HTML form GET/POST requests that omit `Origin`). Clients sending neither header (curl, SDKs, probes) and same-origin embedded UI on `http://127.0.0.1` or `http://localhost` are unaffected. `Access-Control-Allow-Origin` is never emitted; use a reverse proxy for cross-origin callers.

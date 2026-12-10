@@ -1,32 +1,32 @@
 # DeepSeek V4 Metal: Output Divergence Fix and the CPU Path That Resolved It
 
-**Status**: accepted outcome (bit-identical Metal vs CPU) still holds. Current `Ds4Model` routes rms/SDPA/HC through a dedicated `CpuBackend` on every selected backend; Metal GEMV also stays on that CPU path (`gemvBackend` is GPU only for Vulkan/WebGPU/CUDA). The one kernel below still compiles into a Metal pipeline. MoE/top-k Metal kernels listed in earlier drafts were removed.
-**Last verified**: 2026-10-01 (`computeBackend`/`gemvBackend` routing, the single `makePipeline` call for `sdpa_fa2_turbo_hd512` in `metal.zig`, the `ds4.metal` kernel inventory, and the `use_fused = false` gate in `Ds4Model.ffnLayer` checked against source; the throughput table is from the run recorded below).
+**Status**: Bit-identical Metal vs CPU still holds. `Ds4Model` routes rms/SDPA/HC through a dedicated `CpuBackend` on every backend; Metal GEMV also stays on CPU (`gemvBackend` uses GPU only for Vulkan/WebGPU/CUDA). The one kernel below still compiles into a Metal pipeline; earlier MoE/top-k Metal kernels were removed.
+**Last verified**: 2026-10-01 (checked against source: `computeBackend`/`gemvBackend` routing, single `makePipeline` for `sdpa_fa2_turbo_hd512` in `metal.zig`, `ds4.metal` inventory, and `use_fused = false` in `Ds4Model.ffnLayer`; throughput table is from the run below).
 
 ## Result
 
-`--backend metal` now produces **bit-identical output** to `--backend cpu` and achieves **10.7-21.2 tok/s** with suffix speculation (matching CPU exactly).
+`--backend metal` produces **bit-identical output** to `--backend cpu` at **10.7-21.2 tok/s** with suffix speculation.
 
 | Backend | Cold | Warm | Mean Draft | Output |
 |---------|------|------|-----------|--------|
 | Metal + suffix | **10.7 tok/s** | **21.2 tok/s** | 14.8 | ✅ Identical to CPU |
 | CPU + suffix | 10.0 tok/s | 21.5 tok/s | 14.8 | ✅ Baseline |
 
-Quality verified: "The capital of France is Paris.", correct, coherent, bit-identical on both backends.
+Verified output: "The capital of France is Paris." (bit-identical on both backends).
 
 ## The Problem
 
-Metal and CPU produced different output tokens despite executing identical computation. The first token matched but token 2 diverged by ~0.04 in logits, cascading through 43 hyper-connection layers into completely different text. This halved suffix speculation throughput (4.8 vs 10.0 tok/s) because Metal's output had fewer repetitive patterns for draft matching (11.0 vs 14.8 mean draft).
+Despite identical math, Metal matched CPU on token 1 but diverged by ~0.04 in logits at token 2, cascading across 43 hyper-connection layers into different text. Fewer repeated patterns cut mean draft from 14.8 to 11.0 and halved suffix throughput (4.8 vs 10.0 tok/s).
 
 ## Root Cause
 
-The `Backend` tagged union dispatch (`inline else => |be|`) routes operations differently per backend variant. On Metal, every `self.be.rmsNorm()`, `self.be.gemvMlxQ()`, and `self.be.clampedSiluMul()` call goes through `MetalBackend.*()` which accesses MetalBackend struct fields (`active_cmd`, `pool`, pipeline pointers) before delegating to `CpuBackend`. These struct accesses change L1 cache state, which affects subsequent GEMV weight data loads, which changes IEEE 754 SIMD accumulation rounding at the ULP level.
+Via `Backend` tagged-union dispatch (`inline else => |be|`), Metal calls to `self.be.rmsNorm()`, `self.be.gemvMlxQ()`, and `self.be.clampedSiluMul()` pass through `MetalBackend.*()`, touching struct fields (`active_cmd`, `pool`, pipeline pointers) before delegating to `CpuBackend`. That shifts L1 cache state and GEMV weight loads, altering IEEE 754 SIMD rounding by ULP.
 
-The ~0.04 logit difference at token 2 cascades through DeepSeek V4's 43-layer hyper-connection architecture with Sinkhorn normalization (20 iterations of `exp()` + softmax), which acts as a chaotic amplifier for tiny FP differences.
+DeepSeek V4's 43 hyper-connection layers with 20-iteration Sinkhorn normalization (`exp()` + softmax) amplify that ULP shift to ~0.04 at token 2 and full divergence thereafter.
 
 ## The Fix
 
-Give the DS4 model its own dedicated `CpuBackend` instance that **bypasses the Metal tagged union entirely**:
+Give DS4 a dedicated `CpuBackend` bypassing the Metal tagged union:
 
 ```zig
 // In Ds4Model struct:
@@ -45,11 +45,7 @@ const cpu_be: Backend = .{ .cpu = &self.cpu };
 model_mod.mlxGemv(cpu_be, self.fmt, x, t, y, n, k);
 ```
 
-This ensures:
-- **Zero MetalBackend struct access** during the forward pass
-- **Identical L1 cache state** to `--backend cpu`
-- **Bit-identical SIMD accumulation** → identical logits → identical output
-- **Identical suffix draft matching** → identical throughput
+Result: zero MetalBackend struct access in the forward pass, identical L1 cache state to `--backend cpu`, bit-identical SIMD accumulation and logits, and identical suffix draft matching and throughput.
 
 ## What Was Built
 
@@ -63,21 +59,19 @@ Canonical inventory: [KERNELS.md](KERNELS.md) (DeepSeek V4 Metal Kernels). `ds4_
 
 ### Metal Backend Infrastructure
 
-- `gemvMlxQGpu` / `gemvMxfp4StGpu`, GPU-native GEMV with `getWeightBufRef` (makeBuffer copy)
-- `getWeightBufRef`: copies weight data to Metal-managed memory for mmap safety
-- Zero-cost `sync()` fast path (skip when no GPU work pending)
-- Conditional sync in `gemvMlxQ`/`gemvMxfp4St` CPU fallback
-- CPU thresholds for rmsNorm (≤8192), clampedSiluMul (≤16384), SDPA (≤8192)
-- `Ds4Model.heapTensorData`, heap staging for SSD-streamed expert data
-- CPU `max_head_dim=512`, enables CPU SDPA for DS4's kv_lora_rank=512
+- `gemvMlxQGpu` / `gemvMxfp4StGpu`: GPU GEMV using `getWeightBufRef` (copies weights to Metal-managed memory for mmap safety)
+- Zero-cost `sync()` fast path (skips when no GPU work pending); conditional sync in `gemvMlxQ`/`gemvMxfp4St` CPU fallback
+- CPU thresholds: rmsNorm (≤8192), clampedSiluMul (≤16384), SDPA (≤8192)
+- `Ds4Model.heapTensorData`: heap staging for SSD-streamed experts
+- CPU `max_head_dim=512`: enables CPU SDPA for DS4's kv_lora_rank=512
 
 ### Key Bug Fixes
 
-1. **Metal MSL `half` keyword conflict**, renamed WHT variable in turbo SDPA kernel
-2. **GPU sinkhorn matching CPU**, corrected initial softmax + eps + alternating col/row normalize
-3. **Mmap page eviction**, `newBufferWithBytesNoCopy` can't page-fault; pool-based staging restores 96% expert cache hit rate
-4. **CPU SDPA max_head_dim**, increased from 256 to 512 for DS4
-5. **Output divergence**, dedicated CpuBackend bypass eliminates Metal struct cache pollution
+1. **MSL `half` keyword conflict:** renamed WHT variable in turbo SDPA kernel.
+2. **GPU sinkhorn parity:** matched CPU initial softmax + eps + alternating col/row normalization.
+3. **Mmap page eviction:** `newBufferWithBytesNoCopy` cannot page-fault; pool-based staging restores 96% expert cache hit rate.
+4. **CPU SDPA max_head_dim:** raised 256→512 for DS4.
+5. **Output divergence:** dedicated CpuBackend bypass eliminates Metal struct cache pollution.
 
 ## Performance History
 
@@ -107,7 +101,7 @@ Forward Pass (--backend metal, MLX-Q SafeTensors):
   self.be = Metal Backend (used only for init, not in hot path)
 ```
 
-The one kernel compiles into a Metal pipeline (1 of the 94 in `n_pipelines`) and `MetalBackend.sdpaInner` dispatches it when the KV/head-dim matches, but the DS4 hot path does not reach it: `Ds4Model` routes SDPA through its dedicated `CpuBackend` (`computeBackend()`), so the kernel serves other models that call `MetalBackend.sdpa` with turbo KV at hd=512, not DS4 itself.
+The kernel compiles into 1 of the 94 `n_pipelines` and `MetalBackend.sdpaInner` dispatches it on matching KV/head-dim, but `Ds4Model` routes SDPA through `computeBackend()` (`CpuBackend`), so it serves only other models calling `MetalBackend.sdpa` with turbo KV at hd=512, not DS4.
 
 ---
 

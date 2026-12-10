@@ -1,14 +1,12 @@
 # Directional Steering
 
-Runtime activation editing for Agave. A steering file is a flat `f32` matrix
-with one normalized direction vector per layer (`n_layers × n_embd` floats).
-During inference, Agave projects the direction out of (or into) activations:
+Runtime activation editing via a flat `f32` file containing one normalized direction vector per layer (`n_layers × n_embd` floats). At inference, Agave projects out (positive scale) or amplifies (negative scale) the direction:
 
 ```text
 y = y - scale * direction[layer] * dot(direction[layer], y)
 ```
 
-Positive scale removes the direction. Negative scale amplifies it.
+Positive scale removes; negative scale amplifies.
 
 ## Runtime Flags
 
@@ -38,21 +36,17 @@ python3 tools/dir-steering/build_direction.py \
     --n-layers 64 --n-embd 2048
 ```
 
-Each prompt file has one prompt per line. Pairs are matched by line number.
+One prompt per line; pairs match by line number.
 
-**Note:** The extraction script currently requires `--export-activations` support
-in agave (not yet implemented). The pipeline structure is in place; activations
-are placeholder zeros until the export flag is added.
+**Note:** Requires `--export-activations` in agave (not yet implemented); activations are currently placeholder zeros.
 
 ## How It Works
 
-1. Collect per-layer activations for target prompts (e.g. succinct answers)
-2. Collect per-layer activations for contrast prompts (e.g. verbose answers)
-3. Direction = mean(target) - mean(contrast), normalized per layer
-4. At runtime: `y -= scale * dot(direction, y) * direction` after each layer
+1. Collect per-layer activations for target prompts (e.g. succinct) and contrast prompts (e.g. verbose).
+2. Compute `mean(target) - mean(contrast)`, normalized per layer.
+3. Apply `y -= scale * dot(direction, y) * direction` per layer.
 
-The FFN output is usually the best target because it carries style and behavior
-signals. Attention steering is available but more fragile.
+FFN output carries style/behavior signals best; attention steering is more fragile.
 
 ## Implementation
 

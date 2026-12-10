@@ -6,18 +6,16 @@
 
 > After this chapter you can explain DeltaNet and Mamba-2 recurrences, how hybrid attention/SSM models work, and why SSMs are O(1) per step.
 
-SSMs are a family of sequence models based on state-space theory. [Mamba (Gu & Dao, 2023)](https://arxiv.org/abs/2312.00752) introduced **selective** state spaces, input-dependent parameters that give SSMs content-aware reasoning ability. SSMs are an alternative to attention that process tokens in **O(1) with respect to sequence length** per step (constant time, doesn't grow with the number of previous tokens) instead of O(n²). Instead of re-reading all previous tokens, they maintain a fixed-size **state matrix** that summarizes the past:
+SSMs process sequences in **O(1) time per step with respect to sequence length** (rather than O(n²) across a sequence) by updating a fixed-size **state matrix** instead of re-reading past tokens. [Mamba (Gu & Dao, 2023)](https://arxiv.org/abs/2312.00752) introduced **selective** (input-dependent) parameters for content-aware reasoning:
 
 ```
 state[t] = decay * state[t-1] + input[t]    (simplified)
 output[t] = state[t] @ query[t]
 ```
 
-The **decay** factor controls how quickly old information fades, like a leaky bucket where new information flows in and old information gradually drains out.
+The **decay** factor controls how fast old information fades (a leaky bucket). Think of the state matrix as a fixed-size compressed key-to-value table: after "The capital of France is Paris", `state @ query` for "What is the capital of France?" retrieves an approximation of "Paris" because associations overlap and older ones decay. Attention instead stores every K/V explicitly for exact recall.
 
-**What does the state matrix actually store?** Think of it as a compressed lookup table mapping keys to values. After seeing the sentence "The capital of France is Paris", the state contains an approximate mapping from the key-direction for "capital of France" to the value-direction for "Paris". When a new query asks something related (e.g., "What is the capital of France?"), the output `state @ query` retrieves the stored value, approximately, because the matrix has fixed size and multiple associations overlap. Older or weaker associations decay away as new ones are written. This is fundamentally different from attention, which stores every K/V explicitly and retrieves them exactly.
-
-**Concrete example**, a tiny 2×2 state matrix tracking two tokens:
+Example with a 2×2 state matrix tracking two tokens:
 
 ```
 State starts empty:     S = [[0, 0],
@@ -41,7 +39,7 @@ be multiplied by 0.9^100 ≈ 0.00003, effectively gone. This is the
 fundamental tradeoff: constant memory, but lossy recall.
 ```
 
-**Hybrid models** combine attention and SSM layers: attention every N layers for global context, SSM for the rest for speed.
+**Hybrid models** interleave attention every N layers (for exact global recall) with SSM layers (for speed).
 
 ### Code Flow
 
@@ -92,13 +90,13 @@ flowchart LR
 
 ## Causal Convolution
 
-Both DeltaNet and Mamba-2 use **causal convolution** as a preprocessing step. A **convolution** is a sliding window operation that combines nearby values using learned weights. **Causal** means it only looks at past inputs (backward in time), never future ones, ensuring the model can't "cheat" by seeing ahead:
+DeltaNet and Mamba-2 preprocess inputs with **causal convolution**: a sliding window with learned weights that reads only past positions (never future tokens):
 
 ```
 conv_out[t] = sum(conv_weight[k] * input[t-k] for k in 0..d_conv)
 ```
 
-With `d_conv=4`, each output depends on the current input and the 3 most recent. A **ring buffer** (a fixed-size circular array where new entries overwrite the oldest, avoiding reallocation) stores the history (zero allocation in the hot path):
+With `d_conv=4`, each output combines the current token and the 3 prior ones, held in a fixed-size circular **ring buffer** (overwriting the oldest slot for zero hot-path allocation):
 
 ```
 Ring buffer: [input[t-3], input[t-2], input[t-1]]
@@ -107,7 +105,7 @@ Output:      w[0]*buf[0] + w[1]*buf[1] + w[2]*buf[2] + w[3]*input[t]
 Shift left:  buffer becomes [input[t-2], input[t-1], input[t]]
 ```
 
-Agave fuses the convolution with SiLU activation in a single pass.
+Agave fuses the convolution with SiLU in one pass.
 
 ```mermaid
 flowchart LR
@@ -149,13 +147,9 @@ flowchart LR
 
 ## DeltaNet (Qwen3.5)
 
-DeltaNet builds on the delta rule for associative memory, first explored in the context of linear transformers by [Schlag et al. (2021)](https://arxiv.org/abs/2102.11174) and developed into the DeltaNet architecture by [Yang et al. (2024)](https://arxiv.org/abs/2406.06484).
+DeltaNet applies the delta rule for associative memory ([Schlag et al., 2021](https://arxiv.org/abs/2102.11174); [Yang et al., 2024](https://arxiv.org/abs/2406.06484)), replacing O(n²) attention (10 billion pairwise comparisons at 100K tokens) with a **linear-complexity recurrence** where each step updates only the previous state.
 
-**The problem**: Standard attention is O(n²), for a 100K-token context, that's 10 billion pairwise comparisons. Computationally expensive and memory-intensive.
-
-**DeltaNet's solution**: Replace the quadratic attention computation with a **linear-complexity recurrence** (an update loop where each step depends only on the previous step's state, not all history). Instead of comparing the current token to all 100K previous tokens, maintain a fixed-size summary (the state matrix) that gets updated incrementally.
-
-**How it works**: DeltaNet maintains a per-head state matrix `S[v_dim, k_dim]` that accumulates information via the **delta rule**, error-correcting **outer-product** updates (forming a matrix by multiplying a column vector by a row vector). The name comes from the delta rule: the update is proportional to the *error* `(v - S^T * k)`, not just the raw value. This makes the state self-correcting, if the state doesn't already contain information similar to `v`, it gets added with high weight.
+Each V-head maintains `S[v_dim, k_dim]` updated via self-correcting **outer-product** (column × row) writes proportional to the error `(v - S^T * k)`: information in `v` missing from the state is added with high weight.
 
 **Per-timestep algorithm for each V-head `h`:**
 
@@ -197,15 +191,13 @@ flowchart TD
     Output --> Gate["Multiply by SiLU(z) gate"]:::optional
 ```
 
-**GQA in DeltaNet:** GQA head mapping uses tiling (`kh = h % num_k_heads`) for both GGUF and SafeTensors formats (`kqv_order` is always false for Qwen3.5).
-
-**Split order:** After conv1d, output splits as `[Q | K | V]` (llama.cpp convention).
-
-**Gating:** After recurrence, output goes through per-head RMS norm, then is multiplied by `SiLU(z)` from a separate gate projection.
+- **GQA:** Tiled head mapping (`kh = h % num_k_heads`) for GGUF and SafeTensors (`kqv_order` is always false for Qwen3.5).
+- **Split order:** Post-conv1d output splits as `[Q | K | V]` (llama.cpp convention).
+- **Gating:** Recurrence output passes through per-head RMS norm, then multiplies by `SiLU(z)` from a separate gate projection.
 
 ## Mamba-2 (Nemotron-H)
 
-[Mamba-2 (Dao & Gu, 2024)](https://arxiv.org/abs/2405.21060) learns input-dependent **discretization** (choosing how much time passes between updates), the `dt` (timestep, delta-time) is computed from the input, making the model selectively remember or forget.
+[Mamba-2 (Dao & Gu, 2024)](https://arxiv.org/abs/2405.21060) computes an input-dependent timestep `dt` (**discretization**), letting the model selectively remember or forget.
 
 ```mermaid
 flowchart LR
@@ -246,16 +238,14 @@ For each state element [i, j]:
   y[i]       = sum_j(S[h][i][j] * C[j]) + D[h] * x[i]    // output + skip
 ```
 
-**Key differences from DeltaNet:**
-
-- **B/C are input-dependent projections** (**selectivity**, the model can choose what to remember based on the current input, not just a fixed decay pattern)
-- **D skip connection** adds a direct path from input to output
-- **Group structure**: B and C are shared within head groups
-- **Group RMS norm** on output (not per-head)
+Differences from DeltaNet:
+- Input-dependent **B/C projections** (**selectivity** from the current input, beyond fixed decay)
+- **D skip connection** directly from input to output
+- **Group structure**: B and C shared within head groups, with **group RMS norm** on output (not per-head)
 
 ## Why SSMs are Faster
 
-The core difference: attention re-reads all previous tokens every time, SSMs update a fixed-size summary.
+Attention re-reads every prior token each step; SSMs update a fixed-size state.
 
 ```mermaid
 flowchart TD
@@ -291,7 +281,7 @@ flowchart TD
 | At 100K tokens | 100K dot products per head | Same as at 100 tokens |
 | Long-range memory | Exact, every past token accessible | Lossy, old information decays |
 
-**Concrete cost comparison**, generating token 32,001 in a model with 16 heads, head_dim=64:
+Cost comparison for token 32,001 (16 heads, head_dim=64):
 
 ```
 Attention layer:
@@ -310,9 +300,9 @@ Ratio: attention does 250× more work at 32K context.
          At 128K context, it's 1000× more.
 ```
 
-The tradeoff: SSMs are faster but lose exact long-range recall. The state matrix has fixed size (128×128 = 16,384 floats per head), so it acts as a lossy compression of all past tokens, like a 1,024 KB "summary" trying to represent 125 MB of cached history. If the model saw "The capital of France is" 10,000 tokens ago, the relevant information has been multiplied by decay^10,000 and is effectively gone. Attention doesn't have this problem, it stores every K/V and can look them up exactly, at the cost of scanning all of them every token.
+The tradeoff is lossy long-range recall: a fixed 128×128 state (16,384 floats/head, 1,024 KB total) compresses 125 MB of history, so a fact 10,000 tokens back scales by decay^10,000 and fades. Attention keeps exact lookup by scanning every cached K/V.
 
-Hybrid models get the best of both: SSM layers for speed on most positions, attention layers every Nth layer for precise long-range access. The published Qwen3.5 configuration uses attention every 4th layer, 48 of its 64 layers are cheap SSM layers, and 16 are full-attention layers that maintain exact recall. The attention layers act as "checkpoints" that periodically refresh the model's access to the full history. (The code detects the layer pattern dynamically from tensor presence via `layer_is_deltanet[i] = f.layerTensor(i, "attn_qkv.weight") != null`, so other Qwen3.5 variants with different layer counts or attention ratios work automatically.)
+Hybrid models combine both: SSM layers for speed, periodic attention layers as exact-recall checkpoints. Published Qwen3.5 places full attention every 4th layer (48 SSM, 16 attention across 64 layers); Agave auto-detects the pattern per layer via `layer_is_deltanet[i] = f.layerTensor(i, "attn_qkv.weight") != null`, so other layer counts and ratios work automatically.
 
 ## State Matrix Visualization
 
@@ -334,19 +324,18 @@ Each timestep:
   4. Output: o = S @ q / sqrt(k_dim)
 ```
 
-Total state per layer: `num_v_heads × v_dim × k_dim × 4 bytes`. For Qwen3.5 0.8B: 16 heads × 128 × 128 × 4 = 1,024 KB per SSM layer, negligible vs KV cache.
+State per layer: `num_v_heads × v_dim × k_dim × 4 bytes`. For Qwen3.5 0.8B: 16 × 128 × 128 × 4 = 1,024 KB per SSM layer, negligible next to a KV cache.
 
 ## Hardware Considerations
 
-SSM recurrence is **inherently sequential**, each timestep depends on the previous state. This limits parallelism:
-
-- **Prefill**: Cannot batch SSM layers across tokens (unlike attention with GEMM). Each token must be processed sequentially through SSM layers.
-- **Decode**: SSM layers are fast (one state update per token), the bottleneck shifts to attention layers.
-- **GPU dispatch**: GPU backends (Metal, Vulkan, WebGPU, ROCm) run the full DeltaNet recurrence on the GPU. CUDA runs the `deltanet_recurrence_kernel` GPU recurrence when the PTX includes it (`zig build ptx`); otherwise `CudaBackend.deltaNet` falls back to the CPU kernel (`src/backend/cuda.zig`). The conv1d and gate/beta preparation stay on the CPU in both CUDA paths. The state update runs one head per thread (parallelized across v-heads) and is compute-bound, not memory-bound.
+SSM recurrence is **sequential** across tokens because each step depends on the prior state:
+- **Prefill**: SSM layers step token-by-token instead of batching via GEMM like attention.
+- **Decode**: one state update per token shifts the bottleneck to attention layers.
+- **GPU dispatch**: Metal, Vulkan, WebGPU, and ROCm run full DeltaNet recurrence on GPU. CUDA uses `deltanet_recurrence_kernel` when present in PTX (`zig build ptx`), else `CudaBackend.deltaNet` falls back to CPU (`src/backend/cuda.zig`); conv1d and gate/beta prep stay on CPU in both CUDA paths. The recurrence parallelizes across v-heads (one head per thread) and is compute-bound.
 
 ## Hybrid Layer Patterns
 
-The published Qwen3.5 model places a full-attention layer every 4th layer across its 64-layer stack. The remaining 48 layers are DeltaNet SSM layers, making token generation cheap on most layers while preserving exact recall at regular checkpoints. Other variants may use different layer counts, the code auto-detects the pattern from the model file.
+In the 64-layer Qwen3.5 stack, every 4th layer is full attention (16 total) and the other 48 are DeltaNet SSM layers; variants with different counts are auto-detected from the model file:
 
 ```mermaid
 flowchart TD
@@ -389,14 +378,14 @@ flowchart TD
 | :--- | :--- | :--- |
 | Qwen3.5 | DeltaNet + Attention | Attention every 4th layer |
 
-Layer types are determined at init from model **metadata** (descriptive information about the model structure, layer counts, dimensions, patterns, stored in the model file header) and dispatched in each model's `forward()` loop.
+Layer types load from model header **metadata** at init and dispatch inside `forward()`.
 
-**Mamba-2 is distinct from DeltaNet.** Where DeltaNet uses the delta rule (error-correcting outer-product updates) for its recurrence, Mamba-2 uses selective-state-space recurrence with causal conv1d and discretized dt (timestep) gating. Agave shipped Mamba-2 through the Nemotron-H and Nemotron-Nano architectures; both were removed, so DeltaNet in [`src/models/qwen35.zig`](../../src/models/qwen35.zig) is now the only recurrence in the tree. The shared SSM primitives it builds on stay in [`src/ops/ssm.zig`](../../src/ops/ssm.zig).
+**Mamba-2 vs. DeltaNet:** DeltaNet uses delta-rule outer-product updates; Mamba-2 uses selective-state-space recurrence with causal conv1d and discretized dt gating. Agave previously supported Mamba-2 via Nemotron-H and Nemotron-Nano (both removed), leaving DeltaNet in [`src/models/qwen35.zig`](../../src/models/qwen35.zig) as the sole in-tree recurrence, built on shared primitives in [`src/ops/ssm.zig`](../../src/ops/ssm.zig).
 
 ## Gotchas
 
-- **The state matrix's lossy recall isn't a bug you can fix by tuning decay.** Code that treats an SSM layer's state like a KV cache, expecting to retrieve an exact fact from thousands of tokens ago, will get a plausible-looking but wrong answer instead of an error: the association simply decayed below the noise floor of the other associations sharing that fixed-size matrix. If a workload needs exact long-range recall, the fix is a hybrid layer pattern with attention checkpoints (see Hybrid Layer Patterns above), not a smaller decay constant.
-- **SSM recurrence can't be batched across tokens the way attention's GEMM can.** Each timestep's state update depends on the previous timestep's state, so prefill can't dispatch one wide matrix multiply across the sequence dimension for SSM layers the way it does for attention (see Hardware Considerations above). Code that tries to parallelize the recurrence loop across tokens instead of across heads will produce a state that never accumulated the intermediate steps, not just a slower kernel.
+- **Lossy recall is inherent, not a decay-tuning bug.** Treating SSM state like a KV cache for facts thousands of tokens back yields plausible wrong answers (not errors) once associations decay below the fixed matrix's noise floor. Exact long-range recall requires hybrid attention checkpoints, not a smaller decay constant.
+- **Recurrence cannot parallelize across tokens.** Because each step depends on the prior state, prefill cannot run one sequence-wide GEMM for SSM layers. Parallelizing the recurrence across tokens instead of heads skips intermediate state accumulation and produces wrong results, not just slower code.
 
 ---
 
@@ -410,30 +399,17 @@ Layer types are determined at init from model **metadata** (descriptive informat
 
 ## Glossary
 
-**causal convolution**, A sliding-window operation combining nearby values using learned weights, looking only at past positions.
-
-**d_conv**, The width of the causal convolution window (e.g., 4 = current + 3 past inputs).
-
-**decay factor**, A multiplier < 1 applied to the state matrix each step, causing older information to exponentially fade.
-
-**DeltaNet**, A linear-complexity recurrence using the delta rule (error-correcting outer-product updates) to maintain associative memory.
-
-**delta rule**, An update rule where the state correction is proportional to the error between the desired value and what the state already encodes.
-
-**discretization (dt)**, Computing a per-step timestep from the input, controlling how much the state decays and how much new information is written.
-
-**hybrid model**, A model that interleaves attention layers (for exact recall) with SSM layers (for speed) in a single architecture.
-
-**linear-complexity recurrence**, An update loop running in O(d²) per step (constant with respect to sequence length), unlike O(n) attention.
-
-**Mamba-2**, An SSM architecture with input-dependent discretization (dt), allowing the model to selectively remember or forget.
-
-**outer product**, Forming a matrix by multiplying a column vector by a row vector; used to write key-value associations into the state matrix.
-
-**recurrence**, A computation where each step depends on the previous step's output, processing sequentially.
-
-**ring buffer**, A fixed-size circular array where new entries overwrite the oldest, avoiding reallocation.
-
-**SSM (State Space Model)**, A sequence model that maintains a fixed-size state matrix as a compressed summary of all past tokens, updating in O(1) per step.
-
-**state matrix**, A fixed-size matrix (e.g., 128×128 per head) that accumulates key-value associations via outer-product updates with decay.
+- **causal convolution**: Sliding-window weighted sum over past positions only.
+- **d_conv**: Width of the causal convolution window (e.g., 4 = current + 3 past inputs).
+- **decay factor**: Per-step multiplier < 1 on the state matrix so older entries fade exponentially.
+- **DeltaNet**: Linear-complexity recurrence using delta-rule outer-product updates for associative memory.
+- **delta rule**: Update proportional to the error between target value and current state prediction.
+- **discretization (dt)**: Input-dependent timestep controlling state decay and write strength.
+- **hybrid model**: Architecture interleaving attention layers (exact recall) with SSM layers (speed).
+- **linear-complexity recurrence**: Step running in O(d²) (constant in sequence length), unlike O(n) attention.
+- **Mamba-2**: SSM using input-dependent discretization (dt) for selective retention.
+- **outer product**: Column vector times row vector, writing key-value associations into the state matrix.
+- **recurrence**: Sequential computation where each step depends on the prior state.
+- **ring buffer**: Fixed-size circular array overwriting the oldest entry to avoid reallocation.
+- **SSM (State Space Model)**: Sequence model summarizing past tokens in a fixed-size state matrix in O(1) per step.
+- **state matrix**: Fixed-size per-head matrix (e.g., 128×128) storing decayed key-value associations.

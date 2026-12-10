@@ -6,7 +6,7 @@
 
 > After this chapter you can explain BPE and SentencePiece tokenization, embedding lookup, and vocabulary projection.
 
-Language models don't see text, they see **tokens**, which are integer IDs representing subword pieces (fragments like "Hello" → "He" + "llo" that are smaller than words but larger than individual characters). Before anything else happens, we need to convert text to numbers and back.
+Language models operate on **tokens**: integer IDs representing subword pieces (fragments like "Hello" → "He" + "llo", smaller than words and larger than characters).
 
 ## Code Flow
 
@@ -29,15 +29,15 @@ flowchart LR
     Text --> Tok --> Ids --> Emb --> Layers --> Proj --> Logits --> Next
 ```
 
-This chapter covers the first and last legs of that path (tokenize, embed, project); the layers in between are Chapters 2-3.
+This chapter covers the endpoints (tokenize, embed, project); the transformer layers between them are Chapters 2-3.
 
 ## What is Inference?
 
-**Training** teaches a model by adjusting billions of **weights** (learned parameters, the numbers in matrices and vectors that encode the model's knowledge) over trillions of tokens. **Inference** uses those **frozen** (fixed, no longer changing) weights to generate new text. Agave only does inference, it loads **pre-trained** (already trained by someone else, ready to use) weights and runs the model forward (a single pass through the network layers to produce output).
+**Training** adjusts billions of **weights** (learned parameters in matrices and vectors) over trillions of tokens. **Inference** runs those **frozen** (fixed) weights forward to generate text. Agave performs inference only, loading **pre-trained** weights and executing a forward pass through the layers.
 
 ## Tokenization
 
-The tokenizer converts between text and token IDs:
+The tokenizer maps between text and token IDs:
 
 ```mermaid
 flowchart LR
@@ -72,7 +72,7 @@ flowchart LR
 [15496, 11, 995, 0] → "Hello, world!"     (decode)
 ```
 
-**BPE (Byte Pair Encoding)** is the most common algorithm. It works by iteratively merging the most frequent pair of adjacent symbols:
+**BPE (Byte Pair Encoding)** iteratively merges the most frequent adjacent symbol pair:
 
 ```mermaid
 flowchart TD
@@ -97,12 +97,12 @@ flowchart TD
     S4 --> Done
 ```
 
-1. Start with individual bytes: `H e l l o`
-2. Most frequent pair is `l l` → merge to `ll`: `H e ll o`
-3. Next most frequent is `H e` → merge to `He`: `He ll o`
+1. Start with bytes: `H e l l o`
+2. Merge most frequent pair `l l` → `ll`: `H e ll o`
+3. Merge next most frequent `H e` → `He`: `He ll o`
 4. Continue until vocabulary is built: `Hello`
 
-The merge rules are learned during training and stored alongside the model. This process creates the **vocabulary**, the complete set of all possible tokens the model knows about. Each token gets a unique ID (0 to vocab_size-1). For example:
+Merge rules are learned during training and stored with the model, building the **vocabulary**: all recognized tokens, each assigned a unique ID (0 to vocab_size-1). Example:
 
 ```
 Token ID 0:    "<pad>" (padding, fills empty space when batching multiple sequences of different lengths)
@@ -112,7 +112,7 @@ Token ID 11:    ","
 Token ID 128000: (last valid token)
 ```
 
-The **vocabulary size** (vocab_size) is the total number of distinct tokens. Modern models have vocabularies of 32K–256K tokens. Larger vocabularies encode text more efficiently (fewer tokens per sentence) but increase memory and compute costs.
+**Vocabulary size** (vocab_size) is typically 32K–256K in modern models. Larger vocabularies use fewer tokens per sentence at higher memory and compute cost.
 
 ### Tokenizer Strategies
 
@@ -158,9 +158,9 @@ flowchart TB
     SPM -->|"vocab entries only"| Out
 ```
 
-Agave's tokenizer (`src/tokenizer/bpe.zig`) supports both:
-- **BPE mode**: uses merge rules to decide which byte pairs to combine first
-- **SPM mode**: greedy longest-match without merges, including a "no dummy" variant for Gemma
+Agave (`src/tokenizer/bpe.zig`) supports both:
+- **BPE mode**: merges byte pairs using learned merge rules
+- **SPM mode**: greedy longest-match without merges, including Gemma's "no dummy" variant
 
 ### Token Statistics
 
@@ -169,11 +169,11 @@ Agave's tokenizer (`src/tokenizer/bpe.zig`) supports both:
 | Qwen 3.5 | 248,320 | ~1.3 | BPE (GPT-2 style, byte-level) |
 | Gemma 4 | 262,144 | ~1.1 | SentencePiece |
 
-Larger vocabularies encode text more efficiently (fewer tokens per sentence) but increase the embedding table size, a 256K vocabulary with 4096-dim embeddings takes 4 GB in FP32.
+A larger vocabulary expands the embedding table: 256K tokens with 4096-dim embeddings takes 4 GB in FP32.
 
 ### Special Tokens
 
-Every vocabulary includes reserved tokens with structural meaning:
+Vocabularies reserve structural tokens:
 
 | Token | Purpose | Typical ID |
 |-------|---------|:----------:|
@@ -183,11 +183,11 @@ Every vocabulary includes reserved tokens with structural meaning:
 | `<|im_start|>` | Chat role marker (Qwen), marks the beginning of a message | varies |
 | `<start_of_turn>` | Chat role marker (Gemma) | varies |
 
-The tokenizer tracks these IDs for chat template formatting and end-of-generation detection. Some models define additional **end-of-generation (EOG)** tokens beyond `<eos>`, for example, Qwen uses `<|endoftext|>` and `<|im_end|>`.
+The tokenizer tracks these IDs for chat templates and end-of-generation detection. Models may define extra **end-of-generation (EOG)** tokens beyond `<eos>` (e.g., Qwen's `<|endoftext|>` and `<|im_end|>`).
 
 ### Byte-Level BPE Encoding
 
-Qwen/GPT-style tokenizers use **byte-level** encoding where every possible byte (0x00–0xFF) maps to a printable Unicode character. For example, a space (0x20) is represented as `Ġ` (U+0120). This means:
+Qwen/GPT-style tokenizers use **byte-level** encoding: every byte (0x00–0xFF) maps to a printable Unicode character (e.g., space 0x20 → `Ġ`, U+0120):
 
 ```mermaid
 flowchart LR
@@ -217,20 +217,18 @@ flowchart LR
     end
 ```
 
-- Every text can be tokenized (no unknown characters)
-- Token text looks odd in raw form: `"Ġhello"` = `" hello"` (space prefix)
-- Grammar-constrained decoding must strip these prefixes via `getEffectiveText()`
+- Any input can be tokenized (no unknown characters).
+- Raw token strings include these markers: `"Ġhello"` = `" hello"` (space prefix).
+- Grammar-constrained decoding strips these prefixes via `getEffectiveText()`.
 
 ## Embedding Lookup
 
-The first operation in the forward pass converts a token ID into a **vector** (a 1D array of numbers).
+The first forward-pass operation maps a token ID to a **vector** (1D float array) using the **embedding table**, a `[vocab_size × n_embd]` **matrix** (2D array):
 
-The model has an **embedding table**, a **matrix** (2D array) of shape `[vocab_size × n_embd]`:
+- **vocab_size**: total tokens in the vocabulary (e.g., 128K)
+- **n_embd**: **embedding dimension**, floats per vector (typically 1024–8192)
 
-- **vocab_size**: the total number of tokens in the vocabulary (e.g., 128K)
-- **n_embd**: the **embedding dimension**, how many floats each vector contains (typically 1024–8192)
-
-Each row is the learned representation of one token. An **embedding** is just this fixed-size array of floats that encodes a token's meaning.
+Row `token_id` is that token's learned **embedding**.
 
 ```mermaid
 flowchart LR
@@ -259,27 +257,19 @@ flowchart LR
     Logits -->|"argmax"| NextTok
 ```
 
-**Note on terminology:** Machine learning uses the term **tensor** for multi-dimensional arrays, a **scalar** (single number, 0D), vector (1D), matrix (2D), or higher-dimensional array (3D, 4D, etc.) are all tensors. Throughout this tutorial we use the more specific terms (scalar/vector/matrix) since nearly all operations are 0D, 1D, or 2D, but you'll see "tensor" in the code and documentation referring to these same arrays.
+**Terminology:** ML calls any multi-dimensional array a **tensor** (0D **scalar**, 1D vector, 2D matrix, 3D/4D+). This tutorial uses scalar/vector/matrix because most ops are 0D–2D; code and docs often say "tensor".
 
-Embedding lookup is just a table read: take row `token_id` from the matrix.
+Embedding lookup simply reads row `token_id` from the table.
 
-**Why vectors, not just integer IDs?** Because vectors let the model represent *relationships*. During training, words that appear in similar contexts end up with similar vectors, "cat" and "dog" are close together, while "cat" and "database" are far apart. The distance and direction between vectors encode meaning. Integer IDs can't do this, ID 4517 and ID 4518 have no meaningful relationship. Vectors give the model a continuous space where it can generalize: if it knows about "cat" and "dog", it can infer things about "kitten" because its vector is nearby.
+**Why vectors, not integer IDs?** Vectors encode *relationships* in continuous space: words in similar contexts ("cat", "dog") get nearby vectors while unrelated ones ("database") stay far apart, letting the model generalize to nearby concepts ("kitten"). Integer IDs (4517 vs. 4518) carry no distance or direction.
 
-Embedding lookup is so simple that CPU memcpy is faster than GPU **dispatch** overhead (the cost of sending work to the GPU and synchronizing), which is why all backends run this on the CPU.
-
-The table may be **quantized** (compressed to lower **precision**, fewer bits per number, less accurate, formats like Q4_0 or BF16 to save memory). The implementation **dequantizes** (converts back to full precision) on the fly during the lookup.
-
-Gemma 4 scales embeddings by `sqrt(n_embd)` after lookup (`embd_scale` in `src/models/gemma4.zig`), **amplifying the signal** (making the values larger to increase their influence) for its architecture.
+Because lookup is a simple copy, CPU memcpy beats GPU **dispatch** overhead (sending work and synchronizing), so all backends run it on CPU. If the table is **quantized** (lower **precision** such as Q4_0 or BF16 to save memory), lookup **dequantizes** the row on the fly. Gemma 4 scales embeddings by `sqrt(n_embd)` after lookup (`embd_scale` in `src/models/gemma4.zig`) to amplify the signal.
 
 ## Vocabulary Projection
 
-At the end of the forward pass, we need to go back from a vector to token probabilities. This is a matrix multiply: `logits = W_output @ hidden`, where **hidden** is the output vector from the final layer and **logits** are the raw scores (unnormalized probabilities), one score per vocabulary token.
+At the end of the forward pass, `logits = W_output @ hidden` maps the final layer's **hidden** vector to **logits** (unnormalized scores, one per vocabulary token).
 
-This is the **largest single GEMV** (matrix-vector multiply, multiplying a weight matrix by a single hidden state vector) in the model, for a 128K-token vocabulary, it's 128K output rows.
-
-For models with **tied embeddings** (such as Gemma 4 variants whose GGUF carries no separate output tensor), the output weight matrix is the same as the embedding table (reusing the same parameters for both input and output), saving memory.
-
-After projection, **argmax** (the operation that finds the index of the maximum value) over the logits gives the predicted next token ID.
+This is the model's **largest single GEMV** (matrix-vector multiply): 128K output rows for a 128K vocabulary. Models with **tied embeddings** (such as Gemma 4 GGUFs without a separate output tensor) reuse the input embedding table as `W_output`, saving memory. **argmax** over the logits selects the predicted next token ID.
 
 ```mermaid
 flowchart LR
@@ -316,7 +306,7 @@ flowchart LR
 
 ## The Generation Loop
 
-Text generation is **autoregressive**, each generated token becomes the input for the next step:
+Generation is **autoregressive**: each generated token feeds the next step.
 
 ```
 tokens = tokenize("The capital of France is")
@@ -375,17 +365,13 @@ flowchart TB
     Prefill -->|"final logits"| Decode
 ```
 
-This is why inference speed matters, generating 100 tokens requires 100 sequential forward passes through the entire model. Each pass is dominated by GEMV (matrix-vector multiply), which is memory-bandwidth bound. The rest of this tutorial series explains every component of that forward pass and how Agave optimizes it.
+Generating 100 tokens takes 100 sequential forward passes, each dominated by memory-bandwidth-bound GEMVs. The remaining chapters cover every component of that pass and how Agave optimizes it.
 
 ---
 
 ## Tokenizer Performance: Word-Level BPE Cache
 
-The `applyBpe` function runs a merge loop that can iterate many times per pretoken, for a word like `" transformer"`, it starts with individual bytes and merges pairs until no merge rule applies. Adjacent pairs sit in a min-heap so each merge is O(log n) rather than a full rescan of the piece list. This is still expensive for a unique long segment.
-
-The key insight: the same pretokens appear repeatedly. In any English prompt, words like `" the"`, `" is"`, `" model"`, and code keywords appear constantly. After the first encode, the merge result for each word is already known.
-
-Agave's tokenizer caches these results in `word_cache: StringHashMapUnmanaged([]u32)`:
+`applyBpe` merges adjacent pairs from a min-heap (`O(log n)` per merge rather than rescanning the piece list), which is still costly for long unique pretokens like `" transformer"`. Because common pretokens (`" the"`, `" is"`, `" model"`, code keywords) recur constantly, Agave caches merge outputs in `word_cache: StringHashMapUnmanaged([]u32)`:
 
 ```text
 lookup seg in word_cache
@@ -397,14 +383,12 @@ if miss: unicode_text = bytesToUnicode(seg)
 
 **Implementation:** [`src/tokenizer/bpe.zig`](../../src/tokenizer/bpe.zig) (`word_cache`, `applyBpe`)
 
-On cache hit, three allocations and the entire merge loop are skipped. In practice, most pretokens in a repeated system prompt hit the cache after the first call (illustrative estimate, not a BENCHMARKS.md measurement).
-
-This technique is adapted from [gigatoken](https://github.com/marcelroed/gigatoken), which applies the same principle at much larger scale for training data ingestion.
+A cache hit skips three allocations and the merge loop. Most pretokens in a repeated system prompt hit after the first call (illustrative estimate, not a BENCHMARKS.md measurement). Adapted from [gigatoken](https://github.com/marcelroed/gigatoken), which applies this technique at training-data scale.
 
 ## Gotchas
 
-- **Special tokens match on literal substring, not intent.** `encode()` scans the raw text for `<` and checks every registered special token for an exact substring match at that position (`src/tokenizer/bpe.zig`, the special-token scan inside `encode()`). If a prompt happens to contain the literal text of a special token, for example a user pastes `<|im_start|>` into a chat message, it's consumed as that control token rather than encoded as ordinary text. Untrusted input that isn't escaped can inject role markers into the token stream this way.
-- **A BPE piece missing from the vocabulary falls back to token ID 0, silently.** If `applyBpe()`'s merge result produces a piece that `token_to_id` doesn't have an entry for (shouldn't happen with a matched vocabulary and merge table, but can with a corrupted or mismatched one), `encode()` appends ID 0 with no error. ID 0 is typically `<pad>`, so a broken vocab produces plausible-looking padding tokens instead of a crash you'd notice.
+- **Special tokens match on literal substring, not intent.** `encode()` scans raw text for `<` and checks registered special tokens for an exact match (`src/tokenizer/bpe.zig`). Literal `<|im_start|>` in user input becomes a control token, letting unescaped untrusted input inject role markers.
+- **Missing BPE pieces silently fall back to token ID 0.** If `applyBpe()` yields a piece absent from `token_to_id` (possible with a corrupted or mismatched vocab/merge table), `encode()` appends ID 0 (typically `<pad>`) with no error.
 
 **In the code:** [src/tokenizer/bpe.zig](../../src/tokenizer/bpe.zig) (tokenizer, word cache), [src/backend/kernels/cpu/embedding.zig](../../src/backend/kernels/cpu/embedding.zig) (embedding lookup), [src/ops/math.zig](../../src/ops/math.zig) (argmax, sampleToken)
 
@@ -420,54 +404,54 @@ logits = emb_out @ W_vocab   # or tied embeddings
 
 ## Glossary
 
-**argmax**, The operation that finds the index of the highest value in an array; used for greedy decoding.
+**argmax**: Index of the highest value in an array; used for greedy decoding.
 
-**autoregressive**, A generation mode where each output token is fed back as input to produce the next token.
+**autoregressive**: Generation where each output token feeds back as input for the next step.
 
-**BOS (Beginning of Sequence)**, A special token signaling the start of a sequence.
+**BOS (Beginning of Sequence)**: Special token signaling sequence start.
 
-**BPE (Byte Pair Encoding)**, A tokenization algorithm that iteratively merges the most frequent adjacent byte/character pairs to build a vocabulary.
+**BPE (Byte Pair Encoding)**: Tokenization algorithm that iteratively merges the most frequent adjacent byte/character pairs.
 
-**byte-level BPE**, A BPE variant where every possible byte (0x00–0xFF) maps to a printable character, ensuring any input can be tokenized.
+**byte-level BPE**: BPE variant mapping every byte (0x00–0xFF) to a printable character so any input can be tokenized.
 
-**dequantize**, Convert quantized (compressed) values back to full-precision floats.
+**dequantize**: Convert quantized (compressed) values back to full-precision floats.
 
-**dispatch overhead**, The cost of sending work to an accelerator (GPU) and synchronizing, which can exceed compute cost for small operations.
+**dispatch overhead**: Cost of sending work to an accelerator (GPU) and synchronizing, which can exceed compute cost for small ops.
 
-**embedding**, A learned fixed-size float vector that encodes a token's meaning; looked up from a table by token ID.
+**embedding**: Learned fixed-size float vector encoding a token's meaning, looked up by token ID.
 
-**embedding dimension (n_embd)**, The number of floats in each embedding vector (typically 1024–8192).
+**embedding dimension (n_embd)**: Floats per embedding vector (typically 1024–8192).
 
-**EOS (End of Sequence)**, A special token signaling that generation should stop.
+**EOS (End of Sequence)**: Special token signaling generation should stop.
 
-**FP32**, 32-bit floating-point format; 4 bytes per value, full precision.
+**FP32**: 32-bit floating-point format; 4 bytes per value, full precision.
 
-**BF16 (bfloat16)**, 16-bit brain floating-point format; same exponent range as FP32 but fewer mantissa bits.
+**BF16 (bfloat16)**: 16-bit brain float; FP32 exponent range with fewer mantissa bits.
 
-**forward pass**, A single pass of input data through all model layers to produce output.
+**forward pass**: Single pass of input data through all model layers to produce output.
 
-**frozen weights**, Model parameters that are fixed and no longer updated (inference-only).
+**frozen weights**: Fixed model parameters no longer updated (inference-only).
 
-**GEMV (General Matrix-Vector multiply)**, Multiplying a weight matrix by a single input vector to produce one output vector.
+**GEMV (General Matrix-Vector multiply)**: Multiplying a weight matrix by one input vector to produce one output vector.
 
-**inference**, Using a trained model's frozen weights to generate new output, as opposed to training.
+**inference**: Generating output using a trained model's frozen weights (as opposed to training).
 
-**logits**, Raw, unnormalized scores output by the model, one per vocabulary token, before conversion to probabilities.
+**logits**: Raw, unnormalized model output scores, one per vocabulary token, before conversion to probabilities.
 
-**pre-trained**, A model whose weights have already been learned through training.
+**pre-trained**: Model whose weights were already learned during training.
 
-**quantized**, Compressed to a lower-precision numerical format to save memory.
+**quantized**: Compressed to a lower-precision numerical format to save memory.
 
-**SPM (SentencePiece)**, A tokenization algorithm that uses greedy longest-match against a vocabulary, without requiring a merge table.
+**SPM (SentencePiece)**: Tokenization via greedy longest-match against a vocabulary without a merge table.
 
-**tensor**, A general multi-dimensional array (scalar = 0D, vector = 1D, matrix = 2D, etc.).
+**tensor**: Multi-dimensional array (0D scalar, 1D vector, 2D matrix, etc.).
 
-**tied embeddings**, When input embedding and output projection share the same weight matrix, saving memory.
+**tied embeddings**: Sharing one weight matrix between input embedding and output projection to save memory.
 
-**token**, An integer ID representing a subword piece of text, the basic unit language models operate on.
+**token**: Integer ID representing a subword piece; the basic unit language models process.
 
-**tokenizer**, A component that converts between text strings and sequences of token IDs.
+**tokenizer**: Component converting between text strings and token ID sequences.
 
-**vocabulary**, The complete set of all tokens a model can recognize, each mapped to a unique integer ID.
+**vocabulary**: Complete set of tokens a model recognizes, each mapped to a unique ID.
 
-**weights**, The learned numerical parameters (matrix/vector values) that encode a model's knowledge.
+**weights**: Learned numerical parameters (matrix/vector values) encoding model knowledge.

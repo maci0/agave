@@ -19,9 +19,7 @@ amdhsa.target: amdgcn-amd-amdhsa5.0.0-unknown-gfx1100
 amdhsa.target: amdgcn-amd-amdhsa--gfx1100
 ```
 
-The OS version `5.0.0` and environment `unknown` are incorrectly appended to `amdhsa`.
-
-ROCm 7.x validates this field against the ISA reported by `rocminfo` (`amdgcn-amd-amdhsa--gfx1100`). Mismatch → error 209.
+OS version `5.0.0` and environment `unknown` are wrongly appended to `amdhsa`; ROCm 7.x validates against `rocminfo` (`amdgcn-amd-amdhsa--gfx1100`), causing error 209.
 
 **Reproduce:**
 ```bash
@@ -35,8 +33,7 @@ llvm-readelf --notes all.o | grep amdhsa.target
 
 ### Bug 2: Local Kernel Descriptor Symbols
 
-Zig emits kernel descriptor (`.kd`) symbols as **local** with module prefix.
-ROCm requires them as **global** in `.dynsym` without module prefix.
+Zig emits `.kd` symbols as **local** with a module prefix; ROCm requires **global** symbols in `.dynsym` without a module prefix.
 
 ```
 # Zig generates (in .symtab):
@@ -46,8 +43,7 @@ ROCm requires them as **global** in `.dynsym` without module prefix.
 0000000000000880 g O .rodata 0x40 .protected silu_kernel.kd   # GLOBAL PROTECTED
 ```
 
-`hipModuleGetFunction("silu_kernel")` looks up `silu_kernel.kd` in `.dynsym`.
-Since Zig's `.kd` symbols are local and not in `.dynsym`, lookup fails.
+`hipModuleGetFunction("silu_kernel")` looks up `silu_kernel.kd` in `.dynsym` and fails because Zig's `.kd` symbols are local.
 
 **Reproduce:**
 ```bash

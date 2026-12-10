@@ -6,13 +6,13 @@
 
 > After this chapter you can explain the tagged-union dispatch pattern, backend selection, and the no-CPU-fallback rule.
 
-Inference can run on different compute backends: **CPU** (universal, always available), **GPU** (massively parallel, thousands of cores organized into **warps/wavefronts** that execute via **SIMT**, Single Instruction Multiple Thread, where groups of 32-64 threads run the same instruction in lockstep on different data), or specialized **accelerators** (purpose-built hardware like TPUs, NPUs, or FPGAs optimized for specific workloads). Each backend provides a **compute API** that lets you write **kernels** (small programs that run on the hardware) and dispatch them.
+Inference runs on **CPUs** (universal), **GPUs** (thousands of cores grouped into 32-64-thread **warps/wavefronts** executing **SIMT**, Single Instruction Multiple Thread, in lockstep), or specialized **accelerators** (TPUs, NPUs, FPGAs). Each backend exposes a **compute API** to dispatch **kernels** (small device programs).
 
-**SIMD vs SIMT:** CPUs use **SIMD** (one instruction operates on a vector register of packed values, e.g., 8 f32s in AVX2, see [Chapter 9](09-cpu-simd-optimization.md)). GPUs use **SIMT** (one instruction is executed by many threads simultaneously, each with its own registers and program counter). The distinction matters: SIMD has no divergence, all lanes do the same thing. SIMT threads can branch independently, but divergent branches serialize.
+**SIMD vs SIMT:** CPUs use **SIMD** (one instruction over packed vector lanes, e.g., 8 f32s in AVX2, [Chapter 9](09-cpu-simd-optimization.md)) with no branch divergence. GPUs use **SIMT** (many threads running one instruction, each with its own registers and program counter), where threads can branch independently but divergent paths serialize.
 
 ## The GPU Landscape
 
-Each hardware **vendor** (manufacturer, NVIDIA, Apple, AMD, etc.) has its own API. Every backend compiles kernel source to an intermediate representation, then the GPU driver translates that to native machine code at runtime.
+Each hardware **vendor** (NVIDIA, Apple, AMD) provides its own API. Backends compile kernel source to an **IR** (Intermediate Representation) bytecode that the GPU driver translates to native machine code at runtime.
 
 ```mermaid
 flowchart LR
@@ -78,9 +78,9 @@ flowchart LR
 | **Vulkan** | Khronos | GLSL | SPIR-V | All vendors (cross-platform) |
 | **WebGPU** | W3C | WGSL | WGSL source | All vendors (browser + native) |
 
-The "Compiled Format" column shows the **IR** (Intermediate Representation, compiled bytecode that the GPU driver converts to native machine code at runtime, not final executable code).
+"Compiled Format" lists each backend's IR (driver-translated at runtime, except CPU native binaries).
 
-**Agave's strategy**: Use vendor-specific APIs for maximum performance, with Vulkan and WebGPU as cross-platform fallbacks. The `Backend` interface abstracts all six behind a single dispatch.
+**Agave's strategy**: Vendor-specific APIs for peak speed, Vulkan and WebGPU for cross-platform coverage, all behind one `Backend` dispatcher.
 
 | Platform | Primary | Fallback |
 |----------|---------|----------|
@@ -92,9 +92,9 @@ The "Compiled Format" column shows the **IR** (Intermediate Representation, comp
 
 ## Kernels
 
-A **kernel** is a single computational function dispatched to the GPU. Agave has separate kernels per operation per data type, for example, the CPU backend has `gemvQ4_0`, `gemvQ8_0`, `gemvBF16`, `gemvF32` because each quantization format has completely different bit layout.
+A **kernel** is one compute function dispatched to the device. Agave has separate kernels per op and data type (e.g., CPU `gemvQ4_0`, `gemvQ8_0`, `gemvBF16`, `gemvF32`) because each quant has a distinct bit layout.
 
-**Kernel fusion** combines multiple sequential operations into a single kernel to eliminate intermediate memory traffic. Without fusion, each operation must write its results to memory and the next operation must read them back. With fusion, intermediate results stay in fast registers (on-chip storage, ~100× faster than RAM/VRAM) and never touch slow memory.
+**Kernel fusion** merges sequential ops into one kernel so intermediates stay in on-chip registers (~100× faster than RAM/VRAM) instead of round-tripping through slow memory:
 
 ```
 // Without fusion: 3 memory round-trips (SLOW)
@@ -106,9 +106,9 @@ fused_mlp: load from VRAM → compute gate+up → gelu in-register → multiply 
            ↑ once                              ↑ stays in registers ~100× faster        ↑ once
 ```
 
-**Why it matters**: GPUs are compute-rich but memory-bandwidth-starved. A modern GPU can do 300+ **TFLOPS** (teraflops, trillion floating-point operations per second) but only read ~900 **GB/s** (gigabytes per second) from VRAM. For small operations like GELU (one input, one output), the GPU spends 95% of its time waiting for memory, not computing. Fusion keeps data on-chip and lets the GPU actually use its compute power.
+**Why it matters**: GPUs are compute-rich (300+ **TFLOPS**, trillion ops/s) but memory-bandwidth-starved (~900 **GB/s** VRAM). Small ops like GELU spend 95% of their time waiting on memory; fusion keeps data on-chip.
 
-**Example**: Gemma3's FFN does `down_proj(GELU(gate_proj(x)) * up_proj(x))`, that's 4 matrix operations. Unfused = 8 memory passes. Fused = 2 memory passes (4× speedup from memory reduction alone).
+**Example**: Gemma3's FFN `down_proj(GELU(gate_proj(x)) * up_proj(x))` takes 8 memory passes unfused vs. 2 fused (4× speedup from memory reduction alone).
 
 ```mermaid
 flowchart LR
@@ -158,7 +158,7 @@ flowchart LR
 
 ## The Dispatcher Pattern
 
-Model code never imports backend implementations directly. Instead, the `Backend` tagged union with `inline else` dispatch resolves **at compile time** (during compilation, not when the program runs, zero runtime overhead). Every model calls the same `be.gemv()` regardless of which hardware is present.
+Models never import backend implementations directly. The `Backend` tagged union dispatches via `inline else` **at compile time** (zero runtime overhead), so every model calls `be.gemv()` regardless of hardware:
 
 ```text
 Backend = union { cpu, metal, vulkan, cuda, rocm, webgpu }
@@ -219,11 +219,11 @@ fn gemv(self, args):
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`Backend`, `Backend.gemv`)
 
-This gives zero-overhead dispatch (no **vtable**, virtual function table used for dynamic dispatch in object-oriented languages, no function pointers) while keeping model code hardware-agnostic.
+Eliminates **vtables** (virtual function tables) and function pointers while keeping models hardware-agnostic.
 
 ## UMA (Unified Memory Architecture)
 
-On **UMA** platforms (where CPU and GPU share the same physical memory chips, unlike **discrete GPUs** which have separate VRAM) like Apple Silicon and NVIDIA Grace, GPU backends can wrap existing CPU allocations as GPU buffers with zero copies. This eliminates the biggest bottleneck in traditional GPU inference: copying weights from system RAM across the PCIe bus into separate VRAM.
+On **UMA** platforms (Apple Silicon, NVIDIA Grace), CPU and GPU share physical memory, so GPU backends wrap CPU allocations zero-copy instead of copying weights over PCIe into discrete VRAM.
 
 ```mermaid
 flowchart TD
@@ -259,11 +259,11 @@ flowchart TD
 - **CUDA**: `cudaMallocManaged` for transparent access
 - **Vulkan**: `HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL` memory type
 
-All GPU backends use **deferred dispatch**, operations are encoded into **command buffers** (queues of GPU operations) without blocking. Models call `be.sync()` only when CPU code needs to read GPU-produced data.
+All GPU backends use **deferred dispatch**, encoding ops into **command buffers** without blocking; models call `be.sync()` only before CPU reads of GPU outputs.
 
 ### sdpaWithStats
 
-Extended SDPA that returns per-head softmax statistics for split-attention merge:
+Extended SDPA returning per-head softmax stats (`head_max`, `head_sum`) for split-attention:
 
 ```text
 sdpaWithStats(q, keys, values, k_new, v_new, output,
@@ -273,13 +273,11 @@ sdpaWithStats(q, keys, values, k_new, v_new, output,
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`Backend.sdpaWithStats`)
 
-Used by the split-attention path when KV cache spans GPU and CPU tiers. The `head_max` and `head_sum` arrays enable online softmax merging of partial attention outputs from different devices.
-
-`sdpaWithStats` wraps native SDPA on all backends, no CPU delegates. Stats (head max/sum) are exported alongside the attention output for online softmax merging.
+Used when KV spans GPU and CPU tiers to merge partial outputs via online softmax. `sdpaWithStats` wraps native SDPA on every backend with no CPU delegation.
 
 ### sdpaPaged
 
-Paged SDPA handles non-contiguous KV cache blocks via `PagedKvView`, a block table that maps logical positions to physical blocks:
+Handles non-contiguous KV blocks via `PagedKvView` (logical-to-physical block table):
 
 ```text
 sdpaPaged(q, kv_view, k_new, v_new, output, nh, nkv, hd, scale, kv_type_k, kv_type_v)
@@ -287,9 +285,7 @@ sdpaPaged(q, kv_view, k_new, v_new, output, nh, nkv, hd, scale, kv_type_k, kv_ty
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`Backend.sdpaPaged`)
 
-Instead of flat `keys[t * kvd]` offset arithmetic, the kernel computes `block_table[t / block_size]` → physical block → `keys[pos_in_block * kvd]`. Models use 16-token blocks allocated on demand, so memory scales with actual sequence length rather than maximum context window.
-
-All backends (CPU, Metal, CUDA, Vulkan, ROCm, WebGPU) have native sdpaPaged implementations. CPU uses thread-pool parallelism across query heads; GPU backends use their respective compute shaders. No CPU fallback is needed.
+Replaces flat `keys[t * kvd]` indexing with `block_table[t / block_size]` → physical block → `keys[pos_in_block * kvd]` over on-demand 16-token blocks, scaling memory with sequence length rather than max context. Implemented natively on all six backends (CPU thread-pool across query heads; GPU compute shaders on Metal, CUDA, Vulkan, ROCm, WebGPU) with no CPU fallback.
 
 ```mermaid
 flowchart TD
@@ -335,7 +331,7 @@ flowchart TD
 
 ## Batched Prefill Dispatch
 
-During prefill, the backend dispatches **batched** versions of the core ops, GEMM (instead of GEMV), batched RMSNorm, batched RoPE, and fused causal SDPA:
+Prefill dispatches **batched** ops: GEMM (instead of GEMV), batched RMSNorm, batched RoPE, and fused causal SDPA:
 
 ```mermaid
 flowchart TD
@@ -379,35 +375,35 @@ flowchart TD
     FFN -->|"next layer"| NextLayer
 ```
 
-**Metal**: all batched ops are native GPU kernels. The GEMM uses one threadgroup per output row with weight reuse across tokens. The `sdpa_prefill_fa2` kernel reads old K/V from the cache and new K/V directly from GEMM output (dual-source), then a `copy_f32` kernel populates the cache, all in one command buffer with zero CPU-GPU flush.
+**Metal**: Native GPU kernels for all batched ops. GEMM assigns one threadgroup per output row to reuse weights across tokens. `sdpa_prefill_fa2` reads cached K/V and fresh GEMM K/V (dual-source), then `copy_f32` populates the cache, all in one command buffer with zero CPU-GPU flush.
 
-**CUDA**: native GPU GEMM (Q8_0), batched RMSNorm and RoPE kernels compiled to PTX. The f32 SDPA uses a native batched GPU sdpa_prefill kernel. The turbo KV path uses sequential single-token GPU sdpa calls.
+**CUDA**: Native PTX GEMM (Q8_0), batched RMSNorm, batched RoPE, and f32 sdpa_prefill. Turbo KV runs sequential single-token GPU sdpa calls.
 
-**CPU**: parallel GEMV-based GEMM via thread pool, parallel-head SDPA with bulk KV append. On macOS, F32 GEMV and GEMM dispatch to Apple's Accelerate.framework (`cblas_sgemm`), which uses the AMX matrix coprocessor for ~4x speedup over NEON SIMD.
+**CPU**: Thread-pool GEMV-based GEMM and parallel-head SDPA with bulk KV append. On macOS, F32 GEMV/GEMM call Accelerate.framework (`cblas_sgemm`) on AMX for ~4x speedup over NEON SIMD.
 
 ## Backend-Specific Notes
 
-**Metal** (`metal.zig`): MSL compute shaders with **threadgroup**-level (a group of threads that execute together and can share fast on-chip memory) `simd_sum` reduction. Buffer caching eliminates ~800 ObjC alloc/release per token. [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) with block_size=16 (fits 32KB threadgroup memory). Prefill: native GEMM (f32/Q8_0/Q4_0), batched RoPE, dual-source FA2, zero per-layer flush. **Megakernel**: 94 pipelines including 13 fused FFN kernels, 1 DS4 kernel, and 4 true megakernels with atomic grid sync. Sparse V threshold in SDPA.
+**Metal** (`metal.zig`): MSL shaders with **threadgroup** (threads sharing fast on-chip memory) `simd_sum` reduction; buffer caching eliminates ~800 ObjC alloc/release calls/token. [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) with block_size=16 (fits 32KB threadgroup memory). Prefill: native GEMM (f32/Q8_0/Q4_0), batched RoPE, dual-source FA2, zero per-layer flush. **Megakernel**: 94 pipelines (13 fused FFN, 1 DS4, 4 true megakernels with atomic grid sync). Sparse V threshold in SDPA.
 
-**CUDA** (`cuda.zig`): Zig kernels compiled to PTX via `nvptx64-cuda` target, no CUDA C++ dependency. Driver API loaded dynamically via `dlopen`. Deferred execution with activation caching for zero-sync SDPA. Prefill: native GEMM (Q8_0), batched RMSNorm/RoPE. **Megakernel**: 63 kernels including 5 fused FFN kernels (SiLU × Q8_0/Q4_K/Q5_K/Q6_K and GELU × Q8_0) and 3 true megakernels. Sparse V threshold in SDPA.
+**CUDA** (`cuda.zig`): Zig-to-PTX kernels via `nvptx64-cuda` (no CUDA C++); Driver API loaded via `dlopen`. Deferred execution with activation caching for zero-sync SDPA. Prefill: native GEMM (Q8_0), batched RMSNorm/RoPE. **Megakernel**: 63 kernels (5 fused FFN: SiLU × Q8_0/Q4_K/Q5_K/Q6_K and GELU × Q8_0; 3 true megakernels). Sparse V threshold in SDPA.
 
-**WebGPU** (`webgpu.zig`): WGSL compute shaders loaded via wgpu-native C API. Dynamic library loading (`dlopen`). Enabled by default in the build system. **Lazy readback cache**: activation buffers stay on GPU between operations, `cacheGpuResult` registers GPU output in `buf_cache`, and `getOrUpload` finds it on next access. Downloads only happen on `sync()`. This eliminates ~200 CPU↔GPU round-trips per token. 47 WGSL compute shaders covering all core ops including quantized GEMV for all formats. Buffer lifecycle uses deferred destruction, params and cache-evicted buffers are queued for cleanup during `sync()` to avoid destroying buffers still referenced by pending command buffers.
+**WebGPU** (`webgpu.zig`): 47 WGSL shaders (all core ops and quantized GEMV formats) via `dlopen`-loaded wgpu-native C API, enabled by default. **Lazy readback cache**: activations stay on GPU (`cacheGpuResult` records outputs in `buf_cache`, `getOrUpload` hits them), downloading only on `sync()` and cutting ~200 CPU↔GPU round-trips/token. Params and evicted buffers defer destruction to `sync()` while command buffers may reference them.
 
-**Browser / WASM** (`wasm_entry.zig`): A separate WASM entry point exports `agave_init`, `agave_generate`, `agave_get_output`, `agave_last_error`, `agave_free`, `agave_alloc`, and `agave_dealloc` for calling from JavaScript (`AgaveEngine` / `AgaveError` in `web/agave.ts`). Model data is passed as a byte buffer from JS (no file I/O); `agave_free` owns that buffer. The WASM build uses CPU backend only (no GPU in wasm32 freestanding). Note: full forward-pass inference is currently blocked by a Zig wasm32 codegen bug (first hit on 0.16 + LLVM 21; whether 0.17 + LLVM 22 still miscompiles is untested); model init, GGUF parsing, and tokenization work.
+**Browser / WASM** (`wasm_entry.zig`): Exports `agave_init`, `agave_generate`, `agave_get_output`, `agave_last_error`, `agave_free`, `agave_alloc`, and `agave_dealloc` for JS (`AgaveEngine` / `AgaveError` in `web/agave.ts`). JS passes model bytes (no file I/O); `agave_free` owns the buffer. CPU backend only (no GPU in wasm32 freestanding). Full forward-pass inference is blocked by a Zig wasm32 codegen bug (first hit on 0.16 + LLVM 21; untested on 0.17 + LLVM 22); init, GGUF parsing, and tokenization work.
 
-**Vulkan** (`vulkan.zig`): Pre-compiled SPIR-V compute shaders. Subgroup arithmetic for reductions. Fused single-dispatch normalization/softmax. Works on all vendors including Apple (via KosmicKrisp, use `libvulkan.1.dylib` loader, not MoltenVK directly). `sdpa_turbo` (TurboQuant KV) requires `GroupNonUniform` subgroup ops and is skipped gracefully on drivers that lack it (e.g. lavapipe/KosmicKrisp). **Disk-backed VkPipelineCache** at `<cache>/agave/vk_pipeline_cache.bin` (`$XDG_CACHE_HOME`, else `~/Library/Caches` on macOS, `~/.cache` elsewhere; 1.2 MB for 49 shaders); speeds up re-init on drivers that honour it. No megakernel support.
+**Vulkan** (`vulkan.zig`): Pre-compiled SPIR-V shaders with subgroup reductions and fused single-dispatch norm/softmax across all vendors, including Apple (via KosmicKrisp through `libvulkan.1.dylib`, not MoltenVK directly). `sdpa_turbo` (TurboQuant KV) needs `GroupNonUniform` subgroup ops and is skipped on drivers lacking it (e.g., lavapipe/KosmicKrisp). **Disk-backed VkPipelineCache** at `<cache>/agave/vk_pipeline_cache.bin` (`$XDG_CACHE_HOME`, else `~/Library/Caches` on macOS, `~/.cache` elsewhere; 1.2 MB for 49 shaders) speeds re-init where honoured. No megakernel support.
 
-**ROCm** (`rocm.zig`): HIP Runtime API loaded dynamically. AMDGCN kernels compiled from Zig via `amdgcn-amdhsa` target. Same deferred execution pattern as CUDA. **Megakernel**: 49 kernels including 1 true megakernel (Qwen Q8). Sparse V threshold in SDPA.
+**ROCm** (`rocm.zig`): Dynamically loaded HIP Runtime API, Zig-compiled AMDGCN kernels via `amdgcn-amdhsa`, same deferred execution as CUDA. **Megakernel**: 49 kernels (1 true megakernel, Qwen Q8). Sparse V threshold in SDPA.
 
 ---
 
 ## Distributed Inference
 
-See [Chapter 22: Distributed Inference](22-distributed-inference.md) for the full walkthrough of tensor and pipeline parallelism; this section covers only how the transport layer sits on top of the single-device dispatcher above.
+Full walkthrough in [Chapter 22: Distributed Inference](22-distributed-inference.md) and [Parallelism docs](../PARALLELISM.md); here is how transport layers over the single-device dispatcher.
 
-All GPU backends support distributed inference via `src/parallel/transport.zig`. Three transports: **TCP** (cross-node), **POSIX shm** (same-node zero-copy), **NCCL** (GPU-optimized RoCE RDMA, loaded via `dlopen`). Modes: tensor parallelism (`--tp 2` splits weights), pipeline parallelism (`--pp 2` splits layers), hybrid TP+PP, disaggregated prefill/decode (`--disagg`). Device selection via `--device N`.
+All GPU backends support distributed inference via `src/parallel/transport.zig` over **TCP** (cross-node), **POSIX shm** (same-node zero-copy), or `dlopen`-loaded **NCCL** (RoCE RDMA). Modes: tensor (`--tp 2`, splits weights), pipeline (`--pp 2`, splits layers), hybrid TP+PP, and disaggregated prefill/decode (`--disagg`), with `--device N` selection.
 
-NCCL integration requires `cuDevicePrimaryCtxRetain` (not `cuCtxCreate`), NCCL uses the CUDA primary context and will corrupt a separate driver API context. Device pointer `allReduceAdd` passes GPU activation cache pointers directly to NCCL when data is dirty on device; when CPU fallback has written to host (stale on GPU), uploads to a device staging buffer first.
+NCCL requires `cuDevicePrimaryCtxRetain` (not `cuCtxCreate`) because it shares the CUDA primary context and corrupts a separate driver API context. `allReduceAdd` passes cached GPU pointers directly to NCCL when device data is dirty, or uploads host-written data to a device staging buffer when GPU data is stale.
 
 ```mermaid
 flowchart TD
@@ -460,19 +456,17 @@ flowchart TD
     Transports --> Modes
 ```
 
-See [Parallelism docs](../PARALLELISM.md) for full details.
-
 ---
 
 ## Gotchas
 
-**Never import backend implementations directly**: Model code uses `@import("backend/backend.zig")`, never `@import("backend/cuda.zig")`. Backend-specific types (`CUcontext`, `MTLDevice`) stay private to their backend file.
+**Never import backend implementations directly**: Import `@import("backend/backend.zig")`, never `@import("backend/cuda.zig")`; keep backend types (`CUcontext`, `MTLDevice`) private to their backend file.
 
-**Missing `be.sync()` before CPU reads**: GPU operations are asynchronous. If you need to read GPU-produced data on CPU (e.g., argmax on logits), call `be.sync()` first. On UMA platforms this is easy to miss because the CPU pointer and GPU pointer are the same memory. The read succeeds without crashing; it just returns stale data from before the GPU finished writing. On CPU backend, sync is a no-op.
+**Missing `be.sync()` before CPU reads**: GPU ops are async, so call `be.sync()` before CPU reads (e.g., logits argmax; no-op on CPU backend). On UMA, shared pointers silently return stale data instead of crashing.
 
-**Metal threadgroup memory limit**: Must stay under 32KB total. Calculate: `q_local + kv_block + out_acc + scores + shared`. Pipeline creation fails silently without the error logging in `makePipeline`.
+**Metal threadgroup memory limit**: Keep `q_local + kv_block + out_acc + scores + shared` under 32KB; pipeline creation fails silently without error logging in `makePipeline`.
 
-**WebGPU buffer cache generation**: The lazy readback cache uses `upload_generation` to track freshness. Every `sync()` bumps the generation, invalidating all cached activation buffers. Weight buffer objects survive across sync() cycles, but their data is re-uploaded from CPU on the next access after each sync(), a known overhead for stable data.
+**WebGPU buffer cache generation**: Each `sync()` increments `upload_generation`, invalidating cached activation buffers. Weight buffer objects survive across sync() cycles, but their data re-uploads from CPU on the next access after each sync() (known overhead for stable data).
 
 **In the code:** [src/backend/backend.zig](../../src/backend/backend.zig) (dispatcher), [src/backend/](../../src/backend/) (cpu, metal, cuda, vulkan, rocm implementations), [src/backend/kernels/](../../src/backend/kernels/) (GPU kernel sources)
 
@@ -482,54 +476,29 @@ See [Parallelism docs](../PARALLELISM.md) for full details.
 
 ## Glossary
 
-**AMX (Apple Matrix coprocessor)**, Dedicated matrix multiplication hardware on Apple Silicon, accessed via Accelerate.framework.
-
-**backend**, An abstraction layer that routes compute operations to a specific hardware implementation (CPU, Metal, CUDA, Vulkan, ROCm, WebGPU).
-
-**command buffer**, A queue of GPU operations submitted together for execution.
-
-**compute API**, A vendor-specific programming interface for dispatching work to a processor (e.g., Metal, CUDA, Vulkan).
-
-**CUDA (Compute Unified Device Architecture)**, NVIDIA's GPU compute platform.
-
-**deferred dispatch**, Encoding GPU operations into command buffers without blocking; execution happens when the buffer is committed.
-
-**disaggregated inference**, Separating prefill (prompt processing) and decode (token generation) onto different nodes.
-
-**dispatcher pattern**, A compile-time dispatch using Zig's tagged union with `inline else` to route calls to the correct backend at zero runtime cost.
-
-**dlopen**, A POSIX function for loading shared libraries at runtime, avoiding compile-time dependencies on vendor SDKs.
-
-**GLSL (OpenGL Shading Language)**, The shader language for Vulkan compute kernels; compiled to SPIR-V.
-
-**HIP (Heterogeneous-compute Interface for Portability)**, AMD's GPU programming interface, API-compatible with CUDA.
-
-**HSACO (HSA Code Object)**, The compiled binary format for AMD GPU kernels.
-
-**IR (Intermediate Representation)**, Compiled bytecode (PTX, SPIR-V, Metal IR) that a GPU driver translates to native machine code at runtime.
-
-**kernel fusion**, Combining multiple sequential operations into a single kernel to eliminate intermediate memory traffic.
-
-**mmap (memory-mapped I/O)**, Mapping a file directly into virtual memory so the OS handles paging, avoiding explicit read calls.
-
-**MSL (Metal Shading Language)**, Apple's GPU shader/compute language for Metal.
-
-**NCCL (NVIDIA Collective Communications Library)**, A library for multi-GPU collective operations (all-reduce, broadcast) over PCIe or network.
-
-**PCIe (Peripheral Component Interconnect Express)**, The bus connecting discrete GPUs to the CPU.
-
-**pipeline parallelism**, Distributing transformer layers across multiple GPUs; activations flow sequentially between stages.
-
-**PTX (Parallel Thread Execution)**, NVIDIA's intermediate assembly language for CUDA kernels, JIT-compiled to native GPU code.
-
-**RDMA (Remote Direct Memory Access)**, Hardware-level network data transfer bypassing the CPU and OS, for ultra-low-latency GPU communication.
-
-**RoCE (RDMA over Converged Ethernet)**, RDMA over standard Ethernet infrastructure.
-
-**ROCm (Radeon Open Compute)**, AMD's open GPU compute platform.
-
-**SPIR-V (Standard Portable Intermediate Representation)**, Vulkan's binary shader format.
-
-**tensor parallelism**, Distributing weight shards across multiple GPUs; each computes a partial result, then all-reduce merges them.
-
-**WGSL (WebGPU Shading Language)**, The shader language for WebGPU compute kernels.
+- **AMX (Apple Matrix coprocessor)**: Matrix multiplication hardware on Apple Silicon via Accelerate.framework.
+- **backend**: Abstraction routing compute ops to CPU, Metal, CUDA, Vulkan, ROCm, or WebGPU.
+- **command buffer**: Queue of GPU operations submitted together.
+- **compute API**: Vendor programming interface for device dispatch (Metal, CUDA, Vulkan).
+- **CUDA (Compute Unified Device Architecture)**: NVIDIA's GPU compute platform.
+- **deferred dispatch**: Encoding GPU ops into command buffers without blocking until commit.
+- **disaggregated inference**: Splitting prefill and decode onto separate nodes.
+- **dispatcher pattern**: Compile-time Zig tagged-union dispatch (`inline else`) with zero runtime overhead.
+- **dlopen**: POSIX runtime shared-library loader avoiding compile-time vendor SDK dependencies.
+- **GLSL (OpenGL Shading Language)**: Vulkan compute shader language compiled to SPIR-V.
+- **HIP (Heterogeneous-compute Interface for Portability)**: AMD's CUDA-compatible GPU compute API.
+- **HSACO (HSA Code Object)**: Compiled binary format for AMD GPU kernels.
+- **IR (Intermediate Representation)**: Compiled bytecode (PTX, SPIR-V, Metal IR) translated by the GPU driver at runtime.
+- **kernel fusion**: Merging sequential ops into one kernel to eliminate intermediate memory traffic.
+- **mmap (memory-mapped I/O)**: Mapping a file into virtual memory for OS-managed paging without read calls.
+- **MSL (Metal Shading Language)**: Apple's GPU compute shader language.
+- **NCCL (NVIDIA Collective Communications Library)**: Multi-GPU collectives (all-reduce, broadcast) over PCIe or network.
+- **PCIe (Peripheral Component Interconnect Express)**: Bus linking discrete GPUs to the CPU.
+- **pipeline parallelism**: Splitting transformer layers across GPUs with sequential activation transfer.
+- **PTX (Parallel Thread Execution)**: NVIDIA intermediate assembly JIT-compiled to native GPU code.
+- **RDMA (Remote Direct Memory Access)**: Hardware network transfer bypassing CPU and OS for low-latency GPU comms.
+- **RoCE (RDMA over Converged Ethernet)**: RDMA over standard Ethernet.
+- **ROCm (Radeon Open Compute)**: AMD's open GPU compute platform.
+- **SPIR-V (Standard Portable Intermediate Representation)**: Vulkan binary shader format.
+- **tensor parallelism**: Splitting weight shards across GPUs and combining partial results via all-reduce.
+- **WGSL (WebGPU Shading Language)**: WebGPU compute shader language.

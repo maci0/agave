@@ -6,24 +6,20 @@
 
 > After this chapter you can explain block sparsity masks, PFlash speculative prefill, alpha tuning, and PFlash+DDTree composition.
 
-Long prompts are expensive. A 128K-token context with full causal attention requires 128K × 128K / 2 = 8 billion dot products for a single layer. Most of that work is wasted: the model's output depends on a small fraction of the input -- the relevant document passages, the key constraint tokens, the system prompt's core instruction.
+A 128K-token prompt with full causal attention takes 128K × 128K / 2 = 8 billion dot products per layer, yet output depends on a small fraction of the input (relevant passages, key constraints, core system instructions). Two techniques in `src/ops/sparse_attn.zig` and `src/spec/pflash.zig` cut this waste:
 
-This chapter covers two techniques that attack this waste directly:
-
-1. **Block sparse attention** -- skip dot products for block pairs that cannot influence each other
-2. **PFlash** -- use a cheap scorer to identify which blocks matter, then prefill only those blocks through the full target model
-
-Both are implemented in `src/ops/sparse_attn.zig` and `src/spec/pflash.zig`.
+1. **Block sparse attention**: skip dot products for non-interacting block pairs.
+2. **PFlash**: score blocks with a cheap model, then prefill only the kept blocks through the target model.
 
 ---
 
 ## Block Sparse Attention
 
-Standard attention computes a score between every query token and every key token: O(n²) in sequence length. For long contexts, this dominates runtime. Block sparse attention approximates full attention by grouping tokens into blocks and restricting which block pairs interact.
+Standard attention is O(n²) in sequence length and dominates long-context runtime. Block sparse attention groups tokens into blocks and restricts which pairs interact.
 
 ### The Sparsity Pattern
 
-Agave's `sparse_attn.zig` implements BigBird-style block sparsity with two components: global blocks that every query attends to, and a sliding window of recent blocks for local context. Everything outside those two patterns is skipped entirely.
+Agave's `sparse_attn.zig` uses BigBird-style block sparsity with global blocks and a causal sliding window, skipping all other pairs:
 
 ```mermaid
 flowchart TD
@@ -63,13 +59,12 @@ flowchart TD
     end
 ```
 
-**Global blocks** -- the first G blocks attend to and are attended by every block. These typically cover BOS, the system prompt, and the task prefix: tokens the model always needs to see regardless of which part of the context it's drawing from.
-
-**Sliding window** -- each block attends ±W blocks in each direction, bounded by the causal mask, preserving local context for sequential reasoning.
+- **Global blocks**: The first G blocks attend to and are attended by every block (typically BOS, system prompt, and task prefix).
+- **Sliding window**: Each block attends ±W blocks within the causal mask, preserving local sequential context.
 
 ### Block Attention Matrix Layout
 
-The diagram below shows which query blocks (rows) attend which KV blocks (columns) for an 8-block sequence with G=2 global blocks and W=2 window blocks. Agave's default pattern is `n_global = 2` and `window = 1` (±1 block) in `BlockSparsePattern`; this example uses W=2 so the local band is easier to see. G = attended as global, W = within sliding window, dot = masked out.
+Query blocks (rows) vs KV blocks (columns) for an 8-block sequence with G=2, W=2 (`BlockSparsePattern` defaults to `n_global = 2`, `window = 1`; W=2 makes the local band clearer). G = global, W = sliding window, unmarked = masked out:
 
 ```mermaid
 flowchart LR
@@ -144,17 +139,11 @@ flowchart LR
     end
 ```
 
-At 2048 blocks (128K tokens) with G=2 and W=2, the attended fraction drops to under ~1% (~0.5% by the dot-product count in the complexity table below). The reduction scales with sequence length: about a 200x reduction at 128K tokens.
-
-Each query block always computes scores for:
-- All G global blocks (two in this example)
-- W+1 window blocks around itself
-
-All other block pairs are skipped entirely -- the inner loop doesn't execute, so there are no partial computations or wasted multiply-accumulate operations.
+Each query block computes scores only for the G global blocks and W+1 causal window blocks around itself; all other pairs are skipped so the inner loop never runs. At 2048 blocks (128K tokens) with G=2, W=2, under ~1% of pairs are attended (~0.5% by the dot-product table below).
 
 ### Implementation
 
-The CPU kernel in `sparse_attn.zig` works at the block level:
+Block-level CPU kernel in `sparse_attn.zig`:
 
 ```text
 for each query_block qb:
@@ -166,7 +155,7 @@ for each query_block qb:
 
 **Implementation:** [`src/ops/sparse_attn.zig`](../../src/ops/sparse_attn.zig) (`buildMask`, `sdpaHeadSparse`)
 
-This is the kernel used by PFlash's scorer pass. It is not used during target model prefill (which gets the compressed prompt) or during decode (which operates one token at a time and doesn't need sparsity).
+Used only during PFlash's scorer pass, not target prefill (which receives the compressed prompt) or single-token decode.
 
 ### Complexity
 
@@ -176,17 +165,17 @@ This is the kernel used by PFlash's scorer pass. It is not used during target mo
 | 32K tokens (512 blocks) | 1B dot products / layer | ~20M dot products / layer |
 | 128K tokens (2048 blocks) | 16B dot products / layer | ~80M dot products / layer |
 
-The reduction scales with sequence length. At 128K tokens, block sparse attention is roughly 200x cheaper per layer than full attention.
+Savings scale with sequence length: roughly 200x cheaper per layer at 128K tokens.
 
 ---
 
 ## PFlash: Speculative Prefill
 
-Block sparse attention makes the scorer fast. PFlash uses that cheap scorer to decide which blocks the expensive target model needs to see at all.
+Block sparse attention keeps scoring cheap; PFlash uses that scorer to select which blocks the target model prefills.
 
 ### The Core Algorithm
 
-PFlash runs four sequential stages: a cheap sparse scorer pass over the full prompt, an adaptive threshold to pick which blocks matter, a compressed prefill through the expensive target model, and then normal speculative decode.
+Four sequential stages: sparse scoring over the full prompt, adaptive block selection, compressed target prefill, and speculative decode:
 
 ```mermaid
 flowchart LR
@@ -234,9 +223,9 @@ flowchart LR
     end
 ```
 
-**Step 1: Score.** Run the scorer model over the full prompt with block sparse attention. In the current implementation, each block is scored by its position in the sequence (recency heuristic), because attention-weight extraction is not wired into the pipeline yet.
+**1. Score:** Run the scorer over the full prompt with block sparse attention. Currently, blocks are scored by sequence position (recency heuristic) because attention-weight extraction is not wired into the pipeline yet.
 
-**Step 2: Select.** Apply the adaptive threshold:
+**2. Select:** Keep blocks above the adaptive threshold:
 
 ```text
 mean_score = mean(all block scores)
@@ -245,15 +234,15 @@ selected = {block b : score[b] > alpha * mean_score}
 
 **Implementation:** [`src/spec/pflash.zig`](../../src/spec/pflash.zig) (`selectBlocks`)
 
-Blocks above the threshold are kept; the rest are discarded. With `alpha=0.85` and a typical prompt, 5-15% of blocks are selected.
+At `alpha=0.85`, typical prompts keep 5-15% of blocks.
 
-**Step 3: Prefill.** Concatenate the selected spans into a compressed prompt. Run the target model's standard prefill over only those tokens. The target model's KV cache now contains the compressed context.
+**3. Prefill:** Concatenate selected spans and run standard target prefill over only those tokens.
 
-**Step 4: Decode.** Run DDTree speculative decode as normal. The KV cache has the compressed representation; attention during decode only reaches the retained blocks.
+**4. Decode:** Run DDTree speculative decode against the compressed KV cache.
 
 ### Adaptive Threshold vs Fixed Top-K
 
-The threshold `alpha * mean(scores)` adapts to prompt structure: a dense technical reference has a high mean score so more blocks are kept; a padded narrative has a low mean so nearly all boilerplate is dropped. A fixed top-K cannot distinguish these cases.
+The threshold `alpha * mean(scores)` adapts to prompt density: a dense reference has a high mean and keeps more blocks, while a padded narrative has a low mean and drops boilerplate.
 
 ```mermaid
 flowchart TD
@@ -298,7 +287,7 @@ flowchart TD
     Drop -.->|"~92% dropped\n(padded case)"| Padded
 ```
 
-Compare two prompts with alpha=0.85:
+Two 128K-token prompts at alpha=0.85:
 
 ```text
 Dense technical reference (API docs, 128K tokens):
@@ -314,7 +303,7 @@ Padded narrative with boilerplate (novel + copyright headers, 128K tokens):
   selected: ~8% of blocks (most content is irrelevant)
 ```
 
-A fixed top-K=50 would over-compress the first case and under-compress the second. The adaptive threshold naturally handles both without tuning.
+Fixed top-K=50 would over-compress the dense prompt and under-compress the padded one; the adaptive threshold handles both.
 
 ### Step-by-Step Walkthrough
 
@@ -328,21 +317,17 @@ agave target-14B.gguf \
   "You are a code reviewer. [... 60K tokens of context ...] What does this function do?"
 ```
 
-**What happens internally:**
+**Internal steps:**
 
-1. Scorer (draft-1.5B) runs a forward pass over 60K tokens using block sparse attention. This takes ~200ms instead of ~4000ms for full attention at this length.
-
-2. For each of the ~940 blocks, a score is computed from the scorer's key vectors at that position.
-
-3. Alpha threshold selects ~120 blocks (13%) -- approximately 7700 tokens. These span the function definition, its call sites, and relevant type definitions from earlier in the context.
-
-4. Target model (target-14B) prefills those 7700 tokens. TTFT is now comparable to a 7700-token prompt, not a 60K-token prompt.
-
-5. DDTree decode runs as normal, producing tokens at full target model quality.
+1. Scorer (`draft-1.5B`) runs block sparse attention over 60K tokens (~200ms vs ~4000ms for full attention).
+2. Each of the ~940 blocks is scored from the scorer's key vectors at that position.
+3. Alpha selection keeps ~120 blocks (13%, ~7700 tokens) covering the function definition, call sites, and relevant types.
+4. Target (`target-14B`) prefills those 7700 tokens (TTFT comparable to a 7700-token prompt, not 60K).
+5. DDTree decode runs at full target-model quality.
 
 ### Choosing Alpha
 
-Alpha controls the compression ratio. Lower alpha = more aggressive = faster prefill = higher risk of quality degradation.
+Lower alpha compresses more aggressively (faster prefill, higher quality risk):
 
 | Alpha | Typical selection rate | Use when |
 |-------|----------------------|----------|
@@ -351,19 +336,13 @@ Alpha controls the compression ratio. Lower alpha = more aggressive = faster pre
 | 0.70 | 5-10% | Aggressive; prompts with large irrelevant sections |
 | 0.50 | 2-5% | Very aggressive; only well-structured retrieval prompts |
 
-Selection is additionally capped by `max_kept_ratio` (default 0.20); rates above 20% require raising this cap.
+Retention is also capped by `max_kept_ratio` (default 0.20); exceeding 20% requires raising that cap.
 
-To find the right alpha for your use case:
-
-1. Start at 0.85 and evaluate output quality on representative prompts
-2. If quality is acceptable, try 0.75 and re-evaluate
-3. If quality degrades at 0.85, raise to 0.90 or 0.95
-
-There is no universal correct alpha -- it depends on how compressible your prompt content is and how sensitive your task is to dropped context.
+Tuning: start at 0.85 on representative prompts, lower toward 0.75 if quality holds, or raise to 0.90-0.95 if quality degrades. The right value depends on prompt compressibility and task sensitivity.
 
 ### Using a Separate Scorer Model
 
-By default, the `--draft-model` acts as the scorer. This is convenient but may not be optimal: the draft model is sized for producing accurate token predictions, which requires more parameters than block ranking.
+By default, `--draft-model` also scores blocks, though draft models are sized for token prediction rather than lightweight block ranking:
 
 ```bash
 # Default: draft model is also the scorer
@@ -377,16 +356,11 @@ agave target.gguf \
   "prompt"
 ```
 
-With a dedicated scorer, both models are loaded into memory simultaneously. The scorer runs once at prefill time and is then idle. The draft model then handles DDTree decode as normal.
-
-When to use a separate scorer:
-- Your draft model is already large (3B+) and scoring overhead is significant
-- You have a very small model (0.5B or less) that can identify important blocks even if its token predictions are poor
-- You want to minimize scorer latency to maximize TTFT improvement
+A dedicated scorer stays in memory alongside the draft model, runs once at prefill, then sits idle while the draft runs DDTree decode. Use one when the draft model is large (3B+), you have a tiny scorer (0.5B or less) adequate for block ranking, or you want minimum scorer latency for TTFT.
 
 ### PFlash + DDTree: Full Pipeline
 
-PFlash and DDTree are designed to compose. PFlash attacks TTFT by shrinking what the target model must prefill; DDTree attacks decode latency by drafting multiple tokens per target-model pass. Each technique targets a separate bottleneck, so their gains multiply.
+PFlash shrinks prefill (TTFT) and DDTree accelerates decode; because they target separate bottlenecks, their gains multiply:
 
 ```mermaid
 sequenceDiagram
@@ -409,7 +383,7 @@ sequenceDiagram
     end
 ```
 
-Together they address the full latency profile:
+Combined invocation:
 
 ```bash
 agave target-14B.gguf \
@@ -439,7 +413,7 @@ Accept ~3 tokens average
 Effective decode: ~35 tok/s (same as without PFlash -- TTFT improved, not tok/s)
 ```
 
-PFlash cuts TTFT; DDTree cuts generation latency. For a 128K-token prompt generating 500 tokens:
+Latency breakdown for a 128K-token prompt generating 500 tokens:
 
 ```mermaid
 flowchart LR
@@ -476,11 +450,9 @@ flowchart LR
     end
 ```
 
-The gains multiply because they target different bottlenecks: PFlash owns TTFT, DDTree owns decode throughput.
-
 ### Block Size Tuning
 
-`--pflash-block-size` controls the granularity of block selection.
+`--pflash-block-size` sets selection granularity (default 64 tokens):
 
 ```mermaid
 flowchart TD
@@ -528,17 +500,8 @@ flowchart TD
     end
 ```
 
-Smaller blocks (16-32 tokens):
-- Finer selection: can keep a single important sentence while discarding surrounding text
-- More blocks to score: slightly more scorer overhead
-- More overhead in target model prefill (more discontinuous spans)
-
-Larger blocks (64-128 tokens):
-- Coarser selection: must keep or discard whole paragraphs
-- Fewer blocks to score: faster scorer pass
-- Fewer discontinuous spans: lower prefill overhead
-
-The default of 64 tokens works well for most prompts. For highly structured prompts (code, JSON, tables) where important content is concentrated in specific lines, try 32. For long-form text where sections are the natural unit, try 128.
+- **Smaller blocks (16-32 tokens)**: finer selection (isolate single sentences), but more blocks to score and more discontinuous prefill spans; try 32 for code, JSON, or tables.
+- **Larger blocks (64-128 tokens)**: faster scoring and fewer discontinuous spans, but whole-paragraph keep/drop decisions; try 128 for long-form text.
 
 ---
 
@@ -546,48 +509,29 @@ The default of 64 tokens works well for most prompts. For highly structured prom
 
 ### Block Sparse Attention (used automatically by PFlash scorer)
 
-You do not invoke block sparse attention directly. It runs inside the PFlash scorer pass. Understanding it helps you reason about scorer accuracy:
-
-- Global blocks (first G blocks) are always accurate -- they see everything
-- Window blocks maintain local coherence
-- Blocks outside the window are invisible to non-global queries during scoring
-
-If your prompt has critical information near the end, make sure it falls within the window of at least one global block or increase G (currently not exposed as a flag -- contact the team if you need tunable G).
+Runs automatically inside the PFlash scorer (not invoked directly). Global blocks (first G) see everything, window blocks preserve local coherence, and blocks outside the window are invisible to non-global queries during scoring. Keep critical late-prompt details within a global block's window or increase G (not yet exposed as a CLI flag).
 
 ### PFlash
 
-Use when:
-- TTFT matters (user is waiting for the first token)
-- Prompts are 32K+ tokens
-- The prompt contains large amounts of potentially irrelevant content (RAG chunks, long documents, conversation history)
-
-Do not use when:
-- Prompts are short (< 8K tokens)
-- Every part of the prompt is critical (adversarial robustness testing, legal analysis)
-- You need deterministic output matching the non-PFlash path (PFlash is an approximation)
+- **Use when**: TTFT matters, prompts are 32K+ tokens, and much of the context is irrelevant (RAG chunks, long documents, conversation history).
+- **Avoid when**: prompts are short (< 8K tokens), every span is critical (adversarial robustness testing, legal analysis), or output must match non-PFlash deterministically (PFlash is approximate).
 
 ### DDTree
 
-Use when:
-- Decode throughput matters (generating hundreds of tokens)
-- A draft model is available from the same family as the target
-- Target model is large (8B+)
-
-Do not use when:
-- Generating very short outputs (< 20 tokens)
-- No draft model is available and self-spec quality is poor
+- **Use when**: decode throughput matters (hundreds of output tokens), a same-family draft model is available, and the target is large (8B+).
+- **Avoid when**: outputs are short (< 20 tokens), or no draft model exists and self-spec quality is poor.
 
 ---
 
 ## Summary
 
-Block sparse attention reduces scoring cost from O(n²) to O(n) by skipping dot products for block pairs outside the global and window pattern. PFlash uses this cheap scorer to select which KV blocks the target model must process, compressing a 128K-token prefill to 5-15K tokens while preserving the information the model will actually use. DDTree then accelerates decode. The two techniques address distinct bottlenecks and compose without interference.
+Block sparse attention cuts scoring from O(n²) to O(n) via global plus sliding-window masks. PFlash uses that scorer to shrink a 128K-token prefill to 5-15K tokens before DDTree accelerates decode, combining independent TTFT and throughput gains.
 
 ## Gotchas
 
-- **A too-aggressive alpha degrades quality silently, it never errors.** Lowering `--pflash-alpha` from 0.85 toward 0.50 keeps compiling, loading, and generating without complaint at every step. There's no assertion that the selected blocks are actually sufficient for the target model to answer correctly. The failure mode is a wrong or hallucinated answer because a load-bearing block, a constraint mentioned once, a definition referenced later, fell below the mean-relative threshold and was dropped before the target model ever saw it. PFlash gives no in-band signal that it under-selected; always re-validate output quality on representative prompts after lowering alpha (see Choosing Alpha above), rather than assuming a lower number is always a safe speed/quality trade.
-- **`max_kept_ratio` (default 0.20) is a hard ceiling, not a suggestion.** Even a prompt whose scores all cluster near the mean, where the adaptive threshold would otherwise keep 70-90% of blocks, gets capped at 20% kept. For dense, uniformly-important prompts (API references, dense technical specs), this cap can be more aggressive than the alpha value alone suggests; raising it is a separate lever from tuning alpha.
-- **Block size interacts with alpha, they aren't independent knobs.** Coarser blocks (128 tokens) force an all-or-nothing decision over a whole paragraph; a single important sentence surrounded by boilerplate can pull an otherwise-droppable block above threshold, or an important sentence can get diluted by irrelevant neighbors and pull an otherwise-keepable block below it. Tuning alpha without considering `--pflash-block-size` for the prompt's structure can produce inconsistent selection behavior across runs.
+- **Aggressive alpha degrades quality silently.** Lowering `--pflash-alpha` (e.g., 0.85 toward 0.50) never errors; dropped load-bearing constraints or definitions cause wrong or hallucinated answers with no in-band signal. Re-validate output quality on representative prompts after lowering alpha.
+- **`max_kept_ratio` (default 0.20) is a hard cap.** Even dense prompts where the adaptive threshold would keep 70-90% of blocks (API references, technical specs) are capped at 20% unless you raise `max_kept_ratio` separately from alpha.
+- **Block size interacts with alpha.** Coarser blocks (128 tokens) force paragraph-level keep/drop decisions, letting boilerplate dilute an important sentence below threshold or letting one sentence pull boilerplate above it. Tune `--pflash-block-size` alongside `--pflash-alpha` for the prompt's structure.
 
 ---
 
@@ -599,26 +543,15 @@ Block sparse attention reduces scoring cost from O(n²) to O(n) by skipping dot 
 
 ## Glossary
 
-**adaptive threshold (alpha)**, The selection criterion `alpha × mean(block_scores)` determining which blocks survive PFlash compression.
-
-**block importance score**, A per-block value indicating how relevant that block is to the model's output.
-
-**block sparse attention**, An approximation of full attention restricting which block pairs interact, reducing complexity from O(n²) to O(n).
-
-**compressed prefill**, Running the target model's standard prefill over only PFlash-selected tokens instead of the full prompt.
-
-**global block**, One of the first G token blocks that every query block attends to, typically covering the system prompt.
-
-**max_kept_ratio**, A cap (default 0.20) on the fraction of blocks PFlash can retain, preventing over-selection.
-
-**pflash-alpha**, The tunable parameter controlling PFlash compression aggressiveness (default 0.85); lower = more aggressive.
-
-**pflash-block-size**, The granularity of block selection in PFlash (default 64 tokens).
-
-**PFlash**, A speculative prefill technique using a cheap scorer to identify which KV blocks matter, then prefilling only those.
-
-**scorer model**, A small model that runs block sparse attention over the full prompt to produce per-block importance scores.
-
-**sliding window (block sparse)**, A pattern where each query block attends to ±W neighboring blocks, preserving local context.
-
-**sparsity pattern**, The combination of global blocks and sliding window determining which block pairs compute attention scores.
+- **adaptive threshold (alpha)**: Selection criterion `alpha × mean(block_scores)` determining which blocks survive PFlash compression.
+- **block importance score**: Per-block value indicating relevance to the model's output.
+- **block sparse attention**: Attention approximation restricting interacting block pairs, cutting complexity from O(n²) to O(n).
+- **compressed prefill**: Standard target prefill run over only PFlash-selected tokens.
+- **global block**: One of the first G blocks attended by every query block (typically the system prompt).
+- **max_kept_ratio**: Cap (default 0.20) on the fraction of blocks PFlash can retain.
+- **pflash-alpha**: Tunable compression threshold multiplier (default 0.85); lower is more aggressive.
+- **pflash-block-size**: Block selection granularity in PFlash (default 64 tokens).
+- **PFlash**: Speculative prefill using a cheap scorer to select and prefill only important KV blocks.
+- **scorer model**: Small model running block sparse attention over the full prompt to produce per-block importance scores.
+- **sliding window (block sparse)**: Pattern where each query block attends to ±W neighboring blocks for local context.
+- **sparsity pattern**: Combination of global blocks and sliding window determining which block pairs compute attention.

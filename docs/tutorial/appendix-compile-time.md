@@ -4,11 +4,11 @@
 
 > After this appendix you can explain `comptime` dispatch, `@embedFile`, lookup tables, and `inline else` tagged-union expansion.
 
-Zig's `comptime` feature executes code **at compile time**, generating optimized runtime code with zero overhead. Agave uses this extensively for lookup tables, feature detection, and type-specialized dispatch.
+Zig's `comptime` executes code at compile time, emitting specialized runtime code with zero overhead. Agave uses it for lookup tables, feature detection, and type-specialized dispatch.
 
 ## comptime Basics
 
-**comptime** means "computed at compile time". The compiler evaluates the expression during compilation, and the result is baked into the binary.
+`comptime` evaluates an expression during compilation and bakes the resulting constant into the binary.
 
 ```mermaid
 flowchart LR
@@ -53,16 +53,11 @@ doubled = comptime(table_size * 2)  # computed at compile time -> 512
 # the binary contains the value 512, not the multiplication
 ```
 
-**When to use comptime:**
-
-- Building lookup tables
-- Feature detection based on target platform
-- Type-level computations
-- Format string validation
+**Use cases:** lookup tables, target feature detection, type-level computation, and format-string validation.
 
 ## Lookup Tables
 
-Pre-computing values at compile time eliminates runtime arithmetic.
+Pre-computing tables at compile time eliminates runtime arithmetic.
 
 ```mermaid
 flowchart TD
@@ -109,7 +104,7 @@ flowchart TD
 
 ### FP8 E4M3 Dequantization Table
 
-**Naive approach** (runtime conversion):
+Runtime conversion costs ~20-30 instructions per call (bit shifts, branches, float arithmetic, `pow()`):
 
 ```text
 fp8e4m3ToF32(val):                    # naive, runtime conversion
@@ -127,9 +122,7 @@ fp8e4m3ToF32(val):                    # naive, runtime conversion
         return sign_mult * frac * 2^(exp - bias)
 ```
 
-**Cost per call:** ~20-30 instructions (bit shifts, branches, floating-point arithmetic, `pow()` call).
-
-**Optimized approach** (comptime lookup table):
+A comptime lookup table cuts this to 1 instruction (a `.rodata` load), speeding up dequantization 20-30× and saving ~5-10% total GEMV time:
 
 ```text
 # build the 256-entry lookup table at compile time
@@ -146,10 +139,6 @@ fp8e4m3ToF32(val):
 
 **Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`fp8e4m3_lut`, `fp8e4m3ToF32`)
 
-**Cost per call:** 1 instruction (load from `.rodata` section).
-
-**Speedup:** 20-30× faster for the dequantization itself. In a full GEMV, this saves ~5-10% total time.
-
 ### comptime Block Syntax
 
 ```text
@@ -159,16 +148,11 @@ table: [N]T = comptime {
 }
 ```
 
-**Key points:**
-
-- `blk:` is a labeled block
-- `break :blk value` returns from the block
-- The entire block runs at compile time
-- `result` becomes a compile-time constant
+In Zig, a labeled block (`blk:`) returns a value with `break :blk value`; the entire block runs at compile time, making `result` a compile-time constant.
 
 ### IQ4_NL Dequantization Table
 
-**IQ4_NL** uses a fixed dequantization table (not computed at runtime). Length and monotonicity are verified by a unit test, not a `comptime` assert:
+**IQ4_NL** uses non-linear quantization (fine steps near zero, coarse steps for large magnitudes) for better accuracy than linear Q4, stored as a fixed table rather than computed at runtime:
 
 ```text
 iq4nl_table: [16]i8 = [
@@ -180,11 +164,9 @@ iq4nl_table: [16]i8 = [
 # val = iq4nl_table[nibble] * scale
 ```
 
-**Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`iq4nl_table`)
+**Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`iq4nl_table`, `test "iq4nl_table"`)
 
-**Why a table?** IQ4_NL uses **non-linear quantization**. The step sizes aren't uniform. Small values have fine steps, large values have coarse steps. This gives better accuracy than linear Q4.
-
-**Test verification** (`src/ops/quant.zig`):
+Length and strict monotonicity are verified by a unit test (`zig build test`), not a `comptime` assert, so a normal `zig build` will not catch a malformed table:
 
 ```text
 test "iq4nl_table":
@@ -193,13 +175,9 @@ test "iq4nl_table":
         expect(iq4nl_table[i] > iq4nl_table[i - 1])   # strictly monotonic
 ```
 
-This runs during `zig build test`, not as a `comptime` assert. If the table is malformed, the test fails, but a normal `zig build` would not catch it.
-
-**Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`test "iq4nl_table"`)
-
 ## Feature Detection
 
-Zig's `builtin` module provides platform information at comptime.
+Zig's `builtin` module exposes target platform details at comptime.
 
 ```mermaid
 flowchart LR
@@ -254,7 +232,7 @@ initBackend():
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (backend selection dispatcher)
 
-**Dead code elimination:** The compiler generates **only the code for the target platform**. If compiling for macOS, the Linux and CPU branches are **completely removed** from the binary.
+Dead code elimination emits only the active target branch; a macOS build omits the Linux and CPU branches entirely.
 
 ### CPU Feature Detection
 
@@ -270,7 +248,7 @@ gemv(...):
 
 **Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (comptime SIMD width dispatch)
 
-**Benefit:** No runtime CPU detection overhead. The compiler knows at build time which CPU features are available (based on `-mcpu` flag or target triple).
+The compiler resolves CPU features from `-mcpu` or the target triple at build time, avoiding runtime detection overhead.
 
 ### Build Options
 
@@ -287,11 +265,11 @@ MetalBackend = build_options.enable_metal
 
 **Implementation:** [`build.zig`](../../build.zig) (`-Denable-<model>` / backend toggles), [`src/backend/backend.zig`](../../src/backend/backend.zig) (`build_options` gated imports)
 
-**Effect:** If `enable_metal=false`, the Metal backend is **not compiled at all**, `@import("metal.zig")` never happens, reducing binary size and compile time.
+When `enable_metal=false`, `@import("metal.zig")` is never evaluated, cutting compile time and binary size.
 
 ## @embedFile for Kernel Source
 
-Shader source code can be embedded directly into the binary at compile time.
+`@embedFile` embeds shader source or bytecode directly into the binary at compile time.
 
 ```mermaid
 flowchart LR
@@ -372,13 +350,7 @@ init():
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`msl_source` concatenation of all 17 embedded `.metal` files)
 
-**Benefits:**
-
-1. **Single binary:** No need to ship separate `.metal` files
-2. **No file I/O:** No `std.fs.cwd().openFile()` at runtime
-3. **Compile-time concatenation:** Multiple files merged into one string at zero cost
-
-**Alternative (runtime file loading):**
+Compile-time `++` merges all 17 files into one constant string at zero runtime cost, shipping a single binary with no runtime `std.fs.cwd().openFile()`. By contrast, runtime loading requires distributing shader files alongside the binary, resolving working-directory paths, allocating and reading at startup, and handling missing-file or permission errors:
 
 ```text
 # BAD: runtime file I/O
@@ -388,18 +360,9 @@ source = readAll(file)
 defer free(source)
 ```
 
-**Problems:**
-
-- Requires shipping shader files alongside binary
-- File path resolution (where is the binary run from?)
-- Runtime allocation + I/O
-- Error handling (file not found, permission denied)
-
-**@embedFile eliminates all of these.**
-
 ### SPIR-V Binary Embedding
 
-Vulkan uses pre-compiled SPIR-V bytecode:
+Vulkan embeds pre-compiled SPIR-V bytecode (`@embedFile` handles arbitrary binary data, not just text):
 
 ```text
 gemv_spirv = embedFile("gemv.spv")
@@ -411,11 +374,9 @@ init():
 
 **Implementation:** [`src/backend/vulkan.zig`](../../src/backend/vulkan.zig) (`@embedFile` for pre-compiled SPIR-V)
 
-**SPIR-V is binary data**, `@embedFile` works with any file type, not just text.
-
 ## Type-Specialized Functions
 
-Generate different code for each type at compile time.
+Comptime parameters specialize functions per type during compilation.
 
 ### Generic Dequantization
 
@@ -433,7 +394,7 @@ dequantize(comptime T, quant, output):
 
 **Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (comptime-dispatched dequantization per format)
 
-**No runtime dispatch**, the switch is resolved at compile time, and only the relevant function is called.
+The `switch` resolves at compile time with no runtime dispatch; only the matched function is called.
 
 ```mermaid
 flowchart TD
@@ -485,7 +446,7 @@ Backend: union(cpu, metal, vulkan, cuda, rocm, webgpu)
             inline else -> |be| be.gemv(...)     # expands to one case per variant
 ```
 
-**What `inline else` does:**
+This expands at compile time to one branch per union variant:
 
 ```text
 # expands to:
@@ -500,7 +461,7 @@ switch self:
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`inline else` tagged-union dispatch)
 
-**Benefit:** Compiler sees all calls, can inline them. No function pointer indirection.
+Because every call target is statically known, the compiler can inline them without function-pointer indirection.
 
 ```mermaid
 flowchart TD
@@ -552,7 +513,7 @@ flowchart TD
 
 ## Format String Validation
 
-Compile-time format string checking prevents runtime errors.
+Zig validates format strings and argument types at compile time:
 
 ```text
 # GOOD: format string validated at compile time
@@ -567,17 +528,15 @@ log.info("Temperature: {d}", ["0.5"])
 # error: cannot format string with 'd' (expected number)
 ```
 
-**C comparison:**
+In C, mismatched arguments fail only at runtime with a crash or garbage output:
 
 ```c
 printf("Temperature: %d, Tokens: %d\n", temp);  // Runtime crash or garbage
 ```
 
-Zig catches this at compile time.
-
 ## Comptime Assertions
 
-Validate assumptions at compile time.
+Validate layout and type invariants at compile time so violations halt the build.
 
 ```mermaid
 flowchart TD
@@ -636,7 +595,7 @@ comptime:
 
 **Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`q4_0_block_bytes = 18`: 2-byte scale + 16 bytes of nibbles)
 
-**Effect:** If you change `quants` to `[15]u8`, compilation fails with an assertion error.
+Changing `quants` to `[15]u8` fails compilation immediately.
 
 ### Alignment Validation
 
@@ -656,7 +615,7 @@ comptime:
 
 **Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`V8` vector type and comptime size checks)
 
-**Why?** If porting to a weird platform where `f32` isn't 32 bits, these fail at compile time instead of producing silent data corruption at runtime.
+If a target platform has unexpected primitive sizes, compilation fails instead of silently corrupting data at runtime.
 
 ## Practical Examples
 
@@ -677,11 +636,11 @@ mxfp4Lookup(nibble):
 
 **Implementation:** [`src/ops/quant.zig`](../../src/ops/quant.zig) (`mxfp4Lookup`, `nvfp4Dequant`)
 
-**Single-level lookup:** nibble → base value via literal table (no module-level symbol). For NVFP4 scaled dequantization, `nvfp4Dequant` combines `mxfp4Lookup` with a block scale.
+`mxfp4Lookup` maps a nibble to its base value through a local literal table (no module-level symbol); `nvfp4Dequant` multiplies that result by a block scale.
 
 ### Quantization Block Sizes
 
-Block byte sizes are defined as named module-level constants in `backend.zig`:
+Named module-level constants in `backend.zig` expose block byte sizes at comptime with no call overhead:
 
 ```text
 q4_0_block_bytes: usize = 18    # 2-byte scale + 16 bytes of nibbles
@@ -691,7 +650,7 @@ q6_k_block_bytes: usize = 210
 ...
 ```
 
-**Usage:** reference the constant directly by name:
+Callers reference them directly:
 
 ```text
 bytes_per_block = backend.q4_0_block_bytes    # 18
@@ -699,8 +658,6 @@ num_blocks = ceilDiv(total_bytes, backend.q4_0_block_bytes)
 ```
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`q4_0_block_bytes` and per-format block-byte constants)
-
-**Benefit:** Named constants are self-documenting, always available at comptime, and require no function call overhead.
 
 ## Performance Impact
 
@@ -720,7 +677,7 @@ num_blocks = ceilDiv(total_bytes, backend.q4_0_block_bytes)
 | IQ4_NL LUT (16 × 1 byte) | +16 bytes |
 | Embedded Metal shaders (~278 KB source) | +278 KB |
 
-**Trade-off:** Small binary size increase for significant runtime speedup.
+These trade a small binary-size increase for faster runtime execution.
 
 ## Common Patterns
 
@@ -756,7 +713,7 @@ conv_state = RingBuffer(f32, 4).init()   # 4-element f32 ring buffer
 
 **Implementation:** `causalConv1dSilu` in [`src/ops/ssm.zig`](../../src/ops/ssm.zig)
 
-**Each instantiation** (`RingBuffer(f32, 4)`, `RingBuffer(u32, 8)`) generates **separate specialized code**.
+Each instantiation (`RingBuffer(f32, 4)`, `RingBuffer(u32, 8)`) generates separate specialized code.
 
 ### Compile-Time String Manipulation
 
@@ -777,13 +734,13 @@ kernelName(comptime dtype):
 
 ### Don't Overuse comptime
 
-**BAD:** Using comptime for simple runtime values
+Avoid redundant `comptime` on plain literals:
 
 ```text
 temperature = comptime 0.7    # pointless, it's already a constant
 ```
 
-**GOOD:** Just use `const`
+Use `const` instead:
 
 ```text
 temperature: f32 = 0.7
@@ -791,7 +748,7 @@ temperature: f32 = 0.7
 
 ### Don't Compute Heavy Things at Comptime
 
-**BAD:** Large nested loops at comptime slow down compilation
+Large comptime loops can turn second-long builds into minutes:
 
 ```text
 huge_table = comptime {
@@ -801,13 +758,11 @@ huge_table = comptime {
 }
 ```
 
-**Effect:** Compilation takes minutes instead of seconds.
-
-**Better:** Use codegen (separate script generates the table, output checked into repo) or load from file at runtime.
+Generate large tables offline with a script checked into the repo, or load them at runtime.
 
 ### Don't Use comptime for Mutable State
 
-**WRONG:** This doesn't work
+`comptime` produces constants, not mutable runtime state:
 
 ```text
 comptime_counter: usize = 0   # error: comptime variables can't be var
@@ -818,19 +773,17 @@ getNextId():
         return comptime_counter
 ```
 
-**comptime is for constants**, not mutable state.
-
 ## Best Practices
 
-1. **Use comptime for lookup tables** when the table is small (<10 KB) and frequently accessed
-2. **Use comptime for feature detection** to eliminate dead code
-3. **Use @embedFile for resources** that ship with the binary
-4. **Use comptime assertions** to validate invariants
-5. **Don't use comptime for runtime configuration**, use `const` or runtime parameters instead
+1. Use `comptime` for small (<10 KB), frequently accessed lookup tables.
+2. Use `comptime` feature detection to eliminate dead code.
+3. Embed shipped resources with `@embedFile`.
+4. Validate invariants with `comptime` assertions.
+5. Use `const` or runtime parameters for runtime configuration.
 
 ## Gotchas
 
-- **Verification only protects what you attach it to.** `iq4nl_table` is checked in a unit test; `Q4_0_Block`'s size check is a `comptime` assert. Adding a new lookup table or packed struct without its own test or `comptime { std.debug.assert(...) }` gets none of that protection automatically: the pattern has to be repeated deliberately at every new table.
+- **Verification only protects what you attach it to.** `iq4nl_table` is checked by a unit test and `Q4_0_Block` by a `comptime` assert. New lookup tables and packed structs receive neither check automatically; add an explicit test or `comptime { std.debug.assert(...) }` for each one.
 
 ---
 
@@ -844,26 +797,15 @@ getNextId():
 
 ## Glossary
 
-**@compileError**, A Zig builtin halting compilation with a custom error message.
-
-**@embedFile**, A Zig builtin reading a file at compile time and embedding its contents as a byte-string constant in `.rodata`.
-
-**build_options**, Compile-time configuration values set in `build.zig` and imported via `@import("build_options")`.
-
-**comptime**, Zig's compile-time execution feature: expressions evaluated during compilation whose results are baked into the binary.
-
-**comptime assertion**, A `std.debug.assert()` evaluated at compile time; failure halts compilation before producing a binary.
-
-**conditional compilation**, Using comptime feature detection (OS, CPU, build flags) to select code paths, ensuring only relevant code is compiled.
-
-**dead code elimination**, The compiler's removal of code branches that can never execute, reducing binary size.
-
-**inline else**, A Zig switch pattern expanding to separate cases per tagged-union variant at compile time, enabling inlining without vtable dispatch.
-
-**IQ4_NL**, A 4-bit non-linear quantization format using 16 non-uniformly-spaced dequantization values for better accuracy.
-
-**lookup table (LUT)**, A pre-computed array where a runtime input indexes directly into the result, replacing expensive arithmetic.
-
-**monomorphized**, When a generic function is duplicated for each type it is instantiated with, producing separate optimized copies.
-
-**.rodata**, The read-only data section of an executable; compile-time constants and embedded files are stored here.
+- **`@compileError`**: Zig builtin that halts compilation with a custom error message.
+- **`@embedFile`**: Zig builtin that reads a file at compile time and embeds its bytes as a constant in `.rodata`.
+- **`build_options`**: Compile-time configuration values defined in `build.zig` and imported via `@import("build_options")`.
+- **`comptime`**: Zig's compile-time execution model; evaluated results are baked into the binary.
+- **comptime assertion**: A `std.debug.assert()` evaluated at compile time whose failure halts the build.
+- **conditional compilation**: Selecting code paths via comptime OS, CPU, or build checks so only active paths compile.
+- **dead code elimination**: Compiler removal of unreachable branches, reducing binary size.
+- **`inline else`**: Switch pattern that expands at compile time into one branch per tagged-union variant, allowing inlining without vtable dispatch.
+- **`IQ4_NL`**: 4-bit non-linear quantization format using 16 non-uniformly spaced dequantization values.
+- **lookup table (LUT)**: Pre-computed array indexed by a runtime value to replace arithmetic.
+- **monomorphized**: Generic function duplicated per instantiated type into separate specialized copies.
+- **`.rodata`**: Read-only data section of an executable holding compile-time constants and embedded files.

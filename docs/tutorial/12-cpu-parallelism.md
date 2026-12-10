@@ -1,14 +1,12 @@
 # Chapter 12: CPU Parallelism
 
-**Prerequisites:** [Chapter 9: CPU SIMD Optimization](09-cpu-simd-optimization.md) (the single-threaded GEMV loop this chapter parallelizes)
+**Prerequisites:** [Chapter 9: CPU SIMD Optimization](09-cpu-simd-optimization.md) (single-threaded GEMV loop)
 
 **Time:** ~15 min
 
 > After this chapter you can explain the futex-based thread pool, `parallelFor`, and why the main thread participates in work.
 
-Modern CPUs have 4-64 cores. A single-threaded GEMV can only saturate one core's memory bandwidth (~10-20 GB/s). The total system bandwidth is much higher (~100-400 GB/s). **Threading unlocks the full bandwidth.**
-
-Agave uses a lightweight **futex-based thread pool** that wakes workers on demand, distributes work via an atomic counter, and has the main thread participate instead of just waiting.
+Modern CPUs have 4-64 cores, yet single-threaded GEMV saturates only one core's memory bandwidth (~10-20 GB/s) out of total system bandwidth (~100-400 GB/s). Agave uses a **futex-based thread pool** that wakes persistent workers on demand, distributes work through an atomic counter, and lets the main thread participate instead of waiting.
 
 ## Code Flow
 
@@ -34,7 +32,7 @@ flowchart LR
     Small -- "no" --> Post --> Wake --> Race --> Spin --> Done
 ```
 
-One `parallelFor` call: post the work descriptor, bump the generation counter to wake sleeping workers, then the main thread joins the same atomic-counter race instead of idling. No thread is ever spawned per call; workers are created once at pool startup and sleep between calls. The rest of this chapter builds up to and past that loop.
+Each `parallelFor` call posts the work descriptor, bumps the generation counter to wake sleeping workers, and joins the same atomic-counter race on the main thread. Workers spawn once at pool startup and sleep between calls.
 
 ## Why Not Just Spawn Threads?
 
@@ -45,24 +43,16 @@ for row in 0..n_rows:
     thread.join()
 ```
 
-**Implementation:** the pool-based alternative that avoids this cost lives in [src/thread_pool.zig](../../src/thread_pool.zig); there is no per-call spawn anywhere in that file.
+**Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) uses a persistent pool with no per-call spawns.
 
-**Problems:**
-
-1. **Thread creation overhead:** 10-50 µs per spawn (GEMV row takes 1-5 µs)
-2. **No work sharing:** Fixed assignment, poor load balancing
-3. **Main thread idle:** Wastes a core
-
-**Better:** Maintain a **persistent pool** of worker threads that sleep when idle and wake on demand.
+Spawning per call fails on three counts: creation costs 10-50 µs against 1-5 µs per GEMV row, fixed assignment balances load poorly, and waiting idles the main core. A **persistent pool** keeps workers asleep until needed.
 
 ## Futex-Based Sleep/Wake
 
-A **futex** (fast userspace mutex) is a kernel primitive that lets threads sleep/wake efficiently:
+A **futex** (fast userspace mutex) sleeps and wakes threads in ~1-2 µs (vs 50+ µs to spawn):
 
-- **`futexWait(addr, expected)`**: Sleep until `*addr != expected`
-- **`futexWake(addr, n)`**: Wake up to `n` threads waiting on `addr`
-
-**Cost:** ~1-2 µs to wake a sleeping thread (vs 50+ µs to spawn a new thread).
+- **`futexWait(addr, expected)`**: sleep until `*addr != expected`.
+- **`futexWake(addr, n)`**: wake up to `n` waiters on `addr`.
 
 ```mermaid
 sequenceDiagram
@@ -93,7 +83,7 @@ sequenceDiagram
     Note over W1,W2: Back to sleep, futexWait(&generation, 1)
 ```
 
-In Zig 0.17, futex operations go through the `Io` context (threaded from `main(Init)` via `init.io`). The thread pool stores `io` at spawn time and uses `io.futexWaitUncancelable(u32, &generation.raw, expected)` / `io.futexWake(u32, &generation.raw, n)` instead of the old `std.Thread.Futex` API. The `u32` type and `.raw` address are required: the atomic wraps the futex word.
+In Zig 0.17, futex operations go through `Io` (from `main(Init)` via `init.io`), replacing `std.Thread.Futex`. The pool stores `io` at spawn time and calls `io.futexWaitUncancelable(u32, &generation.raw, expected)` / `io.futexWake(u32, &generation.raw, n)`, passing `u32` and `.raw` because the atomic wraps the futex word.
 
 ### Generation Counter Pattern
 
@@ -118,13 +108,11 @@ Worker loop:
 
 **Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) (`ThreadPool.generation`, `workerLoop`).
 
-**Key insight:** Workers sleep on the `generation` variable. When new work arrives, the main thread bumps `generation` and wakes all workers. Workers see the new value and start processing.
-
-**Why `local_gen` starts at 0?** Late-starting workers (thread creation is async) will see a non-zero `generation` immediately and proceed without missing the wake.
+Workers sleep on `generation`; bumping it and waking all workers starts the next batch. Starting `local_gen` at 0 ensures late-starting workers (since thread creation is async) see a non-zero `generation` immediately and never miss the wake.
 
 ## Work Distribution: Atomic Counter
 
-Instead of pre-assigning rows to threads, use an **atomic counter** that threads increment to grab the next chunk. Each thread races to claim the next available chunk by atomically advancing the counter, no coordinator needed.
+Instead of pre-assigning rows, threads atomically increment a shared counter to grab the next chunk without a coordinator.
 
 ```mermaid
 flowchart LR
@@ -180,17 +168,11 @@ doWork(pool):
 
 **Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) (`doWork`).
 
-**Benefits:**
-
-- **Dynamic load balancing:** Fast threads grab more chunks
-- **No synchronization barrier:** Threads grab work independently
-- **Cache-friendly:** Consecutive rows processed together (grain size)
-
-**Grain size:** Too small = contention on `task_counter`. Too large = poor load balancing. Sweet spot: 4-16 rows for GEMV.
+Dynamic claiming balances load automatically (faster threads take more chunks), avoids a coordinator barrier, and keeps consecutive rows cache-local. **Grain size** trades `task_counter` contention (too small) against load imbalance (too large); 4-16 rows is the sweet spot for GEMV.
 
 ## Main Thread Participation
 
-The main thread should **not** just wait, it should do work too. Instead of sitting idle while workers run, it joins the counter race and takes chunks like any other thread, then spin-waits for the stragglers.
+Rather than sitting idle while workers run (wasting 1/8 of an 8-core CPU with 7 workers), the main thread joins the counter race and then spin-waits for stragglers.
 
 ```mermaid
 flowchart TD
@@ -259,9 +241,7 @@ parallelFor(pool, total, grain, ctx, func):
 
 **Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) (`parallelFor`).
 
-**Why participate?** If you have 8 cores and spawn 7 worker threads, the main thread sitting idle wastes 1/8 of your compute power.
-
-**Why spin-wait?** GEMV chunks are microsecond-scale. Futex wait/wake would add 1-2 µs overhead per operation, comparable to the work itself. Spinning is simpler and faster for short waits.
+Spin-waiting beats futex wait/wake here because GEMV chunks take microseconds, where 1-2 µs of futex overhead rivals the work itself.
 
 ## Thread Pool Lifecycle
 
@@ -297,7 +277,7 @@ stateDiagram-v2
 
 ## Full Thread Pool Implementation
 
-The full struct ties every piece above together: task descriptor fields, the generation counter, the active-worker count, and the shutdown flag.
+The full struct combines the task descriptor, generation counter, active-worker count, and shutdown flag:
 
 ```text
 ThreadPool struct (fields):
@@ -389,13 +369,11 @@ gemvParallel(pool, x, w, y, n, k):
   pool.parallelFor(n, grain=4, &ctx, gemvRows)
 ```
 
-**Implementation:** [src/backend/cpu.zig](../../src/backend/cpu.zig) (parallel GEMV dispatch through `ThreadPool.parallelFor`).
-
-**Performance:** On an 8-core CPU, this achieves ~6-7× speedup (not 8× due to memory bandwidth saturation and atomic contention).
+**Implementation:** [src/backend/cpu.zig](../../src/backend/cpu.zig) (parallel GEMV dispatch through `ThreadPool.parallelFor`). On an 8-core CPU, speedup reaches ~6-7× (below 8× due to memory bandwidth saturation and atomic contention).
 
 ## Memory Ordering
 
-Atomic operations have different **memory ordering** guarantees. The key question is: when one thread writes data and another reads it, how do you ensure the reader sees the writer's writes?
+**Memory ordering** controls when writes made by one thread become visible to another thread reading through an atomic operation.
 
 ```mermaid
 sequenceDiagram
@@ -418,16 +396,11 @@ sequenceDiagram
 
 ### .monotonic
 
-No synchronization, just atomicity. Use for counters: `task_counter.fetchAdd(grain, .monotonic)`.
-
-**Why monotonic?** The counter value doesn't synchronize memory, it's just work assignment. Workers don't need to see other threads' writes.
+Atomicity without memory synchronization. Used for work-assignment counters like `task_counter.fetchAdd(grain, .monotonic)` where workers do not need to synchronize other threads' writes.
 
 ### .acquire / .release
 
-**Release** (store): All prior writes become visible before this store.
-**Acquire** (load): All subsequent reads see writes that happened before the release.
-
-Use for **handoff** between threads:
+Used for thread **handoff**: a **release** store makes all prior writes visible before the store, and an **acquire** load lets subsequent reads see writes before the matching release.
 
 ```text
 Main thread (release):
@@ -444,29 +417,17 @@ Worker thread (acquire):
 
 ### .seq_cst (Sequential Consistency)
 
-Strongest guarantee, all threads see the same order of operations. **Slowest**, use only when necessary.
-
-Agave doesn't use `.seq_cst`, acquire/release is sufficient for thread pool handoff.
+Strongest and slowest ordering: all threads observe the same global order. Agave doesn't use `.seq_cst`; acquire/release is sufficient for thread pool handoff.
 
 ## Tuning Parameters
 
 ### Number of Workers
 
-`n_workers = Thread.getCpuCount() - 1`, leaving one core for the main thread.
-
-**Implementation:** [src/backend/backend.zig](../../src/backend/backend.zig) (`BackendState.init`).
-
-**Why n-1?** Main thread participates, so total threads = `n_workers + 1`.
+`n_workers = Thread.getCpuCount() - 1` ([src/backend/backend.zig](../../src/backend/backend.zig), `BackendState.init`), leaving one core for the participating main thread (`n_workers + 1` total).
 
 ### Grain Size
 
-`min_grain = 4` rows per chunk (module-level constant in [src/thread_pool.zig](../../src/thread_pool.zig)).
-
-**Heuristic:** `grain = max(min_grain, n_rows / (n_threads * 4))`
-
-- Too small → atomic contention
-- Too large → poor load balancing
-- 4× oversubscription → good load balance
+`min_grain = 4` rows per chunk ([src/thread_pool.zig](../../src/thread_pool.zig)), with heuristic `grain = max(min_grain, n_rows / (n_threads * 4))`: 4× oversubscription balances load without excessive atomic contention.
 
 ```mermaid
 flowchart LR
@@ -524,9 +485,7 @@ if total <= effective_grain:
     return
 ```
 
-**Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) (`parallelFor` early-return branch).
-
-**Why?** For tiny work (< 4 rows), threading overhead dominates. Faster to run inline.
+**Implementation:** [src/thread_pool.zig](../../src/thread_pool.zig) (`parallelFor` early-return branch). Tiny jobs (< 4 rows) run inline because threading overhead dominates.
 
 ## Gotchas
 
@@ -562,11 +521,9 @@ for ps in partial_sums: total += ps
 
 ### Pitfall 2: False Sharing
 
-BAD: `partial_sums: [8]f32` puts all 8 values (32 bytes) in half a single cache line.
+BAD: `partial_sums: [8]f32` packs all 8 values (32 bytes) into half of one 64-byte cache line, so concurrent writes **ping-pong** the line between cores.
 
-**Problem:** Cache lines are 64 bytes. Multiple threads writing to the same cache line **ping-pong** it between cores → slowdown.
-
-**Fix:** Pad to cache line size. `CacheLinePadded = struct { value: f32 align(64) }`, then `partial_sums: [8]CacheLinePadded`, so each value owns a full 64-byte line.
+**Fix:** pad each entry to a 64-byte cache line with `CacheLinePadded = struct { value: f32 align(64) }` and `partial_sums: [8]CacheLinePadded`.
 
 ```mermaid
 flowchart TB
@@ -619,15 +576,13 @@ flowchart TB
     good -->|"Core 1 writes pa[1]\nonly its own line\nis invalidated"| Solo
 ```
 
-Agave avoids this by using per-chunk reduction in the worker function, no shared array.
+Agave avoids false sharing by reducing per chunk inside the worker function with no shared array.
 
 ### Pitfall 3: Forgetting to Call spawn()
 
-BAD: `pool = ThreadPool.init(7)` only sets `n_workers`; calling `pool.parallelFor(...)` next runs inline on the main thread because no workers exist yet.
+BAD: `pool = ThreadPool.init(7)` only sets `n_workers`; calling `pool.parallelFor(...)` without spawning runs inline on the main thread.
 
-**Fix:** Call `spawn(io)` after the pool is at its final memory location: `pool = ThreadPool.init(7)`, then `pool.spawn(io)` to actually create the worker threads (`io` comes from `main(Init)`), then `defer pool.deinit()`.
-
-**Why separate?** Workers capture `pool` by pointer. If you spawn before the pool is at its final location (e.g., it's a stack local that gets moved), the pointer becomes invalid. The `io` parameter is the Zig 0.17 `Io` context needed for futex operations.
+**Fix:** once `pool` is at its final memory address, call `pool.spawn(io)` (`io` from `main(Init)` for Zig 0.17 futex calls) and `defer pool.deinit()`. Separate spawning is required because workers capture a pointer to `pool`, which would dangle if `pool` moved afterward (e.g., from a stack local).
 
 ## Performance Characteristics
 
@@ -639,21 +594,13 @@ BAD: `pool = ThreadPool.init(7)` only sets `n_workers`; calling `pool.parallelFo
 | Q4_0 GEMV (large square) | baseline | much lower latency | ~5–7× |
 | RMSNorm (hidden dim) | baseline | lower latency | ~4–6× |
 
-**Why not 14× speedup?** Memory bandwidth saturation. With a full core count, bandwidth is exhausted well before linear scaling; marginal gains from threads beyond the saturation point are small, so actual speedup plateaus in the mid single-digit range.
+**Why not 14× speedup?** Memory bandwidth saturates well before 14 cores, so extra threads add little and speedup plateaus in the mid single-digit range.
 
-**Overhead:**
+**Overhead:** ~20 µs per worker one-time creation, ~1-2 µs wake latency per parallelFor call, negligible atomic contention at grain=4.
 
-- Thread creation: ~20 µs per worker (one-time)
-- Wake latency: ~1-2 µs (per parallelFor call)
-- Atomic contention: negligible with grain=4
+**When not to parallelize:** `n_rows < 4` (inline is faster), work already on GPU, or overhead dominates (e.g., softmax with n=128).
 
-**When not to parallelize:**
-
-- `n_rows < 4` → inline faster
-- Already on GPU → CPU threading irrelevant
-- Overhead dominates (e.g., softmax with n=128)
-
-The same atomic-counter work-distribution idea scales past one machine in [Chapter 22: Distributed Inference](22-distributed-inference.md): tensor parallelism shards a layer's weights across GPUs the way `parallelFor` shards rows across CPU cores, with a network `allReduceAdd` standing in for the local reduction this chapter's workers do in-process.
+[Chapter 22: Distributed Inference](22-distributed-inference.md) scales this pattern across machines: tensor parallelism shards layer weights across GPUs like `parallelFor` shards rows across CPU cores, replacing local reduction with network `allReduceAdd`.
 
 ---
 
@@ -667,28 +614,28 @@ The same atomic-counter work-distribution idea scales past one machine in [Chapt
 
 ## Glossary
 
-**cache line**, The smallest unit of data transfer between CPU cache levels; typically 64 bytes.
+**cache line**, Smallest unit of transfer between CPU cache levels; typically 64 bytes.
 
-**cache-line padding**, Inserting unused bytes so frequently-written variables by different threads occupy separate cache lines, avoiding false sharing.
+**cache-line padding**, Unused bytes separating frequently written fields into distinct cache lines to prevent false sharing.
 
-**CAS (Compare-And-Swap)**, An atomic operation that updates a value only if it currently matches an expected value; foundational for lock-free data structures.
+**CAS (Compare-And-Swap)**, Atomic operation that updates a value only if it matches an expected value; basis for lock-free structures.
 
-**cmpxchgStrong**, A CAS variant that may spuriously fail; faster on ARM, best used in retry loops.
+**cmpxchgStrong**, CAS variant that may spuriously fail; faster on ARM, best used in retry loops.
 
-**false sharing**, Performance degradation when different threads write to variables sharing the same cache line, causing cross-core invalidation.
+**false sharing**, Slowdown when threads write distinct variables in the same cache line, triggering cross-core invalidation.
 
-**fetchAdd**, An atomic operation that reads, adds, and returns the original value in one indivisible step.
+**fetchAdd**, Atomic operation that reads, adds, and returns the prior value in one step.
 
-**futex (fast userspace mutex)**, A kernel primitive for efficient thread sleep/wake without busy-waiting.
+**futex (fast userspace mutex)**, Kernel primitive for sleeping and waking threads without busy-waiting.
 
-**generation counter**, An atomic variable workers sleep on; incrementing it signals new work.
+**generation counter**, Atomic variable workers sleep on; incrementing it signals new work.
 
-**grain size**, The number of work units assigned per atomic fetch-add; controls contention vs. load balance trade-off.
+**grain size**, Work units claimed per atomic fetch-add; trades contention against load balance.
 
-**main thread participation**, The pattern where the main thread does useful work alongside pool workers instead of idly waiting.
+**main thread participation**, Running useful work on the main thread alongside workers instead of idling.
 
-**spin-wait**, Busy-looping on a condition instead of sleeping; appropriate for microsecond-scale waits.
+**spin-wait**, Busy-looping on a condition instead of sleeping; suited to microsecond waits.
 
-**spinLoopHint**, A CPU hint (`pause` on x86, `yield` on ARM) reducing power during spin-wait loops.
+**spinLoopHint**, CPU hint (`pause` on x86, `yield` on ARM) that cuts power in spin-wait loops.
 
-**thread pool**, A set of persistent worker threads that sleep when idle and wake on demand, avoiding per-operation thread creation overhead.
+**thread pool**, Persistent workers that sleep when idle and wake on demand, avoiding per-call thread creation.

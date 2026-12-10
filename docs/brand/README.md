@@ -1,9 +1,6 @@
 # Agave brand
 
-How Agave looks and talks. The chat UI tokens in
-[src/web/ui/theme.css](../../src/web/ui/theme.css) are the source of truth for
-color values; this page names them, says where each one goes, and gives the
-component and wording rules the linter enforces.
+Visual and copy rules. Color token values live in [src/web/ui/theme.css](../../src/web/ui/theme.css); this file documents usage, components, and linter-enforced conventions.
 
 <p align="center">
   <picture>
@@ -14,60 +11,42 @@ component and wording rules the linter enforces.
 
 ## The mark
 
-Five broad blades on a flat ground line, widest at the base and tapering to a
-spine tip: an agave rosette, not a leaf. Each front blade cuts a thin gap into
-the blades behind it, so the mark stays one flat color and still separates into
-leaves at 16px.
+Five broad blades on a flat ground line tapering to spine tips (an agave rosette, not a leaf). Front blades cut thin gaps into rear blades so the mark stays single-color and legible at 16px.
 
 | File | Use |
 |------|-----|
-| [mark.svg](mark.svg) | Sage mark on a dark surface (the product default) |
-| [mark-deep.svg](mark-deep.svg) | Sage Deep mark on paper and light pages |
-| [mark-sand.svg](mark-sand.svg), [mark-ink.svg](mark-ink.svg) | One-color use where green is not available |
-| [lockup-dark.svg](lockup-dark.svg), [lockup-light.svg](lockup-light.svg) | Mark, wordmark and tagline, for README heads and slides |
-| [app-icon.svg](app-icon.svg) | The mark on a Night tile: favicons, app icons, avatars |
-| [social-card.svg](social-card.svg), [social-card.png](social-card.png) | 1280x640 repository social preview (GitHub takes the PNG) |
+| [mark.svg](mark.svg) | Sage mark on dark surface (default) |
+| [mark-deep.svg](mark-deep.svg) | Sage Deep mark on light pages |
+| [mark-sand.svg](mark-sand.svg), [mark-ink.svg](mark-ink.svg) | Monochrome fallback |
+| [lockup-dark.svg](lockup-dark.svg), [lockup-light.svg](lockup-light.svg) | Mark, wordmark, tagline (README, slides) |
+| [app-icon.svg](app-icon.svg) | Mark on Night tile (favicons, app icons, avatars) |
+| [social-card.svg](social-card.svg), [social-card.png](social-card.png) | 1280x640 social preview (GitHub uses PNG) |
 
 Rules:
-
-- Clear space around the mark is at least the width of one outer blade on
-  every side. Nothing else sits inside it.
-- The mark's ground line aligns with the wordmark baseline in every lockup.
-- Minimum size: 14px wide on screen (the assistant-turn label), 10mm in print.
-- Do not outline, rotate, recolor outside the palette, add a gradient or
-  shadow, or put the mark on a photo.
-- In the UI the mark is the `Mark` component (`src/web/ui/icons.tsx`), a CSS
-  mask over `--mark` in theme.css, always decorative (`aria-hidden`) because
-  the word "agave" sits beside it.
+- Clear space: at least one outer blade width on every side.
+- Align the mark's ground line with the wordmark baseline in lockups.
+- Minimum size: 14px wide on screen (assistant-turn label), 10mm in print.
+- Never outline, rotate, recolor outside the palette, add gradients/shadows, or place on a photo.
+- In UI, use `Mark` (`src/web/ui/icons.tsx`), a CSS mask over `--mark` in `theme.css`, always `aria-hidden` beside "agave".
 
 ## Wordmark and type
 
-The wordmark is "agave" in lowercase, set in Adwaita Mono Bold (SIL Open Font
-License) and converted to outlines, so it renders the same everywhere. The
-tagline under it is Adwaita Mono Regular in capitals with wide tracking. Write
-the name as "Agave" in running text and `agave` for the binary.
+Wordmark: lowercase "agave" in outlined Adwaita Mono Bold (SIL Open Font License). Tagline: tracked uppercase Adwaita Mono Regular. Write "Agave" in prose and `agave` for the binary.
 
-The product UI uses system stacks, no web fonts, because both chat surfaces
-ship as one self-contained page:
+UI uses system fonts (no web fonts) so both chat surfaces ship self-contained:
 
 | Role | Stack | Where |
 |------|-------|-------|
-| Prose | `--font-sans`: system UI, Noto for CJK and Arabic | Model output, user turns, dialog copy |
-| Chrome | `--font-mono`: `ui-monospace`, Cascadia Code, Menlo, Consolas | Buttons, labels, badges, stats, the wordmark in headers |
+| Prose | `--font-sans`: system UI, Noto for CJK/Arabic | Model output, user turns, dialog copy |
+| Chrome | `--font-mono`: `ui-monospace`, Cascadia Code, Menlo, Consolas | Buttons, labels, badges, stats, header wordmark |
 
-The type scale has five steps, about 1.2 apart: `2xs` 11px, `xs` 12px, `sm`
-13px, `base` 15px, `lg` 18px, plus `touch` 16px for text fields in the phone
-layout (iOS zooms into anything smaller).
+Type scale (~1.2x steps): `2xs` 11px, `xs` 12px, `sm` 13px, `base` 15px, `lg` 18px, plus `touch` 16px for phone inputs (prevents iOS auto-zoom).
 
 ## Color
 
 ![Agave palette](palette.svg)
 
-The product follows the reader's system color scheme. Dark is desert night:
-warm near-blacks, amber for every action, sage for the mark. Light is paper:
-warm off-white surfaces, a deeper amber, and the deep sage mark. Both schemes
-set the same tokens, in `@theme` (dark) and a `prefers-color-scheme: light`
-block (light) in theme.css, so no component knows which scheme it is in.
+Follows system color scheme via shared tokens in `@theme` (dark: desert night) and `prefers-color-scheme: light` (light: paper) in `theme.css`, keeping components scheme-agnostic.
 
 | Token (theme.css) | Dark | Light | Use | Measured (dark / light) |
 |-------------------|------|-------|-----|-------------------------|
@@ -86,72 +65,49 @@ block (light) in theme.css, so no component knows which scheme it is in.
 | `scrim` | `rgb(26 23 20 / 0.6)` | `rgb(42 37 34 / 0.45)` | The wash behind a dialog or drawer | Each scheme's own near-black, never stock black |
 | `syntax-*` | kimbie-dark hues | darker steps of the same hues | Code in responses | 5.6:1 or better on the page |
 
-Use the token, never the hex, in UI code: `@shadcn/lint`'s `no-raw-colors` and
-`no-arbitrary-values` fail the build on a palette color or a bracketed value.
-Diagrams have their own role palette, derived from the light values, in
-[docs/CONTRIBUTING.md](../CONTRIBUTING.md#diagram-palette).
+Use tokens, never hex values, in UI code (`@shadcn/lint` `no-raw-colors` and `no-arbitrary-values` fail the build). Diagrams use their own light-derived role palette in [docs/CONTRIBUTING.md](../CONTRIBUTING.md#diagram-palette).
 
-The CLI does not use the brand colors. Terminal output sticks to the eight ANSI
-colors plus bold and dim, so it follows whatever theme the reader's terminal
-uses.
+The CLI uses the eight standard ANSI colors plus bold and dim to follow the user's terminal theme.
 
 ## Icons
 
 ![Agave icon set](icons.svg)
 
-Icons are [Lucide](https://lucide.dev) (ISC), imported only through
-[src/web/ui/icons.tsx](../../src/web/ui/icons.tsx), which names each glyph for
-the action it stands for. One action keeps one glyph on both surfaces; oxlint's
-`no-restricted-imports` rejects `lucide-react` anywhere else.
+Icons come from [Lucide](https://lucide.dev) (ISC), imported exclusively through [src/web/ui/icons.tsx](../../src/web/ui/icons.tsx) (enforced by oxlint `no-restricted-imports`), with one semantic export per action across both surfaces:
 
-- 24px grid, 2px stroke, round caps and joins, `currentColor`.
-- Size by context: `size-3.5` beside `2xs` text (message actions), `size-4`
-  beside `xs` and `sm` text (toolbar keys), `size-5` on icon-only keys.
-- Always `aria-hidden="true"`. The button carries the name, through visible text
-  or `aria-label`.
-- A new action gets a new semantic export in icons.tsx and a tile in the sheet
-  above; it does not reuse a glyph that already means something else.
+- 24px grid, 2px stroke, round caps/joins, `currentColor`.
+- Sizes: `size-3.5` beside `2xs` (message actions), `size-4` beside `xs`/`sm` (toolbar keys), `size-5` on icon-only keys.
+- Always `aria-hidden="true"`; label via button text or `aria-label`.
+- Add a new semantic export in `icons.tsx` and a tile above for new actions rather than reusing unrelated glyphs.
 
 ## Components
 
-Both chat surfaces build from the shadcn primitives in
-[src/web/ui/](../../src/web/ui/). `@shadcn/lint` runs every rule at error, and
-`no-restyle` allows only layout classes on a design-system component, so a new
-look is a new variant in the component file, not a `className` at the call
-site.
+Both chat surfaces use shadcn primitives in [src/web/ui/](../../src/web/ui/). `@shadcn/lint` enforces all rules as errors; `no-restyle` allows only layout classes at call sites, so new visual styles must be variants in the component file.
 
 | Component | Variants |
 |-----------|----------|
-| `Button` | `solid` (send), `primaryOutline` (the agave action), `ghost` (bordered chrome), `plain` (borderless toolbar key), `destructive`, `plainDestructive`, `destructiveSolid`, `floating` (over the transcript); sizes `xs`, `sm`, `default`, `lg`, `icon`, `iconSm`, `iconRound` |
+| `Button` | `solid` (send), `primaryOutline` (agave action), `ghost` (bordered chrome), `plain` (borderless toolbar key), `destructive`, `plainDestructive`, `destructiveSolid`, `floating` (over transcript); sizes `xs`, `sm`, `default`, `lg`, `icon`, `iconSm`, `iconRound` |
 | `Input` | `font`: `sans`, `mono`; `size`: `default`, `lg` (composer, 16px on phones) |
 | `Badge` | `default`, `warning`, `primary`, `invisible` |
-| `DialogContent` | `side`: `center`, `left` (the phone drawer) |
-| `HintChip`, `HintAction` | A static hint is plain text; only the action wears a frame |
+| `DialogContent` | `side`: `center`, `left` (phone drawer) |
+| `HintChip`, `HintAction` | Static hints are plain text; only actions have frames |
 
-Every control keeps a 44px target. Borders mark controls; layout separators use
-`divider`, which is decorative.
+Keep 44px hit targets on every control. Borders mark controls; `divider` is decorative.
 
 ## Voice
 
-The product and the docs say what happens, in plain words, and stop.
+State what happens plainly and stop.
 
-- Name the mechanism and the number: "23 tok, 4.6 tok/s", not "blazing fast".
-- Status text states the state: "Loading conversation…", "Model URL was not
-  found. Check the link."
-- No marketing adjectives and no filler: not "seamless", "robust",
-  "leverage", "cutting-edge", "comprehensive", "effortless".
-- No em dashes; use a comma, colon, period or parentheses.
-- Sentence case for headings and buttons ("New", "Export", "Clear"), lowercase
-  `agave` only in the wordmark and the header brand.
-- Honest status: the README says what is partial. The WASM build runs init,
-  parse and tokenize only, and nothing may present it as a working chat.
+- Give mechanisms and numbers: "23 tok, 4.6 tok/s", not "blazing fast".
+- State exact status: `"Loading conversation…"`, `"Model URL was not found. Check the link."`
+- No marketing adjectives, filler, or vague sales verbs.
+- No em dashes; use comma, colon, period, or parentheses.
+- Sentence case for headings and buttons ("New", "Export", "Clear"); lowercase `agave` only in wordmark and header brand.
+- Report partial status honestly: WASM runs init, parse, and tokenize only and must never present as a working chat.
 
 ## Regenerating the assets
 
-Every file here is generated by [scripts/build-brand.ts](../../scripts/build-brand.ts)
-from the mark geometry in that script, with text outlined from Adwaita Mono by
-[scripts/brand-glyphs.py](../../scripts/brand-glyphs.py). It needs `uv` and
-`rsvg-convert`:
+Generated by [scripts/build-brand.ts](../../scripts/build-brand.ts) using geometry in that script and Adwaita Mono outlines via [scripts/brand-glyphs.py](../../scripts/brand-glyphs.py). Requires `uv` and `rsvg-convert`:
 
 ```console
 $ BRAND_FONT_BOLD="$(fc-match -f '%{file}' 'Adwaita Mono:bold')" \
@@ -159,8 +115,4 @@ $ BRAND_FONT_BOLD="$(fc-match -f '%{file}' 'Adwaita Mono:bold')" \
   bun scripts/build-brand.ts
 ```
 
-It prints the `--mark` mask and the favicon data URIs last. A change to the
-mark or the icon set is not done until those are pasted into
-`src/web/ui/theme.css`, `src/web/head.html` and `web/index.html`, the web
-bundles are rebuilt (`scripts/build-web.sh`), and the new files have been
-looked at in a browser at 16px, 32px and full size.
+Copy the printed `--mark` mask and favicon data URIs into `src/web/ui/theme.css`, `src/web/head.html`, and `web/index.html`, rebuild web bundles (`scripts/build-web.sh`), and inspect in a browser at 16px, 32px, and full size.

@@ -1,15 +1,12 @@
 # DeepSeek V4 Flash: Cross-Engine Benchmark
 
 ## Hardware
-- **Apple M4 Pro**, 48GB unified memory
-- macOS 26.6, NVMe SSD (~3.5 GB/s sequential read)
-- All engines SSD-bandwidth-limited (model ≫ RAM)
+- **Apple M4 Pro**, 48GB unified memory, macOS 26.6, NVMe SSD (~3.5 GB/s sequential read)
+- All engines are SSD-bandwidth-limited (model ≫ RAM)
 
 ## Model
-- **DeepSeek-V4-Flash-0731** (290B total params, ~20B active per token via MoE)
-- 43 layers, 256 experts (6 active + 1 shared per token), 64 attention heads
-- MLA attention (K=V shared, kv_lora_rank=512), 4-stream Hyper Connections
-- CSA (ratio=4) and HCA (ratio=128) KV compressors
+- **DeepSeek-V4-Flash-0731**: 290B total params (~20B active/token via MoE), 43 layers, 256 experts (6 active + 1 shared/token), 64 attention heads
+- MLA attention (K=V shared, kv_lora_rank=512), 4-stream Hyper Connections, CSA (ratio=4) and HCA (ratio=128) KV compressors
 
 ---
 
@@ -28,13 +25,10 @@
 
 ### Key Findings
 
-1. **Only Agave and ds4 can run DS V4 Flash today.** llama.cpp b10360 crashes on the `deepseek4` architecture. MLX 0.31.1 lacks the `deepseek_v4` model module entirely (even though `mlx-community` has uploaded quantized weights).
-
-2. **On 48GB, all engines are NVMe-bound.** The bottleneck is SSD read bandwidth, not compute. Each MoE token routes through 7 experts × 43 layers = 301 expert-weight reads. With MXFP4 (~155GB), only 31% fits in the page cache → NVMe reads at ~3.5 GB/s → ~1 tok/s.
-
-3. **ds4 uses a smarter quantization strategy.** ds4's Q2 imatrix (81GB) only quantizes routed MoE experts (IQ2_XXS gate/up, Q2_K down) while keeping attention, shared experts, and output at Q8/F16. This preserves coherence at 2-bit where ggml-org's uniform Q2_K (109GB) fails. The smaller model also streams faster.
-
-4. **ds4's SSD streaming is more sophisticated.** It reserves two full routed layers for overlapped streaming prefill, auto-sizes the expert cache from available memory, supports hot-expert preloading, and has GPU-resident exact expert dispatch tables on Metal. Agave's expert cache is simpler (flat LRU with madvise, not integrated into the model's forward path).
+1. **Only Agave and ds4 run DS V4 Flash.** llama.cpp b10360 crashes on `deepseek4`; MLX 0.31.1 lacks `deepseek_v4` despite `mlx-community` weights existing.
+2. **All engines are NVMe-bound on 48GB.** Each MoE token reads 7 experts × 43 layers = 301 expert weights. With MXFP4 (~155GB), 31% fits in page cache → ~3.5 GB/s NVMe reads → ~1 tok/s.
+3. **Asymmetric quantization preserves 2-bit coherence.** ds4 Q2 imatrix (81GB) quantizes only routed experts (IQ2_XXS gate/up, Q2_K down) while keeping attention, shared experts, and output at Q8/F16, staying coherent and streaming faster than ggml-org's uniform Q2_K (109GB).
+4. **ds4's SSD streaming is more sophisticated.** It reserves two full routed layers for overlapped streaming prefill, auto-sizes the expert cache from available memory, supports hot-expert preloading, and uses GPU-resident exact expert dispatch tables on Metal. Agave's cache is simpler (flat LRU with madvise, not integrated into the model's forward path).
 
 ---
 
@@ -52,15 +46,15 @@ Run 2: "Explain quicksort in three sentences." → 64 tokens
 Expert cache: 256 slots, 0 hits, 0 misses (cold cache, no reuse across runs)
 ```
 
-Output quality: marginal. MXFP4 produces text but with drift (temperature=0.0, greedy decode). The model generates related-but-not-on-topic responses, suggesting quantization-induced confusion in the routing/attention pipeline. Higher-precision quantizations may improve this.
+Output quality: marginal. MXFP4 drifts under greedy decode (temperature=0.0), producing related but off-topic responses, suggesting quantization noise in routing/attention; higher-precision quants may help.
 
 ### Agave: After Expert Cache Integration
 
-**Changes applied:**
-1. ExpertCache wired into Ds4Model (was disconnected in main.zig)
-2. Cache-aware prefetch in ffnLayer(), skip madvise on cache hits
-3. Lookahead prefetch, prefetch next layer's popular experts after sync (2-layer lookahead was tested but proved slower due to scan overhead)
-4. Auto-sized cache from total physical RAM (3212 slots on 48GB machine)
+**Changes:**
+1. Wired ExpertCache into Ds4Model (previously disconnected in main.zig).
+2. Cache-aware prefetch in ffnLayer(), skipping madvise on hits.
+3. 1-layer lookahead prefetch of popular experts after sync (2-layer lookahead was slower from scan overhead).
+4. Auto-sized cache from total physical RAM (3212 slots on 48GB).
 
 **Results (MXFP4, `--ssd-streaming`, 3212 cache slots):**
 
@@ -86,14 +80,13 @@ Run 2: "Explain quicksort in three sentences." → 64 tokens
 
 ### Agave: MLX 2-bit DQ SafeTensors (New)
 
-**Model:** `mlx-community/DeepSeek-V4-Flash-2bit-DQ` (90GB, MLX safetensors)
-**Quantization:** Mixed 2-bit/4-bit affine (routed experts at 2-bit gs=32/64, attention/shared at 4-bit gs=64)
+**Model:** `mlx-community/DeepSeek-V4-Flash-2bit-DQ` (90GB, MLX safetensors), mixed 2-bit/4-bit affine (routed experts 2-bit gs=32/64; attention/shared 4-bit gs=64).
 
-**New capabilities implemented:**
-1. 2-bit MLX affine dequantization kernel (CPU + Metal GPU)
-2. Variable group_size support (32/64 per-tensor, inferred from scales dims)
-3. DS V4 safetensors architecture detection and tensor name mapping
-4. MLX-Q dispatch in DS V4 model (doGemv/doGemvExpert with companion tensor handling)
+**Added:**
+1. 2-bit MLX affine dequant kernel (CPU + Metal GPU)
+2. Variable group_size (32/64 per-tensor, inferred from scales dims)
+3. DS V4 safetensors arch detection and tensor name mapping
+4. MLX-Q dispatch in DS V4 (doGemv/doGemvExpert with companion tensors)
 5. CPU fast path for small f32/bf16 tensors (HC mixing weights)
 6. SSD streaming preload skip for demand-paged access
 
@@ -111,17 +104,13 @@ Run 2: "Explain quicksort in three sentences." → 64 tokens
 | MXFP4 (ggml-org) | GGUF | 155GB | 1.0 | 17.9s | baseline |
 | 2-bit DQ (mlx-community) | SafeTensors | 90GB | **6.4** | 3.2s | **6.4×** |
 
-**Why 6.4× faster:**
-- 90GB model vs 155GB → 53% fits in 48GB page cache vs 31%
-- 2-bit expert weights are 4× smaller → 4× fewer NVMe reads per token
-- 4-bit attention/shared weights preserve quality-critical paths
-- No preload step (instant start with SSD streaming)
+**Why 6.4× faster:** 90GB vs 155GB fits 53% (vs 31%) in 48GB page cache; 2-bit experts are 4× smaller (4× fewer NVMe reads/token); 4-bit attention/shared preserve quality-critical paths; skipping preload gives instant start.
 
-**Output quality:** Poor, garbled special tokens. The 2-bit DQ from mlx-community appears to be too aggressive for this model architecture. The ds4 project achieves coherent 2-bit output through imatrix-calibrated asymmetric quantization (IQ2_XXS for experts only), which is a higher-quality approach than uniform affine 2-bit.
+**Output quality:** Poor (garbled special tokens). mlx-community's uniform affine 2-bit DQ appears too aggressive here; ds4 stays coherent via imatrix-calibrated asymmetric quantization (IQ2_XXS for experts only).
 
 ### ds4 (DwarfStar): Published Reference Numbers
 
-ds4 uses its own GGUF format (incompatible with ggml-org GGUFs) with asymmetric quantization. Published benchmarks are for **model-resident** scenarios:
+ds4 uses its own GGUF format (incompatible with ggml-org GGUFs) with asymmetric quantization. Published **model-resident** numbers:
 
 | Machine | RAM | Quant | Prefill (2K ctx) | Decode | Notes |
 |---------|-----|-------|-----------------|--------|-------|
@@ -132,13 +121,11 @@ ds4 uses its own GGUF format (incompatible with ggml-org GGUFs) with asymmetric 
 | M3 Ultra | 512GB | Q4 | 449 t/s | 26.6 t/s | 12K context |
 | GB10 Spark | 128GB | Q2 imatrix | 826 t/s | 18.1 t/s | CUDA, 2K context |
 
-**SSD streaming reference** (GLM 5.2 on M5 Max 128GB, not DS V4):
-- SSD streaming: ~4.8 t/s decode
-- Tensor parallel (2× Macs): ~16.8 t/s decode
+**SSD streaming reference** (GLM 5.2, M5 Max 128GB, not DS V4): ~4.8 t/s decode; ~16.8 t/s with 2× Mac tensor parallel.
 
-No published SSD streaming numbers exist for DS V4 Flash on 48GB machines. Based on the SSD bottleneck analysis:
-- ds4 Q2 imatrix (81GB) on 48GB: expect **~2-4 tok/s** (59% in RAM vs Agave's 31%)
-- ds4 MXFP4 (145GB) on 48GB: expect **~1-2 tok/s** (33% in RAM, similar to Agave)
+No published 48GB DS V4 Flash SSD numbers exist; bottleneck estimate:
+- ds4 Q2 imatrix (81GB): **~2-4 tok/s** (59% in RAM vs Agave's 31%)
+- ds4 MXFP4 (145GB): **~1-2 tok/s** (33% in RAM, similar to Agave)
 
 ### llama.cpp: Not Supported
 
@@ -147,7 +134,7 @@ $ llama-cli -m DeepSeek-V4-Flash-0731-MXFP4-00001-of-00002.gguf -n 1 -p "hi"
 libc++abi: terminating   # crashes, deepseek4 arch not recognized
 ```
 
-llama.cpp b10360 does not support the `deepseek4` GGUF architecture. It supports DeepSeek V2/V3 (`deepseek2`) but not V4. An RFC for MoE expert caching exists but is still in design.
+llama.cpp b10360 supports DeepSeek V2/V3 (`deepseek2`) but not `deepseek4`; a MoE expert caching RFC is still in design.
 
 ### MLX (mlx-lm): Not Supported
 
@@ -156,7 +143,7 @@ llama.cpp b10360 does not support the `deepseek4` GGUF architecture. It supports
 ImportError: No module named 'mlx_lm.models.deepseek_v4'
 ```
 
-mlx-lm 0.31.1 has `deepseek_v3` and `deepseek_v32` but not `deepseek_v4`. The `transformers` library also doesn't recognize the `deepseek_v4` model type. `mlx-community` has uploaded quantized DS V4 Flash weights (2-bit, 4-bit, 8-bit) but they cannot be loaded yet.
+mlx-lm 0.31.1 has `deepseek_v3` and `deepseek_v32` but not `deepseek_v4`, and `transformers` also does not recognize `deepseek_v4`. `mlx-community` weights (2-bit, 4-bit, 8-bit) cannot be loaded yet.
 
 ---
 
@@ -176,14 +163,14 @@ mlx-lm 0.31.1 has `deepseek_v3` and `deepseek_v32` but not `deepseek_v4`. The `t
 
 ### Why ds4's Q2 works but ggml-org's Q2_K doesn't
 
-ds4's asymmetric quantization only compresses the **routed MoE experts** (which are the majority of model size) while keeping everything else at high precision. This preserves:
-- Attention projections (Q8), critical for MLA's compressed KV
-- Shared experts (Q8), always active, quality-sensitive
-- Output head (Q8), directly affects token selection
-- Hyper connection weights (F16), DS V4's novel 4-stream mixing
-- Compressor/Indexer weights (F16), CSA/HCA attention compression
+ds4 compresses only **routed MoE experts** (most of model size) and keeps quality-critical tensors at high precision:
+- Attention projections (Q8): MLA compressed KV
+- Shared experts (Q8): always active
+- Output head (Q8): token selection
+- Hyper connection weights (F16): 4-stream mixing
+- Compressor/Indexer weights (F16): CSA/HCA compression
 
-ggml-org's uniform Q2_K quantizes everything equally, destroying the precision of these quality-critical components.
+ggml-org's uniform Q2_K quantizes all tensors equally, degrading these components.
 
 ---
 
@@ -200,10 +187,10 @@ ggml-org's uniform Q2_K quantizes everything equally, destroying the precision o
 
 ### Why ds4 is faster at SSD streaming
 
-1. **Smarter cache budget.** ds4 auto-sizes the expert cache from available memory (80% working set minus non-routed weights), with explicit memory budgets. Agave also auto-sizes (system memory minus 8 GB overhead, capped at 4096 slots) and takes an explicit count via `--ssd-cache-slots`.
-2. **Overlapped prefill.** ds4 reserves two full routed layers so it can overlap SSD reads with GPU compute during prefill. Agave processes sequentially.
-3. **Hot expert preload.** ds4 auto-seeds the cache with popular experts at startup. Agave supports profile-based preloading but it's opt-in.
-4. **Smaller coherent model.** ds4's Q2 imatrix (81GB) is 48% smaller than MXFP4 (155GB), so more of the model fits in RAM and fewer SSD reads are needed per token.
+1. **Cache budget:** ds4 auto-sizes from available memory (80% working set minus non-routed weights) with explicit memory budgets; Agave auto-sizes (system memory minus 8 GB overhead, capped at 4096 slots) or takes `--ssd-cache-slots`.
+2. **Overlapped prefill:** ds4 reserves two full routed layers to overlap SSD reads with GPU compute; Agave runs prefill sequentially.
+3. **Hot expert preload:** ds4 auto-seeds popular experts at startup; Agave's profile preloading is opt-in.
+4. **Smaller coherent model:** ds4 Q2 imatrix (81GB) is 48% smaller than MXFP4 (155GB), keeping more weights in RAM and cutting SSD reads/token.
 
 ---
 
@@ -211,15 +198,11 @@ ggml-org's uniform Q2_K quantizes everything equally, destroying the precision o
 
 ### What was implemented
 
-1. **Metal IQ2_XXS GEMV kernel** (~190 lines MSL), native GPU codebook-based dequant for ds4's asymmetric Q2 imatrix model. No CPU fallback (per project rules).
-
-2. **Expert cache integration**, wired ExpertCache into Ds4Model's ffnLayer(), cache-aware madvise (skip on hits), lookahead prefetch for next layer, auto-sized from total physical RAM (3212-4096 slots on 48GB).
-
-3. **MLX 2-bit affine support**, CPU + Metal kernels for 2-bit quantization, variable group_size (32/64), DS V4 safetensors architecture detection and tensor name mapping.
-
-4. **Expert mlock pinning**, implemented but found counterproductive on 48GB (reduces page cache space, hurting overall throughput).
-
-5. **SSD streaming preload skip**, skip model preload when --ssd-streaming is active (avoids thrashing 90-155GB through 48GB page cache).
+1. **Metal IQ2_XXS GEMV kernel** (~190 lines MSL): native GPU codebook dequant for ds4 Q2 imatrix; no CPU fallback (per project rules).
+2. **Expert cache integration:** wired ExpertCache into Ds4Model ffnLayer(), skipping madvise on hits, adding next-layer lookahead prefetch, auto-sized from total physical RAM (3212-4096 slots on 48GB).
+3. **MLX 2-bit affine support:** CPU + Metal kernels, variable group_size (32/64), DS V4 safetensors arch detection and tensor mapping.
+4. **Expert mlock pinning:** counterproductive on 48GB (shrinks page cache, lowering throughput).
+5. **SSD streaming preload skip:** skips preload when --ssd-streaming is active (avoids thrashing 90-155GB through 48GB page cache).
 
 ### Key performance findings
 
@@ -234,25 +217,20 @@ ggml-org's uniform Q2_K quantizes everything equally, destroying the precision o
 
 ### Why ds4 is 5× faster than Agave (5.69 vs 1.1 tok/s)
 
-1. **GPU-resident expert dispatch**, ds4 uses Metal graph capture with expert dispatch tables, avoiding CPU-GPU synchronization per expert. Agave dispatches expert GEMVs individually from CPU.
-
-2. **Overlapped streaming prefill**, ds4 reserves 2 full routed layers in the expert cache for overlap. Agave's prefill is sequential.
-
-3. **Smaller coherent model**, ds4's Q2 imatrix (81GB) uses asymmetric quantization (IQ2_XXS experts, Q8 everything else). Agave's MXFP4 (155GB) is ~2× larger, meaning ~2× more SSD reads per token.
-
-4. **Compiled Metal graph**, ds4 compiles the full layer dispatch into a Metal graph that runs with minimal CPU overhead. Agave dispatches each GEMV as a separate Metal command.
+1. **GPU-resident expert dispatch:** Metal graph capture with expert dispatch tables avoids per-expert CPU-GPU sync; Agave dispatches expert GEMVs from CPU.
+2. **Overlapped streaming prefill:** Reserves 2 full routed layers in the expert cache; Agave prefills sequentially.
+3. **Smaller coherent model:** Asymmetric Q2 imatrix (81GB: IQ2_XXS experts, Q8 rest) vs Agave's MXFP4 (155GB, ~2× more SSD reads/token).
+4. **Compiled Metal graph:** Full layer dispatch runs in one compiled graph with minimal CPU overhead; Agave issues one Metal command per GEMV.
 
 ### Known issues
 
-1. **IQ2_XXS coherence**, Agave's Metal IQ2_XXS kernel produces correct L2 norms but garbled text output. The codebook tables match ds4/llama.cpp. The issue is likely subtle, possibly a sign handling or block boundary edge case.
-
-2. ~~**Intermittent Metal NaN**~~, **Fixed.** Root cause was GPU L2 cache coherency with `newBufferWithBytesNoCopy` shared-memory wraps: CPU code (HC mixing, RoPE, weighted accumulation) read stale data from Metal-written activation buffers between layers. Fix: 9 new Metal compute kernels (`ds4.metal`) move all inter-layer operations to GPU. HC fn/base/scale weights use `heapTensorData` (heap copy) instead of raw mmap pointers for Metal GPU safety. Zero CPU reads of GPU-written activation buffers in the decode loop.
-
-3. **Page cache contention**, Running multiple large models back-to-back causes page cache thrashing. Only one model should be active at a time on 48GB.
+1. **IQ2_XXS coherence:** Metal IQ2_XXS matches L2 norms and ds4/llama.cpp codebooks, but outputs garbled text (likely a sign or block-boundary edge case).
+2. ~~**Intermittent Metal NaN**~~: **Fixed.** Shared-memory `newBufferWithBytesNoCopy` caused GPU L2 coherency bugs when CPU inter-layer ops (HC mixing, RoPE, weighted accumulation) read stale Metal-written activations. Fixed by moving all inter-layer ops to 9 new Metal compute kernels (`ds4.metal`) and staging HC fn/base/scale weights via `heapTensorData` instead of raw mmap pointers; decode has zero CPU reads of GPU-written activation buffers.
+3. **Page cache contention:** Running large models back-to-back thrashes the 48GB page cache; run one model at a time.
 
 ### Metal GPU-Only Path (2026-08-19)
 
-All DS4 inter-layer operations now run on Metal GPU compute kernels:
+All DS4 inter-layer ops run on Metal GPU compute kernels:
 
 | Operation | Before (CPU) | After (Metal GPU) | Kernel |
 |-----------|-------------|-------------------|--------|
@@ -266,7 +244,7 @@ All DS4 inter-layer operations now run on Metal GPU compute kernels:
 | SDPA hd=512 turbo/Q8_0 | CPU fallback | `sdpa_fa2_turbo_hd512` | 1 TG/head |
 | Embedding broadcast | CPU memcpy | CPU memcpy (kept, 12KB, no coherency issue) | N/A |
 
-**Verified**: L0 hidden L2 norms match CPU exactly (43.822 on MLX-Q4 model). Output is bit-identical between `--backend metal` and `--backend cpu` via dedicated CpuBackend bypass.
+**Verified:** L0 hidden L2 norms match CPU (43.822 on MLX-Q4); `--backend metal` and `--backend cpu` are bit-identical via the dedicated CpuBackend bypass.
 
 ### Metal Performance (2026-08-21)
 
@@ -275,7 +253,7 @@ All DS4 inter-layer operations now run on Metal GPU compute kernels:
 | Metal + suffix | **10.7 tok/s** | **21.2 tok/s** | 14.8 | Bit-identical to CPU |
 | CPU + suffix | 10.0 tok/s | 21.5 tok/s | 14.8 | Baseline |
 
-The dedicated CpuBackend bypass (`self.cpu.*()` instead of `self.be.*()`) eliminates Metal Backend struct access during the forward pass, preventing L1 cache pollution that caused FP rounding divergence. See [DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md) for full analysis.
+Bypassing Metal dispatch (`self.cpu.*()` instead of `self.be.*()`) prevents Backend struct L1 cache pollution and FP rounding divergence. See [DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md).
 
 ---
 
@@ -283,21 +261,21 @@ The dedicated CpuBackend bypass (`self.cpu.*()` instead of `self.be.*()`) elimin
 
 ### To run DS V4 Flash on 48GB today
 
-1. **Agave with MXFP4**, works now, ~1 tok/s, marginal quality
-2. **ds4 with Q2 imatrix**, works now, likely ~2-4 tok/s, coherent output, requires downloading ds4's custom 81GB GGUF from `antirez/deepseek-v4-gguf`
+1. **Agave + MXFP4:** works now, ~1 tok/s, marginal quality.
+2. **ds4 + Q2 imatrix:** works now, ~2-4 tok/s expected, coherent; requires ds4's 81GB GGUF from `antirez/deepseek-v4-gguf`.
 
 ### To improve Agave's DS V4 performance
 
-1. ~~**Adopt asymmetric quantization**~~, only quantize routed experts, keep attention/shared/output at Q8. This is the single biggest improvement ds4 has over ggml-org GGUFs. *(not yet implemented)*
-2. **Auto-size expert cache from available memory**, were implemented: cache auto-sizes from total physical RAM (3212 slots on 48GB). Resulted in 70% hit rate and -9% total time on Run 2.
-3. **Overlap SSD reads with GPU compute**, were implemented: cache-aware prefetch skips madvise on cache hits, lookahead prefetch pre-stages next 2 layers' popular experts after sync. Resulted in -17% prefill time on Run 2.
-4. **Integrate expert cache into forward()**, were implemented: ExpertCache wired into Ds4Model and integrated into ffnLayer() dispatch decisions.
+1. ~~**Adopt asymmetric quantization**~~: quantize routed experts only, keep attention/shared/output at Q8 *(not yet implemented)*.
+2. **Auto-size expert cache from available memory:** implemented from total physical RAM (3212 slots on 48GB), reaching 70% hit rate and -9% total time on Run 2.
+3. **Overlap SSD reads with GPU compute:** implemented via cache-aware prefetch (skipping madvise on hits) and lookahead prefetch of the next 2 layers' popular experts after sync (-17% prefill on Run 2).
+4. **Integrate expert cache into forward():** implemented by wiring ExpertCache into Ds4Model and ffnLayer() dispatch.
 
-> **Note:** Decode tok/s remains fundamentally NVMe-bound at this model size (155GB on 48GB RAM). Steps 2–4 improved prefill and total time via cache hits, but per-token decode speed is limited by SSD bandwidth for the ~69% of experts not in RAM. The main improvement path forward is smaller coherent quantizations (e.g., ds4-style asymmetric Q2 imatrix at 81GB, which would fit ~59% in RAM).
+> **Note:** Decode tok/s stays NVMe-bound at 155GB on 48GB RAM (~69% of experts miss RAM). Steps 2-4 cut prefill and total time; higher decode speed requires smaller coherent quants (e.g., ds4-style 81GB asymmetric Q2 imatrix, ~59% in RAM).
 
 ### When more RAM is available (≥128GB)
 
-All engines benefit dramatically. ds4 on M5 Max 128GB achieves **39 tok/s** with the Q2 model fully resident, roughly **40× faster** than SSD streaming on 48GB.
+ds4 on M5 Max 128GB hits **39 tok/s** fully resident (~**40× faster** than 48GB SSD streaming).
 
 ---
 
@@ -345,20 +323,15 @@ Eight bugs were fixed in Agave's DS4 implementation:
 
 ---
 
----
-
 ## MLX 4-bit + Suffix Speculation Results (2026-08-18)
 
-**54 autoresearch iterations** from garbled output to 1.80× ds4 on pure CPU + NVMe SSD.
+**54 autoresearch iterations** took garbled output to 1.80× ds4 on CPU + NVMe SSD.
 
 ### Configuration
 
 - **Model:** mlx-community/DeepSeek-V4-Flash-4bit (141GB, SafeTensors, MLX-Q affine/MXFP4 mixed)
-- **Backend:** CPU only (no GPU)
-- **Speculation:** Suffix matching (is_self_draft path, 100% acceptance)
-- **Expert budget:** 3 (fallback), 4 (bonus forward)
-- **Thread pool grain:** 128
-- **Suffix max_k:** 96
+- **Backend / Speculation:** CPU only; suffix matching (is_self_draft, 100% acceptance, max_k=96)
+- **Expert budget / Thread pool:** 3 (fallback), 4 (bonus forward); grain=128
 
 ### Results (3-run stable, 2026-08-19)
 
@@ -390,24 +363,17 @@ Eight bugs were fixed in Agave's DS4 implementation:
 
 ### Key Optimizations
 
-1. **MLX 4-bit expert dequant fix** (iter 14): Three bugs, E8M0 scale decoding (was FP8 E4M3, 240× wrong magnitude), group_size=32 (was hardcoded 16), nvfp4 dtype detection (U8 scales parsed as wrong type). Without this fix, output was garbled (inf at L0 FFN).
-
-2. **Expert budget=3 for fallback forward** (iter 57): ~75% of decode rounds are zero-draft fallbacks (no suffix match, unique tokens). Each fallback runs a full model forward with all experts. Reducing from 6→3 experts saves 50% SSD reads per fallback. Gave +32-89% speedup.
-
-3. **Thread pool grain 16→128** (iter 48): Each GEMV dispatches tasks to the thread pool. With grain=16 and 32K output rows, that’s 2048 tasks per GEMV, dispatch overhead dominates. grain=128 reduces to 256 tasks, giving 6-10% improvement across all workloads.
-
-4. **Suffix max_k 48→96** (iter 20): Longer suffix draft sequences allow more tokens per round when the model generates repetitive patterns (code, structured text).
-
-5. **Special token filter** (iter 67): Exclude tokens the tokenizer marks special from suffix history (membership, not an ID range, so Gemma-style vocabularies work). Prevents suffix from echoing `<?Assistant?></think>` formatting.
-
-6. **Expert cache key fix** (iter 64): `n_routed_experts` config key (used by DS4) was missing from the metadata lookup chain. Expert LRU cache was never initialized.
+1. **MLX 4-bit expert dequant fix (iter 14):** Fixed E8M0 scale decoding (was FP8 E4M3, 240× magnitude error), group_size=32 (was hardcoded 16), and nvfp4 dtype detection (U8 scales misparsed). Eliminated inf at L0 FFN and garbled output.
+2. **Expert budget=3 on fallback forward (iter 57):** ~75% of decode rounds are zero-draft fallbacks running full forwards. Cutting 6→3 experts halves SSD reads per fallback (+32-89% speedup).
+3. **Thread pool grain 16→128 (iter 48):** Cuts GEMV tasks on 32K rows from 2048 to 256, giving 6-10% speedup across workloads.
+4. **Suffix max_k 48→96 (iter 20):** Longer drafts emit more tokens/round on repetitive code and structured text.
+5. **Special token filter (iter 67):** Excludes tokenizer-marked special tokens from suffix history (by membership, not ID range, for Gemma-style vocabularies), stopping `<?Assistant?></think>` echo.
+6. **Expert cache key fix (iter 64):** Added missing `n_routed_experts` config key so DS4 initializes its expert LRU cache.
 
 ### Quality Notes
 
-- Factual output correctly identifies Paris as the capital of France
-- No chat template echo (`<?Assistant?></think>` filtered)
-- Model-level repetition at longer sequences is inherent to 4-bit quantization
-- Baseline (no suffix) produces the highest quality output
+- Factual output correctly identifies Paris as France's capital; no chat template echo (`<?Assistant?></think>` filtered).
+- Longer-sequence repetition is inherent to 4-bit quantization; baseline (no suffix) has highest quality.
 
 ### What Didn’t Work
 
@@ -423,13 +389,13 @@ Eight bugs were fixed in Agave's DS4 implementation:
 
 ### Metal Investigation (14 iterations, autoresearch/ds4-metal branch)
 
-**Shipped infrastructure:**
+**Shipped:**
 - `gemv_mlx_q4_exact`: float4 fma pairs matching CPU NEON `@mulAdd` + pairwise `@reduce(.Add)`
 - `gemv_mxfp4_st_exact`: E8M0 + dynamic gs with vec8 accumulation
-- `prefaultLocalExperts()`: touches mmap pages before Metal `getBufRef` wraps them (GPU can't trigger page faults)
-- buf_cache no-flush on `sync()`: UMA shared memory wraps are always valid
+- `prefaultLocalExperts()`: touches mmap pages before Metal `getBufRef` (GPU cannot page-fault)
+- No buf_cache flush on `sync()`: UMA shared-memory wraps stay valid
 
-**Root cause of Metal GEMV CPU fallback:** Apple Silicon GPU FMA and CPU NEON FMA produce ~0.02% different intermediate rounding per operation. Over 43 Hyper Connection layers, this compounds to completely different first tokens. This is a **hardware-level FPU difference**, not a software bug. The ds4 reference (5.9 tok/s) uses GGUF Q2 imatrix format with Metal kernels designed for that format.
+**Root cause of Metal GEMV CPU fallback:** Hardware-level FPU difference, not a software bug. Apple Silicon GPU FMA and CPU NEON FMA differ by ~0.02% per op; across 43 Hyper Connection layers this diverges at the first token. ds4 (5.9 tok/s) uses GGUF Q2 imatrix with Metal kernels built for it.
 
 ### Reproduction
 

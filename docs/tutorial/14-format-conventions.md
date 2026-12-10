@@ -6,27 +6,17 @@
 
 > After this chapter you can explain GGUF vs SafeTensors differences, tensor naming, dimension order, and why mismatches cause silent failures.
 
-The same model can be stored in different file formats, **GGUF** (a single-file binary format designed by the llama.cpp project, optimized for mmap and quantized inference) and **SafeTensors** (a multi-file format from HuggingFace, the standard for PyTorch model distribution). They store identical weights but use **different conventions** for tensor layout, metadata keys, and even mathematical transformations.
+A model can ship as **GGUF** (llama.cpp's single-file binary format for mmap and quantized inference) or **SafeTensors** (HuggingFace's multi-file PyTorch format). Both hold identical weights but differ in tensor layout, metadata keys, and weight transforms.
 
-**Critical insight:** Using GGUF conventions on SafeTensors data (or vice versa) produces **silent correctness failures**, the model runs but outputs garbage. Agave found **6 separate bugs** when adding SafeTensors support for Qwen3.5.
+**Critical insight:** Mixing conventions causes **silent correctness failures**: the model runs but emits garbage. Adding Qwen3.5 SafeTensors support surfaced **6 separate bugs**.
 
 ## Why Formats Have Different Conventions
 
-**GGUF** is designed by llama.cpp maintainers who optimize for:
-- Mmap-friendly layout (weights in file order)
-- Quantization-first design
-- C++ naming conventions
-
-**SafeTensors** follows HuggingFace/PyTorch conventions:
-- Python/PyTorch tensor names
-- Original research paper layouts
-- JSON metadata (not binary-packed)
-
-When llama.cpp converts a HuggingFace model to GGUF, it **transforms** the data to match llama.cpp's internal conventions. Agave must **detect the format** and apply the correct convention.
+**GGUF** targets llama.cpp: mmap-friendly file order, quantization-first blocks, and C++ names. **SafeTensors** keeps HuggingFace/PyTorch tensor names, paper layouts, and JSON metadata. Converting HuggingFace weights to GGUF transforms them to llama.cpp conventions, so Agave detects the format and applies matching conventions.
 
 ## Format Detection
 
-Agave inspects the model path at startup: a directory signals SafeTensors (multiple `.safetensors` shards + `config.json`), while a single file signals GGUF. The result is a unified `Format` interface that carries the `is_safetensors` flag so all downstream code can branch on conventions without re-inspecting the path.
+At startup, a directory signals SafeTensors (`.safetensors` shards + `config.json`) and a single file signals GGUF. The unified `Format` interface carries `is_safetensors` to decouple format detection from convention selection so downstream code branches without re-checking the path.
 
 ```mermaid
 flowchart LR
@@ -83,13 +73,11 @@ Format detection by path type (directory -> SafeTensors, single file -> GGUF):
 
 **Implementation:** [`src/format/format.zig`](../../src/format/format.zig) (`Format`, `Format.VTable`, `Format.getTensor`)
 
-**Flag:** `is_safetensors` field added to Format interface to decouple format detection from convention selection.
-
 ## Convention Differences
 
 ### 1. DeltaNet Conv Output Split Order
 
-**Operation:** After causal conv1d, output is split into Q, K, V tensors. The two formats pack these slices in opposite orders inside the same flat buffer, so reading with the wrong offset silently assigns the wrong data to each projection.
+Causal conv1d output splits into Q, K, and V. GGUF and SafeTensors pack these slices in opposite orders inside the flat buffer, so the wrong offset silently scrambles projections.
 
 ```mermaid
 flowchart TD
@@ -160,7 +148,7 @@ v_buf[0..v_dim]   = conv_out[v_start..][0..v_dim]
 
 **Implementation:** [`src/backend/kernels/cpu/deltanet.zig`](../../src/backend/kernels/cpu/deltanet.zig) (conv1d output split)
 
-**Controlled by:** `kqv_order` flag in `DeltaNetParams`. The field exists to support per-format branching, but in practice it is hardcoded to `false` for both GGUF and HF SafeTensors:
+**Controlled by:** `DeltaNetParams.kqv_order`. The field supports per-format branching, though Qwen3.5 sets it to `false` for both GGUF and HF SafeTensors:
 
 ```text
 DeltaNetParams:
@@ -177,7 +165,7 @@ Model code (qwen35.zig):
 
 ### 2. DeltaNet GQA Head Mapping
 
-**Problem:** GQA maps Q heads to KV heads. Two different semantics exist. With 8 V-heads and 2 K-heads, the two formats produce completely different attention patterns even though both are "valid" GQA implementations.
+GQA maps query/V-heads to K-heads under two valid conventions that yield different attention patterns (shown for 8 V-heads, 2 K-heads):
 
 ```mermaid
 flowchart LR
@@ -222,35 +210,19 @@ flowchart LR
     V4 & V5 & V6 & V7 -->|"HF: h*2/8=1"| K1
 ```
 
-**GGUF pattern:** `0,1,0,1,0,1,0,1` (tiling, alternates every head)
-
-**SafeTensors pattern:** `0,0,0,0,1,1,1,1` (interleaved groups, contiguous blocks)
-
-**GGUF (llama.cpp TILING):** V-head maps to K-head via modulo wrapping
+**GGUF (llama.cpp tiling):** modulo wrap, yielding `0,1,0,1,0,1,0,1` for 8 V-heads and 2 K-heads:
 
 ```text
 kh = h % num_k_heads
 ```
 
-**Example:** 8 V-heads, 2 K-heads
-- V-head 0 → K-head 0 (0 % 2)
-- V-head 1 → K-head 1 (1 % 2)
-- V-head 2 → K-head 0 (2 % 2)
-- V-head 3 → K-head 1 (3 % 2)
-- Pattern: `0,1,0,1,0,1,0,1` (tiled)
-
-**SafeTensors (INTERLEAVED GROUPING):** V-heads grouped by K-head
+**SafeTensors (interleaved groups):** contiguous blocks, yielding `0,0,0,0,1,1,1,1` (V-heads 0-3 → K-head 0, V-heads 4-7 → K-head 1):
 
 ```text
 kh = h * num_k_heads / num_v_heads
 ```
 
-**Example:** 8 V-heads, 2 K-heads
-- V-heads 0-3 → K-head 0 (0×2/8 = 0)
-- V-heads 4-7 → K-head 1 (4×2/8 = 1)
-- Pattern: `0,0,0,0,1,1,1,1` (interleaved groups)
-
-**Controlled by:** Same `kqv_order` flag (GQA mapping convention follows split order convention). Since `kqv_order` is `false` for both formats in Qwen3.5, the tiling path is always used.
+**Controlled by:** `kqv_order` (same flag as split order). Because Qwen3.5 sets `kqv_order = false` for both formats, it always takes the tiling path:
 
 ```text
 kh = if p.kqv_order:
@@ -263,15 +235,15 @@ kh = if p.kqv_order:
 
 ### 3. SSM A_log Pre-Conversion
 
-**Operation:** DeltaNet state decay uses `exp(A_log * dt)`.
+DeltaNet state decay uses `exp(A_log * dt)`.
 
-**GGUF:** `A_log` is stored as `-exp(A_log)`, pre-converted by llama.cpp
+**GGUF:** llama.cpp pre-stores `-exp(A_log)` to avoid per-token `exp()`:
 
 ```text
 decay = ssm_a[h] * dt   # ssm_a already contains -exp(A_log)
 ```
 
-**SafeTensors:** `A_log` is stored raw, must convert at init
+**SafeTensors:** PyTorch stores raw `A_log` for flexibility; convert once at init:
 
 ```text
 for a in ssm_a:
@@ -292,8 +264,6 @@ if self.fmt.is_safetensors:
 ```
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (`init`, A_log conversion)
-
-**Why the difference?** llama.cpp pre-computes this to avoid calling `exp()` on every token. PyTorch stores the raw value for flexibility.
 
 ```mermaid
 flowchart TD
@@ -325,7 +295,7 @@ flowchart TD
 
 ### 4. Q/Gate Split Layout
 
-**Operation:** DeltaNet projects Q and gate together, then splits them.
+DeltaNet projects Q and gate together, then splits them. Mixing the two layouts swaps half of Q with half of gate and breaks attention.
 
 **GGUF (interleaved per head):**
 ```
@@ -358,8 +328,6 @@ else:
 ```
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (Q/gate split)
-
-**Impact:** Wrong layout → Q gets half of gate's values, gate gets half of Q's → attention completely broken.
 
 ```mermaid
 flowchart LR
@@ -394,11 +362,9 @@ flowchart LR
 
 ### 5. Gate Detection via Tensor Dimensions
 
-**Problem:** Detect whether Q projection embeds a gate by checking tensor shape. For Qwen3.5, gated Q has output dim `n_head * head_dim * 2`.
+**Problem:** Gated Q in Qwen3.5 has output dim `n_head * head_dim * 2`, but calling `numElements()` on MLX SafeTensors returns the U32 packed word count rather than logical elements, causing silent mis-detection.
 
-**Pitfall:** Calling `numElements()` on MLX SafeTensors returns U32 word count, not logical element count, so an element-count gate check silently mis-detects.
-
-**Fix:** Always read `dims[0]` (output rows), for both GGUF and SafeTensors. Agave does this in `Qwen35Model` init (`src/models/qwen35.zig`):
+**Fix:** Read `dims[0]` (output rows) for both formats (`Qwen35Model` init in `src/models/qwen35.zig`):
 
 ```text
 q_out_dim = qw.dims[0]
@@ -410,7 +376,7 @@ has_gate = (q_out_dim == expected_gate)
 
 ### 6. Norm Weight Caching (Affects Both Formats)
 
-**Problem:** Metal `getBufRef()` caches buffer wrappers by host pointer. If you modify host memory after caching, GPU reads stale data.
+**Problem:** Metal `getBufRef()` caches `MTLBuffer` wrappers by host pointer. Overwriting a reused scratch buffer leaves the GPU reading stale weights.
 
 **Bad pattern:**
 
@@ -425,7 +391,7 @@ buf2 = be.getBufRef(scratch)   # returns CACHED buffer (stale!)
 # GPU reads layer 1's norm weights, not layer 2's
 ```
 
-**Fix:** Use **per-tensor cache** instead of reusable scratch. Fixed-size array cache, no HashMap allocation, linear scan over ~200 entries:
+**Fix:** Cache a permanent f32 buffer per tensor in a fixed-size array (no HashMap allocation, linear scan over ~200 entries) so each norm weight keeps a stable pointer:
 
 ```text
 norm_cache: [max_norm_entries]NormCacheEntry
@@ -451,8 +417,6 @@ normAsF32(self, t, n):
 ```
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (`normAsF32`, `norm_cache`)
-
-**Key insight:** Each norm weight gets its own permanent f32 buffer. Metal caches the pointer → always correct data.
 
 ```mermaid
 flowchart TD
@@ -485,7 +449,7 @@ flowchart TD
 
 ## Metadata Key Mapping
 
-**GGUF and HuggingFace use different metadata key names.**
+GGUF and HuggingFace use different metadata key names.
 
 ### SSM Dimension Mappings
 
@@ -502,9 +466,7 @@ gguf_hf_meta_map = [
 
 **Implementation:** [`src/format/safetensors.zig`](../../src/format/safetensors.zig) (`gguf_hf_meta_map`)
 
-**Usage:**
-
-The map is used by `SafeTensorsDir` when looking up a GGUF-style metadata key against a `config.json`. `lookupMetaAllTranslations()` iterates `gguf_hf_meta_map`, finds the HF key for a given GGUF suffix, and returns the first matching value from the parsed JSON:
+`SafeTensorsDir` looks up GGUF-style keys in `config.json` via `lookupMetaAllTranslations()`, iterating `gguf_hf_meta_map` to return the first matching HF value:
 
 ```text
 lookupMetaAllTranslations(config_meta, key):
@@ -518,13 +480,11 @@ lookupMetaAllTranslations(config_meta, key):
 
 **Implementation:** [`src/format/safetensors.zig`](../../src/format/safetensors.zig) (`lookupMetaAllTranslations`, `SafeTensorsDir`)
 
-For GGUF files, the direction is reversed: `gguf.zig`'s `fmtGetMetaU32` translates an HF key to a GGUF suffix via `hfKeyToGgufSuffix()`, then looks up the arch-prefixed GGUF key in the binary metadata.
-
-**Example:** Qwen3.5 reads `ssm.conv_kernel` (GGUF) or `linear_conv_kernel_dim` (HF) transparently.
+For GGUF, `gguf.zig`'s `fmtGetMetaU32` reverses this via `hfKeyToGgufSuffix()` and looks up the arch-prefixed key. Qwen3.5 reads `ssm.conv_kernel` (GGUF) or `linear_conv_kernel_dim` (HF) transparently.
 
 ## Tensor Name Mapping
 
-**HuggingFace uses different tensor names than llama.cpp.** Model code always uses GGUF-style short names (e.g., `attn_qkv`, `ssm_a`). When loading SafeTensors, a translation step converts those names to the full HuggingFace path before the tensor lookup, so model logic stays format-agnostic.
+Model code always requests GGUF short names (e.g., `attn_qkv`, `ssm_a`). For SafeTensors, lookup translates them to HuggingFace paths so model logic stays format-agnostic.
 
 ```mermaid
 flowchart LR
@@ -560,7 +520,7 @@ flowchart LR
 
 ### DeltaNet Tensor Names
 
-Mapping lives in `gguf_hf_layer_map` (`src/format/safetensors.zig`): a plain array scanned linearly by `ggufToHfName` / `ggufToHfNameIter`, not a `StaticStringMap`. HF paths already include the `linear_attn.` prefix:
+`gguf_hf_layer_map` (`src/format/safetensors.zig`) is a plain array scanned linearly by `ggufToHfName` / `ggufToHfNameIter` (not a `StaticStringMap`); HF targets include the `linear_attn.` prefix:
 
 ```text
 attn_qkv   → linear_attn.in_proj_qkv
@@ -589,13 +549,11 @@ model.layers.0.linear_attn.in_proj_qkv.weight  ← has .weight
 model.layers.0.linear_attn.A_log                ← NO .weight
 ```
 
-**Translation:** private `ggufToHfName(name, buf, prefix)` writes a fully-qualified, layer-indexed HF path into `buf` (for example `model.layers.0.linear_attn.A_log` or `model.layers.0.linear_attn.dt_bias`). It never returns a bare component name.
+**Translation:** private `ggufToHfName(name, buf, prefix)` writes a full layer-indexed HF path into `buf` (e.g., `model.layers.0.linear_attn.A_log`, `model.layers.0.linear_attn.dt_bias`), never a bare component name.
 
 ## Dimension Order Normalization
 
-**GGUF stores dims reversed** (inner dimension first), while **SafeTensors stores dims in PyTorch order** (outer dimension first).
-
-Agave normalizes GGUF dimensions during parsing so `dims[0]` always means output rows, regardless of format:
+GGUF stores dims inner-first (reversed), while SafeTensors uses PyTorch outer-first order. Agave reverses GGUF dims at parse time so `dims[0]` always means output rows across all formats:
 
 ```text
 # dims reversed at parse time
@@ -611,7 +569,7 @@ for d in 0..n_dims:
 
 **Implementation:** [`src/format/gguf.zig`](../../src/format/gguf.zig) (tensor dims reversal at parse time)
 
-This means all model code can use `dims[0]` uniformly:
+Model code then reads `dims[0]` uniformly:
 
 ```text
 out_dim = tensor.dims[0]   # always the outer dimension, in model code for all formats
@@ -652,7 +610,7 @@ flowchart LR
 
 ## Testing Across Formats
 
-**Strategy:** Load the same model in both formats, compare outputs token-by-token.
+Load the same model in both formats and compare logits token-by-token:
 
 ```text
 test "qwen35 GGUF vs SafeTensors equivalence":
@@ -672,10 +630,7 @@ test "qwen35 GGUF vs SafeTensors equivalence":
 
 **Implementation:** equivalence tests in [`src/models/qwen35.zig`](../../src/models/qwen35.zig)
 
-**Catches:**
-- Wrong split order → different Q/K/V → different attention scores
-- Wrong GQA mapping → different KV lookup → different outputs
-- Missing A_log conversion → different decay → state diverges
+**Catches:** wrong split order (scrambled Q/K/V), wrong GQA mapping (wrong KV lookup), and missing `A_log` conversion (divergent state decay).
 
 ## Common Pitfalls
 
@@ -723,15 +678,15 @@ d_conv = fmt.getMetaU32("ssm.conv_kernel") orelse error MissingMeta
 
 ## GGUF 3D Expert Tensors
 
-GGUF 3D expert tensors store dimensions as `[n_experts, rows, cols]`. Per-expert byte stride = `weightBytes(dtype, dims[1] * dims[2])`. A previous bug computed `dims[0] * dims[1]` which mixed expert count into the stride.
+GGUF 3D expert tensors have shape `[n_experts, rows, cols]`. Per-expert byte stride is `weightBytes(dtype, dims[1] * dims[2])`, not `dims[0] * dims[1]` (which mixes expert count into the stride).
 
 ## SafeTensors `rope_parameters` Nesting
 
-SafeTensors `config.json` files may store rope configuration doubly nested in `text_config.rope_parameters.rope_theta`. When reading `rope_theta` from SafeTensors metadata, check the nested `rope_parameters` object inside `text_config` before falling back to the top-level key.
+SafeTensors `config.json` may nest `rope_theta` under `text_config.rope_parameters.rope_theta`; check there before falling back to the top-level key.
 
 ## mmproj GGUF: Vision Encoder Weights
 
-Multimodal models store vision encoder weights in a **separate GGUF file** (the "mmproj" file), distinct from the main language model GGUF. This keeps the text model self-contained, vision is an optional add-on.
+Multimodal models store vision encoder weights in a separate "mmproj" GGUF file so the text model stays self-contained and vision remains optional.
 
 ```mermaid
 flowchart TD
@@ -781,7 +736,7 @@ flowchart TD
 
 ### Tensor Naming
 
-Vision encoder tensors use a different prefix scheme than the main model:
+Vision tensors use `v.` for encoder layers and `mm.` for the multimodal projector into LLM embedding space:
 
 ```
 v.blk.0.attn_q.weight     , Vision transformer block 0, Q projection
@@ -794,11 +749,9 @@ mm.soft_emb_norm.weight    , Soft embedding norm (Gemma 3)
 mm.0.weight, mm.2.weight   , MLP projector layers (Qwen VL)
 ```
 
-The `v.` prefix denotes vision encoder layers, while `mm.` denotes the multimodal projection head that maps vision features into the language model's embedding dimension.
-
 ### Auto-Detection
 
-Agave auto-detects mmproj files by scanning the model directory for files matching `mmproj*.gguf`:
+Agave scans the model directory for `mmproj*.gguf` (or accepts `--mmproj path/to/mmproj.gguf`):
 
 ```text
 if mmproj_path == null and (cli.image != null or cli.serve):
@@ -810,11 +763,9 @@ if mmproj_path == null and (cli.image != null or cli.serve):
 
 **Implementation:** [`src/main.zig`](../../src/main.zig) (mmproj auto-detection)
 
-You can also specify the path explicitly with `--mmproj path/to/mmproj.gguf`.
-
 ### Key Metadata
 
-The mmproj GGUF carries its own architecture metadata under the `clip.vision` namespace:
+Metadata lives under the `clip.vision` namespace:
 
 | Metadata Key | Description | Example |
 |---|---|---|
@@ -825,29 +776,28 @@ The mmproj GGUF carries its own architecture metadata under the `clip.vision` na
 | `clip.vision.block_count` | Number of ViT transformer blocks | 27 |
 | `clip.vision.attention.head_count` | Number of attention heads | 16 |
 
-The `projection_dim` is the critical interface parameter, it must match the language model's `n_embd` so that visual embeddings can replace token embeddings in the forward pass. The vision encoder auto-detects its architecture variant (Gemma 4 SigLIP-2, Gemma 3 SigLIP, Qwen VL) from the available tensors in the mmproj file.
+`projection_dim` must match the LLM's `n_embd` so visual embeddings replace token embeddings in the forward pass. The vision encoder detects its architecture variant (Gemma 4 SigLIP-2, Gemma 3 SigLIP, Qwen VL) from the tensors present in mmproj.
 
 ## Summary: Format Checklist
 
-When adding support for a new model architecture:
+When adding a new model architecture:
 
-- [ ] Detect format via `is_safetensors` flag
-- [ ] Check if tensor split order differs (Q/K/V, Q/gate, etc.)
-- [ ] Check if GQA head mapping differs
-- [ ] Check if any tensors need init-time conversion (A_log, etc.)
-- [ ] Check if tensor names differ (use mapping)
-- [ ] Check if metadata keys differ (use mapping)
-- [ ] Check if dimension order needs normalization
-- [ ] Use per-tensor norm cache (not reusable scratch)
-- [ ] Write equivalence test (GGUF vs SafeTensors)
+- [ ] Detect format via `is_safetensors`
+- [ ] Verify tensor split order (Q/K/V, Q/gate, etc.)
+- [ ] Verify GQA head mapping
+- [ ] Check init-time conversions (`A_log`, etc.)
+- [ ] Map tensor names and metadata keys
+- [ ] Normalize dimension order
+- [ ] Use a per-tensor norm cache (not reusable scratch)
+- [ ] Add a GGUF vs SafeTensors equivalence test
 
-**Golden rule:** Same model, different format → **identical outputs**. Any divergence is a bug.
+**Golden rule:** Same model, different format → **identical outputs**; any divergence is a bug.
 
-LoRA adapter merging in [Chapter 21: LoRA Adapters](21-lora.md) leans on this same tensor-name translation: an adapter's `.lora_a`/`.lora_b` pair has to resolve to the identical base-model tensor this chapter's mapping produces, first by bare name and then with `.weight` appended, before the merge can add the right delta into the right weight.
+LoRA merging ([Chapter 21: LoRA Adapters](21-lora.md)) uses this same name mapping: each `.lora_a`/`.lora_b` pair resolves to the base tensor by bare name, then with `.weight` appended.
 
 ## Gotchas
 
-**The SafeTensors `U32` dtype string means "packed MLX-quantized data," not "32-bit unsigned integers."** `parseDType()` in [src/format/safetensors.zig](../../src/format/safetensors.zig) maps the on-disk string `"U32"` directly to `DType.mlx_q`, and the tensor's recorded `dims` describe the **packed word shape** (rows x groups-per-row), not the logical unpacked element count. `numElements()` (the product of `dims`) is correct for GGUF, where dims already describe the unpacked tensor, but for an MLX-quantized SafeTensors tensor it returns the packed word count, smaller than the true element count by the packing factor, and nothing about the call raises an error. Section 5 above is the concrete failure this causes: detecting a gated Q projection by comparing `numElements()` against an expected element count silently misdetects every MLX-quantized SafeTensors model, because the comparison checks a word count against an element-count threshold and gets a plausible-looking but wrong answer. The fix is to key detection off `dims[0]` (the output row dimension, accurate whether or not the tensor is packed) instead of `numElements()` whenever the tensor is MLX-quantized.
+**SafeTensors `"U32"` means packed MLX-quantized data, not 32-bit unsigned integers.** `parseDType()` in [src/format/safetensors.zig](../../src/format/safetensors.zig) maps `"U32"` to `DType.mlx_q`, and `dims` records the packed word shape (rows x groups-per-row) rather than unpacked elements. Unlike GGUF, `numElements()` returns the packed word count (smaller by the packing factor) with no error. As in Section 5, checking `numElements()` against an element-count threshold silently misdetects gated Q on MLX SafeTensors models; key off `dims[0]` (output rows) instead.
 
 ---
 

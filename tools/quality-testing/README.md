@@ -1,16 +1,11 @@
 # Quality Testing via NLL Scoring
 
-Compare local GGUF quality against official model outputs using token-by-token
-negative log-likelihood. This measures how much probability a local model
-assigns to each ground-truth token from the reference model.
+Score local GGUF quality against reference model outputs via token-by-token negative log-likelihood.
 
 ## Metric
 
-**Mean NLL** (negative log-likelihood): average `-log(P(correct_token))` across
-all continuation tokens. Lower = better.
-
-**Argmax accuracy**: fraction of positions where the local model's greedy
-prediction matches the reference token.
+- **Mean NLL**: average `-log(P(correct_token))` over continuation tokens (lower is better).
+- **Argmax accuracy**: fraction of positions where greedy prediction matches the reference token.
 
 ## Workflow
 
@@ -26,15 +21,11 @@ python3 tools/quality-testing/collect_continuations.py \
     --max-tokens 128
 ```
 
-Each result is appended to `continuations.jsonl` (atomically) as it arrives, and
-a rerun skips prompts that already have a successful continuation for the same
-model, so an interrupted run does not pay for the same prompt twice. Prompt
-records holding an `error` are retried on the next run.
+Results append atomically to `continuations.jsonl`. Reruns skip prompts already completed for the same model and retry records with an `error`.
 
 ### 2. Score Local Model
 
-There is **no `--eval` CLI flag** yet. Call the library from Zig (tests or a
-thin harness) after tokenizing each JSONL line:
+No `--eval` CLI flag yet. Tokenize each JSONL line and call from Zig:
 
 ```zig
 const result = eval.scoreCase(model, prompt_ids, continuation_ids) orelse return error.EvalFailed;
@@ -45,8 +36,7 @@ See [`src/eval.zig`](../../src/eval.zig) and [Chapter 24](../../docs/tutorial/24
 
 ### 3. Compare Quantizations
 
-Score the same `continuations.jsonl` against Q4 / Q8 / F16 builds with
-`scoreCase` and compare mean NLL (lower is better) and argmax accuracy.
+Score the same `continuations.jsonl` across Q4/Q8/F16 with `scoreCase`; compare mean NLL and argmax accuracy.
 
 ## Prompt File Format
 

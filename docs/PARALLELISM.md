@@ -1,10 +1,10 @@
 # Agave: Distributed Inference
 
-**Status**: PP implemented; TP FFN/expert-parallel all-reduce implemented for 2-rank pairs (`--tp 2`, `--pp 2`). Hybrid TP+PP does not launch (TP transport is skipped when `--pp > 1`). RCCL is declared, not implemented.  
-**Last verified**: 2026-09-27 (transport kinds, CLI flags, shm names and sizes, sharding entry points, and the key-file table checked against source; the benchmark table is the run recorded on it).  
+**Status**: PP and 2-rank TP FFN/expert-parallel all-reduce implemented (`--tp 2`, `--pp 2`). Hybrid TP+PP does not launch (TP transport skipped when `--pp > 1`).  
+**Last verified**: 2026-09-27 (transports, CLI flags, shm names/sizes, sharding entry points, and key files checked against source; benchmarks from the recorded run).  
 **Scope**: Tensor Parallelism (TP), Pipeline Parallelism (PP), Hybrid TP+PP, Disaggregated Prefill/Decode  
-**Transports**: TCP, POSIX Shared Memory, NCCL (RoCE RDMA), RCCL (declared, not implemented)  
-**Backends**: All GPU backends (Metal, CUDA, Vulkan, ROCm, WebGPU) + CPU
+**Transports**: TCP, POSIX Shared Memory, NCCL (RoCE RDMA); RCCL declared, not implemented  
+**Backends**: CPU, Metal, CUDA, Vulkan, ROCm, WebGPU
 
 **Tutorial:** [Distributed Inference](tutorial/22-distributed-inference.md)
 
@@ -51,16 +51,15 @@ agave model.gguf --backend vulkan --device 1   # select GPU by index
 
 ### Transport Layer
 
-All distributed communication goes through `src/parallel/transport.zig`. Four transport backends:
+All distributed communication routes through `src/parallel/transport.zig`:
 
 | Transport | Mechanism | Best For | Bandwidth |
 | :--- | :--- | :--- | :--- |
 | **TCP** | BSD sockets, full send/recv loops | Cross-node, no RDMA | ~10 Gbps |
 | **POSIX shm** | `shm_open` + `mmap`, atomic spin-wait | Same-node, zero-copy | Memory bandwidth |
 | **NCCL** | `dlopen("libnccl.so.2")`, GPU-direct | CUDA multi-GPU, RoCE RDMA | Up to 400 Gbps |
-There is no RCCL transport: `TransportKind` has only `tcp`, `shm`, and `nccl`, and `--transport rccl` is rejected as an unknown value. An implementation would mirror NCCL's API and `dlopen("librccl.so")`.
 
-Auto-selection (`--transport auto`): same-node peers (`localhost`/`127.0.0.1`) → shm, otherwise → tcp.
+No RCCL transport exists: `TransportKind` has only `tcp`, `shm`, and `nccl`, and `--transport rccl` is rejected as unknown (an implementation would mirror NCCL via `dlopen("librccl.so")`). `--transport auto` selects shm for `localhost`/`127.0.0.1`, tcp otherwise.
 
 ### Transport API
 
@@ -71,35 +70,31 @@ Transport.sendBuf(buf, n)         , PP: send activation to next stage
 Transport.recvBuf(buf, n)         , PP: receive activation from previous stage
 ```
 
-All three operations dispatch to the active transport (TCP, shm, or NCCL) internally.
+Dispatches internally to TCP, shm, or NCCL.
 
 ### NCCL Integration
 
-NCCL is loaded at runtime via `std.DynLib`, no compile-time linking, no vendored C code. Function pointers resolved: `ncclGetUniqueId`, `ncclCommInitRank`, `ncclAllReduce`, `ncclSend`, `ncclRecv`, `ncclGroupStart`, `ncclGroupEnd`, `ncclCommDestroy`.
+Loaded at runtime via `std.DynLib` (no compile-time linking or vendored C). Resolved symbols: `ncclGetUniqueId`, `ncclCommInitRank`, `ncclAllReduce`, `ncclSend`, `ncclRecv`, `ncclGroupStart`, `ncclGroupEnd`, `ncclCommDestroy`.
 
-**Initialization sequence:**
-1. TCP connection established between ranks (standard `connect`/`accept`)
-2. Rank 0 calls `ncclGetUniqueId`, sends 128-byte ID over TCP to rank 1
-3. Both ranks call `ncclCommInitRank`, **deferred** to the first NCCL operation (`allReduceAdd`, `sendBuf`, or `recvBuf`) (after CUDA kernels have initialized the primary context)
-4. After `ncclCommInitRank`, restore CUDA context via `cuCtxSetCurrent` (NCCL may change active context)
+**Init sequence:**
+1. Establish TCP connection (`connect`/`accept`).
+2. Rank 0 calls `ncclGetUniqueId` and sends the 128-byte ID to rank 1 over TCP.
+3. Both ranks call `ncclCommInitRank`, **deferred** until the first NCCL op (`allReduceAdd`, `sendBuf`, or `recvBuf`) so CUDA kernels initialize the primary context first.
+4. Restore CUDA context via `cuCtxSetCurrent` (NCCL may switch active context).
 
-**Critical requirement**: CUDA backend must use `cuDevicePrimaryCtxRetain` (not `cuCtxCreate`). NCCL's runtime API uses the primary context; a separate driver API context causes context corruption and wrong results.
+**Critical requirement**: CUDA must use `cuDevicePrimaryCtxRetain` (not `cuCtxCreate`); NCCL uses the primary context, and a separate driver API context causes corruption and wrong results.
 
-**Device pointer optimization**: When the CUDA activation cache has data dirty on GPU (written by a kernel, not yet downloaded), `allReduceAdd` passes the device pointer directly to NCCL, no host↔device copy. When data is stale (CPU fallback wrote to host), uploads to a device staging buffer first, then calls `ncclAllReduce`, then downloads result.
+**Device pointer optimization**: when the CUDA activation cache is dirty on GPU, `allReduceAdd` passes the device pointer directly to NCCL (no host↔device copy). When stale (CPU fallback wrote host memory), it uploads to a device staging buffer, calls `ncclAllReduce`, and downloads the result.
 
 ### POSIX Shared Memory
 
-Two shared memory regions per rank pair:
+Two regions per rank pair:
 - Rank 0 creates `/agave_0to1` (send), opens `/agave_1to0` (recv)
 - Rank 1 creates `/agave_1to0` (send), opens `/agave_0to1` (recv)
 
-Each region: 16 MB data + 64-byte header (`ShmHeader` with atomic `ready` flag + `size`). Spin-wait with `std.atomic.spinLoopHint()` for synchronization. Zero-copy: data written directly to shared mapping, read directly from peer's mapping.
+Each region holds 16 MB data + 64-byte header (`ShmHeader`: atomic `ready` flag + `size`), synced via spin-wait (`std.atomic.spinLoopHint()`) with zero-copy reads/writes.
 
-`shm_open` allocates out of the platform's POSIX shared-memory filesystem,
-`/dev/shm`, so that filesystem must hold `16 MiB x 2 x (world_size - 1)`: 32 MB
-for TP=2, 64 MB for TP=4. Docker mounts `/dev/shm` at 64 MB by default and
-`--read-only` does not raise it, so a containerized TP=4 run runs that
-filesystem out and `shm_open` returns `ENOSPC`. Size it explicitly:
+`shm_open` allocates from `/dev/shm`, requiring `16 MiB x 2 x (world_size - 1)` (32 MB for TP=2, 64 MB for TP=4). Docker defaults `/dev/shm` to 64 MB (`--read-only` does not raise it), causing `ENOSPC` at TP=4; size it explicitly:
 
 ```yaml
 services:
@@ -108,8 +103,7 @@ services:
       - /dev/shm:size=512m   # docker-compose.yml ships this
 ```
 
-Outside a container, `/dev/shm` is sized by the initramfs (`--shm-size=` on
-systemd's `tmpfs.mount`) and defaults to half of RAM, which is ample.
+Outside containers, `/dev/shm` defaults to half of RAM (`--shm-size=` on systemd `tmpfs.mount`).
 
 ---
 
@@ -117,64 +111,53 @@ systemd's `tmpfs.mount`) and defaults to half of RAM, which is ample.
 
 ### Weight Sharding
 
-Follows the Megatron-LM pattern, 2 all-reduces per transformer layer:
+Megatron-LM pattern (2 all-reduces per transformer layer):
+- **Attention**: Q/K/V column-parallel (`n_heads/tp_degree` heads/rank); W_o row-parallel + `allReduceAdd`.
+- **FFN (SwiGLU/GELU)**: W_gate, W_up column-parallel (`n_ff/tp_degree` columns/rank); W_down row-parallel + `allReduceAdd`.
 
-**Attention block:**
-- Q, K, V projections → **column-parallel** (each rank gets `n_heads/tp_degree` heads)
-- Output projection (W_o) → **row-parallel** (each rank holds rows, results summed)
-- One `allReduceAdd` after W_o
+Model helpers (e.g., `src/models/qwen35.zig`):
+- `shardColumnWeight(tensor, n_rows, k)`: pointer offset for this rank's column shard.
+- `shardRowWeight(tensor, n, k_total, shard_buf)`: copies row shard into contiguous buffer and calls `be.invalidateWeight()` to evict stale GPU cache entries.
 
-**FFN block (SwiGLU/GELU):**
-- W_gate, W_up → **column-parallel** (each rank gets `n_ff/tp_degree` columns)
-- W_down → **row-parallel**
-- One `allReduceAdd` after W_down
+TP degree must divide `n_heads` and `n_kv_heads` for dense FFN sharding. Embeddings are replicated; final logits compute independently per rank.
 
-**Implementation in model code** (e.g., `src/models/qwen35.zig`):
-- `shardColumnWeight(tensor, n_rows, k)`: returns pointer offset for this rank's column shard
-- `shardRowWeight(tensor, n, k_total, shard_buf)`: copies this rank's row shard into contiguous buffer, calls `be.invalidateWeight()` to evict stale GPU cache entry
-
-TP degree must divide both `n_heads` and `n_kv_heads` for dense FFN sharding. Embedding table is replicated. Final logits computed on each rank independently.
-
-**DeepSeek V4 Flash 0731** (`src/models/deepseek4.zig`) does not shard MLA heads. `--tp 2` is **expert parallel**: routed expert `eid` runs on rank `eid % tp_degree`. Shared experts run on every rank. After the weighted expert sum, `Transport.allReduceAdd` combines routed contributions; the duplicated shared-expert term is subtracted locally. Attention and hyper-connection mixing stay replicated. Requires `--peers` (or UDP discovery) so `tp_transport` is set; without a transport the rank still runs every expert.
+**DeepSeek V4 Flash 0731** (`src/models/deepseek4.zig`) does not shard MLA heads. `--tp 2` is **expert parallel**: routed expert `eid` runs on rank `eid % tp_degree`, shared experts run on every rank, `Transport.allReduceAdd` combines routed outputs, and the duplicated shared-expert term is subtracted locally. Attention and HC mixing stay replicated. Requires `--peers` (or UDP discovery) to set `tp_transport`; otherwise the rank runs all experts.
 
 ### DSpark on a pair
 
-`--spec-mode dspark` runs on every rank. Each `forward()` is a TP all-reduce or a PP round-trip, so both ranks stay in lockstep. Rank 0 prints tokens; rank 1 stays silent. Use the same prompt, `--spec-mode`, and `--spec-tokens` on both processes.
+`--spec-mode dspark` runs on every rank in lockstep (each `forward()` is a TP all-reduce or PP round-trip). Rank 0 prints; rank 1 stays silent. Match prompt, `--spec-mode`, and `--spec-tokens` on both processes.
 
 ---
 
 ### Norms
 
-RMS norm operates on the full hidden state. Current implementation: each rank computes norm on its local shard. This works because norm is applied **before** the sharded GEMV, when the hidden state is still full (after the previous layer's all-reduce).
+RMS norm runs on the full hidden state on each rank **before** sharded GEMV (state is already full after the previous layer's all-reduce).
 
 ---
 
 ## Pipeline Parallelism (PP)
 
-Layers split into `pp_degree` contiguous stages. Stage assignment: `layer * pp_degree / n_layers`.
+Layers split into `pp_degree` contiguous stages (`layer * pp_degree / n_layers`):
+- **Stage 0**: embedding lookup + first `n_layers/pp` layers
+- **Stage N-1**: remaining layers + lm_head + argmax
 
-**Stage 0** (first): embedding lookup + first `n_layers/pp` layers  
-**Stage N-1** (last): remaining layers + lm_head + argmax
-
-**Activation transfer**: hidden state vector (`n_embd × f32` = 4-32 KB) sent via `sendBuf`/`recvBuf` between stages. Tiny relative to interconnect bandwidth. DeepSeek V4 sends the 4-stream hyper-connection state (`4 × n_embd`) instead of `hidden`/`hidden2`.
+**Activation transfer**: sends hidden state (`n_embd × f32`, 4-32 KB) via `sendBuf`/`recvBuf` (DeepSeek V4 sends the 4-stream HC state, `4 × n_embd`, instead of `hidden`/`hidden2`).
 
 **Decode loop:**
-- Stage 0: forward through its layers → `sendBuf(hidden)` to stage 1 → `recvBuf(token)` from stage 1
-- Stage 1: `recvBuf(hidden)` from stage 0 → forward through its layers → argmax → `sendBuf(token)` to stage 0
+- Stage 0: local layers → `sendBuf(hidden)` to stage 1 → `recvBuf(token)` from stage 1
+- Stage 1: `recvBuf(hidden)` from stage 0 → local layers → argmax → `sendBuf(token)` to stage 0
 
-**Bubble**: During single-token decode, pipeline utilization is `1/pp_degree`. The primary benefit of PP is fitting larger models in memory, not throughput improvement.
+**Bubble**: single-token decode utilization is `1/pp_degree`; PP fits larger models in memory rather than improving throughput.
 
-**Setup is fatal on failure**: if the peer transport cannot be brought up, or no `--peers` was given and UDP discovery found no peer, the rank logs the reason and exits non-zero. It does not fall back to running every layer locally, which would silently duplicate the whole model on each rank. A bind failure names the port and errno (`could not bind the rank 0 listener to port N: ADDRINUSE`); most often the port is already taken by the peer rank's own discovery socket.
+**Setup is fatal on failure**: if peer transport fails, or `--peers` is omitted and UDP discovery finds no peer, the rank logs the reason and exits non-zero rather than silently duplicating the whole model locally. Bind failures name the port and errno (`could not bind the rank 0 listener to port N: ADDRINUSE`), usually because the peer rank's discovery socket holds that port.
 
 ---
 
 ## Disaggregated Prefill/Decode
 
-`--disagg` mode splits the workload:
-- **Rank 0 (prefill node)**: processes the prompt, builds KV cache, sends KV blocks to rank 1
-- **Rank 1 (decode node)**: receives KV cache, runs autoregressive decode
-
-KV cache transfer: sends metadata (n_blocks, block_size, n_layers) followed by per-block key/value f32 data via `sendBuf`/`recvBuf`.
+`--disagg` splits prefill and decode:
+- **Rank 0 (prefill)**: processes prompt, builds KV cache, sends metadata (n_blocks, block_size, n_layers) then per-block K/V f32 data via `sendBuf`/`recvBuf`.
+- **Rank 1 (decode)**: receives KV cache and runs autoregressive decode.
 
 ---
 
@@ -191,21 +174,19 @@ Tested on dual NVIDIA GB10 (Blackwell sm_121) nodes with 4× ConnectX NICs each,
 | Qwen3.5 9B Q4_K_M | PP=2 | NCCL RoCE | 2.2 | 100% |
 | Qwen3.5 9B Q4_K_M | TP=2 | NCCL RoCE | 1.7 | 77% |
 
-PP=2 with NCCL RoCE RDMA achieves superlinear throughput on the 0.8B model (40.2 tok/s vs 9.2 single-GPU) due to doubled memory bandwidth. TP=2 has higher overhead due to 2 all-reduces per layer.
+PP=2 over NCCL RoCE RDMA reaches 40.2 tok/s vs 9.2 single-GPU on 0.8B from doubled memory bandwidth; TP=2 pays 2 all-reduces per layer.
 
 ---
 
 ## UDP Peer Discovery
 
-Automatic peer discovery via UDP broadcast on LAN. Rank 0 broadcasts a beacon and other ranks respond with join messages. Discovery reuses the parallel group's TCP data-port base: rank 0 binds UDP `port` and broadcasts to UDP `port + 1`, where the workers bind, so tensor parallelism uses UDP 49454/49455 and pipeline parallelism UDP 49455/49456. Eliminates manual `--peers` configuration for same-subnet deployments.
+LAN UDP broadcast discovery (`src/parallel/peer_discovery.zig`) removes manual `--peers` on the same subnet. Rank 0 binds UDP `port` and broadcasts to UDP `port + 1` (workers bind there), reusing the parallel TCP base port: TP uses UDP 49454/49455, PP uses UDP 49455/49456.
 
 ```bash
 # Rank 0 broadcasts, rank 1 auto-discovers
 agave model.gguf --tp 2 --rank 0 "prompt"     # broadcasts beacon
 agave model.gguf --tp 2 --rank 1 "prompt"     # discovers rank 0
 ```
-
-Implemented in `src/parallel/peer_discovery.zig`.
 
 ---
 
@@ -222,7 +203,7 @@ Implemented in `src/parallel/peer_discovery.zig`.
 | `--list-devices` | Show available GPUs |
 | `--device N` | Select GPU by index |
 
-`--transport auto` selects shm for localhost peers, tcp otherwise. NCCL must be explicitly requested.
+`--transport auto` selects shm for localhost, tcp otherwise; NCCL requires explicit request.
 
 ---
 
@@ -231,7 +212,7 @@ Implemented in `src/parallel/peer_discovery.zig`.
 | File | Purpose |
 | :--- | :--- |
 | `src/parallel/transport.zig` | Transport layer: TCP, shm, NCCL |
-| `src/models/tp.zig` | CPU multi-rank coordinator (builds one sharded `ModelStorage` per rank, executes rank 0 only; all-reduce not implemented, no model imports it. Live sharding lives in the model files, e.g. `qwen35.zig` `shardColumnWeight`/`shardRowWeight`) |
+| `src/models/tp.zig` | CPU multi-rank coordinator (sharded `ModelStorage` per rank, runs rank 0 only; no all-reduce, unused by models. Live sharding lives in model files, e.g. `qwen35.zig` `shardColumnWeight`/`shardRowWeight`) |
 | `src/parallel/peer_discovery.zig` | UDP peer discovery (LAN broadcast/join) |
 | `src/main.zig` | CLI parsing, transport setup, NCCL wiring |
 | `src/models/qwen35.zig` | TP/PP model integration (sharding, all-reduce, send/recv) |
@@ -245,14 +226,13 @@ Implemented in `src/parallel/peer_discovery.zig`.
 ## Known Limitations
 
 - **TP degree**: must divide `n_heads` and `n_kv_heads`
-- **NCCL**: requires `libnccl.so.2` at runtime (not bundled)
-- **RCCL**: declared in `TransportKind` but not yet implemented, ROCm multi-GPU requires future work
-- **NCCL primary context**: CUDA must use `cuDevicePrimaryCtxRetain`, `cuCtxCreate` will cause context corruption after `ncclCommInitRank`
-- **K-quant CPU fallback on UMA**: Q4_K/Q5_K/Q6_K delegate to CPU on GB10 sm_121 (PTX register spilling). CPU allReduceAdd uploads to device staging buffer for NCCL
-- **PP bubble**: single-token decode has `1/pp_degree` utilization; only worthwhile for fitting larger models
-- **2 ranks only**: current transport supports rank 0 ↔ rank 1 pair. Multi-rank ring/tree not yet implemented
-- **DSpark + TP/PP**: `--spec-mode dspark` on a 2-rank pair is lockstep (`forward()` per verify). `--temperature` is ignored (greedy) so draft tokens cannot desync the pair. Tree verify (`forwardTree`) does not transfer HC activations.
-- **Attention TP**: MLA/KV stay full-replica. DS4 `--tp 2` shards routed experts only.
+- **NCCL**: requires runtime `libnccl.so.2` (not bundled); CUDA must use `cuDevicePrimaryCtxRetain` (`cuCtxCreate` corrupts context after `ncclCommInitRank`)
+- **RCCL**: declared in `TransportKind` but not yet implemented; ROCm multi-GPU requires future work
+- **K-quant CPU fallback on UMA**: Q4_K/Q5_K/Q6_K delegate to CPU on GB10 sm_121 (PTX register spilling); CPU allReduceAdd uploads to device staging buffer for NCCL
+- **PP bubble**: single-token decode has `1/pp_degree` utilization (memory-capacity trade-off)
+- **2 ranks only**: rank 0 ↔ rank 1 pair; multi-rank ring/tree not yet implemented
+- **DSpark + TP/PP**: lockstep `forward()` per verify on 2-rank pair; `--temperature` ignored (greedy) to prevent desync; `forwardTree` does not transfer HC activations
+- **Attention TP**: MLA/KV stay full-replica; DS4 `--tp 2` shards routed experts only
 
 ---
 
@@ -263,4 +243,4 @@ Implemented in `src/parallel/peer_discovery.zig`.
 - Attention TP with per-rank KV caches
 - Quantized communication (bf16/fp8 all-reduce)
 - KV cache sharing over RDMA for disaggregated serving
-- RCCL implementation for ROCm multi-GPU (transport kind declared, needs runtime integration)
+- RCCL runtime integration for ROCm multi-GPU

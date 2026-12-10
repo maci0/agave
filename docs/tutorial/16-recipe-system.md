@@ -6,9 +6,7 @@
 
 > After this chapter you can explain how recipes auto-tune per-model defaults, priority order, and how CLI flags override them.
 
-Every model + hardware combination has **different optimal settings**. A small Qwen3.5 4-bit model on Apple Silicon might run best with creative sampling (temp=0.7), while a large MoE on CPU needs conservative defaults (ctx_size=2048) to avoid OOM. Hardcoding these in model code creates **configuration sprawl**.
-
-The **recipe system** provides **proven defaults** for specific scenarios while **preserving user control**, CLI flags always override recipe values.
+Optimal inference settings depend on model and hardware: a small 4-bit Qwen3.5 on Apple Silicon suits higher-temperature sampling (temp=0.7), while a large MoE on CPU needs conservative limits (ctx_size=2048) to avoid OOM. Hardcoding defaults in model files causes **configuration sprawl**. The **recipe system** supplies tested defaults per scenario while letting CLI flags override every value.
 
 ## The Problem: Configuration Sprawl
 
@@ -28,11 +26,10 @@ cli_temp = args.temperature orelse model.default_temperature
 ```
 
 **Problems:**
-
-1. **Duplication:** Every model has its own defaults
-2. **No hardware awareness:** CPU and Metal get the same defaults (wrong)
-3. **Unmaintainable:** Changing defaults requires editing multiple files
-4. **User override is unclear:** Does `--temperature 0.5` override model default or recipe default?
+1. **Duplication:** Every model defines its own defaults.
+2. **No hardware awareness:** CPU and Metal share the same defaults.
+3. **Unmaintainable:** Updating defaults touches multiple files.
+4. **Unclear precedence:** Whether `--temperature 0.5` overrides a model or recipe default is ambiguous.
 
 ## The Solution: Data-Driven Recipes
 
@@ -53,11 +50,11 @@ Recipe:
 
 **Implementation:** [`src/recipe.zig`](../../src/recipe.zig) (`Recipe`)
 
-**Key insight:** All fields are `?T` (optional). `null` means "use the CLI default / model default".
+All fields are optional (`?T`); `null` defers to the CLI or model default.
 
 ### Recipe and Applied Data Model
 
-The `Recipe` struct holds optional fields; the resolved `Applied` struct holds concrete values after merging CLI flags, recipe defaults, and CLI baselines.
+`Recipe` holds optional fields; `Applied` holds concrete values after merging CLI flags, recipe defaults, and CLI baselines.
 
 ```mermaid
 graph TD
@@ -133,7 +130,7 @@ presets = [
 
 ### Matching Logic
 
-Each preset is tested in order against three criteria. Empty strings act as wildcards, so a preset can match any arch, any backend, or any quant independently.
+Presets are tested in order against three criteria; empty strings act as wildcards for any field.
 
 ```mermaid
 flowchart TD
@@ -186,17 +183,15 @@ Preset.matches(self, arch, be, q) -> bool:
 **Implementation:** [`src/recipe.zig`](../../src/recipe.zig) (`Recipe.match`, `Preset.matches`)
 
 **Matching rules:**
-
-- Empty string = wildcard (matches any value)
-- `arch_prefix` matches via prefix (`"qwen3"` matches `"qwen35"`)
-- `quant` matches via prefix (`"Q4"` matches `"Q4_K_M"`, `"Q4_0"`, etc.)
-- `backend` requires exact match (`"Metal"` ≠ `"metal"`)
-
-**Priority:** First match wins. Order presets from **most specific to most general**.
+- Empty string: wildcard (matches anything).
+- `arch_prefix`: prefix match (`"qwen3"` matches `"qwen35"`).
+- `quant`: prefix match (`"Q4"` matches `"Q4_K_M"`, `"Q4_0"`).
+- `backend`: exact match (`"Metal"` ≠ `"metal"`).
+- **Priority:** First match wins; order presets from most specific to most general.
 
 ## User Override Semantics
 
-**Golden rule:** User CLI flags **always** override recipe defaults. Each parameter resolves independently through a three-level priority chain.
+CLI flags always override recipe defaults. Each parameter resolves independently through a three-level priority chain:
 
 ```mermaid
 flowchart LR
@@ -358,7 +353,6 @@ applyDefaults(self: Recipe, temperature, top_p, top_k, repeat_penalty, max_token
 **Implementation:** [`src/recipe.zig`](../../src/recipe.zig) (`Recipe.applyDefaults`)
 
 **Precedence (highest to lowest):**
-
 1. **User CLI flag** (e.g., `--temperature 0.8`)
 2. **Recipe default** (e.g., `temperature = 0.6`)
 3. **CLI default** (e.g., `temperature = 0.0` for greedy)
@@ -367,7 +361,7 @@ applyDefaults(self: Recipe, temperature, top_p, top_k, repeat_penalty, max_token
 
 ### In main.zig
 
-Five sequential steps connect the model file to the final inference config. Steps 1-2 happen before CLI parsing; step 4 merges recipe values only where the user left gaps.
+Five steps connect model detection to inference config: steps 1-2 run before CLI parsing, and step 4 fills only unset user flags.
 
 ```mermaid
 sequenceDiagram
@@ -459,28 +453,21 @@ log("Temperature: " + cfg.temperature + ", Top-P: " + cfg.top_p + ", Max tokens:
 
 ### When to Add a Recipe
 
-✅ **Add a recipe when:**
+Add a recipe when:
+- Settings are tested for a model + hardware pair.
+- Optimal defaults differ significantly from global CLI defaults.
+- Users repeatedly ask which settings to use.
 
-- You've tested a model + hardware combo and found optimal settings
-- The defaults differ significantly from global CLI defaults
-- Users frequently ask "what settings should I use?"
-
-❌ **Don't add a recipe for:**
-
-- Untested configurations
-- Settings that match CLI defaults anyway
-- Personal preferences (recipes should be broadly applicable)
+Skip recipes for untested configurations, values matching CLI defaults, or personal preferences.
 
 ### Naming Conventions
 
-- **Specific recipes:** `"Qwen3.5 Q4 Metal"`, `"Gemma 27B BF16 CUDA"`
+- **Specific:** `"Qwen3.5 Q4 Metal"`, `"Gemma 27B BF16 CUDA"`
 - **Generic fallbacks:** `"CPU generic"`, `"Metal default"`
 
 ### Matching Specificity
 
-**Order from most specific to most general:**
-
-The preset array is a priority list. More constrained entries go first so they win before broader wildcards consume the match.
+Because `match()` is first-match-wins, order `presets` from most specific to most general so narrower rules match before wildcards:
 
 ```mermaid
 graph LR
@@ -524,20 +511,10 @@ presets = [
 ]
 ```
 
-**Why order matters:** First match wins. Specific recipes must come before generic ones.
-
 ### Optional vs Required Defaults
 
-**Optional fields** (leave as `null`):
-
-- Parameters the user commonly customizes (temperature, top_p)
-- Values that vary widely by use case
-
-**Provide defaults** (set explicitly):
-
-- Memory-related settings (ctx_size for large models)
-- Quality-of-life defaults (max_tokens, repeat_penalty)
-- Known optimal values (temperature for specific models)
+- **Leave `null`:** Parameters users frequently customize (`temperature`, `top_p`) or values that vary widely by use case.
+- **Set explicitly:** Memory bounds (`ctx_size` for large models), quality-of-life limits (`max_tokens`, `repeat_penalty`), and known optimal values (`temperature` for specific models).
 
 **Example:**
 
@@ -567,7 +544,7 @@ recipe = {
 }
 ```
 
-**Rationale:** CPU is slower. Limit max_tokens for faster response. Lower ctx_size to fit in L3 cache.
+**Rationale:** Limits `max_tokens` for faster CPU responses and lowers `ctx_size` to fit in L3 cache.
 
 ### DeepSeek V4 Flash (no repeat penalty)
 
@@ -588,7 +565,7 @@ recipe = {
 
 ### Computed Defaults (Future)
 
-**Potential:** Recipes could compute defaults based on available memory:
+Not implemented (recipes are static). Potential memory-based calculation:
 
 ```text
 computeCtxSize(avail_mem, model_size) -> u32:
@@ -597,28 +574,22 @@ computeCtxSize(avail_mem, model_size) -> u32:
     return min(16384, (safe_mem - model_size) / kv_per_token)
 ```
 
-**Not implemented**, recipes are currently static.
-
 ### User-Defined Recipes (Future)
 
-**Potential:** Load recipes from JSON file:
+Not implemented (recipes are compile-time). Potential JSON loading:
 
 ```bash
 ./agave model.gguf --recipe my-recipe.json "prompt"
 ```
 
-**Not implemented**, recipes are currently compile-time defined.
-
 ### Recipe Override CLI Flag (Future)
 
-**Potential:** Disable recipe matching:
+Not implemented (matching cannot yet be disabled). Potential opt-out flag:
 
 ```bash
 ./agave model.gguf --no-recipe "prompt"
 # Use pure CLI defaults, ignore all recipes
 ```
-
-**Not implemented**, currently no way to disable matching.
 
 ## Testing Recipes
 
@@ -668,29 +639,26 @@ test "user override priority":
 
 ### Recipe Philosophy
 
-1. **Recipes are suggestions, not mandates**, users always have final control
-2. **Proven defaults only**, add recipes after testing, not speculation
-3. **Document rationale**, explain why these values were chosen
+1. **Suggestions, not mandates:** Users retain final control.
+2. **Tested defaults only:** Add recipes from measurements, not guesswork.
+3. **Document rationale:** Explain why each value was chosen.
 
 ### Adding a New Recipe
 
-1. **Test the configuration** on target hardware
-2. **Benchmark throughput** and quality
-3. **Document use case** (chat, code, creative writing, etc.)
-4. **Add to presets array** in correct specificity order
-5. **Update tests** to verify matching
+1. Test on target hardware and benchmark throughput and quality.
+2. Document the use case (chat, code, creative writing).
+3. Insert into `presets` in specificity order and update matching tests.
 
 ### Maintenance
 
-- **Remove obsolete recipes** when model/hardware changes
-- **Update when defaults change** (e.g., better quantization methods)
-- **Keep it minimal**: don't add a recipe for every combination
+- Remove obsolete recipes and update entries when models, hardware, or quantization methods change.
+- Keep the preset list minimal rather than covering every combination.
 
 ## Gotchas
 
-- **Forgetting the `Overrides` bit silently breaks user control.** Writing a user's CLI value into the working variable is not enough on its own: `applyDefaults()` decides whether to keep it by checking the matching `Overrides` boolean, not by comparing values. If a new CLI flag is added without also setting `overrides.<field> = true` when the user passes it, the recipe's value wins even though the user explicitly asked for something else, and there's no error or warning to signal it happened.
-- **A fully wildcard preset must go last, not first.** `match()` is first-match-wins (see Matching Specificity above). A preset with `arch_prefix = ""`, `backend = ""`, and `quant = ""` matches every call. Placed early in the `presets` array, it silently shadows every more specific preset below it, so none of the tuned, model-specific recipes ever get applied.
-- **`Recipe.default` (all-null) is not the same as an empty `Overrides{}`.** A `null` recipe field means "the recipe has no opinion, fall through to the CLI baseline." A `false` override bit means "the user didn't set this flag." Both end up deferring to the next tier in the three-level chain, but they're independent booleans checked at different points in `applyDefaults()`: conflating them when adding new fields is an easy way to introduce a resolution bug that only shows up for one specific parameter.
+- **Missing an `Overrides` bit silently breaks CLI overrides.** `applyDefaults()` checks `Overrides` booleans, not values. Adding a CLI flag without setting `overrides.<field> = true` lets the recipe overwrite the user's value with no error or warning.
+- **Place full-wildcard presets last.** Because `match()` is first-match-wins, a preset with `arch_prefix = ""`, `backend = ""`, and `quant = ""` matches every call and silently shadows all narrower presets below it.
+- **`Recipe.default` (all `null`) differs from empty `Overrides{}`.** A `null` recipe field defers to the CLI baseline; a `false` override bit means the user omitted the flag. Both fall through to the next tier, but `applyDefaults()` checks them independently, so conflating them when adding fields causes per-parameter resolution bugs.
 
 ---
 
@@ -704,22 +672,13 @@ test "user override priority":
 
 ## Glossary
 
-**Applied**, The fully-resolved struct with concrete (non-optional) parameter values after merging CLI flags, recipe defaults, and baseline defaults.
-
-**arch_prefix**, The leading substring of a model's architecture name used for prefix matching (e.g., `"qwen3"` matches `"qwen35"`).
-
-**configuration sprawl**, The problem of scattered, duplicated magic numbers across model files for settings like temperature and context size.
-
-**ctx_size (context size)**, The maximum number of tokens a model can process in a single sequence.
-
-**first-match-wins**, The matching rule returning the first preset whose criteria are satisfied, making array order determine priority.
-
-**Overrides**, A struct of boolean flags tracking which parameters the user explicitly set via CLI, preventing recipe defaults from overriding user intent.
-
-**Preset**, A struct pairing a match pattern (arch_prefix, backend, quant) with a Recipe, stored in a priority-ordered array.
-
-**recipe**, A named set of optional inference-parameter defaults matched by model architecture, backend, and quantization type.
-
-**three-level priority chain**, The resolution order: (1) user CLI flag, (2) recipe default, (3) CLI baseline default.
-
-**wildcard match**, An empty-string field in a preset matching any value for that criterion.
+- **Applied:** Fully resolved struct with concrete (non-optional) parameter values after merging CLI flags, recipe defaults, and baseline defaults.
+- **arch_prefix:** Leading substring of a model architecture name used for prefix matching (e.g., `"qwen3"` matches `"qwen35"`).
+- **configuration sprawl:** Scattered, duplicated magic numbers across model files for settings like temperature and context size.
+- **ctx_size (context size):** Maximum number of tokens a model processes in a single sequence.
+- **first-match-wins:** Matching rule returning the first satisfied preset, making array order determine priority.
+- **Overrides:** Struct of booleans tracking parameters explicitly set via CLI so recipe defaults do not override user intent.
+- **Preset:** Struct pairing match criteria (`arch_prefix`, `backend`, `quant`) with a `Recipe` in a priority-ordered array.
+- **recipe:** Named set of optional inference defaults matched by model architecture, backend, and quantization type.
+- **three-level priority chain:** Resolution order: (1) user CLI flag, (2) recipe default, (3) CLI baseline default.
+- **wildcard match:** Empty-string preset field matching any value for that criterion.

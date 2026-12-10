@@ -1,15 +1,16 @@
 # Agave Test Matrix: Model × Backend × Quant
 
-**Date**: 2026-05-19 (last full re-run). **GPU kernel correctness (2026-09-01):** there is now a
-harness for it, `agave-bench <kernel> --validate`, which re-runs the kernel on the CPU backend with
-byte-identical inputs and exits non-zero past a 2% relative tolerance. 44 kernels x ROCm/Vulkan, all 88 pairs pass at two values of k, covering all 18 GEMV dtypes;
-run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE forward path is checked with `tools/synth-moe/moeify_gguf.py`, which derives an identity-preserving MoE model from any dense checkpoint; see "GPU Kernel Validation" in BENCHMARKS.md for what it found. **Status note (2026-07-21):** matrix coverage lags shipped features. Placeholder rows added for Llama 4 and DiffusionGemma (not yet tested); the DeepSeek V4 placeholder has since been filled in. Still missing: full Vulkan/ROCm/WebGPU correctness, LoRA, and newer `--spec-mode` values. Re-run before release; treat PASS cells below as historical, not complete coverage.
+**Date**: 2026-05-19 (last full re-run).
+
+**GPU kernel correctness (2026-09-01):** `agave-bench <kernel> --validate` re-runs each kernel on CPU with byte-identical inputs and fails past 2% relative tolerance. All 88 pairs (44 kernels × ROCm/Vulkan) pass at two values of k across all 18 GEMV dtypes. Full sweep: `zig build validate -Dvalidate-backend=<be>`. The MoE forward path is verified via `tools/synth-moe/moeify_gguf.py` (derives an identity-preserving MoE model from any dense checkpoint); see "GPU Kernel Validation" in `BENCHMARKS.md`.
+
+**Status note (2026-07-21):** Matrix coverage lags shipped features. Llama 4 and DiffusionGemma are untested placeholders; DeepSeek V4 is filled in. Still missing: full Vulkan/ROCm/WebGPU correctness, LoRA, and newer `--spec-mode` values. Re-run before release; treat PASS cells below as historical, not complete coverage.
 
 **Hardware**:
 - Metal/CPU: Apple M4 Pro (14-core CPU, 20-core GPU), 48 GB unified memory, macOS 26.4
 - CUDA: NVIDIA GB10 (Blackwell sm_121), aarch64, Ubuntu 24.04, CUDA 13.0 (maci@10.10.10.212)
 
-**Methodology**: Each test runs `agave model.gguf --backend X --max-tokens 10 "What is 2+2?"` with greedy sampling. Pass = coherent answer. tok/s from stderr stats line.
+**Methodology**: `agave model.gguf --backend X --max-tokens 10 "What is 2+2?"` with greedy sampling. Pass = coherent answer; tok/s from stderr stats line.
 
 ---
 
@@ -28,7 +29,7 @@ run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE f
 | 11 | Llama 4 | n/a | n/a | Not tested | Not tested | n/a | iRoPE, chunked attention, MoE |
 | 12 | DiffusionGemma | n/a | n/a | Not tested | Not tested | n/a | Block diffusion |
 
-**Totals are stale.** Gemma 3, GLM-4, GPT-OSS, Nemotron-H and Nemotron-Nano were removed from the engine and their rows deleted; the remaining rows are historical passes, not a recomputed score. Re-run the sweep before quoting a number.
+**Totals are stale.** Gemma 3, GLM-4, GPT-OSS, Nemotron-H, and Nemotron-Nano were removed and their rows deleted; remaining rows are historical passes. Re-run before quoting totals.
 
 ## KV Cache Quantization (Gemma 4 26B, Metal)
 
@@ -46,7 +47,7 @@ run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE f
 
 ## DeepSeek V4 MLA KV (`nvfp4_ds_mla`)
 
-`--kv-type nvfp4_ds_mla` is the MLA layout: NVFP4 on 448 NoPE dims, f16 on 64 RoPE dims (380 B/token). Unit tests cover 512-d roundtrip, RoPE vs full-NVFP4 error, two-token store/dot/mulAccum, CpuBackend SDPA decode, and `scaledDotProductAttention` (the DS4 uncompressed generate call). GPU backends route this type to CPU `kvDot`/`kvMulAccum`. Not applicable to GQA models (Gemma/Qwen heads).
+`--kv-type nvfp4_ds_mla` stores MLA KV as NVFP4 on 448 NoPE dims and f16 on 64 RoPE dims (380 B/token). Unit tests cover 512-d roundtrip, RoPE vs full-NVFP4 error, two-token store/dot/mulAccum, CpuBackend SDPA decode, and `scaledDotProductAttention` (DS4 uncompressed generate). GPU backends route this type to CPU `kvDot`/`kvMulAccum`. Not applicable to GQA models (Gemma/Qwen).
 
 ## KV Cache Eviction (Gemma 4 E2B, Metal)
 
@@ -137,7 +138,7 @@ run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE f
 
 ## Performance Regression Analysis (2026-04-16, Metal, M4 Pro)
 
-> **Note:** These numbers are from a diagnostic run that identified a GEMV kernel throughput regression. They do NOT supersede the benchmark results above (which were measured at commit 7e3314a with the optimized kernel). The gap is due to a different build configuration used during profiling. See "Key Performance Improvement Opportunities" below for the optimization plan.
+> **Note:** Diagnostic run identifying a GEMV throughput regression under a different profiling build configuration. Does NOT supersede the benchmark results above (commit 7e3314a, optimized kernel). See "Key Performance Improvement Opportunities" below.
 
 | Model | Quant | llama.cpp (tok/s) | agave (tok/s) | Ratio | Bottleneck |
 |-------|-------|:-----------------:|:-------------:|:-----:|------------|
@@ -159,13 +160,10 @@ run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE f
 
 ### Key Performance Improvement Opportunities
 
-1. **Metal GEMV kernel optimization** (est. 2-3× speedup): Current implementation uses one threadgroup per output row. llama.cpp uses tiled 2D GEMM with shared memory, achieving 2-4× higher throughput on quantized formats.
-
-2. **Multi-row GEMV batching** (est. 1.5×): Process 2-4 output rows per threadgroup to amortize weight loading. llama.cpp's `mul_mm_q4_K_f32` tiles both output and input dimensions.
-
-3. **Metal GEMM for single-token decode** (est. 1.3×): Even single-token decode can benefit from GEMM-style tiling when the weight matrix is large (>4K rows). Current `gemv` kernel is suboptimal for this case.
-
-4. **Fused QKV projection** (est. 1.1×): Combine Q, K, V projections into one kernel launch with shared weight loading. Qwen already has fused QKV weights (`attn_qkv.weight`).
+1. **Metal GEMV kernel optimization** (est. 2-3×): Current kernel uses one threadgroup per output row; llama.cpp's tiled 2D GEMM with shared memory achieves 2-4× higher quantized throughput.
+2. **Multi-row GEMV batching** (est. 1.5×): Process 2-4 output rows per threadgroup to amortize weight loads (like llama.cpp's `mul_mm_q4_K_f32` tiling output and input dimensions).
+3. **Metal GEMM for single-token decode** (est. 1.3×): Tiled GEMM outperforms current `gemv` on large matrices (>4K rows) even for single-token decode.
+4. **Fused QKV projection** (est. 1.1×): Launch Q/K/V in one kernel with shared weight loads (Qwen already stores fused `attn_qkv.weight`).
 
 ## New Features (2026-05-19, compile-verified)
 
@@ -190,5 +188,5 @@ run the whole sweep with `zig build validate -Dvalidate-backend=<be>`; the MoE f
 
 ## Known Issues
 
-2. **Qwen 3.5 35B-A3B**, FIXED. Was missing addRmsNorm residual in moeLayer. Now producing coherent output.
-3. **Gemma 4 E4B CPU**, works but extremely slow (~60s prefill for 4.5GB model with 42 layers).
+1. **Qwen 3.5 35B-A3B**: FIXED (missing `addRmsNorm` residual in `moeLayer`); now produces coherent output.
+2. **Gemma 4 E4B CPU**: works but very slow (~60s prefill for 4.5GB model, 42 layers).

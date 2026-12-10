@@ -6,23 +6,21 @@
 
 > After this chapter you can explain directional steering (CLI), NLL quality scoring (library), expert profiling (CLI), mixed-quant splicing (tooling), SSD expert streaming (CLI), power throttling (CLI), frontier benchmarking (CLI), and distributed prefix hashing (library).
 
-This chapter covers nine related capabilities. **Directional steering**, **SSD expert streaming**, **expert profiling**, **power throttling**, and **frontier benchmarking** are wired to CLI flags. The others ship as library modules and/or Python tools.
-
----
+Nine capabilities follow. Five are wired to CLI flags (**directional steering**, **expert profiling**, **SSD expert streaming**, **power throttling**, and **frontier benchmarking**); the rest ship as library modules, Python tools, or unimplemented designs.
 
 ## 1. Directional Steering (CLI)
 
-**Directional steering** is a runtime activation edit that controls model behavior without fine-tuning. A steering file contains one normalized direction vector per layer (`n_layers × n_embd` floats). During inference, the direction is projected out of (or into) the activation after each layer:
+**Directional steering** edits activations at runtime without fine-tuning. A steering file holds one normalized direction vector per layer (`n_layers × n_embd` floats), projected out of or into each layer's activation:
 
 ```text
 y = y - scale * direction[layer] * dot(direction[layer], y)
 ```
 
-- **Positive scale** removes the direction (suppresses the concept/style)
-- **Negative scale** amplifies the direction
-- **Zero scale** = no-op
+- **Positive scale**: removes the direction (suppresses concept/style)
+- **Negative scale**: amplifies it
+- **Zero scale**: no-op
 
-The FFN output is the recommended hook point: it carries style, behavior, and topic signals. Attention steering is available but more fragile.
+FFN output is the recommended hook point (carries style, behavior, and topic signals); attention steering is available but more fragile.
 
 ```bash
 # Suppress verbosity (FFN steering, scale 1.0 default)
@@ -40,11 +38,7 @@ agave model.gguf --dir-steering-file verbosity.f32 --dir-steering-attn 0.5 "Expl
 
 ### Building Direction Vectors
 
-Direction vectors are built from paired prompt sets:
-
-1. **Target** prompts (e.g. succinct answers) → `good-file`
-2. **Contrast** prompts (e.g. verbose answers) → `bad-file`
-3. Direction = mean(target activations) - mean(contrast activations), normalized per layer
+Compute from paired prompt sets as mean(target activations) - mean(contrast activations), normalized per layer, with target prompts (e.g. succinct answers) in `good-file` and contrast prompts (e.g. verbose answers) in `bad-file`:
 
 ```bash
 python3 tools/dir-steering/build_direction.py \
@@ -59,19 +53,15 @@ python3 tools/dir-steering/build_direction.py \
 
 **Implementation:** [`src/steering.zig`](../../src/steering.zig) (`DirectionalSteering`, zero-alloc `apply()` in hot path), [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (hook points), [`tools/dir-steering/`](../../tools/dir-steering/) (extraction pipeline).
 
----
-
 ## 2. Quality Testing (NLL Scoring): library + tooling
 
-**Token-by-token NLL** (negative log-likelihood) measures how much probability a local model assigns to each ground-truth token from a reference model. Lower NLL = the local model more closely matches the reference.
+**Token-by-token NLL** (negative log-likelihood) measures how much probability a local model assigns to each ground-truth token from a reference model (lower = closer match):
 
 ```text
 NLL = -mean(log P(correct_token_i)) across all continuation tokens
 ```
 
-This is more rigorous than "does the output look right": it quantifies quality loss from quantization without a full benchmark suite.
-
-There is **no `--eval` CLI flag** yet. Collect continuations with the Python tool, then call `eval.scoreCase` from Zig (tests or a thin harness):
+This quantifies quantization loss without a full benchmark suite. There is **no `--eval` CLI flag** yet; collect continuations in Python, then call `eval.scoreCase` from Zig (tests or a thin harness):
 
 ```bash
 # Collect greedy continuations from a reference API
@@ -88,21 +78,13 @@ const result = eval.scoreCase(model, prompt_ids, continuation_ids) orelse return
 // result.mean_nll, result.n_correct_argmax / result.n_tokens
 ```
 
-The metric also reports **argmax accuracy**: the fraction of positions where the local model's greedy prediction matches the reference token.
+Also reports **argmax accuracy**: the fraction of positions where greedy prediction matches the reference token.
 
 **Implementation:** [`src/eval.zig`](../../src/eval.zig) (`scoreCase()`, `EvalResult`), [`tools/quality-testing/`](../../tools/quality-testing/) (collection scripts).
 
----
-
 ## 3. Expert Hotlist Profiling: CLI
 
-For MoE models, **expert profiling** tracks which routed experts are activated during inference. The resulting frequency data tells you:
-
-- Which experts are "hot" (frequently routed) and should stay in fast memory
-- Whether expert load is balanced (training quality signal)
-- Which experts to pin in the SSD streaming cache (section 6)
-
-Profile an inference run and pre-pin hot experts on the next run:
+For MoE models, **expert profiling** counts routed expert activations to identify hot experts for fast memory, check load balance (a training quality signal), and choose experts to pre-pin in the SSD streaming cache (section 6):
 
 ```bash
 # Step 1: profile a representative prompt
@@ -112,25 +94,19 @@ agave model.gguf --ssd-streaming --expert-profile-out profile.json "Your prompt 
 agave model.gguf --ssd-streaming --expert-profile-in profile.json "Your prompt here"
 ```
 
-The profile records per-layer, per-expert activation counts. `topExperts()` extracts the top-K most active experts per layer for hotlist generation. Pre-pinning runs before the first token, so the most-used experts are already resident.
+The profile stores per-layer, per-expert counts; `topExperts()` extracts the top-K per layer for hotlist generation, and pre-pinning runs before the first token so hot experts start resident.
 
 **Implementation:** [`src/expert_profile.zig`](../../src/expert_profile.zig) (`ExpertProfile`, zero-alloc `record()` in hot path).
 
----
-
 ## 4. KV Cache Disk Checkpointing: not built
 
-**KV checkpointing** would serialize KV cache state to disk so long system prompts need not be re-prefilled after a restart. It is **not built**: there is no on-disk KV format, no payload I/O, and no CLI flag.
+Serializing KV state to disk to skip re-prefill after restarts is **not built** (no on-disk format, payload I/O, or CLI flag). Each per-layer cache (GQA, MLA, dual attention) has different K and V dimensions and quantized KV packing rates, so a single `kv_dim` per file cannot describe model state; a format needs per-layer dimensions plus per-tensor quantization tags.
 
-The obstacle is the data model, not the I/O. Every per-layer cache in the tree (GQA, MLA, dual attention) has its own K and V dimensions, and the quantized KV types pack bytes at different rates, so a single `kv_dim` per file cannot describe a model's state. A format would need per-layer dimensions plus a quantization tag per tensor.
-
-The one KV export that does exist is the unversioned f32 interleaved blob behind `POST /v1/kv_cache` (`exportKvPrefix` / `importKvPrefix`). It is a live HTTP wire format with no compatibility promise, not a disk format.
-
----
+The only existing KV export is the unversioned f32 interleaved wire blob behind `POST /v1/kv_cache` (`exportKvPrefix` / `importKvPrefix`), with no disk format or compatibility promise.
 
 ## 5. Mixed-Quant Expert Splicing: tooling
 
-**Mixed-quant splicing** creates a GGUF where most routed experts use an aggressive quantization (e.g. IQ2_XXS) but selected layers' experts are replaced with a higher-quality quantization (e.g. Q4_K) from a donor file.
+**Mixed-quant splicing** builds a GGUF keeping an aggressive quant (e.g. IQ2_XXS) for most routed experts while replacing selected layers' routed experts with a higher quant (e.g. Q4_K) from a donor file:
 
 ```bash
 python3 tools/mixed-quant/splice_mixed_experts.py \
@@ -141,24 +117,13 @@ python3 tools/mixed-quant/splice_mixed_experts.py \
     --dry-run  # preview first
 ```
 
-The result is nearly as small as the aggressive quant but with higher quality in the final layers (where quantization loss hurts output most). Only routed expert tensors are replaced; shared experts, projections, and routing weights stay from the base file.
+This stays close to the aggressive quant's size while preserving quality in final layers where quantization loss hurts most. Shared experts, projections, and routing weights stay from the base file.
 
 **Implementation:** [`tools/mixed-quant/`](../../tools/mixed-quant/) (GGUF splicer).
 
----
-
 ## 6. SSD Expert Streaming: CLI
 
-**SSD streaming** keeps a cache of hot MoE experts resident and streams cold experts from the mmap'd model file on demand.
-
-The cache uses LRU eviction with `madvise(WILLNEED)` prefetching:
-
-1. Router selects experts for the current token
-2. For each selected expert: check if it's in the cache
-3. **Cache hit**: use the resident weights directly (zero cost)
-4. **Cache miss**: evict the LRU expert, `madvise(WILLNEED)` the new expert's byte range, then use the weights once faulted in
-
-SSD streaming is now wired to CLI flags:
+**SSD streaming** keeps hot MoE experts resident in an LRU cache and streams cold ones from the mmap'd file via `madvise(WILLNEED)`: for each routed expert, a cache hit uses resident weights directly (zero cost), while a miss evicts the LRU slot, prefetches the new expert's byte range via `madvise(WILLNEED)`, and uses it once faulted in.
 
 ```bash
 # Basic: 256 resident expert slots (default)
@@ -171,17 +136,13 @@ agave model.gguf --ssd-streaming --ssd-cache-slots 512 "Your prompt here"
 agave model.gguf --ssd-streaming --expert-profile-in profile.json "Your prompt here"
 ```
 
-Note: this is separate from `--kv-tiers vram+ram+ssd` (KV cache tiering). SSD streaming is for model weights (routed experts), KV tiering is for attention state.
-
-The expert cache is initialized automatically for MoE models when `--ssd-streaming` is set. Cache stats (hit/miss rate) are printed after inference.
+Separate from `--kv-tiers vram+ram+ssd` (attention KV state); SSD streaming targets routed expert weights. Setting `--ssd-streaming` initializes the cache automatically for MoE models and prints hit/miss stats after inference.
 
 **Implementation:** [`src/expert_cache.zig`](../../src/expert_cache.zig) (`ExpertCache`, LRU eviction, `madvise` prefetch).
 
----
-
 ## 7. Power Throttling: CLI
 
-**Power throttling** reduces GPU utilization to control heat and fan noise without changing outputs. At `--power P`, agave inserts a sleep between decode calls such that the GPU is active P% of the token period and idle (100-P)% of it.
+**Power throttling** caps GPU utilization for heat and fan control without changing output. `--power P` sleeps between decode calls so the GPU runs P% of each token period and idles (100-P)%:
 
 ```bash
 # Target 60% GPU utilisation (quieter, cooler)
@@ -191,15 +152,13 @@ agave model.gguf --power 60 "Your long generation here"
 agave model.gguf --power 30 --max-tokens 2000 "Prompt"
 ```
 
-The sleep duration is adaptive: it measures each forward pass and applies `idle_ns = forward_ns × (100 - P) / P`. The first token is never throttled (no measurement yet). Outputs are identical to unthrottled, only the wall-clock rate changes.
+Sleep duration adapts per token via `idle_ns = forward_ns × (100 - P) / P`; the first token is unthrottled (no measurement yet). Outputs are identical; only wall-clock rate changes.
 
 **Implementation:** `generateAndPrintInner` in [`src/main.zig`](../../src/main.zig) (per-token sleep based on measured forward time).
 
----
-
 ## 8. Frontier Benchmarking: CLI
 
-**Frontier benchmarking** (from [ds4](https://github.com/antirez/ds4)) measures prefill and generation throughput at multiple context lengths by snapshotting KV state at each frontier and running a short greedy probe before continuing. This gives a realistic picture of how throughput changes with context length.
+**Frontier benchmarking** (from [ds4](https://github.com/antirez/ds4)) measures prefill and decode throughput across context lengths by snapshotting KV state at each frontier and running a short greedy probe before continuing:
 
 ```bash
 # Default frontiers: 512, 2048, 8192 tokens
@@ -220,29 +179,23 @@ Frontier Benchmark (3 frontiers, 16 probe tokens each):
   ctx=  8192: prefill  890.2 t/s  decode 27.8 t/s  (prefill 6144 tok)
 ```
 
-Each frontier prefills incrementally from where the last one stopped. KV state is exported before the probe and restored after, so the next frontier continues as if the probe never happened. Only Gemma4 implements `exportKvPrefix`/`importKvPrefix` today; on any other architecture the run refuses (exit 1) at the first frontier instead of reporting later frontiers measured on probe-polluted state.
+Each frontier prefills incrementally from the last, exporting KV state before the probe and restoring it after so probes do not pollute later frontiers. Only Gemma4 implements `exportKvPrefix`/`importKvPrefix` today; other architectures exit 1 at the first frontier rather than reporting polluted numbers.
 
 **Implementation:** `runFrontierBench` in [`src/main.zig`](../../src/main.zig).
 
----
-
 ## 9. Distributed Prefix Hash: library
 
-**Rolling prefix hash** (from [ds4](https://github.com/antirez/ds4)) detects transcript divergence in pipeline-parallel inference. When the coordinator restarts at position 0 while a worker is at position N, the hashes immediately diverge, allowing the coordinator to trigger a transcript replay instead of silently producing corrupt activations.
+**Rolling prefix hash** (from [ds4](https://github.com/antirez/ds4)) is intended to detect transcript divergence in pipeline-parallel inference (e.g. coordinator restarting at position 0 while a worker is at N) so the coordinator can replay instead of producing corrupt activations.
 
-**Not implemented.** `src/parallel/transport.zig` carries no hash state today: there is no `advanceTokenHash`, `verifyTokenHash`, or `resetTokenHash`, and the wire protocol has no hash field, so a coordinator restart still yields corrupt activations rather than a detected divergence. The design would accumulate a Wyhash per committed token, `h = Wyhash(prev_h, token_id_bytes)`, which is O(1) per token, and carry it on the side channel beside `sendBuf`/`recvBuf`.
-
----
+**Not implemented.** `src/parallel/transport.zig` has no hash state (`advanceTokenHash`, `verifyTokenHash`, `resetTokenHash`) or wire hash field, so a coordinator restart still corrupts activations. The planned design accumulates an O(1) per-token Wyhash (`h = Wyhash(prev_h, token_id_bytes)`) carried beside `sendBuf`/`recvBuf`.
 
 ## Gotchas
 
-- **Steering direction quality depends on prompt diversity.** A direction built from 5 prompt pairs will be noisy and may cause repetition or nonsense at strong scales. Use 50-100 pairs for reliable results. Start with FFN scales between `-1` and `2`; if the model degrades, reduce the scale.
-- **NLL scoring requires greedy (temperature=0) reference continuations.** If the reference was sampled with temperature > 0, the NLL metric becomes a noisy measure of sampling luck rather than model quality.
-- **KV checkpointing would need per-layer dimensions and a per-tensor quantization tag.** Every architecture in the tree stores a different K and V width per layer, so a single `kv_dim` per file cannot describe a model's state. Design the envelope before writing the I/O.
-- **SSD streaming adds latency variance** when wired. Cache hits are free; misses incur SSD read latency. Expert profiling + pinning reduces but does not eliminate variance.
-- **Mixed-quant splicing requires compatible GGUFs.** The base and donor files must share architecture, layer count, expert count, and tensor naming. Splicing incompatible files produces silent corruption, not an error.
-
----
+- **Steering needs prompt diversity.** 5 prompt pairs yield noisy directions that cause repetition or nonsense at strong scales; use 50-100 pairs. Start with FFN scales in `-1` to `2` and lower if quality degrades.
+- **NLL scoring requires greedy (temperature=0) references.** Reference continuations sampled at temperature > 0 turn NLL into sampling noise rather than model quality.
+- **KV checkpointing needs per-layer dimensions and per-tensor quant tags.** Per-layer K and V widths vary across architectures, so a single `kv_dim` cannot describe model state; design the envelope before writing I/O.
+- **SSD streaming adds latency variance.** Cache hits are free; misses incur SSD read latency. Profiling and pre-pinning reduce but do not eliminate variance.
+- **Mixed-quant splicing requires compatible GGUFs.** Base and donor must match in architecture, layer count, expert count, and tensor names; mismatches cause silent corruption, not an error.
 
 **In the code:** [`src/steering.zig`](../../src/steering.zig) (directional steering), [`src/eval.zig`](../../src/eval.zig) (NLL `scoreCase`), [`src/expert_profile.zig`](../../src/expert_profile.zig) (expert profiling + `loadJson`), [`src/expert_cache.zig`](../../src/expert_cache.zig) (SSD expert streaming + `admit_prepin`), [`src/parallel/transport.zig`](../../src/parallel/transport.zig) (rolling prefix hash), [`src/main.zig`](../../src/main.zig) (`runFrontierBench`, power throttling, expert cache init), [`tools/`](../../tools/) (Python tooling)
 
@@ -252,18 +205,18 @@ Each frontier prefills incrementally from where the last one stopped. KV state i
 
 ## Glossary
 
-**argmax accuracy**, The fraction of positions where the local model's greedy prediction matches the reference model's ground-truth token.
+**argmax accuracy**, Fraction of positions where greedy prediction matches the reference token.
 
-**directional steering**, Runtime activation editing that projects a learned direction vector out of (or into) layer activations to control model behavior without fine-tuning.
+**directional steering**, Runtime activation edit projecting a normalized direction vector out of or into layer activations without fine-tuning.
 
-**expert cache**, A fixed-size LRU cache of MoE routed-expert weight slabs, enabling SSD streaming for models that don't fit in RAM.
+**expert cache**, Fixed-size LRU cache of MoE routed-expert weight slabs supporting SSD streaming.
 
-**expert hotlist**, The set of most-frequently-routed experts per layer, identified by profiling and optionally pinned in the expert cache to guarantee fast-path access.
+**expert hotlist**, Most-frequently-routed experts per layer, identified by profiling and optionally pre-pinned in the expert cache.
 
-**mixed-quant splicing**, Creating a GGUF where selected layers' routed experts use a higher quantization from a donor file while other layers keep the base file's aggressive quantization.
+**mixed-quant splicing**, Replacing selected layers' routed experts in an aggressively quantized base GGUF with higher-quant experts from a donor GGUF.
 
-**NLL (negative log-likelihood)**, The mean negative log probability assigned by a model to ground-truth continuation tokens; lower = better quality match.
+**NLL (negative log-likelihood)**, Mean negative log probability assigned to ground-truth continuation tokens; lower = closer match.
 
-**SSD streaming**, Demand-paged expert weight loading where cold experts are faulted in from a memory-mapped model file via `madvise(WILLNEED)`, backed by SSD.
+**SSD streaming**, Demand-paged routed-expert loading from a memory-mapped model via `madvise(WILLNEED)`.
 
-**steering scale**, The coefficient controlling how strongly a directional steering vector is projected out of (positive) or into (negative) the activation.
+**steering scale**, Coefficient controlling how strongly a direction vector is projected out of (positive) or into (negative) activations.

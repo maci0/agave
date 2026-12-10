@@ -6,14 +6,14 @@
 
 > After this chapter you can explain draft/verify/accept, DDTree, self-speculative, EAGLE, MTP overview, and all 15 speculative decoding modes.
 
-Standard autoregressive decoding generates one token per forward pass. For large models, each pass takes tens of milliseconds, the token generation rate is bottlenecked by model size, not memory bandwidth. Speculative decoding breaks this bottleneck by using a cheap draft model to propose multiple candidate tokens, then verifying them against the full target model.
+Standard autoregressive decoding generates one token per forward pass. On large models, each pass takes tens of milliseconds, so generation rate is bottlenecked by model size rather than memory bandwidth. Speculative decoding avoids this by proposing multiple tokens with a cheap draft model and verifying them against the target model.
 
 ## The Core Idea
 
-1. **Draft**: A small, fast model generates K candidate tokens autoregressively
-2. **Verify**: The target model checks whether it agrees with each draft token
-3. **Accept**: Matching tokens are accepted for free (no extra target compute)
-4. **Correct**: At the first disagreement, the target's prediction replaces the draft's
+1. **Draft**: A small, fast model generates K candidate tokens autoregressively.
+2. **Verify**: The target model checks each draft token.
+3. **Accept**: Matching tokens are free (no extra target compute).
+4. **Correct**: At the first mismatch, the target's prediction replaces the draft's.
 
 ```mermaid
 sequenceDiagram
@@ -38,23 +38,23 @@ sequenceDiagram
     Note over Draft,Target: next round starts from accepted position
 ```
 
-With a good draft model (70-80% acceptance rate), speculative decoding generates 2-3x more tokens per second with **no quality loss** -- for greedy decoding (temperature=0), the output is byte-identical to the target model alone; for sampling (temperature>0), the output distribution is mathematically preserved via rejection sampling.
+At 70-80% acceptance, speculative decoding delivers 2-3x higher tok/s with **no quality loss**: greedy decoding (temperature=0) is byte-identical to the target model alone, and sampling (temperature>0) preserves the target distribution via rejection sampling.
 
 ## Modes in Agave
 
 ### Separate Draft Model (`--draft-model`)
 
-Load a small model alongside the target. Best speedup when the draft model is from the same family (e.g., Qwen3-1.5B drafting for Qwen3-8B):
+Loads a small model alongside the target; speedup is highest when both share a model family (e.g., Qwen3-1.5B drafting for Qwen3-8B):
 
 ```bash
 agave Qwen3-8B.gguf --draft-model Qwen3-1.5B.gguf "What is quantum computing?"
 ```
 
-The draft model shares the same GPU/CPU backend and thread pool. Memory overhead is the draft model's weight size plus a small KV cache.
+The draft shares the GPU/CPU backend and thread pool, adding only its weights and a small KV cache to memory.
 
 ### DDTree Mode (`--spec-mode ddtree`)
 
-DDTree (Ringel & Romano, 2026) improves on standard speculative decoding by constructing a **tree** of candidate continuations instead of a single path. The tree is built using a best-first heap algorithm that selects the most probable prefixes from the draft model's per-position distributions.
+DDTree (Ringel & Romano, 2026) builds a **tree** of candidate continuations instead of one path, using a best-first heap over the draft model's per-position distributions to pick the highest-probability prefixes.
 
 ```bash
 agave model.gguf --draft-model draft.gguf --spec-mode ddtree --spec-tokens 5 --tree-budget 64 "prompt"
@@ -114,44 +114,44 @@ graph LR
 
 **How it works:**
 
-1. Draft model runs K forward passes, saving the full logit distribution at each step
-2. Top-B tokens are extracted at each depth via partial selection
-3. A max-heap explores candidate continuations in order of cumulative log-probability
-4. Each pop adds a node to the tree; siblings (same depth, next rank) and children (next depth, rank 0) are pushed
-5. The resulting tree is compiled into flat arrays with ancestor bitmasks for tree attention
-6. Verification walks the tree: at each depth, if the target model's argmax matches any child, that branch is accepted
+1. Draft runs K forward passes, saving the full logit distribution at each step.
+2. Partial selection extracts the top-B tokens at each depth.
+3. A max-heap explores continuations by cumulative log-probability.
+4. Each pop adds a node and pushes its sibling (same depth, next rank) and child (next depth, rank 0).
+5. The tree compiles into flat arrays with ancestor bitmasks for tree attention.
+6. Verification walks the tree, accepting any child whose token matches the target's argmax at that depth.
 
-The tree structure means the verifier can find longer accepted sequences by exploring alternative branches, yielding higher acceptance lengths than single-path speculation.
+Exploring multiple branches yields longer accepted prefixes than single-path speculation.
 
 **Key parameters:**
-- `--spec-tokens K` -- draft depth (default: 5). More depth = deeper tree but more draft compute
-- `--tree-budget B` -- maximum tree nodes (default: 64). Higher budget = wider tree but more verification compute
+- `--spec-tokens K`: draft depth (default: 5); higher values deepen the tree but add draft compute.
+- `--tree-budget B`: maximum tree nodes (default: 64); higher values widen the tree but add verification compute.
 
 ### Self-Speculative Mode (`--spec-mode self`)
 
-Uses the target model itself as its own draft by skipping layers during the draft phase. No extra model needed -- trades quality for speed in the draft:
+Uses the target model as its own draft by skipping layers during drafting (no extra model, trading draft quality for speed):
 
 ```bash
 agave model.gguf --spec-mode self "prompt"
 agave model.gguf --spec-mode self --draft-layers 9 "prompt"  # skip 9 layers
 ```
 
-The `--draft-layers` flag controls how many layers to skip (default: 50% of model layers, skipping the middle). Fewer skipped layers = higher acceptance rate but less speedup per draft token.
+`--draft-layers` sets how many middle layers to skip (default: 50% of total layers). Skipping fewer layers raises acceptance at the cost of slower drafts.
 
 ### N-gram Mode (`--spec-mode ngram`)
 
-Uses output history as its own draft -- no draft model, no extra forward passes for drafting. Searches the last 2048 generated tokens for n-gram matches (n=3..10) of the most recent tokens. When a match is found, the tokens that followed that match in history are proposed as draft tokens.
+Drafts from output history with no draft model or extra forward passes. It scans the last 2048 generated tokens for n-gram matches (n=3..10) of the current tail and proposes the tokens that followed.
 
 ```bash
 agave model.gguf --spec-mode ngram "Write a Python function to sort a list"
 agave model.gguf --spec-mode ngram --spec-tokens 8 "Generate a JSON schema"
 ```
 
-**How it works:** If the model has generated "```python\ndef sort_list" earlier and the current output ends with "```python\ndef", the n-gram matcher finds the earlier occurrence and proposes "sort_list" as draft tokens. The target model verifies these -- accepted tokens skip forward passes.
+**How it works:** If earlier output contained "```python\ndef sort_list" and the current tail ends with "```python\ndef", the matcher proposes "sort_list" as draft tokens for target verification; accepted tokens skip forward passes.
 
-**Best for**: code generation (repeated patterns, imports, boilerplate), structured output (JSON, XML), templates, lists with repeated structure. **Not useful for**: creative writing, conversation, reasoning (low repetition).
+**Best for:** code (repeated patterns, imports, boilerplate), structured output (JSON, XML), templates, and repetitive lists. **Not useful for:** creative writing, conversation, or reasoning (low repetition).
 
-**Worked example** -- generating a list:
+**Worked example** (generating a list):
 
 ```text
 Generated so far: "1. Apple\n2. Banana\n3. Cherry\n4. "
@@ -169,25 +169,23 @@ Next attempt after "Date\n5. ":
   Falls back to single-token decode
 ```
 
-Zero memory overhead (no draft model weights). The history buffer uses 8 KB.
-
-In **server mode**, a `SharedNgramPool` (~32 KB / 8,192 token history, thread-safe spinlock) accumulates tokens from all concurrent requests. When a request's local history has no match, it searches the shared pool, giving "warm-start" drafting from other users' recent output.
+Zero draft-weight memory overhead; the history buffer is 8 KB. In **server mode**, a thread-safe spinlock `SharedNgramPool` (~32 KB / 8,192 tokens) accumulates tokens across concurrent requests, providing warm-start drafts when local history misses.
 
 ### Suffix Decoding (`--spec-mode suffix`)
 
-Like n-gram but uses a larger cross-request cache (10,000 tokens) with **exact suffix matching** and **dynamic speculation depth** -- longer matches trigger deeper speculation.
+Like n-gram, with a larger cross-request cache (10,000 tokens), **exact suffix matching**, and **dynamic speculation depth** (longer matches propose more tokens).
 
 ```bash
 agave model.gguf --spec-mode suffix "Complete this function:"
 ```
 
-When a k-token suffix of the current context matches earlier output, the subsequent tokens are proposed as drafts. Match length k scales the draft depth: minimum match → k=1 draft token; maximum match → k=max_k drafts.
+A k-token suffix match proposes the following tokens, scaling draft depth from k=1 at minimum match to k=max_k at maximum match.
 
-**Best for**: chat with shared context, code completion with common library patterns, long structured outputs. Better than n-gram for diverse token patterns because it requires exact suffix match rather than fixed n-gram length.
+**Best for:** shared-context chat, code completion with common library patterns, and long structured outputs. Exact suffix matching outperforms fixed-length n-grams on diverse token patterns.
 
 ### Lookahead Decoding (`--spec-mode lookahead`)
 
-Jacobi-style parallel decoding -- no draft model, no history matching. Maintains W=5 "branches" of N=7 candidate tokens, each advanced by running target.forward() on the branch's last token. After advancing all branches, searches for any n-gram match between any branch and the current context.
+Jacobi-style parallel decoding with no draft model or history matching. It maintains W=5 branches of N=7 candidate tokens, advancing each via `target.forward()` on its last token, then scanning branches for n-gram matches against the current context.
 
 ```bash
 agave model.gguf --spec-mode lookahead "Write code to parse JSON:"
@@ -212,39 +210,35 @@ graph LR
     B1 --> M --> Out
 ```
 
-**Advantage over n-gram**: generates *novel* tokens (not just replaying history), so it works even at the start of generation. **Disadvantage**: runs W extra target.forward() calls per decode step; only beneficial when acceptance rates are high.
+**Tradeoff vs n-gram:** generates *novel* tokens from the start of generation, but runs W extra `target.forward()` calls per step, paying off only at high acceptance rates.
 
 ### EAGLE (`--spec-mode eagle`)
 
-EAGLE (Efficient Acceleration via Greedily-Embedded Token Entropy) conditions the draft model on the **target model's hidden state** rather than just the previous token. At each draft step:
+EAGLE (Efficient Acceleration via Greedily-Embedded Token Entropy) conditions the draft model on the **target model's hidden state** rather than only the previous token:
 
-1. `target.forward(tok)` runs normally → agave extracts `target.getHiddenState()`  
-2. `draft.eagleForward(tok, target_hidden)` combines token embedding with hidden state
-3. Chain: draft's own hidden state feeds subsequent draft steps (EAGLE-1 autoregressive)
+1. `target.forward(tok)` runs normally; Agave extracts `target.getHiddenState()`.
+2. `draft.eagleForward(tok, target_hidden)` combines the token embedding with that hidden state.
+3. The draft's own hidden state chains into subsequent draft steps (EAGLE-1 autoregressive).
 
 ```bash
 agave target.gguf --draft-model eagle-draft.gguf --spec-mode eagle "prompt"
 ```
 
-**Why it works**: the target's hidden state encodes the full context semantics -- the draft sees *what the target is thinking* rather than just the last token. This gives much higher acceptance rates than standard draft models at the same draft model size.
-
-Community EAGLE models (e.g., `EAGLE-LLaMA3-Instruct-8B`) expose this via `eagleForward()`. Standard draft models fall back to `forward()` (same as `--spec-mode standard`).
+**Why it works:** the target hidden state encodes full context semantics, giving higher acceptance than token-only drafts of the same size. Community EAGLE checkpoints (e.g., `EAGLE-LLaMA3-Instruct-8B`) use `eagleForward()`; standard draft models fall back to `forward()` (same as `--spec-mode standard`).
 
 ### EAGLE-3 (`--spec-mode eagle3`)
 
-EAGLE-3 is a refinement of EAGLE-1 that conditions on the **pre-output-norm** hidden state instead of the post-norm representation. Before the final `rmsNorm(hidden, output_norm)` is applied, the raw residual stream is saved and used for draft conditioning.
-
-**Why it may help**: output normalization forces the hidden state to unit magnitude, discarding scale information. The pre-norm state carries residual magnitude differences that can signal token confidence or domain shifts, information that draft models may exploit for better prediction.
+Refines EAGLE-1 by conditioning on the **pre-output-norm** hidden state, saving the raw residual stream before final `rmsNorm(hidden, output_norm)`. Output normalization forces unit magnitude and discards scale cues that can signal confidence or domain shifts.
 
 ```bash
 agave target.gguf --draft-model eagle-draft.gguf --spec-mode eagle3 "prompt"
 ```
 
-Currently, pre-norm state is saved by Gemma 4 and DiffusionGemma (`hidden_pre_norm` field). Any model that exposes a `hidden_pre_norm` field gets EAGLE-3 support automatically via the generic vtable dispatch. For other models it falls back to the post-norm hidden (same as `--spec-mode eagle`). EAGLE-3 draft models trained specifically on pre-norm states would benefit most.
+Gemma 4 and DiffusionGemma save `hidden_pre_norm`; any model exposing that field gets EAGLE-3 support via generic vtable dispatch. Other models fall back to post-norm hidden states (same as `--spec-mode eagle`). Draft models trained on pre-norm states benefit most.
 
 ### MLP Speculator (`--spec-mode mlp`)
 
-Single-step conditioning: all K draft steps use the **frozen** target hidden state from before drafting, not an autoregressive chain. Cheaper than EAGLE (no draft KV growth) but slightly lower acceptance.
+Single-step conditioning: all K draft steps reuse the **frozen** pre-draft target hidden state instead of an autoregressive chain. Cheaper than EAGLE (no draft KV growth) with slightly lower acceptance.
 
 ```bash
 agave target.gguf --draft-model mlp-speculator.gguf --spec-mode mlp "prompt"
@@ -258,73 +252,63 @@ agave target.gguf --draft-model mlp-speculator.gguf --spec-mode mlp "prompt"
 
 ### DSpark (`--spec-mode dspark`)
 
-DSpark (Cheng et al., 2026, DeepSeek-AI) unifies high-throughput parallel generation with adaptive, load-aware verification. It addresses two problems with naive parallel drafting: **suffix decay** (later positions are less correlated, acceptance drops) and **verification waste** (blindly verifying all draft tokens hurts throughput under load).
+DSpark (Cheng et al., 2026, DeepSeek-AI) pairs parallel drafting with load-aware verification to counter **suffix decay** (later positions lose correlation and acceptance) and **verification waste** (verifying every draft token under load hurts throughput).
 
 ```bash
 agave target.gguf --draft-model draft.gguf --spec-mode dspark "prompt"
 ```
 
-**Two complementary components:**
+**Two components:**
 
-**1. Semi-autoregressive generation**, a parallel backbone produces all `γ` draft logits in one pass; a lightweight sequential head injects intra-block dependency. Two instantiations:
-
-- **Markov head**: first-order transition bias `B(x_{k-1}, ·) = W1[x_{k-1}] W2` (low-rank `V×V`, rank 256). Given the sampled previous token, boosts coherent continuations and suppresses cross-mode collisions (e.g. "of course" vs "no problem" → avoids "of problem").
-- **RNN head**: gated recurrent state accumulates full prefix history within a block, providing richer conditioning at slightly higher sequential cost.
-
-**2. Confidence-scheduled verification**, a lightweight confidence head predicts per-position acceptance probability `c_k = σ(w^T [h_k; W1[x_{k-1}]])`. Cumulative survival `a_{r,j} = Π_{i≤j} c_i` estimates the probability the j-length prefix is fully accepted.
-
-The **Hardware-Aware Prefix Scheduler** (Algorithm 1) maximises system throughput `Θ = τ × SPS(B)` where `SPS(B)` is the measured steps-per-second at batch size `B`. It globally sorts all `(request, position)` candidates by survival probability descending, greedily admits tokens while throughput improves, and stops immediately on the first drop (ensuring the non-anticipating property required for lossless verification).
+1. **Semi-autoregressive generation**: a parallel backbone produces all `γ` draft logits in one pass, and a lightweight sequential head adds intra-block dependency:
+   - **Markov head**: first-order transition bias `B(x_{k-1}, ·) = W1[x_{k-1}] W2` (low-rank `V×V`, rank 256) that boosts coherent continuations and suppresses cross-mode collisions (e.g., "of course" vs "no problem" → avoids "of problem").
+   - **RNN head**: gated recurrent state accumulating full intra-block prefix history at slightly higher sequential cost.
+2. **Confidence-scheduled verification**: a confidence head predicts per-position acceptance `c_k = σ(w^T [h_k; W1[x_{k-1}]])`, giving cumulative prefix survival `a_{r,j} = Π_{i≤j} c_i`. The **Hardware-Aware Prefix Scheduler** (Algorithm 1) maximizes system throughput `Θ = τ × SPS(B)` (with measured steps-per-second `SPS(B)` at batch size `B`) by sorting `(request, position)` candidates by descending survival, admitting tokens while throughput rises, and stopping at the first drop (preserving the non-anticipating property required for lossless verification).
 
 **Performance** (DeepSeek paper results, DeepSeek-V4 serving):
 - 60–85% faster per-user generation vs. MTP-1 baseline at matched throughput
 - Outperforms Eagle3 (autoregressive) by 27–31% accepted length across math/code/chat
 - Outperforms DFlash (parallel) by 16–18% accepted length
 
-**Current agave implementation:**
+**Current Agave implementation:** `--spec-mode dspark` drafts via the existing draft model (any mode), then runs `dsparkTrimDraft()`, dropping tokens whose prefix survival (estimated from long-run per-position acceptance history) falls below 0.15 before verification.
 
-`--spec-mode dspark` drafts tokens via the existing draft model (any mode), then applies `dsparkTrimDraft()`, a single-request confidence trim using long-run per-position acceptance history as a survival-probability proxy. Tokens whose estimated prefix survival drops below 0.15 are dropped before verification.
-{}
-
-**Training** (requires DeepSpec):
-Loss = `α_ce × L_ce + α_tv × L_tv + α_conf × L_conf` with position weights `exp(-(k-1)/γ)`. The TV loss (`‖p_draft − p_target‖₁`) directly maximises expected acceptance rate. The confidence loss trains `c_k` to predict the analytical acceptance rate `1 − ½‖p_d − p_t‖₁`.
+**Training** (requires DeepSpec): loss `α_ce × L_ce + α_tv × L_tv + α_conf × L_conf` with position weights `exp(-(k-1)/γ)`. TV loss (`‖p_draft − p_target‖₁`) directly maximizes expected acceptance; confidence loss trains `c_k` against analytical acceptance `1 − ½‖p_d − p_t‖₁`.
 
 ### DFlash2 (`--spec-mode dflash2`)
 
-DFlash2 is a block-diffusion drafter: one parallel forward predicts a whole block of draft tokens instead of walking them autoregressively. Slot 0 holds the last verified token; remaining slots start as mask embeddings. Attention is bidirectional within the block over injected target-model hidden features plus ephemeral block keys. The checkpoint ships no embeddings or LM head; both bind from the target at load (`bindTarget`). Alias: `dflash`.
+Block-diffusion drafter: one parallel forward predicts a whole block of draft tokens instead of autoregressive stepping. Slot 0 holds the last verified token; remaining slots start as mask embeddings. Attention is bidirectional within the block over injected target hidden features plus ephemeral block keys. Checkpoints omit embeddings and LM head, binding both from the target at load (`bindTarget`). Alias: `dflash`.
 
 ```bash
 agave target.gguf --draft-model draft.gguf --spec-mode dflash2 "prompt"
 ```
 
-`--spec-mode dflash2` without `--draft-model` waits for the draft provider (same as EAGLE/PFlash). Algorithm kernels live in `src/spec/dflash2.zig`; the model wrapper is `src/models/dflash2.zig`.
+Without `--draft-model`, `--spec-mode dflash2` waits for the draft provider (same as EAGLE/PFlash). Kernels live in `src/spec/dflash2.zig`; the model wrapper is `src/models/dflash2.zig`.
 
 ### Medusa (`--spec-mode medusa`)
 
-Multiple parallel prediction heads (MLP-based) trained on top of the base model. Each head predicts the token at position +1, +2, ..., +N simultaneously from the same hidden state. Uses the same `mtpForward(token, depth)` inference path as MTP.
+Parallel MLP prediction heads trained atop the base model predict positions +1 through +N simultaneously from one hidden state, reusing MTP's `mtpForward(token, depth)` path.
 
 ```bash
 agave model-medusa.gguf --spec-mode medusa "prompt"
 ```
 
-Load Medusa GGUF directly -- the model file contains both the base transformer and the Medusa prediction heads. Internally, `--spec-mode medusa` is an alias for the MTP inference path.
+Load a Medusa GGUF directly (it bundles base weights and prediction heads); `--spec-mode medusa` aliases the MTP path.
 
 ### FR-Spec: Frequency-Ranked Vocabulary (`--spec-token-map`)
 
-Restricts the draft model's LM head to only high-frequency tokens, reducing the effective vocabulary during drafting. Provide a pre-computed frequency map file (one token ID per line):
+Restricts the draft LM head to high-frequency tokens via a pre-computed token ID file (one per line, or whitespace/comma separated):
 
 ```bash
 agave target.gguf --draft-model draft.gguf --spec-token-map freq.txt "prompt"
 ```
 
-The map is a plain text file of token IDs (whitespace/comma separated):
+Format (plain text token IDs):
 
 ```text
 532 4096 1024 258 99 ...
 ```
 
-**How it works**: after the draft model's forward pass, logits for tokens not in the map are set to -∞ before argmax/sampling. This restricts proposals to tokens the target model is also likely to pick (high-frequency tokens have high acceptance rates). Inspired by SGLang's FR-Spec (arxiv 2502.14856, ACL 2025).
-
-Generate frequency maps from your target model's training corpus or use vocab-sorted top-K from the tokenizer.
+**How it works:** After the draft forward pass, logits for unmapped tokens are set to -∞ before argmax/sampling, limiting proposals to high-frequency tokens the target is more likely to accept (inspired by SGLang's FR-Spec, arxiv 2502.14856, ACL 2025). Build maps from the target's training corpus or top-K tokenizer frequencies.
 
 ## Architecture
 
@@ -402,9 +386,9 @@ flowchart TD
 
 ### KV Cache Management
 
-- **Separate models**: Each has independent KV cache. Draft model rolled back to accepted prefix on rejection.
-- **Self-draft**: Same KV cache for both phases. Target rollback before re-verification overwrites draft entries (safe because same model produces identical KV).
-- **Rollback**: `Model.setKvSeqLen(pos)` -- paged blocks stay allocated, overwritten on next forward.
+- **Separate models**: Independent KV caches; draft rolls back to the accepted prefix on rejection.
+- **Self-draft**: Shared KV cache; target rollback before re-verification overwrites draft entries (safe since the same model produces identical KV).
+- **Rollback**: `Model.setKvSeqLen(pos)` trims sequence length while keeping paged blocks allocated for reuse.
 
 ### KV Cache Rollback on Rejection
 
@@ -435,7 +419,7 @@ sequenceDiagram
 
 ### DDTree Heap Algorithm
 
-The tree construction is O(B log B) where B is the node budget:
+Tree construction is O(B log B) for node budget B:
 
 ```text
 Initialize: push (depth=0, rank=0) with log_prob = log q0[best_token]
@@ -453,15 +437,11 @@ While tree_size < B:
 
 **Implementation:** [`src/spec/ddtree.zig`](../../src/spec/ddtree.zig) (`DDTreeBuilder.buildTree`, min-heap `HeapEntry` push/pop, `presort`)
 
-This produces the optimal prefix-closed tree under the draft model's factorized distribution.
+This yields the optimal prefix-closed tree under the draft model's factorized distribution.
 
 ### Tree Attention and Ancestor Bitmask
 
-Each tree node attends to:
-- All prefix KV entries (shared, unconditional)
-- Only its ancestor nodes within the tree (bitmask-controlled)
-
-The ancestor bitmask is a `[8]u64` per node (512 bits), supporting trees up to 512 nodes. The CPU kernel (`sdpa_tree.zig`) iterates over attended positions; GPU kernels can mask in the inner loop.
+Each tree node attends to all prefix KV entries (unconditional) and only its tree ancestors via a `[8]u64` (512-bit) ancestor bitmask, supporting up to 512 nodes. The CPU kernel (`sdpa_tree.zig`) iterates over attended positions; GPU kernels mask in the inner loop.
 
 ```mermaid
 graph TD
@@ -510,9 +490,7 @@ graph TD
 
 ## Correctness Guarantee
 
-For greedy decoding (temperature=0), speculative decoding produces **byte-identical output** to non-speculative decoding. The verification step ensures every accepted token matches what the target model would have generated. This is verified in agave's test suite.
-
-For sampling (temperature > 0), rejection sampling (Leviathan et al. 2023) preserves the target model's output distribution. Each draft token is accepted with probability min(1, p_target/p_draft); on rejection, a correction is sampled from the residual distribution max(0, p_target - p_draft).
+Greedy decoding (temperature=0) is **byte-identical** to non-speculative decoding (verified in Agave's test suite). Sampling (temperature > 0) preserves the target distribution via rejection sampling (Leviathan et al. 2023): each draft token is accepted with probability min(1, p_target/p_draft); on rejection, a correction is sampled from the residual distribution max(0, p_target - p_draft).
 
 ### Rejection Sampling Correctness
 
@@ -555,7 +533,7 @@ flowchart TD
 
 ## Adaptive K (Profile-Guided)
 
-Agave tracks per-K acceptance statistics during generation. The `optimalK()` function in `spec_decode.zig` computes the expected tokens per step for each K value and selects the one with the highest throughput:
+Agave tracks per-K acceptance statistics during generation; `optimalK()` in `spec_decode.zig` picks the K with the highest expected throughput:
 
 ```mermaid
 flowchart TD
@@ -592,17 +570,15 @@ optimal_K = argmax over K of expected_tokens(K) / cost(K)
 
 **Implementation:** [`src/spec/spec_decode.zig`](../../src/spec/spec_decode.zig) (`SpecState.optimalK`)
 
-Adaptive K is enabled automatically whenever speculative decoding with a draft model is active (`spec_state.adaptive_k_enabled = true` in `src/main.zig`). There is no separate CLI flag.
-
-Early in generation (first 10 verification rounds), the system uses the default K. As statistics accumulate, it adjusts K per-step by picking the K with the highest expected-value estimate.
+Adaptive K is enabled automatically whenever a draft model is active (`spec_state.adaptive_k_enabled = true` in `src/main.zig`; no CLI flag). It uses the default K for the first 10 verification rounds, then selects the highest expected-value K per step.
 
 ### Cooldown
 
-**Note:** The cooldown mechanism (bypassing speculation when acceptance drops below a threshold) is planned but not yet implemented in the current codebase. The current adaptive logic uses `adaptive_k_min_rounds = 10` (warmup period) and `adaptive_k_min_samples = 3` (minimum per-K observations) to select the optimal draft length via `optimalK()`.
+**Note:** Cooldown (bypassing speculation on low acceptance) is planned but not yet implemented. Adaptive K currently uses `adaptive_k_min_rounds = 10` (warmup) and `adaptive_k_min_samples = 3` (minimum per-K observations) in `optimalK()`.
 
 ## Self-Speculative Layer Skipping
 
-Self-speculative decoding uses the target model itself as a draft by executing only a subset of transformer layers during the draft phase. The middle layers are skipped, keeping the embedding and final output layers.
+Drafts with the target model by skipping middle transformer layers while keeping the embedding and final output layers:
 
 ```mermaid
 flowchart LR
@@ -702,11 +678,9 @@ flowchart TD
 
 ### Batch Tree Verification
 
-Ancestor-masked tree verification (`sdpaTree`) has no model caller today: Gemma 3, its only user, was removed. DeepSeek V4 implements `forwardTree()`/`treeLogits()`, but with standard causal attention (ancestor masks unused, no hyper connections), so it is not the tree-masked path.
+Ancestor-masked `sdpaTree` has no model caller today (its sole user, Gemma 3, was removed). DeepSeek V4 implements `forwardTree()`/`treeLogits()` with standard causal attention (ancestor masks unused, no hyper connections), not the tree-masked path.
 
-The `sdpaTree` kernel exists on CPU and in GPU backend wrappers (Metal, CUDA, Vulkan, ROCm, WebGPU delegate or implement it; several fall back to CPU for unsupported KV types), but no shipped model dispatches it. See `src/backend/kernels/cpu/sdpa_tree.zig`.
-
-Models without `forwardTree()` (for example Qwen 3.5 and Gemma 4) fall back to sequential verification, which still works but does not batch the tree into one pass.
+The `sdpaTree` kernel exists on CPU (`src/backend/kernels/cpu/sdpa_tree.zig`) and in GPU backend wrappers (Metal, CUDA, Vulkan, ROCm, WebGPU implement or delegate it, falling back to CPU for unsupported KV types), but no shipped model dispatches it. Models without `forwardTree()` (such as Qwen 3.5 and Gemma 4) use sequential verification instead of a batched tree pass.
 
 ### Example Speedup
 
@@ -724,74 +698,52 @@ Breakdown per step:
 ```
 
 **When to use speculative decoding:**
-- Long generations (100+ tokens) -- amortizes dual-model overhead
-- Large target models (8B+) -- more room for speedup
-- Same-family draft/target -- higher acceptance rates
+- Long generations (100+ tokens) to amortize dual-model overhead
+- Large target models (8B+) where speedup headroom is larger
+- Same-family draft/target pairs for higher acceptance rates
 
 **When NOT to use:**
 - Very short outputs (< 10 tokens)
-- Small target models (< 3B) -- draft overhead dominates
-- No suitable draft model available (self-spec with aggressive skip may hurt quality)
+- Small target models (< 3B), where draft overhead dominates
+- No suitable draft model (aggressive self-spec layer skipping can hurt quality)
 
 ## Background: DFlash and Block Diffusion
 
-DDTree builds on **DFlash** (Block Diffusion Flash), a speculative decoding method that uses a **block diffusion model** as the drafter. Unlike autoregressive drafters that generate tokens one at a time, a block diffusion drafter produces an entire block of L draft tokens in a single forward pass by iteratively denoising a block of mask tokens.
+DDTree builds on **DFlash** (Block Diffusion Flash), which uses a **block diffusion model** to denoise an entire block of L draft tokens in one forward pass rather than autoregressively.
 
-**DFlash** (baseline):
-1. Run block diffusion drafter once -> L draft positions with per-position distributions
-2. Sample a single sequence from those distributions
-3. Verify the sequence against the target model
-4. Accept matching prefix, reject at first mismatch
+- **DFlash** (baseline): Run the drafter once for L per-position distributions, sample one sequence, verify against the target, and accept up to the first mismatch.
+- **DDTree**: Take the same L distributions, build an **optimal tree** of high-probability branches at each depth, verify the tree, and accept the longest matching path. Using full per-position distributions instead of collapsing to one path yields 35-62% speedup over DFlash in the paper.
 
-**DDTree** (improvement over DFlash):
-1. Same drafter -> same L per-position distributions
-2. Instead of sampling one sequence, build an **optimal tree** of candidate continuations
-3. The tree explores multiple branches at each depth, prioritized by probability
-4. Verify the entire tree -> accept the longest matching path (not just one sequence)
-
-The key insight: DFlash wastes information by collapsing the draft distributions into a single path. DDTree exploits the full distribution at each position to construct a tree that maximizes expected acceptance length. The paper shows 35-62% speedup over DFlash.
-
-**In agave's implementation**, we use autoregressive drafting (not block diffusion) since agave doesn't include a diffusion model. The DDTree tree construction algorithm works identically -- it takes per-position logit distributions (however produced) and builds the optimal tree. The draft distributions come from K sequential forward passes of the draft model rather than one block diffusion pass.
+Agave's DDTree uses autoregressive drafting: K sequential draft-model passes supply the per-position logit distributions, and the tree builder runs identically regardless of how those distributions are produced.
 
 ## MTP (Multi-Token Prediction)
 
-MTP uses prediction heads trained jointly with the main model -- no separate draft model needed. Each head is a single transformer layer that takes the main model's hidden state + the current token embedding, and predicts the next token at ~5% the cost of a full forward pass. Acceptance rates are 70-85% (vs ~50% for separate draft models).
+MTP uses prediction heads trained jointly with the main model, requiring no separate draft model. Each single-layer head takes the main hidden state plus current token embedding to predict the next token at ~5% of a full forward cost, reaching 70-85% acceptance (vs ~50% for separate draft models).
 
 ```bash
 agave model-mtp.gguf --spec-mode mtp "prompt"
 ```
 
-MTP requires GGUF files with nextn tensors (look for "-MTP" in the filename). See [Chapter 18: Multi-Token Prediction](18-multi-token-prediction.md) for full architectural details, including the +1 offset norm, concatenation projection, and which models support MTP.
+Requires GGUF files with nextn tensors ("-MTP" in filename). See [Chapter 18: Multi-Token Prediction](18-multi-token-prediction.md) for the +1 offset norm, concatenation projection, and model support.
 
 ## PFlash: Speculative Prefill for Long Contexts
 
-Decode modes above speed up token-by-token generation. **Prefill** is a separate bottleneck: a 128K prompt forces the target model to attend over the full sequence before the first output token.
-
-**PFlash** uses a cheap scorer to rank prompt KV blocks, keeps only high-importance blocks, and prefills the target over that compressed set. It composes with DDTree decode (`--spec-mode pflash`).
+Decode modes accelerate token generation, whereas **prefill** bottlenecks long contexts (e.g., a 128K prompt requires full attention before the first token). **PFlash** (`--spec-mode pflash`) scores prompt KV blocks with a cheap model, prefills the target on only high-importance blocks, and composes with DDTree decode:
 
 ```bash
 agave target.gguf --draft-model draft.gguf --spec-mode pflash "prompt"
 agave target.gguf --draft-model draft.gguf --spec-mode pflash --pflash-alpha 0.7 "prompt"
 ```
 
-Full algorithm (block sparse attention, alpha threshold, scorer models, expected TTFT gains): **[Chapter 19: PFlash and Block Sparse Attention](19-pflash-and-block-sparse.md)**.
+**When to use PFlash:** prompts > 32K tokens, RAG pipelines with many irrelevant chunks, long system prompts or documents, and TTFT-sensitive workloads where compressed context is acceptable.
 
-**When to use PFlash:**
-- Prompts longer than 32K tokens
-- RAG pipelines with many retrieved chunks (most chunks are irrelevant)
-- Long system prompts or document contexts
-- Any use case where TTFT matters more than generation quality on the full context
+**When not to use PFlash:** short prompts (< 8K tokens, where overhead exceeds savings), tasks where every sentence is load-bearing (legal analysis, full-repo code review), or when quality degrades even at high `--pflash-alpha`.
 
-**When not to use PFlash:**
-- Short prompts (< 8K tokens) -- overhead exceeds benefit
-- Tasks where every sentence in the prompt is load-bearing (legal analysis, code review with full repo)
-- When `--pflash-alpha` is already high and output quality is still degraded
-
-See [Tutorial 19: PFlash and Block Sparse Attention](19-pflash-and-block-sparse.md) for a full walkthrough including block sparse attention internals, alpha tuning, and scoring model selection.
+See [Chapter 19: PFlash and Block Sparse Attention](19-pflash-and-block-sparse.md) for block sparse attention internals, alpha tuning, scorer selection, and expected TTFT gains.
 
 ## Server Mode
 
-Speculative decoding works with `--serve`. All API endpoints (OpenAI, Anthropic, Responses) support it in both streaming and non-streaming modes.
+All `--serve` API endpoints (OpenAI, Anthropic, Responses) support speculative decoding in streaming and non-streaming modes.
 
 ```bash
 agave model.gguf --draft-model draft.gguf --serve
@@ -807,7 +759,7 @@ curl http://localhost:49453/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-The server uses the same speculative decoding loop as CLI mode. Draft model prefill runs once per request, then the spec dec loop emits accepted tokens in batches via SSE streaming.
+Server mode runs the same speculative loop as CLI: draft prefill runs once per request, then accepted tokens stream in batches via SSE.
 
 ### References
 
@@ -821,15 +773,12 @@ The server uses the same speculative decoding loop as CLI mode. Draft model pref
 
 ## Gotchas
 
-- **KV rollback after reject must cover the draft cache too, not just the target's.** When acceptance is partial (`A < K`), the acceptance walk trims the target KV cache to `P + A + 1` with `setKvSeqLen()`. In separate-model mode, that call has to run against the draft's KV cache as well (see KV Cache Rollback on Rejection above): skipping it leaves the draft's cache sitting at `P + K` while the target's is back at `P + A + 1`. The next round's draft still produces tokens, and the target still verifies them, so nothing crashes; the draft is just silently attending to K/V entries for tokens that were never accepted, degrading acceptance rate for reasons that don't show up anywhere except a slow decline in average tokens-per-step.
-- **Self-draft mode needs exactly one rollback call, not two.** Because self-speculative and self-draft modes share a single KV cache between the draft and verify phases, calling `setKvSeqLen()` twice (once per "logical" cache) truncates past the correct position on the second call. The shared-cache case is a single `setKvSeqLen(P + A + 1)`, full stop.
-- **`A = K` (full acceptance) means no rollback call at all.** Both caches are already sitting at `P + K`, consistent with each other. Calling `setKvSeqLen()` anyway on the full-acceptance path is harmless only if the position argument is computed correctly (`P + K`, not `P + K + 1` from an off-by-one bonus-token miscount), an easy place to introduce a one-token corruption that only shows up after many rounds of always-accepted drafts.
-
-- **Suffix mode uses `is_self_draft` (DS4 case study).** Without a separate `--draft-model`, `target.ptr == draft_model.ptr` is true, so suffix speculation routes through the `is_self_draft` branch. This branch accepts ALL draft tokens without verification and runs ONE `forward()` for the bonus token. For DS4, that is required: `forwardTree` (no Hyper Connections, shared experts only) gives 0% acceptance against the full model.
-
-- **Expert budget during speculative fallback is the #1 lever for SSD-streamed MoE.** With suffix speculation, ~75% of rounds are zero-draft fallbacks (no history match for unique tokens). Each fallback runs a full `forward()` with all routed experts. Reducing the expert budget from 6→3 during fallback cuts SSD reads by 50% for those rounds. On DS4 (141GB MLX 4-bit on NVMe), this single change gave +66% decode throughput. The bonus forward (after successful suffix rounds) should keep a higher budget (4) since its output determines suffix match quality for subsequent rounds.
-
-- **Filter special tokens from suffix history.** Chat template tokens (`<｜Assistant｜>`, `</think>`, etc.) in the suffix history cause the model to echo its own formatting. Filter tokens with ID ≥ 128000 (or whatever your model's special token range is) before pushing to suffix history. See `special_token_start` in `main.zig`.
+- **Roll back the draft KV cache as well as the target's.** On partial acceptance (`A < K`), `setKvSeqLen(P + A + 1)` must trim both caches in separate-model mode. Skipping the draft trim leaves it at `P + K` attending to rejected tokens, silently lowering acceptance rate without crashing.
+- **Self-draft mode takes one rollback call, not two.** Because draft and verify share one KV cache, a second `setKvSeqLen()` truncates past `P + A + 1`.
+- **Skip rollback on full acceptance (`A = K`).** Both caches are already consistent at `P + K`; calling `setKvSeqLen()` anyway risks an off-by-one (`P + K + 1`) bonus-token corruption that surfaces only after many full-acceptance rounds.
+- **Suffix mode uses `is_self_draft` (DS4 case study).** Without `--draft-model`, `target.ptr == draft_model.ptr` routes through `is_self_draft`, accepting all drafts without verification and running one `forward()` for the bonus token. DS4 requires this because `forwardTree` (no Hyper Connections, shared experts only) gets 0% acceptance against the full model.
+- **Expert budget during fallback is the top lever for SSD-streamed MoE.** In suffix mode, ~75% of rounds are zero-draft fallbacks running a full `forward()` over routed experts. Cutting the fallback expert budget from 6→3 halves SSD reads on those rounds (+66% decode throughput on DS4, 141GB MLX 4-bit on NVMe). Keep a higher budget (4) for the bonus forward after successful suffix rounds, since its output drives subsequent matches.
+- **Filter special tokens from suffix history.** Chat template tokens (`<｜Assistant｜>`, `</think>`) in suffix history cause formatting echoes. Filter IDs ≥ 128000 (or the model's special-token range) before insertion; see `special_token_start` in `main.zig`.
 
 ---
 
@@ -841,48 +790,26 @@ The server uses the same speculative decoding loop as CLI mode. Draft model pref
 
 ## Glossary
 
-**acceptance rate**, The fraction of draft tokens the target model agrees with, determining the speedup factor.
-
-**adaptive K**, Runtime auto-tuning of the draft depth K based on per-K acceptance statistics.
-
-**ancestor bitmask**, A per-node bitmask (`[8]u64`, 512 bits) encoding which tree nodes are ancestors of a given node.
-
-**bonus token**, An extra token sampled from the target distribution at position K+1 after all draft tokens are accepted.
-
-**DDTree (Draft Distribution Tree)**, A tree-structured speculative method building an optimal candidate tree from draft distributions using a best-first heap.
-
-**draft model**, A small, fast model that generates candidate tokens during speculation.
-
-**EAGLE**, A speculative method where the draft model is conditioned on the target's hidden state rather than just the previous token.
-
-**FR-Spec (Frequency-Ranked Speculative Decoding)**, Restricts the draft vocabulary to high-frequency tokens, improving acceptance rates.
-
-**KV cache rollback**, Resetting the KV cache sequence length to the accepted prefix after a draft rejection.
-
-**LM head (Language Model head)**, The final linear projection mapping hidden states to vocabulary-sized logits.
-
-**MLP Speculator**, A single-step speculation mode using the frozen target hidden state for all draft steps (no autoregressive chain).
-
-**MTP (Multi-Token Prediction)**, Lightweight draft heads trained jointly with the model to predict multiple future tokens.
-
-**n-gram mode**, A draft-free speculation mode searching recent token history for n-gram matches to propose continuations.
-
-**PFlash (speculative prefill)**, A technique scoring prompt blocks with a cheap model to identify which blocks matter, prefilling only those.
-
-**RAG (Retrieval-Augmented Generation)**, A pipeline that retrieves relevant documents and includes them in the prompt for grounded generation.
-
-**rejection sampling**, Preserving the target distribution during stochastic speculative decoding by accepting drafts with probability min(1, p_target/p_draft).
-
-**self-speculative decoding**, Using the target model as its own draft by skipping a subset of transformer layers.
-
-**SharedNgramPool**, A thread-safe pool (~32 KB) accumulating tokens from all concurrent server requests for cross-request n-gram speculation.
-
-**speculative decoding**, An acceleration technique where a cheap draft model proposes multiple tokens that a larger target model verifies.
-
-**suffix decoding**, Like n-gram but using exact suffix matching over a larger cross-request cache (10,000 tokens) with dynamic depth.
-
-**target model**, The full, accurate model that verifies draft tokens and produces the final output.
-
-**tree attention**, Modified SDPA where each tree node attends only to its ancestor nodes, not the full draft tree.
-
-**TTFT (Time To First Token)**, The latency from receiving a request to emitting the first output token.
+- **acceptance rate**: Fraction of draft tokens accepted by the target model, governing speedup.
+- **adaptive K**: Runtime auto-tuning of draft depth K from per-K acceptance statistics.
+- **ancestor bitmask**: Per-node `[8]u64` (512-bit) mask encoding a tree node's ancestors.
+- **bonus token**: Extra token sampled from the target at position K+1 after all K drafts are accepted.
+- **DDTree (Draft Distribution Tree)**: Tree-structured speculation building an optimal candidate tree from draft distributions via a best-first heap.
+- **draft model**: Small, fast model proposing candidate tokens during speculation.
+- **EAGLE**: Speculation conditioning the draft model on the target's hidden state rather than only the previous token.
+- **FR-Spec (Frequency-Ranked Speculative Decoding)**: Restricts draft vocabulary to high-frequency tokens to raise acceptance.
+- **KV cache rollback**: Resetting KV sequence length to the accepted prefix after rejection.
+- **LM head (Language Model head)**: Final linear projection from hidden states to vocabulary logits.
+- **MLP Speculator**: Single-step speculation reusing a frozen target hidden state across all draft steps (no autoregressive chain).
+- **MTP (Multi-Token Prediction)**: Jointly trained draft heads built into the model to predict future tokens.
+- **n-gram mode**: Draft-free speculation matching recent token history to propose continuations.
+- **PFlash (speculative prefill)**: Scores prompt blocks with a cheap model and prefills the target on only the important blocks.
+- **RAG (Retrieval-Augmented Generation)**: Pipeline that retrieves documents into the prompt for grounded generation.
+- **rejection sampling**: Accepts drafts with probability min(1, p_target/p_draft) to preserve the target distribution during stochastic decoding.
+- **self-speculative decoding**: Drafting with the target model itself by skipping middle layers.
+- **SharedNgramPool**: Thread-safe ~32 KB pool accumulating tokens across concurrent server requests for cross-request n-gram drafts.
+- **speculative decoding**: Using a cheap draft to propose multiple tokens verified by a larger target model.
+- **suffix decoding**: Exact suffix matching over a 10,000-token cross-request cache with dynamic depth.
+- **target model**: Full model that verifies drafts and produces the final output.
+- **tree attention**: Modified SDPA where each tree node attends only to prefix tokens and its tree ancestors.
+- **TTFT (Time To First Token)**: Latency from request arrival to first emitted token.
