@@ -1,7 +1,7 @@
 # Changelog
 
 All notable user-facing changes to Agave are recorded here.
-Product version is **0.17.0** (`agave --version`, `/health`, `system_fingerprint`).
+Product version is **0.18.0** (`agave --version`, `/health`, `system_fingerprint`).
 While on **0.x**, SemVer allows breaking changes without a major bump; such changes
 must still appear under **Changed** or **Breaking** below. See
 [Versioning & Releases](docs/CONTRIBUTING.md#versioning--releases).
@@ -10,6 +10,19 @@ must still appear under **Changed** or **Breaking** below. See
 > SemVer. Do not treat it as release `1.0.0`.
 
 ## [Unreleased]
+
+## [0.18.0] - 2026-12-10
+
+### Added
+- Qwen4 35B-A3B GGUF support. Qwen4 files share the `qwen4exp` arch string and are told apart by `tokenizer.ggml.pre` = `qwen4`, which selects the Qwen4 chat template and the `Qwen4` banner label.
+- DFlash2 speculative decoding with causal drafters on Qwen4.
+- Metal IQ2/IQ3/IQ1 GEMV and expert GEMV kernels (120 MSL pipelines), plus a batched DeltaNet path for multi-token verify.
+
+### Fixed
+- PNG decoding rejects decompression bombs before inflating, and the PPM pixel-run bound uses a checked add so it cannot wrap on 32-bit targets.
+- The conversation store zeroes every freed buffer that held user text.
+- Serve UI: Escape cancels an armed Clear, and arming a conversation delete closes the drawer so the confirm bar is reachable.
+- `scripts/conv-store-backup.sh` finishes the backup when an orphaned tmp file cannot be removed (read-only mount) and exits nonzero at the end.
 
 ## [0.17.0] - 2026-12-09
 
@@ -2037,7 +2050,8 @@ Hardware-verified on dual NVIDIA GB10 over ConnectX RoCE RDMA:
 - 11 fuzz tests for parsers (JSON, GBNF, JSON schema) and samplers
 - Test compile fixes for device_id parameter + MockModel
 
-[unreleased]: https://github.com/maci0/agave/compare/v0.17.0...HEAD
+[unreleased]: https://github.com/maci0/agave/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/maci0/agave/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/maci0/agave/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/maci0/agave/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/maci0/agave/compare/v0.15.0...v0.16.0
