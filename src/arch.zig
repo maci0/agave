@@ -69,6 +69,14 @@ pub const Arch = enum {
         };
     }
 
+    /// Banner name for a loaded checkpoint: a `qwen4exp` file whose
+    /// `tokenizer.ggml.pre` is `qwen4` is Qwen4, not Qwen 3.8 Flash-Next
+    /// (see `chatTemplateFor`).
+    pub fn displayNameFor(self: Arch, tokenizer_pre: []const u8) []const u8 {
+        if (self == .qwen4exp and std.mem.eql(u8, tokenizer_pre, qwen4_tokenizer_pre)) return "Qwen4";
+        return self.displayName();
+    }
+
     /// Default chat template for this architecture.
     pub fn chatTemplate(self: Arch) ChatTemplate {
         return switch (self) {
@@ -249,6 +257,13 @@ test "Arch.displayName" {
     try std.testing.expectEqualStrings("DeepSeek V4 Flash", Arch.deepseek4.displayName());
     try std.testing.expectEqualStrings("Llama 4", Arch.llama4.displayName());
     try std.testing.expectEqualStrings("DFlash2 Drafter", Arch.dflash2.displayName());
+}
+
+test "Arch.displayNameFor names Qwen4 by its tokenizer" {
+    try std.testing.expectEqualStrings("Qwen4", Arch.qwen4exp.displayNameFor("qwen4"));
+    try std.testing.expectEqualStrings("Qwen 3.8 Flash-Next", Arch.qwen4exp.displayNameFor("qwen35"));
+    try std.testing.expectEqualStrings("Qwen 3.8 Flash-Next", Arch.qwen4exp.displayNameFor(""));
+    try std.testing.expectEqualStrings("Qwen 3.5/3.8", Arch.qwen35.displayNameFor("qwen4"));
 }
 
 test "Arch.defaultBos" {

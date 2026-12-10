@@ -4284,7 +4284,7 @@ test "Metal tuning constants are valid" {
 
 test "Metal n_pipelines count" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 118), MetalBackend.n_pipelines);
+    try std.testing.expectEqual(@as(u32, 120), MetalBackend.n_pipelines);
 }
 
 // ── Helper to get a Metal backend or skip the test ──────────────

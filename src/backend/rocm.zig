@@ -1947,13 +1947,12 @@ pub const RocmBackend = struct {
         var gate_sigmoid: u32 = @intFromBool(p.out_gate_sigmoid);
 
         var params = [_]?*anyopaque{
-            @ptrCast(&d_q),    @ptrCast(&d_k),     @ptrCast(&d_v),
-            @ptrCast(&d_gate), @ptrCast(&d_beta),  @ptrCast(&d_z),
-            @ptrCast(&d_norm), @ptrCast(&d_state), @ptrCast(&d_out),
-            @ptrCast(&nvh),    @ptrCast(&nkh),     @ptrCast(&hkd_u),
-            @ptrCast(&hvd_u),  @ptrCast(&q_sc),    @ptrCast(&eps),
-            @ptrCast(&tiled),
-            @ptrCast(&gate_sigmoid),
+            @ptrCast(&d_q),    @ptrCast(&d_k),          @ptrCast(&d_v),
+            @ptrCast(&d_gate), @ptrCast(&d_beta),       @ptrCast(&d_z),
+            @ptrCast(&d_norm), @ptrCast(&d_state),      @ptrCast(&d_out),
+            @ptrCast(&nvh),    @ptrCast(&nkh),          @ptrCast(&hkd_u),
+            @ptrCast(&hvd_u),  @ptrCast(&q_sc),         @ptrCast(&eps),
+            @ptrCast(&tiled),  @ptrCast(&gate_sigmoid),
         };
         self.launch(self.fn_deltanet_recurrence, @intCast(num_v), 1, 0, &params);
     }

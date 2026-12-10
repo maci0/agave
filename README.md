@@ -47,7 +47,7 @@ A KV cache is a type of data storage system that stores key-value pairs, allowin
 
 ## Features
 
-- **7 Model Architectures**: Gemma 4, DiffusionGemma, Qwen 3.5, Qwen 3.8 Flash-Next GGUF (`qwen4exp`), Qwen4-Exp SafeTensors (`qwen4_exp`), DeepSeek V4, Llama 4 (plus DFlash2 as a block-diffusion drafter, not a chat model)
+- **7 Model Architectures**: Gemma 4, DiffusionGemma, Qwen 3.5, Qwen 3.8 Flash-Next and Qwen4 GGUF (`qwen4exp`), Qwen4-Exp SafeTensors (`qwen4_exp`), DeepSeek V4, Llama 4 (plus DFlash2 as a block-diffusion drafter, not a chat model)
 - **6 Backends**: CPU (SIMD-optimized, Accelerate.framework on macOS), Metal GPU (Apple Silicon), Vulkan, CUDA, ROCm, WebGPU, individually toggleable at build time
 - **Compile-Time Model Selection**: Disable unused model architectures to reduce binary size
 - **2 Formats**: GGUF, SafeTensors (multi-shard, MLX quantized, NVFP4)
@@ -557,7 +557,7 @@ zig build -Dtarget=aarch64-linux-gnu -Denable-metal=false
 | `enable-gemma4` | bool | true | Gemma 4 model support |
 | `enable-diffusion-gemma` | bool | true | DiffusionGemma model support |
 | `enable-qwen35` | bool | true | Qwen 3.5 model support |
-| `enable-qwen4exp` | bool | true | Qwen 3.8 Flash-Next GGUF (`qwen4exp`) model support |
+| `enable-qwen4exp` | bool | true | Qwen 3.8 Flash-Next and Qwen4 GGUF (`qwen4exp`) model support |
 | `enable-qwen4-exp` | bool | true | Qwen4-Exp SafeTensors (`qwen4_exp`) model support; runs on the Qwen3.5 implementation, so it also needs `enable-qwen35` |
 | `enable-deepseek4` | bool | true | DeepSeek V4 Flash model support |
 | `enable-llama4` | bool | true | Llama 4 model support |

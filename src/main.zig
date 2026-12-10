@@ -3092,7 +3092,7 @@ pub fn main(init: std.process.Init) !void {
     const meta_n_heads = fmt.getArchU32(arch_str, "attention.head_count") orelse fmt.getMetaU32("num_attention_heads") orelse 0;
     var disp_info = display_mod.ModelInfo{
         .name = name,
-        .arch_name = arch.displayName(),
+        .arch_name = arch.displayNameFor(fmt.getMetaStr("tokenizer.ggml.pre") orelse ""),
         .quant = quant,
         .be_name = be_name,
         .n_layers = fmt.getArchU32(arch_str, "block_count") orelse fmt.getMetaU32("num_hidden_layers") orelse 0,

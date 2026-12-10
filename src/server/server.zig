@@ -9618,12 +9618,46 @@ test "Conversation.setTitle keeps trailing multi-byte characters" {
     try std.testing.expect(t.len < 47);
 }
 
+/// Minimal text model for server tests: counts `resetCache` calls and has no
+/// recurrent state, so the KV prefix memo applies.
+const ResetCountingModel = struct {
+    resets: u32 = 0,
+    eos_token_id: u32 = 0,
+    vocab_size: u32 = 1,
+    n_layers: u32 = 1,
+    n_embd: u32 = 1,
+    n_head: u32 = 1,
+    n_head_kv: u32 = 1,
+    kv_seq_len: usize = 0,
+    logits_buf: []f32 = &.{},
+    cancelled: std.atomic.Value(bool) = .init(false),
+    be: struct {
+        pub fn setThreadContext(_: *@This()) void {}
+    } = .{},
+
+    pub fn forward(_: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
+        return 0;
+    }
+    pub fn prefill(_: *@This(), _: []const u32) @import("../models/model.zig").ForwardError!u32 {
+        return 0;
+    }
+    pub fn resetCache(self: *@This()) void {
+        self.resets += 1;
+    }
+    pub fn cancel(_: *@This()) void {}
+    pub fn getBlockTable(_: *@This()) []const u32 {
+        return &.{};
+    }
+};
+
 test "prefix memo: a vision request publishes nothing for the next text request" {
     // The memo is keyed on token IDs alone and image placeholders are the same
     // IDs for every image, so a published vision prompt would let the next text
     // request match its prefix and read back the earlier request's picture.
+    var mock: ResetCountingModel = .{};
+    var model = Model.from(ResetCountingModel, &mock);
     var server = Server{
-        .model = undefined,
+        .model = &model,
         .tokenizer = undefined,
         .chat_template = ChatTemplate.chatml,
         .model_name = "test",
@@ -11101,35 +11135,6 @@ test "anthropic input_json_delta splits long arguments across events" {
 test "resetConversationKv wipes the KV only when no scheduler owns it" {
     // /clear, /reset and deleteConv used to reset whichever KV sequence the
     // scheduler had selected last, wiping a running request's cache.
-    const ResetCountingModel = struct {
-        resets: u32 = 0,
-        eos_token_id: u32 = 0,
-        vocab_size: u32 = 1,
-        n_layers: u32 = 1,
-        n_embd: u32 = 1,
-        n_head: u32 = 1,
-        n_head_kv: u32 = 1,
-        kv_seq_len: usize = 0,
-        logits_buf: []f32 = &.{},
-        cancelled: std.atomic.Value(bool) = .init(false),
-        be: struct {
-            pub fn setThreadContext(_: *@This()) void {}
-        } = .{},
-
-        pub fn forward(_: *@This(), _: u32) @import("../models/model.zig").ForwardError!u32 {
-            return 0;
-        }
-        pub fn prefill(_: *@This(), _: []const u32) @import("../models/model.zig").ForwardError!u32 {
-            return 0;
-        }
-        pub fn resetCache(self: *@This()) void {
-            self.resets += 1;
-        }
-        pub fn cancel(_: *@This()) void {}
-        pub fn getBlockTable(_: *@This()) []const u32 {
-            return &.{};
-        }
-    };
     var mock: ResetCountingModel = .{};
     var model = Model.from(ResetCountingModel, &mock);
     var server = Server{
