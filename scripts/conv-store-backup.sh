@@ -601,7 +601,12 @@ do_backup() (
     # server write still in flight on this host, and unlinking it makes the
     # rename that publishes it fail, losing an acked save. The server's own
     # load purge needs no such guard because it runs before its writers do.
-    local live_tmp live_tmp_mtime live_tmp_age_sec
+    # An unremovable tmp (a read-only cache mount is the shipped compose case:
+    # the backup container mounts the volume :ro) is not a reason to strand the
+    # sidecars below or skip prune, which is what dying at the unlink did. The
+    # tmp holds no state the live path does not, so the run finishes its real
+    # work and still exits nonzero.
+    local live_tmp live_tmp_mtime live_tmp_age_sec tmp_failed=0
     for live_tmp in "$live".tmp.*; do
         [[ -f "$live_tmp" && ! -L "$live_tmp" ]] || continue
         live_tmp_mtime="$(mtime_of "$live_tmp")" || continue
@@ -613,7 +618,11 @@ do_backup() (
             note "kept recent tmp $live_tmp (${live_tmp_age_sec}s old); it may be an in-flight server write, not an orphan"
             continue
         fi
-        rm -f -- "$live_tmp" || die "cannot remove orphaned tmp $live_tmp beside the live store"
+        if ! rm -f -- "$live_tmp"; then
+            note "cannot remove orphaned tmp $live_tmp beside the live store; kept it and continued"
+            tmp_failed=1
+            continue
+        fi
         note "removed orphaned tmp $live_tmp left by a killed server write"
     done
     local suffix sidecar sidecar_copy index
@@ -648,6 +657,8 @@ do_backup() (
     prune "$dir"
     clean_stale_tmps "$dir"
     note "backed up $live -> $dest"
+    (( tmp_failed == 0 )) ||
+        die "orphaned tmp beside $live could not be removed (kept above); sidecars were still copied and old backups pruned"
     (( backup_failed == 0 )) ||
         die "$dest does not verify (kept above); sidecars were still copied and old backups pruned, but the newest copy is not a restore candidate: inspect $live"
 )
@@ -1571,7 +1582,32 @@ do_self_test() {
         status=1
     }
 
-    # Help must be the whole header, not a fragment of it: a truncated
+    # An orphaned tmp beside the live store that cannot be removed (the
+    # shipped compose backup mounts the cache :ro) must not strand the
+    # sidecars: the run still exits nonzero, but it copies them and prunes
+    # first. A read-only store directory is how that is exercised portably.
+    if [[ "$(id -u)" != "0" ]]; then
+        local ro_cache="$tmp/cache-readonly" ro_live
+        ro_live="$ro_cache/agave/conversations.json"
+        mkdir -p -- "$(dirname -- "$ro_live")"
+        printf '%s' '{"version":1,"active_id":0,"next_id":1,"conversations":[]}' >"$ro_live"
+        printf '%s' '{"version":1,"active_id":0,"next_id":9,"conversations":[]}' >"$ro_live.corrupt"
+        printf 'torn' >"$ro_live.tmp.424242"
+        touch -t "$(backdated_stamp 2)" -- "$ro_live.tmp.424242"
+        chmod 555 "$(dirname -- "$ro_live")"
+        if (AGAVE_BACKUP_DIR="$tmp/backups-ro" XDG_CACHE_HOME="$ro_cache" do_backup) >/dev/null 2>&1; then
+            echo "conv-store-backup: self-test FAILED: an unremovable orphaned tmp was reported as success" >&2
+            status=1
+        fi
+        chmod 755 "$(dirname -- "$ro_live")"
+        grep -q . < <(find "$tmp/backups-ro" -name 'conversations-corrupt-*.json' 2>/dev/null) || {
+            echo "conv-store-backup: self-test FAILED: an unremovable orphaned tmp stranded the sidecar tier" >&2
+            status=1
+        }
+        rm -rf -- "$ro_cache" "$tmp/backups-ro"
+    fi
+
+    # Help has to be the whole header, not a fragment of it: a truncated
     # `--help` hides the flags an operator needs to find.
     local help
     help="$("$self_path" --help)"

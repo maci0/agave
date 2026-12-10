@@ -3229,8 +3229,8 @@ pub fn main(init: std.process.Init) !void {
     // access. Preloading 90-155GB through a 48GB page cache just thrashes.
     const warmup_ms: u64 = if (!cli.use_mmap and !cli.model_info and !cli.ssd_streaming)
         preloadModel(
-            if (gguf_file != null) &gguf_file.? else null,
-            if (st_dir != null) &st_dir.? else null,
+            if (gguf_file) |*g| g else null,
+            if (st_dir) |*s| s else null,
             g_quiet,
             g_tty,
             file_size_bytes,
@@ -3624,7 +3624,7 @@ fn initAndRun(
         }
     }
 
-    const tiered_ptr: ?*TieredKvCache = if (tiered_cache_storage != null) &tiered_cache_storage.? else null;
+    const tiered_ptr: ?*TieredKvCache = if (tiered_cache_storage) |*tc| tc else null;
 
     // Use ModelStorage to initialize the model without exposing concrete types.
     const init_start = milliTimestamp();
@@ -4498,7 +4498,7 @@ fn initAndRun(
             eprint("         (block diffusion via --serve not yet implemented)\n", .{});
         }
         var tok_if = tok.tokenizer();
-        const ve_ptr: ?*VisionEncoder = if (vision_enc != null) &vision_enc.? else null;
+        const ve_ptr: ?*VisionEncoder = if (vision_enc) |*ve| ve else null;
         const srv_pad_id: u32 = if (img_tokens) |it| it.pad else 0;
         const srv_start_id: u32 = if (img_tokens) |it| it.start else 0;
         const srv_end_id: u32 = if (img_tokens) |it| it.end else 0;

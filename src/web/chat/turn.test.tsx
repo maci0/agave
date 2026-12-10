@@ -53,8 +53,10 @@ const heldStream = (seen: Seen): Response => {
   return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
 };
 
-/** Counts every stream POST and records its idempotency key. */
-const stubServer = (): Seen => {
+/** Answers every route this hook calls, recording each stream POST and its
+ *  idempotency key. `answer` decides what a POST gets back: a held-open stream
+ *  by default, or a status for a turn that must fail. */
+const stubServer = (answer: (seen: Seen) => Response = heldStream): Seen => {
   const seen: Seen = { urls: [], keys: [], release: [] };
   /* SAFETY: the stub answers only the routes this hook calls, so a request
      reaching it is one this test placed. */
@@ -63,7 +65,7 @@ const stubServer = (): Seen => {
     if (init.method === 'POST') {
       seen.urls.push(url);
       seen.keys.push(new Headers(init.headers ?? {}).get('X-Request-Id'));
-      return Promise.resolve(heldStream(seen));
+      return Promise.resolve(answer(seen));
     }
     if (url === '/v1/conversations') { return Promise.resolve(Response.json([])); }
     return Promise.resolve(new Response('not found', { status: 404 }));
@@ -276,22 +278,8 @@ test('a regenerate refused while busy never reaches the wire', async () => {
 /** A server that answers the next POST with a status, so a turn fails the way
  *  a real one does: `streamChat` throws before it reads a body, which is the
  *  path the failure announcement is written for. */
-const stubFailingServer = (status: number): Seen => {
-  const seen: Seen = { urls: [], keys: [], release: [] };
-  /* SAFETY: the stub answers only the routes this hook calls, so a request
-     reaching it is one this test placed. */
-  globalThis.fetch = function (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-    const url = input instanceof Request ? input.url : String(input);
-    if (init.method === 'POST') {
-      seen.urls.push(url);
-      seen.keys.push(new Headers(init.headers ?? {}).get('X-Request-Id'));
-      return Promise.resolve(new Response('busy', { status }));
-    }
-    if (url === '/v1/conversations') { return Promise.resolve(Response.json([])); }
-    return Promise.resolve(new Response('not found', { status: 404 }));
-  } as typeof fetch;
-  return seen;
-};
+const stubFailingServer = (status: number): Seen =>
+  stubServer(() => new Response('busy', { status }));
 
 test('a failed turn announces the failure, not that it completed', async () => {
   const seen = stubFailingServer(503);

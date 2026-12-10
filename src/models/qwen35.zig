@@ -84,7 +84,6 @@ pub const Qwen35Model = struct {
     ssm_dt_rank: u32 = 16,
     ssm_d_inner: u32 = 2048,
 
-    // MoE configuration (populated when is_moe == true)
     // Architecture variant detection (Qwen3.5 vs Qwen2/3)
     has_gate: bool = true, // Q projection includes interleaved gate (Qwen3.5 only)
     has_qk_norm: bool = true, // Per-head Q/K RMS norms (Qwen3/3.5 only, not Qwen2)

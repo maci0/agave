@@ -1421,10 +1421,6 @@ pub const BackendState = struct {
     /// Initialize the requested compute backend, with automatic fallback.
     /// Must be called on a stack-allocated `BackendState`, the `be` field
     /// stores pointers into the struct's own backend fields.
-    ///
-    /// Parameters:
-    ///   - allocator: Used for backend-internal allocations (pipeline caches, etc.).
-    ///   - backend_choice: Which backend to initialize (or .auto for auto-detection).
     pub fn init(self: *BackendState, allocator: std.mem.Allocator, backend_choice: BackendChoice, io: std.Io, device_id: u32) void {
         // One thread per PHYSICAL core, minus one for the main thread (which
         // also participates). SMT siblings add no memory bandwidth to a
