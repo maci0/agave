@@ -6,9 +6,7 @@
 
 > After this chapter you can configure temperature, top-k, top-p, min-p, XTC, DRY, Mirostat, logit bias, and grammar constraints.
 
-After the forward pass produces **logits** (raw unnormalized scores, one per vocabulary token), the model must **select** the next token. The simplest method is **greedy decoding** (pick the highest score), but this produces repetitive, **deterministic** (always the same output for the same input) output.
-
-Sampling parameters add controlled randomness for more natural text.
+The forward pass outputs **logits** (one unnormalized score per vocabulary token). **Greedy decoding** picks the highest score, producing **deterministic** (identical per input) but often repetitive text. Sampling adds controlled randomness.
 
 ### Code Flow
 
@@ -68,31 +66,29 @@ next_token = sample(probabilities)
 | `1.0` | Raw model probabilities | Default behavior |
 | `1.5-2.0` | High randomness | Creative writing, brainstorming |
 
-Dividing by a small temperature makes the softmax "peakier" (top token dominates). Dividing by a large temperature makes it "flatter" (more candidates get a chance). At temperature=0, Agave uses argmax, deterministic, same input always produces same output.
+Smaller temperatures sharpen softmax (top token dominates); larger ones flatten it (more candidates compete). At temperature=0, Agave uses deterministic argmax.
 
 ## Top-K
 
-Restricts sampling to only the K highest-scoring tokens:
+Keeps only the K highest-scoring tokens:
 
 ```
 --top-k 40    Only consider the top 40 tokens
 --top-k 0     Disabled (consider all tokens), default
 ```
 
-Sort tokens by score, keep the top K, **renormalize** probabilities (rescale so they sum to 1.0 again), sample. Prevents picking extremely unlikely tokens at high temperatures.
+Sorts by score, keeps the top K, **renormalizes** probabilities to sum to 1.0, and samples. Prevents extreme tail picks at high temperature.
 
 ## Top-P (Nucleus Sampling)
 
-Introduced in [The Curious Case of Neural Text Degeneration (Holtzman et al., 2019)](https://arxiv.org/abs/1904.09751), nucleus sampling restricts sampling to the smallest set of tokens whose **cumulative probability** (running sum of probabilities in sorted order) exceeds P:
+From [The Curious Case of Neural Text Degeneration (Holtzman et al., 2019)](https://arxiv.org/abs/1904.09751): keeps the smallest sorted token set whose **cumulative probability** exceeds P:
 
 ```
 --top-p 0.9    Keep tokens until cumulative probability reaches 90%
 --top-p 1.0    Disabled, default
 ```
 
-More adaptive than top-k: when the model is confident (top token = 95%), top-p=0.9 keeps 1-2 candidates. When uncertain (many similar scores), it keeps dozens.
-
-**Top-K vs Top-P**: Top-K always keeps exactly K tokens. Top-P adapts based on confidence. They can be combined.
+Unlike top-k (fixed K), top-p adapts to confidence: a 95% top token at top-p=0.9 keeps 1-2 candidates; a flat distribution keeps dozens. Both can be combined.
 
 ```mermaid
 flowchart TD
@@ -141,11 +137,11 @@ if token was previously generated:
     logits[token] *= repeat_penalty    (if logit < 0)
 ```
 
-Prevents the common "the the the the..." failure mode. Default 1.0 (disabled).
+Prevents repetitive loops like "the the the the". Default 1.0 (disabled).
 
 ## Min-P
 
-Adaptive threshold that keeps tokens whose probability is at least min_p × the top token's probability:
+Keeps tokens with probability at least min_p × the top token's probability:
 
 ```
 log_threshold = max(logits) + log(min_p)
@@ -157,11 +153,11 @@ keep tokens where logit >= log_threshold (set others to -inf)
 --min-p 0       Disabled, default
 ```
 
-More intuitive than top-p: directly controls the "quality floor" relative to the best candidate. When the model is very confident, fewer tokens pass the filter; when uncertain, more pass, similar to top-p but without needing to think about cumulative probabilities.
+Sets a quality floor relative to the top candidate: fewer tokens pass when confident, more when uncertain, without tuning cumulative probabilities.
 
 ## Frequency and Presence Penalties
 
-OpenAI-style penalties applied to logits before sampling:
+OpenAI-style additive penalties applied before sampling:
 
 ```
 logits[token] -= frequency_penalty * count(token in output)
@@ -173,27 +169,27 @@ logits[token] -= presence_penalty * (1 if token appeared, 0 otherwise)
 | `frequency_penalty` | `[-2, 2]` | Per-occurrence penalty, penalizes repeated tokens proportionally |
 | `presence_penalty` | `[-2, 2]` | One-time penalty, discourages any reuse of generated tokens |
 
-Positive values reduce repetition. Negative values encourage it (useful for rhyming, alliteration). Available in HTTP API; CLI uses `--repeat-penalty` (multiplicative style) instead.
+Positive values reduce repetition; negative values encourage it (e.g., rhyming, alliteration). HTTP API only; the CLI uses multiplicative `--repeat-penalty`.
 
 ## XTC (eXclude Top Choices)
 
-XTC randomly excludes high-probability tokens to increase diversity. With probability `xtc_probability`, all tokens above `xtc_threshold` probability (except one) are set to -infinity, forcing the model to pick a less obvious continuation.
+With probability `xtc_probability`, XTC sets all tokens above `xtc_threshold` probability (except one) to -infinity, forcing less obvious continuations:
 
 ```json
 {"xtc_probability": 0.5, "xtc_threshold": 0.1, "temperature": 0.8}
 ```
 
-Combats **mode collapse** where the model repeatedly generates the same high-probability sequences. Most useful for creative writing and brainstorming. Unlike temperature which scales all probabilities, XTC specifically removes the top choices while keeping the rest of the distribution intact.
+Counters **mode collapse** (repeating the same high-probability sequences) in creative writing and brainstorming. Unlike temperature, which rescales all probabilities, XTC removes top choices while leaving the rest intact.
 
 ## DRY (Don't Repeat Yourself)
 
-DRY penalizes tokens that would continue a repeated n-gram sequence. If the model has generated "the cat sat on" earlier and is about to generate it again, DRY applies increasing penalty proportional to the match length.
+DRY penalizes tokens that extend an earlier n-gram (e.g., repeating "the cat sat on"), scaling the penalty with match length:
 
 ```json
 {"dry_multiplier": 1.5, "dry_allowed_length": 3}
 ```
 
-`dry_multiplier` scales the penalty (0 = disabled). `dry_allowed_length` sets the minimum n-gram length to trigger (default 2, penalize repeated bigrams and longer). More effective than `repeat_penalty` because it detects repeated **sequences**, not just individual tokens. A token might be fine to repeat (e.g., "the") unless it's part of a repeated phrase.
+`dry_multiplier` scales the penalty (0 = disabled); `dry_allowed_length` sets the minimum triggering n-gram length (default 2, bigrams and longer). Unlike `repeat_penalty`, DRY targets repeated **sequences**, so common tokens like "the" stay unpenalized outside repeated phrases.
 
 ```mermaid
 flowchart TD
@@ -239,7 +235,7 @@ flowchart TD
 
 ## Mirostat
 
-Mirostat maintains consistent **perplexity** (unpredictability) during generation by dynamically adjusting the sampling threshold. Instead of fixed temperature, it targets a specific entropy level (tau) and adapts via learning rate (eta):
+Mirostat holds **perplexity** (unpredictability) steady by targeting an entropy level (tau) and adapting the truncation threshold at learning rate (eta):
 
 ```json
 {"mirostat": 2, "mirostat_tau": 5.0, "mirostat_eta": 0.1, "temperature": 0.8}
@@ -296,21 +292,21 @@ flowchart TD
     Eta -.->|scales| Update
 ```
 
-When Mirostat is active, top-k and top-p are bypassed, Mirostat controls its own truncation. It works by tracking a running "surprise" estimate and adjusting which tokens are eligible for sampling. Produces more consistently readable output than fixed temperature across varying prompt types.
+Active Mirostat bypasses top-k and top-p, tracking a running surprise estimate to adjust candidate truncation for steadier readability across prompt types than fixed temperature.
 
 ## Logit Bias
 
-Direct per-token adjustments to logits via the API. Specify token IDs and additive bias values:
+Additive per-token logit adjustments via the API:
 
 ```json
 {"logit_bias": {"123": 5.0, "456": -100.0}}
 ```
 
-Positive values increase the token's chance of being selected; large negative values effectively ban it. Applied before any other sampling, useful for steering output without changing the model. Max 16 entries per request.
+Positive biases boost a token; large negative ones ban it. Applied first in the pipeline to steer output without modifying the model (max 16 entries per request).
 
 ## Grammar-Constrained Decoding
 
-Forces output to match a formal grammar (GBNF format):
+Constrains output to a formal grammar (GBNF):
 
 ```bash
 # Only "yes" or "no"
@@ -323,9 +319,9 @@ agave model.gguf --json-schema '{"type":"object","properties":{"name":{"type":"s
 agave model.gguf --json-output "Generate a user profile"
 ```
 
-The grammar state machine masks logits before sampling, tokens that would violate the grammar get set to -infinity. This guarantees syntactically valid output regardless of sampling parameters.
+The grammar state machine masks invalid token logits to -infinity before sampling, guaranteeing syntactically valid output under any sampling settings.
 
-**Jump decoding**: When the grammar allows exactly one valid next token (e.g., a colon after a JSON key, a closing brace at the end), the forward pass is skipped entirely and that token is emitted directly. This eliminates unnecessary GPU compute for deterministic structural tokens, significantly speeding up JSON schema output where many tokens are fixed by the schema.
+**Jump decoding**: When only one next token is grammar-valid (e.g., a colon after a JSON key or a closing brace), Agave skips the forward pass and emits it directly, avoiding GPU compute on fixed schema syntax.
 
 ```mermaid
 stateDiagram-v2
@@ -359,7 +355,7 @@ Supported: GBNF strings, GBNF files (`--grammar`), JSON schemas (`--json-schema`
 
 ## Combining Parameters
 
-Use this decision tree to pick parameters for your use case, then the pipeline diagram below shows the order they apply at runtime.
+Pick parameters with the decision tree; the pipeline below shows runtime order.
 
 ```mermaid
 flowchart TD
@@ -393,7 +389,7 @@ flowchart TD
     end
 ```
 
-Applied in order:
+Runtime order:
 
 ```mermaid
 flowchart TD
@@ -475,7 +471,7 @@ agave model.gguf --json-schema '{"type":"object","properties":{"answer":{"type":
 
 ## Common Configurations
 
-A quick-reference cheat sheet for the algorithm parameters covered above (the decision tree gives the reasoning; this gives concrete starting values):
+Starting values for common tasks:
 
 | Use case | temperature | top_k | top_p | min_p | notes |
 |----------|------------:|------:|------:|------:|-------|
@@ -484,11 +480,11 @@ A quick-reference cheat sheet for the algorithm parameters covered above (the de
 | Creative writing | 1.1–1.3 | 0 | 0.95 | 0.02 | wider nucleus |
 | Strict structured | 0 | 0 | 1.0 | 0 | grammar/constrained |
 
-These are starting points, not hard rules. A model with a narrower vocabulary distribution may need a lower temperature than shown here to feel equally focused.
+Treat these as starting points; models with narrower logit distributions may need lower temperatures.
 
 ## CLI Quick Reference
 
-All sampling-related flags accepted by the `agave` binary, with their defaults from [`src/main.zig`](../../src/main.zig):
+Sampling flags for `agave` (defaults from [`src/main.zig`](../../src/main.zig)):
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
@@ -510,11 +506,11 @@ All sampling-related flags accepted by the `agave` binary, with their defaults f
 | `--json-output` | | | Constrain generation to valid JSON via grammar |
 | `--json-schema` | | | JSON schema for structured output (converts to GBNF) |
 
-When multiple grammar options are given, priority is: `--json-output` > `--json-schema` > `--grammar-string` > `--grammar` (file).
+Grammar flag precedence: `--json-output` > `--json-schema` > `--grammar-string` > `--grammar`.
 
 ## Gotchas
 
-- **Grammar's interaction with sampling varies by path and token position.** Both `main.zig` (CLI) and `src/server/server.zig` (HTTP) mask invalid tokens to `-infinity` first, ahead of temperature, top-k/top-p, min-p, and XTC. The CLI then runs the normal sampling pipeline over the masked logits whenever temperature is non-zero, so distinct grammar-valid completions can still be sampled. On the HTTP server, streaming (SSE) responses call `argmax` on the masked logits for every token, first and subsequent alike, so streamed grammar output is always deterministic. Non-streaming HTTP responses argmax every token after the first, but the first token still runs the full sampling pipeline when temperature is non-zero, so a non-streaming grammar-constrained response can start with a sampled token and settle into deterministic argmax from the second token on.
+- **Grammar and sampling interact differently across paths and token positions.** Both `main.zig` (CLI) and `src/server/server.zig` (HTTP) mask invalid tokens to `-infinity` before temperature, top-k/top-p, min-p, and XTC. CLI then runs the normal sampling pipeline when temperature is non-zero, so grammar-valid completions vary. HTTP streaming (SSE) calls `argmax` on masked logits for every token (always deterministic). Non-streaming HTTP runs the full sampling pipeline on the first token when temperature is non-zero, then calls `argmax` from the second token onward.
 
 ---
 
@@ -528,38 +524,21 @@ When multiple grammar options are given, priority is: `--json-output` > `--json-
 
 ## Glossary
 
-**DRY (Don't Repeat Yourself)**, A penalty method that detects repeated n-gram sequences and penalizes tokens that would continue them.
-
-**entropy**, A measure of uncertainty in a probability distribution; higher entropy = more uniform/unpredictable.
-
-**frequency penalty**, An additive per-occurrence penalty proportional to how many times a token has appeared.
-
-**GBNF (Generative BNF)**, A grammar format used to specify valid output patterns for constrained decoding.
-
-**grammar-constrained decoding**, Masking logits so only tokens consistent with a formal grammar can be selected.
-
-**greedy decoding**, Always selecting the highest-probability token (argmax); deterministic but often repetitive.
-
-**jump decoding**, Skipping the forward pass when the grammar allows exactly one valid next token, emitting it directly.
-
-**logit bias**, Direct additive adjustments to specific token logits before sampling, used for API-level steering.
-
-**min-P**, An adaptive threshold keeping only tokens whose probability is at least min_p × the top token's probability.
-
-**Mirostat**, An adaptive sampling method that dynamically adjusts the candidate set to maintain a target entropy level.
-
-**mode collapse**, When sampling repeatedly produces the same high-probability sequences due to insufficient diversity.
-
-**n-gram**, A contiguous sequence of n tokens (bigram = 2, trigram = 3, etc.).
-
-**presence penalty**, A one-time additive penalty applied to any token that has appeared at least once.
-
-**repeat penalty**, A multiplicative penalty applied to logits of previously generated tokens to discourage repetition.
-
-**temperature**, A scaling factor applied to logits before softmax; lower = peakier distribution, higher = flatter.
-
-**top-K sampling**, Restricting the candidate set to only the K highest-scoring tokens before sampling.
-
-**top-P / nucleus sampling**, Keeping the smallest set of tokens whose cumulative probability exceeds P, then renormalizing.
-
-**XTC (eXclude Top Choices)**, A sampling method that randomly removes high-probability tokens to increase diversity.
+- **DRY (Don't Repeat Yourself)**: Penalty targeting tokens that continue repeated n-gram sequences.
+- **entropy**: Measure of uncertainty in a distribution; higher means more uniform/unpredictable.
+- **frequency penalty**: Additive penalty proportional to how many times a token has appeared.
+- **GBNF (Generative BNF)**: Grammar format specifying valid output patterns for constrained decoding.
+- **grammar-constrained decoding**: Masking logits so only tokens valid under a formal grammar can be sampled.
+- **greedy decoding**: Always picking the highest-probability token (argmax); deterministic, often repetitive.
+- **jump decoding**: Emitting a uniquely grammar-valid next token directly without a forward pass.
+- **logit bias**: Per-token additive logit adjustment applied before sampling for API-level steering.
+- **min-P**: Adaptive cutoff keeping tokens with probability at least min_p × max_prob.
+- **Mirostat**: Adaptive sampler adjusting truncation dynamically to hold a target entropy.
+- **mode collapse**: Repeatedly generating the same high-probability sequences due to low diversity.
+- **n-gram**: Contiguous sequence of n tokens (bigram = 2, trigram = 3).
+- **presence penalty**: One-time additive penalty on any token that has appeared at least once.
+- **repeat penalty**: Multiplicative penalty on logits of previously generated tokens.
+- **temperature**: Logit divisor before softmax; lower sharpens the distribution, higher flattens it.
+- **top-K sampling**: Restricting candidates to the K highest-scoring tokens.
+- **top-P / nucleus sampling**: Keeping the smallest sorted token set whose cumulative probability exceeds P, then renormalizing.
+- **XTC (eXclude Top Choices)**: Randomly dropping high-probability tokens to increase diversity.

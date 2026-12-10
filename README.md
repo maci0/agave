@@ -21,22 +21,11 @@
 
 ## Why Agave
 
-The usual way to run a model locally is a C++ engine with a large dependency
-graph: BLAS, a vendor math library per GPU, a build system that has to find all
-of them. Agave has none. Every kernel, quantizer, tokenizer and model is written
-here, in Zig, and the only thing you need to build it is a Zig compiler.
+Agave is a dependency-free LLM inference engine written in Zig: every kernel, quantizer, tokenizer, and model lives here, with no BLAS, vendor GPU math library, or external ML dependency. Building requires only the Zig compiler.
 
-That buys two things. Cross-compiling to another OS or CPU is one flag, because
-there is no native toolchain to satisfy on the other side. And a quantization
-format or a new architecture can be added without negotiating with an upstream
-tensor library, which is why the backend and quant matrices below are as wide as
-they are.
+Cross-compiling to another OS or CPU takes one flag with no target toolchain, and adding a quantization format or architecture needs no upstream tensor-library changes.
 
-The cost is honest: this is a 0.x project, several backends still have
-correctness gaps (see [Benchmarks](#benchmarks) and
-[docs/TEST_MATRIX.md](docs/TEST_MATRIX.md)), and llama.cpp supports far more
-architectures. Use Agave if you want a readable, dependency-free engine to build
-on. Use llama.cpp if you want maximum model coverage today.
+Trade-offs: this is a 0.x project, several backends still have correctness gaps ([Benchmarks](#benchmarks), [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md)), and llama.cpp covers far more architectures. Use Agave for a readable, dependency-free engine; use llama.cpp for broad model coverage today.
 
 ## It Works
 
@@ -64,7 +53,7 @@ A KV cache is a type of data storage system that stores key-value pairs, allowin
 - **2 Formats**: GGUF, SafeTensors (multi-shard, MLX quantized, NVFP4)
 - **20+ Quantization Types**: F32, F16, BF16, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0, TQ1_0, TQ2_0, IQ1/IQ2/IQ3 families, IQ4_XS, IQ4_NL, FP8 E4M3, FP8 E5M2, NVFP4, MXFP4, MLX 4/6/8-bit, GPTQ, AWQ, HQQ
 - **19 KV Cache Quantization Types**: F32, F16, Q8_0, INT8, FP8, NVFP4, NVFP4-MLA, TurboQuant 2/3/4-bit, PlanarQuant 2/3/4-bit, IsoQuant 2/3/4-bit, RotorQuant 2/3/4-bit, with asymmetric K/V support and paged SDPA
-- **Tiered KV Cache**: VRAM + RAM + SSD offloading with async prefetch, on unified-memory backends only (`--kv-tiers vram+ram+ssd`). Attention over mixed tiers runs one partial per tier and combines them with FlashAttention-2 online softmax correction, which is exact. A partition whose tiers interleave instead of splitting into a demoted prefix and a resident suffix falls back to a full-sequence CPU pass, also exact
+- **Tiered KV Cache**: VRAM + RAM + SSD offloading with async prefetch (unified-memory backends only, `--kv-tiers vram+ram+ssd`). Mixed-tier attention runs one partial per tier combined via exact FlashAttention-2 online softmax correction; interleaved partitions fall back to an exact full-sequence CPU pass
 - **Chat Templates**: Data-driven per-architecture prompt formatting (ChatML, Gemma 4, Qwen 3.5, DeepSeek V4, Llama 4)
 - **Recipes**: Optional proven-default configs per model/hardware/quant combo
 - **Model Download**: `agave pull <org/repo>`, download GGUF models from HuggingFace Hub with auto quant selection
@@ -164,9 +153,7 @@ zig build
 man ./zig-out/share/man/man1/agave.1
 ```
 
-The page is generated from `agave --help` by `scripts/gen-manpage.sh`, so
-regenerate it (`bash scripts/gen-manpage.sh`) rather than editing it after a
-flag change; `zig build test` fails when the two disagree.
+Generated from `agave --help` by `scripts/gen-manpage.sh`. Regenerate via `bash scripts/gen-manpage.sh` after flag changes rather than hand-editing; `zig build test` fails on drift.
 
 ## Distributed Inference
 
@@ -192,7 +179,7 @@ Split models across multiple GPUs or machines via tensor parallelism (TP) and pi
 ./zig-out/bin/agave model.gguf --tp 2 --rank 1 --peers 192.168.0.1 "prompt"
 ```
 
-Supports heterogeneous setups: different backends (CUDA + Vulkan + CPU), architectures (aarch64 + x86_64), and GPU vendors (NVIDIA + AMD) in the same cluster. When `--peers` is `localhost` or `127.0.0.1`, POSIX shared memory is used instead of TCP for zero-copy IPC.
+Supports heterogeneous clusters across backends (CUDA + Vulkan + CPU), architectures (aarch64 + x86_64), and GPU vendors (NVIDIA + AMD). `--peers localhost` or `127.0.0.1` uses POSIX shared memory instead of TCP for zero-copy IPC.
 
 ## Supported Models
 
@@ -223,9 +210,9 @@ Download GGUF models from HuggingFace Hub with automatic quantization selection:
 HF_TOKEN=hf_xxxxx ./zig-out/bin/agave pull org/private-model
 ```
 
-Downloads are stored in the standard HuggingFace cache layout with an agave convenience symlink. Supports resume on interrupted downloads.
+Stored in the standard HuggingFace cache with an agave convenience symlink; supports download resume.
 
-Exit codes: `0` success, `2` bad invocation (unknown flag, missing or malformed `org/repo`), `1` the pull itself failed, including a `--quant` the repo does not publish. Scripts that treat any nonzero as a usage error should key on `2` only.
+Exit codes: `0` success, `2` bad invocation (unknown flag, missing/malformed `org/repo`), `1` pull failure (including unavailable `--quant`). Scripts detecting usage errors should check `2` only.
 
 ## Calibration
 
@@ -236,7 +223,7 @@ Generate TriAttention calibration data for frequency-domain KV eviction:
 ./zig-out/bin/agave calibrate model.gguf
 ```
 
-The calibration pass projects pseudo-random vectors through each layer's Q weights and records per-head frequency statistics (center norm, center phase, expected norm, concentration) used by the `--kv-eviction tri` policy; it tokenizes no prompt. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
+Projects pseudo-random vectors through each layer's Q weights (no prompt tokenization) and records per-head frequency stats (center norm, center phase, expected norm, concentration) for `--kv-eviction tri`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Updating
 
@@ -253,9 +240,9 @@ agave update
 agave update --repo owner/agave
 ```
 
-The update checks the GitHub Release API, downloads the matching architecture binary and its `.sha256` sidecar, verifies the checksum and host URL, and atomically replaces the running executable.
+Queries the GitHub Release API, downloads the matching binary and `.sha256` sidecar, verifies checksum and host URL, and atomically replaces the executable.
 
-Exit codes: `0` current or updated successfully, `2` bad invocation (unknown flag, invalid repository format), `1` network or verification failure.
+Exit codes: `0` current/updated, `2` bad invocation (unknown flag, invalid repo), `1` network/verification failure.
 
 ## Browser WASM
 
@@ -278,27 +265,9 @@ try {
 agave.destroy();
 ```
 
-`AgaveError.code` is the supported way to distinguish failures (`not_initialized`,
-`no_model`, `alloc_failed`, `wasm_fetch_failed`, `wasm_invalid`, `download_failed`,
-`gguf_parse`, `unsupported_arch`, `no_vocab`, `tokenizer`, `init_failed`,
-`tokenize`, `generate_failed`, `invalid_argument`). Network failures from `fetch`
-(CORS, offline, abort) use `wasm_fetch_failed` / `download_failed`, not a raw
-`TypeError`. `init()` and `loadModel()` accept `ArrayBufferView` and an optional
-`AbortSignal`. Engine state is read, never written: `agave.ready`,
-`agave.hasModel`, and `agave.initMessage`. For a multi-hundred-MB model, fetch it
-yourself with `agave.fetchModel(url, { onProgress })` and hand the buffer to
-`loadModel(buffer)`; a bare `loadModel(url)` gives no progress. Serve
-`zig-out/web` as a static directory after `zig build wasm`: it holds
-`agave.wasm` plus the `index.html`, `style.css`, `agave.js` and `shell.js` the
-page loads by relative URL.
-Forward-pass generation in WASM is still blocked by a Zig wasm32 codegen bug;
-load and tokenize work. `generate()` therefore resolves with the engine's
-tokenization report, not model output, and the browser shell in `web/` says so
-in its header and empty state instead of presenting itself as a working chat.
-The shell loads a model by overlapping two independent fetches: `agave.wasm` and
-the GGUF bytes start together and the module is awaited only after the model
-bytes land, so a multi-hundred-MB download does not queue behind the WASM round
-trip.
+Distinguish failures via `AgaveError.code` (`not_initialized`, `no_model`, `alloc_failed`, `wasm_fetch_failed`, `wasm_invalid`, `download_failed`, `gguf_parse`, `unsupported_arch`, `no_vocab`, `tokenizer`, `init_failed`, `tokenize`, `generate_failed`, `invalid_argument`). Fetch failures (CORS, offline, abort) throw `wasm_fetch_failed` / `download_failed`, not raw `TypeError`. `init()` and `loadModel()` accept `ArrayBufferView` and optional `AbortSignal`. State getters (`agave.ready`, `agave.hasModel`, `agave.initMessage`) are read-only. For large models, use `agave.fetchModel(url, { onProgress })` then `loadModel(buffer)` (`loadModel(url)` reports no progress). Serve `zig-out/web` statically after `zig build wasm` (contains `agave.wasm`, `index.html`, `style.css`, `agave.js`, `shell.js`).
+
+WASM forward-pass generation is blocked by a Zig wasm32 codegen bug; only load and tokenize work. `generate()` resolves with the tokenization report, and `web/` states this explicitly. The shell overlaps `agave.wasm` and GGUF fetches so model downloads do not wait on the WASM fetch.
 
 ## HTTP Server
 
@@ -339,7 +308,7 @@ light or dark setting.
 | `/ready` | GET | Readiness check |
 | `/metrics` | GET | Prometheus metrics |
 
-Server features: up to 64 concurrent connections, request scheduler (120s timeout), 30s connection read timeout, Bearer token auth, CORS support. Concurrency is one running request per KV sequence the model holds: Gemma 4 gives each request its own, so `--max-batch-size` binds there, and an architecture with a single sequence still runs requests one at a time because two sharing a cache corrupt each other.
+Server limits: up to 64 concurrent connections, 120s scheduler timeout, 30s connection read timeout, Bearer auth, CORS. Concurrency is one active request per model KV sequence: Gemma 4 allocates per-request sequences (bounded by `--max-batch-size`); single-sequence architectures serialize requests.
 
 ## Interactive REPL
 
@@ -389,12 +358,7 @@ Measured on Apple M4 Pro (48 GB unified memory). See [docs/BENCHMARKS.md](docs/B
 | CUDA | NVIDIA GB10 (aarch64) | 35 | yes |
 | Vulkan | AMD RX 7900 XTX | 2.7 | **no**, see below |
 
-> **Known bug (2026-08-26):** on AMD RX 7900 XTX, Qwen 3.5 GGUF decodes to
-> incoherent text on both ROCm and Vulkan while CPU is correct for the same
-> model, prompt and seed. Both backends emit the same wrong tokens, so the
-> fault is in a path they share, not in two separate kernels. Treat the ROCm
-> and Vulkan throughput above as speed-only measurements, not working
-> configurations. Tracked in [docs/TODO.md](docs/TODO.md).
+> **Known bug (2026-08-26):** on AMD RX 7900 XTX, Qwen 3.5 GGUF decodes incoherently on both ROCm and Vulkan (emitting identical wrong tokens, pointing to a shared path) while CPU is correct for the same model, prompt, and seed. Treat ROCm and Vulkan figures above as speed-only. Tracked in [docs/TODO.md](docs/TODO.md).
 
 ### Distributed Inference (dual NVIDIA GB10 over RoCE RDMA)
 
@@ -416,7 +380,7 @@ All quant formats supported on all backends: Q8_0 (GPU), Q4_0/Q4_K/Q5_K/Q6_K (GP
 - **Zig 0.17.1** (pin in `.zigversion`; must match `build.zig.zon` `.minimum_zig_version`). Download: https://ziglang.org/download/
 - macOS (Metal backend) / Linux (Vulkan, CUDA, ROCm) / CPU and WebGPU backends on the CI-tested Linux and macOS targets below (no Windows support is claimed or tested)
 - GPU backends load drivers at runtime via dlopen, no SDK needed at build time
-- Contributors: run `zig build doctor` first, it reports whether this machine can run the gate and names every tool that is missing. `zig build ci` is the full local CI gate. It needs Python 3.11+ (`check`: format + docs hygiene + unit tests), bun 1.4.2 plus `bun install --frozen-lockfile` and Java 11+ (`lint-web`: oxlint + tsc + vnu), shellcheck 0.9+ (`lint-shell`), and ruff (`uv tool install ruff==0.16.4` if `uvx` is absent, `lint-python`; the pin is `ruff.toml` `required-version`). Run the halves separately if only one toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
+- Contributors: run `zig build doctor` first to check missing tools. Full local CI (`zig build ci`) needs Python 3.11+ (`check`), bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (`lint-web`: oxlint, tsc, vnu), shellcheck 0.9+ (`lint-shell`), and ruff (`uv tool install ruff==0.16.4` if `uvx` is absent; pin in `ruff.toml` `required-version`, `lint-python`). Run sub-gates separately if only part of the toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
 
 Contributor test loop (after `zig build` once, so `build_options` exists):
 
@@ -616,12 +580,7 @@ Current presets: Qwen3.5 Q4 Metal, Gemma Q4 Metal, DeepSeek V4 Flash, Llama 4 ge
 
 ## Project Structure
 
-The annotated source tree lives in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#project-structure), together with the
-inference pipeline and the reasoning behind each layer. In short: `src/backend/`
-holds one file per backend behind a comptime dispatcher, `src/models/` one file
-per architecture behind a vtable, `src/ops/` the shared math and quantization,
-and `research/kernels/` prototypes that are not part of the build.
+Annotated tree and pipeline: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#project-structure). Summary: `src/backend/` (per-backend files behind a comptime dispatcher), `src/models/` (per-architecture files behind a vtable), `src/ops/` (shared math/quantization), `research/kernels/` (out-of-build prototypes).
 
 ## Docker
 
@@ -713,15 +672,11 @@ zig build -Dtarget=aarch64-linux-musl \
 - **[Durability and recovery](docs/DURABILITY.md)**: On-disk state, RPO/RTO, conversation-store backup and restore
 - **[Privacy and data handling](docs/PRIVACY.md)**: What personal data exists, where it is stored, and how to delete it
 - **[Megakernel System](docs/MEGAKERNEL.md)**: Composable fused GPU dispatch
-- **[CLAUDE.md](CLAUDE.md)**: Engineering standards for contributors
+- **[AGENTS.md](AGENTS.md)**: Engineering standards for contributors (`CLAUDE.md` is a symlink)
 - **[research/kernels/](research/kernels/)**: Kernel research tools (benchmarks, golden tests)
 
 ## License
 
 GNU General Public License v3.0 or later
 
-The chat UI ships as a minified bundle, so the license headers of the
-third-party code inside it exist nowhere in the release. What travels instead
-is [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), which names every bundled
-package with its version, license and upstream, and is re-checked against
-`package.json` and `bun.lock` by `zig build check-third-party`.
+The chat UI ships as a minified bundle without inline license headers; [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every bundled package (version, license, upstream) and is verified against `package.json` and `bun.lock` by `zig build check-third-party`.

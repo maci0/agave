@@ -6,45 +6,42 @@
 
 > After this chapter you can explain MTP heads, the +1 offset norm trick, and how MTP tokens feed speculative decoding.
 
-Standard LLM inference is **autoregressive**, each forward pass through the model produces exactly one token. The model processes all its layers (attention, feed-forward networks, normalization) to produce a probability distribution over the vocabulary, picks the best token, feeds it back in, and repeats. This is slow for large models because each token requires a full pass through billions of parameters.
+Standard LLM inference is **autoregressive**: each forward pass runs every layer (attention, feed-forward networks, normalization) to emit one token, bottlenecking large models on billions of parameters per token.
 
-**Multi-Token Prediction (MTP)** adds lightweight draft heads to the model that predict future tokens from the model's internal state. These heads are trained jointly with the main model, they live in the same checkpoint, share representations, and understand the model's output distribution natively. This makes them far more accurate than external draft models.
+**Multi-Token Prediction (MTP)** adds jointly trained draft heads inside the same checkpoint. Because they share the main model's representations and output distribution natively, they predict future tokens far more accurately than external draft models.
 
 ## How Standard Inference Works (Recap)
 
-Before understanding MTP, let's trace what happens when a model generates one token:
-
 ### 1. Embedding Lookup
 
-The input token ID (e.g., 42) indexes into an **embedding table**, a matrix of shape `[vocab_size, n_embd]`. This produces a dense vector of `n_embd` floats called the **hidden state**. This vector is the model's internal representation of the token.
+The input token ID (e.g., 42) indexes into the **embedding table** (`[vocab_size, n_embd]`), producing a dense vector of `n_embd` floats: the **hidden state**.
 
 ### 2. Transformer Layers (The Layer Loop)
 
-The hidden state passes through N **transformer layers** (e.g., 64 layers for a 0.8B model, or 32 layers for a 3B model). Each layer has two sub-blocks:
+The hidden state passes through N **transformer layers** (e.g., 64 for a 0.8B model, 32 for a 3B model), each with two sub-blocks:
 
-**Attention block**, lets the model look at previous tokens:
-- **Q/K/V projections**: Three matrix multiplications (**GEMV** = General Matrix-Vector multiply) project the hidden state into **Query**, **Key**, and **Value** vectors. Q asks "what am I looking for?", K says "what do I contain?", V says "what information do I provide?"
-- **Heads**: Q/K/V are split into multiple independent **attention heads** (e.g., 32 heads). Each head operates on a portion of the vector (`head_dim` elements). Multiple heads let the model attend to different aspects simultaneously (syntax, semantics, position, etc.)
-- **RoPE** (Rotary Position Embedding): Rotates Q and K vectors by position-dependent angles so the model knows where each token is in the sequence. Without RoPE, the model couldn't distinguish "the cat sat on the mat" from "mat the on sat cat the"
-- **SDPA** (Scaled Dot-Product Attention): `softmax(Q·K^T / √d) · V`, computes attention scores between the current token and all previous tokens in the **KV cache**, then produces a weighted sum of their values. The "scaled" part (`/ √d`) prevents the dot products from becoming too large
-- **Gate** (Qwen3.5): Some models multiply the attention output by `sigmoid(gate)`, a learned signal that controls how much attention output flows through. Sigmoid squashes values to [0,1]
-- **Output projection**: Another GEMV maps the attention output back to `n_embd` dimensions
+**Attention block** (attends to previous tokens):
+- **Q/K/V projections**: Three **GEMV** (General Matrix-Vector multiply) projections map the hidden state to **Query** ("what am I looking for?"), **Key** ("what do I contain?"), and **Value** ("what information do I provide?").
+- **Heads**: Q/K/V split into independent **attention heads** (e.g., 32 heads of `head_dim` elements) so the model tracks syntax, semantics, and position in parallel.
+- **RoPE** (Rotary Position Embedding): Rotates Q and K by position-dependent angles so token order is distinguishable ("the cat sat on the mat" vs "mat the on sat cat the").
+- **SDPA** (Scaled Dot-Product Attention): `softmax(Q·K^T / √d) · V` scores the current token against all previous tokens in the **KV cache** and sums their values; `/ √d` keeps dot products bounded.
+- **Gate** (Qwen3.5): Multiplies attention output by `sigmoid(gate)` in [0,1] to modulate how much attention flows through.
+- **Output projection**: A GEMV maps the attention output back to `n_embd`.
 
-**Feed-forward network (FFN)**, processes each token independently:
-- **SwiGLU**: The standard FFN in modern LLMs. Two parallel GEMV projections (**gate** and **up**) expand the hidden state to a larger dimension (`n_ff`, typically 4× `n_embd`). The gate path applies **SiLU** activation (`x * sigmoid(x)`) and multiplies element-wise with the up path. A third GEMV (**down**) projects back to `n_embd`
-- This is where the model "thinks", attention gathers context, FFN transforms it
+**Feed-forward network (FFN)** (transforms each token independently after attention gathers context):
+- **SwiGLU**: Parallel **gate** and **up** GEMVs expand `n_embd` to `n_ff` (typically 4× `n_embd`); the gate path applies **SiLU** (`x * sigmoid(x)`) and multiplies element-wise with up; a **down** GEMV projects back to `n_embd`.
 
-**Residual connections**, after each sub-block, the output is **added** to the input: `hidden = hidden + block_output`. This prevents the **vanishing gradient** problem and lets information flow unchanged through layers
+**Residual connections**: Each sub-block adds its output to its input (`hidden = hidden + block_output`), preventing vanishing gradients and letting information pass through unchanged.
 
-**RMSNorm** (Root Mean Square Normalization), applied before each sub-block. Normalizes the hidden state to unit variance: `output = weight * x / rms(x)` where `rms(x) = sqrt(mean(x²) + ε)`. Keeps values from exploding or collapsing across layers
+**RMSNorm** (Root Mean Square Normalization): Applied before each sub-block to keep activations bounded across layers: `output = weight * x / rms(x)` where `rms(x) = sqrt(mean(x²) + ε)`.
 
 ### 3. Output Projection
 
-After all layers, one final RMSNorm + GEMV maps the hidden state from `n_embd` dimensions to `vocab_size` dimensions, producing **logits**, one score per vocabulary token. The highest-scoring token is selected (**argmax** for greedy decoding, or sampling with temperature)
+A final RMSNorm and GEMV map `n_embd` to `vocab_size` **logits** (one score per token), from which the next token is chosen via **argmax** (greedy) or temperature sampling.
 
 ## What MTP Changes
 
-MTP adds a shortcut. After the main model finishes its forward pass (all N layers), we save the **pre-norm hidden state**, the residual stream after the last attention block, before the final FFN residual and output norm are applied. This vector contains the model's complete understanding of the sequence context.
+After all N layers finish, Agave saves the **pre-norm hidden state** (the residual stream after the last attention block, before the final FFN residual and output norm).
 
 ```mermaid
 flowchart LR
@@ -81,13 +78,13 @@ flowchart LR
     MTPHead --> TokenT2["Token t+2\n(draft prediction)"]:::success
 ```
 
-An MTP head takes this hidden state and produces an additional token prediction with just **one transformer layer** instead of N. This is ~5-10% the cost of a full forward pass. If the main model predicted token `t`, the MTP head predicts what token `t+1` will be, before the main model has even seen token `t`.
+An MTP head consumes that hidden state and predicts an extra token in **one transformer layer** (~5-10% of a full forward cost): once the main model predicts token `t`, the head drafts token `t+1` before the main model has seen `t`.
 
-These draft tokens are then **verified** against the main model. If the main model agrees with the MTP prediction (which happens 70-85% of the time), the token is accepted for free. If not, the main model's prediction replaces it. This is **speculative decoding**, lossless, identical output to standard decoding.
+The main model then verifies the draft in speculative decoding: accepted tokens (70-85% of the time) are free, rejections fall back to the main model's prediction, and output stays lossless.
 
 ## MTP Head Architecture
 
-Each MTP head is a single transformer layer with some extra plumbing. Two vectors are fused together: the main model's final understanding of the context, and the embedding of the token just predicted. That fused vector feeds a lightweight transformer block that produces the next draft token.
+Each MTP head fuses the main model's pre-norm hidden state with the embedding of the just-predicted token, then runs one transformer layer to produce the next draft token:
 
 ```mermaid
 flowchart TD
@@ -126,27 +123,15 @@ flowchart TD
 
 ### Step by Step
 
-**1. Input preparation**, Two vectors are combined:
-- The **pre-norm hidden state** from the main model (what the model "knows" after processing all layers)
-- The **embedding** of the current token (the token the main model just predicted)
-
-**2. +1 Offset RMSNorm**, Both vectors are normalized, but with a twist: `output = (1 + w) * x / rms(x)` instead of the standard `output = w * x / rms(x)`. The GGUF weights store `w`, and the `+1` offset is applied at runtime. This is a training technique from DeepSeek V3 that improves stability. The two weight tensors are called **enorm** (embedding norm) and **hnorm** (hidden state norm)
-
-**3. Concatenation + Projection**, The two normalized vectors (each `n_embd` elements) are concatenated into a `2×n_embd` vector, then projected back to `n_embd` via **eh_proj** (a GEMV with weight matrix `[n_embd, 2×n_embd]`). Order matters: embedding first, then hidden state, matching the reference implementation
-
-**4. Transformer block**, A single standard transformer layer processes the projected vector:
-- Pre-attention RMSNorm
-- Q/K/V projections + RoPE + SDPA (with its own separate KV cache)
-- Gate multiplication (if the model uses gated attention)
-- Output projection + residual
-- Pre-FFN RMSNorm
-- SwiGLU FFN (gate + up + SiLU×mul + down) + residual
-
-**5. Output head**, RMSNorm + GEMV → logits → argmax. **shared_head_norm** is specific to the MTP head; **shared_head_head** falls back to the main model's output projection if a per-depth tensor is not present in the GGUF
+1. **Input preparation**: Gather the main model's **pre-norm hidden state** and the **embedding** of the token just predicted.
+2. **+1 Offset RMSNorm**: Normalize each vector with `output = (1 + w) * x / rms(x)` rather than `w * x / rms(x)`. GGUF stores `w` (`enorm` for embedding, `hnorm` for hidden state) and the `+1` offset is applied at runtime (from DeepSeek V3 for training stability).
+3. **Concatenation + Projection**: Concatenate the two normalized vectors as `[embed; hidden]` (`2×n_embd` floats; embedding first to match the reference) and project back to `n_embd` via **eh_proj** (`[n_embd, 2×n_embd]` GEMV).
+4. **Transformer block**: Run one standard layer: pre-attention RMSNorm, Q/K/V + RoPE + SDPA (with its own KV cache), optional attention gate, output projection + residual, pre-FFN RMSNorm, and SwiGLU FFN (gate + up + SiLU×mul + down) + residual.
+5. **Output head**: Apply **shared_head_norm** (MTP-specific RMSNorm) and **shared_head_head** GEMV (falling back to the main model's output projection if no per-depth tensor exists in the GGUF), then argmax over logits.
 
 ### Offset RMSNorm: +1 vs Standard
 
-The MTP head uses a variant of RMSNorm called **offset RMSNorm** (also called +1 norm), introduced in DeepSeek V3. The difference is subtle but important for training stability when fusing two different vector spaces.
+**Offset RMSNorm** (+1 norm, from DeepSeek V3) stabilizes training when fusing two distinct vector spaces:
 
 ```mermaid
 flowchart TD
@@ -185,13 +170,13 @@ flowchart TD
     Offset --- Diff
 ```
 
-The `+1` ensures that even if the learned weight `w` decays toward zero during training, the normalized input still passes through unchanged. This acts like a residual connection inside the normalization, making the two-branch fusion (hidden state + embedding) more stable to train.
+With `+1`, even if `w` decays toward zero during training, the normalized input still passes through unchanged, acting as a residual path inside normalization.
 
-**In code:** `rmsNormPlusOne` in `src/models/qwen35.zig`, identical to `rmsNorm` but multiplies by `(1.0 + w[i])` instead of `w[i]`.
+**In code:** `rmsNormPlusOne` in `src/models/qwen35.zig` (same as `rmsNorm`, multiplying by `(1.0 + w[i])` instead of `w[i]`).
 
 ### GGUF Tensor Names
 
-MTP head tensors are stored at layer indices above the main model's layer count. For a 64-layer model with 1 MTP head, the MTP tensors are at `blk.64.*`:
+MTP tensors sit at layer indices above the main layer count (e.g., `blk.64.*` for a 64-layer model with 1 MTP head):
 
 | Tensor | Shape | Purpose |
 |--------|-------|---------|
@@ -206,7 +191,7 @@ Plus standard transformer block tensors (`attn_q.weight`, `ffn_gate.weight`, etc
 
 ### GGUF File Layout: MTP Tensors Above Main Layers
 
-MTP tensors occupy layer indices immediately after the main model's layer range. The GGUF file stores all tensors with their layer index prefix; a loader discovers MTP heads by finding `blk.N.*` where N >= the model's declared layer count.
+Loaders detect MTP heads via `{arch}.nextn_predict_layers` metadata (typically 1) or by finding `blk.N.*` tensors with N >= the declared layer count:
 
 ```mermaid
 flowchart TD
@@ -247,11 +232,9 @@ flowchart TD
     GGUF --> Note
 ```
 
-The GGUF metadata field `{arch}.nextn_predict_layers` indicates how many MTP depths are present (typically 1).
-
 ## Draft/Verify Loop
 
-MTP integrates with Agave's existing speculative decoding infrastructure. The key insight is that draft tokens are generated cheaply and then verified by the main model in a single pass. Accepted tokens are free; rejected tokens fall back to the main model's output with no quality loss.
+MTP plugs into Agave's speculative decoding loop: drafts are generated cheaply and verified by the main model in one pass.
 
 ```mermaid
 sequenceDiagram
@@ -281,11 +264,11 @@ sequenceDiagram
     end
 ```
 
-For greedy decoding (temperature=0), speculative decoding is **lossless**, output is byte-identical to standard decoding. For sampling (temperature>0), rejection sampling preserves the target distribution.
+Greedy decoding (temperature=0) is **lossless** (byte-identical to standard decoding); sampling (temperature>0) preserves the target distribution via rejection sampling.
 
 ## SSM State Checkpoint/Restore (Qwen 3.5)
 
-Qwen 3.5 uses a hybrid architecture with **DeltaNet SSM** layers. Unlike attention, which only touches the KV cache on rejection, SSM layers maintain a **recurrent state** buffer that is modified in-place during each forward pass. Speculation requires checkpointing this state before the draft and restoring it on rejection.
+Qwen 3.5's hybrid **DeltaNet SSM** layers mutate a **recurrent state** buffer in-place each pass, unlike pure attention (where rejection only rolls back KV pointers). Multi-step speculation therefore requires checkpointing SSM state before drafting and restoring it on rejection:
 
 ```mermaid
 flowchart TD
@@ -324,13 +307,13 @@ flowchart TD
     Checkpoint -.->|"overhead"| Cost
 ```
 
-Pure attention models (Qwen 3.6, Gemma 4) do not maintain recurrent state, so rejection only rolls back KV cache write pointers, essentially free. For Qwen 3.5, the 50 MiB SSM state copy on every token makes MTP a net negative unless the acceptance rate is extremely high.
+Pure attention models (Qwen 3.6, Gemma 4) have no recurrent state, so rejection only resets KV pointers (essentially free). On Qwen 3.5, copying ~50 MiB of SSM state per token makes MTP a net negative unless acceptance is extremely high.
 
-> **Note:** SSM checkpoint/restore (`saveSsmState`/`restoreSsmState`) is a theoretical concern for multi-depth MTP (depth > 1), where multiple draft steps would mutate recurrent state multiple times. For depth=1 (the only depth currently used in practice), no rollback of SSM state is needed because the single draft step's state is either accepted or discarded entirely. The checkpoint/restore path is not currently exercised in the codebase.
+> **Note:** `saveSsmState`/`restoreSsmState` matters only for multi-depth MTP (depth > 1), where multiple draft steps mutate recurrent state. At depth=1 (the only depth used in practice), the single draft step's state is simply kept or discarded; the checkpoint/restore path is not currently exercised in the codebase.
 
 ## Performance Characteristics
 
-MTP heads live inside the same checkpoint as the main model and share its learned representations. A separate draft model is an entirely independent model loaded alongside the main one. The structural difference explains why MTP achieves higher acceptance rates at lower memory cost.
+Sharing the main model's checkpoint and representations gives MTP higher acceptance at lower memory cost than a separate draft model:
 
 ```mermaid
 flowchart TD
@@ -378,7 +361,7 @@ flowchart TD
 
 ### SSM Caveat (Qwen 3.5)
 
-Qwen 3.5 uses a hybrid architecture with **DeltaNet SSM** layers. SSM layers maintain recurrent state (~50 MiB for the 0.8B model) that must be checkpointed before speculation and restored on rejection. This overhead makes MTP a net negative for Qwen 3.5 specifically. Pure attention models (Qwen 3.6, Gemma 4) do not have this problem.
+Qwen 3.5's hybrid DeltaNet SSM layers carry ~50 MiB of recurrent state (0.8B model), making checkpoint/restore overhead a net negative compared to pure-attention models (Qwen 3.6, Gemma 4); see [SSM State Checkpoint/Restore](#ssm-state-checkpointrestore-qwen-35) above.
 
 ## Models With MTP Support
 
@@ -402,7 +385,7 @@ agave model-mtp.gguf --spec-mode mtp --spec-tokens 1 "Hello"
 agave model-mtp.gguf --spec-mode mtp --serve
 ```
 
-MTP GGUFs must include the nextn tensors. Look for "-MTP" in the filename (e.g., `Qwen3.5-9B-MTP-Q4_K_M.gguf`). Standard GGUFs without MTP tensors will report `n_mtp_layers=0` and `--spec-mode mtp` will fall back to single-token decode.
+MTP GGUFs must include `nextn` tensors ("-MTP" in filename, e.g., `Qwen3.5-9B-MTP-Q4_K_M.gguf`). Standard GGUFs without them report `n_mtp_layers=0` and fall back to single-token decode.
 
 ## Comparison With Other Spec Decode Modes
 
@@ -420,9 +403,9 @@ MTP GGUFs must include the nextn tensors. Look for "-MTP" in the filename (e.g.,
 
 ## Gotchas
 
-- **The `+1` offset is easy to lose when porting or refactoring.** `enorm` and `hnorm` are stored in the GGUF exactly like ordinary RMSNorm weights, `w`, with no metadata flag distinguishing them. Applying the standard `output = w * x_norm` formula instead of `output = (1 + w) * x_norm` compiles cleanly and produces output, it doesn't crash. It just quietly removes the residual identity path the offset provides, so acceptance rates degrade rather than fail outright, and the only way to catch the regression is comparing against a known-good MTP acceptance rate, not a runtime check.
-- **Concatenation order is `[embed; hidden]`, not `[hidden; embed]`.** `eh_proj` expects the token embedding branch first and the hidden-state branch second. Swapping the order still produces a `2×n_embd` vector of the right shape, so nothing errors, but the projection weights were trained against one specific ordering and silently produce garbage draft tokens against the other.
-- **MTP's KV cache is separate from the main model's.** The MTP head keeps its own K/V for the fused attention block (see Draft/Verify Loop above). On rejection, only the MTP cache needs rolling back for pure-attention models; for Qwen 3.5's hybrid DeltaNet layers, the recurrent SSM state also has to be restored from a checkpoint (see SSM State Checkpoint/Restore), and forgetting that second restore leaves the SSM state contaminated by a draft pass the target model rejected.
+- **The `+1` offset is easy to drop silently.** GGUF stores `enorm` and `hnorm` as plain `w` with no metadata flag. Using standard `output = w * x_norm` instead of `output = (1 + w) * x_norm` compiles and runs without crashing, silently removing the residual identity path and lowering acceptance; catch it by comparing against a known-good MTP acceptance rate.
+- **Concatenation order must be `[embed; hidden]`, not `[hidden; embed]`.** Both orders produce a `2×n_embd` vector so nothing errors, but `eh_proj` weights expect embeddings first and silently produce garbage drafts if swapped.
+- **MTP keeps its own KV cache.** Pure-attention models roll back only the MTP KV cache on rejection; Qwen 3.5's hybrid DeltaNet layers must also restore recurrent SSM state from checkpoint (see SSM State Checkpoint/Restore) or rejected draft passes contaminate subsequent tokens.
 
 ---
 
@@ -436,24 +419,14 @@ MTP GGUFs must include the nextn tensors. Look for "-MTP" in the filename (e.g.,
 
 ## Glossary
 
-**eh_proj**, The GEMV projection mapping the concatenated `[embed; hidden]` vector from 2×n_embd back to n_embd dimensions.
-
-**enorm**, The offset RMSNorm weight tensor applied to the token embedding branch in an MTP head.
-
-**hnorm**, The offset RMSNorm weight tensor applied to the hidden state branch in an MTP head.
-
-**MTP head**, A single transformer layer with fusion plumbing that takes the model's pre-norm hidden state and current token embedding to produce a draft token at ~5% of a full forward cost.
-
-**nextn tensors**, GGUF tensor names prefixed with `blk.N.nextn.*` that store MTP head weights.
-
-**nextn_predict_layers**, A GGUF metadata field indicating how many MTP depths are present in the checkpoint.
-
-**offset RMSNorm (+1 norm)**, A variant where weight is applied as `(1 + w) * x_norm` instead of `w * x_norm`, ensuring the normalized input passes through even if w decays to zero.
-
-**pre-norm hidden state**, The residual stream after the last attention block but before the final FFN residual and output norm.
-
-**shared_head_head**, The output GEMV weight matrix in an MTP head mapping n_embd → vocab_size.
-
-**shared_head_norm**, The RMSNorm weight applied before the MTP head's output projection.
-
-**SSM state checkpoint/restore**, Copying recurrent state before speculation and restoring it on rejection, required for hybrid models that mutate state in-place.
+- **eh_proj**: GEMV projecting concatenated `[embed; hidden]` from `2×n_embd` back to `n_embd`.
+- **enorm**: Offset RMSNorm weight tensor for the token embedding branch in an MTP head.
+- **hnorm**: Offset RMSNorm weight tensor for the hidden-state branch in an MTP head.
+- **MTP head**: Single transformer layer plus fusion plumbing that drafts a token from the pre-norm hidden state and current token embedding at ~5% of full forward cost.
+- **nextn tensors**: GGUF tensors prefixed `blk.N.nextn.*` storing MTP head weights.
+- **nextn_predict_layers**: GGUF metadata field giving the number of MTP depths in a checkpoint.
+- **offset RMSNorm (+1 norm)**: RMSNorm applying `(1 + w) * x_norm` instead of `w * x_norm` so normalized input passes through even if `w` decays to zero.
+- **pre-norm hidden state**: Residual stream after the last attention block, before the final FFN residual and output norm.
+- **shared_head_head**: MTP output GEMV weight matrix (`n_embd` → `vocab_size`).
+- **shared_head_norm**: RMSNorm weight before the MTP head's output projection.
+- **SSM state checkpoint/restore**: Saving recurrent state before speculation and restoring it on rejection for hybrid models with in-place state mutation.

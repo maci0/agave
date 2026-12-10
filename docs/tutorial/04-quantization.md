@@ -6,13 +6,13 @@
 
 > After this chapter you can explain block quantization, choose a format for your model, and understand why dequantization happens inside the kernel.
 
-Model weights are trained in float32 (32 bits per value) but stored compressed for inference. **Quantization** maps floating-point values to lower-**precision** (fewer bits per number, less accurate but smaller) representations, trading a small amount of accuracy for massive memory and speed gains.
+Model weights train in float32 (32 bits/value) but ship compressed for inference. **Quantization** maps floats to lower-precision (fewer-bit) representations, trading small accuracy loss for large memory and speed gains.
 
 ## Why Quantize?
 
-A 7B parameter model (7 billion weight values, the "B" in model names like "Qwen3.5-7B") in float32 needs 28 GB of memory (`7 × 10⁹ × 4 bytes = 28 GB`). In 4-bit quantization, it needs ~3.5 GB (`7 × 10⁹ × 0.5 bytes = 3.5 GB`), small enough to fit in a laptop's GPU memory.
+A 7B-parameter model (7 billion weights, as in "Qwen3.5-7B") takes 28 GB in float32 (`7 × 10⁹ × 4 bytes = 28 GB`) vs ~3.5 GB in 4-bit quantization (`7 × 10⁹ × 0.5 bytes = 3.5 GB`), fitting in laptop GPU memory.
 
-Inference is almost always **memory-bandwidth bound** (the bottleneck is reading weights from RAM/VRAM, not arithmetic operations), so smaller weights = faster inference: half the bits means half the bytes to read from memory, which roughly doubles throughput.
+Because inference is usually **memory-bandwidth bound** (limited by reading weights from RAM/VRAM rather than arithmetic), halving bit width halves bytes read and roughly doubles throughput.
 
 ## Block Quantization
 
@@ -59,13 +59,13 @@ flowchart LR
     Dequant --> GEMV
 ```
 
-**Q4_0, Q8_0** (GGUF-style): Groups of 32 values share a single **scale factor** (a multiplier that converts small integers back to approximate float values). Each value is stored as a small integer, dequantized on-the-fly:
+**Q4_0, Q8_0** (GGUF-style): Each group of 32 values shares one **scale factor** (multiplier converting stored integers back to approximate floats), dequantized on the fly:
 
 ```
 float_value = integer_value * scale
 ```
 
-**Super-block formats** (Q4_K, Q5_K, Q6_K): Groups of 256 values with **hierarchical scales** (multiple levels of scale factors, a coarse scale for the whole block, then fine-grained adjustments per sub-block), a block scale plus per-sub-block adjustments.
+**Super-block formats** (Q4_K, Q5_K, Q6_K): Groups of 256 values using **hierarchical scales**: a coarse block scale plus fine-grained per-sub-block adjustments.
 
 ```mermaid
 flowchart TD
@@ -146,13 +146,13 @@ flowchart LR
     end
 ```
 
-Used by Apple MLX models (Gemma QAT 4-bit, GLM-4 6-bit). Each group of 64 values has a scale and bias:
+Used by Apple MLX models (Gemma QAT 4-bit, GLM-4 6-bit). Each 64-value group has a scale and bias:
 
 ```
 float_value = scale * uint_value + bias
 ```
 
-Scales and biases are stored as bf16 in **companion tensors** (separate tensors with matching names like `weight.scales` and `weight.biases` that store per-group quantization parameters).
+Scales and biases live in bf16 **companion tensors** (`weight.scales`, `weight.biases`).
 
 ### MLX Memory Layout
 
@@ -203,13 +203,13 @@ for j in 0..64:                 # each element in the group
 
 **Cost:** 64 multiplies (scale × q) + 64 adds (+ bias) + 64 FMAs (dq × x) = **192 operations per group**.
 
-**Optimized approach:** Factor out the scale and bias using algebra:
+**Optimized approach:** Because scale and bias are constant across all 64 elements in a group, factor them out via the **distributive property**:
 
 ```
 sum(x[j] * (scale * q[j] + bias)) = scale * sum(x[j] * q[j]) + bias * sum(x[j])
 ```
 
-This is the **distributive property**, pull the constant scale and bias outside the sum:
+Compute `sum(q × x)` and `sum(x)` separately, then apply scale and bias once:
 
 ```text
 q_dot = 0   # dot(quantized, input)
@@ -227,7 +227,7 @@ acc += scale * q_dot + bias * x_sum   # apply scale/bias ONCE
 
 **Implementation:** [`src/ops/mlx.zig`](../../src/ops/mlx.zig) (`mlxGemvQ4Rows`, factored `q_dot`/`x_sum` accumulation)
 
-**Savings:** 192 → 130 ops = **32% reduction** in arithmetic. In practice that usually shows up as a meaningful decode speedup; there is no corresponding row in `docs/BENCHMARKS.md`, so treat the wall-clock gain as expected rather than a cited measurement.
+**Savings:** 192 → 130 ops (**32% fewer arithmetic ops**). Expect a decode speedup, though `docs/BENCHMARKS.md` has no dedicated row for it (expected gain, not a cited measurement).
 
 ```mermaid
 flowchart LR
@@ -266,13 +266,7 @@ flowchart LR
     Naive -->|"32% fewer ops\nexpected wall-clock gain"| Factored
 ```
 
-**Why this works:**
-
-- Scale and bias are **constant per group** (same for all 64 elements)
-- We can compute the dot product `sum(q × x)` and sum `sum(x)` separately
-- Then apply scale and bias **once** at the end
-
-**SIMD implementation** (pseudocode illustrating the vectorized approach):
+**SIMD implementation** (vectorized pseudocode):
 
 ```text
 q_dot_acc, x_sum_acc = vector8(0.0), vector8(0.0)
@@ -288,37 +282,25 @@ x_sum = horizontal_sum(x_sum_acc)
 acc += scale * q_dot + bias * x_sum      # apply scale/bias once
 ```
 
-**Additional optimization:** `@mulAdd` maps to NEON `vfma` (fused multiply-add), 1 instruction instead of separate multiply + add.
+**Additional optimization:** `@mulAdd` maps to NEON `vfma` (1 instruction instead of separate multiply + add).
 
 **Implementation:** [`src/ops/mlx.zig`](../../src/ops/mlx.zig) (`mlxGemvQ4Rows`, `@Vector`/`@mulAdd`/`@reduce` SIMD path)
 
 ### When to Use MLX Quantization
 
 **Advantages:**
+- Higher quality than integer quant at the same bit width (affine transform vs simple scaling, less error than Q4_0).
+- Native Apple Silicon / Metal support without conversion (e.g., Gemma 4 MLX 4-bit).
+- Flexible 4-, 6-, and 8-bit widths (GGUF typically offers 4- or 8-bit).
 
-- **Better quality** than integer quantization at the same bit width (affine transform vs simple scaling)
-- **Native Apple Silicon support**: MLX models load directly on Metal without conversion
-- **Flexible bit widths**: 4-bit, 6-bit, 8-bit (GGUF typically only 4-bit or 8-bit)
-
-**Disadvantages:**
-
-- **Format compatibility**: only MLX and Agave support it (not llama.cpp, vLLM, etc.)
-- **Larger metadata**: scales + biases = 2× overhead vs scale-only (4 bytes vs 2 bytes per group)
-- **6-bit GPU support**: Metal kernel exists but not in all backends
-
-**Recommended for:**
-
-- Apple Silicon users with MLX-quantized models (for example, Gemma 4 MLX 4-bit)
-- Quality-sensitive workloads (affine has less quantization error than Q4_0)
-
-**Not recommended for:**
-
-- Cross-platform deployment (GGUF Q4_K has wider support)
-- Extreme compression (Q2_K, IQ4_XS are smaller)
+**Tradeoffs:**
+- Supported only by MLX and Agave, not llama.cpp or vLLM (use GGUF Q4_K for cross-platform deployment).
+- 2× metadata overhead vs scale-only (4 bytes vs 2 bytes per group); Q2_K and IQ4_XS beat it for extreme compression.
+- 6-bit GPU kernel exists on Metal, not on all backends.
 
 ## Ternary Quantization (TQ1_0, TQ2_0)
 
-BitNet models use **ternary weights**, each weight is one of {-1, 0, +1}. Multiplying by {-1, 0, +1} is just negation, zero-out, or identity (no multiplication at all), which enables extremely fast matrix operations on CPUs without SIMD FMAs.
+BitNet models use **ternary weights** in {-1, 0, +1}. Multiplication reduces to negation, zeroing, or identity (no multiply), enabling fast CPU matrix ops without SIMD FMAs.
 
 ```mermaid
 flowchart LR
@@ -357,17 +339,17 @@ flowchart LR
     end
 ```
 
-**TQ1_0** (1.58 bits/weight): Encodes 256 ternary values per block using base-3 packing, 5 trits per byte (3^5=243 combinations per byte, leaving 13 invalid codes unused). Block size: 54 bytes total for 256 elements (`tq1_0_block_bytes = 54` in `backend.zig`).
+**TQ1_0** (1.58 bits/weight): Base-3 packing of 256 values/block, 5 trits/byte (3^5=243 valid codes, 13 unused); 54 bytes/block (`tq1_0_block_bytes = 54` in `backend.zig`).
 
-**TQ2_0** (2 bits/weight): Simpler binary packing, 4 values per byte using 2 bits each (bit patterns: `00`=−1, `01`=0, `10`=+1, `11`=unused). Block layout: 2 bytes f16 scale + 64 bytes packed = 66 bytes total for 256 elements.
+**TQ2_0** (2 bits/weight): Binary packing of 4 values/byte at 2 bits each (`00`=−1, `01`=0, `10`=+1, `11`=unused); 2 bytes f16 scale + 64 bytes packed = 66 bytes per 256-element block.
 
-Dequantization formula for both:
+Both dequantize via:
 
 ```
 w = (encoded_value - 1) * scale
 ```
 
-This maps {0, 1, 2} → {-1, 0, +1} × scale, where encoded values are the stored bit patterns shifted to the range [0, 2].
+This maps encoded values in {0, 1, 2} to {-1, 0, +1} × scale.
 
 ### Choosing TQ1_0 vs TQ2_0
 
@@ -378,11 +360,11 @@ This maps {0, 1, 2} → {-1, 0, +1} × scale, where encoded values are the store
 | Decode complexity | Base-3 lookup table | Bitshift only |
 | CPU throughput | Slightly lower (table) | Highest (bitshift) |
 
-Use **TQ1_0** when minimizing model size is the top priority. Use **TQ2_0** when decode speed matters more, since the bitshift extraction (`(byte >> (2*i)) & 0x3`) avoids a table lookup.
+Pick **TQ1_0** for minimum size, or **TQ2_0** for decode speed: bitshift extraction (`(byte >> (2*i)) & 0x3`) avoids a lookup table.
 
 ## GPTQ and AWQ: Calibration-Based INT4
 
-Both GPTQ and AWQ store INT4 weights but differ from GGUF's Q4_K in two key ways: scales and zero-points are stored as **companion tensors** (separate SafeTensors entries rather than embedded in each weight block), and the nibble layout is tuned for GPU memory access patterns.
+GPTQ and AWQ store INT4 weights like GGUF Q4_K, but keep scales and zero-points in separate SafeTensors **companion tensors** (`.scales`, `.qzeros`) rather than block headers, with GPU-oriented nibble layouts.
 
 ```mermaid
 flowchart LR
@@ -429,23 +411,19 @@ flowchart LR
     end
 ```
 
-**GPTQ** (row-major layout): The weight matrix is packed 8 nibbles per u32 word along each row. Zero-points (`qzeros`) are packed INT4 per group. Scales are f16. GPTQ applies a second-order calibration (Hessian-based weight updates) to minimize quantization error on a small calibration dataset.
+**GPTQ** (row-major): Packs 8 nibbles per u32 along each row, with packed INT4 `qzeros` and f16 scales per group. Uses second-order Hessian calibration on a small dataset to minimize quantization error.
 
-**AWQ** (column-major layout): Same nibble packing but organized by output channel, each u32 word holds 8 output channels at the same input position. AWQ interleaves nibbles in the order `[0, 2, 4, 6, 1, 3, 5, 7]` (not sequential) for efficient GPU GEMM memory access. AWQ searches for a per-channel activation scale that protects salient weights from quantization error.
+**AWQ** (column-major): Packs 8 output channels per u32 at the same input position, interleaving nibbles as `[0, 2, 4, 6, 1, 3, 5, 7]` for GPU GEMM access. Searches per-channel activation scales to protect salient weights.
 
-Dequantization for both:
+Both dequantize via:
 
 ```
 w = (nibble - zero) * scale      # group_size=128, typically
 ```
 
-The critical implementation difference from GGUF: zero-points and scales are loaded from separate tensors (`.scales`, `.qzeros`), not from a header embedded in the weight block.
-
 ### AutoRound W4A16
 
-AutoRound (Intel) is a GPTQ-format quantization method that uses a different calibration algorithm -- sign gradient descent rather than second-order Hessian updates. It produces 4-bit weights with f16 activations and stores them in the same GPTQ SafeTensors layout (`.qweight`, `.scales`, `.qzeros`).
-
-**Loading AutoRound models:**
+AutoRound (Intel) calibrates via sign gradient descent instead of second-order Hessian updates, producing 4-bit weights with f16 activations in the identical GPTQ SafeTensors layout (`.qweight`, `.scales`, `.qzeros`). Agave loads it through `DType.gptq`; the calibration difference is invisible at inference:
 
 ```bash
 # AutoRound models export as GPTQ format; load identically
@@ -453,42 +431,37 @@ AutoRound (Intel) is a GPTQ-format quantization method that uses a different cal
 # config.json may say quant_method="auto-round" or "gptq" -- both load fine
 ```
 
-Since the storage format is identical to GPTQ, Agave loads AutoRound models via the same `DType.gptq` path. The calibration algorithm difference is invisible at inference time.
-
 ## HQQ: Half-Quadratic Quantization
 
-HQQ requires **no calibration data**. Weights are quantized using half-quadratic optimization, which finds the best INT4 approximation by iteratively reweighting an L1-like loss, no forward passes through the model, no sample dataset required. This makes HQQ practical for quantizing any model without a calibration corpus.
+HQQ needs **no calibration data** or forward passes: half-quadratic optimization iteratively reweights an L1-like loss to find INT4 weights.
 
-**Format (4-bit HQQ):**
+**4-bit HQQ layout:**
+- `W_q`: uint8 `[n_out, k_in/2]`, 2 nibbles/byte, low nibble first (`k` at `byte[k/2] & 0xF`, `k+1` at `byte[k/2] >> 4`).
+- `meta.scale`: bf16 `[n_out, k_in/group_size]`, per-group scale.
+- `meta.zero`: bf16 `[n_out, k_in/group_size]`, per-group zero (full bf16 rather than packed INT4 like GPTQ, avoiding zero-unpacking).
 
-- `W_q`: uint8, shape `[n_out, k_in/2]`, 2 nibbles per byte, low nibble first (elem `k` at `byte[k/2] & 0xF`, elem `k+1` at `byte[k/2] >> 4`)
-- `meta.scale`: bf16, shape `[n_out, k_in/group_size]`, per-group scale
-- `meta.zero`: bf16, shape `[n_out, k_in/group_size]`, per-group zero (stored as full bf16 float, not packed INT4)
-
-Dequantization:
+Dequantization (subtract and multiply):
 
 ```
 w = (nibble - zero) * scale
 ```
 
-The zero being stored as a full float (rather than packed INT4 like GPTQ) simplifies the dequantization path, no zero unpacking step, just a subtract and multiply.
-
-**Loading HQQ models:**
+**Loading:**
 
 ```bash
 # HQQ-quantized models load automatically when config.json has quant_method="hqq"
 ./agave model-hqq-dir/ "prompt"
 ```
 
-Note: All GPU backends (Metal, Vulkan, WebGPU, CUDA, ROCm) implement native HQQ GEMV kernels (`gemvHqq`).
+All GPU backends (Metal, Vulkan, WebGPU, CUDA, ROCm) implement native HQQ GEMV kernels (`gemvHqq`).
 
 ## Floating-Point Quantization
 
-Unlike integer quantization (Q4_0, Q8_0), floating-point quantization keeps the exponential representation, just with fewer bits.
+Unlike integer formats (Q4_0, Q8_0), floating-point quantization retains an exponent and mantissa with fewer bits.
 
 ### FP8 E4M3 (4-bit exponent, 3-bit mantissa)
 
-**Bit layout**: `[sign:1][exponent:4][mantissa:3]`
+**Bit layout:** `[sign:1][exponent:4][mantissa:3]`. **Range:** ~2×10⁻³ to 448 (with subnormals).
 
 ```
 Example: 7.0 in FP8 E4M3
@@ -501,74 +474,41 @@ Value = (-1)^0 × 1.75 × 2^2 = 7.0
 (mantissa 110 = 0.5 + 0.25 + 0.0 = 0.75; 1 + 0.75 = 1.75)
 ```
 
-**Range**: Can represent values from ~2×10⁻³ to 448 (with subnormals)
-
-**Why E4M3 for weights?**
-- **High precision near zero**: 3 mantissa bits give 8 distinct values in each power-of-2 range
-- **Good for small gradients**: Weight updates during training are often tiny
-- **Balanced range**: 448 max is enough for most normalized weights
-
-**Trade-off vs FP16**:
-
-- FP16 (E5M10): ±65,504 range, 1024× more precision
-- FP8 E4M3: ±448 range, but 2× smaller memory
+**Why E4M3 for weights:** 3 mantissa bits give 8 distinct values per power-of-2 bin (high precision near zero for small training gradients), and ±448 covers most normalized weights. Compared to FP16 (E5M10: ±65,504 range, 1024× finer precision), E4M3 halves memory.
 
 ### FP8 E5M2 (5-bit exponent, 2-bit mantissa)
 
-**Bit layout**: `[sign:1][exponent:5][mantissa:2]`
+**Bit layout:** `[sign:1][exponent:5][mantissa:2]`. **Range:** ~2×10⁻⁵ to 57,344 (128× wider max than E4M3).
 
-**Range**: ~2×10⁻⁵ to 57,344 (128× wider than E4M3 in max value)
+**Why E5M2 suits activations/KV caches:** Attention activations have large outliers where dynamic range matters more than mantissa precision, and small K/V errors do not compound across every operation the way weight errors do.
 
-**Why E5M2 for KV cache?**
-
-- **Wider range**: Attention activations can have large outliers
-- **Less precision needed**: Small errors in K/V don't **cascade** (compound/multiply through many operations, unlike weight errors which affect every computation) (unlike weights)
-- **Better for activations**: **Dynamic range** (the span from smallest to largest representable value) matters more than precision
-
-**Practical usage in Agave**:
-
-- **E4M3**: Weight quantization, gradient accumulation
-- **E4M3**: KV cache quantization (default: f16, turbo preset: q8_0-K/turbo4-V, FP8 option via `--kv-type fp8_e4m3`)
-- **int8**: Alternative to FP8 for KV cache (simpler, slightly less accurate)
+**Practical usage in Agave:**
+- **FP8 E4M3:** weight quantization, gradient accumulation, and FP8 KV cache (`--kv-type fp8_e4m3`; KV default is f16, `turbo` preset uses q8_0-K/turbo4-V).
+- **int8:** simpler, slightly less accurate KV cache alternative to FP8.
 
 ### Why FP8 instead of int8?
 
-**int8 with scale**: `float_value = int8_value × scale`
+- **int8 with scale** (`float_value = int8_value × scale`): One-multiply dequantization with 256 uniform levels; fits roughly uniform distributions (such as normalized weights).
+- **FP8 (`[sign][exponent][mantissa]`):** Adaptive precision (finer near zero, coarser at large magnitudes) across orders of magnitude (e.g., 0.001 to 1000), with hardware acceleration on H100, A100, and MI300 GPUs. Use **E4M3** for weights and small-delta gradients, **E5M2** for wide-dynamic-range activations.
 
-- Simple, fast dequantization (one multiply)
-- Fixed precision across the range (8 bits = 256 levels)
-- Works well for roughly uniform distributions
+**NVFP4, MXFP4:** 4-bit microscaled floating-point, hardware-native on NVIDIA Blackwell and newer. NVFP4 uses 16-element blocks (9 bytes) with FP8 E4M3 scales; MXFP4 uses 32-element blocks (17 bytes) with E8M0 (power-of-2) scales.
 
-**FP8 (E4M3 or E5M2)**: `[sign][exponent][mantissa]`
-
-- **Adaptive precision** (more bits near zero, fewer bits for large values, precision varies based on magnitude)
-- Natural for values spanning many **orders of magnitude** (factors of 10, e.g., from 0.001 to 1000)
-- **Hardware-accelerated** (dedicated silicon on the chip for fast execution) on modern GPUs (H100, A100, MI300)
-
-**When to use each**:
-
-- int8: Uniform distributions (e.g., quantized weights after normalization)
-- FP8 E4M3: Weights and gradients with small deltas
-- FP8 E5M2: Activations with wide dynamic range
-
-**NVFP4, MXFP4**: 4-bit microscaled floating-point. NVFP4 uses 16-element blocks (9 bytes each) with FP8 E4M3 scales; MXFP4 uses 32-element blocks (17 bytes each) with E8M0 (power-of-2) scales. Hardware-native on NVIDIA Blackwell and newer.
-
-**`nvfp4_ds_mla`** (DeepSeek MLA KV): `--kv-type nvfp4_ds_mla`. Each 512-d compressed latent is packed as NVFP4 on the 448 NoPE dims and f16 on the 64 RoPE dims (380 bytes/token). RoPE stays unquantized so position geometry is not rounded to E2M1. Decode uses CPU `kvDot`/`kvMulAccum` on every backend (no GPU SDPA kernel for this layout). Intended for DeepSeek V4 MLA (`kv_lora_rank=512`, `rope_dim=64`).
+**`nvfp4_ds_mla`** (DeepSeek V4 MLA KV, `--kv-type nvfp4_ds_mla`, `kv_lora_rank=512`, `rope_dim=64`): Packs each 512-d compressed latent as NVFP4 on the 448 NoPE dims and f16 on the 64 RoPE dims (380 bytes/token), keeping RoPE unquantized so position geometry is not rounded to E2M1. Decode uses CPU `kvDot`/`kvMulAccum` on every backend (no GPU SDPA kernel).
 
 ## TurboQuant: KV Cache Quantization
 
-TurboQuant ([Zandieh et al., 2025](https://arxiv.org/abs/2504.19874)) is a KV cache-specific quantization method that achieves 3.6-6.4x compression vs f16 with minimal quality loss. Unlike weight quantization formats (Q4_0, Q8_0), TurboQuant is applied at runtime to the KV cache during inference.
+TurboQuant ([Zandieh et al., 2025](https://arxiv.org/abs/2504.19874)) quantizes the KV cache at runtime (unlike weight formats such as Q4_0/Q8_0), reaching 3.6-6.4x compression vs f16 with minimal quality loss.
 
 ### How It Works
 
-Traditional KV cache quantization (q8_0, fp8) applies simple per-block scaling. TurboQuant adds a **Walsh-Hadamard Transform (WHT)** preprocessing step that gaussianizes the distribution, then uses an optimal **Lloyd-Max codebook** for scalar quantization:
+Instead of per-block scaling alone (q8_0, fp8), TurboQuant applies a **Walsh-Hadamard Transform (WHT)** before scalar quantization with a fixed **Lloyd-Max codebook**:
 
 ```
 Quantize:  normalize → WHT → codebook lookup → pack
 Dequantize: unpack → codebook → inverse WHT → rescale
 ```
 
-The WHT is a deterministic rotation (like a Fourier transform but with only additions and subtractions) that makes each coordinate approximately N(0,1), regardless of the original distribution. This lets us use a single fixed codebook, no per-model calibration needed.
+WHT is a deterministic add/subtract-only rotation (like a Fourier transform) that makes coordinates approximately N(0,1) regardless of the input distribution, so one fixed codebook works without per-model calibration.
 
 ```mermaid
 flowchart LR
@@ -614,7 +554,7 @@ flowchart LR
 
 ### Asymmetric K/V
 
-A key insight, also explored in [KIVI (Liu et al., 2024)](https://arxiv.org/abs/2402.02750): **V compression is nearly free**, all quality degradation comes from K compression. Agave supports independent K/V cache types:
+As shown in [KIVI (Liu et al., 2024)](https://arxiv.org/abs/2402.02750), **V compression is nearly free** while quality loss comes from K compression. Agave sets K and V cache types independently:
 
 ```bash
 # Best quality: high-precision K + compressed V
@@ -639,20 +579,15 @@ turbo2: 2B norm + 8B packed 2-bit = 10B per 32 elements
 
 ### When to Use TurboQuant
 
-**Recommended for:**
-- Long-context inference (32K+ tokens) where KV cache dominates memory
-- Serving multiple concurrent requests (KV cache × batch size)
-- Memory-constrained devices (laptops, phones)
+**Use for:** long contexts (32K+ tokens) where KV dominates memory, concurrent multi-request serving (KV cache × batch size), and memory-constrained devices (laptops, phones).
 
-**Not recommended for:**
-- Short prompts where KV cache is small relative to weights
-- Latency-critical applications (WHT adds ~7-10% decode overhead)
+**Avoid for:** short prompts (KV small vs weights) and latency-critical runs (WHT adds ~7-10% decode overhead).
 
-**Stacking with KV eviction:** TurboQuant compresses the *bits per KV entry*, while KV cache eviction (`--kv-eviction`) reduces the *number of entries*. Combined, they can achieve ~40x KV memory reduction vs f16 baseline. See [Chapter 5: Memory and Caching](05-memory-and-caching.md#kv-cache-eviction) for eviction details.
+**Stacking with KV eviction:** TurboQuant shrinks *bits per entry* while `--kv-eviction` shrinks *entry count*, combining for up to ~40x KV memory reduction vs f16 ([Chapter 5: Memory and Caching](05-memory-and-caching.md#kv-cache-eviction)).
 
 ## TurboQuant+: The `turbo` Preset
 
-The `--kv-type turbo` preset is a curated configuration that combines three TurboQuant optimizations:
+`--kv-type turbo` combines three KV optimizations:
 
 ```bash
 ./agave model.gguf --kv-type turbo "prompt"
@@ -662,13 +597,11 @@ The `--kv-type turbo` preset is a curated configuration that combines three Turb
 
 ### Why K Precision Matters More Than V
 
-Keys (K) control **attention routing**, they determine which positions receive weight via the softmax. Small errors in K shift the softmax distribution, causing the model to attend to the wrong tokens. Values (V) are just the payload, they're weighted-summed after softmax, so small errors average out.
-
-Empirically, compressing K below q8_0 causes measurable perplexity degradation, while V can be compressed to turbo4 (4.5 bits) with no measurable quality loss. The `turbo` preset exploits this asymmetry: high-precision K (q8_0, 8.5 bits) + aggressive V compression (turbo4, 4.5 bits).
+Keys (K) drive **attention routing** through softmax; small K errors shift softmax weights onto the wrong tokens. Values (V) are weighted-summed after softmax, so small errors average out. Compressing K below q8_0 measurably raises perplexity, whereas turbo4 V (4.5 bits) shows no measurable quality loss. The `turbo` preset pairs q8_0 K (8.5 bits) with turbo4 V (4.5 bits).
 
 ### Boundary V Protection
 
-The first and last 2 transformer layers keep V at f16 even when the middle layers use turbo4. These boundary layers are disproportionately important, early layers establish token representations, and final layers directly influence the output distribution. The `turbo` preset enables this automatically:
+The `turbo` preset keeps V at f16 in the first and last 2 layers (which set initial representations and final output distributions) while middle layers use turbo4:
 
 ```text
 layerVType(layer_index):
@@ -680,11 +613,11 @@ layerVType(layer_index):
 
 **Implementation:** [`src/models/gemma4.zig`](../../src/models/gemma4.zig) (`layerVType`)
 
-For a 42-layer model with `--kv-type turbo`: layers 0-1 and 40-41 use f16 V, layers 2-39 use turbo4 V. All layers use q8_0 K.
+On a 42-layer model: layers 0-1 and 40-41 use f16 V, layers 2-39 use turbo4 V, and all layers use q8_0 K.
 
 ### Sparse V Dequantization
 
-During attention, most softmax weights are near zero, only a handful of positions actually contribute to the output. Sparse V skips the V dequantization and multiply-accumulate for any position where the softmax weight is below 1e-6 (contributing less than 0.0001% to the output):
+Most softmax weights are near zero. Sparse V skips V dequantization and multiply-accumulate when the softmax weight is below 1e-6 (<0.0001% contribution):
 
 ```text
 sparse_v_threshold = 1e-6
@@ -697,26 +630,22 @@ for wi in 0..win_len:
 
 **Implementation:** [`src/ops/attention.zig`](../../src/ops/attention.zig) (`sparse_v_threshold`)
 
-At 32K context length, the majority of positions have negligible softmax weights. Skipping their V reads improves decode speed with zero measured perplexity impact (see the comment on `sparse_v_threshold` in `src/ops/attention.zig`). This is especially effective with quantized V formats (turbo4, turbo3) because it avoids both the dequantization arithmetic and the cache-unfriendly memory reads.
+At 32K context, skipping these positions speeds decode with zero measured perplexity impact (see the comment on `sparse_v_threshold` in `src/ops/attention.zig`), avoiding both dequantization math and cache-unfriendly reads for quantized V (turbo4, turbo3).
 
 ## Geometric KV Cache Quantization
 
-The TurboQuant family uses a Walsh-Hadamard Transform (WHT) to decorrelate KV vectors before quantization. WHT works well but operates on 32-element blocks, each block requires a 5-stage butterfly (O(n log n)), costing ~160 butterfly operations (add/subtract pairs, no multiplications). For a 128-dim head (4 blocks), that's ~640 add/sub operations total. The **geometric** methods achieve comparable or better quality with fewer FMAs by exploiting low-dimensional rotations.
-
-All three geometric methods share TurboQuant's storage format (f16 norm + Lloyd-Max packed indices) and support the same 2/3/4-bit variants. The key difference is how they decorrelate the input before quantization.
+TurboQuant's WHT runs a 5-stage O(n log n) butterfly per 32-element block (~160 add/sub ops, no multiplies; ~640 ops for a 128-dim head of 4 blocks). **Geometric** methods replace WHT with low-dimensional rotations for comparable or better quality with fewer FMAs. All three reuse TurboQuant's storage layout (f16 norm + Lloyd-Max packed indices) and 2/3/4-bit widths.
 
 ### PlanarQuant
 
-**Givens 2D rotation** applied to consecutive coordinate pairs. Each rotation decorrelates two dimensions using a single 2x2 orthogonal matrix:
+Applies a **Givens 2D rotation** (2x2 orthogonal matrix) to consecutive coordinate pairs:
 
 ```
 [x'_0]   [cos(theta)  -sin(theta)] [x_0]
 [x'_1] = [sin(theta)   cos(theta)] [x_1]
 ```
 
-For a 128-dim head, 64 coordinate pairs are rotated independently. Total cost: **256 FMAs** (4 per pair x 64 pairs), 2.5x fewer than WHT.
-
-PlanarQuant achieves the **best 3-bit perplexity** among all geometric methods because the per-pair rotation angles are optimized offline to minimize quantization error for typical KV distributions.
+A 128-dim head rotates 64 pairs independently at **256 FMAs** (4 per pair x 64, 2.5x fewer than WHT). Per-pair angles optimized offline for typical KV distributions give the **best 3-bit perplexity** among geometric methods.
 
 ```bash
 # PlanarQuant 3-bit KV cache
@@ -728,13 +657,13 @@ PlanarQuant achieves the **best 3-bit perplexity** among all geometric methods b
 
 ### IsoQuant
 
-**Quaternion 3D rotation** decorrelates groups of 4 elements (3 rotated, 1 passed through). A unit quaternion q = a + bi + cj + dk defines a 3D rotation via the sandwich product q v q* on pure imaginary (3D) vectors:
+**Quaternion 3D rotation** decorrelates 4-element groups (3 rotated, 1 passed through) via unit quaternion q = a + bi + cj + dk and sandwich product q v q* on pure imaginary vectors:
 
 ```
 x' = q x q*    (quaternion sandwich product on 3D vector)
 ```
 
-For a 128-dim head, 32 groups of 4 elements are rotated. Total cost: **512 FMAs** (16 per group x 32 groups). The 4D rotation provides deeper decorrelation than PlanarQuant's 2D pairs, it can remove correlations between all 4 coordinates simultaneously, not just pairwise.
+A 128-dim head rotates 32 groups at **512 FMAs** (16 per group x 32), removing correlations across all 4 coordinates simultaneously rather than pairwise like PlanarQuant.
 
 ```bash
 # IsoQuant 3-bit KV cache
@@ -743,14 +672,14 @@ For a 128-dim head, 32 groups of 4 elements are rotated. Total cost: **512 FMAs*
 
 ### RotorQuant
 
-**Clifford algebra Cl(3,0) rotor** applies a structure-preserving 3D rotation via the sandwich product RxR-tilde. The rotor R is an element of the even subalgebra of Cl(3,0), parameterized by 3 bivector components:
+**Clifford algebra Cl(3,0) rotor** applies a structure-preserving 3D rotation (RxR-tilde) using an even-subalgebra rotor parameterized by 3 bivector components:
 
 ```
 R = cos(theta/2) + sin(theta/2)(e12 B12 + e23 B23 + e31 B31)
 x' = R x R~    (rotor sandwich product)
 ```
 
-Coordinates are grouped into triples (with padding for the 128 -> 129 case). Total cost: **~2400 FMAs**, more expensive than WHT and the other geometric methods, but the Clifford rotor preserves geometric structure (lengths, angles) exactly, which can matter for models that encode positional information in KV vector geometry.
+Coordinates group into triples (padded 128 -> 129) at **~2400 FMAs** (more expensive than WHT or the other geometric methods), preserving lengths and angles exactly for models that encode positional information in KV geometry.
 
 ```bash
 # RotorQuant 3-bit KV cache
@@ -811,7 +740,7 @@ flowchart TD
 | IsoQuant | Quaternion 3D rotation | 4 | 512 | Balanced speed/quality |
 | RotorQuant | Clifford Cl(3,0) rotor | 3 | ~2400 | Structure-preserving, geometric models |
 
-All geometric methods use the same CLI pattern: `--kv-type <prefix><bits>` where prefix is `pq` (PlanarQuant), `iq` (IsoQuant), or `rq` (RotorQuant) and bits is 2, 3, or 4. Full names (`planar3`, `iso3`, `rotor3`) are also accepted.
+CLI pattern: `--kv-type <prefix><bits>` with prefix `pq` (PlanarQuant), `iq` (IsoQuant), or `rq` (RotorQuant) and bits 2, 3, or 4; full names (`planar3`, `iso3`, `rotor3`) also work.
 
 ## Key Principle
 
@@ -869,15 +798,11 @@ for each row i:
 
 ## GEMV (General Matrix-Vector Multiply)
 
-GEMV is the dominant operation, ~95% of inference compute time. Every linear projection is a GEMV: `y[i] = sum_j(W[i][j] * x[j])`.
-
-For a 2560×2560 matrix, that's 6.5M **multiply-accumulates** (multiply two numbers and add the result to a running sum, the core operation in matrix math) per call, and a typical model does ~210 GEMVs per token. Agave has separate kernels per **dtype** (data type, f32, bf16, q4_0, etc.) because each quantization format has completely different bit layouts.
-
-(For the full mathematical definition with examples, see [Math Reference: GEMV](appendix-math.md#matrix-vector-multiply-gemv))
+GEMV (`y[i] = sum_j(W[i][j] * x[j])`) accounts for ~95% of inference compute. A 2560×2560 projection takes 6.5M multiply-accumulates, and a typical model runs ~210 GEMVs/token. Agave compiles separate kernels per dtype (f32, bf16, q4_0, etc.) for each format's bit layout. See [Math Reference: GEMV](appendix-math.md#matrix-vector-multiply-gemv).
 
 ### Performance (from BENCHMARKS.md)
 
-Format choice is a bandwidth question: smaller quant formats read fewer bytes per GEMV, which is where these numbers come from. Measured 2026-03-24 to 2026-05-18 on Apple M4 Pro (14-core CPU, 20-core GPU, 48 GB unified memory) against llama.cpp with Metal enabled; see [BENCHMARKS.md](../BENCHMARKS.md) for the full methodology.
+Smaller quant formats read fewer bytes per GEMV. Measured 2026-03-24 to 2026-05-18 on Apple M4 Pro (14-core CPU, 20-core GPU, 48 GB unified memory) vs llama.cpp with Metal enabled ([BENCHMARKS.md](../BENCHMARKS.md)).
 
 | Claim | Source |
 |-------|--------|
@@ -959,19 +884,19 @@ flowchart TD
 
 ## Gotchas
 
-**Never full-tensor pre-dequant on hot path**: The temptation when adding a new format is to dequantize the whole weight matrix to f32 once, then run a plain f32 GEMV. Don't. That buffer is the model's full memory footprint times 4-8x (see [Key Principle](#key-principle)) and it has to happen on every forward call, since weights aren't cached across calls. Dequantization belongs inside the per-block loop of the GEMV kernel itself, one block at a time, in registers.
+**Never pre-dequant full tensors on the hot path:** Dequantizing a whole matrix to f32 before GEMV allocates 4-8x the model's footprint ([Key Principle](#key-principle)) on every forward call (weights are not cached across calls). Dequantize per block in registers inside the GEMV loop.
 
-**numElements() for packed weights**: MLX-quantized weights store packed u32 words. `numElements()` returns the word count, not the actual element count. Always check the dtype before interpreting dimensions.
+**`numElements()` on packed weights:** MLX weights pack into u32 words, so `numElements()` returns word count, not element count. Check dtype before interpreting dimensions.
 
-**SafeTensors U32 ambiguity**: Both MLX and NVFP4 formats use U32 dtype. Distinguish them by checking for `.biases` companion tensor (MLX has biases, NVFP4 doesn't).
+**SafeTensors U32 ambiguity:** Both MLX and NVFP4 use U32; distinguish them via the `.biases` companion tensor (present in MLX, absent in NVFP4).
 
-**HQQ companion tensor naming**: HQQ zero-points and scales live under `meta.zero` and `meta.scale`, not `.biases` and `.scales`. Loading HQQ tensors with the MLX naming convention produces silently wrong output, check `quant_method` in `config.json` before dispatching to a dequant path.
+**HQQ companion tensor naming:** HQQ stores parameters in `meta.zero` and `meta.scale`, not `.biases` and `.scales`. Check `quant_method` in `config.json` before dispatching; reading HQQ with MLX names silently corrupts output.
 
-**TQ2_0 byte ordering**: Each byte holds **4** ternary values (2 bits each). Slot `s` within a byte is extracted as `(byte >> (s * 2)) & 0x3`, where `s = k % 4`. Element `k` lives in byte `k / 4`. Confusing this with nibble-based (4-bit) extraction silently misreads all weight values.
+**TQ2_0 byte ordering:** Each byte packs **4** 2-bit ternary values: element `k` is in byte `k / 4`, slot `s` (`s = k % 4`), extracted via `(byte >> (s * 2)) & 0x3`. Using 4-bit nibble extraction silently misreads every weight.
 
-**V cache inverse rotation**: For rotation-based KV quantization (TurboQuant, PlanarQuant, IsoQuant, RotorQuant), the V cache dequantization **must** apply the inverse rotation. K cache can rotate the query instead (orthogonality trick). Omitting the V inverse rotation produces garbage output.
+**V cache inverse rotation:** Rotation-based KV formats (TurboQuant, PlanarQuant, IsoQuant, RotorQuant) **must** invert the rotation when dequantizing V (K can rotate the query instead by orthogonality). Omitting V's inverse rotation produces garbage.
 
-**MLX expert scale format ambiguity (DS4 case study):** MLX-community MoE models use two different scale formats in the *same file*. Attention weights use standard MLX affine (bf16 scales + biases, group_size=64). Expert weights use MXFP4-style E2M1 values with uint8 scales and **no biases**, but the uint8 scales are E8M0 (`2^(val-127)`), not FP8 E4M3. Confusing E8M0 for E4M3 produces 32,000× scale error (e.g., uint8 120 → E4M3: 256.0 vs E8M0: 0.0078). The group_size also differs: experts use 32 (not the standard 16). Finally, SafeTensors parses `U8` as `.nvfp4` dtype, so checking `st.dtype == .unknown` misses them entirely. All three bugs must be fixed together, fixing only one still produces garbled output. See `Mxfp4ScaleFormat` enum in `mlx.zig` and `mlxExpertIsMxfp4()` / `doGemvExpert()` in `deepseek4.zig`.
+**MLX expert scale format ambiguity (DS4 case study):** MLX-community MoE files mix two formats: attention weights use MLX affine (bf16 scales + biases, group_size=64), while experts use MXFP4-style E2M1 with uint8 E8M0 scales (`2^(val-127)`), **no biases**, and group_size=32 (not 16). Treating E8M0 as FP8 E4M3 causes 32,000× scale error (uint8 120: E4M3 = 256.0 vs E8M0 = 0.0078). SafeTensors also parses `U8` as `.nvfp4`, so `st.dtype == .unknown` misses them. All three must be handled together or output garbles; see `Mxfp4ScaleFormat` in `mlx.zig` and `mlxExpertIsMxfp4()` / `doGemvExpert()` in `deepseek4.zig`.
 
 **In the code:** [src/ops/quant.zig](../../src/ops/quant.zig) (dequantization helpers), [src/ops/mlx.zig](../../src/ops/mlx.zig) (MLX format, `Mxfp4ScaleFormat`), [src/ops/kv_quant.zig](../../src/ops/kv_quant.zig) (KV cache quantization: TurboQuant/PlanarQuant/IsoQuant/RotorQuant), [src/backend/kernels/cpu/](../../src/backend/kernels/cpu/) (per-format GEMV kernels)
 
@@ -991,60 +916,60 @@ for each output row:
 
 ## Glossary
 
-**affine quantization**, A dequantization formula using both scale and bias: float = scale × int + bias.
+**affine quantization**: Dequantization with scale and bias: float = scale × int + bias.
 
-**AWQ (Activation-aware Weight Quantization)**, A calibration-based INT4 method that finds per-channel activation scales to protect important weights.
+**AWQ (Activation-aware Weight Quantization)**: Calibration-based INT4 using per-channel activation scales to protect salient weights.
 
-**block quantization**, Grouping values (typically 32) that share a single scale factor for dequantization.
+**block quantization**: Grouping values (typically 32) under one shared scale factor.
 
-**companion tensors**, Separate tensors (e.g., `.scales`, `.biases`) storing per-group quantization parameters alongside packed weight tensors.
+**companion tensors**: Separate tensors (`.scales`, `.biases`) storing per-group quantization parameters alongside packed weights.
 
-**exponent**, The bits in a floating-point number that determine its magnitude range.
+**exponent**: Floating-point bits controlling magnitude range.
 
-**FMA (Fused Multiply-Add)**, A single hardware instruction computing a×b+c in one step, more accurate and faster than separate operations.
+**FMA (Fused Multiply-Add)**: Single hardware instruction computing a×b+c.
 
-**FP8 E4M3**, An 8-bit floating-point format with 4 exponent bits and 3 mantissa bits; used for weights.
+**FP8 E4M3**: 8-bit float (4 exponent, 3 mantissa bits); used for weights.
 
-**FP8 E5M2**, An 8-bit floating-point format with 5 exponent bits and 2 mantissa bits; wider range, used for activations.
+**FP8 E5M2**: 8-bit float (5 exponent, 2 mantissa bits); wider range, used for activations.
 
-**GGUF**, A single-file binary model format (from the llama.cpp ecosystem) that embeds quantization metadata in weight blocks and supports memory-mapped loading.
+**GGUF**: Single-file binary format (llama.cpp) embedding quantization metadata in weight blocks with mmap loading.
 
-**Givens rotation**, An orthogonal rotation applied to a pair of coordinates in a 2D plane; used in PlanarQuant KV cache quantization.
+**Givens rotation**: Orthogonal 2D coordinate-pair rotation used in PlanarQuant KV quantization.
 
-**GPTQ (GPT Quantization)**, A calibration-based INT4 method using Hessian-based weight updates to minimize quantization error.
+**GPTQ (GPT Quantization)**: Calibration-based INT4 using Hessian weight updates to minimize quantization error.
 
-**Hessian**, A matrix of second-order derivatives used by GPTQ for optimal weight rounding decisions.
+**Hessian**: Matrix of second-order derivatives used by GPTQ for weight rounding.
 
-**HQQ (Half-Quadratic Quantization)**, A calibration-free INT4 quantization method using iterative optimization with full-precision zero points.
+**HQQ (Half-Quadratic Quantization)**: Calibration-free INT4 using iterative optimization and full-precision zero-points.
 
-**Lloyd-Max codebook**, A set of optimal quantization bins and centroid values for scalar quantization of Gaussian-distributed data.
+**Lloyd-Max codebook**: Optimal quantization bins and centroids for Gaussian scalar quantization.
 
-**mantissa**, The fractional precision bits of a floating-point number; more bits = finer precision.
+**mantissa**: Fractional precision bits of a float; more bits give finer precision.
 
-**memory-bandwidth bound**, When performance is limited by the rate of reading data from memory, not by compute speed.
+**memory-bandwidth bound**: Performance limited by memory read rate rather than compute.
 
-**MXFP4**, A 4-bit microscaled floating-point format with 32-element blocks and E8M0 (pure power-of-2) scales.
+**MXFP4**: 4-bit microscaled float with 32-element blocks and E8M0 (power-of-2) scales.
 
-**nibble**, A 4-bit value; half a byte. Two nibbles pack into one byte.
+**nibble**: 4-bit value (half a byte); two pack per byte.
 
-**NVFP4**, NVIDIA's 4-bit microscaled floating-point format with 16-element blocks and FP8 E4M3 scales.
+**NVFP4**: NVIDIA 4-bit microscaled float with 16-element blocks and FP8 E4M3 scales.
 
-**perplexity (PPL)**, A measure of how well a model predicts text; lower = better quality.
+**perplexity (PPL)**: Text prediction quality metric; lower is better.
 
-**QAT (Quantization-Aware Training)**, Training a model with quantization effects simulated, producing weights optimized for low-bit inference.
+**QAT (Quantization-Aware Training)**: Simulating quantization during training to optimize low-bit weights.
 
-**quaternion**, A 4-component number system used to represent 3D rotations without gimbal lock.
+**quaternion**: 4-component number representing 3D rotations without gimbal lock.
 
-**SafeTensors**, A multi-file model format from HuggingFace for storing weights safely (no pickle), using JSON metadata headers.
+**SafeTensors**: Multi-file HuggingFace weight format (no pickle) with JSON metadata headers.
 
-**scale factor**, A per-block multiplier that converts stored small integers back to approximate float values.
+**scale factor**: Per-block multiplier converting stored integers back to approximate floats.
 
-**subnormal**, A very small floating-point number below the normal representable range, using reduced precision.
+**subnormal**: Very small float below the normal range with reduced precision.
 
-**super-block**, A larger quantization group (typically 256 values) with hierarchical two-level scales for finer-grained accuracy.
+**super-block**: Larger quantization group (typically 256 values) with two-level hierarchical scales.
 
-**ternary quantization**, Encoding weights as {−1, 0, +1}, enabling multiplication-free inference.
+**ternary quantization**: Weights encoded as {−1, 0, +1} for multiplication-free inference.
 
-**W4A16**, Shorthand for 4-bit weights with 16-bit activations.
+**W4A16**: 4-bit weights with 16-bit activations.
 
-**Walsh-Hadamard Transform (WHT)**, A deterministic orthogonal rotation using only additions and subtractions that decorrelates distributions before quantization.
+**Walsh-Hadamard Transform (WHT)**: Deterministic add/subtract-only orthogonal rotation that decorrelates distributions before quantization.

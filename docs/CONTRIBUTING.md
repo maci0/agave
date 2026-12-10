@@ -1,12 +1,16 @@
 # Contributing to Agave
 
-Templates and step-by-step guides for extending the inference engine.
+Templates and guides for extending the inference engine.
 
 ## Development setup
 
-Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](../.zigversion), also `build.zig.zon` `.minimum_zig_version`). `zig build` exits if the running compiler does not match that pin. GPU backends `dlopen` drivers at runtime; no GPU SDK is needed to compile.
+Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](../.zigversion), `build.zig.zon` `.minimum_zig_version`); `zig build` exits on mismatch. GPU backends `dlopen` drivers at runtime, so compiling needs no GPU SDK.
 
-`zig build check` also needs **Python 3.11+** (`scripts/check-docs.py`) and **uv 0.12.20** (`check-pins` runs `uv lock --check` on the committed locks and fails closed without it or on any other version; the pin matches CI's `setup-uv`). TypeScript gates need **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (`lint-web` runs vnu via `scripts/check-w3c.sh`; CI runners ship it, a clean workstation may not), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; oxlint RuleTester refuses bun; floor spelled in `package.json` `engines.node` and `.nvmrc`, reconciled against `scripts/lint-web.sh` by `zig build check-pins`). The remaining `zig build ci` halves need **shellcheck 0.10.0** (`zig build lint-shell`, pin in `scripts/lint-shell.sh`, enforced exactly) and **ruff** (`zig build lint-python`). `scripts/lint-python.sh` runs a `ruff` on PATH when it already reports the `ruff.toml` pin, and otherwise runs the pinned ruff ephemerally through `uvx`, the same way CI does, so no global tool install is required; with neither available it names both ways to get the pin.
+Additional toolchains for local gates:
+- `zig build check`: **Python 3.11+** (`scripts/check-docs.py`) and **uv 0.12.20** (`check-pins` runs `uv lock --check` and fails closed if missing or mismatched; matches CI `setup-uv`).
+- `zig build lint-web`: **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (vnu via `scripts/check-w3c.sh`; shipped on CI runners, may be missing locally), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; RuleTester refuses bun; floor in `package.json` `engines.node` and `.nvmrc`, reconciled against `scripts/lint-web.sh` by `zig build check-pins`).
+- `zig build lint-shell`: **shellcheck 0.10.0** (pin in `scripts/lint-shell.sh`, enforced exactly).
+- `zig build lint-python`: **ruff** (`scripts/lint-python.sh` uses `ruff` on PATH if it matches `ruff.toml`, else runs the pinned version via `uvx` like CI; fails naming both install options if neither is available).
 
 ```bash
 zig build doctor     # what this machine is missing for `zig build ci`, before the gate finds it
@@ -19,69 +23,63 @@ zig build debug      # agave-debug (ReleaseSafe) on demand
 zig build --help     # all steps
 ```
 
-`zig build doctor` reads the same pins the gates read (`.zigversion`, `package.json`, `ruff.toml`), checks the JS dependencies are installed, and prints one line per tool plus the tools only some CI jobs need. It is a probe, not a gate: it exits 0 whatever it finds, so it is safe on a deliberately part-provisioned machine.
+`zig build doctor` checks those pins (`.zigversion`, `package.json`, `ruff.toml`) and JS dependencies, printing one line per tool plus optional CI-only tools. It is a probe, not a gate (exits 0).
 
-Before a PR, run `zig build ci`, the local half of the blocking `ci-pass` gate: `check` (format check + docs hygiene + pin consistency + unit tests), `lint-web` (oxlint + tsc + web artifact freshness + the oxlint `ignorePatterns` ratchet), `lint-shell` (shellcheck) and `lint-python` (ruff check and ruff format --check). Run the halves separately when one toolchain is not installed: `check` needs only Python 3.11+ and uv, `lint-web` needs bun 1.4.2. `check` covers the Zig jobs (fmt-check, pin consistency, unit tests, and docs-check) plus the Python unit tests (`zig build test-python`), `lint-web` is the blocking TypeScript job, `lint-shell` is the blocking shell job, and `lint-python` is the blocking Python job. CI jobs that cannot run on a workstation (Docker, cross-compile, wasm, PTX freshness) are listed below, as are the extra jobs that fire on specific surfaces:
+Before a PR, run `zig build ci` (local half of blocking `ci-pass`):
+- `check`: fmt-check, docs hygiene, pin consistency, Zig unit tests, and Python unit tests (`zig build test-python`); needs Python 3.11+ and uv.
+- `lint-web`: oxlint, tsc, web artifact freshness, and the oxlint `ignorePatterns` ratchet (blocking TypeScript job; needs bun 1.4.2, Java 11+, Node 22+).
+- `lint-shell`: shellcheck (blocking shell job).
+- `lint-python`: `ruff check` and `ruff format --check` (blocking Python job).
+
+Run sub-gates separately if only part of the toolchain is installed. CI-only jobs (Docker, cross-compile, wasm, PTX freshness) and surface-specific checks:
 
 | You changed | Also run |
 |---|---|
-| CUDA kernel sources under `src/backend/kernels/cuda/` | `scripts/check-shader-artifacts.sh --ptx-only` (then regenerate with `zig build ptx -Dcuda-sm=sm_120` if it drifts) |
+| CUDA kernel sources under `src/backend/kernels/cuda/` | `scripts/check-shader-artifacts.sh --ptx-only` (regenerate with `zig build ptx -Dcuda-sm=sm_120` on drift) |
 | WASM / `src/wasm_entry.zig` / `web/` | `zig build wasm` |
-| Docs, changelog, version pins | `python3 scripts/check-docs.py` (also part of `zig build check`) |
-| `Dockerfile`, `.zigversion`, `ruff.toml`, or `package.json` (bumping a pin) | `zig build check-pins` (also part of `zig build check`; the Zig version, the Dockerfile's Zig download checksums, the Debian snapshot day, `SOURCE_DATE_EPOCH`, apt source isolation, the listen port, the ruff and bun versions, the committed `uv.lock` files, the vendored anti-slop source against `tools/oxlint/anti-slop/VENDORED.sha256`, and every exact third-party version in `package.json`, the `pyproject.toml` files and the `bun add -g` header lines must agree) |
-| `tools/oxlint/anti-slop/**` (re-vendoring) | `zig build check-pins` after regenerating `tools/oxlint/anti-slop/VENDORED.sha256`; record the upstream commit in that directory's `README.md` and copy upstream's LICENSE file there |
+| Docs, changelog, version pins | `python3 scripts/check-docs.py` (in `zig build check`) |
+| `Dockerfile`, `.zigversion`, `ruff.toml`, or `package.json` (pin bumps) | `zig build check-pins` (in `zig build check`; verifies Zig version, Dockerfile Zig checksums, Debian snapshot day, `SOURCE_DATE_EPOCH`, apt source isolation, listen port, ruff/bun versions, committed `uv.lock` files, vendored anti-slop source vs `tools/oxlint/anti-slop/VENDORED.sha256`, and exact third-party versions in `package.json`, `pyproject.toml` files, and `bun add -g` headers) |
+| `tools/oxlint/anti-slop/**` (re-vendoring) | Regenerate `tools/oxlint/anti-slop/VENDORED.sha256`, record upstream commit in its `README.md`, copy upstream LICENSE there, then run `zig build check-pins` |
 | Built-in chat UI and browser shell (Preact + Tailwind 4) | `zig build build-web` (needs bun 1.4.2 and `bun install --frozen-lockfile`) |
-| A JavaScript dependency in `dependencies` (ships inside the web bundles) | `zig build check-third-party`: every bundled package needs a `name@version` entry in `THIRD_PARTY_NOTICES.md`, with its upstream license and URL |
-| `src/web/` / `web/` TypeScript | `zig build lint-web` and `scripts/check-web-artifacts.sh` (both part of the blocking CI job `lint-web`) |
-| Weight of the committed web bundles | `scripts/check-web-artifacts.sh` also fails when one grows past its `gzip -9` ceiling, so bundle weight cannot accrete unnoticed. `src/web/app.js` is inlined into the one HTML document the server sends, so its whole compressed size sits on the first-paint path |
-| `.oxlintrc.json` | `bash scripts/check-web-lint-scope.sh` (an `ignorePatterns` entry that is not known debt fails; entries may leave the list, never join it) |
+| JavaScript dependency in `dependencies` (bundled in web artifacts) | `zig build check-third-party`: add `name@version`, upstream license, and URL to `THIRD_PARTY_NOTICES.md` |
+| `src/web/` / `web/` TypeScript | `zig build lint-web` and `scripts/check-web-artifacts.sh` (both in blocking CI job `lint-web`) |
+| Weight of committed web bundles | `scripts/check-web-artifacts.sh` enforces `gzip -9` ceilings (`src/web/app.js` is inlined into the server's single HTML document, directly affecting first paint) |
+| `.oxlintrc.json` | `bash scripts/check-web-lint-scope.sh` (rejects unknown `ignorePatterns` entries; entries may only be removed) |
 | `scripts/*.sh` | `zig build lint-shell` (blocking CI job `lint-shell`) |
-| `build.zig` or anything that can put a path, timestamp or hostname in a binary | `zig build check-reproducible` (blocking CI job `reproducible-build`; builds twice from different paths and byte-compares) |
-| `scripts/`, `tests/`, `tools/`, `research/` Python | `zig build lint-python` and `zig build test-python` (blocking CI jobs `lint-python` and `python-tests`; `ruff check` plus `ruff format --check`, so format the file you touch) |
-| `Dockerfile`, `docker-compose.yml` | `AGAVE_API_KEY=local docker compose config --quiet`, then build the image the way the `docker-build` job does (its `build-args` in `.github/workflows/ci.yml`, plus `--build-arg AGAVE_VERSION=$(bash scripts/product-version.sh)` so the image is not labelled `dev`; tag it `agave:ci`) and run `bash scripts/check-docker-image.sh agave:ci`. The job runs both; neither has a `zig build` step, so copy the build args rather than inventing a subset. `zig build check-pins` fails if those args and `docker-compose.yml` disagree |
-| A new model or backend `-Denable-*` flag | The flag list is written out in `docker-compose.yml`, in the `docker-build` job's `build-args`, in the `Dockerfile`'s `ARG`s, and in `scripts/check-reproducible.sh`'s `BUILD_FLAGS`. `zig build check-pins` compares them, names the file that drifted, and fails on a flag that reached `build.zig` without ever reaching the Dockerfile |
+| `build.zig` or anything embedding a path, timestamp, or hostname | `zig build check-reproducible` (blocking CI job `reproducible-build`; builds twice from different paths and byte-compares) |
+| `scripts/`, `tests/`, `tools/`, `research/` Python | `zig build lint-python` and `zig build test-python` (blocking CI jobs `lint-python`, `python-tests`; `ruff check` + `ruff format --check`) |
+| `Dockerfile`, `docker-compose.yml` | `AGAVE_API_KEY=local docker compose config --quiet`; build with `docker-build`'s `build-args` from `.github/workflows/ci.yml` plus `--build-arg AGAVE_VERSION=$(bash scripts/product-version.sh)` (avoids `dev` label) tagged `agave:ci`; run `bash scripts/check-docker-image.sh agave:ci`. Copy all build-args (neither has a `zig build` step); `zig build check-pins` fails on drift from `docker-compose.yml` |
+| New model or backend `-Denable-*` flag | Update all four lists: `docker-compose.yml`, `docker-build` `build-args`, `Dockerfile` `ARG`s, and `scripts/check-reproducible.sh` `BUILD_FLAGS`. `zig build check-pins` flags drift or any `build.zig` flag omitted from `Dockerfile` |
 
-Bumps come from two bots. Dependabot (`.github/dependabot.yml`) opens weekly
-bumps for the GitHub Actions, Docker and Python ecosystems; Renovate
-(`renovate.json`) opens the JavaScript ones, because its npm manager reads
-`bun.lock`, which Dependabot's npm entry cannot. Renovate pins every version it
-edits (`rangeStrategy: pin`), waits a day after a release before offering it,
-and groups the oxlint tree into one PR.
+Dependency bumps come from two bots:
+- Dependabot (`.github/dependabot.yml`): weekly bumps for GitHub Actions, Docker, and Python (`uv` under `tests/` and `research/kernels/` relocks `uv.lock`; `check-pins` rejects manifest moves without lock updates).
+- Renovate (`renovate.json`): JavaScript bumps via `bun.lock` (unsupported by Dependabot's npm manager), pinned (`rangeStrategy: pin`), 1-day release delay, oxlint updates grouped.
 
-Two Dependabot bumps cannot be merged on their own, because `zig build
-check-pins` deliberately fails until a human completes the pin:
+Two Dependabot bumps require manual follow-up before `zig build check-pins` passes:
+- `debian:bookworm-YYYYMMDD-slim`: update `DEBIAN_SNAPSHOT` and `SOURCE_DATE_EPOCH` (both stages) to the same day.
+- `bun` in `package.json`: update `engines.bun` and `lint-web`'s `bun-version` to match (checked by `scripts/check-pins.sh` and `scripts/check-docs.py`).
 
-- A `debian:bookworm-YYYYMMDD-slim` bump also needs `DEBIAN_SNAPSHOT` (both
-  stages) and `SOURCE_DATE_EPOCH` (both stages) set to the same new day.
-- A `package.json` bump of the `bun` version also needs `engines.bun` and
-  `lint-web`'s `bun-version` to match; `scripts/check-pins.sh` and
-  `scripts/check-docs.py` check the same three.
-
-A Python bump under `tests/` or `research/kernels/` comes from the `uv`
-ecosystem, which relocks `uv.lock`; `check-pins` rejects a manifest that has
-moved without its lock.
-
-Weights for golden and e2e tests go in a local `./models` directory (gitignored). Do not commit a symlink.
+Place golden/e2e weights in local `./models` (gitignored; do not commit a symlink).
 
 ## Golden Tests (manual, weights required)
 
-`golden_tests.yml` is `workflow_dispatch` only: GitHub-hosted runners have no model weights, so the CPU, Metal, and Vulkan matrix entries all fail on a hosted runner by design. Dispatch it with the `runner` input set to a self-hosted label whose checkout has `./models` populated (and, for the Vulkan entry, a working Vulkan loader; the LunarG SDK install step is skipped on self-hosted):
+`golden_tests.yml` is `workflow_dispatch` only: GitHub-hosted runners lack weights, so CPU, Metal, and Vulkan entries fail on hosted runners by design. Dispatch with `runner` set to a self-hosted label whose checkout has `./models` (and a working Vulkan loader for Vulkan; the LunarG SDK install step is skipped on self-hosted):
 
 ```bash
 gh workflow run golden_tests.yml -f runner=self-hosted
 ```
 
-Leaving `runner` empty keeps the matrix on the GitHub-hosted labels, where the run stops at the `Require local GGUF models` step. Without `runner` there is no way to reach a machine that has weights, so the workflow always fails.
+Leaving `runner` empty targets hosted runners and always fails at `Require local GGUF models`.
 
-`ci-pass` also requires the `sanitize`, `fuzz-smoke`, `docker-build`, `cross-compile-check`, `wasm-build`, `kernel-artifacts`, and `reproducible-build` jobs. `zig build ci` does not cover them. Fuzz smoke and sanitize run anywhere (`zig build test --fuzz=1000 --summary all`; `zig build test -Dsanitize-c=full`); the rest need Docker, cross toolchains, or `glslangValidator` (SPIR-V freshness, see `scripts/check-shader-artifacts.sh`). A green `zig build ci` can still go red on those jobs after push.
+`ci-pass` also requires `sanitize`, `fuzz-smoke`, `docker-build`, `cross-compile-check`, `wasm-build`, `kernel-artifacts`, and `reproducible-build` (outside `zig build ci`). `fuzz-smoke` (`zig build test --fuzz=1000 --summary all`) and `sanitize` (`zig build test -Dsanitize-c=full`) run anywhere; the rest need Docker, cross toolchains, or `glslangValidator` (SPIR-V freshness, `scripts/check-shader-artifacts.sh`).
 
-Every shell step in `.github/workflows/ci.yml` is a script in `scripts/`, so `zig build lint-shell` analyses the shell CI depends on: `scripts/check-ci-pass.sh` (the `ci-pass` gate, `NEEDS_JSON=${{ toJSON(needs) }}`), `scripts/check-docker-image.sh` (the `docker-build` smoke test), `scripts/build-cross-target.sh` (the `cross-compile-check` matrix), `scripts/build-wasm.sh` (the `wasm-build` output check), and `scripts/product-version.sh` (the product SemVer the `docker-build` job stamps into the image). A new `run:` block with logic in it belongs in one of those, not in the YAML. `golden_tests.yml` follows the same rule: `scripts/check-golden-models.sh` (the `Require local GGUF models` gate) and `scripts/run-golden-tests.sh` (the per-file loop) are both linted, so one backend's golden run is reproducible from a workstation that has weights as `bash scripts/run-golden-tests.sh <backend>`.
+Put shell logic for `.github/workflows/ci.yml` in `scripts/` (linted by `zig build lint-shell`), not inline YAML `run:` blocks: `scripts/check-ci-pass.sh` (`NEEDS_JSON=${{ toJSON(needs) }}`), `scripts/check-docker-image.sh`, `scripts/build-cross-target.sh`, `scripts/build-wasm.sh`, and `scripts/product-version.sh`. `golden_tests.yml` follows the same rule (`scripts/check-golden-models.sh`, `scripts/run-golden-tests.sh`; local run: `bash scripts/run-golden-tests.sh <backend>`).
 
-`check-ci-pass.sh` does more than read the results. The payload is built from the `ci-pass` job's own `needs:`, so it can only ever report on the jobs that list already names; the script therefore also compares the payload against the jobs `.github/workflows/ci.yml` actually defines and fails when one of them is missing. Without that comparison, deleting a job from `needs:` leaves it running but stops it being a required check, and nothing else notices.
+`check-ci-pass.sh` verifies job results and checks that `ci-pass`'s `needs:` includes every job defined in `.github/workflows/ci.yml`, catching accidentally unrequired jobs.
 
-The `docker-build` job runs `docker compose config --quiet` before the image build rather than after it: parsing the compose file is a second of work, the build is the 60-minute job, and a compose typo should not cost a full runner before it surfaces. It passes `AGAVE_VERSION` from the `fmt-check` job's `agave-version` output because `LABEL` cannot read a file, so an image built without it ships `org.opencontainers.image.version="dev"`; `scripts/check-docker-image.sh` asserts the label and `/usr/share/agave/version` both match `build.zig.zon` `.version`, and `zig build check-pins` fails if that wiring is removed or replaced by a literal.
+`docker-build` runs `docker compose config --quiet` before the 60-minute image build to fail fast on compose errors. It passes `AGAVE_VERSION` from `fmt-check`'s `agave-version` output (because `LABEL` cannot read files; omitting it stamps `org.opencontainers.image.version="dev"`). `scripts/check-docker-image.sh` asserts the label and `/usr/share/agave/version` match `build.zig.zon` `.version`; `zig build check-pins` fails if that wiring is removed or hardcoded.
 
-`reproducible-build` runs `scripts/check-reproducible.sh` (`zig build check-reproducible` locally). It builds the same source twice, from two different directories, with different install prefixes, cache dirs, `SOURCE_DATE_EPOCH`, timezone and locale, and requires the two `agave` binaries to be byte-identical. A mismatch means the build root, the clock or the locale is leaking into a release artifact; the script names the differing SHA256 and, when `diffoscope` is installed, what changed. Run it after touching `build.zig`, the release module options, or anything that can put a path, timestamp or hostname into a binary.
+`reproducible-build` (`scripts/check-reproducible.sh`, local `zig build check-reproducible`) builds twice from different directories, install prefixes, cache dirs, `SOURCE_DATE_EPOCH`, timezone, and locale, requiring byte-identical `agave` binaries. On mismatch it prints differing SHA256s (and `diffoscope` output if installed). Run after changing `build.zig`, release options, or anything that may embed paths, timestamps, or hostnames.
 
 ## Where New Code Goes
 
@@ -94,8 +92,8 @@ The `docker-build` job runs `docker compose config --quiet` before the image bui
 | KV cache policy | `src/kvcache/` |
 | Speculative decoding | `src/spec/` |
 | HTTP API / scheduler / metrics | `src/server/` |
-| Built-in `--serve` chat UI | `src/web/` (Preact in `app.tsx`, state in `chat/`, shadcn primitives in `ui/`; `scripts/build-web.sh` refreshes `app.js` and `style.css`, needs `bun`) |
-| Browser WASM shell | `web/` (not `src/web/`; TypeScript in `agave.ts`, Preact in `shell.tsx`, same build script) |
+| Built-in `--serve` chat UI | `src/web/` (Preact in `app.tsx`, state in `chat/`, shadcn primitives in `ui/`; `scripts/build-web.sh` rebuilds `app.js`/`style.css`, needs `bun`) |
+| Browser WASM shell | `web/` (not `src/web/`; `agave.ts`, Preact `shell.tsx`, same build script) |
 | Tokenizer | `src/tokenizer/` |
 | Distributed TP/PP transport | `src/parallel/` |
 | Local GPU enumeration | `src/devices/` |
@@ -105,19 +103,19 @@ The `docker-build` job runs `docker compose config --quiet` before the image bui
 | NLL eval / MoE expert profile+cache | `src/eval.zig`, `src/expert_profile.zig`, `src/expert_cache.zig` (library; wire CLI in `main.zig` when ready) |
 | Image placeholder token IDs | `src/image_tokens.zig` (shared by `arch.zig` / `chat_template.zig`) |
 
-Import through package dispatchers (`backend/backend.zig`, `models/model.zig`, `format/format.zig`, `tokenizer/tokenizer.zig`). Do not import concrete backend or model files from outside their package.
+Import through package dispatchers (`backend/backend.zig`, `models/model.zig`, `format/format.zig`, `tokenizer/tokenizer.zig`); never import concrete backend or model files from outside their package.
 
 ## How to Add a New Backend
 
 Existing backends: CPU (`cpu.zig`), Metal (`metal.zig`), Vulkan (`vulkan.zig`), CUDA (`cuda.zig`), ROCm (`rocm.zig`), WebGPU (`webgpu.zig`).
 
-1. Create `src/backend/yourbackend.zig`
-2. Implement the full backend interface, core ops (`gemv`, `rmsNorm`, `rope`, `sdpa`, `sync`, etc.) plus fused variants (`siluMul`, `addRmsNorm`, `sdpaPrefill`, `gemvMulti`, ...). See `src/backend/backend.zig` for the complete dispatch interface; every function must be implemented or `@panic` on unsupported ops
-3. Add variant to the `Backend` tagged union in `src/backend/backend.zig`
-4. Add backend-specific tests in your implementation file
-5. Update `build.zig` with target-specific compilation flags
-6. Add entry to `docs/KERNELS.md`
-7. Add GPU kernels in `src/backend/kernels/yourbackend/`, shader format depends on backend (MSL for Metal, SPIR-V for Vulkan, PTX for CUDA, HSACO for ROCm, WGSL for WebGPU)
+1. Create `src/backend/yourbackend.zig`.
+2. Implement the dispatch interface in `src/backend/backend.zig`: core ops (`gemv`, `rmsNorm`, `rope`, `sdpa`, `sync`, etc.) plus fused ops (`siluMul`, `addRmsNorm`, `sdpaPrefill`, `gemvMulti`, and others). Every function must be implemented or `@panic` if unsupported.
+3. Add the variant to `Backend` in `src/backend/backend.zig`.
+4. Add backend tests in `src/backend/yourbackend.zig`.
+5. Add target-specific compilation flags in `build.zig`.
+6. Document it in `docs/KERNELS.md`.
+7. Add GPU kernels in `src/backend/kernels/yourbackend/` (MSL for Metal, SPIR-V for Vulkan, PTX for CUDA, HSACO for ROCm, WGSL for WebGPU).
 
 **Template:**
 ```zig
@@ -141,16 +139,15 @@ pub const YourBackend = struct {
 
 ## How to Add a New Model Architecture
 
-1. Create `src/models/yourmodel.zig`
-2. Implement the model interface (init, forward, prefill, deinit)
-3. Add to `src/models/model.zig` (conditional import gated by `build_options.enable_yourmodel`)
-4. Add `enable-yourmodel` build flag in `build.zig` (both `b.option()` and `backend_options.addOption()`)
-5. Add variant to `Arch` enum in `src/arch.zig` with `detect`, `displayName`, `chatTemplate`, `isEnabled`, `buildFlag` methods
-6. Add to `initAndRun` switch in `src/main.zig`
-7. Add weight loading in your model's `init()` using the `Format` interface (`getTensor`, `layerTensor`, `getMetaU32`, etc.)
-8. Add golden test against reference implementation
-9. Add `ARG ENABLE_YOURMODEL=true` to the Dockerfile and pass `-Denable-yourmodel` in the image `zig build` (defaults are on; omitting this makes the flag undisableable)
-10. Turn it off in the Gemma4-only local image: `docker-compose.yml`, CI `docker-build` (`ENABLE_YOURMODEL=false`), and the README "Minimal build" `--build-arg` list (`scripts/check-docs.py` enforces this)
+1. Create `src/models/yourmodel.zig` and implement `init`, `forward`, `prefill`, `deinit`.
+2. Add a conditional import gated by `build_options.enable_yourmodel` in `src/models/model.zig`.
+3. Add `enable-yourmodel` in `build.zig` (`b.option()` and `backend_options.addOption()`).
+4. Add the variant to `Arch` in `src/arch.zig` (`detect`, `displayName`, `chatTemplate`, `isEnabled`, `buildFlag`).
+5. Wire it into `initAndRun` in `src/main.zig`.
+6. Load weights in `init()` via `Format` (`getTensor`, `layerTensor`, `getMetaU32`, etc.).
+7. Add a golden test against a reference implementation.
+8. Add `ARG ENABLE_YOURMODEL=true` to `Dockerfile` and pass `-Denable-yourmodel` to its `zig build` (flags default on; omitting this prevents disabling it).
+9. Disable it in the Gemma4-only minimal image: `docker-compose.yml`, CI `docker-build` (`ENABLE_YOURMODEL=false`), and the README "Minimal build" `--build-arg` list (enforced by `scripts/check-docs.py`).
 
 **Required interface** (see `src/models/model.zig` for the vtable contract):
 ```zig
@@ -193,9 +190,9 @@ pub const YourModel = struct {
 
 ## How to Add Megakernel Support for a New Model
 
-The composable megakernel generator (`src/backend/mega_compose.zig`) auto-generates model-specific Metal megakernels from metadata. No MSL or shader code is needed -- just define a `ModelDesc`.
+`src/backend/mega_compose.zig` generates model-specific Metal megakernels from a `ModelDesc` without writing MSL.
 
-1. In your model's `init()`, populate a `ModelDesc` from model metadata:
+1. Populate a `ModelDesc` in `init()`:
    ```zig
    const mega_compose = @import("backend/mega_compose.zig");
    const desc = mega_compose.ModelDesc{
@@ -227,62 +224,54 @@ The composable megakernel generator (`src/backend/mega_compose.zig`) auto-genera
    ```
 
 **Layer type helpers:**
-- `ModelDesc.uniform(n, .attention)` -- all attention layers (dense models)
-- `ModelDesc.qwenHybrid(n, interval)` -- DeltaNet + attention hybrid (Qwen 3.5)
-- Custom: populate `layer_types` array directly for mixed architectures (DeepSeek V4 with MLA + hyper connections + MoE)
+- `ModelDesc.uniform(n, .attention)`: all attention layers (dense models)
+- `ModelDesc.qwenHybrid(n, interval)`: DeltaNet + attention hybrid (Qwen 3.5)
+- Custom: populate `layer_types` directly for mixed architectures (e.g., DeepSeek V4 with MLA, hyper connections, and MoE)
 
-**Model-specific Metal kernels:** Models with unique inter-layer operations can add dedicated MSL kernels (e.g., `ds4.metal` for DeepSeek V4). Use `comptime @hasDecl` to dispatch to model-specific Metal functions and fall back to CPU for non-Metal backends.
+**Model-specific Metal kernels:** Add dedicated MSL kernels (e.g., `ds4.metal` for DeepSeek V4) and dispatch via `comptime @hasDecl`, falling back to CPU on non-Metal backends.
 
-**Dedicated CpuBackend bypass:** DeepSeek V4 Flash keeps a model-owned `CpuBackend` for CSA/HCA, LID, HC mixing, rmsNorm, and q8_0 SDPA (those ops read host f32). Vulkan and WebGPU dispatch MLX-Q attention GEMV and MXFP4 expert GEMV through native shaders, then download so the CPU path sees fresh activations. Metal/CUDA/ROCm still route the full hot path through the dedicated CpuBackend. See `deepseek4.zig` `computeBackend()` / `gemvBackend()`.
+**Dedicated CpuBackend bypass:** DeepSeek V4 Flash keeps a model-owned `CpuBackend` for host-f32 ops (CSA/HCA, LID, HC mixing, rmsNorm, q8_0 SDPA). Vulkan and WebGPU run native shaders for MLX-Q attention GEMV and MXFP4 expert GEMV, then download activations for CPU ops; Metal/CUDA/ROCm still route the full hot path through the dedicated `CpuBackend` (see `deepseek4.zig` `computeBackend()` / `gemvBackend()`).
 
-**Optional flags:** `has_gate`, `has_qk_norm`, `has_post_attn_norm`, `fuse_residual` -- set these for model-specific structural variations.
+**Optional flags:** `has_gate`, `has_qk_norm`, `has_post_attn_norm`, `fuse_residual` configure structural variations.
 
-The composer selects the correct GEMV, activation, residual pattern, and SDPA building blocks automatically. See [MEGAKERNEL.md](MEGAKERNEL.md) for the full three-tier architecture.
+The composer selects GEMV, activation, residual, and SDPA blocks automatically; see [MEGAKERNEL.md](MEGAKERNEL.md) for the three-tier architecture.
 
 ## How to Add a New Quantization Scheme
 
-1. Add variant to `DType` enum in `src/format/format.zig` and wire up byte-size calculation in `src/backend/backend.zig` (`weightBytes()`)
-2. Implement GEMV kernel: CPU SIMD in `src/backend/kernels/cpu/` and native GPU versions per backend (no CPU fallback in GPU backends). Dequantization happens in-kernel, never pre-dequant to f32
-3. Add conversion helpers in `src/ops/quant.zig` if the format needs custom type conversions (e.g., `fp8e4m3ToF32`)
-4. Update backend dispatch to include new format (add GEMV variant in `backend.zig`)
-5. Add GEMM kernel for batched prefill: Metal in `gemm.metal` (reuse the `<format>_block_dot` helpers from `gemv.metal`), pipeline in `metal.zig`, dispatch in `gemm()`. Pattern: one threadgroup per output row, loop over n_tok tokens
-6. For compressed-tensors formats (NVFP4, etc.): add fusion logic in `safetensors.zig` `fuseNvfp4Experts()` to combine per-expert weight_packed/weight_scale/weight_global_scale into GGUF-named entries
-7. Benchmark against existing formats
-8. Add to Quantization Types table in `docs/ARCHITECTURE.md`
-9. Golden tests against reference implementation
+1. Add the variant to `DType` in `src/format/format.zig` and its byte size in `src/backend/backend.zig` (`weightBytes()`).
+2. Implement in-kernel-dequantizing GEMV kernels (never pre-dequant to f32): CPU SIMD in `src/backend/kernels/cpu/` and native GPU kernels per backend (no CPU fallback in GPU backends).
+3. Add conversion helpers in `src/ops/quant.zig` if needed (e.g., `fp8e4m3ToF32`).
+4. Wire the GEMV variant into `src/backend/backend.zig`.
+5. Add batched prefill GEMM: Metal in `gemm.metal` (reusing `<format>_block_dot` from `gemv.metal`), pipeline in `metal.zig`, dispatch in `gemm()` (one threadgroup per output row, looping over `n_tok` tokens).
+6. For compressed-tensors formats (NVFP4, etc.), fuse per-expert `weight_packed`/`weight_scale`/`weight_global_scale` into GGUF-named entries in `safetensors.zig` (`fuseNvfp4Experts()`).
+7. Benchmark against existing formats, update Quantization Types in `docs/ARCHITECTURE.md`, and add golden tests against a reference implementation.
 
 ## How to Add CLI Arguments
 
-CLI arguments are parsed by `src/cli.zig` (self-contained, zero dependencies). To add a new flag or option:
+`src/cli.zig` parses CLI arguments with zero dependencies:
 
-1. Add an `ArgSpec` entry to the `cli_specs` array in `src/main.zig`
-2. For flags (bool): `.{ .long = "my-flag", .short = 'f', .kind = .flag }`
-3. For options (string): `.{ .long = "my-option", .kind = .option }`
-4. Access in `parseCli()`: `res.flag("my-flag")`, `res.option("my-option")`, `res.optionU32("my-option")`
-5. Add to `printUsage()` help text **and** the CLI Options block in `README.md`
-6. If the flag is user-facing, mention it in Features (README) when it is a major capability
+1. Add an `ArgSpec` to `cli_specs` in `src/main.zig`: `.{ .long = "my-flag", .short = 'f', .kind = .flag }` (bool) or `.{ .long = "my-option", .kind = .option }` (string).
+2. Read it in `parseCli()` via `res.flag("my-flag")`, `res.option("my-option")`, or `res.optionU32("my-option")`.
+3. Update `printUsage()` **and** the CLI Options block in `README.md` (plus README Features for major user-facing capabilities).
 
 ## Docs update checklist (after CHANGELOG entries)
 
-When shipping a user-visible change, update in the same PR when possible:
+Update in the same PR when shipping user-visible changes:
 
 1. `CHANGELOG.md` entry
 2. `README.md` Features and/or CLI Options if the surface changed
-3. `printUsage()` in `src/main.zig` (keep in sync with `cli_specs`)
+3. `printUsage()` in `src/main.zig` (sync with `cli_specs`)
 4. `docs/KERNELS.md` pipeline counts from `n_pipelines` / `n_kernels` if kernels changed
-5. `docs/MODELS.md` / `docs/ARCHITECTURE.md` for new arches or modules
-6. `docs/TEST_MATRIX.md` date + cells if correctness coverage changed
-7. `docs/BENCHMARKS.md` only for measured numbers (do not invent parallel tok/s tables elsewhere)
-8. Tutorial nav (Next/Back) if a new chapter was added
+5. `docs/MODELS.md` / `docs/ARCHITECTURE.md` for new architectures or modules
+6. `docs/TEST_MATRIX.md` date and cells if correctness coverage changed
+7. `docs/BENCHMARKS.md` only for measured numbers (no parallel tok/s tables elsewhere)
+8. Tutorial nav (Next/Back) if a chapter was added
 
-Run `python3 scripts/check-docs.py` (when present) for link and count hygiene.
+Run `python3 scripts/check-docs.py` for link and count hygiene.
 
 ## Diagram Palette
 
-Mermaid blocks and the SVGs rendered from them share one palette, derived from
-the chat UI tokens in `src/web/ui/theme.css` and the brand palette in
-[docs/brand/README.md](brand/README.md).
-Copy these classDef lines into a new diagram rather than picking colors:
+Mermaid diagrams and rendered SVGs share one palette derived from `src/web/ui/theme.css` and [docs/brand/README.md](brand/README.md). Copy these `classDef` lines into new diagrams instead of picking colors:
 
 ```text
 classDef setup     fill:#e2e5e8,stroke:#5f7480,color:#25333a
@@ -293,58 +282,35 @@ classDef danger    fill:#e8c3c3,stroke:#c05c5c,color:#4a1c1c
 classDef optional  fill:#d2bcb6,stroke:#a97f75,color:#3d2520
 ```
 
-Role meanings are unchanged from the original set: `setup` is a prerequisite,
-`sync` an incremental update, `success` a finished state, `migration` work in
-flight, `danger` a failure, `optional` something shared. Unstyled nodes use the
-neutral ink ramp.
+Roles: `setup` (prerequisite), `sync` (incremental update), `success` (finished state), `migration` (in flight), `danger` (failure), `optional` (shared); unstyled nodes use the neutral ink ramp.
 
-Two rules hold the palette together, so keep them if you edit it:
+Palette invariants:
+- Fills follow a geometric luminance ladder (>= 1.15 separation between neighboring roles, readable without color). `sync` and `success` share the agave green hue and differ by lightness alone.
+- Contrast clears 4.5:1 for text on fill and 3:1 for stroke on white canvas (WCAG 1.4.3 and 1.4.11).
 
-- Fills sit on a geometric luminance ladder, so neighboring roles separate by at
-  least 1.15 in luminance and a diagram still reads without color. `sync` and
-  `success` share the agave green hue and are told apart by lightness alone.
-- Every fill clears 4.5:1 for its text and every stroke clears 3:1 against the
-  white canvas (WCAG 1.4.3 and 1.4.11).
-
-`docs/diagrams/` is an offline PNG and SVG copy of every Mermaid block; the
-docs themselves embed the Mermaid source, which GitHub renders. Re-render it
-with `bun docs/render-diagrams.mjs --png --svg`, which needs
-`bun add -g beautiful-mermaid@1.1.3 @resvg/resvg-js@2.6.2` (the exact pins the
-renderer records in its own header; they are deliberately not root
-dependencies, since no build or test reads the output) and the Adwaita Sans
-font. The
-layout engine collapses some nested subgraphs to a zero-size frame; the
-renderer drops those frames and their titles rather than print the titles over
-each other, so the offline copy of such a diagram is untitled per group.
+`docs/diagrams/` holds offline PNG/SVG copies of Mermaid blocks (docs embed Mermaid source directly for GitHub). Re-render with `bun docs/render-diagrams.mjs --png --svg`, requiring `bun add -g beautiful-mermaid@1.1.3 @resvg/resvg-js@2.6.2` (pinned in the script header; intentionally not root dependencies since no build or test reads the output) and the Adwaita Sans font. Zero-size collapsed nested subgraph frames and their titles are dropped to avoid overlapping labels.
 
 ## How to Add a New Chat Template
 
-1. Add a `pub const` to `src/chat_template.zig` with role prefixes/suffixes and EOG token names
-2. Map arch → template in `src/arch.zig: Arch.chatTemplate()`
-3. Set `tool_call_open` / `tool_call_close` and `reasoning_open` / `reasoning_close` if the
-   architecture does not use ChatML's `<tool_call>` and `<think>` pairs. The server writes these
-   into the tool-use system prompt and parses them back out of the response, so a wrong pair means
-   tool calls never parse and reasoning reaches the client as content with the tags still in it.
-   There is no per-model parser to add: declaring the delimiters is the whole change.
-4. Add format test verifying correct prompt assembly
+1. Add a `pub const` in `src/chat_template.zig` with role prefixes/suffixes and EOG token names.
+2. Map arch -> template in `src/arch.zig` (`Arch.chatTemplate()`).
+3. Set `tool_call_open` / `tool_call_close` and `reasoning_open` / `reasoning_close` if not using ChatML's `<tool_call>` and `<think>`. The server emits these in the tool-use system prompt and parses them out, so wrong delimiters break tool parsing and leak reasoning tags into content; no per-model parser is needed.
+4. Add a format test verifying prompt assembly.
 
 ## How to Add a New Recipe
 
-1. Add a `Preset` entry to the `presets` array in `src/recipe.zig`
-2. Set match criteria: `arch_prefix`, `backend`, `quant` (empty string = "any")
-3. Only set fields that differ from CLI defaults (null = don't override)
-4. Run `scripts/test-file.sh src/recipe.zig` to verify matching
-
-**Key principle**: User CLI flags always override recipe defaults.
+1. Add a `Preset` to `presets` in `src/recipe.zig` with `arch_prefix`, `backend`, `quant` (`""` = any).
+2. Set only fields differing from CLI defaults (`null` = do not override). User CLI flags always override recipe defaults.
+3. Verify with `scripts/test-file.sh src/recipe.zig`.
 
 ### How to Add Vision Support
 
-1. Add a variant to `VisionVariant` enum in `src/models/vision.zig`
-2. Implement `patchEmbed`, `projectToLlm`, and any variant-specific steps (e.g., pooling, learned positional embeddings)
-3. Add image token IDs (`image_pad_token_id`, `image_start_token_id`, etc.) to the arch config in `src/arch.zig`
-4. Wire `setImageEmbeddings` in the `model.zig` vtable (detected via `@hasField`)
-5. Add `forwardImageBatch` to the model for non-causal (bidirectional) attention over vision tokens
-6. Ensure the model's `forward`/`prefill` replaces image pad tokens with vision embeddings before the main transformer pass
+1. Add a variant to `VisionVariant` in `src/models/vision.zig`.
+2. Implement `patchEmbed`, `projectToLlm`, and variant-specific steps (pooling, learned positional embeddings, etc.).
+3. Add image token IDs (`image_pad_token_id`, `image_start_token_id`, etc.) in `src/arch.zig`.
+4. Wire `setImageEmbeddings` in `src/models/model.zig` (detected via `@hasField`).
+5. Add `forwardImageBatch` for bidirectional (non-causal) vision attention.
+6. Replace image pad tokens with vision embeddings in `forward`/`prefill` before the transformer pass.
 
 **Template fields** (add to your model struct):
 ```zig
@@ -357,30 +323,26 @@ visual_token_idx: u32 = 0,
 
 ## How to Add a KV Cache Quantization Type
 
-KV cache quantization compresses stored K/V vectors. The pipeline is: normalize → rotate → quantize → pack. To add a new rotation-based scheme (like PlanarQuant, IsoQuant, RotorQuant):
+Rotation-based schemes (PlanarQuant, IsoQuant, RotorQuant) follow `normalize → rotate → quantize → pack` and share one storage layout (f16 norm + packed indices) and Lloyd-Max codebook:
 
-1. Add variant to `KvQuantType` enum in `src/ops/kv_quant.zig`
-2. Add entries to: `name()`, `bitsPerElement()`, `turboBits()`, `fromString()`, `kvSliceBytes()`, `kvByteOffset()`
-3. Implement `myStore()`: normalize → forward rotation → Lloyd-Max quantize → pack indices
-4. Implement `myDot()`: forward rotation on query → dot with codebook values (K cache path)
-5. Implement `myMulAccum()`: unpack → codebook → **inverse rotation** → accumulate (V cache path, inverse rotation critical for correctness)
-6. Wire into `kvStore()`, `kvDot()`, `kvMulAccum()` switch statements
-7. All rotation-based types share the same storage format (f16 norm + packed indices) and Lloyd-Max codebook
+1. Add the variant to `KvQuantType` in `src/ops/kv_quant.zig` and update `name()`, `bitsPerElement()`, `turboBits()`, `fromString()`, `kvSliceBytes()`, `kvByteOffset()`.
+2. Implement `myStore()` (normalize → forward rotation → Lloyd-Max quantize → pack), `myDot()` (forward rotation on query → codebook dot, K path), and `myMulAccum()` (unpack → codebook → **inverse rotation** → accumulate, V path; inverse rotation is required for correctness).
+3. Wire into `kvStore()`, `kvDot()`, `kvMulAccum()`.
 
-Hybrid layouts (not rotation-based): `nvfp4_ds_mla` stores DeepSeek MLA caches as NVFP4 on the NoPE prefix (448 elems) and f16 on the RoPE tail (64 elems). Implement `store`/`dot`/`mulAccum` plus `kvSliceBytes`/`kvByteOffset` for 512-d records. GPU SDPA has no kernel for this layout; backends route `cpuSdpaOnly()` types to CPU `kvDot`/`kvMulAccum`.
+Hybrid layouts (non-rotational): `nvfp4_ds_mla` stores DeepSeek MLA caches as NVFP4 (448 NoPE elems) + f16 (64 RoPE elems) in 512-d records (`store`/`dot`/`mulAccum`, `kvSliceBytes`/`kvByteOffset`). No GPU SDPA kernel exists; backends route `cpuSdpaOnly()` types to CPU `kvDot`/`kvMulAccum`.
 
-Existing examples: `turboStore/turboDot/turboMulAccum` (WHT), `planarStore/planarDot/planarMulAccum` (Givens 2D), `isoStore/isoDot/isoMulAccum` (quaternion 4D), `rotorStore/rotorDot/rotorMulAccum` (Clifford rotor).
+Examples: `turboStore/turboDot/turboMulAccum` (WHT), `planarStore/planarDot/planarMulAccum` (Givens 2D), `isoStore/isoDot/isoMulAccum` (quaternion 4D), `rotorStore/rotorDot/rotorMulAccum` (Clifford rotor).
 
 ## How to Add a Grammar/Structured Output Format
 
-1. For new GBNF features: extend `Parser` and `ElementType` in `src/grammar.zig`
-2. For new schema types: extend `SchemaConverter.emitRule()` in `src/grammar.zig`
-3. CLI: add flag to `cli_specs` in `main.zig`, wire in grammar init section
-4. Server API: parse from `SamplingParams` in `src/server/json.zig`, apply in generation loop in `src/server/server.zig` (both streaming and non-streaming paths)
+1. GBNF features: extend `Parser` and `ElementType` in `src/grammar.zig`.
+2. Schema types: extend `SchemaConverter.emitRule()` in `src/grammar.zig`.
+3. CLI: add flag to `cli_specs` in `main.zig` and wire grammar init.
+4. Server API: parse in `SamplingParams` (`src/server/json.zig`) and apply in both streaming and non-streaming loops in `src/server/server.zig`.
 
 ## How to Add Speculative Decoding Support to a New Model
 
-Layer skip for self-speculative mode is automatic, the `layer_skip_start`/`layer_skip_end` fields and the skip check in `forward()` are required in every model. The pattern is:
+Every model requires `layer_skip_start`/`layer_skip_end` and the skip check in `forward()` for self-speculative mode:
 
 ```zig
 // In model struct:
@@ -395,44 +357,27 @@ for (0..self.n_layers) |li| {
 }
 ```
 
-The `Model` VTable provides `setLayerSkip(start, end)` via `@hasField` detection, no manual wiring needed.
+`Model` vtable detects these via `@hasField` and exposes `setLayerSkip(start, end)` automatically.
 
-For tree attention support (`forwardTree`), implement a batch forward that:
-1. Processes B queries through all layers with position IDs (not sequential)
-2. Uses `be.sdpaTree()` instead of `be.sdpa()` for ancestor-masked attention
-3. Writes B logit vectors to a tree logits buffer
-
-See `src/spec/ddtree.zig` for the tree construction algorithm and `src/backend/kernels/cpu/sdpa_tree.zig` for the tree SDPA kernel.
+For tree attention (`forwardTree`), implement a batch forward that runs `B` queries with explicit position IDs, calls `be.sdpaTree()` (ancestor-masked) instead of `be.sdpa()`, and writes `B` logit vectors to a tree logits buffer. See `src/spec/ddtree.zig` and `src/backend/kernels/cpu/sdpa_tree.zig`.
 
 ## How to Debug Performance Regressions
 
-1. **Profile per-op timing**: `./zig-out/bin/agave model.gguf "prompt" --profile` (`--profile` is a boolean flag; the prompt is positional, and profiling adds GPU syncs for ~50% throughput loss)
+1. **Per-op profiling**: `./zig-out/bin/agave model.gguf "prompt" --profile` (boolean flag; prompt is positional; adds GPU syncs costing ~50% throughput).
 2. **Micro-benchmarks**: `zig build bench && ./zig-out/bin/agave-bench gemv_f32 --n=4096 --k=4096 --backend=metal`
 3. **Research kernels**: `cd research/kernels && uv run run.py bench sdpa --backend cpu`
-4. **Check allocations**: Use `std.testing.allocator` in tests (detects leaks automatically)
-5. **Verify comptime dispatch**: Ensure `inline else` dispatch is still used in `backend.zig`
+4. **Allocation checks**: use `std.testing.allocator` in tests (auto leak detection).
+5. **Comptime dispatch**: verify `inline else` remains in `backend.zig`.
 
 ### Gating a regression
 
-`zig build gate` measures `--benchmark` decode throughput for every entry in
-`benchmarks/baselines.json` and fails on anything more than 5% under its
-baseline, the same threshold the change rules use. It also runs each entry
-twice at a fixed seed and virtual clock and fails if greedy output is not
-byte-identical, which catches the uninitialised-memory and stale-cache
-classes that a throughput number alone hides.
+`zig build gate` measures `--benchmark` decode throughput against `benchmarks/baselines.json` and fails on >5% regressions. It also runs each entry twice with a fixed seed and virtual clock, requiring byte-identical greedy output (catching uninitialised memory and stale caches).
 
-It needs model files, so it is deliberately outside `zig build check` and
-`zig build ci`. Baselines ship empty: a number recorded on other hardware is
-not a baseline for yours. Record them once per machine with
-`python3 scripts/perf-gate.py --update-baselines`, and re-record after a
-hardware, Zig, or build-flag change. See [benchmarks/README.md](../benchmarks/README.md).
-
-An entry whose model is missing is reported as skipped, never as a pass, and
-a run where everything skipped says so rather than printing a green result.
+Excluded from `zig build check`/`zig build ci` because it needs model files. Baselines ship empty (hardware-specific); record locally via `python3 scripts/perf-gate.py --update-baselines` and re-record after hardware, Zig, or build-flag changes ([benchmarks/README.md](../benchmarks/README.md)). Missing models report as skipped (never pass), and all-skipped runs report that explicitly.
 
 ## Kernel Artifact Regeneration
 
-The GPU kernel binaries under `src/backend/kernels/` are **generated artifacts checked into git** and embedded via `@embedFile`. `zig build` never rebuilds them, so editing a kernel source without regenerating ships stale GPU code silently. Canonical commands:
+GPU kernel binaries under `src/backend/kernels/` are committed artifacts embedded via `@embedFile`. `zig build` never rebuilds them; editing sources without regenerating ships stale GPU code.
 
 | Backend | Source | Regenerate | Verify |
 |---|---|---|---|
@@ -443,9 +388,8 @@ The GPU kernel binaries under `src/backend/kernels/` are **generated artifacts c
 | WebGPU | `src/backend/kernels/webgpu/*.wgsl` | none, WGSL is the source of truth | n/a |
 
 Notes:
-- The committed PTX targets `sm_120` (see docs/KERNELS.md). `zig build ptx` defaults to `sm_120` so a bare run matches CI (`scripts/check-shader-artifacts.sh --ptx-only`).
-- CI enforces the PTX comparison as a blocking job (`kernel-artifacts`, part of `ci-pass`); regenerate committed PTX whenever kernel sources change.
-- SPIR-V byte-compares are only exact for the glslang release that produced the commit; treat cross-version diffs as suspect.
+- Committed PTX targets `sm_120` (docs/KERNELS.md); `zig build ptx` defaults to `sm_120`, matching blocking CI job `kernel-artifacts` (`scripts/check-shader-artifacts.sh --ptx-only`).
+- SPIR-V byte-compares match only for the same glslang release; treat cross-version diffs as suspect.
 
 ## How to Run Tests
 
@@ -538,20 +482,16 @@ zig test -OReleaseSafe tests/models/test_gemma4.zig --test-filter CPU
 for f in tests/models/test_*.zig; do zig test -OReleaseSafe "$f" --test-filter CPU; done
 ```
 
-`zig test` accepts one root source file: `zig test tests/models/test_*.zig` fails with
-`found another zig file ... after root source file`, so sweep a backend across models with a loop.
+`zig test` takes one root file (`zig test tests/models/test_*.zig` fails with `found another zig file ... after root source file`), so loop over models.
 
 **Test categories:**
-- **Unit tests**: `test` blocks at the bottom of each source file (run via `zig build test`; one file at a time via `scripts/test-file.sh`)
-- **Leak detection**: All tests use `std.testing.allocator`, any unfreed allocation fails the test
-- **Golden tests**: `zig test tests/models/test_*.zig` is a loop, not one command (see above); skipped without weights under `./models`
-- **Model × Backend matrix**: See [TEST_MATRIX.md](TEST_MATRIX.md)
+- **Unit tests**: bottom-of-file `test` blocks (`zig build test`; single file via `scripts/test-file.sh`), all using `std.testing.allocator` for leak detection.
+- **Golden tests**: looped `zig test` over `tests/models/test_*.zig`; skipped without `./models` weights.
+- **Model × Backend matrix**: [TEST_MATRIX.md](TEST_MATRIX.md).
 
 ### End-to-End Test Harness
 
-`tests/harness.py` runs end-to-end correctness tests against real model files: golden reference comparison, architecture detection, multi-backend validation, and regression detection. Requires Python 3.11+ and [`rich`](https://github.com/Textualize/rich) `15.0.0`.
-
-`tests/uv.lock` is committed, so `rich` and its three transitive packages resolve to reviewed versions with recorded hashes.
+`tests/harness.py` runs golden reference comparison, architecture detection, multi-backend validation, and regression checks against real models. Needs Python 3.11+ and [`rich`](https://github.com/Textualize/rich) `15.0.0` (pinned with its three transitive packages and hashes in committed `tests/uv.lock`):
 
 ```bash
 uv sync --frozen --directory tests
@@ -614,27 +554,17 @@ test "KVCache allocation and cleanup" {
 
 ## How to Add a New Transport
 
-Existing transports: TCP, POSIX shared memory (shm), NCCL (RoCE RDMA).
-
-Transports are implemented in `src/parallel/transport.zig`. Each transport must implement:
-
-1. **allReduceAdd(buf, n)**, Sum partial results across ranks (TP)
-2. **sendBuf(buf, n)**, Point-to-point send (PP)
-3. **recvBuf(buf, n)**, Point-to-point receive (PP)
+Existing transports (`src/parallel/transport.zig`): TCP, POSIX shared memory (`shm`), NCCL (RoCE RDMA). Each must implement `allReduceAdd(buf, n)` (TP sum across ranks), `sendBuf(buf, n)` (PP send), and `recvBuf(buf, n)` (PP receive).
 
 ### Transport Selection
 
-Transports are selected via `--transport auto|tcp|shm|nccl`:
-- `auto`: shm for localhost, tcp for remote
-- `nccl`: NCCL over RoCE RDMA (requires libnccl2, ConnectX NICs)
+Selected via `--transport auto|tcp|shm|nccl`: `auto` picks `shm` on localhost and `tcp` remotely; `nccl` uses RoCE RDMA (needs `libnccl2`, ConnectX NICs). `TransportKind.rccl` (AMD) is declared in `src/parallel/transport.zig`; `--transport rccl` resolves to it and is rejected as unimplemented alongside `rdma`/`udp`/`grpc`.
 
-`TransportKind.rccl` (AMD's NCCL equivalent) is declared in `src/parallel/transport.zig`; `--transport rccl` resolves to it and is rejected as not implemented, mirroring `rdma`/`udp`/`grpc`.
-
-UDP peer discovery (`src/parallel/peer_discovery.zig`) is a separate mechanism: rank 0 broadcasts a beacon and other ranks discover it automatically on the same subnet. It has no port of its own and reuses the parallel group's TCP data-port base (UDP 49454/49455 for tensor parallelism, 49455/49456 for pipeline parallelism).
+UDP peer discovery (`src/parallel/peer_discovery.zig`) is separate: rank 0 broadcasts a beacon on the same subnet using the parallel group's TCP data-port base (no dedicated port: UDP 49454/49455 for TP, 49455/49456 for PP).
 
 ### NCCL Architecture
 
-NCCL uses the CUDA primary context (`cuDevicePrimaryCtxRetain`), NOT `cuCtxCreate`. This ensures NCCL's internal runtime API operations share the same context as our driver API kernel launches.
+NCCL uses the CUDA primary context (`cuDevicePrimaryCtxRetain`), NOT `cuCtxCreate`, so its runtime API calls share the driver API kernel context.
 
 ```
 setupNccl():
@@ -652,135 +582,75 @@ allReduceAdd(buf, n):
 
 ### Adding a New Transport
 
-1. Add variant to `TransportKind` enum
-2. Add `--transport yourname` to `TransportChoice` in `main.zig`
-3. Implement setup function (e.g., `setupYourTransport`)
-4. Add transport-specific paths in `allReduceAdd`, `sendBuf`, `recvBuf`
-5. Wire in `resolveTransportKind` and `setupTransport` in `main.zig`
+1. Add the variant to `TransportKind` and `--transport yourname` to `TransportChoice` in `main.zig`.
+2. Implement setup (e.g., `setupYourTransport`), add cases to `allReduceAdd`, `sendBuf`, `recvBuf`, and wire `resolveTransportKind` / `setupTransport` in `main.zig`.
 
 ## How to Add a New Sampler
 
-1. **Implement** in `src/ops/math.zig`: add `pub fn applyYourSampler(logits, params)` or `pub fn sampleYourMethod(logits, params, rng)`. Operate on pre-softmax logits in-place.
-
-2. **API params**: add fields to `SamplingParams` in `src/server/json.zig`. Add parsing in `parseSampling()`.
-
-3. **Server wiring**: apply in ALL generation paths in `src/server/server.zig`:
-   - Non-streaming: `generateEscapedN()` (search for `applyRepeatPenalty` in the function)
-   - Streaming: `generateStream()` (search for `applyRepeatPenalty` in the function)
-   Order: repeat_penalty → DRY → grammar mask → mirostat OR (min_p → XTC → sampleToken)
-
-4. **CLI flags**: add to `cli_specs` array in `main.zig`, add fields to CLI struct, parse in init block. Wire into:
-   - Standard decode loop (search for `applyRepeatPenalty` in `main.zig`)
-   - First-token sampling (search for `sampleToken` calls near `first_target`)
-   - Spec decode fallback paths (cooldown + ngram no-match)
-
-5. **Tests**: add unit tests in `src/ops/math.zig`, fuzz test in `src/fuzz_tests.zig`
-
-6. **Docs**: update `docs/API.md` (parameter table), `docs/tutorial/07-sampling.md`, `--help` text, `README.md`
+1. **Implement** in `src/ops/math.zig`: `pub fn applyYourSampler(logits, params)` or `pub fn sampleYourMethod(logits, params, rng)`, operating in-place on pre-softmax logits.
+2. **API params**: add fields to `SamplingParams` and parsing in `parseSampling()` (`src/server/json.zig`).
+3. **Server wiring** (`src/server/server.zig`): apply in both non-streaming (`generateEscapedN()`) and streaming (`generateStream()`) paths (search `applyRepeatPenalty`). Order: `repeat_penalty → DRY → grammar mask → mirostat OR (min_p → XTC → sampleToken)`.
+4. **CLI flags**: add to `cli_specs`, CLI struct, and init block in `main.zig`; wire into the standard decode loop (`applyRepeatPenalty`), first-token sampling (`sampleToken` near `first_target`), and spec-decode fallback paths (cooldown + ngram no-match).
+5. **Tests & docs**: unit tests in `src/ops/math.zig`, fuzz test in `src/fuzz_tests.zig`; update `docs/API.md` (parameter table), `docs/tutorial/07-sampling.md`, `--help`, and `README.md`.
 
 ## Versioning & Releases
 
-Agave is a CLI + HTTP server. The consumer contract is the binary behavior, CLI
-flags, and the HTTP API in `docs/API.md`, not a Zig package API.
+Agave is a CLI + HTTP server; the consumer contract is binary behavior, CLI flags, and `docs/API.md`, not a Zig package API.
 
 ### SemVer (0.x)
 
-- Product version: **0.17.0**, reported by `agave --version`, `/health` `version`,
-  Prometheus `agave_build_info`, and OpenAI `system_fingerprint` (`agave-v0.17.0`).
-- On **0.x**, breaking changes are allowed without bumping the major digit, but
-  they must be called out in `CHANGELOG.md` under **Breaking** (or **Changed**
-  with an explicit compatibility note) before merge.
-- At **1.0.0**, treat removed/renamed CLI flags, HTTP fields, defaults that alter
-  existing request results, and on-disk format changes as major bumps; new
-  features as minor; fixes as patch.
-- Git tag `v1.0` (2026-03-22) is a **milestone name only**. It is not product
-  SemVer `1.0.0`. Prefer tags that match the product version (for example
-  `v0.17.0`) for future releases.
+- Product version: **0.17.0** (reported by `agave --version`, `/health` `version`, Prometheus `agave_build_info`, and OpenAI `system_fingerprint` `agave-v0.17.0`).
+- On **0.x**, breaking changes do not require a major bump, but must be documented in `CHANGELOG.md` under **Breaking** (or **Changed** with an explicit compatibility note) before merge.
+- At **1.0.0**, removed/renamed CLI flags, HTTP fields, result-altering defaults, and on-disk format changes are major bumps; new features are minor; fixes are patch.
+- Git tag `v1.0` (2026-03-22) is a **milestone name only**, not product SemVer `1.0.0`. Use tags matching the product version (e.g., `v0.17.0`) for releases.
 
 ### Single sources of truth
 
 | Field | Location |
 |-------|----------|
-| Product SemVer string | `build.zig.zon` `.version` only (injected as `build_options.version`; `display.version` re-exports it) |
+| Product SemVer string | `build.zig.zon` `.version` only (injected as `build_options.version`; re-exported by `display.version`) |
 | Minimum Zig | `build.zig.zon` `.minimum_zig_version` and `.zigversion` |
-| Zig release the Docker image downloads | `Dockerfile` `ZIG_CHECKSUMS_FOR`, which must equal `.zigversion` (`zig build check-pins`) |
-| User-facing history | `CHANGELOG.md` (Keep a Changelog-style sections; date stamps for historical entries) |
+| Docker Zig download | `Dockerfile` `ZIG_CHECKSUMS_FOR`, must equal `.zigversion` (`zig build check-pins`) |
+| User-facing history | `CHANGELOG.md` (Keep a Changelog sections; dated historical entries) |
 
-Bump `.version` in `build.zig.zon` in the release commit. Do not publish a tag
-whose name disagrees with that string.
+Bump `.version` in `build.zig.zon` in the release commit; never publish a mismatched tag.
 
-`CHANGELOG.md`, `docs/API.md`, `docs/CONTRIBUTING.md`, `README.md`,
-`SECURITY.md`, and `docs/DOCUMENTATION.md` each restate the product version for
-readers. `man/agave.1` (`.TH` header) and `sbom.cdx.json` (product component)
-stamp it as generated artifacts. `python3 scripts/check-docs.py` fails when any
-of them disagrees with `build.zig.zon`; `python3 scripts/test_check_docs.py`
-covers that guard. A release commit updates all of them in the same change
-(regenerate the man page and SBOM, do not hand-edit them).
+Restated/stamped product versions checked by `python3 scripts/check-docs.py` (tested by `python3 scripts/test_check_docs.py`): `CHANGELOG.md`, `docs/API.md`, `docs/CONTRIBUTING.md`, `README.md`, `SECURITY.md`, `docs/DOCUMENTATION.md`, plus generated `man/agave.1` (`.TH` header) and `sbom.cdx.json` (product component). Update all in the release commit (regenerate man page and SBOM; never hand-edit them).
 
 ### Changelog requirements
 
-For every user-facing change, add an entry under `## [Unreleased]` before merge:
+Add user-facing entries under `## [Unreleased]` before merge, written for operators and API clients (what breaks, what to do; not bare commit hashes):
 
-- **Breaking**: removed/renamed flag or API field, default change that alters
-  results, fail-closed behavior that used to succeed, wire/format changes
+- **Breaking**: removed/renamed flag or API field, result-altering default, fail-closed change, wire/format change
 - **Added**: new flags, endpoints, models, backends, quant types
-- **Fixed**: correctness or crash fixes consumers would notice
-- **Changed**: non-breaking behavior or docs that affect upgrade decisions
-
-Write for operators and API clients (what breaks, what to do), not for
-maintainers (avoid commit hashes as the only description).
+- **Fixed**: consumer-visible correctness or crash fixes
+- **Changed**: non-breaking behavior or docs affecting upgrades
 
 ### Release checklist
 
-1. Move `## [Unreleased]` items into a dated/versioned section; bump
-   `build.zig.zon` `.version` when cutting a release. Add the
-   `[X.Y.Z]:` link definition for the new section and repoint `[unreleased]`
-   at the new tag (`compare/vX.Y.Z...HEAD`).
-2. Rerun `bash scripts/gen-manpage.sh` and commit `man/agave.1`, and
-   `zig build build-sbom` and commit `sbom.cdx.json`. The man `.TH` header and
-   the SBOM product component stamp the product SemVer, so a version bump
-   without regeneration ships both labeled with the previous release; the
-   drift test in `src/main.zig` and `python3 scripts/check-docs.py` fail on
-   the header, and `zig build check-sbom` byte-compares the SBOM.
-3. Confirm `CHANGELOG.md` and `build.zig.zon` `.version` agree (`agave --version`).
-4. Tag `vX.Y.Z` matching the product version (do not reuse or mutate tags).
-5. Smoke: `agave --version`, one short CPU inference, and `GET /health` if serving.
-6. Note minimum Zig (`.zigversion`) in release notes when raised (breaking for
-   builders).
-7. Run `python3 scripts/check-docs.py` (SemVer string must match across
-   `build.zig.zon`, `CHANGELOG.md`, `docs/API.md`, `docs/CONTRIBUTING.md`,
-   `README.md`, `SECURITY.md`, `docs/DOCUMENTATION.md`, the `man/agave.1`
-   `.TH` header, and the `sbom.cdx.json` product component;
-   every released `[X.Y.Z]` section must have a link definition and
-   `[unreleased]` must compare against the current tag;
-   `.version` must name a dated `[X.Y.Z]` section, so the notes move out of
-   `[Unreleased]` in the same commit that bumps the version, and no section
-   may be dated above it;
-   a `### Breaking` section must not ride a patch bump (cut it as a minor);
-   a HEAD tag matching `v[0-9]+.[0-9]+.[0-9]+` must equal `.version`
-   (a milestone name like `v1.0` is exempt);
-   every `cli_specs` flag must appear in the README CLI Options block; every
-   model `-Denable-*` must appear in README, `Dockerfile`, and the Gemma4-only
-   Compose override).
+1. Move `## [Unreleased]` items into a dated `[X.Y.Z]` section, bump `build.zig.zon` `.version`, add the `[X.Y.Z]:` link definition, and repoint `[unreleased]` to `compare/vX.Y.Z...HEAD`.
+2. Regenerate and commit `man/agave.1` (`bash scripts/gen-manpage.sh`) and `sbom.cdx.json` (`zig build build-sbom`). Both stamp the product SemVer (checked by `src/main.zig` drift test, `python3 scripts/check-docs.py`, and `zig build check-sbom`).
+3. Confirm `CHANGELOG.md` and `build.zig.zon` `.version` match (`agave --version`).
+4. Tag `vX.Y.Z` matching `.version` (never reuse or mutate tags).
+5. Smoke test: `agave --version`, a short CPU inference, and `GET /health` if serving.
+6. Note any `.zigversion` bump in release notes (breaking for builders).
+7. Run `python3 scripts/check-docs.py`, which enforces:
+   - SemVer alignment across `build.zig.zon` and all 8 restated/stamped files above;
+   - Every `[X.Y.Z]` section has a link definition, `[unreleased]` compares against `v<version>`, `.version` has a dated section, and no section is dated above `.version`;
+   - `### Breaking` cannot ride a patch bump (cut as minor);
+   - Any HEAD tag matching `v[0-9]+.[0-9]+.[0-9]+` equals `.version` (milestone tags like `v1.0` are exempt);
+   - Every `cli_specs` flag is in the README CLI Options block; every model `-Denable-*` is in README, `Dockerfile`, and the Gemma4-only Compose override.
 
 ### Deprecation
 
-Prefer deprecate-then-remove for CLI flags and HTTP fields: warn for at least
-one release (or document a removal date), name the replacement, update
-examples/docs so they stop recommending the old path, then remove.
+Deprecate before removing CLI flags and HTTP fields: warn for at least one release (or publish a removal date), name the replacement, update docs/examples, then remove.
 
 ### Support and lifecycle (0.x)
 
-Until **1.0.0**, there is no multi-version support matrix and no promised LTS:
+Before **1.0.0**, there is no multi-version support matrix or LTS:
 
-- **Fixes and security**: applied on current `main` / the latest product tag that
-  matches `build.zig.zon` `.version`. Older tags are not maintained.
-- **Backports**: none by default. Cherry-picks are case-by-case only.
-- **Minimum Zig**: `.zigversion` / `build.zig.zon` `.minimum_zig_version`. Raising
-  it is a **Breaking** changelog entry for anyone building from source.
-- **Supported (opt-in)**: `--rate-limit-rpm` / `--rate-limit-tpm` token-bucket
-  limits (default off). Treat removals or default changes as **Breaking**.
-- **Experimental / incomplete**: endpoints that return `501 Not Implemented` in
-  `docs/API.md` (for example `/v1/embeddings`), the unversioned
-  `/v1/kv_cache` HTTP blob, and `--kv-tiers` (unified-memory backends only). Still
-  changelog user-visible breaks; do not assume long-term wire stability.
+- **Fixes and security**: `main` and the latest tag matching `build.zig.zon` `.version` only; older tags are unmaintained.
+- **Backports**: none by default (case-by-case cherry-picks only).
+- **Minimum Zig**: `.zigversion` / `build.zig.zon` `.minimum_zig_version`; raising it is a **Breaking** changelog entry.
+- **Supported (opt-in)**: `--rate-limit-rpm` / `--rate-limit-tpm` token-bucket limits (default off); removals or default changes are **Breaking**.
+- **Experimental / incomplete**: `501 Not Implemented` endpoints in `docs/API.md` (e.g., `/v1/embeddings`), unversioned `/v1/kv_cache` HTTP blob, and `--kv-tiers` (unified-memory backends only). Still changelog user-visible breaks; do not assume wire stability.

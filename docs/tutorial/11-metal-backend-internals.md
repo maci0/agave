@@ -6,11 +6,11 @@
 
 > After this chapter you can explain UMA zero-copy, Metal command buffers, buffer caching, and the 32 KB threadgroup limit.
 
-The Metal backend is Agave's primary GPU path on Apple Silicon. It's designed around **zero-copy UMA** (Unified Memory Architecture, CPU and GPU share the same physical RAM), **deferred dispatch** (batching operations without blocking), and **cache-aware resource management** (reusing GPU buffer wrappers to avoid ObjC allocation overhead).
+Metal is Agave's primary GPU path on Apple Silicon, built around **zero-copy UMA** (Unified Memory Architecture, where CPU and GPU share physical RAM), **deferred dispatch** (batching operations without blocking), and **buffer caching** (reusing GPU buffer wrappers to avoid ObjC allocation overhead).
 
 ## Unified Memory Architecture (UMA)
 
-On Apple Silicon (M1, M2, M3, M4), the CPU and GPU share the **same physical DRAM**, there's no separate VRAM. This is different from discrete GPUs (NVIDIA, AMD) where data must be copied between host RAM and GPU memory.
+On Apple Silicon (M1, M2, M3, M4), CPU and GPU share the **same physical DRAM** with no separate VRAM, unlike discrete GPUs (NVIDIA, AMD) that copy data between host RAM and GPU memory.
 
 ```mermaid
 flowchart LR
@@ -41,9 +41,9 @@ flowchart LR
 
 **Implications:**
 
-- **Zero-copy buffer wrapping:** CPU allocations can be used directly by the GPU via `MTLBuffer.newBufferWithBytesNoCopy()`
-- **No D2H transfers:** When the GPU writes data, the CPU sees it immediately (after `sync()` flushes the command buffer)
-- **Shared bandwidth:** CPU and GPU compete for the same memory bus (~400 GB/s on M4 Pro)
+- **Zero-copy buffer wrapping:** `MTLBuffer.newBufferWithBytesNoCopy()` exposes CPU allocations directly to the GPU.
+- **No D2H transfers:** GPU writes are visible to the CPU immediately after `sync()` flushes the command buffer.
+- **Shared bandwidth:** CPU and GPU share one memory bus (~400 GB/s on M4 Pro).
 
 **Metal buffer creation:**
 
@@ -57,17 +57,13 @@ id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:ptr
 
 **Storage modes:**
 
-- `MTLResourceStorageModeShared`: CPU and GPU both access the same memory (UMA)
-- `MTLResourceStorageModePrivate`: GPU-only (used for scratch buffers)
-- `MTLResourceStorageModeManaged`: Discrete GPU mode (not used on Apple Silicon)
-
-Agave wraps all model weights (mmap'd from GGUF/SafeTensors) and activation buffers as **shared** Metal buffers.
+- `MTLResourceStorageModeShared`: shared CPU/GPU access (UMA); used for all mmap'd model weights (GGUF/SafeTensors) and activation buffers.
+- `MTLResourceStorageModePrivate`: GPU-only (scratch buffers).
+- `MTLResourceStorageModeManaged`: discrete GPUs only (unused on Apple Silicon).
 
 ## Buffer Caching
 
-Creating a `MTLBuffer` wrapper involves ObjC allocation and reference counting. Doing this **every dispatch** (800+ times per token) adds 10-15% overhead.
-
-**Solution:** Cache `MTLBuffer` objects by their host pointer address.
+Creating a `MTLBuffer` wrapper every dispatch (800+ times per token) adds 10-15% ObjC allocation and reference-counting overhead. Agave caches `MTLBuffer` objects by host pointer address instead.
 
 ```mermaid
 flowchart TD
@@ -133,16 +129,11 @@ getBufRef(ptr, len):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`getBufRef`)
 
-**When to cache:**
-
-- ✅ **Stable pointers:** mmap'd model weights, model activation buffers (allocated once at init)
-- ❌ **Temporary allocations:** Scratch buffers that get freed and reallocated
+**Cache policy:** cache **stable pointers** (mmap'd model weights, init-allocated activation buffers); do not cache **temporary allocations** (freed and reallocated scratch buffers).
 
 ### Page Alignment Requirement
 
-`newBufferWithBytesNoCopy` requires the pointer to be **page-aligned** (multiple of 16384 bytes (16 KB) on Apple Silicon (aarch64 macOS)). If you pass a mid-page pointer, buffer creation fails.
-
-**Workaround:** Wrap the **entire page range** and use an offset:
+`newBufferWithBytesNoCopy` fails on mid-page pointers; pointers must be **page-aligned** (16384-byte / 16 KB multiples on Apple Silicon, aarch64 macOS). Agave wraps the enclosing page range and passes a byte offset:
 
 ```text
 page_size = 16384                              # Apple Silicon page size
@@ -160,21 +151,11 @@ return BufRef{ buf: buf, offset: offset }
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`getBufRef`)
 
-**Example:**
-
-- Pointer: `0x100008800` (not page-aligned, within a 16384-byte page)
-- Page base: `0x100004000` (aligned to 16384)
-- Offset: `0x4800` (18432 bytes into the page)
-- Metal sees: buffer starting at `0x100004000`, length = rounded up to next 16 KB boundary
-- Kernel access: `buffer[offset + idx]` to skip the leading bytes
-
-**Cost:** Negligible, Metal doesn't copy the page, just references it with an offset.
+**Example:** pointer `0x100008800` (unaligned, within a 16384-byte page) rounds down to page base `0x100004000` (aligned to 16384) with offset `0x4800` (18432 bytes). Metal maps the buffer from `0x100004000` rounded up to the next 16 KB boundary, and kernels index `buffer[offset + idx]`. Cost is negligible because Metal references the page without copying.
 
 ## Command Buffer Batching
 
-Metal kernels are dispatched via **command buffers**, sequences of GPU operations that execute together. Creating a new command buffer for every kernel would serialize execution and waste CPU time.
-
-**Pattern:** Maintain a **persistent command buffer** and **compute encoder** across multiple dispatches.
+Metal dispatches kernels through **command buffers** (sequences of GPU operations). Creating one per kernel serializes execution and wastes CPU time, so Agave keeps a **persistent command buffer** and **compute encoder** open across dispatches.
 
 ```mermaid
 sequenceDiagram
@@ -238,11 +219,7 @@ encode(self, pipeline, buffers, grid):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`encode`)
 
-**Key points:**
-
-- **Lazy creation:** Command buffer + encoder created on first `encode()` call
-- **Persistent encoder:** Stays open across multiple kernel dispatches
-- **Memory barriers:** Inserted between dispatches to ensure writes are visible to subsequent reads
+The command buffer and encoder are created lazily on the first `encode()` call, stay open across dispatches, and insert memory barriers between dispatches so prior writes are visible to subsequent reads.
 
 ### Flush (Commit and Wait)
 
@@ -258,20 +235,11 @@ flush(self):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`flush`)
 
-**When to flush:**
-
-- **Before CPU reads GPU data:** `be.sync()` calls `flush()` before argmax, embedding lookup, etc.
-- **Not after every dispatch:** Batching is the whole point
-
-**Example:** Forward pass for one token (20+ dispatches) uses **1 command buffer**, flushed once at the end before argmax.
+Flush only before the CPU reads GPU data (`be.sync()` calls `flush()` before argmax, embedding lookup, and similar CPU steps), never after every dispatch. One token forward pass (20+ dispatches) uses **1 command buffer**, flushed once before argmax.
 
 ## Batch Mode: Suppressing Intermediate Barriers
 
-Metal's memory barrier (`memoryBarrierWithScope`) ensures write visibility but **serializes execution**, the GPU must finish all prior work before starting the next kernel.
-
-**Problem:** Independent operations (e.g., normalizing Q and K in parallel) don't need a barrier between them.
-
-**Solution:** `beginBatch()` / `endBatch()` to suppress barriers and insert one at the end.
+Metal's `memoryBarrierWithScope` guarantees write visibility but **serializes execution**, forcing prior work to finish before the next kernel starts. Independent operations (such as normalizing Q and K) do not need barriers between them, so `beginBatch()` / `endBatch()` suppresses intermediate barriers and emits one at the end.
 
 ```mermaid
 flowchart LR
@@ -330,26 +298,15 @@ be.rmsNormMulti(q_buf, norm_w, nh_q, hd, eps)    # barrier after
 be.rmsNormMulti(k_buf, norm_w, nh_kv, hd, eps)   # barrier after
 ```
 
-**Impact:**
-
-- **Qwen3.5-class models:** Barrier count drops when independent norms/RoPE share one `endBatch` (illustrative `--profile` counters, not a `BENCHMARKS.md` row)
-- **Throughput change:** often near zero on Apple Silicon (GPUs overlap work even with barriers; they are essentially free)
-
-**Why track it anyway?**
-
-- **Diagnostics:** Profiling counters show barrier count (`--profile` flag)
-- **Future platforms:** On some GPUs (Intel, older AMD), barriers are expensive
-- **Documentation:** Makes the independence explicit in the code
+**Impact:** on Qwen3.5-class models, sharing one `endBatch` across independent norms/RoPE lowers barrier count (illustrative `--profile` counters, not a `BENCHMARKS.md` row), though throughput change on Apple Silicon is often near zero because the GPU overlaps work across cheap barriers. Tracking batches still pays off: `--profile` exposes barrier counts for diagnostics, barriers are costly on some GPUs (Intel, older AMD), and batching makes op independence explicit in code.
 
 ## Deferred Dispatch Contract
 
-**Key principle:** GPU operations are **deferred**, they're encoded into the command buffer but don't execute immediately.
+GPU operations are **deferred**: encoding appends them to the command buffer without executing immediately.
 
-**Implications:**
-
-1. **No sync after every dispatch:** Models call `be.sync()` only when CPU needs GPU data
-2. **Host pointers must stay valid:** Buffers referenced in the command buffer must not be freed until the buffer commits
-3. **Stale reads without sync:** CPU reads of GPU-written data see old values until `sync()` flushes
+1. Call `be.sync()` only when the CPU needs GPU data, not after every dispatch.
+2. Keep referenced host pointers valid until the command buffer commits.
+3. Without `sync()`, CPU reads of GPU-written memory see stale values.
 
 ### Example: Argmax After Logits
 
@@ -368,15 +325,13 @@ token = argmax(logits)     # now reads the correct logits
 
 ### Sync Points in Forward Pass
 
-For a typical model forward pass:
+A typical forward pass needs 1-2 syncs per token (depending on whether embeddings are GPU-resident):
 
-1. **Embedding lookup:** `be.sync()` before CPU reads embedding table (GPU may have written it)
-2. **... (all layers run on GPU, no sync)**
-3. **Final argmax:** `be.sync()` before CPU reads logits
+1. **Embedding lookup:** `be.sync()` before the CPU reads the embedding table (in case the GPU wrote it).
+2. **Transformer layers:** all layers run on the GPU with no sync.
+3. **Final argmax:** `be.sync()` before the CPU reads logits.
 
-**Total syncs per token:** 1-2 (depending on whether embedding is GPU-resident).
-
-**Optimization:** Qwen3.5 eliminated 16 syncs/token by moving Q/gate split from CPU (memcpy) to GPU (kernel) → 15% throughput gain.
+Moving Qwen3.5's Q/gate split from CPU (memcpy) to a GPU kernel eliminated 16 syncs/token for a 15% throughput gain.
 
 ### Deferred Dispatch Timeline
 
@@ -410,7 +365,7 @@ sequenceDiagram
 
 ## Threadgroup Memory Limits
 
-Metal has a **per-threadgroup memory limit** of 32 KB on Apple Silicon. If your kernel allocates more, pipeline creation **fails silently** (returns `nil` without logging an error).
+Apple Silicon limits **threadgroup memory** to 32 KB per threadgroup. Exceeding it causes pipeline creation to return `nil` without logging an error.
 
 ### Debugging Pipeline Creation
 
@@ -432,7 +387,7 @@ makePipeline(self, name):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`makePipeline`)
 
-**Key:** Check the error object and log `localizedDescription` to see the actual Metal error (often "threadgroup memory exceeded").
+Inspect the error object and log `localizedDescription` to surface Metal's reason (often "threadgroup memory exceeded").
 
 ### SDPA Threadgroup Memory Budget
 
@@ -452,14 +407,7 @@ kernel void sdpa(
 }
 ```
 
-**Constraints:**
-
-- `kv_block` size determines `max_seq_len` and `max_head_dim`
-- 16 positions × 256 head_dim = 16 KB (half the budget)
-- Increasing to 32 positions → 32 KB (no room for other vars)
-- Increasing `max_head_dim` to 512 → 32 KB (also maxed out)
-
-**Trade-off:** Agave caps SDPA at 65536 seq_len and 512 head_dim to fit tile buffers in 32 KB threadgroup memory (two-tier dispatch: head_dim ≤ 256 uses block_size=16, head_dim ≤ 512 uses block_size=8). Inputs that exceed those limits panic rather than silently falling back to another attention strategy.
+`kv_block` governs `max_seq_len` and `max_head_dim`: 16 positions × 256 head_dim takes 16 KB (half the budget), while 32 positions or `max_head_dim` of 512 hits 32 KB and leaves no room for other variables. Agave caps SDPA at 65536 seq_len and 512 head_dim via two-tier dispatch (head_dim ≤ 256 uses block_size=16; head_dim ≤ 512 uses block_size=8) and panics on larger inputs rather than silently falling back.
 
 ### Threadgroup Memory Budget Breakdown
 
@@ -495,7 +443,7 @@ flowchart TD
 
 ## Profiling Counters
 
-The Metal backend tracks dispatch/barrier/sync counts when `profile_counters` is enabled (via `--profile` flag).
+With `--profile` (`profile_counters` enabled), Metal tracks dispatch, barrier, and sync counts.
 
 ```text
 type MetalBackend:
@@ -529,19 +477,18 @@ sync(...):
 
 **Optimization insights:**
 
-- High sync count → CPU/GPU ping-pong (move work to GPU or batch better)
-- High barrier count → opportunity for batch mode (if operations are independent)
-- Dispatch count × kernel overhead → lower bound on latency
+- High sync count indicates CPU/GPU ping-pong (move ops to GPU or batch better; e.g., moving Q/gate split to GPU can collapse per-layer syncs to a single end-of-token sync).
+- High barrier count flags batch-mode candidates when ops are independent.
+- Dispatch count × kernel overhead sets a latency floor.
 
-**Example:** Moving Q/gate split to the GPU can collapse many per-layer syncs to a single end-of-token sync. Exact dispatch/barrier/sync counters come from `--profile` on your model and quant; they are not fixed numbers in `BENCHMARKS.md`.
+Exact dispatch/barrier/sync counts come from `--profile` for a given model and quant; they are not fixed `BENCHMARKS.md` figures.
 
 ## BF16 GEMM Kernel
 
-The Metal backend includes a `gemm_bf16` kernel (in `gemm.metal`) for batched matrix multiplications with bf16 or f16 weights. It is used in two contexts:
+`gemm_bf16` (in `gemm.metal`) runs batched matrix multiplications for bf16 or f16 weights in two paths:
 
-1. **Vision encoder:** The vision encoder's linear projections (Q, K, V, FFN) use batched GEMM since they process all patches simultaneously (e.g., 256 patches for a 768x768 image). The `gemm()` function dispatches to `gemm_bf16` when weights are bf16 or f16.
-
-2. **Batched prefill:** During chunked prefill, multiple prompt tokens are processed together. Each chunk's linear projections use GEMM instead of per-token GEMV.
+1. **Vision encoder:** linear projections (Q, K, V, FFN) process all patches at once (e.g., 256 patches for a 768x768 image) via `gemm()`.
+2. **Batched prefill:** chunked prefill runs each chunk's linear projections with GEMM instead of per-token GEMV.
 
 ```text
 gemm(self, x, w, y, n_tok, n_out, n_in):
@@ -564,7 +511,7 @@ gemm(self, x, w, y, n_tok, n_out, n_in):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`gemm`)
 
-Each threadgroup handles one output row. The bf16 variant processes tokens sequentially without token tiling; token tiling is used in the quantized GEMM kernels (Q8_0 uses `TILE_T=8`, Q4_K uses `TILE_T=4`) to amortize weight loads across multiple input vectors.
+Each threadgroup computes one output row. The bf16 kernel loops over tokens sequentially without token tiling; quantized GEMM kernels use token tiling (Q8_0: `TILE_T=8`, Q4_K: `TILE_T=4`) to amortize weight loads across input vectors.
 
 ### GEMM vs GEMV Dispatch Decision Tree
 
@@ -609,9 +556,7 @@ flowchart TD
 
 ## Vision Encoder GPU Acceleration
 
-When a vision encoder (mmproj) is loaded, its transformer blocks run on the GPU via the standard `gemm()` dispatch. The vision encoder calls `be.gemm()` for all linear projections (Q/K/V/O, FFN up/gate/down, output projection), which dispatches to the appropriate Metal kernel based on weight dtype, f32, bf16, q8_0, q4_0, q4_k, q5_k, or q6_k.
-
-The key synchronization pattern: `be.sync()` is required between GPU GEMM operations and CPU operations (like softmax or activation functions that run on the CPU thread pool). Without it, the CPU reads stale data from shared UMA memory.
+A loaded vision encoder (mmproj) runs all linear projections (Q/K/V/O, FFN up/gate/down, output projection) on the GPU via `be.gemm()`, dispatching by weight dtype (f32, bf16, q8_0, q4_0, q4_k, q5_k, or q6_k). Because CPU-side operations (softmax, activations) run on the CPU thread pool, `be.sync()` is required between GPU GEMMs and CPU steps to avoid reading stale UMA memory.
 
 ```mermaid
 sequenceDiagram
@@ -644,22 +589,21 @@ sequenceDiagram
     Note over GPU,CPU: GEMM projections (bulk compute) run on GPU<br/>Softmax + score matrix run on CPU thread pool
 ```
 
-This interleaving is necessary because the vision encoder uses full (non-causal) attention with `n_patches x n_patches` score matrices, which currently runs on the CPU. The GEMM projections, the bulk of the compute, run on the GPU.
+Interleaving is required because full (non-causal) attention with `n_patches x n_patches` score matrices currently runs on the CPU, while GEMM projections carry the bulk of the compute on the GPU.
 
 ## Best Practices
 
 ### Resource Management
 
-1. **Cache stable buffers:** mmap'd weights, activation buffers
-2. **Don't cache temps:** Scratch allocations with varying lifetimes
-3. **Pre-allocate at init:** Command queue, pipelines, scratch buffers
+1. **Cache stable buffers:** mmap'd weights and init-allocated activations; never cache varying-lifetime scratch buffers.
+2. **Pre-allocate at init:** command queue, pipelines, and scratch buffers.
 
 ### Dispatch Efficiency
 
-1. **Batch independent ops:** Use `beginBatch()` / `endBatch()` to suppress intermediate barriers
-2. **Minimize syncs:** Only sync when CPU needs GPU data
-3. **Fuse kernels:** Combine sequential ops (e.g., `addRmsNorm`) to reduce dispatches
-4. **Megakernel pipelines:** The `--megakernel` flag enables a three-tier fusion system. **Tier 1** (fused FFN) combines gate GEMV + up GEMV + activation into a single dispatch (3->1 per FFN layer) via 11 dispatched kernels in `megakernel.metal` (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0} + GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}; the file also compiles an undispatched SiLU MLX_Q4 kernel and 2 gated-off clamped-SiLU kernels). **Tier 2** (true megakernels) executes entire transformer layers in a single dispatch using 18 composable building blocks in `mega_common.metal` with atomic counter grid sync (`mega_grid_sync`). **Tier 3** (composed megakernels) auto-generates model-specific MSL at runtime via `mega_compose.zig`: the `composeMSL()` function produces MSL source from a `ModelDesc` struct, then `compileComposedMegakernel()` compiles it via `newLibraryWithSource`. This enables megakernel support for new models without writing any shader code -- just a `ModelDesc` definition. The Metal backend compiles **94 pipelines** at init (`n_pipelines` in `src/backend/metal.zig`; this includes 13 fused FFN kernels and 1 DS4 turbo SDPA kernel, and excludes any runtime-composed megakernel pipeline). See [Chapter 13](13-batched-dispatch-and-fusion.md) for details.
+1. **Batch independent ops:** use `beginBatch()` / `endBatch()` to suppress intermediate barriers.
+2. **Minimize syncs:** sync only when the CPU needs GPU results.
+3. **Fuse kernels:** combine sequential ops (e.g., `addRmsNorm`) to cut dispatches.
+4. **Megakernel pipelines:** `--megakernel` enables three fusion tiers ([Chapter 13](13-batched-dispatch-and-fusion.md)). **Tier 1** (fused FFN, `megakernel.metal`) merges gate GEMV + up GEMV + activation (3->1 dispatch per FFN layer) via 11 dispatched kernels (SiLU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0} + GELU x {Q8_0, Q4_K, Q5_K, Q6_K, Q4_0}; also compiles an undispatched SiLU MLX_Q4 kernel and 2 gated-off clamped-SiLU kernels). **Tier 2** (true megakernels, `mega_common.metal`) runs whole transformer layers in one dispatch from 18 composable building blocks with atomic counter grid sync (`mega_grid_sync`). **Tier 3** (composed megakernels, `mega_compose.zig`) generates model-specific MSL at runtime via `composeMSL()` from a `ModelDesc` struct and compiles it via `compileComposedMegakernel()` (`newLibraryWithSource`), supporting new models with only a `ModelDesc` definition and no shader code. Init compiles **94 pipelines** (`n_pipelines` in `src/backend/metal.zig`, including 13 fused FFN kernels and 1 DS4 turbo SDPA kernel, excluding any runtime-composed pipeline).
 
 ```mermaid
 flowchart TD
@@ -725,7 +669,7 @@ Measured 2026-03-24 on Apple M4 Pro (14-core CPU, 20-core GPU), full methodology
 
 ## Gotchas
 
-**Threadgroup memory failures are silent.** Metal's `newComputePipelineStateWithFunction:error:` returns `nil` when a kernel's `threadgroup` variables exceed the 32 KB per-threadgroup limit on Apple Silicon, but nothing about that call raises an exception or prints a message on its own. `makePipeline()` (shown above) only surfaces the real cause because it explicitly reads the returned `NSError` and logs `localizedDescription` before returning `error.PipelineFailed`. Skip that check, or catch the error generically without inspecting it, and pipeline creation looks like it "just failed" with no clue that a `threadgroup` array was the reason. The SDPA kernel lives right at this edge: `q_local + kv_block + out_acc + scores + shared` must stay under 32 KB, and `kv_block` (16 KB for `sdpa_block_size x sdpa_max_head_dim`) is both the largest contributor and the first one to blow the budget if `max_seq_len` or `head_dim` grow.
+**Threadgroup memory failures are silent.** `newComputePipelineStateWithFunction:error:` returns `nil` without throwing or logging when a kernel's `threadgroup` allocations exceed Apple Silicon's 32 KB limit. `makePipeline()` surfaces the cause only because it logs the returned `NSError`'s `localizedDescription` before returning `error.PipelineFailed`. In SDPA, `q_local + kv_block + out_acc + scores + shared` must stay under 32 KB, with `kv_block` (16 KB for `sdpa_block_size x sdpa_max_head_dim`) first to overflow if `max_seq_len` or `head_dim` grows.
 
 ---
 
@@ -739,24 +683,24 @@ Measured 2026-03-24 on Apple M4 Pro (14-core CPU, 20-core GPU), full methodology
 
 ## Glossary
 
-**batch mode**, A Metal backend mode (`beginBatch`/`endBatch`) that suppresses intermediate memory barriers between independent operations.
+**batch mode**, Metal mode (`beginBatch`/`endBatch`) that suppresses intermediate memory barriers between independent ops.
 
-**BufRef**, A struct containing a Metal buffer object and a byte offset, referencing sub-regions within a page-aligned buffer.
+**BufRef**, Struct pairing a Metal buffer with a byte offset into a page-aligned buffer.
 
-**buffer caching**, Storing MTLBuffer wrappers keyed by host pointer to avoid repeated ObjC allocation overhead.
+**buffer caching**, Caching MTLBuffer wrappers by host pointer to avoid repeated ObjC allocation overhead.
 
-**command buffer batching**, Maintaining a persistent command buffer and encoder across dispatches, committing all work at once.
+**command buffer batching**, Keeping one command buffer and encoder open across dispatches and committing all work together.
 
-**memory barrier**, A GPU synchronization primitive ensuring write visibility between kernel dispatches.
+**memory barrier**, GPU synchronization primitive ensuring write visibility between kernel dispatches.
 
-**ModelDesc**, A struct describing model architecture used by `mega_compose.zig` to auto-generate megakernel MSL.
+**ModelDesc**, Architecture descriptor struct used by `mega_compose.zig` to generate megakernel MSL.
 
-**page alignment**, The requirement that `newBufferWithBytesNoCopy` pointers be aligned to 16 KB page boundaries on Apple Silicon.
+**page alignment**, Requirement that `newBufferWithBytesNoCopy` pointers align to 16 KB boundaries on Apple Silicon.
 
-**profiling counters**, Runtime counters (dispatch_count, barrier_count, sync_count) tracked when `--profile` is enabled.
+**profiling counters**, Runtime counters (dispatch_count, barrier_count, sync_count) enabled by `--profile`.
 
-**threadgroup memory**, Fast on-chip shared memory accessible by all threads in a threadgroup; limited to 32 KB on Apple Silicon.
+**threadgroup memory**, Fast on-chip memory shared by threads in a threadgroup; 32 KB limit on Apple Silicon.
 
-**token tiling**, GEMM optimization where multiple input tokens share a single weight load (e.g., TILE_T=8 for Q8_0).
+**token tiling**, GEMM optimization sharing one weight load across multiple tokens (e.g., TILE_T=8 for Q8_0).
 
-**zero-copy buffer wrapping**, Creating a Metal GPU buffer that references existing CPU memory without copying data, via `newBufferWithBytesNoCopy`.
+**zero-copy buffer wrapping**, Wrapping existing CPU memory as a Metal GPU buffer without copying via `newBufferWithBytesNoCopy`.

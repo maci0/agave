@@ -6,7 +6,7 @@
 
 > After this chapter you can explain `gemvMulti`, fused ops, and the three-tier megakernel system.
 
-Every GPU kernel dispatch has overhead: setting up the pipeline state, binding buffers, launching threadgroups, and inserting memory barriers. When operations share the same input vector or can be combined into a single pass, **batching** and **fusion** eliminate redundant dispatches.
+Every GPU kernel dispatch incurs setup overhead: pipeline state, buffer bindings, threadgroup launch, and memory barriers. When operations share an input vector or can run in one pass, **batching** and **fusion** cut redundant dispatches.
 
 ## Code Flow
 
@@ -36,11 +36,11 @@ flowchart LR
     FFN -- "no" --> Unfused
 ```
 
-`gemvMulti` collapses N dispatches sharing one input into N sub-dispatches under a single barrier; the fused FFN kernel goes further and collapses gate GEMV + up GEMV + activation into one dispatch with no intermediate VRAM writes. The rest of this chapter builds up to both paths and the megakernel tiers beyond them.
+`gemvMulti` groups N shared-input dispatches under one barrier; the fused FFN kernel collapses gate GEMV, up GEMV, and activation into one dispatch with no intermediate VRAM writes.
 
 ## The Dispatch Overhead Problem
 
-Each GPU kernel dispatch burns ~5-10 µs on CPU-side setup before any compute happens. When three projections each need their own dispatch, the overhead stacks up, and the same input vector gets loaded from memory three times.
+Each GPU dispatch costs ~5-10 µs of CPU setup before compute starts. Three separate projections pay that cost three times and reload the same input vector from VRAM three times.
 
 ```mermaid
 sequenceDiagram
@@ -105,18 +105,11 @@ GPU:        [Q GEMV] [K GEMV] [V GEMV]      │
 Overhead saved: 2 dispatches, 2 barriers
 ```
 
-**Problem:** All three GEMVs use the same `x` input vector. The GPU loads `x` from memory **three times** (once per dispatch), even though it could load it once and reuse it.
-
-**Overhead per dispatch** (measured on Apple M4 Metal):
-- Pipeline state setup: ~5-10 µs
-- Memory barrier: ~0 µs (Apple Silicon overlaps work)
-- Total per dispatch: ~5-10 µs
-
-For a large model with ~210 GEMVs per token, that's **1-2 ms of pure overhead** per token.
+**Problem:** All three GEMVs share `x`, loading it from memory three times instead of reusing it. On Apple M4 Metal, each dispatch costs ~5-10 µs (pipeline setup ~5-10 µs, memory barrier ~0 µs because Apple Silicon overlaps work). Across ~210 GEMVs per token on a large model, that is **1-2 ms of pure overhead** per token.
 
 ## Batched GEMV: gemvMulti
 
-**Idea:** Dispatch all GEMVs that share the same input vector in a **single kernel launch**. Each GEMV still loads x from VRAM, but the N-1 intermediate CPU barriers are eliminated, reducing CPU-side overhead and command buffer size.
+**Idea:** Dispatch all GEMVs sharing input `x` together. Each GEMV still loads `x` from VRAM, but removing N-1 intermediate barriers cuts CPU overhead and command buffer size.
 
 ```mermaid
 flowchart LR
@@ -201,7 +194,7 @@ gemvMulti(self: MetalBackend, x, ops, k):
 
 **Implementation:** [src/backend/metal.zig](../../src/backend/metal.zig) (`MetalBackend.gemvMulti`).
 
-**Key insight:** All dispatches use the same command encoder. The GPU can overlap them, and only **one barrier** is inserted after all ops complete.
+**Key insight:** All dispatches share one command encoder, letting the GPU overlap them with **one trailing barrier**.
 
 ### CPU Implementation
 
@@ -219,16 +212,11 @@ CPU parallelizes rows across the thread pool when ops share a dtype, falling bac
 
 ### Performance Impact
 
-**Illustrative `--profile` counters** (large Qwen3.5-class MLX model on Apple Silicon; not a `BENCHMARKS.md` row):
-- Before gemvMulti: many barriers/token
-- After gemvMulti: fewer barriers/token (independent GEMVs share one barrier group)
-- Throughput change on Apple Silicon: often near zero (barriers are cheap)
-
-**But:** On discrete GPUs (NVIDIA, AMD), barriers can flush PCIe, so the same batching can be a larger win.
+**Illustrative `--profile` counters** (large Qwen3.5-class MLX model on Apple Silicon; not a `BENCHMARKS.md` row): `gemvMulti` cuts barriers/token by grouping independent GEMVs under one barrier. Throughput change on Apple Silicon is often near zero because barriers are cheap, whereas on discrete GPUs (NVIDIA, AMD) barriers can flush PCIe, making batching a larger win.
 
 ## Fused Operations
 
-**Fusion** combines sequential operations into a single kernel to eliminate intermediate memory writes.
+**Fusion** combines sequential ops into one kernel to eliminate intermediate VRAM writes.
 
 ### Why Fusion Matters
 
@@ -249,9 +237,7 @@ be.addRmsNorm(residual, ffn_out, norm_w, normalized, n_embd)
 
 **Implementation:** [src/backend/backend.zig](../../src/backend/backend.zig) (`addRmsNorm` interface).
 
-**Savings:** Eliminate `temp` write and read → 2× memory bandwidth saved for the intermediate result.
-
-**GPU implementation:** `temp` computed in registers, never written to VRAM.
+**Savings:** Computing `temp` in registers eliminates its VRAM write and read (2× intermediate memory bandwidth saved).
 
 ```mermaid
 flowchart LR
@@ -339,7 +325,7 @@ be.rmsNorm(residual, norm_w, x_normed, n_embd, eps)
 be.addRmsNorm(residual, ffn_out, norm_w, x_normed, n_embd, eps)
 ```
 
-**Impact:** Qwen3.5 saved **64 dispatches/token** (32 layers × 2 residual+norm per layer).
+**Impact:** Qwen3.5 saves **64 dispatches/token** (32 layers × 2 residual+norm per layer).
 
 #### siluMul: SwiGLU Activation
 
@@ -376,7 +362,7 @@ be.silu(gate, temp, n)    # write temp
 be.mul(temp, up, out, n)  # read temp, write out
 ```
 
-**Fused:** No `temp` buffer needed → saves 1 allocation + 2 memory transfers.
+**Fused:** Eliminates `temp`, saving 1 allocation and 2 memory transfers.
 
 **Usage:** SwiGLU FFN:
 
@@ -457,7 +443,7 @@ for h in 0..nh:
 # the next GPU op must re-upload them: 2 more syncs
 ```
 
-**Cost:** 24 syncs/token (one per DeltaNet layer) × ~200 µs/sync = **4.8 ms/token overhead**.
+**Cost:** 24 syncs/token (one per DeltaNet layer) × ~200 µs/sync = **4.8 ms/token**.
 
 **Fused GPU kernel:**
 
@@ -480,13 +466,11 @@ kernel void split_qgate(
 }
 ```
 
-**Dispatch:** `be.splitQGate(qg_buf, q_buf, g_buf, hd, nh)`, one dispatch, no sync needed.
+**Dispatch:** `be.splitQGate(qg_buf, q_buf, g_buf, hd, nh)` (1 dispatch, 0 syncs).
 
 **Implementation:** [src/backend/backend.zig](../../src/backend/backend.zig) (`splitQGate` interface), [src/backend/kernels/metal/mega_common.metal](../../src/backend/kernels/metal/mega_common.metal) (kernel).
 
-**Impact:** Removes one CPU↔GPU sync per DeltaNet layer (Q/gate split). On a large hybrid Qwen3.5-class model that is a large sync reduction and a measurable decode gain; exact tok/s deltas belong in `--profile` / `BENCHMARKS.md`, not as fixed textbook numbers.
-
-**Key insight:** Moving data manipulation from CPU to GPU eliminates sync points. Even a trivial operation (memcpy) is worth a GPU kernel if it avoids a round-trip.
+**Impact:** Removes one CPU↔GPU sync per DeltaNet layer, giving a measurable decode gain on large hybrid Qwen3.5-class models (see `--profile` / `BENCHMARKS.md` for exact tok/s deltas). Even a trivial copy warrants a GPU kernel when it avoids a round-trip sync.
 
 #### addScaled: MoE Expert Accumulation
 
@@ -523,13 +507,11 @@ for expert_id, i in active_experts:
     moe_out[j] += expert_out[j] * expert_weights[i]   # CPU accumulation
 ```
 
-**Cost:** `n_experts` syncs per MoE layer → 8 experts × 20 MoE layers = **160 syncs/token**.
-
-**Fused:** Zero syncs. All accumulation happens on GPU.
+**Cost:** `n_experts` syncs per MoE layer (8 experts × 20 MoE layers = **160 syncs/token**). Fused: zero syncs; accumulation stays on GPU.
 
 ## Megakernel System (Three-Tier Architecture)
 
-The megakernel system eliminates GPU dispatch overhead at three levels of granularity. All tiers are enabled via the `--megakernel` CLI flag. Each tier subsumes the one below it: Tier 3 auto-generates a Tier 2 megakernel at runtime from model metadata, so no hand-written shader code is needed for new models.
+Enabled via `--megakernel`, the megakernel system cuts dispatch overhead at three tiers, each subsuming the one below: Tier 3 auto-generates a Tier 2 megakernel at runtime from model metadata without hand-written shaders.
 
 ```mermaid
 graph TD
@@ -564,7 +546,7 @@ graph TD
 
 ### Tier 1: Fused FFN
 
-Combine **gate GEMV + up GEMV + activation** into a single kernel dispatch. Instead of 3 separate dispatches per FFN layer (gate, up, silu/gelu), a single kernel computes all three. The input `x` is loaded once per threadgroup; intermediate gate and up values never touch VRAM.
+Combines **gate GEMV + up GEMV + activation** into one dispatch (3→1 per FFN layer). Each threadgroup computes one output element, loads `x` once, runs both dot products in parallel, and applies the activation in registers so intermediate gate and up values never touch VRAM.
 
 ```mermaid
 flowchart TD
@@ -615,8 +597,6 @@ Dispatch 3: out = silu(gate_buf) * up_buf  (siluMul)
 Dispatch 1: out = silu(W_gate @ x) * (W_up @ x)  (single kernel)
 ```
 
-Each threadgroup computes one output element. It loads the same `x` vector once and computes both gate and up dot products in parallel, then applies the activation in registers.
-
 **Activation variants:**
 
 - **SiLU** (Qwen 3.5, GLM-4): `out[i] = silu(gate[i]) * up[i]`
@@ -632,16 +612,14 @@ Each threadgroup computes one output element. It loads the same `x` vector once 
 
 **Performance:**
 
-For small models (0.8-2B), dispatch overhead is a significant fraction of per-token time. Fusing gate+up+activation (3→1) saves about two dispatches per FFN layer; totals also include fixed per-token overhead outside those layers:
+On small models (0.8-2B), dispatch overhead is a large share of per-token time. Fusing gate+up+activation (3→1) saves ~2 dispatches per FFN layer (totals also include fixed per-token overhead); on 4B+ models, per-dispatch compute dominates and relative gains shrink:
 
 - Qwen 3.5 0.8B Q8_0: 380 -> 332 dispatches/token, +4-7% decode (BENCHMARKS Megakernel Tier 1)
 - Gemma 4 E2B Q4_K_M: +93% short decode, -23% prefill (BENCHMARKS Megakernel Tier 1)
 
-For larger models (4B+), the per-dispatch compute time dominates, so the relative gain is smaller.
-
 ### Performance (from BENCHMARKS.md)
 
-Measured 2026-03-24 on Apple M4 Pro, full methodology in [BENCHMARKS.md](../BENCHMARKS.md). These are Tier 1 fused-FFN deltas measured with `--megakernel`, standard dispatch vs. fused, same model and quant:
+Measured 2026-03-24 on Apple M4 Pro ([BENCHMARKS.md](../BENCHMARKS.md)). Tier 1 fused-FFN deltas (`--megakernel`, standard vs. fused, same model and quant):
 
 | Claim | Source |
 |-------|--------|
@@ -650,11 +628,10 @@ Measured 2026-03-24 on Apple M4 Pro, full methodology in [BENCHMARKS.md](../BENC
 | Largest gains come from mixed-quant models (Q4_K_M) where fused kernels cover every layer type | BENCHMARKS Megakernel System, Tier 1 |
 
 **Supported models:** Qwen 3.5 and Gemma 4 (dense+MoE) on Metal, Qwen 3.5 on CUDA. The `--megakernel` gate in `src/main.zig` rejects other arch/backend pairs.
-{}
 
 ### Tier 2: True Megakernels
 
-True megakernels go further: execute an **entire transformer layer** (norm, Q/K/V projection, RoPE, KV cache append, SDPA, output projection, FFN) in a single GPU dispatch. This eliminates **all** per-layer dispatches and barriers.
+Executes an **entire transformer layer** (norm, Q/K/V projection, RoPE, KV cache append, SDPA, output projection, FFN) in one GPU dispatch, eliminating all per-layer dispatches and barriers.
 
 **Composable building blocks** (`mega_common.metal`, 730 lines, 18 primitives):
 
@@ -670,7 +647,7 @@ Primitive categories:
   Attention:   mega_sdpa_inline (TQ+ dequant, sparse V, online softmax, GQA)
 ```
 
-**How grid sync works:** True megakernels dispatch all threadgroups at once. Between phases (e.g., after norm, before GEMV), all threadgroups must synchronize. Metal has no built-in grid-level barrier, so `mega_grid_sync` implements one using an atomic counter with `memory_order_relaxed`. Each threadgroup increments the counter and spins until all threadgroups have arrived.
+**Grid sync:** All threadgroups launch together and synchronize between phases (e.g., norm to GEMV). Because Metal lacks a grid-level barrier, `mega_grid_sync` increments an atomic counter (`memory_order_relaxed`) and spins until all threadgroups arrive.
 
 **Execution flow (simplified Qwen Q8 example):**
 
@@ -702,19 +679,19 @@ Single GPU dispatch:
 | Megakernel | Metal | CUDA | ROCm |
 |------------|:-----:|:----:|:----:|
 | Qwen 3.5 Q8_0 | Yes | Yes | Yes |
-| Qwen 3.5 Q4_K | Yes | -- | -- |
-| Gemma 4 Q4_K | Yes | Yes | -- |
-| Gemma 4 Q8_0 | Yes | Yes | -- |
+| Qwen 3.5 Q4_K | Yes | No | No |
+| Gemma 4 Q4_K | Yes | Yes | No |
+| Gemma 4 Q8_0 | Yes | Yes | No |
 
-The table lists kernel files on disk. The `--megakernel` gate in `src/main.zig` only accepts Qwen 3.5 and Gemma 4 on Metal and Qwen 3.5 on CUDA, so the ROCm column is not reachable from the CLI.
+The table lists kernel files on disk; `src/main.zig` gates `--megakernel` to Qwen 3.5 and Gemma 4 on Metal and Qwen 3.5 on CUDA, so ROCm is unreachable from the CLI.
 
-**TurboQuant+ in megakernels:** The `mega_kv_append_tq` and `mega_sdpa_inline` building blocks integrate TurboQuant+ directly. KV values are quantized inline during append, and SDPA dequantizes them on-the-fly with sparse V optimization (positions with softmax weight below 1e-6 skip V dequantization).
+**TurboQuant+ in megakernels:** `mega_kv_append_tq` quantizes KV values inline during append; `mega_sdpa_inline` dequantizes on-the-fly and skips V dequantization where softmax weight is below 1e-6 (sparse V).
 
 **Total megakernel code:** ~4,440 lines across 11 files (6 hand-written Metal per-model kernels, `mega_common.metal`, 3 CUDA, 1 ROCm) plus ~1,050 lines in `mega_compose.zig` (auto-generator).
 
 ### Tier 3: Composed Megakernels (Auto-Generated)
 
-Tier 3 eliminates the need to hand-write per-model megakernel files. The `src/backend/mega_compose.zig` module generates model-specific MSL source at runtime from a `ModelDesc` struct populated from model metadata.
+`src/backend/mega_compose.zig` generates model-specific MSL at runtime from a `ModelDesc` populated from model metadata, removing the need for hand-written per-model shaders.
 
 **Pipeline:**
 
@@ -724,21 +701,19 @@ Model Metadata (GGUF) → ModelDesc → composeMSL() → MSL source → Metal ru
 
 **How it works:**
 
-1. At model init, populate a `ModelDesc` from GGUF/SafeTensors metadata (dimensions, quant, activation, layer types)
-2. Call `mega_compose.composeMSL(&buf, desc)` to generate MSL source into a stack buffer
-3. The generated MSL references the 18 building blocks from `mega_common.metal` (concatenated before it)
-4. Metal backend compiles via `compileComposedMegakernel()` using `newLibraryWithSource`
-5. Dispatch via `dispatchMegakernelAuto()` -- single GPU dispatch for all layers
+1. Populate `ModelDesc` at model init from GGUF/SafeTensors metadata (dimensions, quant, activation, layer types).
+2. Call `mega_compose.composeMSL(&buf, desc)` to emit MSL into a stack buffer.
+3. Concatenate the 18 primitives from `mega_common.metal` ahead of the generated MSL.
+4. Compile via `compileComposedMegakernel()` (`newLibraryWithSource`).
+5. Dispatch via `dispatchMegakernelAuto()` (one GPU dispatch for all layers).
 
-**What the composer handles automatically:**
+**Handled automatically:**
 
-- Quant dispatch: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 -- selects the correct `mega_gemv_*` function
-- Activation: SiLU, GELU, ReLU-squared -- selects the correct activation call
-- Layer types: attention layers get SDPA, DeltaNet/MoE/FFN-only layers skip it
-- Residual pattern: fused (Qwen `addRmsNorm`) or separate (Gemma `add` + `norm`)
-- Post-attention norm: optional fused `addRmsNorm`
-- Inline SDPA with KV cache append, online softmax, sparse V, GQA
-- TurboQuant+ via `mega_kv_append_tq` and `mega_sdpa_inline` building blocks
+- Quant dispatch: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 (selects the matching `mega_gemv_*`)
+- Activation: SiLU, GELU, ReLU-squared
+- Layer types: SDPA on attention layers; skipped on DeltaNet/MoE/FFN-only layers
+- Residual pattern: fused (Qwen `addRmsNorm`) or separate (Gemma `add` + `norm`), plus optional fused post-attention `addRmsNorm`
+- Inline SDPA (KV cache append, online softmax, sparse V, GQA) and TurboQuant+ (`mega_kv_append_tq`, `mega_sdpa_inline`)
 
 **Adding a new model** only requires defining a `ModelDesc`:
 
@@ -755,8 +730,6 @@ metal_be.compileComposedMegakernel(msl)
 
 **Implementation:** [src/backend/mega_compose.zig](../../src/backend/mega_compose.zig) (`ModelDesc`, `composeMSL`).
 
-No MSL or shader code needed -- the composer generates everything from the descriptor.
-
 ### CLI
 
 ```bash
@@ -768,25 +741,25 @@ agave model.gguf "prompt"                  # Standard (default)
 
 ### Fuse when:
 
-✅ **Sequential dependency:** Output of A is input to B
-✅ **Intermediate is temporary:** No other consumer needs it
-✅ **Memory-bound:** Eliminating the intermediate write/read is the bottleneck
-✅ **Small overhead:** Fusion logic is simple (not a massive kernel)
+- **Sequential dependency:** A's output feeds B.
+- **Temporary intermediate:** No other op consumes it.
+- **Memory-bound:** Eliminating the intermediate VRAM round-trip relieves the bottleneck.
+- **Simple logic:** Fusion does not create an unwieldy kernel.
 
-**Examples:** addRmsNorm (residual + norm), siluMul (activation + multiply)
+Examples: `addRmsNorm` (residual + norm), `siluMul` (activation + multiply).
 
 ### Don't fuse when:
 
-❌ **Intermediate is reused:** Other ops need the intermediate result
-❌ **Complex control flow:** Fusion makes the kernel hard to understand/debug
-❌ **Compute-bound:** The bottleneck is arithmetic, not memory
-❌ **Different thread counts:** A needs 256 threads/block, B needs 1024
+- **Reused intermediate:** Other ops read it.
+- **Complex control flow:** Fusion hurts readability and debugging.
+- **Compute-bound:** Arithmetic, not memory, is the bottleneck.
+- **Mismatched thread counts:** e.g., A needs 256 threads/block and B needs 1024.
 
-**Example:** Don't fuse GEMV + RoPE, RoPE only operates on a subset of GEMV output, and they have different grid sizes.
+Example: keep GEMV and RoPE separate; RoPE touches only a subset of GEMV output and uses a different grid size.
 
 ## Batched Independent Operations
 
-When operations are **independent** (no data dependency), batch them to suppress intermediate barriers.
+Batch independent ops (no data dependency) to suppress intermediate barriers.
 
 ### beginBatch / endBatch Pattern
 
@@ -847,30 +820,20 @@ sequenceDiagram
     GPU-->>CPU: all ops visible
 ```
 
-**When to use:**
-
-- Multiple normalizations on different buffers
-- RoPE on Q and K (both modify their input, but independently)
-- Parallel GEMV (using gemvMulti is better, but batching is an alternative)
-
-**Impact:** Qwen3.5 used batching for RoPE(Q) + RoPE(K) → saved ~64 barriers/token.
+**When to use:** independent normalizations on separate buffers, RoPE on Q and K (saved ~64 barriers/token in Qwen3.5), or parallel GEMVs when `gemvMulti` does not apply.
 
 ## Worked Example: Qwen3.5-Class Optimization Journey
 
-Pedagogical walkthrough for a large hybrid Qwen3.5-class MLX model (many DeltaNet layers). Counter magnitudes are illustrative of the shape of the gains from `--profile`, not a cited `BENCHMARKS.md` measurement and not a claim that a "Qwen3.5 27B" checkpoint ships in-tree.
+Walkthrough for a large hybrid Qwen3.5-class MLX model (many DeltaNet layers). Counter shapes illustrate `--profile` gains, not a cited `BENCHMARKS.md` measurement or an in-tree "Qwen3.5 27B" checkpoint.
 
-**Initial (naive):**
-- One CPU↔GPU sync per DeltaNet layer for Q/gate split
-- No gemvMulti → separate dispatches for Q/K/V
-- No addRmsNorm → extra residual+norm dispatches
-- High dispatch/barrier/sync counts, lower decode throughput
+**Initial (naive):** per-DeltaNet-layer CPU↔GPU sync for Q/gate split, separate Q/K/V dispatches (no `gemvMulti`), separate residual+norm dispatches (no `addRmsNorm`), and high dispatch/barrier/sync counts.
 
 **Optimizations applied:**
 
-1. **splitQGate GPU kernel** → removes per-layer Q/gate syncs
-2. **gemvMulti for Q/K/V** → fewer dispatches and barriers for shared-input projections
-3. **addRmsNorm fusion** → fewer residual+norm dispatches
-4. **Batch mode for independent norms/RoPE** → fewer redundant barriers
+1. `splitQGate` GPU kernel: removes per-layer Q/gate syncs.
+2. `gemvMulti` for Q/K/V: cuts dispatches and barriers for shared-input projections.
+3. `addRmsNorm`: fuses residual+norm dispatches.
+4. `beginBatch`/`endBatch`: cuts barriers on independent norms and RoPE.
 
 ```mermaid
 flowchart TD
@@ -893,26 +856,21 @@ flowchart TD
     Step3 -->|"(4) beginBatch/endBatch"| Final
 ```
 
-**Final shape:**
-- ~1 sync/token (final argmax)
-- Fewer barriers and dispatches than the naive path
-- Higher decode throughput from less CPU encode / GPU ping-pong
-
-**Key insight:** Even though barriers are cheap on Apple Silicon, reducing dispatches and syncs still improves throughput by cutting CPU-side overhead and GPU command buffer size.
+**Final shape:** ~1 sync/token (final argmax), fewer barriers and dispatches, and higher decode throughput from lower CPU encode overhead and command buffer size, even where Metal barriers are cheap.
 
 ## Best Practices
 
 ### API Design
 
-1. **Batched variants for common patterns:** gemvMulti, rmsNormMulti, ropeBatched
-2. **Fused ops for common sequences:** addRmsNorm, siluMul
-3. **CPU fallback must match semantics:** Batched CPU = sequential execution of same ops
+1. **Batched variants:** `gemvMulti`, `rmsNormMulti`, `ropeBatched`.
+2. **Fused ops:** `addRmsNorm`, `siluMul`.
+3. **CPU parity:** batched CPU must match sequential execution.
 
 ### Implementation
 
-1. **Profile before optimizing:** Use `--profile` to see dispatch/barrier/sync counts
-2. **Benchmark impact:** Some "optimizations" don't help (e.g., barriers on Apple Silicon)
-3. **Keep unfused fallback:** For debugging, keep the sequential version
+1. **Profile first:** inspect dispatch/barrier/sync counts with `--profile`.
+2. **Measure impact:** some changes yield no gain (e.g., barriers on Apple Silicon).
+3. **Keep unfused fallbacks** for debugging.
 
 ### Supported Models
 
@@ -923,13 +881,13 @@ flowchart TD
 
 ### Debugging
 
-1. **Validate output:** Fused kernel must match unfused output exactly
-2. **Test edge cases:** Single element, non-multiple-of-8 sizes
-3. **Check all backends:** Fusion bug on Metal but not CPU? Check threadgroup barriers.
+1. **Validate output:** fused kernels must match unfused output exactly.
+2. **Test edge cases:** single element, non-multiple-of-8 sizes.
+3. **Check all backends:** Metal-only fusion bugs usually point to missing threadgroup barriers.
 
 ## Gotchas
 
-**Fused FFN methods don't exist on every backend, and calling one that isn't there is a compile error, not a runtime one.** `metal.zig` defines `fusedFfnGateUpSiluQ8` and its siblings, but the CPU, CUDA, and ROCm backend structs don't all define the same set, and on Linux the Metal backend itself compiles down to a stub with none of them. Because `Backend` dispatches through `inline else => |be|`, the compiler generates a concrete call for every backend variant at every call site, so a naked `be.fusedFfnGateUpSiluQ8(...)` inside that switch fails to build the moment `zig build` reaches a backend that lacks the method, not just at runtime on that backend. `mlpLayer()` in [src/models/qwen35.zig](../../src/models/qwen35.zig) (and the equivalent in `gemma4.zig`) guards every fused call with `if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpSiluQ8")) { ... }`, so the fused branch only gets compiled in for backends that actually implement it. Drop the `comptime @hasDecl` check and the build breaks on the first non-Metal backend, even though the bug only "looks like" a Metal problem.
+**Missing fused FFN methods fail at compile time, not runtime.** `metal.zig` defines `fusedFfnGateUpSiluQ8` and siblings, while CPU, CUDA, ROCm, and the Linux Metal stub lack some or all of them. Because `Backend` dispatches via `inline else => |be|`, Zig instantiates every branch for every backend variant, so an unguarded `be.fusedFfnGateUpSiluQ8(...)` breaks `zig build` on any backend without it. `mlpLayer()` in [src/models/qwen35.zig](../../src/models/qwen35.zig) (and `gemma4.zig`) guards each call with `if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpSiluQ8")) { ... }` so only implementing backends compile the fused path.
 
 ---
 
@@ -947,7 +905,7 @@ flowchart TD
 
 **addScaled**, A fused operation computing `dst += src * scale` on GPU, used for MoE expert accumulation.
 
-**dispatch overhead**, The CPU-side cost (~5–10 µs) of setting up pipeline state, binding buffers, and launching a GPU kernel.
+**dispatch overhead**, CPU-side cost (~5-10 µs) of pipeline setup, buffer binding, and kernel launch.
 
 **fusion**, Combining sequential GPU operations into a single kernel so intermediate results stay in registers.
 

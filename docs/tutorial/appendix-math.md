@@ -2,7 +2,7 @@
 
 > After this appendix you can implement dot product, softmax, RMSNorm, GEMV, and 1D convolution from scratch.
 
-A quick reference for the core mathematical operations used in LLM inference. Written for systems programmers, think of these as the "library functions" that get called thousands of times per token.
+Reference for the core math operations in LLM inference: the "library functions" called thousands of times per token.
 
 ## Vector and Matrix Operations
 
@@ -15,13 +15,13 @@ dot(a, b) = a[0]*b[0] + a[1]*b[1] + ... + a[n-1]*b[n-1]
           = sum_i(a[i] * b[i])
 ```
 
-**Usage**: Core of attention scores (`Q · K`), computing similarity between vectors.
+**Usage**: Attention scores (`Q · K`), vector similarity.
 
 **Performance**: O(n), bandwidth-bound (reads 2n values, writes 1 scalar).
 
 ### Matrix-Vector Multiply (GEMV)
 
-Each output element is a dot product of a matrix row with the input vector. The weight matrix is streamed from memory one row at a time, and each row produces one output scalar.
+Each output scalar is the dot product of one streamed weight-matrix row with the input vector.
 
 ```mermaid
 flowchart LR
@@ -68,9 +68,9 @@ Example (3×4 matrix × 4-element vector):
                     [x3]
 ```
 
-**Usage**: Every linear projection in the model (Q/K/V projections, FFN layers, output logits).
+**Usage**: All linear projections (Q/K/V, FFN, output logits).
 
-**Performance**: O(n×k) multiply-accumulates. For decode (generating one token at a time), this is ~95% of inference time. Memory-bandwidth bound, reading the weight matrix is the bottleneck.
+**Performance**: O(n×k) multiply-accumulates; ~95% of single-token decode time. Memory-bandwidth bound on reading the weight matrix.
 
 ### Outer Product
 
@@ -87,13 +87,13 @@ Example (3-element × 4-element):
 
 **Usage**: DeltaNet state updates (`S += k ⊗ v` where `⊗` is outer product).
 
-**Performance**: O(n×m), produces an n×m matrix from two vectors.
+**Performance**: O(n×m), producing an n×m matrix.
 
 ## Attention-Specific Operations
 
 ### Q/K/V Projections
 
-**What they are**: Three different linear transformations (matrix-vector multiplies) of the same input hidden state, using three different learned weight matrices.
+Three linear projections (GEMVs) of the same hidden state with separate learned weight matrices:
 
 ```
 Given input hidden state x (e.g., 2048-dimensional vector):
@@ -125,13 +125,11 @@ W_v = [[0.3, 0.4, 0.5, 0.6],      V = W_v @ x = [5.0,
        [1.1, 1.2, 1.3, 1.4]]                     13.0]
 ```
 
-**Why three different projections?**
+- **Query (Q)**: what this token looks for in other tokens
+- **Key (K)**: what this token offers to match against queries
+- **Value (V)**: information this token carries
 
-- **Query (Q)**: Represents "what this token is looking for" in other tokens
-- **Key (K)**: Represents "what this token offers" to be matched against queries
-- **Value (V)**: Represents "the actual information this token carries"
-
-The Q and K projections are used to compute **attention scores** (how much each token should attend to each other token). The V projection contains the actual information that gets mixed based on those scores.
+Q and K produce **attention scores** (how much each token attends to another); V provides the values mixed by those scores.
 
 ```mermaid
 flowchart TD
@@ -180,7 +178,7 @@ flowchart TD
 
 ### Attention Score Computation
 
-Once we have Q and K, we compute similarity scores via dot products:
+Similarity scores come from scaled dot products between Q and K:
 
 ```
 For token i attending to token j:
@@ -196,9 +194,9 @@ score = (3.0×4.0 + 7.0×8.0 + 11.0×12.0) / sqrt(3)
       ≈ 115.5
 ```
 
-The division by `sqrt(head_dim)` (called **scaled** dot-product attention) prevents scores from growing too large as head_dim increases, which would make softmax too peaked.
+Dividing by `sqrt(head_dim)` (**scaled** dot-product attention) keeps scores from growing with head_dim and making softmax too peaked.
 
-**Full attention mechanism**:
+**Full attention**:
 ```
 1. Compute Q, K, V for all tokens
 2. Compute scores: S[i][j] = (Q[i] · K[j]) / sqrt(head_dim)
@@ -248,11 +246,11 @@ flowchart LR
     WeightedSum --> Out
 ```
 
-**Multi-head attention**: Repeat this process with different W_q, W_k, W_v matrices for each head, concatenate outputs.
+**Multi-head attention**: Run this per head with separate W_q, W_k, W_v matrices and concatenate the outputs.
 
 ### Convolution (1D Causal)
 
-Sliding window that combines nearby values using learned weights. "Causal" means it only looks backward (at past inputs):
+Sliding weighted sum over past inputs only ("causal" = backward-looking):
 
 ```
 y[t] = w[0]*x[t] + w[1]*x[t-1] + w[2]*x[t-2] + ... + w[k-1]*x[t-k+1]
@@ -269,7 +267,7 @@ y[3] = 0.5*d + 0.3*c + 0.2*b
 y[4] = 0.5*e + 0.3*d + 0.2*c
 ```
 
-**Usage**: DeltaNet and Mamba-2 preprocessing, mixes information from recent time steps before the recurrence.
+**Usage**: DeltaNet and Mamba-2 preprocessing; mixes recent time steps before the recurrence.
 
 **Implementation**: Ring buffer stores last k-1 inputs to avoid shifting arrays.
 
@@ -290,9 +288,9 @@ Exp:    [7.39, 2.72, 1.11]    (sum = 11.21)
 Output: [0.66, 0.24, 0.10]    (sum = 1.00)
 ```
 
-**Usage**: Attention weights (convert attention scores to probabilities), MoE routing (select experts), sampling (convert logits to token probabilities).
+**Usage**: Attention weights, MoE expert routing, and sampling probabilities from logits.
 
-**Numerical stability trick**: Subtract max before exp to prevent overflow. The diagram below shows why the naive path fails and what the stable path does instead.
+**Numerical stability trick**: Subtract max before exp to prevent float overflow:
 
 ```mermaid
 flowchart TD
@@ -342,9 +340,9 @@ output = [2.0/3.464, 4.0/3.464, 4.0/3.464] * w
        ≈ [0.577, 1.155, 1.155]
 ```
 
-**Usage**: Applied before every attention and FFN sublayer. Stabilizes training and inference by preventing activation magnitudes from exploding.
+**Usage**: Before every attention and FFN sublayer to prevent activation magnitudes from exploding.
 
-**Why RMS not mean**: Simpler (no mean subtraction), empirically just as effective as LayerNorm.
+**Why RMS not mean**: Skips mean subtraction; empirically matches LayerNorm.
 
 ```mermaid
 flowchart TD
@@ -390,7 +388,7 @@ l2Norm(x) = x / magnitude
 
 ## Activation Functions
 
-Non-linear transformations applied element-wise (independently to each value).
+Element-wise non-linearities applied independently to each value.
 
 ### SiLU (Swish)
 
@@ -401,7 +399,7 @@ silu(x) = x * sigmoid(x)
         = x / (1 + exp(-x))
 ```
 
-**Shape**: Smooth S-curve that's negative for x<0, close to linear for x>3.
+**Shape**: Smooth S-curve; negative for x<0, nearly linear for x>3.
 
 **Usage**: Most FFN layers (SwiGLU), causal convolution, SSM gating.
 
@@ -417,13 +415,11 @@ gelu(x) ≈ 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715*x³)))
 
 ### Sigmoid
 
-Maps any value to (0, 1):
+Maps any value to (0, 1) (never exactly 0 or 1):
 
 ```
 sigmoid(x) = 1 / (1 + exp(-x))
 ```
-
-**Output range**: (0, 1), never exactly 0 or 1.
 
 **Usage**: Gating (how much signal to let through), MoE routing (GLM-4), attention gate (Qwen3.5).
 
@@ -497,7 +493,7 @@ flowchart LR
 
 ### Argmax
 
-Find the index of the maximum value:
+Index of the maximum value:
 
 ```
 argmax(x) = index i where x[i] is largest
@@ -507,7 +503,7 @@ x = [0.1, 0.8, 0.3, 0.5]
 argmax(x) = 1    (x[1] = 0.8 is largest)
 ```
 
-**Usage**: Greedy decoding (temperature=0), always pick the highest-scoring token.
+**Usage**: Greedy decoding (temperature=0), picking the highest-scoring token.
 
 **Implementation**: Single-pass linear scan, O(n). SIMD-vectorised: each 8-element chunk finds the local max and its lane index in one sweep.
 
@@ -535,7 +531,7 @@ Keep only the K highest-scoring tokens, set rest to -∞:
 3. Renormalize by dividing by the accumulated sum
 ```
 
-**Usage**: Prevent sampling extremely unlikely tokens at high temperatures.
+**Usage**: Drops low-probability tail tokens at high temperatures.
 
 ### Top-P (Nucleus Sampling)
 
@@ -548,7 +544,7 @@ Keep smallest set of tokens whose cumulative probability ≥ P:
 4. Renormalize
 ```
 
-**Adaptive**: When model is confident (one token = 90%), keeps 1-2 tokens. When uncertain (many similar scores), keeps dozens.
+**Adaptive**: Keeps 1-2 tokens when confident (one token = 90%) and dozens when uncertain.
 
 ### Sampling Pipeline
 
@@ -595,15 +591,13 @@ flowchart TD
 
 ### Reduction Operations
 
-**Sum**: `sum(x) = x[0] + x[1] + ... + x[n-1]`
+- **Sum**: `sum(x) = x[0] + x[1] + ... + x[n-1]`
+- **Mean**: `mean(x) = sum(x) / n`
+- **Max**: `max(x)` = largest element
 
-**Mean**: `mean(x) = sum(x) / n`
+**Usage**: Softmax (sum/max), normalization (mean), GPU kernel reductions.
 
-**Max**: `max(x)` = largest element
-
-**Usage**: Building blocks for softmax (sum/max), normalization (mean), reductions in GPU kernels.
-
-**GPU implementation**: Parallel reduction, each thread reduces a chunk, then combine results in shared memory using tree reduction.
+**GPU implementation**: Parallel tree reduction: each thread reduces a chunk, then threads combine results in shared memory.
 
 ### Element-wise Operations
 
@@ -624,7 +618,7 @@ mul(a, b)[i] = a[i] * b[i]
 
 ### When to Use What
 
-A quick lookup for which operation applies to a given problem, and which chapter walks through it:
+Operation lookup by task and chapter:
 
 ```mermaid
 flowchart TD
@@ -650,7 +644,7 @@ flowchart TD
 
 ### GEMV dominates inference
 
-Matrix-vector multiply is ~95% of decode time. Every linear layer (`Linear(in, out)`) is a GEMV:
+GEMV is ~95% of decode time; every `Linear(in, out)` layer is a GEMV:
 
 - Q/K/V projections: 3 GEMVs per layer
 - Attention output projection: 1 GEMV per layer
@@ -661,11 +655,11 @@ A 28-layer model with vocab_size=128K does ~197 GEMVs per token.
 
 ### Bandwidth vs Compute Bound
 
-**Bandwidth-bound** (GEMV, normalization, activations): Time spent waiting for memory reads/writes dominates. Arithmetic is trivial. Quantization helps enormously (4× less data to read).
+**Bandwidth-bound** (GEMV, normalization, activations): Memory reads/writes dominate; arithmetic is trivial. Quantization helps directly (4× less data to read).
 
-**Compute-bound** (attention for long sequences, matrix-matrix multiply during prefill): Arithmetic dominates. GPU compute power matters more than memory speed.
+**Compute-bound** (long-sequence attention, prefill GEMM): Arithmetic dominates; GPU compute matters more than memory speed.
 
-For single-token decode, everything is bandwidth-bound.
+Single-token decode is entirely bandwidth-bound.
 
 ```mermaid
 flowchart LR
@@ -697,11 +691,9 @@ flowchart LR
 
 ### In-place vs Allocating
 
-**In-place** (modifies input): `rope(x)` rotates x directly. Zero allocations.
+**In-place** (modifies input, zero allocations): `rope(x)` rotates x directly; `softmax(x)` runs **in-place** over three passes (find max, exp+sum, normalize), reusing the input buffer as output.
 
-**In-place** (modifies input): `softmax(x)` operates **in-place** over three passes (find max, exp+sum, normalize). No allocation, the input buffer is reused as output.
-
-Inference hot path is allocation-free, all buffers pre-allocated, operations reuse scratch space.
+The inference hot path is allocation-free: all buffers are pre-allocated and operations reuse scratch space.
 
 ---
 
@@ -720,22 +712,22 @@ Inference hot path is allocation-free, all buffers pre-allocated, operations reu
 
 ## Glossary
 
-**arithmetic intensity**, The ratio of compute operations to bytes transferred (FLOP/byte); low = bandwidth-bound, high = compute-bound.
+**arithmetic intensity**: Ratio of compute ops to bytes transferred (FLOP/byte); low = bandwidth-bound, high = compute-bound.
 
-**bandwidth-bound**, Operations where time is dominated by memory reads/writes rather than arithmetic (GEMV, normalization).
+**bandwidth-bound**: Time dominated by memory reads/writes rather than arithmetic (GEMV, normalization).
 
-**CDF (Cumulative Distribution Function)**, The integral of a probability distribution; GELU approximates the Gaussian CDF.
+**CDF (Cumulative Distribution Function)**: Integral of a probability distribution; GELU approximates the Gaussian CDF.
 
-**compute-bound**, Operations where arithmetic dominates over memory access (attention for long sequences, GEMM during prefill).
+**compute-bound**: Time dominated by arithmetic over memory access (long-sequence attention, prefill GEMM).
 
-**FLOP (Floating-Point Operation)**, A single floating-point arithmetic operation (add, multiply, etc.).
+**FLOP (Floating-Point Operation)**: Single floating-point arithmetic op (add, multiply, etc.).
 
-**L2 normalization**, Scaling a vector to unit length without learned weights.
+**L2 normalization**: Scaling a vector to unit length without learned weights.
 
-**numerical stability trick**, Subtracting the maximum value before exponentiating in softmax to prevent float overflow.
+**numerical stability trick**: Subtracting max before exp in softmax to prevent float overflow.
 
-**RMSNorm**, Root Mean Square Normalization: scales a vector to unit RMS then applies learned weights.
+**RMSNorm**: Root Mean Square Normalization; scales a vector to unit RMS, then applies learned weights.
 
-**scaled dot-product attention**, The formula softmax(Q·Kᵀ/√d)·V; division by √head_dim prevents scores from growing too large.
+**scaled dot-product attention**: softmax(Q·Kᵀ/√d)·V; dividing by √head_dim prevents large scores.
 
-**TFLOPS (Teraflops)**, Trillion floating-point operations per second; a measure of compute throughput.
+**TFLOPS (Teraflops)**: Trillion floating-point operations per second (compute throughput).

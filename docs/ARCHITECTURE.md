@@ -1,10 +1,8 @@
 # Architecture
 
-Project structure, module reference, and inference pipeline for the Agave inference engine.
+Project structure, module reference, and inference pipeline for Agave.
 
-**Tutorial:** [Getting Started](tutorial/00-getting-started.md)
-
-For conceptual background, see the [tutorial series](tutorial/README.md).
+**Tutorial:** [Getting Started](tutorial/00-getting-started.md) | [Tutorial series](tutorial/README.md)
 
 ## Quick Start
 
@@ -19,7 +17,7 @@ zig build                                          # Build (ReleaseFast + Debug)
 ```
 
 `zig build` produces three binaries:
-- `zig-out/bin/agave`: ReleaseFast (optimized; size varies with enabled models/backends)
+- `zig-out/bin/agave`: ReleaseFast (size varies with enabled models/backends)
 - `zig-out/bin/agave-debug`: ReleaseSafe (safety checks, leak detection)
 - `zig-out/bin/agave-bench`: ReleaseFast micro-benchmark tool (`src/micro_bench.zig`)
 
@@ -182,36 +180,34 @@ agave/
 
 ## Design Decisions
 
-**Status**: accepted (current). This table is the decision log; there is no separate `docs/adr/` set. Supersede a row in place and point at the replacement.
-
-Irreversible or high-cost choices. Rationale lives here so they are not re-litigated casually.
+**Status**: accepted (current). Irreversible or high-cost choices; this table is the decision log (no `docs/adr/`). Supersede rows in place and link to the replacement.
 
 | Decision | Choice | Why | Revisit when |
 |----------|--------|-----|--------------|
-| Dependencies | Zero external ML or CLI libs; pure Zig + OS GPU APIs | Hot-path control, cross-compile, no ABI churn | A platform requires a vendor SDK that cannot be `dlopen`'d |
-| Backend dispatch | Tagged union + `inline else` (not vtable) | Zero indirect-call cost on every GEMV/SDPA | Dynamic plugin backends become a hard requirement |
-| Model dispatch | Comptime-generated vtable (`Model.from`) | Architectures differ too much for one tagged union; optional methods (EAGLE, MTP, SSM snapshot) need soft no-ops | VTable surface exceeds ~40 methods and most models leave half unused |
+| Dependencies | Zero external ML or CLI libs; pure Zig + OS GPU APIs | Hot-path control, cross-compile, no ABI churn | Platform requires a vendor SDK that cannot be `dlopen`'d |
+| Backend dispatch | Tagged union + `inline else` (not vtable) | Zero indirect-call cost on every GEMV/SDPA | Dynamic plugin backends become required |
+| Model dispatch | Comptime-generated vtable (`Model.from`) | Architectures differ too much for one tagged union; optional methods (EAGLE, MTP, SSM snapshot) need soft no-ops | VTable exceeds ~40 methods with half unused by most models |
 | Quantization | Dequant inside kernels; no full f32 weight materialization on hot path | Bandwidth-bound decode; full dequant would dominate | A backend cannot express in-kernel dequant for a new format |
-| Weight I/O | mmap GGUF (SafeTensors secondary); no full materialize at load | UMA zero-copy; peak RSS ≈ working set | Discrete-GPU direct-to-VRAM (`cuFile`) becomes the common path |
+| Weight I/O | mmap GGUF (SafeTensors secondary); no full materialize at load | UMA zero-copy; peak RSS ≈ working set | Discrete-GPU direct-to-VRAM (`cuFile`) becomes common |
 | KV memory model | Paged blocks + optional tiered VRAM/RAM/SSD | Prefix sharing, preemption, and demotion need non-contiguous layout | A target requires fully contiguous device-resident KV only |
-| HTTP surface | OpenAI + Anthropic shapes on one server | Clients already speak those protocols; one binary | A third incompatible protocol becomes a first-class requirement |
-| Scheduling | Continuous batching scheduler; admission serialized to one request at a time until per-request paged KV is wired | The model layer exposes a single shared KV sequence (scalar `kv_seq_len`, one `seq_table` row); interleaving requests corrupts attention state silently. Serialization matches vLLM-class *interfaces* while keeping output correct | `Request.block_table` is plumbed through the model vtable as a per-request sequence row (raise `scheduler.max_running_requests_single_sequence`, currently 1) |
-| Spec CLI aliases | Normalize at parse (`medusa` → `mtp`); domain enum has no synonyms | Call sites must not re-branch on marketing names | A “alias” gains a divergent inference path |
-| Wall clock | `sim_clock` for interval math (`monoMilli`/`monoNano`: scheduler, rate-limiter, tiered KV, peer-discovery, power-throttle, `--profile`, `agave pull` progress/retry, CLI benches) and REALTIME fields (`milliNow`/`nanoNow`: logs, seeds). `--sim-clock-ms <MS>` installs the override at startup, so CLI and `--serve` runs replay from one virtual timeline | One injectable clock so a seed replay does not inherit host time; MONOTONIC avoids NTP skew in elapsed timing | Multi-threaded tests need per-thread virtual clocks; `micro_bench` keeps a raw MONOTONIC timer to measure real hardware |
-| Device discovery `BackendKind` | `cpu/metal/cuda/rocm/vulkan` only (no `webgpu`) | `--list-devices` / TP-PP target discrete GPUs; WebGPU is a single logical adapter (browser or wgpu), not multi-device topology | WebGPU multi-adapter or peer groups become real |
-| Parallel transport topology | Fixed 2-rank pair (`rank 0 ↔ 1`); CLI rejects `--tp > 2` and `--pp > 2` | SHM region names, `tcp_fds[0]`, and `sendBuf` peer encoding are pair-shaped; multi-rank ring/tree not built | Ring/tree all-reduce and multi-stage PP ship |
-| Server sleep mode | Flag in `/health` only; weights stay resident | Orchestrators need an idle signal without cold-start latency | Memory pressure requires actual weight unload / sleep-to-disk |
-| GPU missing kernels | `@panic` (fail closed), except documented cases (`embLookup`, small Metal softmax) | Silent CPU fallback hides broken builds and destroys latency | A new op is proven faster on CPU on UMA (must comment why) |
-| DS4 forward on every backend | `Ds4Model.computeBackend()` returns a dedicated `CpuBackend`; only `gemvBackend()` reaches the GPU (Vulkan/WebGPU/CUDA) | Bypassing the backend tagged union keeps DS4 bit-identical across backends; a dispatch struct access changes L1 state and the ULP-level rounding diverges after 43 HC layers ([DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md)) | A backend shows a verified Metal/CUDA/ROCm GEMV path that reproduces CPU logits bit-for-bit |
-| `max_tokens` cap | Server: clamped to `gen_ids_buf_size` (4096) by `extractMaxGenTokens`. CLI: no up-front clamp, so `--max-tokens` only rejects 0, and generation stops when the 4096-entry `gen_ids_buf` is full | Generation ID buffer cannot hold more tokens than the clamp; the CLI reuses the same buffer, so an unclamped value truncates instead of erroring | Streaming without a fixed ID buffer needs a higher cap, and the CLI should clamp like the server rather than truncate silently |
-| HTTP KV prefix blob | Unversioned f32 layout: `layer0_K\|layer0_V\|…` (not `checkpoint.KVC`) | Hot path for LMCache-style fleet transfer; uniform-dim checkpoint header cannot express dual-attn / MLA per-layer `kvd` | Wire format gains magic/version + token IDs for safe API prefix reuse |
-| KV export implementors | Soft vtable stubs; only Gemma4 implements today | Avoid forcing every arch to stub; 501 when unsupported | A second architecture needs fleet KV transfer |
-| KV import vs prefix cache | Import clears `cached_prompt_ids`, sets `kv_valid` | Blob carries no token IDs; keeping old IDs would lie to `/info` and prefix matching | Blob (or sidecar) includes prompt token IDs so API `reset=true` can skip re-prefill |
-| Vision vs KV prefix cache | `prefixCacheApplies` gates the read; `Server.publishCachedPromptIds` gates the write. A request with `n_visual > 0` neither reads nor publishes the memo | The memo is keyed on token IDs alone and image placeholders are the same IDs for every image, so a published vision prompt lets a later text request match the prefix and read the earlier request's picture back out of the KV cache. One entry point for the write keeps the two guards from drifting | Image embeddings become part of the memo key rather than excluded from it |
+| HTTP surface | OpenAI + Anthropic shapes on one server | Clients already speak both; one binary | A third incompatible protocol becomes first-class |
+| Scheduling | Continuous batching scheduler; admission serialized to 1 request until per-request paged KV is wired | Model layer exposes one shared KV sequence (scalar `kv_seq_len`, one `seq_table` row); interleaving corrupts attention silently. Matches vLLM-class *interfaces* while staying correct | `Request.block_table` is plumbed through the model vtable as a per-request sequence row (raise `scheduler.max_running_requests_single_sequence`, currently 1) |
+| Spec CLI aliases | Normalize at parse (`medusa` → `mtp`); no domain-enum synonyms | Call sites never re-branch on marketing names | An alias gains a divergent inference path |
+| Wall clock | `sim_clock` for interval math (`monoMilli`/`monoNano`: scheduler, rate-limiter, tiered KV, peer-discovery, power-throttle, `--profile`, `agave pull` progress/retry, CLI benches) and REALTIME (`milliNow`/`nanoNow`: logs, seeds). `--sim-clock-ms <MS>` overrides at startup for one virtual timeline in CLI and `--serve` | Injectable clock isolates seed replay from host time; MONOTONIC avoids NTP skew | Multi-threaded tests need per-thread virtual clocks; `micro_bench` keeps raw MONOTONIC for real hardware |
+| Device discovery `BackendKind` | `cpu/metal/cuda/rocm/vulkan` only (no `webgpu`) | `--list-devices` / TP-PP target discrete GPUs; WebGPU is one logical adapter (browser or wgpu), not multi-device topology | WebGPU multi-adapter or peer groups exist |
+| Parallel transport topology | Fixed 2-rank pair (`rank 0 ↔ 1`); CLI rejects `--tp > 2` and `--pp > 2` | SHM names, `tcp_fds[0]`, and `sendBuf` peer encoding are pair-shaped; ring/tree unbuilt | Ring/tree all-reduce and multi-stage PP ship |
+| Server sleep mode | Flag in `/health` only; weights stay resident | Orchestrators need an idle signal without cold-start latency | Memory pressure requires weight unload / sleep-to-disk |
+| GPU missing kernels | `@panic` (fail closed), except documented cases (`embLookup`, small Metal softmax) | Silent CPU fallback hides broken builds and destroys latency | An op is proven faster on CPU on UMA (must comment why) |
+| DS4 forward on every backend | `Ds4Model.computeBackend()` returns a dedicated `CpuBackend`; only `gemvBackend()` reaches GPU (Vulkan/WebGPU/CUDA) | Bypassing backend tagged union keeps DS4 bit-identical across backends; dispatch struct access shifts L1 state and ULP rounding diverges after 43 HC layers ([DS4_METAL_DIVERGENCE.md](DS4_METAL_DIVERGENCE.md)) | A backend verifies Metal/CUDA/ROCm GEMV bit-identical to CPU logits |
+| `max_tokens` cap | Server: clamped to `gen_ids_buf_size` (4096) by `extractMaxGenTokens`. CLI: `--max-tokens` rejects only 0; stops when 4096-entry `gen_ids_buf` fills | Generation ID buffer caps at 4096; CLI reuses it, so unclamped values truncate instead of erroring | Bufferless streaming needs a higher cap; CLI should clamp like server rather than truncate silently |
+| HTTP KV prefix blob | Unversioned f32 layout: `layer0_K\|layer0_V\|…` (not `checkpoint.KVC`) | Hot path for LMCache-style fleet transfer; uniform-dim checkpoint header cannot express dual-attn / MLA per-layer `kvd` | Wire format adds magic/version + token IDs for safe API prefix reuse |
+| KV export implementors | Soft vtable stubs; Gemma4 only today | Avoids forcing every arch to stub; 501 when unsupported | A second architecture needs fleet KV transfer |
+| KV import vs prefix cache | Import clears `cached_prompt_ids`, sets `kv_valid` | Blob carries no token IDs; keeping old IDs lies to `/info` and prefix matching | Blob (or sidecar) carries prompt token IDs so API `reset=true` skips re-prefill |
+| Vision vs KV prefix cache | `prefixCacheApplies` gates reads; `Server.publishCachedPromptIds` gates writes. Requests with `n_visual > 0` neither read nor publish the memo | Memo keys on token IDs alone and image placeholders share IDs across images; publishing a vision prompt would leak its picture into a later text request's KV cache. Single write entry point prevents guard drift | Image embeddings become part of the memo key |
 
 ## The Inference Pipeline
 
-When you run `agave model.gguf "Hello"`:
+Running `agave model.gguf "Hello"`:
 
 ```
 1. LOAD        model.gguf → mmap → Format interface
@@ -305,9 +301,7 @@ User CLI flags always override recipe defaults.
 
 ### Server (`src/server/`)
 
-HTTP server activated via `--serve` (default port 49453, override with `--port`). Provides a full OpenAI-compatible API plus health and metrics endpoints.
-
-`server.zig` owns the routes, auth policy, and the response bodies. `http.zig` owns the HTTP/1.1 wire format (socket, request parsing, header lookup, Host/Origin checks, response header constants) and holds no server state.
+Activated via `--serve` (default port 49453, override with `--port`); serves OpenAI- and Anthropic-compatible APIs, health, metrics, and a built-in chat UI (`src/web/`). `server.zig` owns routes, auth policy, and response bodies; `http.zig` owns stateless HTTP/1.1 wire format (socket, request parsing, header lookup, Host/Origin checks, response header constants). `scheduler.zig` provides continuous batching, `rate_limiter.zig` token-bucket rate limiting, and `metrics.zig` Prometheus telemetry.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -328,34 +322,32 @@ HTTP server activated via `--serve` (default port 49453, override with `--port`)
 | `/ready` | GET | Readiness check (model loaded) |
 | `/metrics` | GET | Prometheus metrics (tokens/s, latency, queue depth, `agave_ready`) |
 
-**Sampling parameters** (accepted in chat/completions request body):
-- `temperature` -- sampling temperature (0 = greedy)
-- `top_k` -- top-K filtering
-- `top_p` -- nucleus sampling threshold
-- `min_p` -- minimum probability cutoff
-- `frequency_penalty` -- penalize tokens by frequency in generated text
-- `presence_penalty` -- penalize tokens already present in generated text
-- `repetition_penalty` -- multiplicative repetition penalty
-- `seed` -- deterministic sampling seed
-- `stop` -- stop sequences (string or array)
-- `xtc_probability` -- XTC sampling probability
-- `xtc_threshold` -- XTC sampling threshold
-- `dry_multiplier` -- DRY n-gram repetition penalty multiplier (0 = disabled)
-- `dry_allowed_length` -- DRY minimum n-gram length before penalty applies
-- `mirostat` -- Mirostat mode (0 = disabled, 2 = Mirostat 2.0)
-- `mirostat_tau` -- Mirostat target entropy
-- `mirostat_eta` -- Mirostat learning rate
-- `logit_bias` -- Token ID to bias map (e.g. `{"123": 5.0}`)
-- `logprobs` -- Return log probabilities of output tokens
-- `top_logprobs` -- Number of top log probabilities to return per token
-- `grammar` -- GBNF grammar string for constrained decoding
-- `json_schema` -- JSON Schema object for structured output (converted to GBNF internally)
-- `tools` -- Array of tool/function definitions (OpenAI-compatible)
-- `tool_choice` -- Tool selection mode (`"auto"`, `"required"`, `"none"`)
+**Sampling parameters** (chat/completions request body):
+- `temperature`: sampling temperature (0 = greedy)
+- `top_k`: top-K filtering
+- `top_p`: nucleus sampling threshold
+- `min_p`: minimum probability cutoff
+- `frequency_penalty`: penalize tokens by frequency in generated text
+- `presence_penalty`: penalize tokens already in generated text
+- `repetition_penalty`: multiplicative repetition penalty
+- `seed`: deterministic sampling seed
+- `stop`: stop sequences (string or array)
+- `xtc_probability`: XTC sampling probability
+- `xtc_threshold`: XTC sampling threshold
+- `dry_multiplier`: DRY n-gram repetition penalty multiplier (0 = disabled)
+- `dry_allowed_length`: DRY minimum n-gram length before penalty applies
+- `mirostat`: Mirostat mode (0 = disabled, 2 = Mirostat 2.0)
+- `mirostat_tau`: Mirostat target entropy
+- `mirostat_eta`: Mirostat learning rate
+- `logit_bias`: token ID to bias map (e.g. `{"123": 5.0}`)
+- `logprobs`: return output token log probabilities
+- `top_logprobs`: number of top log probabilities per token
+- `grammar`: GBNF grammar string for constrained decoding
+- `json_schema`: JSON Schema object for structured output (converted to GBNF)
+- `tools`: OpenAI-compatible tool/function definitions array
+- `tool_choice`: tool selection mode (`"auto"`, `"required"`, `"none"`)
 
-**Architecture**: `server.zig` handles HTTP parsing and routing, `scheduler.zig` implements continuous batching for concurrent requests, `rate_limiter.zig` provides token-bucket rate limiting, and `metrics.zig` collects Prometheus-format telemetry. A built-in chat UI is served from `src/web/`.
-
-**Tool/function calling**: OpenAI-compatible tool use is supported via system prompt injection and output parsing. When `tools` are provided in a request, tool definitions are injected into the system prompt and the model's output is parsed for `<tool_call>` tags. Multiple tool calls per response are supported. Controlled by the `tool_choice` parameter (`"auto"`, `"required"`, `"none"`).
+**Tool/function calling**: OpenAI-compatible via system-prompt injection (`tools`) and `<tool_call>` output parsing (multiple tool calls per response supported); controlled by `tool_choice` (`"auto"`, `"required"`, `"none"`).
 
 ### Shared Ops (`src/ops/`)
 
@@ -371,25 +363,23 @@ HTTP server activated via `--serve` (default port 49453, override with `--port`)
 
 ### Grammar (`src/grammar.zig`)
 
-Constrained decoding via GBNF grammars and JSON schema. The module provides:
+Constrained decoding via `--grammar <file.gbnf>`, `--json-schema <schema>`, or server API `grammar` / `json_schema` parameters:
 
 | Component | Description |
 |-----------|-------------|
-| GBNF Parser | Parses GBNF grammar strings into rule sets with alternation, repetition, and character classes |
-| JSON Schema Converter | Converts JSON Schema objects into equivalent GBNF grammars for structured output |
-| Decoding State Machine | Tracks valid next-token sets during generation, masking logits to enforce grammar constraints |
-
-Activated via `--grammar <file.gbnf>` or `--json-schema <schema>` CLI flags, or via the server API's `grammar` / `json_schema` sampling parameters.
+| GBNF Parser | Parses GBNF strings into rule sets (alternation, repetition, character classes) |
+| JSON Schema Converter | Converts JSON Schema objects to GBNF grammars |
+| Decoding State Machine | Tracks valid next-token sets and masks logits during generation |
 
 ### WASM (`src/wasm_entry.zig`)
 
-Browser inference entry point for running Agave in WebAssembly environments. Provides GGUF parsing from an in-memory buffer. CPU backend only (no GPU in wasm32 freestanding). The JS glue (`web/agave.ts`) exposes `AgaveEngine` and typed `AgaveError` codes; engine state is read through `ready`, `hasModel`, and `initMessage`, and `fetchModel()` streams a model with progress before `loadModel()` takes the buffer. `agave_free` owns the model buffer passed to `agave_init`. Full forward-pass inference is blocked by a Zig wasm32 codegen bug (first hit on 0.16 + LLVM 21; whether 0.17 + LLVM 22 still miscompiles is untested); init, parse, and tokenize work.
+WebAssembly browser entry point: parses GGUF from an in-memory buffer on CPU only (no GPU in wasm32 freestanding). JS glue (`web/agave.ts`) exposes `AgaveEngine`, typed `AgaveError` codes, state properties (`ready`, `hasModel`, `initMessage`), streaming `fetchModel()`, and `loadModel()`. `agave_free` owns the model buffer passed to `agave_init`. Forward-pass inference is blocked by a Zig wasm32 codegen bug (first hit on 0.16 + LLVM 21; 0.17 + LLVM 22 untested); init, parse, and tokenize work.
 
 ### Speculative Decoding (`src/spec/`)
 
-Speculative decoding runs in CLI generation only. `--serve` puts every request on the continuous-batching scheduler, which has no draft/verify loop, so `--draft-model` and `--spec-mode` have no effect there; the server logs a warning at startup when a draft model is loaded.
+CLI generation only. `--serve` routes requests through the continuous-batching scheduler (no draft/verify loop), so `--draft-model` and `--spec-mode` have no effect there; the server logs a startup warning when a draft model is loaded.
 
-Agave supports speculative decoding modes via `--spec-mode` (including `auto`, `none`, and the `medusa` alias for `mtp`):
+Modes via `--spec-mode` (including `auto`, `none`, and `medusa` alias for `mtp`):
 
 | Module | Description |
 |--------|-------------|
@@ -425,13 +415,11 @@ Agave supports speculative decoding modes via `--spec-mode` (including `auto`, `
 | `dspark` | Confidence-scheduled verification (any drafter) | Optional |
 | `dflash2` | Block-diffusion parallel drafter (`dflash` alias) | Yes (`waiting for draft`) |
 
-EAGLE uses `get_hidden_state` + `eagle_forward` vtable methods on the target model to extract last residual hidden state and feed it to the draft model. FR-Spec (`--spec-token-map`) restricts draft logits to a frequency-ranked token subset.
-
-DSpark (Cheng et al., 2026) applies confidence-scheduled verification on top of any existing drafter. After drafting, `dsparkTrimDraft()` in `spec_decode.zig` uses per-position acceptance history as a survival-probability proxy and trims the verification block to tokens with positive expected return.
+EAGLE uses target vtable methods `get_hidden_state` + `eagle_forward` to pass the last residual hidden state to the draft model. FR-Spec (`--spec-token-map`) restricts draft logits to a frequency-ranked token subset. DSpark (Cheng et al., 2026) applies confidence-scheduled verification on any drafter: `dsparkTrimDraft()` in `spec_decode.zig` uses per-position acceptance history as a survival-probability proxy to trim verification blocks to tokens with positive expected return.
 
 ### Block Sparse Attention (`src/ops/sparse_attn.zig`)
 
-BigBird-style block sparsity for long-context inference. Reduces attention complexity from O(n²) to O(n) by computing QK dot products only for attended block pairs.
+BigBird-style block sparsity for long context, reducing attention from O(n²) to O(n) by computing QK dot products only for attended block pairs.
 
 **Sparsity pattern:**
 
@@ -444,16 +432,14 @@ Query 3:  G   G       W   W   W   W
 Query 4:  G   G           W   W   W   W
 ```
 
-Two components determine which blocks are computed:
+- **Global blocks**: first N blocks attend to and are attended by all blocks (BOS, task prefix, system prompt).
+- **Sliding window**: each block attends to ±window neighboring blocks for local context.
 
-- **Global blocks**: the first N blocks attend to and are attended by every other block. They capture long-range information (BOS, task prefix, system prompt).
-- **Sliding window**: each block attends to the ±window blocks around it, preserving local context without O(n²) cost.
-
-The CPU SDPA kernel in `sparse_attn.zig` iterates over query blocks and skips the inner KV loop entirely for masked block pairs. For a 128K-token sequence with block size 64 and window 2, this reduces dot-product work by roughly 98%.
+The CPU SDPA kernel in `sparse_attn.zig` skips masked block pairs (~98% fewer dot products for 128K tokens, block size 64, window 2).
 
 ### PFlash: Speculative Prefill (`src/spec/pflash.zig`)
 
-PFlash accelerates prefill for long prompts (128K+ tokens) by having a cheap scorer model identify which KV blocks carry the most information. Only those blocks are forwarded through the full target model.
+Accelerates long-prompt prefill (128K+ tokens): a cheap scorer model selects high-information KV blocks, and only those run through the full target model.
 
 **Pipeline:**
 
@@ -478,17 +464,15 @@ Target model prefills compressed prompt (~6-13K tokens)
 DDTree speculative decode -> output tokens
 ```
 
-**Adaptive PFlash** uses a data-dependent threshold: `alpha * mean(block_scores)` rather than a fixed top-K count. This adapts to prompt structure -- dense technical content selects more blocks than sparse narrative text -- and avoids the need to tune K per prompt length.
-
-**Composability:** PFlash handles prefill; DDTree handles decode. They compose naturally: PFlash fills the KV cache with the compressed prompt, then the normal DDTree speculative decode loop takes over for generation. Use `--spec-mode pflash` to activate both.
-
-**Scorer model:** By default, the `--draft-model` is used as the scorer. For highest throughput, pass a separate, smaller `--pflash-scorer` model. The scorer only needs to identify important blocks -- it does not need to produce high-quality token predictions.
+- **Adaptive threshold**: keeps blocks above `alpha * mean(block_scores)` instead of fixed top-K, adapting to prompt density (more blocks for dense technical content, fewer for sparse narrative) without per-length K tuning.
+- **Composability**: `--spec-mode pflash` fills the KV cache via PFlash prefill, then runs DDTree speculative decode.
+- **Scorer model**: defaults to `--draft-model`; pass a smaller `--pflash-scorer` for higher throughput (only block ranking matters, not token quality).
 
 **CLI parameters:**
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--spec-mode pflash` | -- | Activate PFlash prefill (requires `--draft-model`) |
+| `--spec-mode pflash` | n/a | Activate PFlash prefill (requires `--draft-model`) |
 | `--pflash-alpha` | 0.85 | Block selection threshold multiplier |
 | `--pflash-block-size` | 64 | Block size in tokens |
 | `--pflash-scorer` | (draft model) | Separate model for block scoring |
@@ -499,7 +483,7 @@ DDTree speculative decode -> output tokens
 |--------|-------------|
 | `transport.zig` | Transport layer: TCP (cross-node), POSIX shm (same-node zero-copy), NCCL (GPU-optimized RoCE RDMA) |
 
-**Modes**: Tensor Parallelism (`--tp 2`) and Pipeline Parallelism (`--pp 2`) on a 2-rank pair; Disaggregated Prefill/Decode (`--disagg`). Hybrid TP+PP (`--tp 2 --pp 2`) does not launch: TP transport is skipped when `pp_degree > 1` (see [PARALLELISM.md](PARALLELISM.md)). Transport auto-selects shm for localhost, tcp otherwise; NCCL via `--transport nccl`. NCCL loaded at runtime via `dlopen("libnccl.so.2")`, no compile-time dependencies. Device pointer allReduceAdd passes GPU activation cache pointers directly to NCCL when data is dirty on device.
+**Modes**: Tensor Parallelism (`--tp 2`) and Pipeline Parallelism (`--pp 2`) on a 2-rank pair; Disaggregated Prefill/Decode (`--disagg`). Hybrid TP+PP (`--tp 2 --pp 2`) does not launch (TP transport skipped when `pp_degree > 1`; see [PARALLELISM.md](PARALLELISM.md)). Auto-selects shm for localhost, tcp otherwise; NCCL via `--transport nccl` (runtime `dlopen("libnccl.so.2")`, no compile-time deps). Device-pointer allReduceAdd passes GPU activation cache pointers directly to NCCL when dirty on device.
 
 ### Quantization Types
 
@@ -553,67 +537,59 @@ DDTree speculative decode -> output tokens
 | `rq3` | 3.5 | RotorQuant 3-bit (Cl(3,0) rotor 3D rotation, ~2400 FMAs per block) |
 | `rq4` | 4.5 | RotorQuant 4-bit (Cl(3,0) rotor 3D rotation, ~2400 FMAs per block) |
 
-**TurboQuant+ features:**
-- **`turbo` preset** (`--kv-type turbo`): asymmetric K=q8\_0, V=turbo4. Higher K precision protects attention routing accuracy while V compression (3.8x) is nearly free.
-- **Boundary V protection**: the turbo preset automatically keeps first/last 2 layers at f16 V to preserve input embedding fidelity and final output quality.
-- **Sparse V dequantization**: SDPA kernels dequantize V blocks on-the-fly inside the attention loop rather than pre-expanding, saving memory bandwidth.
-- **Native GPU SDPA kernels**: TurboQuant dequantization is fused into SDPA kernels on all GPU backends (Metal, CUDA, Vulkan, ROCm).
+**TurboQuant+:**
+- **`turbo` preset** (`--kv-type turbo`): asymmetric K=q8\_0, V=turbo4 (protects K attention routing; 3.8x V compression).
+- **Boundary V protection**: keeps first and last 2 layers at f16 V automatically.
+- **Sparse V dequantization**: SDPA kernels dequantize V blocks on the fly inside the attention loop.
+- **Native GPU SDPA kernels**: fused TurboQuant dequantization on Metal, CUDA, Vulkan, and ROCm.
 
-**Tiered KV cache and split-attention** (`src/ops/split_attention.zig`):
-- Enabled via `--kv-tiers vram+ram`. KV cache blocks are partitioned by tier (GPU-resident VRAM vs CPU-resident RAM).
-- **Fast path**: when all blocks are on GPU, dispatches a single `be.sdpa()` with zero overhead.
-- **Mixed path**: GPU SDPA with softmax statistics runs concurrently with CPU SDPA on the thread pool, then partial outputs are merged via [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) online softmax correction (exact, no approximation).
-- **CPU-only path**: falls back to CPU SDPA on the thread pool when all blocks have been offloaded.
+**Tiered KV cache and split-attention** (`src/ops/split_attention.zig`, `--kv-tiers vram+ram`): partitions KV blocks between GPU VRAM and CPU RAM.
+- **Fast path**: all blocks on GPU dispatches one `be.sdpa()` with zero overhead.
+- **Mixed path**: GPU SDPA with softmax stats runs concurrently with thread-pool CPU SDPA, merged exactly via [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) online softmax correction.
+- **CPU-only path**: runs CPU SDPA on the thread pool when all blocks are offloaded.
 
-Split-attention SDPA has no complete implementation: every architecture tiers the blocks but computes SDPA against the first block only, so `main.zig` warns at startup that long-sequence output may be wrong.
+Split-attention SDPA is incomplete: every architecture tiers blocks but computes SDPA against the first block only, so `main.zig` warns at startup that long-sequence output may be wrong.
 
 **Paged KV cache and paged SDPA** (`src/kvcache/view.zig`, `src/kvcache/manager.zig`, `src/backend/kernels/cpu/sdpa.zig`):
-- KV cache is organized into 256-token blocks managed by `PagedKvCache` with `RadixTree` prefix sharing and `BlockAllocator` for efficient allocation.
-- `PagedKvView` (in `view.zig`) provides block table indirection, translating logical token positions to physical block locations. Kernels and `backend.zig` import the leaf types; `manager.zig` re-exports them.
-- `sdpaPagedHeads` computes attention over paged blocks with thread-pool parallelism across heads.
-- Every backend implements `sdpaPaged()` natively. GPU paths gather scattered host blocks into a flat staging buffer, then run a GPU paged SDPA kernel (no silent CPU compute fallback). Staging gather is host-side by design: the paged pool lives in CPU-visible memory for prefix sharing and tier demotion.
+- 256-token blocks managed by `PagedKvCache`, `RadixTree` prefix sharing, and `BlockAllocator`.
+- `PagedKvView` (`view.zig`) maps logical token positions to physical blocks; kernels and `backend.zig` import leaf types from `view.zig`, which `manager.zig` re-exports.
+- `sdpaPagedHeads` parallelizes paged attention across heads on the thread pool. Every backend implements `sdpaPaged()` natively; GPU paths gather scattered host blocks (kept in CPU-visible memory for prefix sharing and tier demotion) into a flat staging buffer, then run a GPU paged SDPA kernel (no silent CPU compute fallback).
 
 ### KV Cache Eviction
 
-Implemented for Gemma 4 only (`gemma4.zig` holds the `kv_eviction_budget` field; other architectures have no such field, so `ModelStorage.initFromArch` drops the budget and the flags are inert there). When context grows beyond `--kv-budget`, eviction compresses the cache in-place to stay within budget. Two policies are available:
+Gemma 4 only (`gemma4.zig` holds `kv_eviction_budget`; `ModelStorage.initFromArch` drops the budget on other architectures, leaving flags inert). Compresses the cache in-place when context exceeds `--kv-budget`:
 
 | Policy | Flag | Calibration | Description |
 |--------|------|:-----------:|-------------|
-| **Norm** | `--kv-eviction norm` | No | Evicts entries with the smallest K vector L2 norm |
-| **Tri** | `--kv-eviction tri` | Yes (`.cal` file) | Trigonometric frequency-domain scoring from [TriAttention (Mao et al., 2025)](https://arxiv.org/abs/2604.04921) |
+| **Norm** | `--kv-eviction norm` | No | Evicts entries with smallest K vector L2 norm |
+| **Tri** | `--kv-eviction tri` | Yes (`.cal` file) | Trigonometric frequency-domain scoring ([TriAttention (Mao et al., 2025)](https://arxiv.org/abs/2604.04921)) |
 
-**Shared behavior:**
-- **Attention sink preservation**: the first 4 positions are never evicted (they accumulate disproportionate attention mass in causal models).
-- **Recent window**: the most recent positions are always retained regardless of score.
-- **Periodic compression**: eviction runs every 128 tokens once the cache exceeds `--kv-budget`.
-
-**Calibration (`agave calibrate`):** The `tri` policy requires per-head Q/K frequency statistics stored in a `.cal` file alongside the model. Run `agave calibrate model.gguf` to generate this data. The pass projects pseudo-random vectors (fixed seed, `--tokens N` vectors per layer) through each layer's Q weights and records per-head center norm, center phase, expected norm, and concentration. No prompt is tokenized.
-
-**Stacking with TurboQuant:** Eviction reduces the *number* of KV entries while TurboQuant reduces the *bits per entry*. Combined, they can achieve ~40x KV memory reduction vs f16 baseline.
+- **Shared rules**: never evicts the first 4 attention-sink positions; always retains the most recent window; runs every 128 tokens past `--kv-budget`.
+- **Calibration (`agave calibrate`)**: `tri` requires per-head Q/K frequency stats in a `.cal` file alongside the model (`agave calibrate model.gguf`). Projects pseudo-random vectors (fixed seed, `--tokens N` per layer) through each layer's Q weights to record center norm, center phase, expected norm, and concentration (no prompt tokenization).
+- **Stacking with TurboQuant**: eviction reduces entry count while TurboQuant reduces bits per entry (~40x combined KV memory reduction vs f16 baseline).
 
 ## Vision / Multimodal
 
-Vision support is implemented in `src/models/vision.zig` with three auto-detected encoder variants loaded from mmproj GGUF files. The encoder variant is detected at init by probing available tensor names.
+Implemented in `src/models/vision.zig` with three encoder variants auto-detected at init from mmproj GGUF tensor names.
 
 ### Encoder Architectures
 
 **Gemma 4 [SigLIP-2 (Tschannen et al., 2025)](https://arxiv.org/abs/2502.14786)** (`gemma4_siglip2`):
 - 768x768 input, 16x16 patches -> 2304 patches, 3x3 average pooling -> 256 output tokens.
 - Conv2D patch embedding (no bias), learned 2D position encoding `[embd_dim, max_pos, 2]`.
-- ViT blocks with per-head QK RMSNorm, post-attention/FFN RMSNorm, SwiGLU FFN.
-- Input standardization (`scale * x + bias`, replaces CLIP mean/std normalization).
-- Single linear projection (`mm.input_projection.weight`) to LLM hidden dimension.
+- ViT blocks: per-head QK RMSNorm, post-attention/FFN RMSNorm, SwiGLU FFN.
+- Input standardization (`scale * x + bias`, replacing CLIP mean/std); single linear projection (`mm.input_projection.weight`) to LLM hidden dim.
 
 - 896x896 input, 14x14 patches -> 4096 patches, no spatial merge.
 - Conv2D patch embedding (with bias), learned 1D position embedding `[embd_dim, n_patches]`.
-- ViT blocks with LayerNorm (with bias), GELU FFN (up+down, no gate), no QK norms.
+- ViT blocks: LayerNorm (with bias), GELU FFN (up+down, no gate), no QK norms.
 - Post-encoder LayerNorm (`v.post_ln`), then `mm.soft_emb_norm` + `mm.input_projection`.
 
 **Qwen VL** (`qwen_vl`):
 - Dual Conv2D patch embedding (with bias), learned 1D position embedding.
-- ViT blocks with fused QKV projection, LayerNorm (with bias), GELU FFN, no QK norms.
+- ViT blocks: fused QKV projection, LayerNorm (with bias), GELU FFN, no QK norms.
 - Post-encoder LayerNorm (`v.post_ln`), then 4x MLP merge projector (`mm.0` + GELU + `mm.2`) -> n\_patches/4 output tokens.
-- ViT RoPE is 2D `rotate_half` (height then width), not llama.cpp's 4-section M-RoPE, with theta=10000.
+- ViT RoPE: 2D `rotate_half` (height then width), not llama.cpp 4-section M-RoPE, theta=10000.
 
 ### Vision Pipeline
 
@@ -630,4 +606,4 @@ Vision support is implemented in `src/models/vision.zig` with three auto-detecte
 
 ### LLM Integration
 
-Vision tokens are injected into the LLM via `forwardImageBatch` (Gemma 4). Image embeddings replace placeholder tokens in the input sequence, then the model runs a dedicated forward pass over the image batch using **non-causal (bidirectional) attention** -- image tokens attend to all other image tokens without the causal mask. After this pass, the KV cache contains the image context and subsequent text tokens attend to it normally via causal attention.
+Gemma 4 injects vision tokens via `forwardImageBatch`: image embeddings replace placeholder tokens, then a dedicated forward pass runs with **non-causal (bidirectional) attention** (image tokens attend to all other image tokens without a causal mask). Subsequent text tokens attend to the populated image KV cache causally.

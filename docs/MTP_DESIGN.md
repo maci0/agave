@@ -1,21 +1,15 @@
 # DS V4 Flash MTP Implementation Design
 
-**Status**: implemented (shared-expert FFN only). Weights load from a caller-supplied safetensors file via `--mtp-model`; they are not bundled in GGUF. Canonical CLI: `src/main.zig` (`--mtp-model`), loader: `src/models/ds4_mtp.zig`, forward: `Ds4Model.mtpForward` (`src/models/deepseek4.zig`).
+**Status**: implemented (shared-expert FFN only). Weights load from a caller-supplied safetensors file via `--mtp-model` (omitted from GGUF). CLI: `src/main.zig` (`--mtp-model`), loader: `src/models/ds4_mtp.zig`, forward: `Ds4Model.mtpForward` (`src/models/deepseek4.zig`).
+**Last updated**: 2026-09-28 (checked per-call cost, depth count, and memory layout against `mtpForward`, `MtpWeights.load`, and `spec_decode.draftMtp`).
 
-**Last updated**: 2026-09-28 (per-call cost, depth-count behavior, and the memory layout checked against `mtpForward`, `MtpWeights.load`, and `spec_decode.draftMtp`).
-
-**Implementation note:** `mtpForward` currently runs MTP layers 0–2 on every call and does not use `depth` to select a single layer. It also runs `main_proj` and `main_norm` once, ahead of the layer loop, and always fills the middle 4096-wide slot of the input from `mtp_hidden_buf` rather than zeros at depth 0. The per-depth sketch below is the intended v1 shape; do not treat the loop-all-layers path as a superseding decision.
-
-Two consequences of that loop, both provable in the code:
-
-- Cost is per call, not per drafted token. `draftMtp` (`src/spec/spec_decode.zig`) calls `mtpForward` once per draft token, chaining each draft on the previous one, and each call runs all three layers. A one-draft round therefore costs the same three layers as a three-draft round.
-- A checkpoint with fewer than three depths is not rejected. `getMtpDepth` returns `n_mtp_layers`, which `Model.setMtpWeights` takes from the loader's `n_depths` (one past the highest `mtp.N` prefix in the file). The per-layer helpers return silently when their tensors are absent (`mtp.get(...) orelse return`), so a file carrying only `mtp.0.*` runs layers 1 and 2 as no-ops and still produces a draft token.
+**Implementation note:** `mtpForward` runs MTP layers 0–2 on every call instead of selecting one layer via `depth`. It runs `main_proj` and `main_norm` once before the layer loop and always fills the middle 4096-wide input slot from `mtp_hidden_buf` rather than zeros at depth 0. The per-depth sketch below is the intended v1 design; do not treat the loop-all-layers path as a superseding decision. Consequences:
+- Cost is per call, not per draft token: `draftMtp` (`src/spec/spec_decode.zig`) calls `mtpForward` once per chained draft token, and each call runs all three layers (a one-draft round costs the same three layers as a three-draft round).
+- Checkpoints with fewer than three depths are accepted: `getMtpDepth` returns `n_mtp_layers`, set by `Model.setMtpWeights` from the loader's `n_depths` (one past the highest `mtp.N` prefix). Per-layer helpers return silently when tensors are absent (`mtp.get(...) orelse return`), so a file with only `mtp.0.*` runs layers 1 and 2 as no-ops and still emits a draft token.
 
 ## Architecture
 
-The DS V4 Flash model has 3 MTP (Multi-Token Prediction) layers that predict
-the next 1-3 tokens in parallel with the target model. Each MTP layer is a
-complete DS V4 decoder layer (MLA attention + MoE FFN + hyper connections).
+DS V4 Flash has 3 MTP (Multi-Token Prediction) layers predicting the next 1-3 tokens in parallel with the target model. Each is a full DS V4 decoder layer (MLA attention + MoE FFN + hyper connections).
 
 ### MTP Forward Pass (per depth d=0,1,2)
 
@@ -40,14 +34,11 @@ Output:
 
 ### Weight Loading
 
-MTP weights live in a separate safetensors file (on the order of 595MB for Flash 0731).
-Pass the path with `--mtp-model`; the loader mmaps the file. GGUF checkpoints omit these tensors.
+MTP weights live in a separate safetensors file (~595MB for Flash 0731), passed via `--mtp-model` and mmapped by the loader. GGUF checkpoints omit these tensors.
 
 ### Tensor Names
 
-`MtpWeights.load` keys every tensor by its checkpoint (HF) name verbatim, so lookups in
-`mtpForward` and its helpers use those names directly. There is no separate internal name.
-Every FP8 weight has a matching `.scale` (E8M0) tensor, also read by name.
+`MtpWeights.load` keys tensors verbatim by checkpoint (HF) name with no internal alias; `mtpForward` and helpers look them up directly. Each FP8 weight has a matching `.scale` (E8M0) tensor, also read by name.
 
 | Name | Shape | Type | Read by `mtpForward` |
 |------|-------|------|:--------------------:|
@@ -72,39 +63,23 @@ Every FP8 weight has a matching `.scale` (E8M0) tensor, also read by name.
 | mtp.2.markov_head.markov_w2.weight | [129280, 256] | BF16 | no |
 | mtp.2.hc_head_{fn,base,scale} | various | F32 | no |
 
-The last four rows are loaded (the loader takes every `mtp.*` tensor) but no code path
-reads them; the output head uses `mtp.2.norm.weight` followed by the main model's shared
-`output.weight` LM head.
+The loader loads all `mtp.*` tensors, but nothing reads the last four rows; the output head uses `mtp.2.norm.weight` then the main model's shared `output.weight` LM head.
 
 ### Memory Layout
 
-`MtpWeights.load` maps the whole safetensors file read-only and shared
-(`posix.mmap`, `src/models/ds4_mtp.zig`); tensor pointers are offsets into that mapping and
-nothing is copied or read eagerly. The mapping is demand-paged, so resident memory is the pages
-`mtpForward` actually touches, not the 595MB file size, and the markov/confidence/`hc_head`
-tensors stay on disk. There is no streaming path and no separate MTP weight budget to reserve.
+`MtpWeights.load` maps the safetensors file read-only shared (`posix.mmap`, `src/models/ds4_mtp.zig`); tensor pointers are offsets into that mapping with no copy or eager read. Demand paging keeps resident memory to touched pages rather than the 595MB file size, leaving markov/confidence/`hc_head` tensors on disk. No streaming path or separate MTP weight budget exists.
 
 ### Performance Estimate (unmeasured projection)
 
-The numbers below are a pre-implementation estimate, not a measurement: MTP has
-never been benchmarked (`docs/BENCHMARKS.md` has no MTP entry). Treat the
-throughput and acceptance figures as a hypothesis to test, not a result.
+Pre-implementation estimate, not a measurement: MTP has never been benchmarked (`docs/BENCHMARKS.md` has no MTP entry). Treat throughput and acceptance figures as hypotheses.
 
-Each MTP forward:
+Per MTP forward:
 - main_proj GEMV: [4096, 12288] × [12288] → ~50M FLOPs
 - Attention GEMVs: ~5 × [~4K, ~4K] → ~80M FLOPs
 - Shared expert FFN: 3 × [2048, 4096] → ~50M FLOPs
 - HC: negligible
-- Total: ~180M FLOPs per MTP depth
-- At 10 GFLOPS (CPU with 14 threads): ~18ms per MTP depth
+- Total: ~180M FLOPs per depth; at 10 GFLOPS (14-thread CPU), ~18ms per depth
 
-3 MTP depths: ~54ms per draft call, and `draftMtp` makes one call per draft token
-Target token: ~770ms
-MTP overhead: 54/770 = 7% for one draft, ~21% for three
-Assumed draft acceptance: ~60% (3 drafts → ~1.8 accepted)
-Projected throughput: 2.8 tokens per 824ms = 3.4 tok/s
+3 MTP depths: ~54ms per draft call (`draftMtp` makes one call per draft token); target token: ~770ms; MTP overhead: 54/770 = 7% for one draft, ~21% for three; assumed acceptance: ~60% (3 drafts → ~1.8 accepted); projected throughput: 2.8 tokens / 824ms = 3.4 tok/s.
 
-As written, each draft call runs all three layers, so a three-draft round costs
-3 × 54ms and the overhead above is ~21%, not 7%. The 54ms-per-token figure holds
-only once the depth loop runs one layer per call. Both numbers are still
-unmeasured.
+As written, each call runs all three layers, so a three-draft round costs 3 × 54ms (~21% overhead, not 7%); 54ms per token holds only once the depth loop runs one layer per call. Both figures remain unmeasured.

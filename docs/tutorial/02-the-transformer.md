@@ -21,19 +21,11 @@ Token 15496     → embed → [2304 floats]  → 35 layers → [2304 floats]  �
                                                                  logits (one per vocab entry)            (",")
 ```
 
-The **hidden state** (the internal vector representation flowing through each layer) is a fixed-size vector (2304 floats = 9 KB) that flows through every layer. Each layer reads its weight matrices (~180 MB total for this model) to transform it.
+The **hidden state** (fixed-size internal vector, 2304 floats = 9 KB) flows through N stacked **transformer layers** (e.g., 35 for Gemma4 E2B, 64 for Qwen3.5 0.8B). Each layer has independent weight matrices (~180 MB total for this model) and two sublayers:
+1. **Attention**: attends to previous tokens
+2. **FFN** (Feed-Forward Network): processes each position independently
 
-Each **transformer layer** has two sublayers:
-1. **Attention**, lets the model look at previous tokens
-2. **FFN** (Feed-Forward Network), processes each position independently
-
-A model has N layers stacked in sequence (e.g., 35 for Gemma4 E2B, 64 for Qwen3.5 0.8B). Each layer has its own **independent weight matrices**, layer 0's attention weights are completely different from layer 15's.
-
-The hidden state vector passes through all N layers, getting progressively refined:
-- **Early layers** tend to learn basic features (syntax, word relationships)
-- **Later layers** learn more abstract ones (reasoning, facts)
-
-Both sublayers use **residual connections** (`output = input + sublayer(input)`) so information flows through unchanged. This prevents the **vanishing gradient problem**, where gradients get exponentially smaller in deep networks during training, making learning impossible.
+Early layers capture basic features (syntax, word relationships); later layers capture abstract ones (reasoning, facts). Both sublayers use **residual connections** (`output = input + sublayer(input)`) so information flows unchanged and gradients do not shrink exponentially during training (**vanishing gradient problem**).
 
 ```mermaid
 flowchart TD
@@ -173,7 +165,7 @@ flowchart LR
     WeightedSum --> Concat --> Wo --> Out
 ```
 
-**What are Q, K, V?** They're three different **linear projections** (matrix-vector multiplies) of the same input hidden state `x`:
+**Q, K, V** are three **linear projections** (matrix-vector multiplies) of the same hidden state `x` using separate learned weight matrices:
 
 ```
 Q = W_q @ x    (Query: "What am I looking for?")
@@ -181,11 +173,7 @@ K = W_k @ x    (Key: "What do I contain?")
 V = W_v @ x    (Value: "What information do I carry?")
 ```
 
-Each token produces its own Q, K, and V by multiplying `x` by three different learned weight matrices. These projections transform the hidden state into three different "views" that serve different roles in the attention mechanism.
-
-This mechanism was introduced in [Attention Is All You Need (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762), the paper that defined the transformer architecture.
-
-The attention score between positions i and j is `Q_i · K_j / sqrt(d)`. After **softmax** normalization (converts raw scores into probabilities that sum to 1.0), these scores weight the V vectors:
+Introduced in [Attention Is All You Need (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762), attention computes `Q_i · K_j / sqrt(d)` between positions `i` and `j`, normalizes scores via **softmax** (probabilities summing to 1.0), and weights the V vectors:
 
 ```
 output = softmax(Q @ K^T / sqrt(d)) @ V
@@ -193,7 +181,7 @@ output = softmax(Q @ K^T / sqrt(d)) @ V
              sqrt(d) = scale factor = 1/sqrt(head_dim, the number of floats per attention head)
 ```
 
-This is **O(n²)** in sequence length, every token attends to every previous token. At 1K tokens that's 1M score computations per head; at 32K tokens it's 1 billion. This is why long-context models are expensive.
+Complexity is **O(n²)** in sequence length (1M score computations per head at 1K tokens; 1B at 32K), making long contexts expensive.
 
 **Worked example**, 3 tokens, head_dim=4, 1 head:
 
@@ -226,13 +214,13 @@ With 20 heads, 20 independent versions of this run in parallel, each
 learning different relationships (syntax, semantics, position, etc.)
 ```
 
-**Causal masking:** During generation, token at position `i` must only attend to positions `≤ i`, it cannot look at future tokens that haven't been generated yet. This is enforced by setting attention scores for future positions to `-∞` before softmax, which zeroes them out. The resulting lower-triangular attention matrix is called a **causal mask**. (Some models like GPT-OSS use a sliding window variant where even-numbered layers only attend to the most recent 128 tokens.)
+**Causal masking:** Position `i` attends only to positions `≤ i` by setting future scores to `-∞` before softmax (zeroing them), forming a lower-triangular **causal mask**. (Models like GPT-OSS add a sliding window on even layers, attending only to the most recent 128 tokens.)
 
-**Output projection:** Every head's weighted-sum output is concatenated back into one `[n_embd]`-wide vector, then passed through one more learned matrix, `W_o` (`attn_output.weight` in the GGUF layout), before the result is added to the residual stream. This final projection mixes information across heads: without it, each head's contribution would stay in its own isolated slice of the output vector.
+**Output projection:** Concatenated head outputs (`[n_embd]`) multiply a learned matrix `W_o` (`attn_output.weight` in GGUF) before entering the residual stream, mixing information across heads.
 
 ### GQA (Grouped Query Attention)
 
-Attention is computed **in parallel** (all heads compute simultaneously, not one after another) across multiple **heads** (independent attention mechanisms, each focusing on different aspects of the input). [GQA (Ainslie et al., 2023)](https://arxiv.org/abs/2305.13245) reduces memory by sharing K/V heads across multiple Q heads. With 16 Q heads and 4 KV heads (as in Qwen3.5), each KV head serves 4 Q heads, cutting KV cache memory by 4×.
+Multiple **heads** run **in parallel**, each focusing on different input aspects. [GQA (Ainslie et al., 2023)](https://arxiv.org/abs/2305.13245) shares K/V heads across Q heads: with 16 Q heads and 4 KV heads (Qwen3.5), each KV head serves 4 Q heads, cutting KV cache memory by 4×.
 
 ```mermaid
 flowchart LR
@@ -306,13 +294,9 @@ Memory: 4× smaller KV cache vs full Multi-Head Attention (MHA)
 
 ### MLA (Multi-head Latent Attention)
 
-[MLA (DeepSeek-AI, 2024)](https://arxiv.org/abs/2405.04434) goes further than GQA, instead of sharing K/V heads, it compresses K and V into a **low-rank latent vector** before generating per-head keys and values. Used by DeepSeek V4 Flash (`src/models/deepseek4.zig`).
+[MLA (DeepSeek-AI, 2024)](https://arxiv.org/abs/2405.04434) compresses K and V through a **low-rank latent vector** before expanding per-head keys and values (used by DeepSeek V4 Flash, `src/models/deepseek4.zig`). While GQA reduces KV cache by sharing heads (4× for 16Q/4KV), it still stores full K and V vectors per head per position; MLA factors K/V through a narrow bottleneck:
 
-**The problem MLA solves:** GQA reduces KV cache by sharing heads (4× with 16Q/4KV). But the cache still stores one full K vector and one full V vector per head per position. MLA compresses further by factoring the K/V computation through a narrow bottleneck.
-
-**How it works:**
-
-1. **Compress**, Project the hidden state into a small **KV latent** vector of dimension `kv_lora_rank` (512 in GLM-4), plus a separate rotary-position component `k_pe` of dimension `qk_rope_head_dim` (64):
+1. **Compress:** Project the hidden state into a **KV latent** of dimension `kv_lora_rank` (512 in GLM-4) plus a shared rotary component `k_pe` of dimension `qk_rope_head_dim` (64):
 
    ```text
    kv_proj = hidden @ W_kv_a          # [n_embd] → [kv_lora_rank + rope_dim]
@@ -320,7 +304,7 @@ Memory: 4× smaller KV cache vs full Multi-Head Attention (MHA)
    k_pe      = kv_proj[kv_lora_rank..]    # position info (shared across heads)
    ```
 
-2. **Expand**, For each of the `n_head` attention heads, project the latent into per-head K_nope and V vectors using small per-head matrices:
+2. **Expand:** Project the latent into per-head `K_nope` and `V` vectors across all `n_head` heads:
 
    ```text
    K_nope[h] = kv_latent @ W_embed_q[h]      # [kv_lora_rank] → [nope_dim] per head
@@ -328,9 +312,9 @@ Memory: 4× smaller KV cache vs full Multi-Head Attention (MHA)
    K[h]      = concat(K_nope[h], k_pe)         # [nope_dim + rope_dim] per head
    ```
 
-3. **Q also uses low-rank factorization**, Q goes through its own compress/expand path (`q_a_proj` → layernorm → `q_b_proj`), reducing the Q projection parameter count.
+3. **Low-rank Q:** Q uses its own compress/expand path (`q_a_proj` → layernorm → `q_b_proj`), cutting Q projection parameters.
 
-4. **RoPE on the rope portion only**, Rotary position encoding is applied only to the `rope_dim` slice of each head's K and Q (`qk_rope_head_dim = 64`), not the full head dimension. The `nope_dim` portion (192) carries position-independent features.
+4. **Partial RoPE:** RoPE applies only to the `rope_dim` slice (`qk_rope_head_dim = 64`) of Q and K; `nope_dim` (192) carries position-independent features.
 
 ```mermaid
 flowchart TD
@@ -380,21 +364,21 @@ flowchart TD
     SDPA_MLA --> Out
 ```
 
-**KV cache trade-off:** A fully absorbed MLA implementation would cache only the latent vector (`kv_lora_rank + rope_dim = 576` floats per position, shared across all heads). Agave's current implementation reconstructs the full per-head K and V from the latent and caches the expanded result (`n_head × (nope_dim + rope_dim) + n_head × v_head_dim = 20×256 + 20×256 = 10,240` floats per position). This trades higher cache memory for simpler attention dispatch, the SDPA kernel sees standard per-head K/V arrays identical to GQA, so no attention-kernel changes are needed. A future absorbed-KV path would cut cache memory by ~18× at the cost of re-expanding the latent for every cached position during every attention computation.
+**KV cache trade-off:** Fully absorbed MLA caches only the shared latent (`kv_lora_rank + rope_dim = 576` floats/position). Agave currently caches expanded per-head K and V (`n_head × (nope_dim + rope_dim) + n_head × v_head_dim = 20×256 + 20×256 = 10,240` floats/position) so standard GQA SDPA kernels run unchanged. An absorbed-KV path would cut cache memory by ~18× at the cost of re-expanding cached positions during attention.
 
 **Implementation:** [`src/models/deepseek4.zig`](../../src/models/deepseek4.zig) (MLA with compressed KV).
 
 ### SDPA (Scaled Dot-Product Attention)
 
-SDPA is the core attention computation, extracted into a shared **kernel** (a single computational function that runs on the CPU or GPU) (`src/ops/attention.zig`):
+SDPA is the shared attention **kernel** (`src/ops/attention.zig`):
 
 ```
 SDPA(Q, K, V, scale) = softmax(Q @ K^T * scale) @ V
 ```
 
-The implementation handles KV cache append, GQA head mapping, sliding window, attention sinks, and KV cache quantization, all dispatched to the active backend.
+It handles KV cache append, GQA head mapping, sliding window, attention sinks, and KV cache quantization across backends.
 
-**[FlashAttention (Dao et al., 2022)](https://arxiv.org/abs/2205.14135)** is an optimization that computes attention in **tiles** (small rectangular blocks of the attention matrix processed one at a time) using **online softmax** (incrementally updating the softmax result as new tiles arrive, avoiding the need to store all scores at once), never **materializing** (allocating memory for and storing) the full scores matrix. Metal and CUDA backends implement [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691); the CPU backend uses a **SIMD-vectorized** (using Single Instruction Multiple Data, processing multiple values at once with one CPU instruction) **fallback** (alternative implementation used when the primary method isn't available).
+**[FlashAttention (Dao et al., 2022)](https://arxiv.org/abs/2205.14135)** computes attention in **tiles** using **online softmax** (updating softmax incrementally per tile), avoiding **materializing** the full score matrix. Metal and CUDA implement [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691); CPU uses a **SIMD-vectorized** fallback.
 
 ```mermaid
 flowchart TD
@@ -451,21 +435,21 @@ flowchart TD
 | iRoPE | Llama 4 | Q/K rotation | Interleaved RoPE (local) and NoPE (global) layers |
 | Chunked Attention | Llama 4 | SDPA | Local layers attend within fixed-size chunks |
 
-**iRoPE (interleaved RoPE)** (Llama 4): Alternates between local layers with standard RoPE and global NoPE layers that skip rotation entirely. A layer is NoPE when `(layer_id + 1) % nope_interval == 0` (default interval 4, so layers 3, 7, 11, … are global). Local layers use **chunked attention**, each token only attends within a fixed-size chunk, reducing cost to O(chunk²) instead of O(n²). NoPE global layers attend to the full sequence and apply learned **temperature scaling** to Q vectors, giving the model position-independent global context at periodic checkpoints. See [`src/models/llama4.zig`](../../src/models/llama4.zig). Llama 4 also uses Mixture-of-Experts routing (top-1 with an optional shared expert; some layers fall back to dense FFN when no router tensor is present, see [Chapter 3](03-feed-forward-networks.md)).
+**iRoPE (interleaved RoPE)** (Llama 4): Alternates local RoPE layers with global NoPE layers (skipping rotation when `(layer_id + 1) % nope_interval == 0`; default interval 4, so layers 3, 7, 11, and every fourth layer are global). Local layers use **chunked attention** (fixed-size chunks, O(chunk²) instead of O(n²)); global NoPE layers attend to the full sequence with learned Q **temperature scaling** for position-independent global context. See [`src/models/llama4.zig`](../../src/models/llama4.zig). Llama 4 also uses MoE routing (top-1 with an optional shared expert; layers without a router tensor use dense FFN, see [Chapter 3](03-feed-forward-networks.md)).
 
-**Per-Head QK Normalization** (Gemma3, Qwen3.5): RMS-normalizes Q and K per head before computing scores, stabilizing attention regardless of embedding **magnitude** (the size/scale of the values, how large the numbers are).
+**Per-Head QK Normalization** (Gemma3, Qwen3.5): RMS-normalizes Q and K per head before scoring, stabilizing attention across embedding magnitudes.
 
-**Sliding Window** (GPT-OSS): Even layers attend only to the most recent 128 tokens. Odd layers attend to the full sequence. This halves KV cache cost while maintaining global context through **alternation** (switching back and forth between limited and full attention across layers).
+**Sliding Window** (GPT-OSS): Even layers attend only to the last 128 tokens; odd layers attend globally, halving KV cache cost while keeping global context through alternation.
 
-**Attention Sinks** (GPT-OSS): A learned per-head **scalar** (single number, not a vector) logit **prepended** (added to the beginning) to attention scores. Acts as a "sink" that absorbs excess probability, preventing **over-concentration** (too much attention weight) on early positions.
+**Attention Sinks** (GPT-OSS): A learned per-head **scalar** logit prepended to scores absorbs excess probability, preventing over-concentration on early positions.
 
-**Sigmoid Gate** (Qwen3.5): After SDPA, output is gated **element-wise** (applied independently to each element, not as a matrix operation) by `sigmoid(gate)`, giving learned per-element control over how much attention output reaches the **residual stream** (the main path through the model where outputs accumulate via residual connections `output = input + sublayer(input)`).
+**Sigmoid Gate** (Qwen3.5): Multiplies SDPA output **element-wise** by `sigmoid(gate)`, controlling how much attention output enters the **residual stream** (`output = input + sublayer(input)`).
 
-**Logit Softcapping** (Gemma3): `tanh(logits / cap) * cap`, **soft-clamps** (gently constrains via a smooth curve, unlike hard clamping which abruptly cuts off) final logits to `[-cap, +cap]`, preventing extreme values while **preserving relative ordering** (keeping the same rank order, if A > B before, then A > B after).
+**Logit Softcapping** (Gemma3): `tanh(logits / cap) * cap` smoothly bounds final logits to `[-cap, +cap]`, preventing extremes while preserving rank order.
 
 ## RoPE (Rotary Position Encoding)
 
-Transformers are **position-agnostic** by default (they don't know the order of tokens), without position information, "the cat sat" and "sat the cat" look identical. Earlier models added absolute position embeddings (e.g., "this is position 5"), but [RoPE (Su et al., 2021)](https://arxiv.org/abs/2104.09864) encodes position through **rotation** because it has a key geometric property: **the angle difference between two rotated vectors depends only on their relative distance, not their absolute positions**.
+Transformers are **position-agnostic** by default: without position data, "the cat sat" and "sat the cat" look identical. Rather than adding absolute position embeddings, [RoPE (Su et al., 2021)](https://arxiv.org/abs/2104.09864) encodes position by **rotation**, so the angle difference between two rotated vectors depends only on relative distance, not absolute position.
 
 ```mermaid
 flowchart LR
@@ -522,9 +506,9 @@ flowchart LR
     R0 & R1 & R2 & R3 --> Out
 ```
 
-When we rotate Q at position `i` by angle `θ_i` and K at position `j` by angle `θ_j`, their dot product includes a term `cos(θ_i - θ_j)`. Since angles are proportional to position (`θ = pos × freq`), the difference `θ_i - θ_j = (i - j) × freq` captures the *relative* distance `(i - j)` between tokens. This means attention naturally focuses on how far apart tokens are, not where they appear absolutely, which is what matters for language ("the cat" should attend the same way whether it's at the start or middle of a sentence).
+Rotating Q at position `i` by `θ_i` and K at position `j` by `θ_j` puts `cos(θ_i - θ_j)` into their dot product. With `θ = pos × freq`, `θ_i - θ_j = (i - j) × freq` encodes *relative* distance `(i - j)`, so "the cat" attends identically anywhere in a sentence.
 
-**How it works:** RoPE rotates Q and K vectors in 2D planes using standard **rotation matrices** (mathematical transformations that rotate vectors by an angle without changing their length):
+RoPE rotates Q and K in 2D planes without changing vector length:
 
 ```
 freq[i] = 1 / (theta ^ (2i / rope_dim))
@@ -534,7 +518,7 @@ x'[i]        = x[i] * cos(angle) - x[i + half] * sin(angle)
 x'[i + half] = x[i] * sin(angle) + x[i + half] * cos(angle)
 ```
 
-Each pair of dimensions `[i, i+rope_dim/2]` forms a 2D plane rotated by `angle`. Different planes use different frequencies (lower dimensions rotate faster, higher dimensions rotate slower), giving the model a range of **"wavelengths"** (cycles per distance, like how light has different wavelengths for different colors) to detect patterns at different distances.
+Each pair `[i, i+rope_dim/2]` forms a 2D plane rotated by `angle`. Lower dimensions rotate faster and higher dimensions slower, providing multiple wavelengths to detect patterns across distances.
 
 **RoPE Rotation Visualization:**
 
@@ -558,7 +542,7 @@ Dot product Q₁ · K₂ includes cos(θ₁ - θ₂) terms → relative distance
 Key insight: Attention score depends on distance between positions, not absolute positions
 ```
 
-Higher theta values produce lower-frequency rotations for better long-range discrimination (allowing the model to handle longer sequences):
+Higher theta produces slower rotations for better long-range discrimination:
 
 | Model | theta | Effect |
 | :--- | :--- | :--- |
@@ -567,18 +551,18 @@ Higher theta values produce lower-frequency rotations for better long-range disc
 | Gemma3 | 1,000,000 | Very long context |
 | Qwen3.5 | 10,000,000 | Ultra-long context |
 
-**Partial RoPE**: Some models (Qwen3.5, Nemotron-H) only rotate a subset of dimensions (e.g., first 78 out of 128), leaving the rest for non-positional features.
+**Partial RoPE**: Some models (Qwen3.5, Nemotron-H) rotate only a subset of dimensions (e.g., first 78 of 128), leaving the rest for non-positional features.
 
 ## RMS Normalization
 
-RMSNorm stabilizes the forward pass by normalizing each vector to **unit RMS** (Root Mean Square, scaling so the average squared value equals 1):
+RMSNorm stabilizes the forward pass by scaling each vector to **unit RMS** (Root Mean Square, mean squared value = 1):
 
 ```
 rmsNorm(x, weight, eps) = x / sqrt(mean(x²) + eps) * weight
        where eps = epsilon, a tiny constant (e.g., 1e-6) to prevent division by zero
 ```
 
-Unlike **LayerNorm** (an older normalization method that also subtracts the mean), RMSNorm has no mean subtraction, simpler and empirically just as effective. Every layer applies RMSNorm **before** attention and before FFN (**pre-norm**, normalizing the input to each sublayer). Some models add **post-norms** (normalizing the output after the sublayer, as in Gemma3) or per-head QK norms (Gemma3, Qwen3.5).
+Unlike **LayerNorm**, RMSNorm omits mean subtraction: simpler and empirically equivalent. Every layer applies **pre-norm** RMSNorm before attention and FFN; some models add **post-norms** (Gemma3) or per-head QK norms (Gemma3, Qwen3.5).
 
 ```mermaid
 flowchart TD
@@ -633,15 +617,15 @@ flowchart TD
     end
 ```
 
-**L2 Normalization** is unit-norm without **learnable weights** (parameters that the model adjusts during training, L2 norm just scales to unit length, doesn't multiply by learned values): `x[i] /= sqrt(sum(x²) + eps)`. Used by **DeltaNet** (a linear-complexity alternative to attention covered in [Chapter 6](06-state-space-models.md#deltanet-qwen35)) to normalize Q and K before the recurrence.
+**L2 Normalization** scales to unit length without learnable weights: `x[i] /= sqrt(sum(x²) + eps)`. Used by **DeltaNet** (linear-complexity attention alternative, [Chapter 6](06-state-space-models.md#deltanet-qwen35)) to normalize Q and K before its recurrence.
 
 ---
 
 ## GEMV vs GEMM (Decode vs Prefill)
 
-During **decode** (one token at a time), each weight matrix computes one output vector: `y = W @ x`. This is a **GEMV** (General Matrix-Vector multiply), bandwidth-bound because each weight element is loaded from memory, multiplied once, and discarded. For a 2560×2560 matrix in Q4_0 (4-bit), that's ~3.3 MB of weights read for a single GEMV, producing just 2560 output floats. On a system with 400 GB/s memory bandwidth, this takes ~8 µs, during which the CPU/GPU does only 6.5M multiply-adds. The hardware could do 100× more math in the same time, but it's starved for data.
+During **decode** (1 token at a time), `y = W @ x` is a **GEMV** (General Matrix-Vector multiply): bandwidth-bound because each weight is loaded, used once, and discarded. A 2560×2560 Q4_0 (4-bit) matrix reads ~3.3 MB to produce 2560 floats. At 400 GB/s, that takes ~8 µs for only 6.5M multiply-adds, leaving the hardware 100× underutilized on math.
 
-During **prefill** (processing the entire prompt), all N prompt tokens can be processed through each layer together. The GEMV becomes a **GEMM** (General Matrix-Matrix multiply): `Y[N×out] = X[N×in] @ W[out×in]^T`. The key difference: each weight row is loaded once and multiplied against N input vectors. This gives **N× bandwidth savings**, the same weight data does N× more useful work.
+During **prefill**, batching all N prompt tokens turns GEMV into **GEMM** (General Matrix-Matrix multiply): `Y[N×out] = X[N×in] @ W[out×in]^T`. Each weight row loads once and multiplies N vectors, giving **N× bandwidth savings**.
 
 ```
 GEMV (decode, 1 token):   load weight row → 1 dot product  → discard
@@ -649,7 +633,7 @@ GEMM (prefill, N tokens): load weight row → N dot products → discard
                                              ↑ N× more compute per byte loaded
 ```
 
-With N=200 tokens, GEMM has 200× higher **arithmetic intensity** (compute-to-memory ratio), shifting the bottleneck from memory bandwidth to compute throughput. This is why batched prefill is dramatically faster for long prompts.
+At N=200 tokens, **arithmetic intensity** (compute-to-memory ratio) rises 200×, shifting the bottleneck from memory bandwidth to compute and accelerating long prompts.
 
 ```mermaid
 flowchart LR
@@ -686,14 +670,14 @@ flowchart LR
     GEMV -->|"N=200 prompt tokens\n→ 200× more useful\nwork per memory load"| GEMM
 ```
 
-**Chunked prefill** (`--prefill-batch-size N`, default 512) splits long prompts into fixed-size chunks. Each chunk is one batched pass through all layers. Memory overhead is bounded by the chunk size, not the full prompt length.
+**Chunked prefill** (`--prefill-batch-size N`, default 512) splits long prompts into fixed-size batched chunks, bounding memory overhead to chunk size rather than prompt length.
 
 ## Gotchas
 
-- **GPU sync before argmax**: After the final GEMV (vocab projection), logits are written by the GPU. CPU argmax must call `be.sync()` first, without it, you read stale data on UMA platforms.
-- **KV cache overflow**: The cache has a fixed context size. Models must call `ensureKvBlock()` before each forward to allocate new blocks. If the cache is full, return `error.KVCacheFull` (or evict via `--kv-eviction`).
-- **RoPE dim mismatch**: Some models rotate only a fraction of head_dim (`rope_dim` in `src/backend/kernels/cpu/rope.zig`, e.g. Gemma4 global layers: 25%). The non-rotated dimensions carry non-positional features, don't zero them, and don't assume `rope_dim == head_dim` when wiring a new architecture.
-- **GQA kv head mismatch**: GQA head grouping is a plain integer division, `hpg = n_head / n_head_kv` (`src/ops/attention.zig`). `src/models/qwen35.zig` asserts `n_head % n_head_kv == 0` at model construction, but `std.debug.assert` compiles out in `ReleaseFast`. A GGUF with a wrong `attention.head_count_kv` value that isn't an exact divisor of `head_count` won't crash in production, it'll quietly compute the wrong Q-to-KV head grouping and produce degraded output with no error.
+- **GPU sync before argmax**: GPU writes logits asynchronously after vocab projection; CPU argmax must call `be.sync()` first or UMA platforms read stale data.
+- **KV cache overflow**: Fixed context size requires calling `ensureKvBlock()` before each forward; when full, return `error.KVCacheFull` (or evict via `--kv-eviction`).
+- **RoPE dim mismatch**: Some models rotate only a fraction of `head_dim` (`rope_dim` in `src/backend/kernels/cpu/rope.zig`, e.g., Gemma4 global layers: 25%). Leave non-rotated dimensions intact and do not assume `rope_dim == head_dim`.
+- **GQA kv head mismatch**: Head grouping uses integer division `hpg = n_head / n_head_kv` (`src/ops/attention.zig`). `src/models/qwen35.zig` checks `n_head % n_head_kv == 0` with `std.debug.assert`, which compiles out in `ReleaseFast`; a GGUF whose `attention.head_count_kv` does not evenly divide `head_count` silently produces wrong head grouping and degraded output.
 
 **In the code:** [src/ops/attention.zig](../../src/ops/attention.zig) (SDPA), [src/backend/kernels/cpu/rope.zig](../../src/backend/kernels/cpu/rope.zig) (RoPE), [src/backend/kernels/cpu/norm.zig](../../src/backend/kernels/cpu/norm.zig) (RMSNorm, L2Norm), [src/backend/kernels/cpu/sdpa.zig](../../src/backend/kernels/cpu/sdpa.zig) (CPU FlashAttention), [src/backend/cpu.zig](../../src/backend/cpu.zig) (CPU GEMM), [src/backend/kernels/metal/gemm.metal](../../src/backend/kernels/metal/gemm.metal) (Metal GEMM), [src/backend/kernels/cuda/gemm_q8_0.zig](../../src/backend/kernels/cuda/gemm_q8_0.zig) (CUDA GEMM)
 
@@ -713,66 +697,66 @@ out     = Wo @ concat(attn heads)
 
 ## Glossary
 
-**attention**, A mechanism that lets each token decide which previous tokens to focus on by computing similarity scores.
+**attention**: Mechanism that weights previous tokens by similarity scores.
 
-**attention head**, One independent attention computation; multiple heads run in parallel, each learning different relationships.
+**attention head**: One independent attention computation; multiple heads run in parallel to capture different relationships.
 
-**attention sinks**, Learned per-head scalar values that absorb excess attention probability, preventing over-concentration on early positions.
+**attention sinks**: Learned per-head scalar logits that absorb excess attention probability, preventing over-concentration on early positions.
 
-**causal mask**, A constraint that prevents tokens from attending to future positions, enforced by setting future scores to −∞.
+**causal mask**: Constraint preventing tokens from attending to future positions by setting future scores to −∞.
 
-**chunked attention**, An attention variant where each token only attends within a fixed-size chunk, reducing cost from O(n²) to O(chunk²); used by Llama 4 local layers.
+**chunked attention**: Variant where tokens attend only within fixed-size chunks (O(chunk²) instead of O(n²)); used in Llama 4 local layers.
 
-**decode**, Generating tokens one at a time in the autoregressive loop (GEMV, sequential).
+**decode**: Autoregressive token-by-token generation (GEMV, sequential).
 
-**FlashAttention**, An optimization that computes attention in tiles using online softmax, avoiding materializing the full score matrix.
+**FlashAttention**: Tiled attention using online softmax so the full score matrix is never materialized.
 
-**GEMM (General Matrix-Matrix multiply)**, Multiplying a weight matrix by multiple vectors at once; more compute-efficient per byte loaded.
+**GEMM (General Matrix-Matrix multiply)**: Multiplying a weight matrix by multiple vectors at once for higher compute per byte loaded.
 
-**GQA (Grouped Query Attention)**, An optimization that shares K/V heads across multiple Q heads to reduce KV cache memory.
+**GQA (Grouped Query Attention)**: Sharing K/V heads across multiple Q heads to reduce KV cache memory.
 
-**HBM (High Bandwidth Memory)**, Off-chip DRAM on GPUs; fast but slower than on-chip SRAM.
+**HBM (High Bandwidth Memory)**: Off-chip GPU DRAM; slower than on-chip SRAM.
 
-**hidden state**, The fixed-size internal vector representation that flows through each transformer layer, being progressively refined.
+**hidden state**: Fixed-size vector flowing through and refined by each transformer layer.
 
-**iRoPE (interleaved RoPE)**, Llama 4's attention pattern that alternates between local layers with standard RoPE and global NoPE layers that skip rotation.
+**iRoPE (interleaved RoPE)**: Llama 4 pattern alternating local RoPE layers with global NoPE layers.
 
-**kernel (compute)**, A single computational function dispatched to run on CPU or GPU hardware.
+**kernel (compute)**: Single computational function dispatched to CPU or GPU hardware.
 
-**L2 normalization**, Scaling a vector to unit length (norm = 1) without learned weights.
+**L2 normalization**: Scaling a vector to unit length (norm = 1) without learned weights.
 
-**linear projection**, A matrix-vector multiply that transforms a vector into a different representation.
+**linear projection**: Matrix-vector multiply transforming a vector into another representation.
 
-**MHA (Multi-Head Attention)**, Standard attention where each Q head has its own dedicated K and V heads.
+**MHA (Multi-Head Attention)**: Standard attention where every Q head has dedicated K and V heads.
 
-**MLA (Multi-head Latent Attention)**, An attention variant that projects the hidden state into a small shared latent vector, then expands it into per-head K and V via small per-head matrices. Reduces the KV projection parameter count and, in an absorbed implementation, the KV cache size. Used by GLM-4 and DeepSeek V2/V3.
+**MLA (Multi-head Latent Attention)**: Projects hidden state into a shared latent vector, then expands into per-head K and V via small per-head matrices, reducing KV parameters and (when absorbed) KV cache size. Used by GLM-4 and DeepSeek V2/V3.
 
-**NoPE (No Position Encoding)**, An attention layer that skips rotary position encoding entirely, attending to the full sequence with position-independent Q/K vectors and learned temperature scaling.
+**NoPE (No Position Encoding)**: Attention layer skipping RoPE, attending globally with learned Q temperature scaling.
 
-**online softmax**, Incrementally computing softmax as tiles arrive, without storing all scores in memory at once.
+**online softmax**: Computing softmax incrementally per tile without holding all scores in memory.
 
-**prefill**, Processing all prompt tokens at once through the model (GEMM, batched).
+**prefill**: Batched pass over all prompt tokens (GEMM).
 
-**Q (Query) / K (Key) / V (Value)**, Linear projections of the hidden state used in attention: Q = what this token looks for, K = what it contains, V = information it carries.
+**Q (Query) / K (Key) / V (Value)**: Linear projections of hidden state: Q = what to look for, K = what a token contains, V = information carried.
 
-**residual connection**, Adding the input directly to the sublayer output (`output = input + sublayer(input)`), preserving information flow.
+**residual connection**: Adding input directly to sublayer output (`output = input + sublayer(input)`).
 
-**RMSNorm (Root Mean Square Normalization)**, Scales a vector so its average squared value equals 1, then applies learned weights.
+**RMSNorm (Root Mean Square Normalization)**: Scales a vector to mean squared value 1, then applies learned weights.
 
-**RoPE (Rotary Position Encoding)**, A position encoding method that rotates Q and K vectors by position-dependent angles, encoding relative distance.
+**RoPE (Rotary Position Encoding)**: Rotates Q and K by position-dependent angles so dot products encode relative distance.
 
-**SDPA (Scaled Dot-Product Attention)**, The core attention formula: softmax(Q·Kᵀ/√d)·V, extracted as a reusable kernel.
+**SDPA (Scaled Dot-Product Attention)**: Core attention kernel: softmax(Q·Kᵀ/√d)·V.
 
-**SIMD (Single Instruction Multiple Data)**, Processing multiple values simultaneously with one CPU instruction.
+**SIMD (Single Instruction Multiple Data)**: Processing multiple values simultaneously with one CPU instruction.
 
-**sliding window attention**, An attention variant where each layer only attends to the most recent N tokens instead of the full sequence.
+**sliding window attention**: Variant attending only to the most recent N tokens instead of the full sequence.
 
-**softmax**, A function that converts a vector of raw scores into probabilities summing to 1.0.
+**softmax**: Converts raw scores into probabilities summing to 1.0.
 
-**SRAM (Static RAM)**, Fast on-chip memory used for caches and registers on GPUs.
+**SRAM (Static RAM)**: Fast on-chip GPU memory for caches and registers.
 
-**transformer layer**, A processing unit consisting of an attention sublayer and a feed-forward network sublayer, stacked N times.
+**transformer layer**: Attention sublayer plus FFN sublayer, stacked N times.
 
-**UMA (Unified Memory Architecture)**, A system where CPU and GPU share the same physical memory (e.g., Apple Silicon).
+**UMA (Unified Memory Architecture)**: System where CPU and GPU share physical memory (e.g., Apple Silicon).
 
-**VRAM (Video RAM)**, GPU-attached memory for model weights and intermediate data.
+**VRAM (Video RAM)**: GPU-attached memory for weights and intermediate data.

@@ -1,16 +1,12 @@
 # Megakernel Implementation
 
-**Status**: Tier 1 (fused FFN) is what `--megakernel` enables. Tier 2/3 kernels and dispatch helpers exist; model forward paths do not call them.
-**Last verified**: 2026-09-27 (tier status, kernel inventory, kernel and file counts, `ModelDesc` fields, and the `--megakernel` arch/backend gate checked against source; the throughput table is from the run recorded on it).
+**Status**: `--megakernel` enables Tier 1 (fused FFN). Tier 2/3 kernels and dispatch helpers exist, but model forward paths do not call them.
+**Last verified**: 2026-09-27 (tier status, kernel/file counts, `ModelDesc` fields, and `--megakernel` arch/backend gate checked against source; throughput table from the recorded run).
 
-Fused GPU kernels that eliminate per-layer dispatch overhead. Three-tier system:
-1. **Fused FFN** (active): 3→1 dispatch per FFN layer. Up to +93% short decode.
-2. **True Megakernel** (hand-written): single dispatch for ALL layers. 4 Metal + 3 CUDA + 1 ROCm per-model files. Only the Metal ones implement attention; the CUDA and ROCm ones are scaffolds. Dispatch functions exist; not wired through `--megakernel`.
-3. **Composed Megakernel** (auto-generated): `mega_compose.zig` generates MSL from model metadata at runtime. Not selected by `--megakernel`.
-
-Enable fused FFN with `--megakernel`.
-
-Inspired by [Luce Megakernel](https://github.com/Luce-Org/luce-megakernel) which achieved 3.4× prefill and 1.55× decode speedup on Qwen 3.5-0.8B.
+Three-tier fused GPU kernel system eliminating per-layer dispatch overhead (inspired by [Luce Megakernel](https://github.com/Luce-Org/luce-megakernel), 3.4× prefill and 1.55× decode on Qwen 3.5-0.8B):
+1. **Fused FFN** (active via `--megakernel`): 3→1 dispatch per FFN layer; up to +93% short decode.
+2. **True Megakernel** (hand-written): single dispatch for all layers; 4 Metal + 3 CUDA + 1 ROCm files. Only Metal implements attention (CUDA/ROCm are scaffolds). Dispatch helpers exist; not wired to `--megakernel`.
+3. **Composed Megakernel** (auto-generated): `mega_compose.zig` generates MSL from metadata at runtime; not selected by `--megakernel`.
 
 ## CLI
 
@@ -19,11 +15,11 @@ agave model.gguf --megakernel "prompt"     # Fused FFN (active)
 agave model.gguf "prompt"                  # Standard dispatch (default)
 ```
 
-`--megakernel` CLI gate (`src/main.zig`): Qwen 3.5 and Gemma 4 on Metal; Qwen 3.5 on CUDA. Other arches/backends error out (including ROCm), even where Tier 2 kernel files exist.
+`--megakernel` CLI gate (`src/main.zig`): Qwen 3.5 and Gemma 4 on Metal; Qwen 3.5 on CUDA. Other arches/backends error (including ROCm), even where Tier 2 files exist.
 
 ## Tier 1: Fused FFN Kernels (Active)
 
-Fuses gate GEMV + up GEMV + activation into a single dispatch per FFN layer. Saves 2 dispatches per layer (48-84 saved per token depending on model).
+Fuses gate GEMV + up GEMV + activation into one dispatch per FFN layer (saves 2 dispatches/layer, 48-84 per token).
 
 ### Metal: 13 kernels in `megakernel.metal`
 
@@ -39,15 +35,11 @@ Fuses gate GEMV + up GEMV + activation into a single dispatch per FFN layer. Sav
 | `fused_ffn_gate_up_gelu_q5_k` | GELU | Q5_K | Gemma 4 |
 | `fused_ffn_gate_up_gelu_q6_k` | GELU | Q6_K | Gemma 4 |
 | `fused_ffn_gate_up_gelu_q4_0` | GELU | Q4_0 | Gemma 4 |
-| `fused_ffn_gate_up_silu_mlx_q4` | SiLU | MLX_Q4 | Compiled; no model forward path dispatches it (the `--megakernel` gate admits only Qwen 3.5/Gemma 4, and DS4 fused FFN is off, see below) |
-| `fused_ffn_gate_up_clamped_silu_q2_k` | clamped SiLU | Q2_K | DeepSeek V4 (compiled, not dispatched, see below) |
-| `fused_ffn_gate_up_clamped_silu_mxfp4` | clamped SiLU | MXFP4 | DeepSeek V4 (compiled, not dispatched, see below) |
+| `fused_ffn_gate_up_silu_mlx_q4` | SiLU | MLX_Q4 | Compiled, not dispatched (`--megakernel` admits only Qwen 3.5/Gemma 4; DS4 fused FFN is off) |
+| `fused_ffn_gate_up_clamped_silu_q2_k` | clamped SiLU | Q2_K | DeepSeek V4 (compiled, not dispatched; see below) |
+| `fused_ffn_gate_up_clamped_silu_mxfp4` | clamped SiLU | MXFP4 | DeepSeek V4 (compiled, not dispatched; see below) |
 
-Both clamped-SiLU kernels compile into pipelines, but no forward path reaches them:
-`Ds4Model.ffnLayer` sets `const use_fused = false` (`src/models/deepseek4.zig`), so DS4
-runs the 3-phase unfused gate/up/clampedSiluMul path. The constant disables MXFP4
-(Metal compiler issue) and Q2_K (quantization too aggressive for coherent output)
-together, so there is no runtime switch to turn either on.
+Both clamped-SiLU kernels compile, but `Ds4Model.ffnLayer` (`src/models/deepseek4.zig`) sets `const use_fused = false`, running the 3-phase unfused gate/up/clampedSiluMul path. That constant disables MXFP4 (Metal compiler issue) and Q2_K (quantization too aggressive for coherent output) together, with no runtime switch.
 
 ### CUDA: 4 kernel files (Q8_0, Q4_K, Q5_K, Q6_K)
 
@@ -63,11 +55,11 @@ SiLU for Q8_0/Q4_K/Q5_K/Q6_K, GELU for Q8_0. PTX compiled and appended to `all.p
 | Gemma 4 E2B | Q4_K_M (100 tok) | 12.4 tok/s | 12.7 tok/s | +2% |
 | Gemma 4 E2B | Q4_K_M (prefill) | 2206 ms | 1702 ms | **−23%** |
 
-The +93% short-decode result comes from Q4_K_M mixed quant, with Q5_K/Q6_K fused kernels, ALL FFN layers use the fused path. Largest effect at short sequences where dispatch overhead dominates.
+With Q5_K/Q6_K fused kernels, every FFN layer in Q4_K_M mixed quant uses the fused path; short sequences gain most (+93%) where dispatch overhead dominates.
 
 ## Tier 2: True Megakernels (Architecture Built)
 
-Single GPU dispatch for ALL layers. Uses composable building blocks with atomic grid sync between stages.
+Single GPU dispatch for all layers using composable building blocks and atomic grid sync.
 
 ### Composable Building Blocks (`mega_common.metal`, 752 lines)
 
@@ -107,21 +99,18 @@ The `mega_sdpa_inline` block supports:
 
 ### Integration Status
 
-True megakernel sources compile and `dispatchMegakernel*` helpers exist on Metal, CUDA, and ROCm (signature tests only). Model forward paths never call them: `--megakernel` sets `megakernel_enabled` and the FFN layer uses fused gate+up+activation (Tier 1). Paged KV, DeltaNet recurrence, and Qwen 3.5 Q+gate deinterleave still go through standard per-op dispatch.
+Sources compile and `dispatchMegakernel*` helpers exist on Metal, CUDA, and ROCm (signature tests only), but model forward paths never call them: `--megakernel` sets `megakernel_enabled` for Tier 1 fused FFN only. Paged KV, DeltaNet recurrence, and Qwen 3.5 Q+gate deinterleave use standard per-op dispatch.
 
-Known limitations of hand-written megakernels:
-- Qwen 3.5: Q+gate deinterleave, per-head QK norms, sigmoid gate not yet in megakernel
-- Gemma 4: Sliding-window vs global attention layers have different head dims
-- Paged KV cache incompatible with flat KV arrays in megakernel (needs flat allocation mode)
-- CUDA/ROCm `mega_qwen35_q8.zig` and `mega_gemma_{q8,q4k}.zig`: attention is a
-  scaffold, not an implementation. The kernels feed `q_buf` straight into the output
-  projection and never touch the KV cache, so they are not correct forward passes and
-  must not be dispatched.
-- DeltaNet SSM: sequential recurrence dependencies don't parallelize across TGs
+Known limitations:
+- Qwen 3.5: Q+gate deinterleave, per-head QK norms, and sigmoid gate are not in the megakernel.
+- Gemma 4: sliding-window vs global attention layers differ in head dims.
+- Paged KV cache is incompatible with flat KV arrays in the megakernel (needs flat allocation mode).
+- CUDA/ROCm `mega_qwen35_q8.zig` and `mega_gemma_{q8,q4k}.zig`: attention is a scaffold feeding `q_buf` straight to output projection without writing the KV cache; not valid forward passes and must not be dispatched.
+- DeltaNet SSM: sequential recurrence does not parallelize across TGs.
 
 ## Tier 3: Composed Megakernels (Auto-Generated)
 
-Tier 3 eliminates the need to hand-write per-model megakernel files. The `mega_compose.zig` module generates model-specific MSL source code at runtime from model metadata, then the Metal backend compiles it via `newLibraryWithSource`.
+`mega_compose.zig` generates model-specific MSL at runtime from model metadata, avoiding hand-written per-model files; Metal compiles it via `newLibraryWithSource`.
 
 ### Architecture
 
@@ -154,19 +143,17 @@ Model Metadata (GGUF/SafeTensors)
 
 ### What the Composer Handles Automatically
 
-The composer reads the `ModelDesc` and selects the correct building block for each stage:
-
-- **Quant dispatch**: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 -- selects the correct `mega_gemv_*` function
-- **Activation**: SiLU, GELU, ReLU-squared -- selects correct activation call (`mega_silu_mul`, `mega_gelu_mul`, `mega_relu_squared`)
-- **Layer types**: attention, DeltaNet, MoE, FFN-only -- attention layers get SDPA, others skip
+From `ModelDesc`, the composer selects building blocks per stage:
+- **Quant dispatch**: Q8_0, Q4_K, Q5_K, Q6_K, Q4_0 (`mega_gemv_*`)
+- **Activation**: SiLU (`mega_silu_mul`), GELU (`mega_gelu_mul`), ReLU-squared (`mega_relu_squared`)
+- **Layer types**: attention (gets SDPA), DeltaNet, MoE, FFN-only (skips SDPA)
 - **Residual pattern**: fused (Qwen `addRmsNorm`) or separate (Gemma `add` + `norm`)
 - **Post-attention norm**: optional fused `mega_add_rms_norm`
-- **Inline SDPA**: KV cache append via `mega_kv_append_f32` or `mega_kv_append_tq`, online softmax, sparse V, GQA
-- **TurboQuant+**: via `mega_kv_append_tq` and `mega_sdpa_inline` building blocks
+- **Inline SDPA & TurboQuant+**: KV append (`mega_kv_append_f32` or `mega_kv_append_tq`), online softmax, sparse V, GQA, and `mega_sdpa_inline`
 
 ### Adding a New Model
 
-Adding megakernel support for a new model requires only a `ModelDesc` -- no MSL or shader code:
+Define a `ModelDesc` with no MSL or shader code:
 
 ```zig
 const mega_compose = @import("backend/mega_compose.zig");
@@ -248,7 +235,7 @@ Helper constructors simplify common patterns:
 | CUDA | 63 | 7 (3 scaffolds + 4 fused FFN) | No |
 | ROCm | 49 | 1 (Qwen 3.5 Q8_0 scaffold) | No |
 
-The composed megakernel (`mega_compose.zig`) generates an additional Metal pipeline at runtime via `compileComposedMegakernel()`. This pipeline is not counted in the static file totals above.
+Runtime pipelines from `compileComposedMegakernel()` (`mega_compose.zig`) are excluded from the static totals above.
 
 ## Key Source Files
 

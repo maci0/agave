@@ -4,11 +4,11 @@
 
 > After this appendix you can use `--profile` to identify bottleneck ops, read dispatch counters, and diagnose regressions.
 
-Performance regressions are silent, the model still runs, but slower. **Profiling** makes performance visible. Agave has built-in instrumentation for dispatch counts, barriers, syncs, and per-operation timing.
+Performance regressions are silent: the model still runs, just slower. Agave includes built-in instrumentation for per-operation timing and dispatch, barrier, and sync counters.
 
 ## --profile Flag
 
-The `--profile` flag threads timing instrumentation through the entire inference pipeline, collecting per-operation durations and backend counters that are printed after each token.
+`--profile` instruments the inference pipeline and prints per-operation durations and backend counters after each token.
 
 ```mermaid
 flowchart LR
@@ -46,7 +46,7 @@ flowchart LR
     end
 ```
 
-**Enable profiling:** Add `--profile` to any inference command.
+Add `--profile` to any inference command:
 
 ```bash
 ./zig-out/bin/agave model.gguf --profile "Test prompt"
@@ -70,20 +70,11 @@ Metal counters:
   Syncs: 1
 ```
 
-**What profiling adds:**
+**Output includes:** per-operation timings (gemv, rmsNorm, sdpa, etc.), per-layer totals, and backend dispatch/barrier/sync counts (Metal, CUDA, ROCm).
 
-- **Per-operation timing:** Each gemv, rmsNorm, sdpa, etc. timed individually
-- **Backend counters:** Dispatch/barrier/sync counts (Metal, CUDA, ROCm)
-- **Total time per layer:** Aggregated time for each transformer layer
+**Cost:** ~50% throughput loss from extra GPU syncs required to flush command buffers before timing.
 
-**Cost of profiling:** ~50% throughput loss due to additional GPU syncs (timing requires flushing command buffers).
-
-**When to use:**
-
-- ✅ Debugging performance regressions
-- ✅ Identifying bottlenecks (which op is slow?)
-- ✅ Verifying optimizations (did gemvMulti reduce dispatches?)
-- ❌ Production inference (too slow)
+**Use for:** debugging regressions, finding slow ops, and verifying optimizations (e.g., gemvMulti dispatch reduction). Do not use in production.
 
 ## Profiling Implementation
 
@@ -117,7 +108,7 @@ PerfCounters:
 
 ### Instrumented Operation
 
-Without a GPU sync between dispatch and timing, you'd measure only the CPU's time to queue the command (~5 µs) rather than the actual GPU execution. The sequence below shows why the sync is mandatory for accurate per-op numbers.
+GPU work is deferred; without `sync()` between dispatch and timing, you measure only CPU queue time (~5 µs) instead of GPU execution.
 
 ```mermaid
 sequenceDiagram
@@ -144,13 +135,11 @@ perf.end(gemv_qkv, t)
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (`perf.start`/`sync`/`perf.end` wrapping around `gemv`)
 
-**Key:** GPU work is deferred. Without `sync()`, you'd measure only the CPU dispatch time (~5 µs), not the actual GPU execution time.
-
-**Trade-off:** `sync()` per operation serializes execution → 50% throughput loss. This is why profiling is only enabled by the `--profile` flag.
+**Trade-off:** Per-op `sync()` serializes execution (~50% throughput loss), so timing stays behind `--profile`.
 
 ### Per-Layer Usage
 
-Each operation in the forward pass is wrapped with `start()`/`end()`:
+Each forward-pass op is wrapped in `start()`/`end()`:
 
 ```text
 # attention layer
@@ -173,13 +162,13 @@ perf.end(sdpa, t)
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (attention layer, per-op `start`/`end` wraps)
 
-After generation completes, `perf.report()` prints a table with call counts, total time, average time, and percentage breakdown per operation.
+At generation end, `perf.report()` prints per-op call counts, total and average time, and percentage breakdown.
 
 ## Backend Dispatch Counters
 
 ### Metal Counters
 
-The three Metal counters measure different levels of GPU work granularity. A dispatch is one kernel invocation; a barrier serializes two consecutive dispatches; a sync flushes the GPU command queue back to the CPU. Each has an "optimal" range -- deviating in either direction signals a specific class of problem.
+Metal tracks three granularities: dispatches (kernel invocations), barriers (serializing consecutive dispatches), and syncs (flushing the GPU queue to the CPU). Deviating from the expected range signals a specific bottleneck or bug:
 
 ```mermaid
 graph TD
@@ -257,33 +246,19 @@ if perf.enabled and kv_seq_len == 1:
 
 **Implementation:** [`src/models/qwen35.zig`](../../src/models/qwen35.zig) (Metal stats print, gated on `perf.enabled` and `kv_seq_len == 1`)
 
-Note: counters come from the `.metal` tagged-union variant, not a `g_profile` global. Printing requires `perf.enabled` (`--profile`) and `kv_seq_len == 1` so it fires once on the first decode step.
+Counters live on the `.metal` union variant (not a `g_profile` global) and print once on the first decode step (`perf.enabled` and `kv_seq_len == 1`).
 
 ### Interpreting Counts
 
-**Dispatch count:**
-
-- **High (>1000):** Many small kernels, dispatch overhead may dominate
-- **Optimal (300-600):** Batched/fused ops, minimal overhead
-- **Too low (<100):** Likely missing parallelism opportunities
-
-**Barrier count:**
-
-- **High (>1000):** Serialized execution, GPU can't overlap work
-- **Optimal (300-700):** Batching used where possible
-- **Too low (<100):** Risky, may be missing necessary synchronization
-
-**Sync count:**
-
-- **High (>10):** Excessive CPU/GPU round-trips, throughput loss
-- **Optimal (1-3):** Only at necessary points (argmax, embedding lookup)
-- **Zero:** Suspicious, CPU likely reading stale GPU data
+- **Dispatches:** >1000 means dispatch overhead from many small kernels; 300-600 is optimal for batched/fused ops; <100 suggests missing parallelism.
+- **Barriers:** >1000 indicates serialized execution blocking GPU overlap; 300-700 reflects batching where possible; <100 risks missing synchronization.
+- **Syncs:** >10 means excessive CPU/GPU round-trips; 1-3 is optimal (argmax, embedding lookup); 0 is suspicious (CPU may read stale GPU data).
 
 **Example:** Qwen3.5 optimization reduced syncs from 18 → 1 per token (+15% throughput).
 
 ## Missing Kernel Policy
 
-**Golden rule:** GPU backends must **never silently fall back to CPU**. Missing kernels must `@panic` with a clear error message.
+GPU backends must **never silently fall back to CPU**; missing kernels must `@panic` with an actionable error.
 
 ### Enforcement
 
@@ -299,12 +274,7 @@ gemvMlxQ(x, weight, scales, biases, y, n, k, bits, group_size):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`gemvMlxQ`, 4/6/8-bit pipelines, `@panic` on anything else)
 
-**Error message requirements:**
-
-1. **What's missing:** name the unsupported configuration
-2. **Workaround:** suggest `--backend cpu` or a supported quantization format
-
-Note: 4-bit, 6-bit, and 8-bit are all supported on Metal. The panic fires for any other value (e.g., bits=3) with the message "Metal MLX GEMV: unsupported bit width".
+Panic messages must name the unsupported configuration and suggest a workaround (`--backend cpu` or a supported quant). Metal supports 4-, 6-, and 8-bit MLX GEMV; any other width (e.g., bits=3) panics with "Metal MLX GEMV: unsupported bit width".
 
 ### Why @panic?
 
@@ -320,16 +290,12 @@ gemvMlxQ(...):
     ... GPU path ...
 ```
 
-**Problem:** User expects GPU performance, gets CPU performance, **doesn't realize** until they profile. Silent regressions are the worst kind.
-
-**With @panic:**
+Silent fallback hides CPU-speed execution until someone profiles. With `@panic`, the failure and next step are immediate:
 
 ```
 $ ./agave model-3bit-mlx.gguf "Hello"
 thread 1 panic: Metal MLX GEMV: unsupported bit width
 ```
-
-User **immediately knows** there's an issue and has clear next steps.
 
 ### CPU Fallback Exceptions
 
@@ -374,7 +340,7 @@ flowchart TD
     end
 ```
 
-**Only two cases allow CPU fallback:**
+Only two exceptions are allowed, both documented with performance justification:
 
 #### 1. embLookup (Single-Row Read)
 
@@ -389,11 +355,7 @@ embLookup(table, token_id, output, dim):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`embLookup`, permitted CPU fallback)
 
-**Why CPU is faster:**
-
-- GPU dispatch overhead: ~10 µs
-- Single-row dequant on CPU: ~2 µs (SIMD)
-- GPU would be faster for batch embedding lookup, but not single-token decode
+Single-row CPU SIMD dequant (~2 µs) beats GPU dispatch overhead (~10 µs). GPU only wins for batched embedding lookup, not single-token decode.
 
 #### 2. Tiny Softmax (Below Threshold)
 
@@ -412,13 +374,7 @@ softmax(data, n):
 
 **Implementation:** [`src/backend/metal.zig`](../../src/backend/metal.zig) (`softmax_cpu_threshold`, `softmax`, permitted CPU fallback)
 
-**Why threshold?**
-
-- GPU dispatch: ~10 µs base cost
-- Softmax(128): ~2 µs on CPU SIMD
-- Softmax(1024): ~15 µs on CPU, ~3 µs on GPU (worth the dispatch)
-
-**Both exceptions are documented** with comments explaining the performance justification.
+Base GPU dispatch costs ~10 µs: softmax(128) takes ~2 µs on CPU SIMD, whereas softmax(1024) takes ~15 µs on CPU vs ~3 µs on GPU.
 
 ## Debugging Performance Regressions
 
@@ -472,41 +428,31 @@ flowchart TD
     end
 ```
 
-1. **Establish baseline:** Run with `--profile` on main branch
+1. **Baseline on `main`:**
 
    ```bash
    git checkout main
    ./zig-out/bin/agave model.gguf --profile "Test" > baseline.txt
    ```
 
-2. **Test change:** Run with `--profile` on feature branch
+2. **Profile the branch:**
 
    ```bash
    git checkout feature
    ./zig-out/bin/agave model.gguf --profile "Test" > feature.txt
    ```
 
-3. **Compare:**
+3. **Compare outputs** for higher dispatch/barrier/sync counts, slower ops, or unexpected CPU fallbacks:
 
    ```bash
    diff baseline.txt feature.txt
    ```
 
-   **Look for:**
-
-   - Increased dispatch/barrier/sync counts
-   - Slower individual operations
-   - New operations (unexpected CPU fallbacks?)
-
-4. **Isolate:** Comment out parts of the change to identify the culprit
-
-5. **Fix:** Once identified, fix the regression
-
-6. **Verify:** Re-run profile, confirm counters match baseline
+4. **Isolate, fix, and verify:** Disable changes incrementally to find the cause, fix it, then re-run `--profile` to confirm counters match baseline.
 
 ### Example: Identifying a Regression
 
-Illustrative `--profile` shape (not a `BENCHMARKS.md` row). Numbers show the *kind* of counter move you look for:
+Illustrative `--profile` diff (not a `BENCHMARKS.md` row):
 
 **Before (baseline):**
 
@@ -522,15 +468,7 @@ Metal stats: more dispatches, many more barriers, many syncs
 Token time: higher
 ```
 
-**Analysis:**
-
-- Extra dispatches → something new is being launched
-- Extra barriers → batching was removed somewhere
-- Extra syncs → major red flag: CPU/GPU round-trips added
-
-**Investigation:** Sync count matching DeltaNet layer count often means Q/gate split fell back to CPU.
-
-**Root cause:** Q/gate split moved from GPU kernel to CPU memcpy:
+**Analysis:** Extra dispatches mean new kernel launches; extra barriers mean broken batching; extra syncs flag added CPU/GPU round-trips. A sync delta matching the DeltaNet layer count typically means the Q/gate split fell back to CPU memcpy:
 
 ```text
 # REGRESSION: CPU memcpy requires a sync before and after
@@ -544,7 +482,7 @@ for h in 0..nh:
 
 ## Tracy Integration
 
-Agave doesn't currently use Tracy, but here's how you'd integrate it:
+Agave does not integrate Tracy today; adding it looks like:
 
 ### Build with Tracy
 
@@ -571,11 +509,7 @@ gemv(...):
 ./tracy-profiler  # GUI shows flamegraph, GPU timelines, memory allocations
 ```
 
-**Benefits:**
-
-- Visual timeline (see parallelism, gaps)
-- GPU queue visualization
-- Memory allocation tracking
+**Benefits:** Visual parallelism/gap timeline, GPU queue view, and allocation tracking.
 
 **Cost:** ~5-10% overhead (lower than `--profile` because no forced syncs).
 
@@ -587,7 +521,7 @@ gemv(...):
 ./agave model.gguf --profile "Test" 2>&1 | grep "ms" | sort -rn -k2
 ```
 
-**Output (sorted by time):**
+Output (sorted by time):
 
 ```
   lm_head_gemv: 12.1ms
@@ -617,7 +551,7 @@ if [ "$current_syncs" -gt "$baseline_syncs" ]; then
 fi
 ```
 
-**Prevents:** Silent performance regressions from merging.
+Blocks silent sync regressions in CI.
 
 ### Megakernel Profiling
 
@@ -665,7 +599,7 @@ graph LR
     FusedFFN -->|"full ModelDesc\ncomptime kernel gen"| TrueMega
 ```
 
-Combining `--profile` with `--megakernel` shows the impact of kernel fusion on dispatch and barrier counts:
+Combine `--profile` with `--megakernel` to measure fusion's effect on dispatches and barriers:
 
 ```bash
 # Standard dispatch
@@ -683,7 +617,7 @@ Combining `--profile` with `--megakernel` shows the impact of kernel fusion on d
 # (entire layer runs as single dispatch; n_layers + small overhead)
 ```
 
-True megakernels show the most dramatic reduction -- dispatch count drops from hundreds to roughly `n_layers + overhead`. This is because each layer becomes a single dispatch with internal `mega_grid_sync` atomic barriers replacing Metal memory barriers.
+True megakernels cut dispatches from hundreds to roughly `n_layers + overhead`, running each layer as one dispatch with internal `mega_grid_sync` atomic barriers instead of Metal memory barriers.
 
 ### Comparative Profiling
 
@@ -699,44 +633,40 @@ True megakernels show the most dramatic reduction -- dispatch count drops from h
 
 ## Performance Debugging Checklist
 
-When investigating slow performance:
-
-- [ ] Run with `--profile` to get baseline numbers
-- [ ] Check sync count (should be ≤3 per token)
-- [ ] Check dispatch count (should be 300-600 for typical model)
-- [ ] Identify slowest operation (sort profiling output)
-- [ ] Compare against expected performance (other quantization formats, backends)
-- [ ] Check for unexpected CPU fallbacks (CPU time in GPU-expected ops)
-- [ ] Verify batching is used (gemvMulti, rmsNormMulti, etc.)
-- [ ] Check for missing fusion opportunities (sequential ops that could be fused)
+- [ ] Capture baseline numbers with `--profile`
+- [ ] Verify sync count (≤3 per token) and dispatch count (300-600 for a typical model)
+- [ ] Sort profiling output to find the slowest op
+- [ ] Compare against other quant formats and backends
+- [ ] Check for unexpected CPU fallbacks in GPU-expected ops
+- [ ] Verify batching (gemvMulti, rmsNormMulti, etc.) and look for unfused sequential ops
 
 ## Best Practices
 
 ### Development
 
-1. **Profile before optimizing:** Measure first, optimize second
-2. **One change at a time:** Isolate what caused the improvement/regression
-3. **Keep baseline numbers:** Document expected performance for each model+backend combo
+1. Profile before optimizing.
+2. Change one thing at a time to isolate regressions or gains.
+3. Record baseline numbers per model+backend combo.
 
 ### CI/CD
 
-1. **Benchmark on merge:** Run performance suite on every PR
-2. **Regression threshold:** Fail CI if throughput drops >5%
-3. **Track over time:** Graph performance trends (detect gradual degradation)
+1. Benchmark on every PR merge.
+2. Fail CI on >5% throughput regression.
+3. Track trends over time to catch gradual degradation.
 
 ### Production
 
-1. **Never use --profile in production:** 50% throughput loss
-2. **Use metrics instead:** Log tokens/sec, TTFT, latency percentiles
-3. **A/B test optimizations:** Roll out changes to subset of traffic first
+1. Never run `--profile` in production (50% throughput loss).
+2. Log tokens/sec, TTFT, and latency percentiles instead.
+3. A/B test optimizations on a traffic subset first.
 
 ## Gotchas
 
-- **Comparing profiled numbers across runs without `--profile` on both sides is meaningless.** The 50% throughput hit from forced GPU syncs applies unevenly across operations (small ops feel it more than large ones), so a profiled run's *relative* percentages between operations are trustworthy, but its *absolute* tok/s is not comparable to an unprofiled run's tok/s. Always compare profiled-vs-profiled or unprofiled-vs-unprofiled, never mix the two when judging a regression.
+- **Never compare profiled and unprofiled tok/s.** The 50% overhead from forced GPU syncs skews small ops more than large ones. Relative op percentages within a profiled run are valid, but absolute tok/s is only comparable profiled-vs-profiled or unprofiled-vs-unprofiled.
 
 ---
 
-**In the code:** [src/perf.zig](../../src/perf.zig) (profiling infrastructure), [src/backend/metal.zig](../../src/backend/metal.zig) (dispatch counters), [src/main.zig](../../src/main.zig) (--profile flag handling)
+**In the code:** [src/perf.zig](../../src/perf.zig) (profiling infrastructure), [src/backend/metal.zig](../../src/backend/metal.zig) (dispatch counters), [src/main.zig](../../src/main.zig) (`--profile` flag handling)
 
 **Related:** [Chapter 11: Metal Backend Internals](11-metal-backend-internals.md#profiling-counters), [Chapter 13: Batched Dispatch and Fusion](13-batched-dispatch-and-fusion.md#real-world-example-qwen35-optimization-journey)
 
@@ -746,28 +676,28 @@ When investigating slow performance:
 
 ## Glossary
 
-**--profile flag**, CLI flag enabling per-operation timing instrumentation; incurs ~50% throughput loss due to forced GPU syncs.
+**`--profile` flag**: CLI flag enabling per-op timing; incurs ~50% throughput loss from forced GPU syncs.
 
-**barrier count**, Number of GPU memory barriers per token; high counts indicate serialized execution.
+**barrier count**: GPU memory barriers per token; high counts indicate serialized execution.
 
-**batch_mode**, Metal flag suppressing per-dispatch memory barriers for better throughput.
+**batch_mode**: Metal flag suppressing per-dispatch memory barriers for throughput.
 
-**cpuFallback()**, Metal method that flushes GPU work and returns a CPU backend reference for permitted fallback operations.
+**cpuFallback()**: Metal method that flushes GPU work and returns a CPU backend reference for permitted fallbacks.
 
-**dispatch count**, Number of GPU kernel invocations per token; optimal range 300–600.
+**dispatch count**: GPU kernel invocations per token; optimal range 300-600.
 
-**megakernel**, A fused GPU kernel combining multiple operations into a single dispatch, reducing dispatch and barrier overhead.
+**megakernel**: Fused GPU kernel combining multiple ops into one dispatch to cut dispatch and barrier overhead.
 
-**missing kernel policy**, The rule that GPU backends must `@panic` on unimplemented kernels, never silently falling back to CPU.
+**missing kernel policy**: Rule that GPU backends must `@panic` on unimplemented kernels rather than silently falling back to CPU.
 
-**Op enum**, Enumeration of profiled operation types (emb_lookup, rms_norm, gemv_qkv, sdpa, etc.) indexing into counter arrays.
+**Op enum**: Profiled operation enum (emb_lookup, rms_norm, gemv_qkv, sdpa, etc.) indexing counter arrays.
 
-**PerfCounters**, The profiling struct accumulating per-operation call counts and microsecond durations.
+**PerfCounters**: Struct accumulating per-op call counts and microsecond durations.
 
-**performance regression**, A silent slowdown where the model still runs correctly but at lower throughput.
+**performance regression**: Silent slowdown where the model runs correctly at lower throughput.
 
-**resetCounters()**, Function zeroing all dispatch/barrier/sync counters at the start of each token's profiling window.
+**resetCounters()**: Zeroes dispatch/barrier/sync counters at the start of each token's profiling window.
 
-**softmax_cpu_threshold**, Minimum vector size (128) below which GPU softmax is slower than CPU SIMD, triggering a permitted fallback.
+**softmax_cpu_threshold**: Minimum vector size (128) below which CPU SIMD softmax beats GPU dispatch overhead.
 
-**sync count**, Number of CPU/GPU round-trip flushes per token; should be ≤3.
+**sync count**: CPU/GPU round-trip flushes per token; should be ≤3.

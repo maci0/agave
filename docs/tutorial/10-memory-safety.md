@@ -6,7 +6,7 @@
 
 > After this chapter you can explain `defer`/`errdefer`, the allocator pattern, and how to detect memory leaks in tests.
 
-Zig's approach to memory management: **explicit allocation, guaranteed cleanup**. No garbage collector, no hidden allocations, no surprises. When you call `allocator.alloc()`, you must call `allocator.free()`, and Zig provides tools to make this **automatic and bulletproof**.
+Zig uses **explicit allocation** with no garbage collector or hidden allocations: every `allocator.alloc()` needs a matching `allocator.free()`, enforced structurally with `defer` and `errdefer`.
 
 ## Code Flow
 
@@ -39,11 +39,11 @@ flowchart LR
     None --> Success
 ```
 
-`defer` and `errdefer` differ only in when they run: `defer` fires on every scope exit, `errdefer` fires only when the scope exits through an error. The rest of this chapter applies that one distinction to real allocation and initialization code.
+`defer` runs on every scope exit; `errdefer` runs only on error exit.
 
 ## defer: Guaranteed Cleanup
 
-`defer` executes a statement when the current scope exits, **always**, whether by normal return, error return, or early return:
+`defer` runs a statement on every exit from the current scope (normal, early, or error return):
 
 ```text
 processFile(path):
@@ -63,7 +63,7 @@ processFile(path):
 
 **Implementation:** [`src/pull.zig`](../../src/pull.zig) (open/read/close pattern around model downloads)
 
-**Execution order:** Defers run in **reverse order** of declaration (stack unwinding, last declared, first executed):
+**Execution order:** Defers run in **reverse declaration order** (LIFO stack unwinding):
 
 ```mermaid
 sequenceDiagram
@@ -86,11 +86,11 @@ defer print("First")
 # prints: First, Second, Third (reverse of declaration order)
 ```
 
-**Why reverse order?** Resources should be released in the opposite order they were acquired (last acquired, first released, like closing nested function calls).
+**Why reverse order?** Releases resources in opposite order of acquisition, matching nested lifecycles.
 
 ## errdefer: Cleanup Only on Error
 
-`errdefer` runs **only if the function returns an error** after the `errdefer` was declared. It's for cleaning up partial initialization:
+`errdefer` runs only when the function returns an error after that `errdefer` executes, cleaning up partial initialization:
 
 ```text
 initModel(config):
@@ -108,7 +108,7 @@ initModel(config):
 
 **Implementation:** [`src/kvcache/manager.zig`](../../src/kvcache/manager.zig) (`allocKvCache`), [`src/main.zig`](../../src/main.zig) (multi-component init chain)
 
-**What happens on error?**
+**Error vs. success paths:**
 
 ```mermaid
 flowchart TD
@@ -135,18 +135,13 @@ flowchart TD
     D --> G
 ```
 
-- If `KVCache.init()` fails → only `model.weights` is freed
-- If `Backend.init()` fails → `model.cache.deinit()` AND `allocator.free(model.weights)` run
-- If all succeed → nothing runs, model is returned to caller
-
-**What happens on success?**
-
-- No `errdefer` runs
-- Caller is responsible for cleanup (usually via `model.deinit()`)
+- `KVCache.init()` fails: only `model.weights` is freed.
+- `Backend.init()` fails: `model.cache.deinit()` and `allocator.free(model.weights)` run.
+- All succeed: no `errdefer` runs; the caller owns `model` and cleans it up (usually via `model.deinit()`).
 
 ## The Pattern: defer + errdefer
 
-**Rule:** Use `defer` immediately after acquiring a resource that must **always** be cleaned up. Use `errdefer` for partial initialization where cleanup depends on success.
+**Rule:** Pair a resource with `defer` when the current scope always owns it, or `errdefer` during partial initialization before handing ownership to the caller.
 
 ```mermaid
 flowchart LR
@@ -173,7 +168,7 @@ flowchart LR
     Acquire --> Exit
 ```
 
-**Quick decision guide**, which keyword to reach for:
+**Decision guide:**
 
 ```mermaid
 flowchart TD
@@ -213,9 +208,7 @@ processTokens(tokens):                        # BUG
     return embeddings                         # WRONG: defer frees it before the caller sees it
 ```
 
-**Bug:** `defer` runs before the return, so we're returning a pointer to freed memory.
-
-**Fix:** Only use `defer` when you **don't** return the resource:
+**Bug:** `defer` runs on normal return, handing the caller freed memory. Use `errdefer` when returning a resource:
 
 ```text
 processTokens(tokens):                        # FIX
@@ -233,7 +226,7 @@ processTokens(tokens):                        # FIX
 
 ### Example 2: Struct with Multiple Resources
 
-**Pattern:** Each struct with allocated resources provides a `deinit()` method:
+Structs owning allocations expose a `deinit()` method:
 
 ```text
 KVCache:
@@ -264,15 +257,11 @@ defer cache.deinit()                          # always cleanup
 ... use cache ...
 ```
 
-**Why this works:**
-
-- If `init()` fails partway through → `errdefer` cleans up what was allocated
-- If `init()` succeeds → caller uses `defer cache.deinit()` to clean up later
-- No memory leaks on any code path
+Partial `init()` failures unwind via `errdefer`; on success, the caller owns cleanup via `defer cache.deinit()`, preventing leaks on every path.
 
 ### Example 3: Nested Initialization
 
-Simplified illustrative example showing how Agave-style multi-component initialization chains defer and errdefer:
+Agave-style multi-component initialization chaining `defer` and `errdefer`:
 
 ```text
 initAndRun(args):
@@ -295,8 +284,6 @@ initAndRun(args):
 ```
 
 **Implementation:** [`src/main.zig`](../../src/main.zig) (format, backend, tokenizer, and model init chain)
-
-**Clean and safe:** No manual error handling, no forgotten cleanup, no leaks.
 
 ## Common Pitfalls
 
@@ -338,7 +325,7 @@ for path in files:
     ... process file ...
 ```
 
-**Fix:** Use an explicit scope or call cleanup directly:
+**Fix:** Add an inner scope or close explicitly:
 
 ```text
 # GOOD: explicit inner scope
@@ -358,7 +345,7 @@ for path in files:
     close(file)                                # explicit cleanup on the success path
 ```
 
-**Better pattern:** Extract to a helper function:
+**Better:** Extract a helper function:
 
 ```text
 processFile(path):
@@ -382,7 +369,7 @@ if use_cache:
 # cache is out of scope here, but the defer still tries to free it -> use-after-free
 ```
 
-**Fix:** Don't do this. Use `errdefer` with explicit cleanup, or refactor:
+**Fix:** Use `errdefer` with explicit cleanup, a conditional `defer`, or a separate helper:
 
 ```text
 # Option 1: always allocate, conditionally use
@@ -452,7 +439,7 @@ flowchart TD
     end
 ```
 
-Zig's test allocator **automatically detects leaks**:
+`std.testing.allocator` detects leaks automatically:
 
 ```text
 test "no leaks":
@@ -484,11 +471,9 @@ test "leak example":
 #   All test allocations must be freed before test completion.
 ```
 
-This is **your safety net**, write tests, use `std.testing.allocator`, catch leaks before production.
-
 ## Advanced Pattern: Arena Allocator
 
-For temporary allocations that all get freed together, use `std.heap.ArenaAllocator`:
+Use `std.heap.ArenaAllocator` for temporary allocations freed together:
 
 ```mermaid
 flowchart TD
@@ -536,13 +521,7 @@ generateText(prompt):
 
 **Implementation:** [`src/pull.zig`](../../src/pull.zig) (`std.heap.ArenaAllocator` for request-scoped temporary allocations during model downloads and repository listing)
 
-**When to use:**
-
-- HTTP request handlers (all request-scoped allocations freed together)
-- Compiler passes (free all AST nodes after pass completes)
-- **Not** for long-lived allocations (model weights, KV cache)
-
-Agave uses arena allocators in `src/pull.zig` for temporary allocations during model downloads and repository listing.
+**When to use:** Short-lived batch scopes such as HTTP request handlers or compiler passes (freeing all AST nodes at once). **Not** for long-lived allocations like model weights or KV cache.
 
 ## Memory Safety Checklist
 
@@ -555,7 +534,7 @@ Before merging code, verify:
 - [ ] No `defer` inside loops (unless in an explicit scope)
 - [ ] All tests use `std.testing.allocator` (leak detection enabled)
 
-**Tool:** Run tests with leak checking:
+Run tests with leak checking:
 
 ```bash
 zig build test
@@ -565,7 +544,7 @@ zig build test
 
 ## Gotchas
 
-**A per-iteration `errdefer` only guards that one iteration, not the ones that already succeeded.** In a loop that allocates one resource per item, `errdefer allocator.free(item[i])` declared inside the loop body cleans up `item[i]` if the current iteration fails, but it already ran out of scope for every earlier iteration that completed without error. `allocKvCache()` in [src/kvcache/manager.zig](../../src/kvcache/manager.zig) shows the fix: alongside the per-iteration `errdefer allocator.free(keys[i])`, it tracks a running `init_count` and installs one more `errdefer` *before* the loop starts that walks `0..init_count`, freeing every layer that already succeeded. Drop that outer errdefer and a failure on layer 5 of 24 leaks layers 0 through 4.
+**A per-iteration `errdefer` guards only the current iteration.** Inside an allocation loop, `errdefer allocator.free(item[i])` leaves scope once iteration `i` succeeds and cannot free earlier items if a later iteration fails. In `allocKvCache()` ([src/kvcache/manager.zig](../../src/kvcache/manager.zig)), a per-iteration `errdefer allocator.free(keys[i])` pairs with a running `init_count` and an outer `errdefer` declared before the loop that frees `0..init_count`. Without that outer `errdefer`, a failure on layer 5 of 24 leaks layers 0 through 4.
 
 ---
 
@@ -579,14 +558,14 @@ zig build test
 
 ## Glossary
 
-**arena allocator**, A bulk allocator that frees all allocations at once via `deinit()`, useful for short-lived temporary data.
+**arena allocator**: Bulk allocator that frees all allocations at once via `deinit()`, suited to short-lived temporary data.
 
-**defer**, Zig keyword scheduling a statement to execute when the current scope exits, regardless of normal or error exit.
+**defer**: Zig keyword running a statement on every exit from the current scope (normal or error).
 
-**deinit() pattern**, Convention where structs with owned resources provide a `deinit()` method that releases all internal allocations.
+**deinit() pattern**: Convention where structs owning resources expose `deinit()` to release all internal allocations.
 
-**errdefer**, Zig keyword scheduling cleanup only if the scope exits via an error return.
+**errdefer**: Zig keyword running cleanup only when the scope exits via an error return.
 
-**explicit allocation**, Zig's memory model where every allocation must be paired with a manual free; no garbage collector.
+**explicit allocation**: Zig's memory model requiring a manual free for every allocation, with no garbage collector.
 
-**std.testing.allocator**, Zig's test allocator that tracks all allocations and automatically detects memory leaks when a test completes.
+**std.testing.allocator**: Zig's test allocator that tracks allocations and fails the test on memory leaks.

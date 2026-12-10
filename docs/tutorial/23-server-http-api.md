@@ -6,53 +6,53 @@
 
 > After this chapter you can explain how HTTP requests flow through session management to token generation.
 
-`--serve` doesn't replace the pipeline from Chapter 0 with something new; it wraps the same tokenize → prefill → decode → sample loop in an HTTP request/response cycle and reuses the same `Model` instance across every request. This chapter follows a request from the socket to a generated token and back, and covers the behavior that only shows up under HTTP: prefix reuse across requests, continuous batching, sleep mode, and how grammar, tools, and vision plug into the same loop rather than forking it. Field-by-field request/response schemas live in [API.md](../API.md); this chapter is about what happens between those fields arriving and a token leaving.
+`--serve` wraps Chapter 0's tokenize → prefill → decode → sample loop in HTTP and reuses one `Model` instance across requests. This chapter traces a request from socket to generated token, covering HTTP-specific behavior: prefix reuse, continuous batching, sleep mode, and how grammar, tools, and vision plug into the loop. Endpoint schemas live in [API.md](../API.md).
 
 ## 1. One Connection, One Thread, One Dispatch Table
 
-`--serve` opens a TCP listener and spawns one OS thread per accepted connection (`handleConnection`, capped at a fixed connection limit; past that, new connections get a `503` instead of queuing indefinitely). Each thread reads one HTTP request, parses method and path, and dispatches on a plain `if (is_post and path == "...")` chain to one of the endpoints in API.md (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, plus health/metrics/admin routes). There's no separate "web server" abstraction underneath this: parsing, routing, and response writing are all hand-rolled in `server.zig`, consistent with the project's zero-external-dependencies rule.
+`--serve` opens a TCP listener and spawns one OS thread per accepted connection (`handleConnection`), returning `503` past a fixed connection cap instead of queuing. Each thread parses one HTTP request and dispatches via a flat `if (is_post and path == "...")` chain to API.md routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, plus health/metrics/admin). Parsing, routing, and response writing are hand-rolled in `server.zig` with zero external dependencies.
 
 ## 2. Body to Sampling Params: A Parser, Not a Retry Loop
 
-`json.zig` scans the raw request body (JSON for the OpenAI/Anthropic endpoints, form-encoded for the web UI's `/v1/chat`) directly into a `SamplingParams` struct and a messages array, without building a generic JSON tree first. `SamplingParams.temperature` defaults to `0`, and later, in the generation loop, `use_sampling = sampling.temperature > 0` is the single switch between argmax and probabilistic sampling. So an unmodified request is greedy decoding by construction, not a special server default layered on top of Chapter 7's sampler; it's the same `temperature == 0` convention as the CLI.
+`json.zig` scans raw request bodies (JSON for OpenAI/Anthropic endpoints, form-encoded for the web UI's `/v1/chat`) straight into `SamplingParams` and a messages array without building a JSON tree. `SamplingParams.temperature` defaults to `0`, and `use_sampling = sampling.temperature > 0` switches between argmax and sampling, so unmodified requests decode greedily just like the CLI (Chapter 7).
 
 ## 3. Formatting Goes Through the Chat Template, Not Hardcoded Roles
 
-The messages array (plus any system prompt, plus any tool definitions injected as extra system text, section 8) is handed to `ChatTemplate.formatConversation()`, the same per-architecture template logic from Chapter 15. The server never assembles `<|user|>`/`<|assistant|>` markers itself; if a model's template changes, chat endpoints pick it up automatically, and non-chat `/v1/completions` requests skip templating entirely and tokenize the raw prompt string.
+Messages, system prompt, and injected tool definitions (section 8) pass through `ChatTemplate.formatConversation()` (Chapter 15). The server never hardcodes `<|user|>`/`<|assistant|>` markers, so model template updates apply automatically. `/v1/completions` skips templating and tokenizes the raw prompt.
 
 ## 4. Continuous Batching: Many Requests, One Model
 
-A single model instance can't run two `forward()` calls at once, so concurrent requests can't each just grab the model and block. `--serve` runs a background scheduler (`RequestManager`, `scheduler.zig`) with vLLM-style iteration-level structure: HTTP handler threads don't call `forward()` themselves, they `enqueue()` a request's token IDs and then poll an atomic "tokens generated so far" counter. The scheduler thread runs decode steps, fills admission slots from a waiting queue ordered by cache-aware priority, and evicts finished or cancelled requests, all decoupled from how many client connections happen to be open. A separate, single-mutex direct-forward code path also exists in the same functions as an explicit fallback for when no scheduler is running, but `--serve` always starts one, so in practice every request goes through the scheduler.
+Because one `Model` cannot run concurrent `forward()` calls, `--serve` runs a background vLLM-style iteration-level scheduler (`RequestManager`, `scheduler.zig`). Handler threads `enqueue()` token IDs and poll an atomic generated-token counter; the scheduler thread runs decode steps, admits queued requests by cache-aware priority, and evicts finished or cancelled requests. A single-mutex direct-forward fallback exists for non-scheduler operation, though `--serve` always starts the scheduler.
 
-One honesty note on concurrency: while the model layer exposes only a single shared KV sequence (one `kv_seq_len` cursor over one block table), the scheduler admits at most one running request at a time (`scheduler.max_running_requests_single_sequence`). Two interleaved requests would both prefill from position 0 into the same physical KV slots and silently corrupt each other's output, so until per-request paged sequences are plumbed through the model vtable, concurrent conversations queue and are served one by one. The waiting queue, priority ordering, timeouts, and cancellation all still operate across the whole queue; only forward execution is serialized.
+**Current concurrency limit:** because the model layer exposes a single shared KV sequence (one `kv_seq_len` cursor and block table), admission is capped at one running request (`scheduler.max_running_requests_single_sequence`) so interleaved requests cannot overwrite each other's KV slots from position 0. Queuing, priority ordering, timeouts, and cancellation operate across all waiting requests; only forward execution is serialized until per-request paged sequences are wired through the model vtable.
 
 ## 5. Prefix Reuse: Across Requests, and Across Sessions
 
-The OpenAI-style API is stateless on paper (each request resends the full message history), but resending history doesn't mean recomputing it. Every enqueued request's token IDs go through a radix-tree index over previously completed sequences (`RadixTree`, `kvcache/manager.zig`): the scheduler looks up the longest prefix of the incoming token IDs that matches any cached sequence, not just the immediately prior request. Today the match feeds cache-hit metrics and queue priority (a request that's mostly a cache hit doesn't wait behind a cold one just because it arrived later); reusing the matched blocks to skip re-prefill needs the same per-request sequence wiring as batched decoding, and is tracked as the next step for both.
+Although OpenAI-style requests resend full message history, each enqueued token sequence is matched against a radix-tree index of completed sequences (`RadixTree`, `kvcache/manager.zig`) to find the longest cached prefix across any prior request. Today that match drives cache-hit metrics and queue priority (warm requests do not wait behind cold ones); skipping re-prefill by reusing matched KV blocks requires the same per-request sequence wiring as batched decoding.
 
 ## 6. Speculative Decoding Rides the Same Prefix Cache
 
-If a draft model is configured, it participates inside the same per-request generation loop as the target model (Chapter 17's draft/verify/accept/correct cycle), not as a separate pass. Because drafting happens against whatever KV state the request already has, a prefix-cache hit and speculative decoding compose for free: the draft model starts proposing from wherever the cached prefix left off, it doesn't need to know the prefix was reused rather than freshly prefilled.
+When configured, a draft model runs inside the same per-request generation loop (Chapter 17's draft/verify/accept/correct cycle). Because drafting operates on the request's existing KV state, prefix reuse and speculative decoding compose directly: the draft model proposes from wherever the cached prefix ends.
 
 ## 7. Grammar and JSON Schema: a Logit Mask Applied Every Step
 
-`grammar` and `json_schema` fields compile into a `Grammar` and a `GrammarState` once per request. Before each sampling step, `maskLogits()` zeroes out vocabulary entries the parser's current state can't legally accept next, so argmax or sampling only ever choose among grammar-valid continuations; there's no separate "generate then validate then retry" loop. One optimization rides on top of this: when the grammar state has exactly one legal next token, the server takes it directly and skips the forward pass entirely ("jump decoding"), a real latency win on the highly-constrained tail of a schema (closing braces, fixed field names) where the model has no actual choice to make.
+`grammar` and `json_schema` compile once per request into a `Grammar` and `GrammarState`. Before each sampling step, `maskLogits()` zeroes logits disallowed by the parser state, preventing invalid tokens without generate-then-retry loops. When only one token is legal, the server emits it directly and skips the forward pass (**jump decoding**), cutting latency on constrained schema tails like closing braces and fixed field names.
 
 ## 8. Tools and Vision Extend the Prompt, Not the Loop
 
-Tool definitions are rendered into plain text and injected into the system prompt before templating; the model isn't given a structured "tool mode", it's prompted to emit `<tool_call>...</tool_call>` tags, which the server then parses back out and reshapes into OpenAI's `tool_calls` JSON. Vision works the same way at the input end: a base64 image in the request's content array is decoded (PNG only), resized to the model's expected input, run through a vision encoder, and the resulting visual token embeddings are spliced into the prompt at the image's position before the forward pass, so the model sees "extra tokens," not a distinct code path. Because the vision encoder and its scratch buffers are shared server state, image requests take a `vision_mutex` before the main inference mutex, serializing concurrent image encodes against each other and against decode.
+Tool definitions render as text injected into the system prompt before templating, prompting the model to emit `<tool_call>...</tool_call>` tags that the server parses into OpenAI `tool_calls` JSON. Base64 images (PNG only) are decoded, resized, encoded by the vision encoder, and spliced as visual embeddings into the prompt before `forward()`. Because the vision encoder and its scratch buffers are shared, image requests acquire `vision_mutex` before the inference mutex, serializing vision encodes against each other and against decode.
 
 ## 9. Buffered JSON vs. SSE: Different Shapes, Not Just Different Chunking
 
-Non-streaming requests run the full generation loop to completion (or a stop condition), then serialize one JSON response body. Streaming requests (`"stream": true`) get SSE headers immediately and then, for plain content, poll the scheduler's per-request token buffer and emit one `data: {...}` chunk per newly visible token as it's produced, ending with `data: [DONE]`. Streaming with tool calls is the exception worth knowing about: the server generates the *entire* completion first, then splits any detected `<tool_call>` tags into synthetic delta chunks afterward. Setting `stream: true` on a tool-using request gets you SSE framing, not token-level latency; the first byte still waits for the whole generation to finish.
+Non-streaming requests run to completion and return one JSON object. Streaming requests (`"stream": true`) send SSE headers immediately, poll the scheduler's token buffer, emit one `data: {...}` chunk per token, and end with `data: [DONE]`. Exception: streaming with tool calls buffers the *entire* completion first, then splits `<tool_call>` tags into synthetic delta chunks, giving SSE framing without token-level latency.
 
 ## 10. Prefill-Only Mode: No Cache Means No Session
 
-A server can be started with KV cache allocation skipped entirely (`ctx_size` forced to `0` at model init). Everything in sections 5 and 6 depends on there being a KV cache to roll back to or reuse; without one, there's nothing to prefix-match against, so every request is necessarily a self-contained forward pass with no session continuity. That's a deliberate trade for prefill-only workloads, scoring or embedding-style use where each input stands alone, rather than a degraded version of chat serving.
+Starting the server with KV cache allocation disabled (`ctx_size` forced to `0` at init) disables sections 5 and 6: every request runs a standalone forward pass with no prefix match or session continuity, suited to scoring or embedding workloads.
 
 ## 11. Sleep Mode Is a Status Flag, Not a Suspend
 
-A background thread checks idle time every ten seconds; once the server has gone longer than the configured idle threshold with no requests, it sets an atomic `sleeping` flag. Nothing is actually torn down or unloaded: weights stay resident, the KV cache stays allocated, the scheduler keeps running. The flag exists purely so an external orchestrator polling `/health` can decide to do something about it (scale down, redirect traffic); the very next incoming request clears the flag immediately, and that request pays no special wake-up cost since nothing was ever put to sleep.
+A background thread checks idle time every 10 seconds and sets an atomic `sleeping` flag past the idle threshold. Weights remain resident, the KV cache stays allocated, and the scheduler keeps running. `/health` exposes the flag for external orchestrators (scale-down, routing); the next request clears it immediately with no wake-up cost.
 
 ### Code Flow
 
@@ -122,11 +122,11 @@ agave model.gguf --serve --conv-store /var/lib/agave/conversations.json
 
 ## Gotchas
 
-- **Streaming with tool calls isn't actually streamed.** Every other streaming path emits one SSE chunk per token as it's produced. The tool-call path (section 9) runs the full generation to completion first and only then slices it into delta chunks, so `"stream": true` plus `tools` gets you the SSE response *shape* without the token-level latency the shape implies.
-- **Default sampling is deterministic, not "no config = random."** `temperature` defaults to `0` in `json.zig`, and the server's own `use_sampling` check treats `0` as "off," meaning greedy argmax. A request with no sampling fields set will reproduce the same output for the same prompt and KV state; that's the documented default in API.md, not an accidental lack of randomness.
-- **Buffered and streaming responses aren't the same JSON shape with different pacing.** The buffered response is one object with a complete `choices[0].message`; the streaming response is a sequence of partial `delta` objects ending in `data: [DONE]`. Code written against one shape will not parse the other; see API.md's streaming section for the exact chunk formats per endpoint.
-- **Prefix reuse depends on the client resending an unmodified prefix.** The radix-tree cache (section 5) matches on exact token-ID equality from the start of the sequence. Editing an earlier message, not just appending a new one, changes every token from that point forward, so the cached prefix stops at the edit and everything after it reprefills from scratch, even though most of the conversation "looks" unchanged to a human reading it.
-- **Web-UI conversations are written to disk by default.** `$XDG_CACHE_HOME/agave/conversations.json` (or `~/Library/Caches/agave/conversations.json` on macOS, `~/.cache/agave/conversations.json` elsewhere, or `--conv-store`) holds message text. A process restart restores the list; the KV cache is not in that file, so the next request re-prefills. Use `--no-conv-store` when the host must not retain prompts.
+- **Streaming with tool calls buffers the full completion.** As in section 9, `"stream": true` with `tools` finishes generation before emitting synthetic delta chunks: SSE shape without token-level latency.
+- **Default sampling is deterministic.** `temperature` defaults to `0` in `json.zig`, and `use_sampling` treats `0` as greedy argmax. Unconfigured requests reproduce identical output for the same prompt and KV state (documented in API.md).
+- **Buffered and streaming responses have different JSON shapes.** Buffered responses return one object with `choices[0].message`; streaming emits partial `delta` chunks ending in `data: [DONE]`. Parsers written for one fail on the other (see API.md).
+- **Prefix reuse requires an exact prefix.** The radix tree (section 5) matches token IDs from position 0; editing an earlier message instead of appending invalidates everything after the edit, forcing a re-prefill from that point.
+- **Web-UI conversations persist to disk by default.** Message text is saved to `$XDG_CACHE_HOME/agave/conversations.json` (or `~/Library/Caches/agave/conversations.json` on macOS, `~/.cache/agave/conversations.json` elsewhere, or `--conv-store`). Restarts restore the list, not the KV cache (so the next request re-prefills). Pass `--no-conv-store` to disable disk persistence.
 
 **In the code:** [`server` request handling](../../src/server/server.zig), [`json` parsing](../../src/server/json.zig), [`scheduler` continuous batching](../../src/server/scheduler.zig)
 
@@ -146,14 +146,14 @@ stream: emit SSE chunks (buffered first if tool calls) | else: buffer JSON respo
 
 ## Glossary
 
-**continuous batching**: A scheduling strategy where a background thread runs one shared decode step across every active request per iteration, rather than each connection blocking on its own full generation; lets a single model instance serve many concurrent requests.
+**continuous batching**: Scheduling where a background thread runs one shared decode step across active requests per iteration rather than blocking each connection on a full generation.
 
-**greedy decoding**: Always picking the highest-scoring logit (argmax) rather than sampling from a distribution; the server's default when `temperature` is `0`.
+**greedy decoding**: Picking the highest-scoring logit (argmax) instead of sampling; the server default when `temperature` is `0`.
 
-**jump decoding**: Skipping the forward pass entirely when a grammar's current state allows exactly one legal next token, since sampling would produce that token anyway.
+**jump decoding**: Skipping `forward()` when a grammar state allows exactly one legal next token.
 
-**prefix reuse (server)**: Matching an incoming request's token IDs against the longest already-cached prefix in the shared radix-tree KV cache (Chapter 5), so only the tokens past the match need prefilling.
+**prefix reuse (server)**: Matching incoming token IDs against the longest cached prefix in the shared radix-tree KV cache (Chapter 5) so only tokens past the match need prefilling.
 
-**SSE (Server-Sent Events)**: A one-way, text-based streaming protocol (`data: ...` lines over a `text/event-stream` HTTP response) used for incremental chat/completion output, terminated by a `data: [DONE]` line.
+**SSE (Server-Sent Events)**: One-way text streaming (`data: ...` lines over `text/event-stream`), ending with `data: [DONE]`.
 
-**sleep mode**: A status flag set after a configurable idle period with no requests, surfaced via `/health` for external orchestrators; does not unload weights or free the KV cache, and clears automatically on the next request.
+**sleep mode**: Atomic status flag set after idle timeout and exposed via `/health` for orchestrators; leaves weights and KV cache resident and clears on the next request.

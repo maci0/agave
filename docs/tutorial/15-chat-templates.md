@@ -6,7 +6,7 @@
 
 > After this chapter you can explain data-driven chat templates, EOG tokens, and how the server reuses template logic.
 
-A chat model expects prompts in a specific format with special tokens marking roles (user, assistant, system). Hardcoding these in model code creates **tight coupling** and makes the codebase fragile. **Chat templates** are data-driven: role markers and end-of-generation tokens are **configuration**, not code.
+Chat models expect prompts with role-marking special tokens (user, assistant, system). Hardcoding them in model code creates **tight coupling**. **Chat templates** move role markers and end-of-generation tokens into configuration.
 
 ## Code Flow
 
@@ -26,7 +26,7 @@ flowchart LR
     Msgs --> Fmt --> Prompt --> Tok --> Ids
 ```
 
-One call to `formatConversation()` turns a role-tagged messages array into the exact flat string the tokenizer expects, special tokens and all. The rest of this chapter is about what that one function does per architecture.
+One `formatConversation()` call turns a role-tagged messages array into the flat string the tokenizer expects, including special tokens.
 
 ## The Problem: Hardcoded Prompt Formatting
 
@@ -67,7 +67,7 @@ flowchart LR
     end
 ```
 
-**Bad pattern** (don't do this):
+**Bad pattern:**
 
 ```text
 # hardcoded in qwen35.zig
@@ -80,11 +80,10 @@ isEOG(token_id):
 ```
 
 **Problems:**
-
-1. **Non-portable:** Different models use different markers (Qwen uses `<|im_start|>`, Gemma 4 uses `<|turn>`)
-2. **Duplicate logic:** Every model file has its own prompt builder
-3. **Brittle:** EOG token IDs change between model versions
-4. **Unmaintainable:** Adding multi-turn chat requires editing every model
+1. **Non-portable:** Models use different markers (Qwen: `<|im_start|>`, Gemma 4: `<|turn>`).
+2. **Duplicate logic:** Each model file builds its own prompts.
+3. **Brittle:** EOG token IDs change across model versions.
+4. **Unmaintainable:** Multi-turn chat requires editing every model.
 
 ## The Solution: Data-Driven Templates
 
@@ -121,11 +120,11 @@ qwen35 = ChatTemplate{
 }
 ```
 
-**Note:** `user_suffix` is empty because `assistant_prefix` already includes `<|im_end|>\n`, the end-of-user marker is baked into the transition.
+**Note:** `user_suffix` is empty because `assistant_prefix` already starts with `<|im_end|>\n`, folding the end-of-user marker into the transition.
 
 ## Template Usage
 
-Each role (system, user, assistant) is wrapped in a pair of prefix and suffix strings. The diagram below shows how a single-turn ChatML prompt assembles from template fields into the flat string the model receives.
+Each role (system, user, assistant) wraps its content in prefix and suffix strings. Below is how a single-turn ChatML prompt assembles from template fields:
 
 ```mermaid
 flowchart TD
@@ -182,7 +181,7 @@ prompt = template.format(
 
 **Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.format`)
 
-**Note:** `generation_prefix` is only appended **after the final assistant prefix** when generating a response, not for past assistant messages in conversation history.
+**Note:** `generation_prefix` is appended only **after the final assistant prefix** for generation, not to prior assistant messages.
 
 ### Multi-Turn Conversation
 
@@ -212,7 +211,7 @@ prompt = template.formatConversation(system_msg = null, messages)
 
 ## Architecture-Specific Templates
 
-**Each model architecture has its own template** (defined in `src/chat_template.zig`). The three major styles differ in which special tokens they use to delimit turns.
+Each architecture defines a template in `src/chat_template.zig`. Three main styles differ in their turn-delimiting tokens:
 
 ```mermaid
 flowchart LR
@@ -265,11 +264,11 @@ gemma4 = ChatTemplate{
 
 **Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`ChatTemplate.gemma4`)
 
-**Note:** Gemma 4 uses a channel system. `generation_prefix` selects channel 0 (direct answer) and closes it immediately, preventing reasoning tokens.
+**Note:** Gemma 4 uses channels; `generation_prefix` opens and closes channel 0 (direct answer) to suppress reasoning tokens.
 
 ## Template Selection
 
-The `Arch` enum is the dispatch point for chat templates. Most architectures map to one base `ChatTemplate` via `chatTemplate()`. Gemma 4 is the exception: `chatTemplateForLayers(n_layers)` returns `ChatTemplate.gemma4_unified` when `n_layers >= 48` (thinking-channel prefix), otherwise plain `gemma4`. DiffusionGemma shares the base `gemma4` template. The chosen template then flows through formatting into EOG resolution and the generation loop.
+The `Arch` enum dispatches templates: `chatTemplate()` maps most architectures to one base `ChatTemplate`, while `chatTemplateForLayers(n_layers)` returns `ChatTemplate.gemma4_unified` for Gemma 4 when `n_layers >= 48` (thinking-channel prefix) and plain `gemma4` otherwise. DiffusionGemma shares `gemma4`.
 
 ```mermaid
 flowchart LR
@@ -335,7 +334,7 @@ chatTemplateForLayers(self: Arch, n_layers) -> ChatTemplate:
 
 **Implementation:** [`src/arch.zig`](../../src/arch.zig) (`Arch.chatTemplate`, `Arch.chatTemplateForLayers`)
 
-**Main loop uses the layer-aware selector when layer count is known:**
+**Layer-aware selection in the main loop:**
 
 ```text
 arch = Arch.detect(fmt) orelse error UnknownArch
@@ -349,11 +348,11 @@ prompt = if args.system_msg:
 
 **Implementation:** [`src/main.zig`](../../src/main.zig) (`chatTemplateForLayers` call sites)
 
-**No model-specific code needed**, the architecture enum handles it.
+No model-specific code is needed; `Arch` handles selection.
 
 ## End-of-Generation Token Detection
 
-**Templates define EOG tokens by name**, not by ID. The tokenizer resolves them at runtime.
+Templates define EOG tokens by name, and the tokenizer resolves them at runtime.
 
 ```mermaid
 flowchart LR
@@ -390,8 +389,7 @@ eog_tokens = ["<|im_end|>", "<|endoftext|>"]
 
 ### Tokenizer Lookup
 
-At startup, the engine looks up each EOG token name in the tokenizer's special token
-map (loaded from GGUF metadata or `tokenizer.json`):
+At startup, the engine resolves each EOG name against the tokenizer's special-token map (from GGUF metadata or `tokenizer.json`):
 
 ```text
 tmpl = arch.chatTemplate()
@@ -404,18 +402,13 @@ for eog_name in tmpl.eog_tokens:
 
 **Implementation:** [`src/main.zig`](../../src/main.zig) (EOG token resolution)
 
-During generation, each produced token is checked against the resolved EOG IDs to
-detect when the model signals end-of-generation.
-
-**Why token names?** Token IDs vary between tokenizers (e.g., same model with different vocab files). Token names are stable.
+During generation, each produced token is checked against the resolved EOG IDs to stop output. Names are used instead of IDs because IDs vary across vocab files while names remain stable.
 
 ## Special Features
 
 ### Default System Message
 
-Some models inject a **fixed system message** before the user's system prompt.
-
-**Example:** a template with a fixed default system prompt:
+Some models inject a **fixed system message** before the user's system prompt:
 
 ```text
 example = ChatTemplate{
@@ -424,13 +417,11 @@ example = ChatTemplate{
 }
 ```
 
-**Behavior:** When no user-provided system message is given, `default_system` is used automatically. When the user does provide a system message AND `system_role_override` exists, the user's message is formatted using the override (for example as a "developer" instruction), while `default_system` remains.
+When no user system message is given, `default_system` is emitted. When one is given and `system_role_override` is set, `default_system` remains and the user message uses the override (e.g., as a "developer" instruction).
 
 ### System Role Override
 
-Some models route user-provided system messages through a different role.
-
-**Example:** a template maps user system messages to a "developer" role:
+Some models route user-provided system messages through a separate role (e.g., "developer"):
 
 ```text
 system_role_override = {
@@ -439,7 +430,7 @@ system_role_override = {
 }
 ```
 
-**When to use:** The template has a default system prompt (`default_system`) but still wants to accept user-provided system text through a different role prefix.
+Use when a template defines `default_system` and still accepts user system text under a different role prefix.
 
 ### Generation Prefix
 
@@ -470,7 +461,7 @@ Previous response<|im_end|>
 <-- generation starts here
 ```
 
-**Why?** Past assistant messages are complete, they don't need reasoning suppression. Only the **new generation** needs the empty think block.
+Past assistant turns are complete and do not need reasoning suppression; only the new generation receives the empty think block.
 
 ## Implementation Details
 
@@ -485,7 +476,7 @@ format(self: ChatTemplate, system_msg: string?, user_msg: string) -> string:
 
 ### formatConversation() Control Flow
 
-The function has three branching paths for system messages and a special branch for tool-role messages:
+System messages take one of three paths, and tool-role messages have a dedicated branch:
 
 ```mermaid
 flowchart TD
@@ -593,9 +584,9 @@ formatConversation(self: ChatTemplate, system_msg: string?, messages: Message[])
 
 ### Maintainability
 
-- **Single source of truth:** All prompt formatting logic in `chat_template.zig`
-- **Easy to add models:** Define a template, map it in `arch.zig`, done
-- **No model code changes:** Adding multi-turn support doesn't touch model files
+- **Single source of truth:** All prompt formatting lives in `chat_template.zig`.
+- **Easy model onboarding:** Define a template and map it in `arch.zig`.
+- **No model edits:** Multi-turn changes do not touch model files.
 
 ### Testability
 
@@ -607,9 +598,9 @@ test "chatml format basic":
 
 ### Flexibility
 
-- Different tokenizers -> resolve EOG token IDs at runtime
-- Different model versions -> template stays the same
-- Custom models -> user can define their own template
+- Different tokenizers: resolve EOG IDs at runtime.
+- Different model versions: template stays unchanged.
+- Custom models: define a custom template.
 
 ## Common Patterns
 
@@ -650,9 +641,7 @@ assistant_suffix = "<|end|>"
 
 ## Image Token Injection (Multimodal)
 
-When an image is attached to a prompt, the tokenized text needs image placeholder tokens spliced in at the right position. The chat template system handles this through two functions: `findImageInsertPos()` and `injectImageTokens()`.
-
-The pipeline spans three functions across two files: `findImageInsertPos()` and `injectImageTokens()` in `chat_template.zig`, and the embedding replacement in the model's `forward()`.
+When an image is attached, placeholder tokens must be spliced into the tokenized prompt. The pipeline spans three functions across two files: `findImageInsertPos()` and `injectImageTokens()` in `chat_template.zig`, and embedding replacement in the model's `forward()`.
 
 ```mermaid
 flowchart TD
@@ -712,7 +701,7 @@ flowchart TD
 
 ### Finding the Insertion Point
 
-`findImageInsertPos()` scans the token array for the **last occurrence** of the user-turn prefix token sequence (e.g., the tokens for `<start_of_turn>user\n`), then returns the position immediately after that match. Using the last occurrence avoids false positives when individual prefix tokens (like `\n`) appear earlier in the prompt (e.g., in the system section):
+`findImageInsertPos()` scans for the **last occurrence** of the user-turn prefix token sequence (e.g., `<start_of_turn>user\n`) and returns the index right after it, avoiding earlier false matches such as `\n` in the system prompt:
 
 ```text
 findImageInsertPos(tokens: u32[], prefix_seq: u32[]) -> usize:
@@ -729,18 +718,18 @@ findImageInsertPos(tokens: u32[], prefix_seq: u32[]) -> usize:
 
 ### Injecting the Image Sequence
 
-`injectImageTokens()` splices a sequence of `[start, pad, pad, ..., pad, end]` tokens at the insertion point. The pad tokens are repeated `n_visual_tokens` times (determined by the vision encoder's output patch count). During `forward()`, whenever the model encounters a pad token ID, it replaces the normal embedding lookup with the corresponding visual embedding from the vision encoder output.
+`injectImageTokens()` splices `[start, pad, pad, ..., pad, end]` at the insertion point, repeating `pad` `n_visual_tokens` times (the vision encoder's output patch count). During `forward()`, each pad token ID triggers visual embedding replacement instead of a text embedding lookup.
 
 ### Architecture-Specific Image Tokens
 
-Different model architectures use different special tokens for image placeholders:
+Image placeholder tokens vary by architecture:
 
 | Architecture | Start Token | End Token | Pad Token | Notes |
 |---|---|---|---|---|
 | Gemma 4 | `<\|image\|>` (258880) | `<\|image\|>` (258880) | `<\|image\|>` (258880) | Single token for all three roles |
 | Qwen 3.5 | `<\|vision_start\|>` (248053) | `<\|vision_end\|>` (248054) | `<\|image_pad\|>` (248056) | Three distinct tokens |
 
-When start equals pad (Gemma 4), `injectImageTokens()` omits the start wrapper to avoid the model consuming the start token as a visual embedding, it just injects `pad × N` (no separate start or end):
+When start equals pad (Gemma 4), `injectImageTokens()` omits start and end wrappers so the model does not consume a wrapper as a visual embedding, injecting only `pad × N`:
 
 ```text
 # architecture-aware wrapping
@@ -754,7 +743,7 @@ suffix_len = 1 if has_distinct_end else 0
 
 ### Embedding Replacement During Forward
 
-The image tokens are not just markers, they trigger embedding replacement in the model's forward pass. When `forward()` encounters a pad token ID, it copies the next visual embedding vector from the vision encoder output instead of performing the normal embedding table lookup:
+In `forward()`, each pad token ID copies the next visual embedding vector from the vision encoder output instead of performing a text table lookup:
 
 ```text
 # forward() embedding replacement
@@ -772,13 +761,11 @@ if not is_image_token:
 
 **Implementation:** [`src/models/gemma4.zig`](../../src/models/gemma4.zig) (`forward`, image embedding replacement)
 
-The visual embeddings are set before generation via `model.setImageEmbeddings()`, which stores the vision encoder's output buffer and the pad token ID. The `visual_token_idx` counter advances through the visual embeddings one token at a time, ensuring each pad token gets the correct patch embedding.
+Before generation, `model.setImageEmbeddings()` registers the vision encoder's output buffer and pad token ID. `visual_token_idx` advances by one per pad token so each gets the next patch embedding.
 
 ## Tool Calling
 
-Tool/function calling is supported via the HTTP API. When tools are present in a request, tool definitions are injected into the system prompt. The model outputs tool calls wrapped in `<tool_call>` tags, which the server parses into structured `tool_calls` responses.
-
-Tool results are sent back as messages with `role: "tool"` and a `tool_call_id` field. The `Message` struct includes:
+The HTTP API supports tool calling by injecting tool definitions into the system prompt and parsing model `<tool_call>` outputs into structured `tool_calls` responses. Tool results return as `role: "tool"` messages with a `tool_call_id` field:
 
 ```text
 Message:
@@ -789,7 +776,7 @@ Message:
 
 **Implementation:** [`src/chat_template.zig`](../../src/chat_template.zig) (`Message`)
 
-For ChatML models (Qwen3.5 family), tool results are formatted as:
+For ChatML models (Qwen3.5 family), tool results render as:
 ```
 <|im_start|>tool
 call_123_0
@@ -800,18 +787,18 @@ See [API.md, Tool Calling](../API.md#tool-calling) for request/response format a
 
 ## Gotchas
 
-- **`user_suffix` being empty isn't a bug to "fix."** The `qwen35` template leaves `user_suffix` empty because the end-of-user marker is already folded into `assistant_prefix` (`<|im_end|>\n<|im_start|>assistant\n`, see the qwen35 example above). Adding a closing tag to `user_suffix` when porting a new ChatML-style model duplicates it in every rendered prompt instead of erroring, since `formatConversation()` just concatenates strings with no validation.
-- **`generation_prefix` belongs only on the final assistant turn, not on every assistant message.** `formatConversation()` appends it exactly once, after the last `assistant_prefix` at the end of the function (see formatConversation() Control Flow above), not inside the per-message loop. Wiring it into the loop instead would re-inject Qwen3.5's empty `<think>` block into completed conversation history the model was never trained to see mid-conversation.
+- **Empty `user_suffix` is intentional.** `qwen35` folds the end-of-user marker into `assistant_prefix` (`<|im_end|>\n<|im_start|>assistant\n`). Adding a closing tag to `user_suffix` silently duplicates it because `formatConversation()` concatenates strings without validation.
+- **`generation_prefix` applies only to the final assistant turn.** `formatConversation()` appends it once after the trailing `assistant_prefix`, outside the message loop. Putting it inside the loop would inject Qwen3.5's empty `<think>` block into completed history the model was never trained to see mid-conversation.
 
-[Chapter 23: Server / HTTP API](23-server-http-api.md) hands `formatConversation()` a messages array parsed from an incoming HTTP request instead of a CLI argument; the server never reimplements templating, it calls the exact same per-architecture function this chapter describes.
+[Chapter 23: Server / HTTP API](23-server-http-api.md) passes parsed HTTP messages to the same `formatConversation()` function rather than reimplementing templating.
 
 ## Future Extensions
 
-**Potential additions** (not yet implemented):
+Not yet implemented:
 
-- **Jinja2 template support:** Parse HuggingFace's `.jinja` templates directly
-- **Multi-modal:** Audio/video markers (image tokens already supported via SigLIP-2)
-- **Custom templates via CLI:** `--template path/to/template.json`
+- **Jinja2 templates:** Parse HuggingFace `.jinja` files directly.
+- **Multi-modal:** Audio and video markers (image tokens are supported via SigLIP-2).
+- **CLI templates:** `--template path/to/template.json`.
 
 ---
 
@@ -825,28 +812,16 @@ See [API.md, Tool Calling](../API.md#tool-calling) for request/response format a
 
 ## Glossary
 
-**chat template**, A data-driven configuration mapping conversation roles to special-token-delimited prefix/suffix strings, replacing hardcoded prompt formatting.
-
-**ChatML**, A chat formatting convention using `<|im_start|>` / `<|im_end|>` markers, adopted by Qwen and other models.
-
-**default_system**, A fixed system message baked into the template, used when the user supplies none.
-
-**EOG token (end-of-generation)**, A special token whose presence in output signals that generation should stop.
-
-**findImageInsertPos()**, A function that scans a token array for the last user-prefix token sequence and returns the position after it.
-
-**formatConversation()**, The main template function rendering a multi-turn conversation into a flat prompt string.
-
-**generation_prefix**, A string appended after the final assistant prefix before generation begins; used to control model reasoning behavior.
-
-**image token injection**, Splicing visual placeholder tokens into a tokenized prompt so the model can replace them with vision-encoder embeddings.
-
-**injectImageTokens()**, A function that splices image placeholder tokens (start + N×pad + end) at a computed insertion point.
-
-**pad token (image)**, A placeholder token repeated once per visual patch, whose embedding is replaced at runtime by vision-encoder output.
-
-**role marker**, A special token or string identifying who is speaking in a multi-turn conversation (system, user, assistant, tool).
-
-**system_role_override**, A template field re-routing system messages through a different role prefix (for example, routed to a "developer" role).
-
-**tight coupling**, Embedding format details directly in model code, making changes fragile and non-portable.
+- **chat template:** Data-driven configuration mapping roles to special-token prefix/suffix strings instead of hardcoded prompt formatting.
+- **ChatML:** Formatting convention using `<|im_start|>` / `<|im_end|>` markers (Qwen and others).
+- **default_system:** Fixed system message built into a template, used when the user supplies none.
+- **EOG token (end-of-generation):** Special token signaling that generation should stop.
+- **findImageInsertPos():** Scans a token array for the last user-prefix token sequence and returns the index after it.
+- **formatConversation():** Renders a multi-turn conversation into a flat prompt string.
+- **generation_prefix:** String appended after the final assistant prefix before generation to control reasoning behavior.
+- **image token injection:** Splicing visual placeholder tokens into a tokenized prompt for runtime vision-embedding replacement.
+- **injectImageTokens():** Splices image placeholder tokens (start + N×pad + end) at a computed insertion point.
+- **pad token (image):** Placeholder token repeated once per visual patch, replaced at runtime by vision-encoder output.
+- **role marker:** Special token or string identifying the speaker in a multi-turn conversation (system, user, assistant, tool).
+- **system_role_override:** Template field routing user system messages through another role prefix (e.g., "developer").
+- **tight coupling:** Embedding format details directly in model code, making changes fragile and non-portable.

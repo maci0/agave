@@ -50,114 +50,114 @@ zig build ptx [-Dcuda-sm=sm_120] # CUDA kernels to zig-out/ptx/*.ptx (see Build:
 zig build amdgcn -Drocm-arch=gfx1100  # ROCm kernels to zig-out/rocm/kernels.hsaco (see Build). The gfx1100 default matches the committed HSACO; no CI job checks ROCm freshness.
 ```
 
-Every flag, including `--spec-mode`: `agave --help`, or the `cli_specs` table in `src/main.zig`. `agave schema` prints the CLI Spec 0.4 document and loads no model. `-o` / `--output` is `auto`, `text`, or `json` and goes before the command; `auto` stays text on a pipe. `--json` is `--output json`. `agave calibrate --output` is still the `.cal` path.
+Flags (including `--spec-mode`): `agave --help` or `cli_specs` in `src/main.zig`. `agave schema` prints CLI Spec 0.4 without loading a model. `-o` / `--output` (`auto`, `text`, `json`) precedes the command; `auto` stays text on a pipe. `--json` equals `--output json`. `agave calibrate --output` still sets the `.cal` path.
 
-After backend or model interface changes run `zig build`, not only `zig build test`.
+After backend or model interface changes, run `zig build`, not only `zig build test`.
 
-`zig build ci` is what a workstation reproduces. CI also runs, not in `zig build ci`: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build, shipped-mode tests (`test-fast`). Matrix: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md); index: [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
+`zig build ci` is the local CI gate. CI additionally runs: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build, and `test-fast`. Matrix: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md); index: [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
 
-Dispatchers: `src/backend/backend.zig`, `src/models/model.zig`, `src/format/format.zig`, `src/tokenizer/tokenizer.zig`. `--serve` UI is `src/web/` (Preact in `app.tsx`, Tailwind 4 in `app.css`, shadcn primitives in `ui/`; `scripts/build-web.sh` bundles them into the committed `src/web/app.js`, `src/web/style.css`, and `src/web/app.html.br`). Browser WASM shell is `web/` (Preact in `shell.tsx`, `shell.css`), not `src/web/`. Both surfaces reach Preact through the `vendor/react` shims, not through React.
+Dispatchers: `src/backend/backend.zig`, `src/models/model.zig`, `src/format/format.zig`, `src/tokenizer/tokenizer.zig`. `--serve` UI lives in `src/web/` (Preact in `app.tsx`, Tailwind 4 in `app.css`, shadcn primitives in `ui/`; `scripts/build-web.sh` outputs committed `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`). Browser WASM shell lives in `web/` (`shell.tsx`, `shell.css`), not `src/web/`. Both use Preact via `vendor/react` shims, not React.
 
 ## Invariants
 
-Every change must respect all of them.
+Every change must uphold these invariants.
 
 ### Hot path (token generation)
-- Zero allocations, zero syscalls, zero locks. No exceptions.
-- `inline` small math helpers in tight loops (`silu`, `bf16ToF32`, `sigmoid`). Not large or init-only functions.
-- Data-parallel CPU work uses `ThreadPool.parallelFor()`. Do not `std.Thread.spawn` for compute. Server and KV-prefetch workers may spawn.
-- Pool signaling: atomics (`std.atomic.Value(T)`), not mutexes.
+- Zero allocations, syscalls, or locks. No exceptions.
+- `inline` small math helpers in tight loops (`silu`, `bf16ToF32`, `sigmoid`), never large or init-only functions.
+- Data-parallel CPU compute uses `ThreadPool.parallelFor()`, never `std.Thread.spawn` (allowed only for server and KV-prefetch workers).
+- Pool signaling uses atomics (`std.atomic.Value(T)`), not mutexes.
 
 ### Comptime
-- If a type or hardware feature is known at compile time, it is a `comptime` parameter.
-- Backend dispatch is a tagged union with `inline else`. No vtable in the hot path.
+- Compile-time-known types and hardware features use `comptime` parameters.
+- Backend dispatch uses a tagged union with `inline else`; no vtables on the hot path.
 - Prefer Zig `@` builtins: `@Vector`/`@reduce`/`@splat`, `@exp`/`@sqrt`/`@mulAdd`, `@memcpy`/`@memset`, `@bitCast`/`@intCast`.
 
 ### Memory
-- Functions that allocate take `std.mem.Allocator`. No global allocators.
-- `defer obj.deinit()` immediately after acquire. `errdefer` for error-path-only cleanup. No manual cleanup in `catch`.
-- `std.heap.page_allocator` only in one-time init (and page-aligned weight buffers). Forbidden in the hot path.
+- Allocating functions take `std.mem.Allocator`; no global allocators.
+- Pair acquire immediately with `defer obj.deinit()`; use `errdefer` for error-path cleanup; no manual cleanup in `catch`.
+- `std.heap.page_allocator` is restricted to one-time init and page-aligned weight buffers; forbidden on the hot path.
 - Tests use `std.testing.allocator`.
 
 ### Dispatcher
-- High-level code and models import `backend/backend.zig`, never `cuda.zig` / `metal.zig` / other implementations. Test-only `_ = @import` in `main.zig` is the exception.
-- Backend-specific types (`CUcontext` in `cuda.zig`, the `hip*` function-pointer typedefs in `rocm.zig`) stay private to their backend file. Metal's `objc` types live in `src/backend/objc.zig`, its sibling, not in `metal.zig`.
-- Same pattern: `models/model.zig`, `tokenizer/tokenizer.zig`, `format/format.zig`.
+- High-level code and models import `backend/backend.zig`, never `cuda.zig` / `metal.zig` / other implementations (except test-only `_ = @import` in `main.zig`).
+- Backend-specific types (`CUcontext` in `cuda.zig`, `hip*` function-pointer typedefs in `rocm.zig`) stay private to their backend file; Metal's `objc` types live in sibling `src/backend/objc.zig`, not `metal.zig`.
+- Same pattern for `models/model.zig`, `tokenizer/tokenizer.zig`, `format/format.zig`.
 
 ### GPU backends
-- A kernel that exists for that backend but is missing at load `@panic`s. Fail closed; never `@panic` into a CPU path on load failure.
-- Per op, a backend either implements the kernel or deliberately routes to CPU, and that choice is commented. Both are fine; a silent, unjustified third option is the defect. CPU-routed today (examples, not exhaustive; match the neighbours): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU dequantizes the one row on CPU), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` at or below `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384 elements, CPU at or below), CPU SDPA for KV layouts with no GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan/CUDA/ROCm/Metal IQ2/IQ3/IQ1 GEMV (Metal keeps a native IQ2_XXS kernel), CPU IQ1.
-- Keep the decision in one place per op: gate on a `KvQuantType` predicate or a function-pointer null check, not on backend name.
-- `--allow-cpu-fallback` is a stub (warns, does nothing). Do not add CPU fallbacks behind it.
+- A kernel that exists for the backend but is missing at load `@panic`s. Fail closed; never `@panic` into a CPU path on load failure.
+- Per op, a backend either implements the kernel or deliberately routes to CPU with a comment; silent, unjustified routing is a defect. Current CPU-routed ops (non-exhaustive; match neighbors): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU dequantizes one row on CPU), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` <= `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384, CPU at or below), CPU SDPA for KV layouts without a GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan/CUDA/ROCm/Metal IQ2/IQ3/IQ1 GEMV (Metal keeps native IQ2_XXS), CPU IQ1.
+- Gate routing in one place per op via a `KvQuantType` predicate or function-pointer null check, not backend name.
+- `--allow-cpu-fallback` is a stub (warns, no-op). Do not add fallbacks behind it.
 
 ### Quantization
-- Dequant happens inside the kernel via comptime-unrolled paths. No full f32 conversion on the hot path.
-- Explicit precision: `f32`, `f16`, `bf16`, `i8`. Mixed precision: tagged union or `comptime` type parameter.
+- Dequantize inside kernels via comptime-unrolled paths; no full f32 conversion on the hot path.
+- Use explicit precision (`f32`, `f16`, `bf16`, `i8`) and tagged unions or `comptime` type parameters for mixed precision.
 
 ### Naming
-- `camelCase` functions, `snake_case` variables/fields/params, `PascalCase` types, `snake_case` files.
-- No magic numbers. Thresholds are named module-level `const`s.
+- `camelCase` functions, `snake_case` variables/fields/params/files, `PascalCase` types.
+- No magic numbers; thresholds are named module-level `const`s.
 
 ### Build
-- Build system is `build.zig` + `build.zig.zon` only. Do not add a Makefile or C/C++ inference libraries. `scripts/` holds the profiling, lint, pin, web-bundle, and CI job helpers; `build.zig` shells out to its lint, pin, docs, and artifact checks, but the build graph itself is Zig-only. `tools/` is offline model-prep utilities (`tools/README.md`), never linked into `agave`; anything the build or CI must run goes in `scripts/`.
-- `build.zig.zon` has zero Zig package dependencies. Keep it that way. CLI is `src/cli.zig`. Terminal I/O is `src/term.zig` (posix + `std.unicode`, no libc, no `wcwidth`, no terminal frameworks).
-- Cross-compile must keep working, matching `.github/workflows/ci.yml`: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-macos` (Metal off), `x86_64-linux-musl`, `aarch64-linux-musl` (static, CPU-only), plus the separate `wasm32-freestanding` build. Musl targets are CPU-only: a bare musl build panics unless `-Denable-cuda=false -Denable-rocm=false -Denable-vulkan=false -Denable-webgpu=false`.
-- Production is ReleaseFast and stripped (unstripped binaries embed host paths). `agave-debug` and tests are ReleaseSafe: Debug optimize mode breaks linking with GCC 16 `.sframe`. Do not switch tests to ReleaseFast: that no-ops `std.debug.assert`.
-- One `-Denable-*` model flag per architecture: 7 architectures, plus the DFlash2 block-diffusion drafter. The slug is not the display name: `gemma4` (Gemma4), `diffusion-gemma` (DiffusionGemma), `qwen35` (Qwen3.5), `qwen4exp` (Qwen 3.8 Flash-Next GGUF), `qwen4-exp` (Qwen4-Exp SafeTensors), `deepseek4` (DeepSeek V4), `llama4` (Llama 4), `dflash2` (DFlash2 drafter). `-Denable-qwen4-exp` requires `-Denable-qwen35`: the SafeTensors arch runs on the Qwen3.5 implementation (`src/models/model.zig`).
-- Committed GPU kernel artifacts (`src/backend/kernels/**/*.ptx`, `.spv`, `.hsaco`, `.metal`, `.wgsl`) are `@embedFile`d and are *not* rebuilt by `zig build`. Editing a kernel source without regenerating its artifact ships stale GPU code. CI checks only PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`, job `kernel-artifacts`); SPIR-V, ROCm, Metal and WGSL freshness is local (full `scripts/check-shader-artifacts.sh` for SPIR-V). Regenerate and commit:
-  - PTX: `zig build ptx -Dcuda-sm=sm_120`, copy `zig-out/ptx/*.ptx` into `src/backend/kernels/cuda/`. `cuda.zig` embeds `all.ptx` only, but the freshness script compares every committed `.ptx`; `fused_ffn_q8_0_sm120.ptx` is the one allowlisted orphan (no `.zig` source or `kernel_files` entry, in the script), so leave it unless you regenerate it by hand.
+- Build system is `build.zig` + `build.zig.zon` only; no Makefile or C/C++ inference libraries. `scripts/` holds profiling, lint, pin, web-bundle, and CI helpers (`build.zig` shells out to checks, keeping the build graph Zig-only). `tools/` holds offline model-prep utilities (`tools/README.md`), never linked into `agave`; build/CI scripts belong in `scripts/`.
+- `build.zig.zon` must keep zero Zig package dependencies. CLI is `src/cli.zig`; terminal I/O is `src/term.zig` (posix + `std.unicode`, no libc, `wcwidth`, or terminal frameworks).
+- Preserve cross-compile targets matching `.github/workflows/ci.yml`: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `aarch64-macos` (Metal off), `x86_64-linux-musl`, `aarch64-linux-musl` (static, CPU-only), plus `wasm32-freestanding`. Bare musl panics unless `-Denable-cuda=false -Denable-rocm=false -Denable-vulkan=false -Denable-webgpu=false`.
+- Production is ReleaseFast and stripped (unstripped embeds host paths). `agave-debug` and tests use ReleaseSafe (Debug breaks GCC 16 `.sframe` linking). Do not switch tests to ReleaseFast: it no-ops `std.debug.assert`.
+- One `-Denable-*` flag per architecture (7 archs + DFlash2 drafter; slugs differ from display names): `gemma4` (Gemma4), `diffusion-gemma` (DiffusionGemma), `qwen35` (Qwen3.5), `qwen4exp` (Qwen 3.8 Flash-Next GGUF), `qwen4-exp` (Qwen4-Exp SafeTensors; requires `-Denable-qwen35`: it runs on the Qwen3.5 implementation, `src/models/model.zig`), `deepseek4` (DeepSeek V4), `llama4` (Llama 4), `dflash2` (DFlash2 drafter).
+- Committed GPU kernel artifacts (`src/backend/kernels/**/*.ptx`, `.spv`, `.hsaco`, `.metal`, `.wgsl`) are `@embedFile`d and not rebuilt by `zig build`. Regenerate and commit after source edits or stale GPU code ships. CI checks PTX freshness only (`scripts/check-shader-artifacts.sh --ptx-only`, job `kernel-artifacts`); SPIR-V, ROCm, Metal, and WGSL are checked locally (full `scripts/check-shader-artifacts.sh` for SPIR-V):
+  - PTX: `zig build ptx -Dcuda-sm=sm_120`, copy `zig-out/ptx/*.ptx` to `src/backend/kernels/cuda/`. `cuda.zig` embeds `all.ptx` only, while freshness checks every committed `.ptx`; `fused_ffn_q8_0_sm120.ptx` is the sole allowlisted orphan (no `.zig` source or `kernel_files` entry), leave unless hand-regenerated.
   - SPIR-V: `glslangValidator -V --target-env vulkan1.1 foo.comp -o foo.spv` per `.comp` in `src/backend/kernels/vulkan/` (pinned major 11; see `scripts/check-shader-artifacts.sh`).
-  - ROCm: `zig build amdgcn`, copy `zig-out/rocm/kernels.hsaco` to `src/backend/kernels/rocm/kernels.hsaco`. The step also installs `zig-out/rocm/kernels.o` (relocatable ELF, for manual linking only); it is not the HSACO.
+  - ROCm: `zig build amdgcn`, copy `zig-out/rocm/kernels.hsaco` to `src/backend/kernels/rocm/kernels.hsaco` (`zig-out/rocm/kernels.o` is a relocatable ELF for manual linking, not the HSACO).
   - Metal and WGSL are hand-written; no compile step.
-- The committed web bundles are the same class of artifact: `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`, `web/shell.js`, `web/style.css`, and `web/agave.js` are bun + Tailwind outputs, `@embedFile`d by `src/server/server.zig` (app.js, style.css, app.html.br) or shipped as-is, and not rebuilt by `zig build`. Edit a `.tsx` or `.css` under `src/web/` or `web/` without `bash scripts/build-web.sh` (or `zig build build-web`) and you ship the old bundle; `zig build check-web` (via `lint-web`) byte-compares and fails.
+- Committed web bundles (`src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`, `web/shell.js`, `web/style.css`, `web/agave.js`) are bun + Tailwind outputs (`src/server/server.zig` `@embedFile`s the `src/web/` files) and are not rebuilt by `zig build`. After editing `.tsx`/`.css` under `src/web/` or `web/`, run `bash scripts/build-web.sh` (or `zig build build-web`); `zig build check-web` (via `lint-web`) byte-compares and fails on drift.
 
 ### Errors, docs, tests
-- Explicit error sets and `try`/`catch`. Never `catch undefined`. `catch {}` only where the failure provably cannot affect state (advisory syscalls like `madvise`, thread affinity, best-effort cleanup, best-effort UI updates where OOM drops one action) or in test cleanup; never to swallow an error that loses data or hides a failed operation.
-- `std.debug.assert` for internal invariants. `pub` only for intended API.
-- Public functions and structs get `///` (purpose, ownership, returns, errors). Files get `//!`.
-- `test` blocks at the bottom of the relevant file. Backend tests use target guards.
-- Changes under `src/backend/`, `src/models/`, `src/kvcache/` ship before/after numbers (throughput, TTFT, VRAM, bandwidth) for the touched op. Measure with `agave model.gguf "prompt" --profile` (`--profile` is a boolean flag) and `zig build bench` (see docs/CONTRIBUTING.md, "How to Debug Performance Regressions"). A >5% regression needs a written justification in the change. `zig build gate` enforces that 5% against `benchmarks/baselines.json` on a machine that has the models.
-- Kernel research and reference implementations stay in `research/kernels/` (Python/torch tooling plus `tilelang/` experiments). Port to native Zig + target IR before merging into `src/`.
+- Use explicit error sets and `try`/`catch`. Never `catch undefined`. Allow `catch {}` only when failure provably cannot affect state (advisory syscalls like `madvise`, thread affinity, best-effort cleanup, best-effort UI updates where OOM drops one action) or test cleanup; never swallow errors that lose data or hide failed operations.
+- `std.debug.assert` for internal invariants; `pub` only for intended API.
+- Public functions/structs get `///` (purpose, ownership, returns, errors); files get `//!`.
+- `test` blocks go at the bottom of the relevant file, with target guards for backend tests.
+- Changes under `src/backend/`, `src/models/`, `src/kvcache/` must include before/after metrics (throughput, TTFT, VRAM, bandwidth) via `agave model.gguf "prompt" --profile` (boolean flag) and `zig build bench` (see docs/CONTRIBUTING.md, "How to Debug Performance Regressions"). Regressions >5% require written justification; `zig build gate` enforces 5% against `benchmarks/baselines.json` on hosts with models.
+- Keep kernel research and reference implementations in `research/kernels/` (Python/torch, `tilelang/`); port to native Zig + target IR before merging into `src/`.
 
 ### Prose
-Applies to committed markdown, code comments, commit messages and PR bodies.
-- **No em dashes.** Use a comma, period, colon, or parentheses; rewrite the sentence if none fit. Not `--` or `...` either. `zig build docs-check` fails on an em dash in markdown outside code spans and fences (it skips `vendor/`, `node_modules/`, `zig-out/`, `.zig-cache/`, `.git/`, `.scratch/`).
-- Cut what carries no meaning. No throat-clearing, significance inflation, false agency, or closing recaps that add no fact.
-- No vague attribution. Name the file, line, commit, or measurement, or drop the claim.
-- Facts are load-bearing: numbers, units, flags, symbol names and hedges that carry meaning ("never store secrets", "not yet wired") survive any rewrite.
+Applies to committed markdown, code comments, commit messages, and PR bodies. Whenever documentation is touched, evaluate it against these rules.
+- **No em dashes.** Use a comma, period, colon, or parentheses; rewrite if none fit. Never substitute `--` or `...`. `zig build docs-check` fails on em dashes in markdown outside code spans/fences (skipping `vendor/`, `node_modules/`, `zig-out/`, `.zig-cache/`, `.git/`, `.scratch/`).
+- **Maximize density.** Minimize wording while preserving exact meaning, precision, and intent; prefer concise, unambiguous language and compact structure. Cut redundancy, unnecessary qualifiers, throat-clearing, significance inflation, false agency, weasel words, and recaps that add no fact. Consolidate overlapping rules without changing meaning, scope, or precedence.
+- **Preserve load-bearing content.** Keep all constraints, invariants, requirements, prohibitions, exceptions, verification steps, commands, flags, paths, references, numbers, units, symbol names, statuses, decisions, and meaningful hedges ("never store secrets", "not yet wired"). Leave machine-readable directives and functional code unchanged. Do not introduce assumptions, alter behavior, weaken requirements, or omit actionable details.
+- **Cite specifically.** Name the file, line, commit, or measurement, or drop the claim.
 
 ### Models
-- New models: `megakernel_enabled` field so `setMegakernel()` vtable dispatch works; `ModelDesc` in `src/backend/mega_compose.zig` ([docs/MEGAKERNEL.md](docs/MEGAKERNEL.md) Tier 3).
-- Fused FFN: `inline else => |be|` plus `comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpSiluQ5K")` (exact decl for the quant dispatched on) so Metal methods do not compile on Linux `NullBackend`. Pattern: `qwen35.zig` `mlpLayer`.
-- Chat templates for prompt formatting. No hardcoded role markers.
+- New models need a `megakernel_enabled` field (for `setMegakernel()` vtable dispatch) and a `ModelDesc` in `src/backend/mega_compose.zig` ([docs/MEGAKERNEL.md](docs/MEGAKERNEL.md) Tier 3).
+- Fused FFN: `inline else => |be|` plus `comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpSiluQ5K")` (matching the dispatched quant) so Metal methods do not compile on Linux `NullBackend` (pattern: `qwen35.zig` `mlpLayer`).
+- Format prompts via chat templates; never hardcode role markers.
 
 ## Gotchas
 
-**GPU sync before argmax.** GPU writes logits. CPU argmax must `be.sync()` first or UMA platforms read stale data.
+**GPU sync before argmax.** GPU writes logits; CPU argmax must call `be.sync()` first or UMA platforms read stale data.
 
-**Metal threadgroup memory ≤ 32KB.** Sum `q_local + kv_block + out_acc + scores + shared`. `makePipeline` fails silently without its error logging.
+**Metal threadgroup memory <= 32KB.** Sum `q_local + kv_block + out_acc + scores + shared`. `makePipeline` fails silently without its error logging.
 
-**WASM runs init, parse, and tokenize only.** A wasm32 codegen bug (invalid cast in SIMD vector lowering), first hit on Zig 0.16 + LLVM 21, blocks the forward pass: `agave_generate` is exported and tokenizes, then reports the token count instead of generating text. Whether Zig 0.17 + LLVM 22 still miscompiles it is untested; the module builds. `zig build wasm` compiles with Gemma4 only; every other arch is off there.
+**WASM runs init, parse, and tokenize only.** A wasm32 SIMD codegen bug (invalid cast in vector lowering, first seen on Zig 0.16 + LLVM 21) blocks the forward pass: `agave_generate` tokenizes and reports token count instead of generating text. Status on Zig 0.17 + LLVM 22 is untested; the module builds. `zig build wasm` enables Gemma4 only.
 
-**Kernel targets.** NVIDIA `nvptx64-cuda`, AMD `amdgcn-amdhsa`. Vulkan = GLSL compute → embedded SPIR-V. WebGPU = WGSL. No OpenCL or PAL.
+**Kernel targets.** NVIDIA `nvptx64-cuda`, AMD `amdgcn-amdhsa`, Vulkan GLSL -> embedded SPIR-V, WebGPU WGSL. No OpenCL or PAL.
 
-**macOS Vulkan** uses the KosmicKrisp ICD:
+**macOS Vulkan** uses KosmicKrisp ICD:
 `VK_ICD_FILENAMES=$(brew --prefix)/share/android-commandlinetools/emulator/lib64/vulkan/libkosmickrisp_icd.json`
 
 ## Zig 0.17
 
-Pin is `.zigversion`; `build.zig` panics on any other version. Keep only rules the compiler does not state plainly (silent capability loss, deprecated spellings that still compile, cache poisoning).
+Pin is `.zigversion`; `build.zig` panics on mismatch. Keep only rules the compiler does not state plainly (silent capability loss, deprecated spellings that still compile, cache poisoning).
 
 - `main()` takes `std.process.Init` (`init.io`, `init.gpa`, `init.minimal.args`); thread `io` through all I/O. Files: `Io.Dir.cwd().openFile(io, path, .{})`, `file.close(io)`, `file.readPositionalAll(io, buf, offset)`. Stdout/stderr: `Io.File.stdout()` / `Io.File.stderr()`, write with `posix.system.write(file.handle, ...)`.
-- Durations: `sim_clock.monoMilli` / `monoNano` (MONOTONIC; `--sim-clock-ms` drives a whole run). `sim_clock.milliNow` is REALTIME: logs, seeds, epoch only. Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
-- Futex through `io`: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
-- Mutating code without an `Io` in scope (tokenizer, tiered KV cache, one-time init) locks with a `std.atomic.Value` spinlock, not `Io.Mutex` (tiered.zig `tier_lock`, bpe.zig `word_cache_lock`). `src/kvcache/prefetch.zig` holds an `Io` and uses `Io.Mutex`.
+- Durations: `sim_clock.monoMilli` / `monoNano` (MONOTONIC; `--sim-clock-ms` drives the run). `sim_clock.milliNow` is REALTIME (logs, seeds, epoch only). Raw `clock_gettime` stays in `src/sim_clock.zig` and micro-benchmarks only.
+- Futex via `io`: `io.futexWaitUncancelable(u32, &atomic.raw, expected)`, `io.futexWake(u32, &atomic.raw, count)`.
+- Mutating code without an `Io` in scope (tokenizer, tiered KV cache, one-time init) uses a `std.atomic.Value` spinlock, not `Io.Mutex` (tiered.zig `tier_lock`, bpe.zig `word_cache_lock`). `src/kvcache/prefetch.zig` holds `Io` and uses `Io.Mutex`.
 - Allocators: `init.gpa`.
-- No `errdefer |err|` capture: record what the handler needs as it is raised (see `replaceWithMode` in `src/durable_file.zig`).
-- **`@hasDecl` sees only `pub` decls.** Every optional model method probed by the `Model.from` vtable must be `pub fn` or the capability silently turns off. Test mocks included. Probes live in `src/models/model.zig`.
-- Array repeat is `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`); a repeated multi-byte string: splat the unit and flatten, `const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`.
-- Deprecated aliases (removed after 0.18), do not reintroduce: `std.fmt.bufPrint` is `std.mem.print`; `std.fmt.allocPrint(a, ...)` is `a.print(...)`; `std.mem.indexOf*` / `lastIndexOf*` are `find*`; `std.fs.max_path_bytes` / `std.fs.path` are `std.Io.Dir.max_path_bytes` / `std.Io.Dir.path`; `@import("builtin").os` etc. are `builtin.target.os` etc.; `std.debug.runtime_safety` is `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` is `utf8ValidateSlice` (validate) or `Utf8View` (decode); `allocator.dupeZ(T, m)` is `allocator.dupeSentinel(T, m, 0)`; `std.ascii.indexOfIgnoreCase` is `findIgnoreCase`.
-- Ceil division is `@divCeil(a, b)` in host code; `src/backend/kernels/` keeps the manual form (regenerates committed artifacts, needs perf numbers).
-- `@bitCast` is logical-bit: int to `[N]u8` puts the least significant byte first on every target, and extern structs are rejected. For memory bytes use `std.mem.toBytes` / `@ptrCast`.
-- Optimize modes are lowercase (`.debug` / `.safe` / `.fast` / `.small`); the `.Debug` / `.ReleaseFast` spellings are aliases removed after 0.18.
-- Build: `b.findProgram` poisons the configure cache (build.zig reruns every `zig build`); use `b.findProgramLazy`. `addOutputFileArg` is `addOutputFileArg2(path, .{})`; `b.build_root` is `b.root`; `run.addPassthruArgs()` replaces reading `b.args` directly; tests use the default runner (`b.graph.zig_lib_directory` is gone).
+- No `errdefer |err|` capture: record needed state as it is raised (`replaceWithMode` in `src/durable_file.zig`).
+- **`@hasDecl` sees only `pub` decls.** Optional model methods probed by `Model.from` (including test mocks) must be `pub fn` or the capability silently disables. Probes live in `src/models/model.zig`.
+- Array repeat: `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`); repeated multi-byte string: splat unit and flatten (`const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`).
+- Do not reintroduce deprecated aliases (removed after 0.18): `std.fmt.bufPrint` -> `std.mem.print`; `std.fmt.allocPrint(a, ...)` -> `a.print(...)`; `std.mem.indexOf*`/`lastIndexOf*` -> `find*`; `std.fs.max_path_bytes`/`std.fs.path` -> `std.Io.Dir.max_path_bytes`/`std.Io.Dir.path`; `@import("builtin").os` -> `builtin.target.os`; `std.debug.runtime_safety` -> `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` -> `utf8ValidateSlice` (validate) / `Utf8View` (decode); `allocator.dupeZ(T, m)` -> `allocator.dupeSentinel(T, m, 0)`; `std.ascii.indexOfIgnoreCase` -> `findIgnoreCase`.
+- Ceil division: `@divCeil(a, b)` in host code; `src/backend/kernels/` keeps the manual form (changing it regenerates committed artifacts and requires perf numbers).
+- `@bitCast` is logical-bit: int to `[N]u8` puts LSB first on every target and rejects extern structs; use `std.mem.toBytes` / `@ptrCast` for memory bytes.
+- Optimize modes are lowercase (`.debug`/`.safe`/`.fast`/`.small`); `.Debug`/`.ReleaseFast` aliases are removed after 0.18.
+- Build: use `b.findProgramLazy` (`b.findProgram` poisons the configure cache, rerunning `build.zig` on every `zig build`); `addOutputFileArg` -> `addOutputFileArg2(path, .{})`; `b.build_root` -> `b.root`; `run.addPassthruArgs()` replaces direct `b.args` reads; tests use the default runner (`b.graph.zig_lib_directory` is gone).

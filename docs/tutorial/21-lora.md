@@ -8,35 +8,33 @@
 
 ## 1. Why Adapters
 
-Fine-tuning a model the ordinary way means updating every weight tensor and saving a full new copy of the model, tens of gigabytes for anything past a few billion parameters. **LoRA** (Low-Rank Adaptation) fine-tunes cheaply by freezing the base weights entirely and training only a small correction on top of them.
+Standard fine-tuning updates every weight tensor and saves a full copy of the model (tens of gigabytes past a few billion parameters). **LoRA** (Low-Rank Adaptation) freezes the base weights and trains a small correction on top.
 
-For a target weight matrix `W` of shape `[n, k]`, LoRA introduces two much smaller matrices: `A` of shape `[rank, k]` and `B` of shape `[n, rank]`, where `rank` (often called `r`) is a small number like 8, 16, or 64, far below `n` or `k`. The product `B @ A` reconstructs an `[n, k]`-shaped delta, but because it factors through the narrow `rank` dimension, training only touches `rank * (n + k)` parameters instead of `n * k`. Multiple adapters trained this way stay tiny (megabytes, not gigabytes) and any of them can be applied to the same frozen base model.
+For a target weight matrix `W` of shape `[n, k]`, LoRA adds `A` (`[rank, k]`) and `B` (`[n, rank]`), where `rank` (`r`, typically 8, 16, or 64) is far smaller than `n` and `k`. `B @ A` reconstructs an `[n, k]` delta using `rank * (n + k)` parameters instead of `n * k`, keeping adapters megabytes instead of gigabytes and swappable on the same frozen base model.
 
-Agave doesn't train adapters. It **loads** an adapter someone else trained, in the GGUF format `llama.cpp`'s `convert_lora_to_gguf.py` produces, and merges it into the base model's weights once, before generation starts.
+Agave does not train adapters. It loads GGUF adapters (produced by `llama.cpp`'s `convert_lora_to_gguf.py`) and merges them into base weights once at load time.
 
 ## 2. GGUF Adapter Layout
 
-An adapter GGUF is a small file separate from the base model, structured as its own set of metadata keys and tensors:
+An adapter GGUF is a separate file with its own metadata and tensors:
 
-- `adapter.type` (string): must be `"lora"`. Some producers write `general.type` instead; Agave checks both.
-- `adapter.lora.alpha` (f32): the adapter's scaling factor. Defaults to `1.0` if absent.
-- `blk.{i}.{name}.lora_a`: shape `[rank, in_features]`, the `A` matrix for one target tensor.
-- `blk.{i}.{name}.lora_b`: shape `[out_features, rank]`, the paired `B` matrix.
+- `adapter.type` (string): must be `"lora"` (Agave also checks `general.type`).
+- `adapter.lora.alpha` (f32): scaling factor; defaults to `1.0` if absent.
+- `blk.{i}.{name}.lora_a`: `[rank, in_features]`, the `A` matrix.
+- `blk.{i}.{name}.lora_b`: `[out_features, rank]`, the paired `B` matrix.
 
-The tensor name minus its `.lora_a` / `.lora_b` suffix (`blk.{i}.{name}`) is the **base suffix**: the name Agave uses to find the corresponding tensor in the already-loaded base model, first by that bare name, then by the same name with `.weight` appended (most base tensors carry the `.weight` suffix; a handful, per Chapter 14, don't).
+Stripping `.lora_a` / `.lora_b` yields the **base suffix** (`blk.{i}.{name}`). Agave looks up that bare name in the base model first, then appends `.weight` (most base tensors carry `.weight`; a few, per Chapter 14, omit it).
 
 ## 3. Load-Time Merge
 
-Agave iterates every tensor in the adapter file looking for names ending in `.lora_a`. For each one it finds, it looks up the paired `.lora_b` tensor and the matching base tensor, then computes:
+Agave scans adapter tensors ending in `.lora_a`, looks up the matching `.lora_b` and base tensor, and computes:
 
 ```text
 scale = alpha / rank
 merged[n, k] = dequant(base[n, k]) + scale * (lora_b[n, rank] @ lora_a[rank, k])
 ```
 
-`dequant(base[n, k])` expands the base tensor to F32 regardless of its on-disk quantization (Q4_0, BF16, whatever the model shipped as), because the delta itself is dense F32 and there's no quantized-plus-dense addition kernel. The `lora_b @ lora_a` matmul (`[n, rank] × [rank, k] → [n, k]`) is dense too: on macOS with Metal enabled it runs through Accelerate's SGEMM (AMX-accelerated), and everywhere else through a scalar triple loop. Either way the result is added directly into the dequantized base buffer, `merged += scale * (lora_b @ lora_a)`, one tensor at a time.
-
-The merge runs exactly once, during model load, for however many `lora_a`/`lora_b` pairs the adapter file contains, typically the attention and feed-forward projection matrices of every layer. It never runs again during generation.
+`dequant(base[n, k])` expands the base tensor to F32 regardless of its on-disk quantization (Q4_0, BF16, etc.) because the delta is dense F32 and no quantized-plus-dense addition kernel exists. The dense `lora_b @ lora_a` matmul (`[n, rank] × [rank, k] → [n, k]`) uses Accelerate's AMX-accelerated SGEMM on macOS with Metal enabled, and a scalar triple loop elsewhere, accumulating `merged += scale * (lora_b @ lora_a)` one tensor at a time. Merging runs once during model load (typically covering every layer's attention and FFN projections) and never during generation.
 
 ```mermaid
 flowchart TD
@@ -67,19 +65,17 @@ flowchart TD
 
 ## 4. Override Map and Hot-Path Transparency
 
-Each merged tensor is written into `lora_overrides`, a hash map on the base model's `GGUFFile` keyed by the base tensor's canonical name. It does not replace anything in the memory-mapped file; the original mmap'd bytes stay exactly as they were on disk.
+Merged F32 tensors go into `lora_overrides`, a hash map on `GGUFFile` keyed by canonical base tensor name; the original mmap'd bytes remain untouched on disk.
 
-The map only matters at one call site: `getTensor()`. Every model implementation resolves its weight tensors by calling `fmt.getTensor(name)` while it builds its layer structs, the same access pattern covered in Chapter 14. `getTensor()` checks `lora_overrides` first; on a hit it returns the merged F32 buffer instead of the mmap'd original, with no other change to the caller. Model code never checks whether an adapter was applied, and it never sees `lora_overrides` directly; it just gets back a normal `TensorInfo` pointing at F32 data instead of the original quantized data.
-
-Because this lookup happens during model construction, not inside `forward()`, LoRA adds zero cost to token generation. By the time the first token is generated, every model struct already holds plain pointers into either the original mmap or a merged override buffer, indistinguishable from each other at the call sites that matter.
+During layer construction, models resolve weights via `fmt.getTensor(name)` (Chapter 14). `getTensor()` checks `lora_overrides` first and returns a normal `TensorInfo` pointing at the merged F32 buffer on a hit, so model code never checks for adapters or sees `lora_overrides` directly. Because lookup happens at init rather than inside `forward()`, LoRA adds zero overhead to token generation.
 
 ## 5. Memory Limits
 
-The tradeoff for that transparency is memory. A quantized base tensor (say, Q4_0, roughly 4.5 bits per weight) that gets touched by an adapter becomes a full F32 buffer, roughly 7x the footprint for that one tensor. An adapter that touches every projection matrix in every layer, which is typical, means every one of those tensors balloons to F32 simultaneously, on top of the original quantized weights still sitting in the mmap (unused, but not unmapped). On a large model with many layers, applying a LoRA adapter can add several gigabytes of resident memory beyond the base model's normal footprint. This is a fixed, one-time cost paid at load: it doesn't grow with context length or generation length the way the KV cache does.
+That transparency costs RAM: each adapted tensor expands to F32 (~7x footprint for a Q4_0 weight at ~4.5 bits/weight), while the unused quantized copy stays mapped. Adapting every projection across all layers can add several gigabytes of resident memory on large models. This cost is fixed at load time and does not scale with context or generation length like the KV cache.
 
 ## Invocation
 
-LoRA is a single CLI flag; see the [README](../../README.md) for the full flag reference.
+Single CLI flag; see the [README](../../README.md) for all flags.
 
 ```bash
 agave model.gguf --lora adapter.gguf "prompt"
@@ -87,9 +83,9 @@ agave model.gguf --lora adapter.gguf "prompt"
 
 ## Gotchas
 
-- **Wrong adapter type fails the entire load before any tensors are merged.** `applyLoraGguf()` checks `adapter.type` (or `general.type`) once, at the top of the function, before touching any tensors. If it isn't `"lora"`, the function returns `error.NotALoraAdapter` immediately and nothing is merged. This is a hard error, not a partial apply.
-- **A bad individual pair is silently skipped, not reported.** Inside the per-tensor loop, a missing `lora_b`, a rank mismatch between `lora_a` and `lora_b`, or a shape mismatch against the base tensor all take the same path: `continue` to the next `lora_a` entry. There's no error, no log line naming the skipped tensor, just one fewer entry in the final `lora_overrides` count that gets printed after loading finishes.
-- **Every merged tensor becomes F32, unconditionally.** There's no quantized merge path (no "add a dense delta to a Q4_0 block without fully expanding it" kernel). Expect the memory increase from section 5 for every tensor the adapter actually modifies, proportional to how many of the model's projections the adapter was trained against.
+- **Wrong adapter type aborts the entire load.** `applyLoraGguf()` checks `adapter.type` (or `general.type`) before merging any tensor and returns `error.NotALoraAdapter` if it is not `"lora"` (hard error, no partial apply).
+- **Bad pairs are silently skipped.** A missing `lora_b`, rank mismatch between `lora_a` and `lora_b`, or shape mismatch against the base tensor executes `continue` with no error or log, only reducing the final `lora_overrides` count printed after load.
+- **Every merged tensor expands to F32 unconditionally.** No quantized-merge kernel exists; expect section 5's memory increase for every modified projection.
 
 **In the code:** [`lora` merge path](../../src/lora.zig)
 
@@ -103,14 +99,14 @@ open adapter → match base tensors → dequant → merge → override map
 
 ## Glossary
 
-**adapter (LoRA adapter)**: A small GGUF file holding `lora_a`/`lora_b` matrix pairs and a scale factor, trained separately from the base model and merged into it at load time.
+**adapter (LoRA adapter)**: Small GGUF file holding `lora_a`/`lora_b` pairs and a scale factor, merged into a base model at load time.
 
-**alpha**: The `adapter.lora.alpha` scaling metadata value; combined with `rank` to form the merge scale factor `alpha / rank`.
+**alpha**: `adapter.lora.alpha` metadata value; combined with `rank` to form `alpha / rank`.
 
-**base suffix**: The tensor name shared by a `lora_a`/`lora_b` pair, obtained by stripping the `.lora_a` or `.lora_b` suffix; used to find the matching base tensor.
+**base suffix**: Tensor name shared by a `lora_a`/`lora_b` pair after stripping `.lora_a`/`.lora_b`, used to locate the base tensor.
 
-**lora_overrides**: A hash map on `GGUFFile`, keyed by base tensor name, holding F32 merged weight buffers that `getTensor()` returns in place of the original mmap'd tensor.
+**lora_overrides**: `GGUFFile` hash map keyed by base tensor name holding merged F32 weight buffers returned by `getTensor()` instead of mmap'd data.
 
-**rank**: The shared inner dimension (`r`) of a LoRA pair's `A` (`[rank, k]`) and `B` (`[n, rank]`) matrices; small relative to `n` and `k`, which is what keeps adapters lightweight.
+**rank**: Shared inner dimension (`r`) of `A` (`[rank, k]`) and `B` (`[n, rank]`), kept small relative to `n` and `k`.
 
-**scale**: The merge coefficient `alpha / rank`, applied to the `lora_b @ lora_a` product before adding it to the dequantized base weight.
+**scale**: Merge coefficient `alpha / rank` applied to `lora_b @ lora_a` before adding to the dequantized base weight.

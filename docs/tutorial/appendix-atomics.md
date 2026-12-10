@@ -4,11 +4,11 @@
 
 > After this appendix you can explain `std.atomic.Value`, memory ordering levels, and lock-free patterns in Agave.
 
-Multi-threaded code needs **synchronization** to coordinate between threads. Zig provides **atomic operations**, CPU instructions that read-modify-write memory **atomically** (as one indivisible operation, preventing race conditions).
+Multi-threaded code coordinates shared state with **atomic operations**: indivisible CPU read-modify-write instructions that prevent race conditions.
 
 ## The Problem: Race Conditions
 
-Two threads reading and writing the same memory without coordination can interleave in ways that corrupt data -- each sees a stale value, and the last write wins.
+Without coordination, two threads reading and writing the same memory can interleave and corrupt data: both read a stale value, and the last write wins.
 
 ```mermaid
 sequenceDiagram
@@ -23,8 +23,6 @@ sequenceDiagram
     B->>M: Write counter = 0+1 = 1
     Note over M: Final value: 1 (expected: 2)
 ```
-
-Without atomics, concurrent writes corrupt data:
 
 ```text
 # WRONG: race condition
@@ -41,7 +39,7 @@ workerThread():
 #   final value: 1 (expected: 2)
 ```
 
-**The issue:** `counter += 1` is **not atomic**, it compiles to:
+`counter += 1` is not atomic; it compiles to three instructions:
 
 ```asm
 mov  r0, [counter]   ; Read
@@ -49,11 +47,11 @@ add  r0, 1           ; Modify
 mov  [counter], r0   ; Write
 ```
 
-Between any two instructions, another thread can run and see inconsistent state.
+Another thread can interleave between any two instructions and see inconsistent state.
 
 ## Atomic Operations
 
-**`std.atomic.Value(T)`** provides atomic read-modify-write operations:
+`std.atomic.Value(T)` provides hardware-atomic read-modify-write operations:
 
 ```text
 counter = atomic.Value(usize).init(0)
@@ -66,7 +64,7 @@ workerThread():
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`task_counter.fetchAdd(grain, .monotonic)`)
 
-**How it works:** `fetchAdd` compiles to a single CPU instruction (e.g., x86 `lock add` or ARM `ldadd`) that the hardware guarantees is atomic.
+`fetchAdd` compiles to one hardware-atomic instruction (x86 `lock add`, ARM `ldadd`).
 
 ### Common Operations
 
@@ -88,7 +86,7 @@ val.store(50, .monotonic)              # atomic write
 
 ## Memory Ordering
 
-**Memory ordering** controls **when other threads see your writes** and **when you see their writes**. Stronger orders give more guarantees but cost more CPU cycles.
+**Memory ordering** controls when writes become visible across threads. Stronger orders give stricter guarantees at higher CPU cost.
 
 ```mermaid
 flowchart LR
@@ -116,12 +114,7 @@ flowchart LR
 
 #### .monotonic: No Synchronization
 
-**Guarantees:**
-
-- Operation is atomic (no torn reads/writes)
-- **No** ordering guarantees relative to other operations
-
-**Use for:** Simple counters where you don't care about ordering.
+Guarantees atomicity (no torn reads or writes) with **no** ordering relative to other operations. Use for independent counters where ordering does not matter.
 
 ```text
 counter = atomic.Value(usize).init(0)
@@ -134,7 +127,7 @@ val = counter.load(.monotonic)
 # val could be 0 or 1: no guarantee when the write becomes visible
 ```
 
-**Example from thread pool:**
+Thread-pool work assignment uses `.monotonic` because each thread claims an independent chunk with no ordering dependency:
 
 ```text
 start = task_counter.fetchAdd(grain, .monotonic)
@@ -142,15 +135,12 @@ start = task_counter.fetchAdd(grain, .monotonic)
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`task_counter.fetchAdd`)
 
-**Why monotonic?** The counter value doesn't carry ordering information, it's just work assignment. Each thread grabs a chunk independently.
-
 #### .acquire (Load) / .release (Store): Publish/Subscribe
 
-**Release** (on store): All writes **before** this store become visible to other threads **before** the store itself.
+Use `.release` (store) and `.acquire` (load) to hand off data between threads:
 
-**Acquire** (on load): All writes that happened **before** a release store are visible **after** this load.
-
-**Use for:** Handing off data between threads.
+- **Release (store):** All writes before this store become visible before the store itself.
+- **Acquire (load):** All writes before a paired release store are visible after this load.
 
 ```mermaid
 sequenceDiagram
@@ -183,9 +173,7 @@ for d in data:
     process(d)
 ```
 
-**Guarantee:** If consumer sees `ready=true`, it's guaranteed to see the fully-filled `data` array.
-
-**Example from thread pool:**
+If the consumer loads `ready=true` with `.acquire`, it is guaranteed to see the fully populated `data` array. In the thread pool, the main thread publishes task fields before bumping `generation`, and workers acquire them on wake:
 
 ```text
 # main thread: publish work (simplified: real code also CASes `active`
@@ -209,25 +197,19 @@ local_gen = new_gen
 
 #### .seq_cst: Sequential Consistency
 
-**Guarantees:** All threads see all operations in the **same global order**.
-
-**Use for:** When you need total ordering (rare).
-
-**Cost:** Slowest, requires full memory fence on most architectures.
-
-**Avoid unless necessary**, acquire/release is sufficient for most cases.
+All threads observe all `.seq_cst` operations in the **same global order**. It is the slowest order (requiring a full memory fence on most architectures) and is rarely needed; `.acquire`/`.release` suffices for most handoffs.
 
 ### Choosing Memory Ordering
 
 | Use Case | Load | Store | Rationale |
 | -------- | ---- | ----- | --------- |
-| Simple counter | `.monotonic` | `.monotonic` | Just need atomicity, not ordering |
+| Simple counter | `.monotonic` | `.monotonic` | Atomicity only, no ordering |
 | Work-stealing queue | `.acquire` | `.release` | Hand off work between threads |
-| Shutdown flag | `.acquire` | `.release` | Ensure all cleanup happens before shutdown visible |
-| Lock-free data structure | `.acquire` | `.release` | Synchronize data structure updates |
-| (Rare) Total order needed | `.seq_cst` | `.seq_cst` | All threads must agree on operation order |
+| Shutdown flag | `.acquire` | `.release` | Cleanup happens-before shutdown is visible |
+| Lock-free data structure | `.acquire` | `.release` | Synchronize structure updates |
+| Total order (rare) | `.seq_cst` | `.seq_cst` | All threads agree on operation order |
 
-**Agave uses:** Mostly `.monotonic` for counters, `.acquire`/`.release` for handoff, **reserved `.seq_cst` for shutdown rendezvous and CAS claims**.
+Agave uses `.monotonic` for counters, `.acquire`/`.release` for handoff, and reserves `.seq_cst` for shutdown rendezvous and CAS claims.
 
 ## Real-World Examples from Agave
 
@@ -251,15 +233,11 @@ doWork():
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`task_counter`, `doWork`)
 
-**Why `.monotonic`?**
-
-- We only care about **which chunk** each thread gets
-- No data dependency between chunks
-- No synchronization needed, each thread works independently
+`.monotonic` suffices because each thread claims an independent chunk with no cross-chunk data dependency or synchronization requirement.
 
 ### Generation Counter (Thread Wake-Up)
 
-A futex (fast userspace mutex) lets sleeping threads block cheaply and wake precisely. The generation counter acts as the signal: workers sleep while the counter matches their local copy, and wake the moment the main thread bumps it.
+A futex (fast userspace mutex) lets sleeping threads block cheaply and wake on demand. Workers sleep while `generation` matches their local copy and wake when the main thread increments it.
 
 ```mermaid
 sequenceDiagram
@@ -311,10 +289,7 @@ io.futexWake(u32, &generation.raw, n_workers)
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`active` CAS claim, dispatch)
 
-**Why `.release`?**
-
-- Ensures `task_func`, `task_ctx`, `task_total` are visible to workers **before** they see the generation bump
-- Without release, workers could see new generation but stale task fields → undefined behavior
+`.release` publishes `task_func`, `task_ctx`, and `task_total` before workers see the generation bump; without it, workers could read stale task fields (undefined behavior).
 
 ```text
 # worker thread: consume work
@@ -336,10 +311,7 @@ workerLoop(pool):
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`workerLoop`)
 
-**Why `.acquire`?**
-
-- Ensures worker sees all writes (task fields) that happened-before the `.release` store on main thread
-- Without acquire, worker might see partial task state
+`.acquire` ensures the worker sees all task-field writes that happened-before the main thread's `.release` store rather than partial state.
 
 ### Active Thread Counter
 
@@ -395,11 +367,7 @@ while pool.active.load(.acquire) != 0:
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`active`, spin-wait for completion)
 
-**Why `.release`/`.acquire`?**
-
-- Workers' writes to output buffers must be visible to main thread when `active` reaches 0
-- Release on `fetchSub` publishes all worker writes
-- Acquire on `load` ensures main thread sees all worker writes
+`.release` on `fetchSub` publishes each worker's output-buffer writes; `.acquire` on `load` ensures the main thread sees them all once `active` reaches 0.
 
 ### Shutdown Flag
 
@@ -415,18 +383,13 @@ io.futexWake(u32, &generation.raw, n_workers)
 if pool.shutdown.load(.acquire): return
 ```
 
-**Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`shutdown`), [`src/server/scheduler.zig`](../../src/server/scheduler.zig) (`is_cancelled`, the same store-release/load-acquire pattern for request cancellation)
+**Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (`shutdown`), [`src/server/scheduler.zig`](../../src/server/scheduler.zig) (`is_cancelled`, same store-release/load-acquire pattern for request cancellation)
 
-**Why `.release`/`.acquire`?**
-
-- Ensures all cleanup (e.g., closing files, flushing buffers) happens-before shutdown is visible
-- Workers see a consistent view of cleaned-up state
+`.release`/`.acquire` ensures cleanup (closing files, flushing buffers) happens-before shutdown becomes visible, giving workers a consistent view of state.
 
 ## Compare-and-Swap (CAS)
 
-**Problem:** Update a value only if it hasn't changed since you last read it.
-
-**Example:** Lock-free stack push:
+CAS updates a value only if it still matches what you last read (e.g., lock-free stack push):
 
 ```mermaid
 flowchart TD
@@ -471,16 +434,12 @@ push(item):
         # failure: head changed, retry with the new head value
 ```
 
-**cmpxchgWeak vs cmpxchgStrong:**
-
-- **Weak:** May spuriously fail (return failure even if values match). Faster on some architectures (ARM).
-- **Strong:** Only fails if values don't match. Slightly slower.
-
-**Use weak in loops** (spurious failure just retries), **strong for one-shot CAS**.
+- **`cmpxchgWeak`**: May fail spuriously even when values match, but is faster on architectures like ARM. Use in retry loops.
+- **`cmpxchgStrong`**: Fails only on mismatch, at slightly higher cost. Use for one-shot CAS.
 
 ## Spin Loop Hint
 
-When spinning (busy-waiting), hint the CPU to save power:
+Hint the CPU during busy-wait loops so it does not burn 100% power at max frequency:
 
 ```text
 while pool.active.load(.acquire) != 0:
@@ -489,17 +448,11 @@ while pool.active.load(.acquire) != 0:
 
 **Implementation:** [`src/thread_pool.zig`](../../src/thread_pool.zig) (spin-wait with `spinLoopHint`)
 
-**What it does:**
-
-- **x86:** `pause`, reduces power consumption, lets hyperthreading switch to other logical core
-- **ARM:** `yield`, hints scheduler to switch to another thread
-- **Without hint:** CPU burns 100% power, spins at max frequency
-
-**Cost:** ~5-10 cycles per hint (negligible).
+On x86, `pause` cuts power and yields execution resources to the sibling hyperthread; on ARM, `yield` hints the scheduler to switch threads. Cost is ~5-10 cycles per hint.
 
 ## Fence
 
-**Explicit memory barrier**, rarely needed in Zig (acquire/release is usually sufficient).
+An explicit memory barrier synchronizes non-atomic writes with atomic operations:
 
 ```text
 atomic.fence(.release)     # all writes before this are visible
@@ -507,9 +460,7 @@ atomic.fence(.release)     # all writes before this are visible
 atomic.fence(.acquire)     # all writes after this see prior writes
 ```
 
-**Use when:** Synchronizing non-atomic writes with atomic operations.
-
-**Example (rare):**
+Rare example pairing a `.release` fence with a `.monotonic` store:
 
 ```text
 # non-atomic writes
@@ -521,7 +472,7 @@ atomic.fence(.release)             # publish data writes
 ready.store(true, .monotonic)      # signal ready (no need for release here, the fence did it)
 ```
 
-**Agave doesn't use fences**, acquire/release on atomic operations is clearer and sufficient.
+Agave does not use fences; `.acquire`/`.release` on atomic operations is clearer and sufficient.
 
 ## Common Pitfalls
 
@@ -557,7 +508,7 @@ if counter.load(.monotonic) == 1:  # should be .acquire
     process(data[0])                # may see stale data
 ```
 
-**Fix:** Use `.release` on store, `.acquire` on load.
+**Fix:** Use `.release` on store and `.acquire` on load.
 
 ### Pitfall 3: Assuming Atomicity Without Explicit Atomic Type
 
@@ -582,7 +533,7 @@ counter = atomic.Value(usize).init(0)
 counter.fetchAdd(1, .seq_cst)    # should be .monotonic
 ```
 
-**Fix:** Use weakest ordering that provides required guarantees.
+**Fix:** Use the weakest ordering that provides the required guarantees.
 
 ## Performance Characteristics
 
@@ -600,29 +551,19 @@ counter.fetchAdd(1, .seq_cst)    # should be .monotonic
 | `cmpxchgWeak` | `.release` | ~15 cycles | ~1 per 15 cycles |
 | Non-atomic load/store | N/A | ~1 cycle | ~2 per cycle |
 
-**Takeaways:**
-
-- Atomics are 1-10× slower than non-atomic ops
-- Stronger ordering = slower
-- Still very fast in absolute terms (nanoseconds)
-
-**When to use:**
-
-- ✅ Synchronization between threads
-- ✅ Counters with infrequent updates
-- ❌ Hot-path per-element operations (use SIMD instead)
+Atomics are 1-10× slower than non-atomic ops (and slower still under stronger orderings), though still single-digit nanoseconds. Use them for thread synchronization and infrequent counters; avoid them on hot-path per-element work (use SIMD instead).
 
 ## Best Practices
 
-1. **Start with `.monotonic`**, upgrade to `.acquire`/`.release` only when needed
-2. **Never use `.seq_cst`** unless you can articulate why total ordering is required
-3. **Pair `.release` stores with `.acquire` loads** for handoff
-4. **Use non-atomic for thread-local data** (faster)
-5. **Profile before optimizing**, atomics are usually not the bottleneck
+1. Start with `.monotonic`; upgrade to `.acquire`/`.release` only when ordering is needed.
+2. Avoid `.seq_cst` unless you can justify total global ordering.
+3. Pair `.release` stores with `.acquire` loads for data handoff.
+4. Keep thread-local data non-atomic.
+5. Profile before optimizing; atomics are rarely the bottleneck.
 
 ## Testing for Race Conditions
 
-**ThreadSanitizer (TSan)** detects data races at runtime:
+**ThreadSanitizer (TSan)** detects runtime data races (run it in CI once `-Dsanitize-thread` is added to `build.zig`):
 
 ```bash
 # Note: -Dsanitize-thread is not currently in build.zig: it would need to be
@@ -642,11 +583,9 @@ zig build test
 #     #0 doWork thread_pool.zig:115
 ```
 
-**Use TSan in CI** to catch races before production (once `-Dsanitize-thread` is added to `build.zig`).
-
 ---
 
-**In the code:** [src/thread_pool.zig](../../src/thread_pool.zig) (extensive use of atomics for synchronization), [src/server/scheduler.zig](../../src/server/scheduler.zig) (atomic cancellation flag)
+**In the code:** [src/thread_pool.zig](../../src/thread_pool.zig) (thread-pool synchronization), [src/server/scheduler.zig](../../src/server/scheduler.zig) (atomic cancellation flag)
 
 **Related:** [Chapter 12: CPU Parallelism](12-cpu-parallelism.md#memory-ordering), [Zig std.atomic documentation](https://ziglang.org/documentation/master/std/#std.atomic)
 
@@ -656,32 +595,18 @@ zig build test
 
 ## Glossary
 
-**.acquire**, Atomic load ordering ensuring all writes before a paired `.release` store are visible after this load.
-
-**.monotonic**, Weakest atomic ordering: guarantees atomicity but no cross-thread synchronization of surrounding memory.
-
-**.release**, Atomic store ordering ensuring all prior writes are visible before this store becomes visible.
-
-**.seq_cst (sequential consistency)**, Strongest ordering: all threads see all operations in the same global order; slowest, rarely needed.
-
-**atomic operation**, A CPU instruction performing a read-modify-write on memory as one indivisible step, preventing race conditions.
-
-**CAS (Compare-And-Swap)**, An atomic operation updating a value only if it currently matches an expected value.
-
-**cmpxchgStrong**, A CAS variant that only fails if values genuinely differ; used for one-shot CAS.
-
-**cmpxchgWeak**, A CAS variant that may spuriously fail; faster on ARM, best in retry loops.
-
-**fence**, An explicit memory barrier ordering non-atomic writes relative to atomic operations.
-
-**futex (fast userspace mutex)**, A kernel primitive letting threads sleep cheaply until a memory location changes.
-
-**hyperthreading**, Intel's simultaneous multithreading where two logical cores share one physical core's execution units.
-
-**race condition**, A bug where two threads read and write the same memory without coordination, corrupting data.
-
-**spinLoopHint**, A CPU hint (`pause` on x86, `yield` on ARM) reducing power during busy-wait loops.
-
-**std.atomic.Value(T)**, Zig's atomic wrapper providing load, store, fetchAdd, and compare-and-swap with configurable ordering.
-
-**torn read/write**, Reading a partially-updated value when a multi-byte write is split across two CPU operations.
+- **`.acquire`**: Load ordering ensuring all writes before a paired `.release` store are visible after the load.
+- **`.monotonic`**: Weakest atomic ordering; guarantees atomicity without cross-thread ordering of surrounding memory.
+- **`.release`**: Store ordering ensuring all prior writes become visible before this store.
+- **`.seq_cst` (sequential consistency)**: Strongest ordering; all threads observe all operations in one global order (slowest, rarely needed).
+- **atomic operation**: Indivisible CPU read-modify-write instruction preventing race conditions.
+- **CAS (Compare-And-Swap)**: Atomic update that writes a new value only if the current value matches an expected one.
+- **`cmpxchgStrong`**: CAS variant that fails only on value mismatch; used for one-shot CAS.
+- **`cmpxchgWeak`**: CAS variant that may fail spuriously; faster on ARM, suited to retry loops.
+- **fence**: Explicit memory barrier ordering non-atomic writes relative to atomic operations.
+- **futex (fast userspace mutex)**: Kernel primitive letting threads sleep cheaply until a memory word changes.
+- **hyperthreading**: Intel simultaneous multithreading sharing one physical core's execution units across two logical cores.
+- **race condition**: Data corruption from uncoordinated concurrent reads and writes to the same memory.
+- **`spinLoopHint`**: CPU hint (`pause` on x86, `yield` on ARM) reducing power in busy-wait loops.
+- **`std.atomic.Value(T)`**: Zig wrapper providing load, store, `fetchAdd`, and CAS with explicit ordering.
+- **torn read/write**: Partially updated value observed when a multi-byte access splits across multiple CPU operations.

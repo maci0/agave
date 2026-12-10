@@ -1,12 +1,12 @@
 # Chapter 9: CPU SIMD Optimization
 
-**Prerequisites:** [Chapter 8: Backends](08-backends.md) (SIMD vs SIMT distinction, CPU as one of the dispatch targets)
+**Prerequisites:** [Chapter 8: Backends](08-backends.md) (SIMD vs SIMT, CPU as a dispatch target)
 
 **Time:** ~19 min
 
 > After this chapter you can explain `@Vector` SIMD, multi-row GEMV batching, and quantized kernel structure.
 
-When a GPU isn't available, the CPU backend needs to be fast. Modern CPUs have **SIMD** (Single Instruction Multiple Data) units that can process 4-8 values in parallel with a single instruction. Zig provides portable SIMD via `@Vector`, the same code generates **NEON** on ARM (Apple Silicon, Raspberry Pi) and **AVX2/AVX-512** on x86_64 (Intel, AMD).
+Without a GPU, CPU inference relies on **SIMD** (Single Instruction Multiple Data) units that process 4-8 values per instruction. Zig's `@Vector` is portable: the same code compiles to **NEON** on ARM (Apple Silicon, Raspberry Pi) and **AVX2/AVX-512** on x86_64 (Intel, AMD).
 
 ## Code Flow
 
@@ -30,11 +30,11 @@ flowchart LR
     More -- "no" --> Reduce --> Tail --> Y
 ```
 
-One GEMV row: load 8 floats from `x` and `w`, fuse-multiply-add into a SIMD accumulator, repeat until fewer than 8 elements remain, then reduce the accumulator to a scalar and finish the leftover elements one at a time. The rest of this chapter builds up to that loop and beyond it.
+One GEMV row: load 8 floats from `x` and `w`, accumulate via FMA until fewer than 8 elements remain, reduce the accumulator to a scalar, and finish the remainder one element at a time.
 
 ## The @Vector Type
 
-A single SIMD instruction operates on an entire register of values at once, turning N sequential operations into 1 parallel operation.
+One SIMD instruction operates on an entire register at once, replacing N sequential operations with 1.
 
 ```mermaid
 flowchart LR
@@ -67,7 +67,7 @@ flowchart LR
     Scalar -- "8x slower" --- SIMD
 ```
 
-A vector is a fixed-size array that maps to hardware SIMD registers:
+A `@Vector` is a fixed-size array mapped to hardware SIMD registers:
 
 ```text
 V8 = Vector(8 x f32)   # 256 bits: AVX2 register, or 2 NEON registers
@@ -80,11 +80,11 @@ c = {3, 4, 5, 6, 7, 8, 9, 10}
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`V8`)
 
-**Why 8 elements?** AVX2 (Intel/AMD) has 256-bit registers = 8 f32s. NEON (ARM) has 128-bit registers = 4 f32s, so the compiler uses 2 registers. This is the sweet spot for portable code.
+**Why 8 elements?** AVX2 (Intel/AMD) has 256-bit registers (8 f32s); NEON (ARM) has 128-bit registers (4 f32s), so the compiler uses 2 registers.
 
 ### Loading from Memory
 
-Vectors load from slices using array syntax:
+Load vectors from slices with array syntax:
 
 ```text
 i = 0
@@ -95,7 +95,7 @@ while i + 8 <= n:
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`gemvF32`)
 
-**Memory alignment matters:** SIMD loads are fastest when the address is aligned to 32 bytes (AVX2) or 16 bytes (NEON). Agave relies on the allocator providing sufficient alignment, `std.heap.page_allocator` guarantees this for large allocations.
+**Alignment:** SIMD loads are fastest at 32-byte (AVX2) or 16-byte (NEON) alignment. Agave relies on the allocator for this; `std.heap.page_allocator` guarantees it for large allocations.
 
 ## Core SIMD Operations
 
@@ -105,7 +105,7 @@ while i + 8 <= n:
 v = splat(2.5)   # v = {2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5}, all 8 lanes
 ```
 
-Used to initialize accumulators to zero:
+Initializes accumulators to zero:
 
 ```text
 v8zero = splat(0.0)
@@ -123,7 +123,7 @@ sum = reduce(Add, v)   # sum = 36.0 (1+2+3+4+5+6+7+8)
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`gemvF32`, uses `@reduce(.Add, ...)`)
 
-Compiles to a **reduction tree** (pair-wise adds that preserve precision better than sequential accumulation):
+Compiles to a **reduction tree** (pairwise adds preserve precision better than sequential accumulation):
 
 ```mermaid
 flowchart TD
@@ -166,7 +166,7 @@ On NEON: `vaddvq_f32` (horizontal add). On AVX2: `vhaddps` + scalar extract.
 
 ### @mulAdd: Fused Multiply-Add (FMA)
 
-FMA collapses a multiply and an add into one instruction, firing through a dedicated hardware unit. The CPU dispatches it alongside other work in the same cycle.
+FMA merges a multiply and add into one instruction on a dedicated hardware unit that dispatches alongside regular ALUs.
 
 ```mermaid
 flowchart LR
@@ -208,24 +208,15 @@ flowchart LR
     end
 ```
 
-**The single most important SIMD operation for inference.**
-
 ```text
 acc = mulAdd(a, b, acc)   # acc += a * b, but 1 instruction instead of 2
 ```
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`gemvF32`, uses `@mulAdd`)
 
-Maps to hardware FMA:
-- **NEON**: `vfma` or `vmlaq_f32` (1 cycle latency, 2× throughput)
-- **AVX2**: `vfmadd231ps` (1 instruction vs separate `vmulps` + `vaddps`)
+Hardware FMA targets: **NEON** uses `vfma` or `vmlaq_f32` (1-cycle latency, 2× throughput); **AVX2** uses `vfmadd231ps` (1 instruction vs separate `vmulps` + `vaddps`). Compared to separate ops, FMA halves instruction fetches, avoids intermediate rounding in `a*b+c`, and runs on FMA units separate from regular ALUs.
 
-**Why FMA matters:**
-- **Fewer instructions**: 1 instead of 2 → 2× fewer instruction fetches
-- **Better precision**: `a*b+c` computed as one operation → no intermediate rounding
-- **Higher throughput**: FMA units are separate from regular ALUs on modern CPUs
-
-Example from f32 GEMV (dot product):
+f32 GEMV dot product:
 
 ```text
 acc = v8zero
@@ -240,15 +231,13 @@ dot = reduce(Add, acc)
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`gemvF32`)
 
-**Performance:** On Apple M4, this achieves **~70% of peak memory bandwidth**, the bottleneck is loading `x` and `w`, not arithmetic.
+**Performance:** Achieves **~70% of peak memory bandwidth** on Apple M4; loading `x` and `w` is the bottleneck, not arithmetic.
 
 ## Multi-Row GEMV Batching
 
-The problem: loading `x` from memory is expensive. Each row of the matrix needs the same `x` vector. **Reuse it across multiple rows before evicting from cache.**
+Loading `x` from memory is expensive, and every matrix row needs it. Multi-row batching loads `x` once and reuses it across multiple rows before cache eviction.
 
 ### 4-Row Batching Pattern
-
-Loading the input vector `x` is expensive. With 4-row batching, `x` is loaded once and reused across 4 rows of the weight matrix before being evicted from cache.
 
 ```mermaid
 flowchart LR
@@ -341,22 +330,15 @@ gemvF32(x, w, y, n, k):
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_f32.zig`](../../src/backend/kernels/cpu/gemv_f32.zig) (`gemvF32`)
 
-**Key insights:**
+Loading `xv` once for 4 rows amortizes memory latency, and 4 independent accumulators let the CPU pipeline FMAs in parallel. The tail loop handles `k` not divisible by 8 (common with quantized blocks), and the remainder loop handles `n` not divisible by 4. This runs 2-3× faster than 1-row-at-a-time on bandwidth-bound GEMV.
 
-1. **`xv` loaded once, used 4 times**, amortizes memory latency
-2. **4 independent accumulators**, allows CPU to **pipeline** FMAs (execute multiple in parallel)
-3. **Tail loop**, handles `k` not divisible by 8 (common with quantized blocks)
-4. **Remainder loop**, handles `n` not divisible by 4
+**Why not 8 rows?** Register pressure: 8 accumulators + 8 row-weight vectors + `xv` need ~17 SIMD registers, exceeding AVX2's 16 YMM registers and spilling to the stack.
 
-**Performance gain:** 2-3× faster than 1-row-at-a-time on bandwidth-bound workloads (most GEMV cases).
-
-**Why not 8 rows?** Register pressure. 8 accumulators + 8 row-weight vectors + the xv broadcast = ~17 SIMD registers on AVX2, which only has 16 YMM registers, forcing spills to the stack. 4 rows is the sweet spot.
-
-**NR=2 for K-quant formats:** Q4_K, Q5_K, and Q6_K use **NR=2**; Q4_0, Q8_0, BF16, and F16 use **NR=4** (same as the f32 kernel). The heavier per-block dequantization in K-quant formats is what reduces the optimal row count to 2. The same NR multi-row pattern is applied across GPU backends as well (Metal, CUDA, ROCm) with NR values tuned per format and hardware.
+**NR=2 for K-quant formats:** Q4_K, Q5_K, and Q6_K use **NR=2** because of heavier per-block dequantization; Q4_0, Q8_0, BF16, F16, and f32 use **NR=4**. Metal, CUDA, and ROCm apply the same multi-row pattern with NR tuned per format and hardware.
 
 ### Performance (from BENCHMARKS.md)
 
-Measured 2026-03-24 on Apple M4 Pro (14-core CPU), full methodology in [BENCHMARKS.md](../BENCHMARKS.md).
+Measured 2026-03-24 on Apple M4 Pro (14-core CPU); full methodology in [BENCHMARKS.md](../BENCHMARKS.md).
 
 | Claim | Source |
 |-------|--------|
@@ -408,8 +390,6 @@ flowchart LR
 
 ### Example: Q4_0 GEMV (4-bit with f16 scale)
 
-Q4_0 layout: 32 elements per block = 16 bytes (nibbles) + 2 bytes (f16 scale) = 18 bytes/block.
-
 ```text
 gemvQ4_0(x, w, y, n, k):
     block_size = 32
@@ -439,12 +419,7 @@ gemvQ4_0(x, w, y, n, k):
 
 **Implementation:** [`src/backend/kernels/cpu/gemv_q4_0.zig`](../../src/backend/kernels/cpu/gemv_q4_0.zig) (`gemvQ4_0`)
 
-**Optimization notes:**
-
-- **Scalar loop** shown for clarity, the real kernel uses V8 SIMD for the 32-element block
-- **Scale applied once per block**, not per element (32x fewer multiplies)
-- **Nibble extraction** via bit shifts, no lookup tables needed
-- **Signed offset** (`-8`) centers the quantized range at zero
+The scalar loop above is simplified; the real kernel processes each 32-element block with V8 SIMD. Applying the scale once per block cuts multiplies by 32x, bit shifts extract nibbles without lookup tables, and the `-8` offset centers values at zero.
 
 ## Common Patterns
 
@@ -495,7 +470,7 @@ applyReluSquared(x):
 
 ### Transcendental Functions
 
-Zig provides SIMD-vectorized math builtins:
+Vectorized math builtins:
 
 ```text
 exp_v  = exp(v)     # element-wise e^x
@@ -522,13 +497,13 @@ softplusVec(x, n):                  # vectorized
 
 **Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`softplus`)
 
-**Note:** On CUDA/Metal, avoid `@exp` in GPU kernels, it compiles to a slow `libcall`. Use native GPU intrinsics instead (e.g., MSL `exp()`, CUDA `__expf()`).
+**Note:** Avoid `@exp` in CUDA/Metal kernels, where it lowers to a slow `libcall`; use native intrinsics (MSL `exp()`, CUDA `__expf()`).
 
 ## Performance Considerations
 
 ### Cache Locality
 
-Process data in the order it's laid out in memory. Row-major matrices should iterate rows then columns. Sequential access keeps data in L1/L2 cache; column-major access on a row-major matrix jumps by `n_cols` bytes between loads, thrashing cache lines.
+Walk memory in layout order (rows then columns for row-major matrices). Sequential loads stay in L1/L2 cache; column-major traversal on a row-major matrix strides by `n_cols` bytes per load, thrashing cache lines.
 
 ```mermaid
 flowchart TD
@@ -585,13 +560,11 @@ data = allocator.alignedAlloc(f32, 32, n)  # force 32-byte alignment
 
 ### Prefetching
 
-For large sequential scans, hint the CPU to prefetch: `@prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data })`.
-
-Agave doesn't use explicit prefetching, the CPU's hardware prefetcher does well enough for sequential GEMV access.
+For large sequential scans, `@prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data })` hints the CPU to prefetch. Agave skips explicit prefetching because the hardware prefetcher already handles sequential GEMV access.
 
 ### Avoid Branching in Inner Loops
 
-Branches inside SIMD loops can **serialize** (force sequential execution, losing SIMD parallelism). Use `@select` or `@max`/`@min` instead:
+Branches inside SIMD loops can **serialize** execution. Use `@select`, `@max`, or `@min` instead:
 
 ```text
 # BAD: branch per element (serializes)
@@ -647,7 +620,7 @@ flowchart TD
     weight --> Pass2
 ```
 
-(simplified for clarity -- the real implementation in norm.zig uses 4-accumulator unrolling with a stride-32 inner loop to hide FMA latency)
+Simplified below; `norm.zig` uses 4-accumulator unrolling with a stride-32 inner loop to hide FMA latency.
 
 ```text
 rmsNorm(input, weight, output, n, eps):
@@ -681,18 +654,11 @@ rmsNorm(input, weight, output, n, eps):
 
 **Implementation:** [`src/backend/kernels/cpu/norm.zig`](../../src/backend/kernels/cpu/norm.zig) (`rmsNorm`)
 
-**Optimizations:**
-
-- **FMA for squares**, `@mulAdd(V8, xv, xv, acc)` is 1 instruction
-- **Horizontal sum**, `@reduce(.Add, acc)` for final sum
-- **Broadcast scale**, `@splat(scale)` once, reuse for all elements
-- **Fused normalize+weight**, both in one loop (cache-friendly)
-
-**Alternative:** GPU backends can fuse both passes into a single kernel using **threadgroup reductions** (parallel sum across threads, not sequential).
+This combines 1-instruction `@mulAdd(V8, xv, xv, acc)` squaring, `@reduce(.Add, acc)` for the horizontal sum, a single `@splat(scale)` broadcast, and a fused normalize+weight pass for cache locality. GPU backends can fuse both passes into one kernel via **threadgroup reductions** (parallel sum across threads).
 
 ## Activation Sparsity (Sparse GEMV)
 
-After SiLU activation in FFN layers, ~40% of output values are near-zero (magnitude < 0.005). The down-projection GEMV multiplies these near-zero values by weight blocks, wasting ~40% of compute. Sparse GEMV skips these blocks entirely:
+After SiLU in FFN layers, ~40% of outputs are near-zero (magnitude < 0.005), wasting ~40% of down-projection GEMV work. Sparse GEMV skips those blocks:
 
 ```mermaid
 flowchart TD
@@ -738,20 +704,17 @@ for b in 0..nb:                                        # before each weight bloc
 
 **Implementation:** [`src/backend/kernels/cpu/gemv.zig`](../../src/backend/kernels/cpu/gemv.zig) (`isBlockSparse`, `sparse_threshold`)
 
-`isBlockSparse` uses SIMD max-abs reduction (~1 cycle per 8 elements) to check if all block inputs are below threshold. If so, the entire block (dequant + dot product) is skipped.
+`isBlockSparse` runs a SIMD max-abs reduction (~1 cycle per 8 elements); if every input in the block falls below threshold, it skips both dequantization and the dot product.
 
-**Expected effect:** Skipping near-zero activation blocks cuts CPU GEMV work on SiLU models (roughly ~40% sparse). Exact Qwen3.5 CPU decode deltas are not recorded in `docs/BENCHMARKS.md`; Metal decode figures that mention sparse GEMV live there instead. Output stays identical: the threshold only controls whether to compute, not what values to use.
+**Expected effect:** Cuts CPU GEMV work on SiLU models (~40% sparse) with identical output, since the threshold only skips blocks rather than altering values. Exact Qwen3.5 CPU decode deltas are not recorded in `docs/BENCHMARKS.md`; Metal decode figures mentioning sparse GEMV are there instead. Based on [PowerInfer](https://github.com/Tiiny-AI/PowerInfer) and [TurboSparse](https://arxiv.org/abs/2406.05955) (90%+ sparsity on ReLU models; SiLU is lower but still benefits).
 
-This is inspired by [PowerInfer](https://github.com/Tiiny-AI/PowerInfer) and [TurboSparse](https://arxiv.org/abs/2406.05955), which exploit activation sparsity for large speedups on ReLU models (90%+ sparsity). SiLU models have lower sparsity but still benefit.
-
-**Why CPU only?** GPU kernels are bandwidth-bound (waiting for memory, not compute). Adding branch checks to GPU shaders causes thread divergence which hurts performance. CPU GEMV is compute-bound (sequential dot products), so skipping blocks is pure win.
+**Why CPU only?** GPU kernels are bandwidth-bound, and branch checks cause thread divergence. CPU GEMV is compute-bound (sequential dot products), so skipping blocks saves work directly.
 
 ## Gotchas
 
-- **The tail loop isn't optional cleanup.** When `k` (or `n`) isn't a multiple of the vector width, skipping the scalar tail loop after the `@Vector(8, f32)` main loop doesn't crash, it just silently drops the last few elements from the dot product. This is easy to miss on test inputs sized as round numbers (256, 4096) and only shows up once someone runs a GEMV against an odd hidden dimension or a quantized block boundary that doesn't divide evenly by 8.
-- **`@reduce(.Add)`'s pairwise tree changes rounding, not just speed.** Reducing a SIMD accumulator with `@reduce` sums pairs in a tree order (see the reduction-tree diagram above), which accumulates floating-point rounding error differently than a naive sequential `for` loop summing the same values one at a time. A golden test that compares a new SIMD kernel against a scalar reference bit-for-bit will fail on rounding alone even when the SIMD kernel is correct; compare with a tolerance instead.
-
-- **Thread pool grain matters more than kernel speed (DS4 case study).** With `parallel_grain=16`, a 32768-row GEMV creates 2048 tasks. For SSD-streamed MoE inference doing hundreds of GEMVs per forward pass, this generates hundreds of thousands of task dispatches per token. On the M4 Pro (14 threads), increasing `parallel_grain` from 16 to 128 gave 6–10% improvement across all workloads, without touching any kernel code. The sweet spot depends on thread count: too low = dispatch overhead dominates, too high = threads sit idle. Sweep `{16, 64, 128, 256, 512}` for your core count. See `parallel_grain` in `cpu.zig`.
+- **The tail loop is required, not optional cleanup.** If `k` (or `n`) is not a multiple of 8, omitting the scalar tail after the `@Vector(8, f32)` loop does not crash; it silently drops trailing elements. Round test sizes (256, 4096) hide this until an odd hidden dimension or non-multiple-of-8 quantized block boundary runs.
+- **`@reduce(.Add)` changes floating-point rounding.** Its pairwise tree sums in a different order than a sequential `for` loop, producing different rounding error. Compare SIMD kernels against scalar references with a tolerance, not bit-for-bit.
+- **Thread pool grain can outweigh kernel speed (DS4 case study).** At `parallel_grain=16`, a 32768-row GEMV spawns 2048 tasks; across hundreds of GEMVs per forward pass in SSD-streamed MoE inference, that creates hundreds of thousands of dispatches per token. Raising `parallel_grain` from 16 to 128 on an M4 Pro (14 threads) improved throughput 6-10% across all workloads with no kernel changes. Too low adds dispatch overhead, too high leaves threads idle; sweep `{16, 64, 128, 256, 512}` for your core count (see `parallel_grain` in `cpu.zig`).
 
 ---
 
@@ -763,28 +726,28 @@ This is inspired by [PowerInfer](https://github.com/Tiiny-AI/PowerInfer) and [Tu
 
 ## Glossary
 
-**@mulAdd (FMA)**, Fused Multiply-Add; a single instruction computing a×b+c with no intermediate rounding, mapped to hardware FMA units.
+**@mulAdd (FMA)**: Single instruction computing a×b+c with no intermediate rounding on hardware FMA units.
 
-**@reduce**, Zig builtin that collapses a SIMD vector to a scalar via a specified operation (e.g., `.Add` for horizontal sum).
+**@reduce**: Zig builtin collapsing a SIMD vector to a scalar (e.g., `.Add` for horizontal sum).
 
-**@splat**, Zig builtin that broadcasts a scalar value to all lanes of a SIMD vector.
+**@splat**: Zig builtin broadcasting a scalar to all lanes of a SIMD vector.
 
-**@Vector**, Zig's portable SIMD type mapping to hardware vector registers; e.g., `@Vector(8, f32)` is 8 packed f32 values.
+**@Vector**: Zig's portable SIMD type mapped to hardware vector registers (e.g., `@Vector(8, f32)` packs 8 f32s).
 
-**activation sparsity**, The phenomenon where ~40% of activation values are near-zero after SiLU, allowing those GEMV blocks to be skipped.
+**activation sparsity**: Near-zero (~40%) post-SiLU activations whose GEMV blocks can be skipped.
 
-**AVX2 (Advanced Vector Extensions 2)**, Intel/AMD 256-bit SIMD instruction set providing 8-wide f32 operations.
+**AVX2 (Advanced Vector Extensions 2)**: Intel/AMD 256-bit SIMD instruction set for 8-wide f32 operations.
 
-**cache locality**, Accessing memory sequentially to maximize CPU cache hits and minimize cache misses.
+**cache locality**: Sequential memory access that maximizes CPU cache hits.
 
-**isBlockSparse**, A SIMD max-abs check that determines whether all input values in a block are below a threshold, enabling the block to be skipped.
+**isBlockSparse**: SIMD max-abs check that skips a weight block when all its inputs fall below threshold.
 
-**multi-row GEMV batching**, Processing multiple output rows simultaneously (NR=2 or NR=4) to amortize the cost of loading the input vector.
+**multi-row GEMV batching**: Computing multiple output rows per batch (NR=2 or NR=4) to amortize loading the input vector.
 
-**NEON**, ARM's SIMD instruction set providing 128-bit vector operations on aarch64 processors.
+**NEON**: ARM's 128-bit SIMD instruction set on aarch64 processors.
 
-**NR (Number of Rows)**, The number of output rows computed per batch in a multi-row GEMV kernel (e.g., NR=4 for Q8_0 on CPU).
+**NR (Number of Rows)**: Output rows computed per batch in a multi-row GEMV kernel (e.g., NR=4 for Q8_0 on CPU).
 
-**register pressure**, The constraint from having finite hardware SIMD registers; exceeding capacity causes spills to slower stack memory.
+**register pressure**: Running out of hardware SIMD registers, forcing spills to slower stack memory.
 
-**tail loop**, A scalar cleanup loop handling remaining elements when data length is not a multiple of the SIMD vector width.
+**tail loop**: Scalar cleanup loop for trailing elements when length is not a multiple of SIMD vector width.
