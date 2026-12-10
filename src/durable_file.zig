@@ -66,7 +66,7 @@ pub const Mode = enum {
 
 /// 0 = disarmed. Otherwise `1 + step * 2 + mode`, matching `encodeFault`.
 const fault_disarmed: u8 = 0;
-var fault_armed = std.atomic.Value(u8).init(fault_disarmed);
+var fault_armed: std.atomic.Value(u8) = .init(fault_disarmed);
 
 fn encodeFault(step: Step, mode: Mode) u8 {
     return 1 + @as(u8, @backingInt(step)) * 2 + @as(u8, @backingInt(mode));
@@ -283,7 +283,7 @@ fn tmpPath(buf: []u8, path: []const u8) ![]u8 {
 
 /// Per-process tmp sequence used in place of the pid under a clock override.
 /// u32, so 32-bit atomics cover every target; only read under an override.
-var tmp_seq = std.atomic.Value(u32).init(0);
+var tmp_seq: std.atomic.Value(u32) = .init(0);
 
 fn closeFd(fd: std.posix.fd_t) void {
     if (comptime builtin.target.os.tag == .linux) {
@@ -495,7 +495,7 @@ test "injected crash before rename leaves the live file intact" {
     for (pre_rename_steps) |step| {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "crash_pre_{s}.bin", .{@tagName(step)});
+        const name = try std.mem.print(&name_buf, "crash_pre_{t}.bin", .{step});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);
@@ -520,7 +520,7 @@ test "injected crash after rename publishes the new contents" {
     for (post_rename_steps) |step| {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "crash_post_{s}.bin", .{@tagName(step)});
+        const name = try std.mem.print(&name_buf, "crash_post_{t}.bin", .{step});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);
@@ -564,7 +564,7 @@ test "injected recoverable fault returns error and cleans the tmp" {
     for (pre_rename_steps) |step| {
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "fail_{s}.bin", .{@tagName(step)});
+        const name = try std.mem.print(&name_buf, "fail_{t}.bin", .{step});
         const path = testPath(&path_buf, name);
         try replace(path, "old");
         defer deletePath(path);

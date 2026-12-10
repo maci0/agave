@@ -267,7 +267,7 @@ pub const SuffixState = struct {
         const quality = @as(f32, @floatFromInt(match_len_sat)) /
             @as(f32, @floatFromInt(max_suffix - min_suffix));
         const quality_clamped = @min(1.0, @max(0.0, quality));
-        const dynamic_k = @as(usize, @intFromFloat(@floor(@as(f32, @floatFromInt(self.max_k)) * @min(1.0, quality_clamped + 0.2))));
+        const dynamic_k: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.max_k)) * @min(1.0, quality_clamped + 0.2)));
         return @min(result.n, @max(1, dynamic_k));
     }
 };

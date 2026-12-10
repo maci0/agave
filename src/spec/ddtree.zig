@@ -475,7 +475,7 @@ test "fuzz: all ddtree functions" {
                     const bits = smith.valueWithHash(u32, @intCast(d * 100 + v + 300));
                     // Map to finite float: clear exponent=0xFF (inf/nan)
                     const clean_bits = bits & 0x7F7FFFFF;
-                    var val = @as(f32, @bitCast(clean_bits));
+                    var val: f32 = @bitCast(clean_bits);
                     if (!std.math.isFinite(val)) val = 0.0;
                     // Negate so values are log-probs (negative)
                     vocab_bufs[d][v] = -@abs(val);

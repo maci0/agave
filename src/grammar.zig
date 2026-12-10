@@ -561,9 +561,9 @@ const Parser = struct {
         return .{
             .allocator = allocator,
             .input = input,
-            .rules = std.ArrayList(Rule).empty,
+            .rules = .empty,
             .rule_names = std.StringHashMap(u32).init(allocator),
-            .elements = std.ArrayList(Element).empty,
+            .elements = .empty,
         };
     }
 
@@ -761,7 +761,7 @@ const Parser = struct {
                 // A multi-character string or a multi-range negated class
                 // repeats as a unit only inside its own rule.
                 if (produced > 1) try self.replaceWithSyntheticRule(elem_start);
-                const last = &self.elements.items[self.elements.items.len - 1];
+                const last = self.elements.lastPtr().?;
                 const star: ElementType, const opt: ElementType = switch (last.type) {
                     .char_range => .{ .char_range_star, .char_range_opt },
                     .char_not => .{ .char_not_star, .char_not_opt },
@@ -962,7 +962,7 @@ const SchemaConverter = struct {
     fn init(allocator: std.mem.Allocator) SchemaConverter {
         return .{
             .allocator = allocator,
-            .rules = std.ArrayList(u8).empty,
+            .rules = .empty,
         };
     }
 

@@ -79,7 +79,7 @@ pub const DFlash2Model = struct {
     /// Mirrors ingested context position count; external writes (specDecode
     /// finishRound syncing an AR draft KV cache) are ignored by this model.
     kv_seq_len: usize = 0,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     logits_buf: []f32 = &.{},
     pool: ?*ThreadPool = null,
 
@@ -227,14 +227,14 @@ pub const DFlash2Model = struct {
         // under dflash.target_layer_ids; synthesize even spacing otherwise
         // (reference build_target_layer_ids behavior).
         if (f.getMetaStr("dflash.target_layer_ids")) |ids_str| {
-            var ids = std.ArrayList(u32).empty;
+            var ids: std.ArrayList(u32) = .empty;
             defer ids.deinit(allocator);
             var it = std.mem.tokenizeScalar(u8, ids_str, ',');
             while (it.next()) |tok| {
                 // Skipping a malformed entry shifts every later id; the count
                 // check below then blames a wrong length, not the bad token.
                 const id = std.fmt.parseInt(u32, std.mem.trim(u8, tok, " \t"), 10) catch |err| {
-                    std.log.err("dflash2: target_layer_ids entry '{s}' is not a valid layer id: {s}", .{ tok, @errorName(err) });
+                    std.log.err("dflash2: target_layer_ids entry '{s}' is not a valid layer id: {t}", .{ tok, err });
                     return error.MissingTensor;
                 };
                 try ids.append(allocator, id);

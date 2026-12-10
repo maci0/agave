@@ -37,7 +37,7 @@ const BpeTokenizer = @import("tokenizer/bpe.zig").BpeTokenizer;
 // wasm_allocator serves small allocations from size-class slabs; page_allocator
 // rounds every allocation up to a 64 KiB wasm page. Native builds (the unit tests) keep
 // page_allocator, since wasm_allocator only compiles for wasm.
-const gpa = if (@import("builtin").cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator;
+const gpa = if (@import("builtin").target.cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator;
 
 const max_output_bytes = 16384;
 
@@ -101,7 +101,7 @@ export fn agave_init(model_ptr: [*]const u8, model_len: usize) usize {
         .model_buf = @constCast(model_ptr[0..model_len]),
     };
     ctx.gguf = GGUFFile.fromBuffer(gpa, ctx.model_buf) catch |e| {
-        return fail(ctx, .gguf_parse, "GGUF parse error: {s}", .{@errorName(e)});
+        return fail(ctx, .gguf_parse, "GGUF parse error: {t}", .{e});
     };
     ctx.gguf_valid = true;
 
@@ -126,11 +126,11 @@ export fn agave_init(model_ptr: [*]const u8, model_len: usize) usize {
     const merges = fmt.getMerges();
     if (merges == null or ctx.arch == .gemma4) {
         ctx.tok.loadFromGGUFSpm(vocab, ctx.eos_id) catch |e| {
-            return fail(ctx, .tokenizer, "Tok error: {s}", .{@errorName(e)});
+            return fail(ctx, .tokenizer, "Tok error: {t}", .{e});
         };
     } else {
         ctx.tok.loadFromGGUF(vocab, merges.?, ctx.eos_id) catch |e| {
-            return fail(ctx, .tokenizer, "Tok error: {s}", .{@errorName(e)});
+            return fail(ctx, .tokenizer, "Tok error: {t}", .{e});
         };
     }
     ctx.tok.bos_token_id = ctx.bos_id;
@@ -144,7 +144,7 @@ export fn agave_init(model_ptr: [*]const u8, model_len: usize) usize {
     ctx.n_embd = fmt.getArchU32(arch_str, "embedding_length") orelse 0;
 
     ctx.mdl = ModelStorage.initFromArch(ctx.arch, gpa, fmt, be, capped_ctx, .f16, .f16, 0, 0, null, 0, 1) catch |e| {
-        return fail(ctx, .model_init, "Model init error: {s}", .{@errorName(e)});
+        return fail(ctx, .model_init, "Model init error: {t}", .{e});
     };
 
     ctx.ready = true;
@@ -190,7 +190,7 @@ export fn agave_generate(ctx_ptr: usize, prompt_ptr: [*]allowzero const u8, prom
     const tok_iface = ctx.tok.tokenizer();
     const tmpl = ctx.arch.chatTemplate();
     const formatted_owned = tmpl.format(gpa, null, prompt) catch |err| blk: {
-        std.log.warn("chat template format failed: {s}, using raw prompt", .{@errorName(err)});
+        std.log.warn("chat template format failed: {t}, using raw prompt", .{err});
         break :blk null;
     };
     defer if (formatted_owned) |f| {

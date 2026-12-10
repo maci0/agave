@@ -76,7 +76,7 @@ pub fn discoverPeer(rank: u32, world_size: u32, port: u16) ?[4]u8 {
 
     const sock = c.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
     if (sock < 0) {
-        std.log.warn("discovery: could not create the UDP discovery socket: {s}", .{@tagName(c.errno(sock))});
+        std.log.warn("discovery: could not create the UDP discovery socket: {t}", .{c.errno(sock)});
         return null;
     }
     defer _ = c.close(sock);
@@ -110,9 +110,9 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
     // actionable, so name the port and the errno.
     const bind_rc = c.bind(sock, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr)));
     if (bind_rc != 0) {
-        std.log.warn("discovery: could not bind the UDP discovery socket to port {d}: {s}", .{
+        std.log.warn("discovery: could not bind the UDP discovery socket to port {d}: {t}", .{
             port,
-            @tagName(c.errno(bind_rc)),
+            c.errno(bind_rc),
         });
         return null;
     }
@@ -384,9 +384,9 @@ fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16) ?[4]u8 {
     };
     const bind_rc = c.bind(sock, @ptrCast(&bind_addr), @sizeOf(@TypeOf(bind_addr)));
     if (bind_rc != 0) {
-        std.log.warn("discovery: could not bind the UDP discovery socket to port {d}: {s}", .{
+        std.log.warn("discovery: could not bind the UDP discovery socket to port {d}: {t}", .{
             port + 1,
-            @tagName(c.errno(bind_rc)),
+            c.errno(bind_rc),
         });
         return null;
     }

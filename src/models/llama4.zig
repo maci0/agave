@@ -163,7 +163,7 @@ pub const Llama4Model = struct {
     kv_seq_len: usize = 0,
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     perf: perf.PerfCounters = .{},
     /// Enable fused megakernel for single-dispatch forward pass.
     megakernel_enabled: bool = false,
@@ -1348,7 +1348,7 @@ test "fuzz: all llama4 pub functions" {
             // ── runtime: cancel is the only pub fn callable without
             //    a full Format+Backend init ──────────────────────────
             var m: Llama4Model = undefined;
-            m.cancelled = std.atomic.Value(bool).init(false);
+            m.cancelled = .init(false);
 
             // Fuzz isNopeLayer via cancel-gate pattern
             var raw: [8]u8 = undefined;

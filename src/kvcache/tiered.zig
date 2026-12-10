@@ -120,7 +120,7 @@ fn openSpill(io: std.Io, path: []const u8, total_size: u64) InitError!std.Io.Fil
     // if that fails.
     f.setPermissions(io, perms) catch return error.AccessDenied;
     f.setLength(io, total_size) catch |err| {
-        std.log.err("SSD sparse file allocation failed: {s}", .{@errorName(err)});
+        std.log.err("SSD sparse file allocation failed: {t}", .{err});
         return error.WriteError;
     };
     std.log.debug("Created SSD sparse file: {s} ({d} bytes)", .{ path, total_size });
@@ -173,10 +173,10 @@ pub const TieredKvCache = struct {
     /// whose baseline CPU has no 64-bit atomics at all. A `Value(u64)` here is
     /// a compile error there; `usize` is 64-bit on the 64-bit targets and 32-bit
     /// on wasm32, and a monotonic demotion count cannot overflow either.
-    demotions_vram_to_ram: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    demotions_vram_to_ram: std.atomic.Value(usize) = .init(0),
     /// Blocks demoted RAM→SSD since init. Same publication path and same
     /// `usize` width as `demotions_vram_to_ram`.
-    demotions_ram_to_ssd: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    demotions_ram_to_ssd: std.atomic.Value(usize) = .init(0),
 
     /// Block size (tokens per block).
     block_size: u16,
@@ -200,7 +200,7 @@ pub const TieredKvCache = struct {
     /// Tier-mutation lock: serializes promoteFromSsd/promoteToVram/demoteToRam
     /// across scheduler and prefetch worker threads. Critical sections cover a
     /// full block migration, including SSD reads on the promote path.
-    tier_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    tier_lock: std.atomic.Value(u32) = .init(0),
 
     /// Acquire the tier-mutation spinlock. Callers must hold this lock for
     /// the duration of any promote/demote operation to prevent concurrent
@@ -317,8 +317,8 @@ pub const TieredKvCache = struct {
             .vram_free_list = vram_free,
             .ram_free_list = ram_free,
             .ssd_free_list = ssd_free,
-            .vram_used = std.atomic.Value(usize).init(0),
-            .ram_used = std.atomic.Value(usize).init(0),
+            .vram_used = .init(0),
+            .ram_used = .init(0),
             .vram_block_count = vram_blocks,
             .ram_block_count = ram_blocks,
             .ssd_block_count = ssd_blocks,
@@ -359,7 +359,7 @@ pub const TieredKvCache = struct {
             return error.WriteError;
         } else {
             file.writePositionalAll(self.io, bytes, offset) catch |err| {
-                std.log.err("KV spill write at offset {d} failed: {s}", .{ offset, @errorName(err) });
+                std.log.err("KV spill write at offset {d} failed: {t}", .{ offset, err });
                 return error.WriteError;
             };
         }
@@ -372,7 +372,7 @@ pub const TieredKvCache = struct {
             return error.ReadError;
         } else {
             const n = file.readPositionalAll(self.io, buf, offset) catch |err| {
-                std.log.err("KV spill read at offset {d} failed: {s}", .{ offset, @errorName(err) });
+                std.log.err("KV spill read at offset {d} failed: {t}", .{ offset, err });
                 return error.ReadError;
             };
             if (n != buf.len) return error.ReadError;

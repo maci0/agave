@@ -581,7 +581,7 @@ pub const RocmBackend = struct {
             backend_mod.weight_budget_capacity,
             bytes,
         ) catch |err| {
-            std.log.warn("ROCm weight budget disabled ({s}); weights stay resident", .{@errorName(err)});
+            std.log.warn("ROCm weight budget disabled ({t}); weights stay resident", .{err});
             return;
         };
         self.weight_budget.?.policy = policy;
@@ -590,7 +590,7 @@ pub const RocmBackend = struct {
             self.budget_allocator,
             backend_mod.buffer_pool_capacity,
         ) catch |err| {
-            std.log.warn("ROCm buffer pool disabled ({s}); every eviction re-allocates", .{@errorName(err)});
+            std.log.warn("ROCm buffer pool disabled ({t}); every eviction re-allocates", .{err});
             return;
         };
     }
@@ -808,7 +808,7 @@ pub const RocmBackend = struct {
             .tq1_0 => self.fn_gemv_tq1_0,
             .tq2_0 => self.fn_gemv_tq2_0,
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("ROCm GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU kernel"),
-            else => std.debug.panic("ROCm GEMV: unsupported dtype {s}, add a GPU kernel", .{@tagName(w.dtype)}),
+            else => std.debug.panic("ROCm GEMV: unsupported dtype {t}, add a GPU kernel", .{w.dtype}),
         };
         if (func == null) @panic("ROCm GEMV: required kernel missing for dtype");
 
@@ -1166,7 +1166,7 @@ pub const RocmBackend = struct {
     pub fn gemvMxfp4St(self: *RocmBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, scale_fmt: mlx_ops.Mxfp4ScaleFormat) void {
         if (n == 0) return;
         if ((gs != 0 and gs != mlx_ops.mxfp4_group_size) or scale_fmt != .fp8_e4m3)
-            std.debug.panic("ROCm MXFP4 GEMV: no kernel for group_size={d} scale={s} (only {d}, fp8_e4m3)", .{ gs, @tagName(scale_fmt), mlx_ops.mxfp4_group_size });
+            std.debug.panic("ROCm MXFP4 GEMV: no kernel for group_size={d} scale={t} (only {d}, fp8_e4m3)", .{ gs, scale_fmt, mlx_ops.mxfp4_group_size });
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
         var d_w = self.getOrUpload(@ptrCast(w_packed), n * k / 2);
         const gpr = @divCeil(k, mlx_ops.mxfp4_group_size);

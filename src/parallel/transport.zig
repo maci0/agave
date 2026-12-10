@@ -176,7 +176,7 @@ const FnNcclGroupEnd = *const fn () callconv(.c) NcclResult;
 
 /// Shared memory region header (64-byte aligned).
 const ShmHeader = extern struct {
-    ready: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    ready: std.atomic.Value(u32) = .init(0),
     size: u32 = 0,
     _pad: [56]u8 = @splat(0),
 };
@@ -611,7 +611,7 @@ pub const Transport = struct {
         const byte_len = std.math.mul(usize, n, @sizeOf(f32)) catch return error.BufferTooLarge;
 
         const recv = self.ensureRecvBuf(n) catch |err| {
-            std.log.err("tcpAllReduce: recv buffer allocation failed ({d} floats): {s}", .{ n, @errorName(err) });
+            std.log.err("tcpAllReduce: recv buffer allocation failed ({d} floats): {t}", .{ n, err });
             return err;
         };
         const fd = self.tcp_fds[0];
@@ -892,7 +892,7 @@ test "shm wait times out on virtual time, not host speed" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000);
 
-    var flag = std.atomic.Value(u32).init(0);
+    var flag: std.atomic.Value(u32) = .init(0);
     // A flag stuck at the wrong value burns exactly the virtual budget, so a
     // replay reaches the timeout after the same simulated duration regardless
     // of how fast the host spins.
@@ -910,8 +910,8 @@ test "shm wait returns as soon as the flag is set under override" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000);
 
-    var flag = std.atomic.Value(u32).init(0);
-    var started = std.atomic.Value(bool).init(false);
+    var flag: std.atomic.Value(u32) = .init(0);
+    var started: std.atomic.Value(bool) = .init(false);
     const Watcher = struct {
         fn run(f: *std.atomic.Value(u32), s: *std.atomic.Value(bool)) void {
             s.store(true, .release);

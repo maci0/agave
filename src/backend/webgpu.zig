@@ -517,7 +517,7 @@ pub const WebGpuBackend = struct {
         var self = WebGpuBackend{ .allocator = allocator, .lib = undefined };
         self.buf_cache = std.AutoHashMap(usize, CachedBuf).init(allocator);
 
-        const soname: [:0]const u8 = switch (@import("builtin").os.tag) {
+        const soname: [:0]const u8 = switch (@import("builtin").target.os.tag) {
             .macos => "libwgpu_native.dylib",
             .linux => "libwgpu_native.so",
             .windows => "wgpu_native.dll",
@@ -528,7 +528,7 @@ pub const WebGpuBackend = struct {
         std.log.debug("WebGPU: library loaded", .{});
 
         self.loadFunctions() catch |err| {
-            std.log.warn("WebGPU: loadFunctions failed: {s}", .{@errorName(err)});
+            std.log.warn("WebGPU: loadFunctions failed: {t}", .{err});
             return error.WebGpuNotAvailable;
         };
         std.log.debug("WebGPU: functions loaded", .{});
@@ -542,12 +542,12 @@ pub const WebGpuBackend = struct {
         errdefer self.fn_instance_release(self.instance);
 
         self.requestAdapter() catch |err| {
-            std.log.warn("WebGPU: requestAdapter failed: {s}", .{@errorName(err)});
+            std.log.warn("WebGPU: requestAdapter failed: {t}", .{err});
             return err;
         };
         errdefer self.fn_adapter_release(self.adapter);
         self.requestDevice() catch |err| {
-            std.log.warn("WebGPU: requestDevice failed: {s}", .{@errorName(err)});
+            std.log.warn("WebGPU: requestDevice failed: {t}", .{err});
             return err;
         };
         errdefer self.fn_device_release(self.device);
@@ -839,7 +839,7 @@ pub const WebGpuBackend = struct {
         self.buf_cache.put(key, .{ .buffer = buf, .size = size, .generation = self.upload_generation }) catch |err| {
             // Untracked buffer would leak on every subsequent call with this
             // key, queue it for destruction after the pending submit instead.
-            std.log.warn("webgpu: buf_cache.put failed (key={d}): {s}", .{ key, @errorName(err) });
+            std.log.warn("webgpu: buf_cache.put failed (key={d}): {t}", .{ key, err });
             self.retireBuf(buf);
         };
         return buf;
@@ -1327,7 +1327,7 @@ pub const WebGpuBackend = struct {
             .tq2_0 => self.pipe_gemv_tq2_0,
             // IQ2/IQ3/IQ1: no WebGPU shader, fail closed (no silent CPU fallback).
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("WebGPU gemv: IQ2/IQ3/IQ1 kernels not implemented"),
-            else => std.debug.panic("WebGPU gemv: unsupported weight dtype {s}", .{@tagName(w.dtype)}),
+            else => std.debug.panic("WebGPU gemv: unsupported weight dtype {t}", .{w.dtype}),
         };
         const w_size = backend_mod.weightBytes(w.dtype, n, k);
         if (w_size == std.math.maxInt(usize)) @panic("WebGPU gemv: weight size overflows usize");

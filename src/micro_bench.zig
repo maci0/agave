@@ -381,7 +381,7 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
         .sdpa, .sdpa_f16, .sdpa_turbo4, .sdpa_turbo3, .sdpa_turbo2 => {},
         else => {
             if (result.n == 0 or result.k == 0) {
-                eprint("Error: --n and --k must be at least 1 for kernel '{s}'\n", .{@tagName(kern)});
+                eprint("Error: --n and --k must be at least 1 for kernel '{t}'\n", .{kern});
                 std.process.exit(2);
             }
         },
@@ -2543,7 +2543,7 @@ pub fn main(init: std.process.Init) u8 {
 
     // Dispatch to kernel benchmark
     benchKernel(cli.kernel.?, be, be_name, cli.n, cli.k, cli.iters, cli.reupload, cli.validate, allocator, init.io) catch |err| {
-        eprint("Error: allocating benchmark buffers failed: {s}\n", .{@errorName(err)});
+        eprint("Error: allocating benchmark buffers failed: {t}\n", .{err});
         return 1;
     };
     return if (validation_failed) 1 else 0;

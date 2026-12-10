@@ -2,6 +2,7 @@
 //! Implementations: gguf.zig, safetensors.zig
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Supported tensor data types, canonical definition in `dtype.zig`,
 /// re-exported here for loader-side consumers.
@@ -290,7 +291,7 @@ pub const Format = struct {
     /// no syscalls — as the hot path requires. The hints also stop being useful
     /// once the weights are resident, which is what the gate keys off.
     pub fn prefetchLayer(self: Format, layer_idx: u32) void {
-        if (comptime @import("builtin").os.tag == .freestanding) return;
+        if (comptime builtin.target.os.tag == .freestanding) return;
         const plan = self.vtable.get_prefetch_plan(self.ptr);
         if (layer_idx <= plan.issued_through.load(.acquire)) return;
         // Callers pass `li + 1`, so the last layer asks for an index one past
@@ -388,7 +389,7 @@ pub const Format = struct {
 fn prefetchRegion(data: [*]const u8, len: usize) void {
     const r = pageAlignedRange(data, len) orelse return;
     std.posix.madvise(@alignCast(@constCast(r.ptr)), r.len, std.posix.MADV.WILLNEED) catch |err| {
-        std.log.debug("prefetchLayer: madvise failed: {s}", .{@errorName(err)});
+        std.log.debug("prefetchLayer: madvise failed: {t}", .{err});
     };
 }
 
@@ -451,7 +452,7 @@ pub var empty_prefetch_plan: Format.PrefetchPlan = .{ .ranges = &.{} };
 
 /// Page-align a byte range for madvise, or null when it is empty or overflows.
 fn pageAlignedRange(data: [*]const u8, len: usize) ?Format.PrefetchRange {
-    if (comptime @import("builtin").os.tag == .freestanding) return null;
+    if (comptime builtin.target.os.tag == .freestanding) return null;
     if (len == 0) return null;
     const page = std.heap.page_size_min;
     const addr = @intFromPtr(data);
@@ -582,7 +583,7 @@ test "TensorInfo dataByteLen q6_k" {
 
 test "TensorInfo dataByteLen all quantized dtypes" {
     var dummy: u8 = 0;
-    const ptr = @as([*]const u8, @ptrCast(&dummy));
+    const ptr: [*]const u8 = @ptrCast(&dummy);
 
     // Each test: 256 elements, verify byte calculation
     const quant_tests = [_]struct { DType, usize }{
@@ -635,7 +636,7 @@ test "TensorInfo dataByteLen 2D tensor" {
 
 test "TensorInfo dataByteLen unknown and packed types" {
     var dummy: u8 = 0;
-    const ptr = @as([*]const u8, @ptrCast(&dummy));
+    const ptr: [*]const u8 = @ptrCast(&dummy);
 
     // unknown, mlx_q, gptq, awq all use n*4 (treated as 4 bytes per element)
     const packed_types = [_]DType{ .unknown, .mlx_q, .gptq, .awq };

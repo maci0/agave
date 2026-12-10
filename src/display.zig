@@ -826,7 +826,7 @@ pub const Display = struct {
     pub fn printJsonPrompt(_: Display, info: ModelInfo, output_text: []const u8, stats: GenStats) void {
         emitJsonPrompt(info, output_text, stats) catch |err| {
             var buf: [256]u8 = undefined;
-            const msg = std.mem.print(&buf, "Error: --json output was not written ({s}); the response text and metadata exceed the {d} byte JSON buffer. Re-run with a smaller --max-tokens.\n", .{ @errorName(err), json_out_buf_size }) catch return;
+            const msg = std.mem.print(&buf, "Error: --json output was not written ({t}); the response text and metadata exceed the {d} byte JSON buffer. Re-run with a smaller --max-tokens.\n", .{ err, json_out_buf_size }) catch return;
             writeStderr(msg);
         };
     }
@@ -878,7 +878,7 @@ pub const Display = struct {
     pub fn printJsonModelInfo(_: Display, info: ModelInfo) void {
         emitJsonModelInfo(info) catch |err| {
             var buf: [256]u8 = undefined;
-            const msg = std.mem.print(&buf, "Error: --model-info --json was not written ({s}); the metadata exceeds the {d} byte JSON buffer.\n", .{ @errorName(err), out_buf_size }) catch return;
+            const msg = std.mem.print(&buf, "Error: --model-info --json was not written ({t}); the metadata exceeds the {d} byte JSON buffer.\n", .{ err, out_buf_size }) catch return;
             writeStderr(msg);
         };
     }

@@ -154,12 +154,12 @@ fn elapsedUs(t0_ns: i96, t1_ns: i96) i64 {
 
 /// Read all piped stdin into an allocated buffer.
 fn readStdinAll(allocator: std.mem.Allocator, max_size: usize) ?[]const u8 {
-    var buf = std.ArrayList(u8).empty;
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator); // empty after toOwnedSlice
     var read_buf: [4096]u8 = undefined;
     while (true) {
         const n = std.posix.read(stdin_file.handle, &read_buf) catch |err| {
-            eprint("Error: reading piped input failed after {d} bytes: {s}\n", .{ buf.items.len, @errorName(err) });
+            eprint("Error: reading piped input failed after {d} bytes: {t}\n", .{ buf.items.len, err });
             failureExit();
         };
         if (n == 0) break;
@@ -1709,7 +1709,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             checkGrammar("--grammar-string", grammar_mod.Grammar.parse(allocator, gs));
         } else if (grammar_path) |p| {
             const src = Io.Dir.cwd().readFileAlloc(g_io, p, allocator, .limited(grammar_mod.max_grammar_input_size)) catch |err| {
-                eprint("Error: could not read --grammar file '{s}': {s}\n", .{ p, @errorName(err) });
+                eprint("Error: could not read --grammar file '{s}': {t}\n", .{ p, err });
                 usageExit();
             };
             defer allocator.free(src);
@@ -1990,7 +1990,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             const list = res.option("frontier-ctx") orelse break :blk default_frontier_ctx;
             var buf: [max_frontiers]u32 = undefined;
             _ = parseFrontierCtx(list, &buf) catch |err| {
-                eprint("Error: --frontier-ctx needs 1-{d} comma-separated positive integers ({s})\n", .{ max_frontiers, @errorName(err) });
+                eprint("Error: --frontier-ctx needs 1-{d} comma-separated positive integers ({t})\n", .{ max_frontiers, err });
                 usageExit();
             };
             break :blk list;
@@ -2007,7 +2007,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     if (spec_caps.unsatisfied(parsed_cli.spec_mode, .{ .draft = parsed_cli.draft_model_path != null, .scorer = parsed_cli.pflash_scorer_path != null })) |p| {
         if (p == .draft) {
-            eprint("Error: --spec-mode {s} waiting for {s}\n", .{ @tagName(parsed_cli.spec_mode), spec_caps.providerName(p) });
+            eprint("Error: --spec-mode {t} waiting for {s}\n", .{ parsed_cli.spec_mode, spec_caps.providerName(p) });
             eprint("  {s}\n", .{spec_caps.howToProvide(p)});
             usageExit();
         }
@@ -2036,7 +2036,7 @@ fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) Transpor
         .auto => {
             const is_local = std.mem.eql(u8, peers_str, "localhost") or std.mem.eql(u8, peers_str, "127.0.0.1");
             const resolved: TransportMod.TransportKind = if (is_local) .shm else .tcp;
-            std.log.info("transport: auto → {s}", .{@tagName(resolved)});
+            std.log.info("transport: auto → {t}", .{resolved});
             return resolved;
         },
     };
@@ -2350,13 +2350,13 @@ fn countOrExit(s: ?[]const u8, comptime flag: []const u8, default: u32) u32 {
 /// Exit with a usage error when a constrained-decoding grammar fails to build.
 fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!grammar_mod.Grammar) void {
     var g = built catch |err| {
-        eprint("Error: " ++ flag ++ " is not a valid grammar: {s}\n", .{@errorName(err)});
+        eprint("Error: " ++ flag ++ " is not a valid grammar: {t}\n", .{err});
         usageExit();
     };
     defer g.deinit();
     // Expanding the root catches left recursion and overdeep nesting now.
     var state = g.initState() catch |err| {
-        eprint("Error: " ++ flag ++ " cannot be matched: {s}\n", .{@errorName(err)});
+        eprint("Error: " ++ flag ++ " cannot be matched: {t}\n", .{err});
         usageExit();
     };
     state.deinit();
@@ -2519,7 +2519,7 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         eprint("frontier-bench: empty filler token list\n", .{});
         return false;
     }
-    var full_prompt = std.ArrayList(u32).empty;
+    var full_prompt: std.ArrayList(u32) = .empty;
     defer full_prompt.deinit(allocator);
     while (full_prompt.items.len < max_ctx) {
         full_prompt.appendSlice(allocator, filler_ids) catch |err| {
@@ -3289,11 +3289,11 @@ pub fn main(init: std.process.Init) !void {
     if (vocab) |v| {
         switch (tok_kind) {
             .spm, .spm_no_dummy => tok.loadFromGGUFSpm(v, eos_id) catch |e| {
-                eprint("Error: failed to load {s} tokenizer: {}\n", .{ @tagName(tok_kind), e });
+                eprint("Error: failed to load {t} tokenizer: {}\n", .{ tok_kind, e });
                 failureExit();
             },
             .bpe => tok.loadFromGGUF(v, merges.?, eos_id) catch |e| {
-                eprint("Error: failed to load {s} tokenizer: {}\n", .{ @tagName(tok_kind), e });
+                eprint("Error: failed to load {t} tokenizer: {}\n", .{ tok_kind, e });
                 failureExit();
             },
         }
@@ -3600,7 +3600,7 @@ fn initAndRun(
             return false;
         };
         const ctx = if (cli.ctx_size > 0) cli.ctx_size else default_ctx_size;
-        const vram_blocks: usize = (@as(usize, ctx) + block_size - 1) / block_size;
+        const vram_blocks: usize = @divCeil(@as(usize, ctx), block_size);
         const ram_blocks: usize = if (has_ram and bytes_per_block > 0) (ram_gb * gib_bytes) / bytes_per_block else 0;
         const ssd_blocks: usize = if (has_ssd and bytes_per_block > 0) (ssd_gb * gib_bytes) / bytes_per_block else 0;
 
@@ -3783,7 +3783,7 @@ fn initAndRun(
                     eprint("  Generate with: agave calibrate {s}\n", .{cli.model_path});
                 },
                 else => {
-                    eprint("Error: cannot read {s}: {s}\n", .{ cp, @errorName(err) });
+                    eprint("Error: cannot read {s}: {t}\n", .{ cp, err });
                     eprint("  Regenerate it with: agave calibrate {s}\n", .{cli.model_path});
                     usageExit();
                 },
@@ -3805,7 +3805,7 @@ fn initAndRun(
             else => false,
         };
         if (!supported) {
-            eprint("Error: --megakernel not supported for {s} on this backend\n", .{@tagName(arch)});
+            eprint("Error: --megakernel not supported for {t} on this backend\n", .{arch});
             eprint("  Supported: qwen35/gemma4 on Metal, qwen35 on CUDA.\n", .{});
             eprint("  See docs/MEGAKERNEL.md for details.\n", .{});
             return false;
@@ -3836,7 +3836,7 @@ fn initAndRun(
         const cache_slots = ssdCacheSlots(cli.ssd_cache_slots, backend_mod.detectSystemMem(), expert_bytes);
         if (cli.ssd_cache_slots == null) eprint("ssd-streaming: auto-sized cache to {d} slots ({d} KB/expert)\n", .{ cache_slots, expert_bytes / 1024 });
         expert_cache_opt = ExpertCache.init(allocator, n_lay, n_exp, cache_slots) catch |e| blk: {
-            eprint("Warning: failed to init expert cache ({s}), SSD streaming disabled\n", .{@errorName(e)});
+            eprint("Warning: failed to init expert cache ({t}), SSD streaming disabled\n", .{e});
             break :blk null;
         };
         if (expert_cache_opt != null) {
@@ -3853,7 +3853,7 @@ fn initAndRun(
     if (cli.expert_profile_in) |prof_path| {
         if (expert_cache_opt) |*ec| {
             var prof = ExpertProfile.loadJson(allocator, prof_path) catch |e| blk: {
-                eprint("Warning: failed to load expert profile '{s}': {s}\n", .{ prof_path, @errorName(e) });
+                eprint("Warning: failed to load expert profile '{s}': {t}\n", .{ prof_path, e });
                 break :blk null;
             };
             if (prof) |*p| {
@@ -3961,7 +3961,7 @@ fn initAndRun(
     // Start profiling if requested (even without SSD streaming).
     if (cli.expert_profile_out != null and n_exp > 0) {
         expert_profile_opt = ExpertProfile.init(allocator, n_lay, n_exp) catch |e| blk: {
-            eprint("Warning: failed to init expert profiler ({s})\n", .{@errorName(e)});
+            eprint("Warning: failed to init expert profiler ({t})\n", .{e});
             break :blk null;
         };
     }
@@ -3984,7 +3984,7 @@ fn initAndRun(
         var mtp = MtpWeights.init(allocator);
         mtp.load(allocator, mtp_path) catch |e| {
             mtp.deinit(allocator);
-            eprint("Error: failed to load MTP weights from '{s}': {s}\n", .{ mtp_path, @errorName(e) });
+            eprint("Error: failed to load MTP weights from '{s}': {t}\n", .{ mtp_path, e });
             return false;
         };
         if (mtp.n_depths == 0) {
@@ -4004,7 +4004,7 @@ fn initAndRun(
         .scorer = cli.pflash_scorer_path != null,
         .mtp = model_if.getMtpDepth() > 0,
     })) |p| {
-        eprint("Error: --spec-mode {s} waiting for {s}\n", .{ @tagName(cli.spec_mode), spec_caps.providerName(p) });
+        eprint("Error: --spec-mode {t} waiting for {s}\n", .{ cli.spec_mode, spec_caps.providerName(p) });
         eprint("  {s}\n", .{spec_caps.howToProvide(p)});
         return false;
     }
@@ -4055,7 +4055,7 @@ fn initAndRun(
                 if (!g_quiet) eprint("vision: auto-detected {s}\n", .{Io.Dir.path.basename(b)});
             }
         } else |err| {
-            eprint("Warning: cannot scan '{s}' for an mmproj file ({s}); pass --mmproj\n", .{ model_dir, @errorName(err) });
+            eprint("Warning: cannot scan '{s}' for an mmproj file ({t}); pass --mmproj\n", .{ model_dir, err });
         }
     }
 
@@ -4182,18 +4182,18 @@ fn initAndRun(
                 if (parent.len > 0) {
                     Io.Dir.cwd().createDirPath(g_io, parent) catch |err| {
                         if (err != error.PathAlreadyExists) {
-                            eprint("Error: could not create video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
+                            eprint("Error: could not create video temp directory '{s}': {t}\n", .{ tmp_dir_slice, err });
                             return false;
                         }
                     };
                 }
             }
             Io.Dir.cwd().createDir(g_io, tmp_dir_slice, .default_dir) catch |err| {
-                eprint("Error: could not create video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
+                eprint("Error: could not create video temp directory '{s}': {t}\n", .{ tmp_dir_slice, err });
                 return false;
             };
             defer Io.Dir.cwd().deleteTree(g_io, tmp_dir_slice) catch |err| {
-                eprint("Warning: could not remove video temp directory '{s}': {s}\n", .{ tmp_dir_slice, @errorName(err) });
+                eprint("Warning: could not remove video temp directory '{s}': {t}\n", .{ tmp_dir_slice, err });
             };
 
             // Extract frames using ffmpeg: one PNG per second (or custom fps)
@@ -4221,7 +4221,7 @@ fn initAndRun(
                             },
                         }
                     } else |err| {
-                        eprint("Warning: waiting for ffmpeg on '{s}' failed: {s}\n", .{ video_path, @errorName(err) });
+                        eprint("Warning: waiting for ffmpeg on '{s}' failed: {t}\n", .{ video_path, err });
                         ffmpeg_failed = true;
                     }
                 } else |_| {
@@ -4269,7 +4269,7 @@ fn initAndRun(
                     }
                     if (n == 0) break;
                 } else |err| {
-                    eprint("Error: scanning extracted frames in '{s}' failed: {s}\n", .{ tmp_dir_slice, @errorName(err) });
+                    eprint("Error: scanning extracted frames in '{s}' failed: {t}\n", .{ tmp_dir_slice, err });
                     return false;
                 }
                 std.mem.sort([]u8, frame_names.items, {}, struct {
@@ -4293,7 +4293,7 @@ fn initAndRun(
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = frame_path;
                         var fpath_buf: [display_mod.max_path_log_len]u8 = undefined;
-                        std.log.warn("video: skipping frame '{s}': {s}", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), @errorName(err) });
+                        std.log.warn("video: skipping frame '{s}': {t}", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), err });
                         continue;
                     };
                     defer allocator.free(img_pixels);
@@ -4301,7 +4301,7 @@ fn initAndRun(
                         skipped_frames += 1;
                         if (first_skip.len == 0) first_skip = frame_path;
                         var fpath_buf: [display_mod.max_path_log_len]u8 = undefined;
-                        std.log.warn("video: skipping frame '{s}': vision encode failed ({s})", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), @errorName(err) });
+                        std.log.warn("video: skipping frame '{s}': vision encode failed ({t})", .{ display_mod.sanitizePathForLog(&fpath_buf, frame_path), err });
                         continue;
                     };
                     all_visual_tokens.appendSlice(allocator, tokens) catch {
@@ -4574,7 +4574,7 @@ fn initAndRun(
                 }
                 std.log.info("Disagg prefill: waiting for decode node on port {d}...", .{port});
                 dtr.acceptPeer(ls) catch |err| {
-                    eprint("Error: decode node did not connect to the prefill listener on port {d}: {s}\n", .{ port, @errorName(err) });
+                    eprint("Error: decode node did not connect to the prefill listener on port {d}: {t}\n", .{ port, err });
                     break :disagg_blk;
                 };
                 std.log.info("Decode node connected. Prefilling...", .{});
@@ -4590,7 +4590,7 @@ fn initAndRun(
                     defer if (formatted.ptr != prompt.ptr) allocator.free(@constCast(formatted));
                     const tok_iface = tok.tokenizer();
                     const token_ids = tok_iface.encode(formatted) catch |err| {
-                        eprint("Error: tokenizing the prompt for disaggregated prefill failed: {s}\n", .{@errorName(err)});
+                        eprint("Error: tokenizing the prompt for disaggregated prefill failed: {t}\n", .{err});
                         break :disagg_blk;
                     };
                     defer allocator.free(token_ids);
@@ -4601,16 +4601,16 @@ fn initAndRun(
 
                     var first_tok: u32 = 0;
                     first_tok = mdl.model().forward(token_ids[0]) catch |err| {
-                        eprint("Error: prefill forward pass failed on token 0/{d}: {s}\n", .{ token_ids.len, @errorName(err) });
+                        eprint("Error: prefill forward pass failed on token 0/{d}: {t}\n", .{ token_ids.len, err });
                         break :disagg_blk;
                     };
                     for (token_ids[1..], 1..) |tid, i| first_tok = mdl.model().forward(tid) catch |err| {
-                        eprint("Error: prefill forward pass failed on token {d}/{d}: {s}\n", .{ i, token_ids.len, @errorName(err) });
+                        eprint("Error: prefill forward pass failed on token {d}/{d}: {t}\n", .{ i, token_ids.len, err });
                         break :disagg_blk;
                     };
                     std.log.info("Prefill done ({d} tokens, first_gen={d}). Sending KV cache...", .{ token_ids.len, first_tok });
                     mdl.sendKvCache(dtr) catch |err| {
-                        eprint("Error: failed to send KV cache to decode node: {s}\n", .{@errorName(err)});
+                        eprint("Error: failed to send KV cache to decode node: {t}\n", .{err});
                         break :disagg_blk;
                     };
                     // Send first generated token
@@ -4625,19 +4625,19 @@ fn initAndRun(
                 // Decode node: receive KV, generate tokens
                 std.log.info("Disagg decode: connecting to prefill node...", .{});
                 dtr.connectPeer(host, port) catch |err| {
-                    eprint("Error: decode node could not reach the prefill node at {d}.{d}.{d}.{d}:{d}: {s}\n", .{ host[0], host[1], host[2], host[3], port, @errorName(err) });
+                    eprint("Error: decode node could not reach the prefill node at {d}.{d}.{d}.{d}:{d}: {t}\n", .{ host[0], host[1], host[2], host[3], port, err });
                     break :disagg_blk;
                 };
                 std.log.info("Connected. Waiting for KV cache...", .{});
                 mdl.recvKvCache(dtr) catch |err| {
-                    eprint("Error: receiving the KV cache from the prefill node failed: {s}\n", .{@errorName(err)});
+                    eprint("Error: receiving the KV cache from the prefill node failed: {t}\n", .{err});
                     break :disagg_blk;
                 };
                 const kv_len = mdl.model().kvSeqLen();
                 // Receive first generated token from prefill node
                 var first_tok_f32: [1]f32 = undefined;
                 dtr.recvBuf(&first_tok_f32, 1) catch |err| {
-                    eprint("Error: failed to receive first token from prefill node: {s}\n", .{@errorName(err)});
+                    eprint("Error: failed to receive first token from prefill node: {t}\n", .{err});
                     break :disagg_blk;
                 };
                 const raw_tok = first_tok_f32[0];
@@ -4651,7 +4651,7 @@ fn initAndRun(
                 while (gen_count < max_gen and !isEogToken(next, eog)) {
                     var tok_slice = [1]u32{next};
                     const text = tok.tokenizer().decode(&tok_slice) catch |err| {
-                        eprint("Error: decoding token {d} failed: {s}\n", .{ next, @errorName(err) });
+                        eprint("Error: decoding token {d} failed: {t}\n", .{ next, err });
                         break;
                     };
                     defer allocator.free(text);
@@ -4686,7 +4686,7 @@ fn initAndRun(
     if (cli.expert_profile_out) |out_path| {
         if (expert_profile_opt) |*prof| {
             prof.writeJson(allocator, out_path) catch |e| {
-                eprint("Warning: failed to write expert profile to '{s}': {s}\n", .{ out_path, @errorName(e) });
+                eprint("Warning: failed to write expert profile to '{s}': {t}\n", .{ out_path, e });
             };
             eprint("expert profile written to '{s}' ({d} tokens profiled)\n", .{ out_path, prof.total_tokens });
         }
@@ -5122,7 +5122,7 @@ fn dflash2Ingest(
         const n = @min(end - pos, chunk_positions);
         for (0..n) |i| reader.readAt(pos + i, stage[i * concat_dim ..][0..concat_dim]);
         drafter.ingestContext(stage[0 .. n * concat_dim], pos, n) catch |err| {
-            std.log.warn("dflash2: context ingest failed at {d}: {s}", .{ pos, @errorName(err) });
+            std.log.warn("dflash2: context ingest failed at {d}: {t}", .{ pos, err });
             return;
         };
         pos += n;
@@ -5306,7 +5306,7 @@ fn generateSpeculative(
     defer if (fr_spec_mask) |m| allocator.free(m);
     if (cli.spec_token_map) |map_path| {
         fr_spec_mask = spec_decode.loadTokenMask(g_io, allocator, map_path, target.vocabSize()) catch |err| blk: {
-            std.log.warn("spec-token-map: failed to load ({s}), FR-Spec disabled", .{@errorName(err)});
+            std.log.warn("spec-token-map: failed to load ({t}), FR-Spec disabled", .{err});
             break :blk null;
         };
         spec_state.token_mask = fr_spec_mask;
@@ -5651,7 +5651,7 @@ fn generateSpeculative(
         // target. Catch it up. A failure only costs acceptance next round.
         if (uses_linear_drafter and result.accepted == spec_state.n_draft) {
             _ = draft_model.forward(spec_state.draft_tokens[spec_state.n_draft - 1]) catch |err| {
-                std.log.warn("spec: drafter catch-up forward failed: {s}", .{@errorName(err)});
+                std.log.warn("spec: drafter catch-up forward failed: {t}", .{err});
             };
         }
 
@@ -5821,7 +5821,7 @@ fn generateAndPrintInner(
         return null;
     };
     defer allocator.free(text_token_ids);
-    dbg("encoded {d} tokens, tok_kind={s}", .{ text_token_ids.len, @tagName(tok_kind) });
+    dbg("encoded {d} tokens, tok_kind={t}", .{ text_token_ids.len, tok_kind });
 
     // Inject image placeholder token IDs into the token array when an image
     // is attached. The image tokens (start + pad*N + end) are spliced in
@@ -5934,27 +5934,27 @@ fn generateAndPrintInner(
     if (!json_mode_active) {
         if (cli.json_schema) |schema| {
             grammar = grammar_mod.Grammar.fromJsonSchema(allocator, schema) catch |err| {
-                eprint("Error: failed to parse JSON schema: {s}\n", .{@errorName(err)});
+                eprint("Error: failed to parse JSON schema: {t}\n", .{err});
                 return null;
             };
         } else if (cli.grammar_string) |gs| {
             grammar = grammar_mod.Grammar.parse(allocator, gs) catch |err| {
-                eprint("Error: failed to parse grammar string: {s}\n", .{@errorName(err)});
+                eprint("Error: failed to parse grammar string: {t}\n", .{err});
                 return null;
             };
         } else if (cli.grammar_path) |path| {
             const b = Io.Dir.cwd().readFileAlloc(g_io, path, allocator, .limited(grammar_mod.max_grammar_input_size)) catch |err| {
-                eprint("Error: could not read grammar file '{s}': {s}\n", .{ path, @errorName(err) });
+                eprint("Error: could not read grammar file '{s}': {t}\n", .{ path, err });
                 return null;
             };
             grammar_source_buf = b;
             grammar = grammar_mod.Grammar.parse(allocator, b) catch |err| {
-                eprint("Error: failed to parse grammar file '{s}': {s}\n", .{ path, @errorName(err) });
+                eprint("Error: failed to parse grammar file '{s}': {t}\n", .{ path, err });
                 return null;
             };
         }
         if (grammar) |*g| grammar_state = g.initState() catch |err| {
-            eprint("Error: grammar state init failed: {s}\n", .{@errorName(err)});
+            eprint("Error: grammar state init failed: {t}\n", .{err});
             return null;
         };
     }
@@ -6064,7 +6064,7 @@ fn generateAndPrintInner(
         // Approximate: measure forward time and sleep (100-P)/P × forward_ns.
         // On first token the sleep is skipped (no timing yet).
         if (cli.power_pct < 100 and gi > 0) {
-            const idle_num = @as(u64, 100 - cli.power_pct);
+            const idle_num: u64 = 100 - cli.power_pct;
             const idle_ns = power_last_forward_ns * idle_num / cli.power_pct;
             // Via sim_clock so a clock override advances virtual time instead
             // of blocking wall-clock time in simulation runs.
@@ -6227,7 +6227,7 @@ fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []co
         defer if (owned) |o| allocator.free(o);
         var text: []const u8 = tok.decodeOne(id, &piece_buf) orelse blk: {
             owned = tok.tokenizer().decode(&.{id}) catch |err| {
-                eprint("\nError: decoding token {d} failed: {s}\n", .{ id, @errorName(err) });
+                eprint("\nError: decoding token {d} failed: {t}\n", .{ id, err });
                 continue;
             };
             break :blk owned.?;
@@ -6320,7 +6320,7 @@ test {
     _ = @import("backend/cpu.zig");
     // Metal links Apple frameworks; importing it off-macOS breaks the test link.
     // Same gate as the backend dispatcher (see backend.zig MetalBackend).
-    if (comptime build_options.enable_metal and @import("builtin").os.tag == .macos) {
+    if (comptime build_options.enable_metal and @import("builtin").target.os.tag == .macos) {
         _ = @import("backend/metal.zig");
     }
     // Vulkan dlopens its loader, so a build with the backend disabled has no

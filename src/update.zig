@@ -599,7 +599,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
         null;
 
     const body = fetchBody(io, allocator, arena, api, bearer, max_api_bytes) catch |err| {
-        return fail("could not reach GitHub ({s})", .{@errorName(err)});
+        return fail("could not reach GitHub ({t})", .{err});
     };
     const rel = parseRelease(arena, body) catch return fail("the latest release could not be read", .{});
     const page = releasePageLine(rel.page) catch return fail("refusing to install unverified binary", .{});
@@ -643,10 +643,10 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     }
 
     const asset = fetchBody(io, allocator, arena, a_url, bearer, max_asset_bytes) catch |err| {
-        return fail("could not download {s} ({s}); the binary was not replaced", .{ asset_name, @errorName(err) });
+        return fail("could not download {s} ({t}); the binary was not replaced", .{ asset_name, err });
     };
     const sidecar = fetchBody(io, allocator, arena, s_url, bearer, max_sidecar_bytes) catch |err| {
-        return fail("could not download the checksum sidecar ({s}); the binary was not replaced", .{@errorName(err)});
+        return fail("could not download the checksum sidecar ({t}); the binary was not replaced", .{err});
     };
 
     const decision = decide(.{
@@ -668,7 +668,7 @@ pub fn run(allocator: std.mem.Allocator, process_args: std.process.Args, io: std
     }
 
     const exe = replaceExecutable(io, arena, asset) catch |err| {
-        return fail("could not replace the binary ({s})", .{@errorName(err)});
+        return fail("could not replace the binary ({t})", .{err});
     };
     const installed = formatInstalled(&line_buf, rel.tag, exe) catch
         return fail("could not format the install line", .{});

@@ -103,7 +103,7 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
         var la: std.posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
         const ls = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
         if (ls < 0) {
-            std.log.err("could not create the rank 0 listening socket: {s}", .{@tagName(std.c.errno(ls))});
+            std.log.err("could not create the rank 0 listening socket: {t}", .{std.c.errno(ls)});
             return null;
         }
         defer _ = std.c.close(ls);
@@ -113,27 +113,27 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
         // port and the errno rather than returning null with no output.
         const bind_rc = std.c.bind(ls, @ptrCast(&la), @sizeOf(@TypeOf(la)));
         if (bind_rc != 0) {
-            std.log.err("could not bind the rank 0 listener to port {d}: {s} (already in use by another rank?)", .{
+            std.log.err("could not bind the rank 0 listener to port {d}: {t} (already in use by another rank?)", .{
                 port,
-                @tagName(std.c.errno(bind_rc)),
+                std.c.errno(bind_rc),
             });
             return null;
         }
         const listen_rc = std.c.listen(ls, 1);
         if (listen_rc != 0) {
-            std.log.err("could not listen on port {d}: {s}", .{ port, @tagName(std.c.errno(listen_rc)) });
+            std.log.err("could not listen on port {d}: {t}", .{ port, std.c.errno(listen_rc) });
             return null;
         }
         std.log.info("waiting for rank 1 on port {d}...", .{port});
         t.acceptPeer(ls) catch |err| {
-            std.log.err("rank 1 never connected on port {d}: {s}", .{ port, @errorName(err) });
+            std.log.err("rank 1 never connected on port {d}: {t}", .{ port, err });
             return null;
         };
         std.log.info("rank 1 connected", .{});
     } else {
         std.log.info("connecting to rank 0 at {d}.{d}.{d}.{d}:{d}...", .{ host[0], host[1], host[2], host[3], port });
         t.connectPeer(host, port) catch |err| {
-            std.log.err("could not reach rank 0 at {d}.{d}.{d}.{d}:{d}: {s}", .{ host[0], host[1], host[2], host[3], port, @errorName(err) });
+            std.log.err("could not reach rank 0 at {d}.{d}.{d}.{d}:{d}: {t}", .{ host[0], host[1], host[2], host[3], port, err });
             return null;
         };
         std.log.info("connected to rank 0", .{});
@@ -163,7 +163,7 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
                 if (comptime build_options.enable_cuda) {
                     t.cuda_sync = cuda_be.cuCtxSynchronize;
                     t.cuda_ctx = cuda_be.context;
-                    t.cuda_ctx_set = if (cuda_be.cuCtxSetCurrent) |f| f else null;
+                    t.cuda_ctx_set = cuda_be.cuCtxSetCurrent;
                     t.cuda_backend = @ptrCast(cuda_be);
                     t.cuda_get_dev_ptr = backend_mod.CudaBackend.getDevicePtrOpaque;
                     t.cuda_mem_alloc = cuda_be.cuMemAlloc;
@@ -175,7 +175,7 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
             else => {},
         }
         t.setupNccl() catch |err| {
-            std.log.warn("NCCL init failed ({s}), using TCP", .{@errorName(err)});
+            std.log.warn("NCCL init failed ({t}), using TCP", .{err});
             t.kind = .tcp;
             transport_ok = true;
             return t;

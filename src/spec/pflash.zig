@@ -55,7 +55,7 @@ pub const PFlashState = struct {
     /// failure, previously allocated buffers are freed via `errdefer`.
     pub fn init(allocator: Allocator, cfg: PFlashConfig, max_tokens: usize) error{ InvalidArgument, OutOfMemory }!PFlashState {
         if (cfg.block_size == 0) return error.InvalidArgument;
-        const bs = @as(usize, cfg.block_size);
+        const bs: usize = cfg.block_size;
         const n_blocks = @divCeil(max_tokens, bs);
         const block_scores = try allocator.alloc(f32, n_blocks);
         errdefer allocator.free(block_scores);
@@ -158,7 +158,7 @@ pub fn selectBlocks(state: *PFlashState) void {
 /// Always includes the last block (most recent context).
 pub fn buildCompressedPrompt(state: *PFlashState, token_ids: []const u32) []const u32 {
     const cfg = state.config;
-    const bs = @as(usize, cfg.block_size);
+    const bs: usize = cfg.block_size;
     std.debug.assert(token_ids.len >= state.orig_len);
     const n_blocks = @divCeil(state.orig_len, bs);
     // Force-select last block (tail context always needed)
@@ -217,7 +217,7 @@ pub fn pflashPrefill(
 
     // Score blocks by recency heuristic (approximates attention-weight importance;
     // replace with KV-based scoring once attention weight extraction is integrated).
-    const bs = @as(usize, state.config.block_size);
+    const bs: usize = state.config.block_size;
     const n_blocks = @divCeil(token_ids.len, bs);
     for (0..n_blocks) |bi| {
         const recency = @as(f32, @floatFromInt(bi + 1)) / @as(f32, @floatFromInt(n_blocks));
@@ -352,7 +352,7 @@ test "fuzz: all pflash functions" {
             selectBlocks(&state);
 
             // Invariant: selected count <= max_kept_ratio * n_blocks + 1
-            const max_b = @as(usize, @intFromFloat(@as(f32, @floatFromInt(n_blocks)) * cfg.max_kept_ratio + 1.5));
+            const max_b: usize = @intFromFloat(@as(f32, @floatFromInt(n_blocks)) * cfg.max_kept_ratio + 1.5);
             try std.testing.expect(countSelected(&state) <= @max(max_b, 1));
 
             const tokens = try allocator.alloc(u32, n_tokens);

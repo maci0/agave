@@ -1458,7 +1458,7 @@ pub const BackendState = struct {
                         self.metal_be = MetalBackend.init(allocator) catch |err| {
                             failClosedOnKernelDefect("Metal", err);
                             if (comptime build_options.enable_cpu) {
-                                std.log.warn("Metal unavailable ({s}), falling back to CPU", .{@errorName(err)});
+                                std.log.warn("Metal unavailable ({t}), falling back to CPU", .{err});
                                 break :blk .{ .cpu = &self.cpu_be };
                             } else {
                                 @panic("Metal unavailable and CPU backend disabled");
@@ -1481,7 +1481,7 @@ pub const BackendState = struct {
                         self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |err| {
                             failClosedOnKernelDefect("Vulkan", err);
                             if (comptime build_options.enable_cpu) {
-                                std.log.warn("Vulkan unavailable ({s}), falling back to CPU", .{@errorName(err)});
+                                std.log.warn("Vulkan unavailable ({t}), falling back to CPU", .{err});
                                 break :blk .{ .cpu = &self.cpu_be };
                             } else {
                                 @panic("Vulkan unavailable and CPU backend disabled");
@@ -1498,7 +1498,7 @@ pub const BackendState = struct {
                         self.cuda_be = CudaBackend.init(allocator, device_id) catch |err| {
                             failClosedOnKernelDefect("CUDA", err);
                             if (comptime build_options.enable_cpu) {
-                                std.log.warn("CUDA unavailable ({s}), falling back to CPU", .{@errorName(err)});
+                                std.log.warn("CUDA unavailable ({t}), falling back to CPU", .{err});
                                 break :blk .{ .cpu = &self.cpu_be };
                             } else {
                                 @panic("CUDA unavailable and CPU backend disabled");
@@ -1516,7 +1516,7 @@ pub const BackendState = struct {
                         self.rocm_be = RocmBackend.init(allocator, device_id) catch |err| {
                             failClosedOnKernelDefect("ROCm", err);
                             if (comptime build_options.enable_cpu) {
-                                std.log.warn("ROCm unavailable ({s}), falling back to CPU", .{@errorName(err)});
+                                std.log.warn("ROCm unavailable ({t}), falling back to CPU", .{err});
                                 break :blk .{ .cpu = &self.cpu_be };
                             } else {
                                 @panic("ROCm unavailable and CPU backend disabled");
@@ -1534,7 +1534,7 @@ pub const BackendState = struct {
                         self.webgpu_be = WebGpuBackend.init(allocator) catch |err| {
                             failClosedOnKernelDefect("WebGPU", err);
                             if (comptime build_options.enable_cpu) {
-                                std.log.warn("WebGPU unavailable ({s}), falling back to CPU", .{@errorName(err)});
+                                std.log.warn("WebGPU unavailable ({t}), falling back to CPU", .{err});
                                 break :blk .{ .cpu = &self.cpu_be };
                             } else {
                                 @panic("WebGPU unavailable and CPU backend disabled");

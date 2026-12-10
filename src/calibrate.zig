@@ -13,7 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 /// On-disk `.cal` data is little-endian on every host. This only selects the
 /// zero-copy fast path; the byte-swapping branch keeps big-endian hosts correct.
-const native_little_endian = @import("builtin").cpu.arch.endian() == .little;
+const native_little_endian = std.lang.Endian.native == .little;
 const backend_mod = @import("backend/backend.zig");
 const format_mod = @import("format/format.zig");
 const model_mod = @import("models/model.zig");

@@ -835,7 +835,7 @@ test "split attention with real stats reproduces full attention on CPU" {
 }
 
 test "split attention with real stats reproduces full attention on the GPU" {
-    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (comptime !@import("build_options").enable_metal or @import("builtin").target.os.tag != .macos) return error.SkipZigTest;
     const BackendState = backend_mod.BackendState;
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();

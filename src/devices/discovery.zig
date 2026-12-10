@@ -58,9 +58,9 @@ pub const DeviceList = struct {
             self.devices[self.count] = dev;
             self.count += 1;
         } else {
-            std.log.warn("device list full ({d}); dropping {s} device_id={d}", .{
+            std.log.warn("device list full ({d}); dropping {t} device_id={d}", .{
                 max_devices,
-                @tagName(dev.backend),
+                dev.backend,
                 dev.device_id,
             });
         }
@@ -575,8 +575,8 @@ pub fn printDeviceTable(list: *const DeviceList) void {
     for (list.slice()) |dev| {
         const mem_gb = @as(f64, @floatFromInt(dev.total_mem)) / (1024 * 1024 * 1024);
         const uma_str: []const u8 = if (dev.is_uma) "UMA" else "   ";
-        const line = std.mem.print(buf[pos..], "  {s}:{d}  {s:<24} {d:>5.1} GB  {s}  {s}\n", .{
-            @tagName(dev.backend),
+        const line = std.mem.print(buf[pos..], "  {t}:{d}  {s:<24} {d:>5.1} GB  {s}  {s}\n", .{
+            dev.backend,
             dev.device_id,
             dev.displayName(),
             mem_gb,
@@ -646,7 +646,7 @@ pub fn printDeviceJson(list: *const DeviceList) void {
     for (list.slice(), 0..) |dev, idx| {
         if (idx > 0 and !append(&buf, &pos, ",")) break;
         var num: [128]u8 = undefined;
-        const head = std.mem.print(&num, "{{\"backend\":\"{s}\",\"device_id\":{d},\"name\":", .{ @tagName(dev.backend), dev.device_id }) catch break;
+        const head = std.mem.print(&num, "{{\"backend\":\"{t}\",\"device_id\":{d},\"name\":", .{ dev.backend, dev.device_id }) catch break;
         if (!append(&buf, &pos, head)) break;
         if (!appendJsonString(&buf, &pos, dev.displayName())) break;
         const tail = std.mem.print(&num, ",\"total_mem\":{d},\"avail_mem\":{d},\"uma\":{}", .{ dev.total_mem, dev.avail_mem, dev.is_uma }) catch break;

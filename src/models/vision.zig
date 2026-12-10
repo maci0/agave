@@ -700,7 +700,7 @@ pub const VisionEncoder = struct {
     fn dumpBuf(self: *const VisionEncoder, filename: []const u8, data: []const f32) void {
         _ = self;
         writeDump(std.posix.AT.FDCWD, filename, data) catch |err| {
-            std.log.warn("vision debug: failed to write {s}: {s}", .{ filename, @errorName(err) });
+            std.log.warn("vision debug: failed to write {s}: {t}", .{ filename, err });
             return;
         };
         std.log.info("vision debug: dumped {s} ({d} floats, {d} bytes)", .{ filename, data.len, data.len * @sizeOf(f32) });

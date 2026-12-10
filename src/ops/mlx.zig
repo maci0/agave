@@ -506,7 +506,7 @@ fn mlxGemmQ4Tile(
             const done = full_words * V;
             for (done..elems) |i| {
                 const val: u32 = unpackU4(wr + wo, i);
-                const fval = @as(f32, @floatFromInt(val));
+                const fval: f32 = @floatFromInt(val);
                 for (0..n_tok) |t| {
                     const xval = x[t * k + xo + i];
                     q_dots[t] += xval * fval;

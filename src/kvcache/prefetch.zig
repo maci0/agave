@@ -36,9 +36,9 @@ pub const Prefetcher = struct {
     /// Mutex protecting ring buffer.
     mutex: Io.Mutex = Io.Mutex.init,
     /// Generation counter for futex wake.
-    generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    generation: std.atomic.Value(u32) = .init(0),
     /// Shutdown flag.
-    shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    shutdown: std.atomic.Value(bool) = .init(false),
     /// Worker thread handle.
     thread: ?std.Thread = null,
 

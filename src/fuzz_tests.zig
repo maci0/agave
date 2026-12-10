@@ -2599,8 +2599,8 @@ test "fuzz: TensorInfo dataByteLen no overflow" {
                 .fp8_e4m3, .fp8_e5m2, .tq1_0, .mxfp4, .nvfp4,
             };
             const dtype = dtypes[smith.indexWithHash(dtypes.len, 0)];
-            const d0 = @as(u64, smith.valueWithHash(u16, 1));
-            const d1 = @as(u64, smith.valueWithHash(u16, 2));
+            const d0: u64 = smith.valueWithHash(u16, 1);
+            const d1: u64 = smith.valueWithHash(u16, 2);
             const t = format_mod.TensorInfo{
                 .name = "test",
                 .n_dims = 2,

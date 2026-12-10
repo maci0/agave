@@ -136,7 +136,7 @@ pub const ExpertProfile = struct {
         defer _ = std.posix.system.close(fd);
         // Stat for size, then read all.
         const fsize: usize = blk: {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime @import("builtin").target.os.tag == .linux) {
                 var buf: std.os.linux.Statx = undefined;
                 const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
                 if (rc != 0) return error.StatFailed;

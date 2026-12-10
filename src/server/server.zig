@@ -862,7 +862,7 @@ const Server = struct {
         self.clearCachedPromptIds();
         if (ngram_mod.global_pool) |*pool| pool.clear();
         // Opaque title only, never store user message text (may contain PII).
-        const conv = &self.conversations.items[self.conversations.items.len - 1];
+        const conv = self.conversations.lastPtr().?;
         var title_buf: [24]u8 = undefined;
         const title = std.mem.print(&title_buf, "Chat {d}", .{id}) catch "Chat";
         conv.setTitle(title);
@@ -889,10 +889,7 @@ const Server = struct {
             if (ngram_mod.global_pool) |*pool| pool.clear();
         }
         if (self.active_id == id) {
-            self.active_id = if (self.conversations.items.len > 0)
-                self.conversations.items[self.conversations.items.len - 1].id
-            else
-                0;
+            self.active_id = if (self.conversations.last()) |c| c.id else 0;
             self.resetConversationKv();
         }
     }
@@ -1144,10 +1141,7 @@ const Server = struct {
         if (self.next_id == 0) self.next_id = 1;
         self.active_id = snap.active_id;
         if (self.getConvById(self.active_id) == null) {
-            self.active_id = if (self.conversations.items.len > 0)
-                self.conversations.items[self.conversations.items.len - 1].id
-            else
-                0;
+            self.active_id = if (self.conversations.last()) |c| c.id else 0;
         }
         var log_path_buf: [max_log_path_len]u8 = undefined;
         std.log.info("conversation store: loaded {d} conversation(s) from {s}", .{
@@ -1545,7 +1539,7 @@ fn wipeFreeTokens(allocator: Allocator, ids: []u32) void {
 /// Clips on a character boundary, so a path longer than `buf` never leaves half
 /// a character in the log. The output is always valid UTF-8.
 fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
-    const bounded = if (std.mem.indexOfScalar(u8, input, '?')) |q| input[0..q] else input;
+    const bounded = if (std.mem.findScalar(u8, input, '?')) |q| input[0..q] else input;
     var i: usize = 0;
     var out: usize = 0;
     while (i < bounded.len) {
@@ -2018,7 +2012,7 @@ fn toolsWanted(tp: *const json.ToolParams) bool {
 
 /// Build system prompt with tool definitions injected.
 fn buildToolSystemPrompt(allocator: Allocator, tmpl: ChatTemplate, tp: *const json.ToolParams, existing_system: ?[]const u8, registry: *const tools_mod.Registry) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
+    var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     if (existing_system) |sys| {
         try buf.appendSlice(allocator, sys);
@@ -2089,7 +2083,7 @@ fn stripToolCallTags(allocator: Allocator, text: []const u8, tags: ToolTags) err
     const tc_start_tag = tags.open;
     const tc_end_tag = tags.close;
     if (std.mem.find(u8, text, tc_start_tag) == null) return text;
-    var out = std.ArrayList(u8).empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < text.len) {
@@ -2674,16 +2668,16 @@ fn noteHealthTransition(view: HealthView) void {
     else
         .ok;
     if (view.state() == .ok) {
-        std.log.info("server: health recovered ({s} -> ok, kv={d}/{d} errors={d}/{d})", .{
-            @tagName(prev_state), view.kv_used, view.kv_total, view.failed, view.completed + view.failed,
+        std.log.info("server: health recovered ({t} -> ok, kv={d}/{d} errors={d}/{d})", .{
+            prev_state, view.kv_used, view.kv_total, view.failed, view.completed + view.failed,
         });
         // Rebase the error-rate window here rather than on every healthy poll,
         // so the next degradation is measured from the last real transition.
         g_server.health_baseline_completed.store(view.completed, .monotonic);
         g_server.health_baseline_failed.store(view.failed, .monotonic);
     } else {
-        std.log.warn("server: health {s} (was {s}, kv={d}/{d} errors={d}/{d} queue={d})", .{
-            @tagName(view.state()), @tagName(prev_state), view.kv_used, view.kv_total, view.window_failed, view.window_completed + view.window_failed, view.queue,
+        std.log.warn("server: health {t} (was {t}, kv={d}/{d} errors={d}/{d} queue={d})", .{
+            view.state(), prev_state, view.kv_used, view.kv_total, view.window_failed, view.window_completed + view.window_failed, view.queue,
         });
     }
 }
@@ -3990,7 +3984,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 return;
             };
         }
-        const effective_system_m: ?[]const u8 = if (tool_system_m) |ts| ts else system_msg;
+        const effective_system_m: ?[]const u8 = tool_system_m orelse system_msg;
 
         // Extract full messages array for multi-turn conversations
         const extracted_m = json.extractMessages(body, g_server.allocator);
@@ -4368,8 +4362,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // request is rejected: freeing first would make the 429 lose the
             // reply in memory and on disk.
             var removed_assistant: ?chat_tmpl_mod.Message = null;
-            if (regen_conv.messages.items.len > 0) {
-                const last_msg = regen_conv.messages.items[regen_conv.messages.items.len - 1];
+            if (regen_conv.messages.last()) |last_msg| {
                 if (last_msg.role == .assistant) removed_assistant = regen_conv.messages.pop();
             }
 
@@ -5110,7 +5103,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     const tok = g_server.tokenizer;
     const zero_stats = Stats.zero;
     var owned_ids: ?[]u32 = null;
-    const raw_token_ids: []const u32 = if (pre_ids) |ids| ids else blk: {
+    const raw_token_ids: []const u32 = pre_ids orelse blk: {
         const encoded = tok.encode(formatted) catch |err| {
             std.log.err("req={d} tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
             return .{ .data = g_server.allocator.dupe(u8, "[encode error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
@@ -5143,7 +5136,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         };
     }
     defer if (injected_ids) |ids| g_server.allocator.free(ids);
-    var token_ids: []const u32 = if (injected_ids) |ids| ids else raw_token_ids;
+    var token_ids: []const u32 = injected_ids orelse raw_token_ids;
     // Apply truncation_side: if prompt exceeds ctx_size, trim left or right.
     if (g_server.ctx_size > 0 and token_ids.len > g_server.ctx_size) {
         const orig_len = token_ids.len;
@@ -5152,9 +5145,9 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
             .right => token_ids[0..limit], // keep prefix
             .left => token_ids[token_ids.len - limit ..], // keep suffix (recency)
         };
-        std.log.warn("req={d} prompt truncated {d}->{d} tokens ({s} side)", .{
-            log_request_id,                     orig_len, limit,
-            @tagName(sampling.truncation_side),
+        std.log.warn("req={d} prompt truncated {d}->{d} tokens ({t} side)", .{
+            log_request_id,           orig_len, limit,
+            sampling.truncation_side,
         });
     }
     const prompt_token_count: u32 = @intCast(token_ids.len);
@@ -5707,7 +5700,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
     const tok = g_server.tokenizer;
     const zero_stats = Stats.zero;
     var owned_ids_cs: ?[]u32 = null;
-    const raw_token_ids: []const u32 = if (pre_ids) |ids| ids else blk: {
+    const raw_token_ids: []const u32 = pre_ids orelse blk: {
         const encoded = tok.encode(formatted) catch |err| {
             std.log.err("req={d} chat stream tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
             g_server.metrics.recordFailure();
@@ -5742,7 +5735,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
         };
     }
     defer if (injected_ids_cs) |ids| g_server.allocator.free(ids);
-    const token_ids: []const u32 = if (injected_ids_cs) |ids| ids else raw_token_ids;
+    const token_ids: []const u32 = injected_ids_cs orelse raw_token_ids;
     const prompt_token_count: u32 = @intCast(token_ids.len);
 
     // The scheduler does not enforce grammar, json_schema or json_mode. The web-UI
@@ -6381,7 +6374,7 @@ fn resolveOpenAiToolArguments(allocator: Allocator, tc_json: []const u8) Resolve
     // else (bare scalar, absent field) substitutes {}.
     const s = json.extractField(tc_json, "arguments") orelse return .{ .obj = "{}" };
     const unescaped = json.jsonUnescape(allocator, s) catch |err| {
-        std.log.warn("req={d} tool call arguments unescape failed ({s}), substituting {{}}", .{ log_request_id, @errorName(err) });
+        std.log.warn("req={d} tool call arguments unescape failed ({t}), substituting {{}}", .{ log_request_id, err });
         return .{ .obj = "{}" };
     };
     if (unescaped.ptr == s.ptr) {
@@ -8197,7 +8190,7 @@ pub fn run(config: ServerConfig) !void {
     g_server = &server;
 
     server.html_gzip = http.gzipAlloc(allocator, html_page) catch |err| blk: {
-        std.log.warn("server: gzip of chat UI failed ({s}), serving uncompressed", .{@errorName(err)});
+        std.log.warn("server: gzip of chat UI failed ({t}), serving uncompressed", .{err});
         break :blk &.{};
     };
     defer if (server.html_gzip.len != 0) allocator.free(server.html_gzip);
@@ -8257,7 +8250,7 @@ pub fn run(config: ServerConfig) !void {
         const msg = if (err == error.AddressInUse)
             std.mem.print(&buf, "Error: port {d} is already in use (another server may be running).\n  Start on a different port with --port <PORT>.\n", .{port}) catch ""
         else
-            std.mem.print(&buf, "Error: failed to listen on port {d}: {s}\n", .{ port, @errorName(err) }) catch "";
+            std.mem.print(&buf, "Error: failed to listen on port {d}: {t}\n", .{ port, err }) catch "";
         _ = std.posix.system.write(stderr_file.handle, msg.ptr, msg.len);
         return error.ListenError;
     };
@@ -8431,7 +8424,7 @@ const CollectingStream = struct {
 
 /// Count SSE data frames in collected output and return their payloads.
 fn collectSseFrames(allocator: Allocator, raw: []const u8) !std.ArrayList([]const u8) {
-    var frames = std.ArrayList([]const u8).empty;
+    var frames: std.ArrayList([]const u8) = .empty;
     errdefer frames.deinit(allocator);
     var pos: usize = 0;
     while (std.mem.findPos(u8, raw, pos, "data: ")) |start| {
@@ -8456,7 +8449,7 @@ test "formatContentDeltaChunk emits content and finish reason" {
 
 test "writeStreamedContent emits single delta for short output" {
     const allocator = std.testing.allocator;
-    var collected = std.ArrayList(u8).empty;
+    var collected: std.ArrayList(u8) = .empty;
     defer collected.deinit(allocator);
     var fake = CollectingStream{ .list = &collected, .allocator = allocator };
     var chunk_buf: [response_buf_size]u8 = undefined;
@@ -8470,7 +8463,7 @@ test "writeStreamedContent emits single delta for short output" {
 
 test "writeStreamedContent splits oversized output across deltas" {
     const allocator = std.testing.allocator;
-    var collected = std.ArrayList(u8).empty;
+    var collected: std.ArrayList(u8) = .empty;
     defer collected.deinit(allocator);
     var fake = CollectingStream{ .list = &collected, .allocator = allocator };
     var chunk_buf: [response_buf_size]u8 = undefined;
@@ -8486,7 +8479,7 @@ test "writeStreamedContent splits oversized output across deltas" {
     try std.testing.expect(std.mem.find(u8, frames.items[1], "\"finish_reason\":null") != null);
     try std.testing.expect(std.mem.find(u8, frames.items[2], "\"finish_reason\":\"length\"") != null);
     // Reassembled pieces must equal the input exactly, no dropped bytes.
-    var reassembled = std.ArrayList(u8).empty;
+    var reassembled: std.ArrayList(u8) = .empty;
     defer reassembled.deinit(allocator);
     const fr_key = ",\"finish_reason\"";
     for (frames.items) |f| {
@@ -8511,7 +8504,7 @@ test "writeStreamedContent never splits an escape or a UTF-8 sequence" {
         @memset(content[0 .. max - 1], 'y');
         @memcpy(content[max - 1 ..], tail);
 
-        var collected = std.ArrayList(u8).empty;
+        var collected: std.ArrayList(u8) = .empty;
         defer collected.deinit(allocator);
         var fake = CollectingStream{ .list = &collected, .allocator = allocator };
         var chunk_buf: [response_buf_size]u8 = undefined;
@@ -8530,7 +8523,7 @@ test "writeStreamedContent never splits an escape or a UTF-8 sequence" {
 
 test "writeStreamedContent emits empty delta with finish reason" {
     const allocator = std.testing.allocator;
-    var collected = std.ArrayList(u8).empty;
+    var collected: std.ArrayList(u8) = .empty;
     defer collected.deinit(allocator);
     var fake = CollectingStream{ .list = &collected, .allocator = allocator };
     var chunk_buf: [response_buf_size]u8 = undefined;
@@ -10967,23 +10960,23 @@ test "conversation saves are serialized in snapshot order" {
     // itself needs two live request threads and a fault seam in the
     // rename, neither of which a unit test can drive.
     const source = @embedFile("server.zig");
-    const guard_at = std.mem.indexOf(u8, source, "fn saveConversationSnapshot") orelse return error.SaveHelperMissing;
+    const guard_at = std.mem.find(u8, source, "fn saveConversationSnapshot") orelse return error.SaveHelperMissing;
     const body = source[guard_at..];
-    const lock_at = std.mem.indexOf(u8, body, "persist_mutex.lockUncancelable") orelse return error.SaveNotSerialized;
-    const save_at = std.mem.indexOf(u8, body, "conv_store.save(") orelse return error.SaveMissing;
+    const lock_at = std.mem.find(u8, body, "persist_mutex.lockUncancelable") orelse return error.SaveNotSerialized;
+    const save_at = std.mem.find(u8, body, "conv_store.save(") orelse return error.SaveMissing;
     try std.testing.expect(lock_at < save_at);
     // The lock alone does not order the writes (a thread can lose the
     // race for it after taking an older snapshot), so the stale check
     // must sit between the lock and the save too.
-    const seq_at = std.mem.indexOf(u8, body, "seq <= self.persist_saved_seq") orelse return error.SaveNotOrdered;
+    const seq_at = std.mem.find(u8, body, "seq <= self.persist_saved_seq") orelse return error.SaveNotOrdered;
     try std.testing.expect(lock_at < seq_at and seq_at < save_at);
     // The locked variant must not take `persist_mutex` while holding
     // `mutex`: it runs at startup and at drained shutdown, where no
     // unlocked save can be in flight, and nesting would invert the lock
     // order.
-    const locked_at = std.mem.indexOf(u8, source, "fn persistConversationsLocked") orelse return error.LockedSaveMissing;
+    const locked_at = std.mem.find(u8, source, "fn persistConversationsLocked") orelse return error.LockedSaveMissing;
     const locked_body = source[locked_at..][0..5000];
-    try std.testing.expect(std.mem.indexOf(u8, locked_body, "persist_mutex") == null);
+    try std.testing.expect(std.mem.find(u8, locked_body, "persist_mutex") == null);
 }
 
 test "conversation snapshot survives a delete and keeps tool_call_id" {
@@ -11069,8 +11062,7 @@ test "anthropic input_json_delta splits long arguments across events" {
     var rx = http.TcpStream{ .handle = fds[1] };
     defer rx.close();
 
-    var args_buf: [buffered_delta_piece_len * 3]u8 = undefined;
-    @memset(&args_buf, '"');
+    var args_buf: [buffered_delta_piece_len * 3]u8 = @splat('"');
     args_buf[0] = '{';
     args_buf[args_buf.len - 1] = '}';
     try std.testing.expect(emitAnthropicInputJson(tx, 2, &args_buf));

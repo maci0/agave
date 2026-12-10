@@ -49,7 +49,7 @@ var mod_io: Io = undefined;
 
 /// Counter behind `tempSuffix` under a clock override. u32 so 32-bit atomics
 /// cover every target.
-var temp_seq = std.atomic.Value(u32).init(0);
+var temp_seq: std.atomic.Value(u32) = .init(0);
 
 /// Unique suffix for the temp path of an atomic symlink publish.
 ///
@@ -546,7 +546,7 @@ fn resolveHfApiBase(val: ?[]const u8) PullError![]const u8 {
         // Host is the segment before the first `/` (after the scheme `//`):
         // `http:///path` has an empty host, not host `path`.
         const slashes = if (std.mem.startsWith(u8, after, "//")) after[2..] else after;
-        const path_at = std.mem.indexOfScalar(u8, slashes, '/') orelse slashes.len;
+        const path_at = std.mem.findScalar(u8, slashes, '/') orelse slashes.len;
         const host = std.mem.trim(u8, slashes[0..path_at], " \t\r\n");
         if (host.len == 0) {
             eprint("Error: HF_ENDPOINT must be an http(s) URL with a host, got '{s}'\n", .{v});
@@ -568,15 +568,15 @@ fn urlAllowsToken(url: []const u8) bool {
     if (std.mem.startsWith(u8, url, "https://")) return true;
     if (!std.mem.startsWith(u8, url, "http://")) return false;
     const rest = url["http://".len..];
-    const host_end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const host_end = std.mem.findScalar(u8, rest, '/') orelse rest.len;
     const authority = rest[0..host_end];
-    const host_port = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+    const host_port = if (std.mem.findScalarLast(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
     const host = blk: {
         if (std.mem.startsWith(u8, host_port, "[")) {
             const close = std.mem.findScalar(u8, host_port, ']') orelse return false;
             break :blk host_port[1..close];
         }
-        const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse break :blk host_port;
+        const colon = std.mem.findScalarLast(u8, host_port, ':') orelse break :blk host_port;
         break :blk host_port[0..colon];
     };
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;

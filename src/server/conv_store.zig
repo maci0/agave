@@ -29,6 +29,7 @@
 //! instead of letting erased content sit beside the live store indefinitely.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const durable = @import("../durable_file.zig");
 const sim_clock = @import("../sim_clock.zig");
@@ -589,7 +590,7 @@ fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
     defer closeFd(fd);
 
     const fsize: usize = blk: {
-        if (comptime @import("builtin").os.tag == .linux) {
+        if (comptime builtin.target.os.tag == .linux) {
             var st: std.os.linux.Statx = undefined;
             const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &st);
             if (rc != 0) return error.StatFailed;
@@ -650,7 +651,7 @@ fn sidecarMtimeSec(path: []const u8) ?i64 {
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
     const c_path = path_buf[0..path.len :0];
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var sx: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
@@ -727,7 +728,7 @@ fn purgeOrphanedTmps(path: []const u8) void {
         const c_path = path_buf[0..full.len :0];
         // Regular files only, by the same lstat discipline as the write
         // path: a symlink or directory at a tmp name is not ours to remove.
-        const is_reg: bool = if (comptime @import("builtin").os.tag == .linux) blk: {
+        const is_reg: bool = if (comptime builtin.target.os.tag == .linux) blk: {
             var sx: std.os.linux.Statx = undefined;
             const rc = std.os.linux.statx(std.posix.AT.FDCWD, @ptrCast(c_path), std.os.linux.AT.SYMLINK_NOFOLLOW, std.os.linux.STATX{ .MODE = true }, &sx);
             break :blk rc == 0 and (sx.mode & 0o170000) == 0o100000;
@@ -824,7 +825,7 @@ fn sidecarSize(path: []const u8) ?usize {
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
     const c_path = path_buf[0..path.len :0];
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var sx: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
@@ -957,7 +958,7 @@ fn testPathMode(path: []const u8) ?u32 {
     if (path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         var st: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
@@ -1365,7 +1366,7 @@ fn backdateForTest(path: []const u8, sec: i64) void {
     buf[path.len] = 0;
     const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
     const then: i64 = now - sec;
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .linux) {
         const times = [_]std.os.linux.timespec{
             .{ .sec = then, .nsec = 0 },
             .{ .sec = then, .nsec = 0 },
@@ -1379,8 +1380,11 @@ fn backdateForTest(path: []const u8, sec: i64) void {
         );
         return;
     }
-    var act: std.posix.utimbuf = .{ .actime = @intCast(then), .modtime = @intCast(then) };
-    _ = std.c.utime(@ptrCast(&buf), &act);
+    const times: [2]std.c.timespec = .{
+        .{ .sec = @intCast(then), .nsec = 0 },
+        .{ .sec = @intCast(then), .nsec = 0 },
+    };
+    _ = std.c.utimensat(std.c.AT.FDCWD, @ptrCast(&buf), &times, 0);
 }
 
 test "snapshotBeforeDelete reuses the oldest expired slot past the retention window" {
@@ -1627,7 +1631,7 @@ test "fuzz: store parse caps, and a load/save round trip preserves what loaded" 
             const reloaded = parse(allocator, encoded) catch |err| {
                 // The writer emits what the reader accepts, so a store it
                 // cannot read back is a writer bug, not bad input.
-                std.debug.print("store the writer emitted did not parse: {s}\n{any}\n", .{ @errorName(err), encoded });
+                std.debug.print("store the writer emitted did not parse: {t}\n{any}\n", .{ err, encoded });
                 return err;
             };
             var again = reloaded.snap;

@@ -1054,7 +1054,7 @@ pub const CudaBackend = struct {
             backend_mod.weight_budget_capacity,
             bytes,
         ) catch |err| {
-            std.log.warn("CUDA weight budget disabled ({s}); weights stay resident", .{@errorName(err)});
+            std.log.warn("CUDA weight budget disabled ({t}); weights stay resident", .{err});
             return;
         };
         self.weight_budget.?.policy = policy;
@@ -1063,7 +1063,7 @@ pub const CudaBackend = struct {
             self.budget_allocator,
             backend_mod.buffer_pool_capacity,
         ) catch |err| {
-            std.log.warn("CUDA buffer pool disabled ({s}); every eviction re-allocates", .{@errorName(err)});
+            std.log.warn("CUDA buffer pool disabled ({t}); every eviction re-allocates", .{err});
             return;
         };
     }
@@ -1328,7 +1328,7 @@ pub const CudaBackend = struct {
             .tq1_0 => self.fn_gemv_tq1_0,
             .tq2_0 => self.fn_gemv_tq2_0,
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("CUDA GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU kernel"),
-            else => std.debug.panic("CUDA GEMV: unsupported dtype {s}, add a GPU kernel", .{@tagName(w.dtype)}),
+            else => std.debug.panic("CUDA GEMV: unsupported dtype {t}, add a GPU kernel", .{w.dtype}),
         };
         if (func == null) @panic("CUDA GEMV: required kernel missing for dtype");
 
@@ -2676,7 +2676,7 @@ pub const CudaBackend = struct {
             @ptrCast(&hd_u),    @ptrCast(&rd_u),
             @ptrCast(&theta_v),
         };
-        const grid = @as(u32, @intCast(@divCeil(total, block_size)));
+        const grid: u32 = @intCast(@divCeil(total, block_size));
         self.launch(self.fn_rope_batched, grid, block_size, 0, &params);
     }
 

@@ -119,7 +119,7 @@ pub const DirectionalSteering = struct {
         }
         // File bytes are little-endian; decode explicitly so a native-order
         // read on a big-endian host cannot scramble every float.
-        if (comptime @import("builtin").cpu.arch.endian() == .big) {
+        if (comptime std.lang.Endian.native == .big) {
             for (directions, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
         }
         return initFromData(directions, n_layers, n_embd, ffn_scale, attn_scale);

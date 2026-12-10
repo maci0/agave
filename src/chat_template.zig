@@ -149,7 +149,7 @@ pub const ChatTemplate = struct {
             };
             total_len = std.math.add(usize, total_len, p.len + body.len + s.len + extra) catch return error.OutOfMemory;
         }
-        var result = std.ArrayList(u8).empty;
+        var result: std.ArrayList(u8) = .empty;
         try result.ensureTotalCapacity(allocator, total_len);
         errdefer result.deinit(allocator);
         // The control-token list depends only on `self`, so collect it
@@ -233,7 +233,7 @@ pub const ChatTemplate = struct {
         // is the one taken on every turn after the first, so leaving it
         // unbounded would make the cap above opt-in by turn count.
         const body = truncateUtf8(user_msg, max_message_bytes);
-        var result = std.ArrayList(u8).empty;
+        var result: std.ArrayList(u8) = .empty;
         const total = std.math.add(usize, self.assistant_suffix.len + self.user_prefix.len, std.math.add(usize, body.len, self.user_suffix.len + self.assistant_prefix.len + self.generation_prefix.len) catch return error.OutOfMemory) catch return error.OutOfMemory;
         try result.ensureTotalCapacity(allocator, total);
         errdefer result.deinit(allocator);
@@ -903,8 +903,7 @@ test "a template's own tool-call tags are stripped from untrusted text" {
 }
 
 test "tool result content is capped" {
-    var buf: [max_tool_result_bytes + 64]u8 = undefined;
-    @memset(&buf, 'x');
+    var buf: [max_tool_result_bytes + 64]u8 = @splat('x');
     const messages = &[_]Message{
         .{ .role = .tool, .content = &buf },
     };
@@ -923,8 +922,7 @@ test "plain user content is unchanged" {
     try std.testing.expectEqualStrings("<|im_start|>user\nHello, world<|im_end|>\n<|im_start|>assistant\n", result);
 }
 test "system message is capped and sanitized" {
-    var buf: [max_system_msg_bytes + 64]u8 = undefined;
-    @memset(&buf, 'y');
+    var buf: [max_system_msg_bytes + 64]u8 = @splat('y');
     const messages = &[_]Message{
         .{ .role = .user, .content = "hi" },
     };
@@ -954,8 +952,7 @@ test "user content cannot forge a reasoning block" {
 }
 
 test "user and assistant content are capped per message" {
-    var buf: [max_message_bytes + 64]u8 = undefined;
-    @memset(&buf, 'z');
+    var buf: [max_message_bytes + 64]u8 = @splat('z');
     const messages = &[_]Message{
         .{ .role = .user, .content = &buf },
         .{ .role = .assistant, .content = &buf },
@@ -978,8 +975,7 @@ test "user and assistant content are capped per message" {
 }
 
 test "tool call id is capped in the prompt" {
-    var buf: [max_tool_call_id_bytes + 64]u8 = undefined;
-    @memset(&buf, '9');
+    var buf: [max_tool_call_id_bytes + 64]u8 = @splat('9');
     const messages = &[_]Message{
         .{ .role = .tool, .content = "out", .tool_call_id = &buf },
     };
@@ -993,9 +989,8 @@ test "tool call id is capped in the prompt" {
 }
 
 test "tool definition text is capped when written to the prompt" {
-    var buf: [max_tool_def_bytes + 64]u8 = undefined;
-    @memset(&buf, 'd');
-    var out = std.ArrayList(u8).empty;
+    var buf: [max_tool_def_bytes + 64]u8 = @splat('d');
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
     try ChatTemplate.chatml.writeToolDef(std.testing.allocator, &out, &buf);
     try std.testing.expectEqual(@as(usize, max_tool_def_bytes), out.items.len);

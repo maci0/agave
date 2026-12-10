@@ -44,7 +44,7 @@ pub const BlockMask = struct {
         if (ki > qi) return false; // causal
         const bit_idx = @as(u64, qi) * self.n_blocks + ki;
         const word = bit_idx / bits_per_word;
-        const bit = @as(u6, @truncate(bit_idx % bits_per_word));
+        const bit: u6 = @truncate(bit_idx % bits_per_word);
         return (self.data[word] >> bit) & 1 == 1;
     }
 
@@ -53,7 +53,7 @@ pub const BlockMask = struct {
         if (ki > qi) return;
         const bit_idx = @as(u64, qi) * self.n_blocks + ki;
         const word = bit_idx / bits_per_word;
-        const bit = @as(u6, @truncate(bit_idx % bits_per_word));
+        const bit: u6 = @truncate(bit_idx % bits_per_word);
         self.data[word] |= @as(u64, 1) << bit;
     }
 };
@@ -61,7 +61,7 @@ pub const BlockMask = struct {
 /// Build a block mask for the given pattern and sequence length.
 /// Pattern: global blocks + sliding window.
 pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_len: usize) std.mem.Allocator.Error!BlockMask {
-    const bs = @as(usize, pattern.block_size);
+    const bs: usize = pattern.block_size;
     const n_blocks: u32 = @intCast(@divCeil(seq_len, bs));
     const n_bits = @as(u64, n_blocks) * n_blocks;
     const n_words = @divCeil(n_bits, BlockMask.bits_per_word);
@@ -77,7 +77,7 @@ pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_
             mask.set(qi_u, @intCast(ki));
         }
         // Sliding window: query block attends ±window key blocks
-        const win = @as(usize, pattern.window);
+        const win: usize = pattern.window;
         const lo = if (qi >= win) qi - win else 0;
         const hi = @min(qi + win + 1, n_blocks);
         for (lo..hi) |ki| {
@@ -97,7 +97,7 @@ pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_
 /// Compute block sparsity ratio (fraction of blocks skipped).
 pub fn sparsityRatio(mask: BlockMask) f32 {
     var attended: u64 = 0;
-    const nb = @as(u64, mask.n_blocks);
+    const nb: u64 = mask.n_blocks;
     for (0..mask.n_blocks) |qi| {
         for (0..qi + 1) |ki| {
             if (mask.get(@intCast(qi), @intCast(ki))) attended += 1;
@@ -143,8 +143,8 @@ pub fn sdpaHeadSparse(
     const hpg = nh / nkv;
     const kvh = h / hpg;
     const q_base = h * hd;
-    const bs = @as(usize, mask.block_size);
-    const qi = @as(u32, @intCast((sl - 1) / bs)); // current query block index
+    const bs: usize = mask.block_size;
+    const qi: u32 = @intCast((sl - 1) / bs); // current query block index
 
     var scores_buf: [max_seq_len]f32 = undefined;
     var q_cached: [max_hd]f32 = undefined;
@@ -152,7 +152,7 @@ pub fn sdpaHeadSparse(
 
     // QK dot products, skip entire key blocks where mask is 0
     for (0..sl) |t| {
-        const ki = @as(u32, @intCast(t / bs));
+        const ki: u32 = @intCast(t / bs);
         if (!mask.get(qi, ki)) {
             scores_buf[t] = -std.math.inf(f32);
             continue;

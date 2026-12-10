@@ -104,7 +104,7 @@ pub const RateLimiter = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const tokens_f64 = @as(f64, @floatFromInt(token_count));
+        const tokens_f64: f64 = @floatFromInt(token_count);
         self.refillBuckets(now);
 
         // Check both before consuming either
@@ -125,7 +125,7 @@ pub const RateLimiter = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const tokens_f64 = @as(f64, @floatFromInt(token_count));
+        const tokens_f64: f64 = @floatFromInt(token_count);
         self.refillBuckets(now);
 
         // Check both before consuming either
@@ -151,7 +151,7 @@ pub const RateLimiter = struct {
         defer self.mutex.unlock(self.io);
 
         self.refillBuckets(now);
-        const tokens_f64 = @as(f64, @floatFromInt(token_count));
+        const tokens_f64: f64 = @floatFromInt(token_count);
         return @max(
             self.request_bucket.retryAfterSeconds(1.0),
             self.token_bucket.retryAfterSeconds(tokens_f64),

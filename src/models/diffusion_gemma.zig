@@ -171,7 +171,7 @@ pub const DiffusionGemmaModel = struct {
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
     hidden_pre_norm: []f32 = &.{},
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     megakernel_enabled: bool = false,
 
     /// Permanently dequantized BF16 norm weights (GPU-safe stable pointers).

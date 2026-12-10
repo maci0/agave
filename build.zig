@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
         /// Run step with python3 as argv[0] and a pinned locale, timezone and hash seed.
         fn create(owner: *std.Build, py: std.Build.LazyPath, name: []const u8) *std.Build.Step.Run {
             const cmd = std.Build.Step.Run.create(owner, name);
-            cmd.addFileArg(py);
+            cmd.addFileArg2(py, .{});
             pinEnv(cmd);
             return cmd;
         }
@@ -207,12 +207,12 @@ pub fn build(b: *std.Build) void {
             // callconv(.kernel) causes LLVM NVPTX to reject aliases to kernel functions.
             // Kernels use callconv(.nvptx_device) which generates .func (device function).
             // Post-processing: find .alias directives, promote .func → .entry, remove aliases.
-            // Pass the fixup script via addFileArg so the build graph tracks it as an
+            // Pass the fixup script via addFileArg2 so the build graph tracks it as an
             // input (rebuilds when the script changes) and avoids configure-time getPath
             // absolute host paths (same pattern as the ROCm fixup below).
             const fixup = pythonCmd(b, python3, b.fmt("fix_kernel_alias {s}", .{name}));
-            fixup.addFileArg(b.path("src/backend/kernels/cuda/fix_kernel_alias.py"));
-            fixup.addFileArg(ptx.getEmittedAsm());
+            fixup.addFileArg2(b.path("src/backend/kernels/cuda/fix_kernel_alias.py"), .{});
+            fixup.addFileArg2(ptx.getEmittedAsm(), .{});
             const fixed_ptx = fixup.captureStdOut(.{});
             const install = b.addInstallFile(fixed_ptx, b.fmt("ptx/{s}.ptx", .{name}));
             ptx_step.dependOn(&install.step);
@@ -264,12 +264,12 @@ pub fn build(b: *std.Build) void {
         //
         // Run this build step on a Linux machine with ROCm installed and llvm-objcopy
         // (from /opt/rocm/lib/llvm/bin) in PATH. The resulting HSACO is committed.
-        // Pass the fixup script via addFileArg so the build graph tracks it as an
+        // Pass the fixup script via addFileArg2 so the build graph tracks it as an
         // input (rebuilds when the script changes) and avoids configure-time getPath
         // absolute host paths.
         const fix_obj = pythonCmd(b, python3, "fix_kd_isa");
-        fix_obj.addFileArg(b.path("src/backend/kernels/rocm/fix_kd_isa.py"));
-        fix_obj.addFileArg(obj.getEmittedBin());
+        fix_obj.addFileArg2(b.path("src/backend/kernels/rocm/fix_kd_isa.py"), .{});
+        fix_obj.addFileArg2(obj.getEmittedBin(), .{});
         const fixed_obj = fix_obj.addOutputFileArg2("kernels_fixed.o", .{});
 
         const link = std.Build.Step.Run.create(b, "link kernels.hsaco");
@@ -279,10 +279,10 @@ pub fn build(b: *std.Build) void {
         // diverges from the committed one for no source reason.
         pinEnv(link);
         link.setCwd(repo_cwd);
-        link.addFileArg(ld_lld);
+        link.addFileArg2(ld_lld, .{});
         link.addArgs(&.{ "-shared", "-o" });
         const hsaco_out = link.addOutputFileArg2("kernels.hsaco", .{});
-        link.addFileArg(fixed_obj);
+        link.addFileArg2(fixed_obj, .{});
 
         const install_hsaco = b.addInstallFile(hsaco_out, "rocm/kernels.hsaco");
         amdgcn_step.dependOn(&install_hsaco.step);
@@ -423,20 +423,6 @@ pub fn build(b: *std.Build) void {
         "Sanitize the test build: off (default), trap (UBSan), full (ASan+UBSan)",
     ) orelse .off;
 
-    // Default `--listen=-` server deadlocks under parallel `addRunArtifact` on
-    // this host: children block in receiveMessage and the parent never sends
-    // query_test_metadata after another artifact writes stderr. Simple mode
-    // uses the same runner without the server protocol; failure is exit status.
-    // Exception: the main suite runs in server mode so its fuzz tests register
-    // with the build runner, without the protocol, `zig build test --fuzz`
-    // aborts with "no fuzz tests found" and CI's fuzz-smoke never fuzzes.
-    // 0.17 removed `b.graph.zig_lib_directory`, so the stock runner file can no
-    // longer be named to force `.simple` mode. Both of these used the stock
-    // runner already, only picking a mode, so they fall back to the default
-    // runner the compiler selects.
-    const simple_test_runner: ?std.Build.Step.Compile.TestRunner = null;
-    const fuzz_test_runner: ?std.Build.Step.Compile.TestRunner = null;
-
     // Main test suite (inline tests from src/)
     {
         const mod_test = b.createModule(.{
@@ -446,7 +432,7 @@ pub fn build(b: *std.Build) void {
         });
         mod_test.addImport("build_options", backend_options.createModule());
         // No name filters: run the full inline suite from src/ (ReleaseSafe so asserts fire).
-        const t = b.addTest(.{ .root_module = mod_test, .test_runner = fuzz_test_runner, .filters = test_filters });
+        const t = b.addTest(.{ .root_module = mod_test, .filters = test_filters });
         linkPlatform(mod_test, t, target, link_metal, sanitize_c);
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
@@ -473,7 +459,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .fast,
         });
         mod_test_fast.addImport("build_options", backend_options.createModule());
-        const t = b.addTest(.{ .root_module = mod_test_fast, .test_runner = fuzz_test_runner, .filters = test_filters });
+        const t = b.addTest(.{ .root_module = mod_test_fast, .filters = test_filters });
         linkPlatform(mod_test_fast, t, target, link_metal, .off);
         test_fast_step.dependOn(&b.addRunArtifact(t).step);
     }
@@ -487,7 +473,6 @@ pub fn build(b: *std.Build) void {
     sdpa_oracle_test_mod.sanitize_c = sanitize_c;
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = sdpa_oracle_test_mod,
-        .test_runner = simple_test_runner,
         .filters = test_filters,
     })).step);
 
@@ -500,7 +485,6 @@ pub fn build(b: *std.Build) void {
     golden_harness_test_mod.sanitize_c = sanitize_c;
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = golden_harness_test_mod,
-        .test_runner = simple_test_runner,
         .filters = test_filters,
     })).step);
 
@@ -537,7 +521,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = test_optimize,
         .filters = test_filters,
-        .test_runner = simple_test_runner,
         .link_metal = link_metal,
         .sanitize_c = sanitize_c,
     };
@@ -576,7 +559,7 @@ pub fn build(b: *std.Build) void {
             .optimize = test_optimize,
         });
         mod_bench_test.addImport("build_options", backend_options.createModule());
-        const t = b.addTest(.{ .root_module = mod_bench_test, .test_runner = simple_test_runner, .filters = test_filters });
+        const t = b.addTest(.{ .root_module = mod_bench_test, .filters = test_filters });
         linkPlatform(mod_bench_test, t, target, link_metal, sanitize_c);
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
@@ -589,7 +572,7 @@ pub fn build(b: *std.Build) void {
             .optimize = test_optimize,
         });
         mod_wasm_test.addImport("build_options", backend_options.createModule());
-        const t = b.addTest(.{ .root_module = mod_wasm_test, .test_runner = simple_test_runner, .filters = test_filters });
+        const t = b.addTest(.{ .root_module = mod_wasm_test, .filters = test_filters });
         linkPlatform(mod_wasm_test, t, target, link_metal, sanitize_c);
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
@@ -721,20 +704,16 @@ pub fn build(b: *std.Build) void {
     // `.github/workflows/ci.yml` fmt-check (`zig fmt --check src/ tests/ build.zig build.zig.zon`).
     const fmt_paths = [_][]const u8{ "src/", "tests/", "build.zig", "build.zig.zon" };
     {
-        const fmt_apply = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt" });
-        pinEnv(fmt_apply);
-        fmt_apply.setCwd(repo_cwd);
-        fmt_apply.addArgs(&fmt_paths);
-        fmt_apply.has_side_effects = true;
-        b.step("fmt", "Apply zig fmt to the paths CI checks").dependOn(&fmt_apply.step);
+        const fmt_lazy_paths = b.pathList(&fmt_paths);
+        b.step("fmt", "Apply zig fmt to the paths CI checks").dependOn(&b.addFmt(.{
+            .paths = fmt_lazy_paths,
+        }).step);
 
-        const fmt_check_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check" });
-        pinEnv(fmt_check_cmd);
-        fmt_check_cmd.setCwd(repo_cwd);
-        fmt_check_cmd.addArgs(&fmt_paths);
-        fmt_check_cmd.has_side_effects = true;
         const fmt_check_step = b.step("fmt-check", "Check formatting (same paths as CI)");
-        fmt_check_step.dependOn(&fmt_check_cmd.step);
+        fmt_check_step.dependOn(&b.addFmt(.{
+            .paths = fmt_lazy_paths,
+            .check = true,
+        }).step);
 
         const docs_check_step = b.step("docs-check", "Docs hygiene (scripts/check-docs.py + its SemVer guard tests)");
         const docs_check_cmd = pythonCmd(b, python3, "check-docs");
@@ -947,7 +926,6 @@ const BackendTest = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     filters: []const []const u8,
-    test_runner: ?std.Build.Step.Compile.TestRunner,
     link_metal: bool,
     /// Mirrors the -Dsanitize-c option, so the GPU-gated hardware tests get
     /// the same instrumentation as the rest of `zig build test`.
@@ -969,7 +947,7 @@ const BackendTest = struct {
         });
         mod.addImport("backend", self.backend_mod);
         if (extra_name) |name| mod.addImport(name, extra_mod.?);
-        const t = self.b.addTest(.{ .root_module = mod, .test_runner = self.test_runner, .filters = self.filters });
+        const t = self.b.addTest(.{ .root_module = mod, .filters = self.filters });
         linkPlatform(mod, t, self.target, self.link_metal, self.sanitize_c);
         const run = self.b.addRunArtifact(t);
         self.test_step.dependOn(&run.step);

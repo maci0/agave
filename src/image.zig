@@ -450,7 +450,7 @@ fn decompressZlib(allocator: Allocator, compressed: []const u8, expected_size: u
     var writer: std.Io.Writer = .fixed(buf);
 
     _ = decompress.reader.streamRemaining(&writer) catch |err| {
-        std.log.warn("PNG zlib decompression failed: {s}", .{@errorName(err)});
+        std.log.warn("PNG zlib decompression failed: {t}", .{err});
         return error.DecompressionFailed;
     };
 

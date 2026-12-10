@@ -1858,7 +1858,7 @@ pub const VulkanBackend = struct {
             backend_mod.weight_budget_capacity,
             bytes,
         ) catch |err| {
-            std.log.warn("Vulkan weight budget disabled ({s}); weights stay resident", .{@errorName(err)});
+            std.log.warn("Vulkan weight budget disabled ({t}); weights stay resident", .{err});
             return;
         };
         self.weight_budget.?.policy = policy;
@@ -1867,7 +1867,7 @@ pub const VulkanBackend = struct {
             self.budget_allocator,
             backend_mod.buffer_pool_capacity,
         ) catch |err| {
-            std.log.warn("Vulkan buffer pool disabled ({s}); every eviction re-creates its buffer", .{@errorName(err)});
+            std.log.warn("Vulkan buffer pool disabled ({t}); every eviction re-creates its buffer", .{err});
             return;
         };
     }
@@ -2074,7 +2074,7 @@ pub const VulkanBackend = struct {
             .tq1_0 => self.pipe_gemv_tq1_0,
             .tq2_0 => self.pipe_gemv_tq2_0,
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("Vulkan GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU shader"),
-            else => std.debug.panic("Vulkan GEMV: unsupported dtype {s}, add a GPU shader", .{@tagName(w.dtype)}),
+            else => std.debug.panic("Vulkan GEMV: unsupported dtype {t}, add a GPU shader", .{w.dtype}),
         };
 
         const x_sz = k * @sizeOf(f32);
@@ -2255,7 +2255,7 @@ pub const VulkanBackend = struct {
             .rope_dim = @intCast(rope_dim),
             .theta = theta,
         };
-        const grid = (n_heads * rope_dim / 2 + workgroup_size - 1) / workgroup_size;
+        const grid = @divCeil(n_heads * rope_dim / 2, workgroup_size);
         const bufs = [_]VkBuf{x_buf};
         const sizes = [_]usize{sz};
         self.dispatch(self.pipe_rope, &bufs, &sizes, @ptrCast(&params), 20, @intCast(grid));

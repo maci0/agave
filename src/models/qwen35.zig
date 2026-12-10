@@ -2766,7 +2766,7 @@ test "fuzz: all qwen35 functions" {
             // ── 6. cancel: atomic store, no deps ──
             {
                 var m: Qwen35Model = undefined;
-                m.cancelled = std.atomic.Value(bool).init(false);
+                m.cancelled = .init(false);
                 m.cancel();
                 try std.testing.expect(m.cancelled.load(.monotonic));
             }

@@ -2,6 +2,7 @@
 //! Provides memory-mapped access to model weights, metadata, and tokenizer data.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const fmt = @import("format.zig");
@@ -323,7 +324,7 @@ pub const GGUFFile = struct {
         var close_fd = true;
         errdefer if (close_fd) closeFd(fd);
         const file_size: usize = blk: {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime builtin.target.os.tag == .linux) {
                 var buf: std.os.linux.Statx = undefined;
                 const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
                 if (rc != 0) return error.FileNotFound;
@@ -416,7 +417,7 @@ pub const GGUFFile = struct {
             // the size cannot come from a different file than the one mapped.
             defer closeFd(sfd);
             const sfsize: usize = blk: {
-                if (comptime @import("builtin").os.tag == .linux) {
+                if (comptime builtin.target.os.tag == .linux) {
                     var buf2: std.os.linux.Statx = undefined;
                     const rc = std.os.linux.statx(sfd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf2);
                     if (rc != 0) {
@@ -476,7 +477,7 @@ pub const GGUFFile = struct {
                 var info = kv.value_ptr.*;
                 info.abs_ptr = shard_gguf.tensorData(&info);
                 self.tensors.put(kv.key_ptr.*, info) catch |err| {
-                    std.log.err("split GGUF: failed to merge tensor '{s}': {s}", .{ kv.key_ptr.*, @errorName(err) });
+                    std.log.err("split GGUF: failed to merge tensor '{s}': {t}", .{ kv.key_ptr.*, err });
                     return err;
                 };
             }
@@ -671,7 +672,7 @@ pub const GGUFFile = struct {
             return &fmt.empty_prefetch_plan;
         };
         const plan = fmt.buildPrefetchPlan(self.allocator, getTensorByPtr, self, n_layers) catch |err| {
-            std.log.warn("GGUF prefetch plan build failed ({s}): layer prefetch disabled", .{@errorName(err)});
+            std.log.warn("GGUF prefetch plan build failed ({t}): layer prefetch disabled", .{err});
             self.prefetch_plan_unavailable = true;
             return &fmt.empty_prefetch_plan;
         };
@@ -710,7 +711,7 @@ pub const GGUFFile = struct {
         self.owned_u32_arrays.deinit(self.allocator);
         for (self.owned_u64_arrays.items) |s| self.allocator.free(s);
         self.owned_u64_arrays.deinit(self.allocator);
-        if (comptime @import("builtin").os.tag != .freestanding) {
+        if (comptime builtin.target.os.tag != .freestanding) {
             if (!self.is_buffer) posix.munmap(self.mapped_data);
             if (self.file_fd >= 0) closeFd(self.file_fd);
             for (self.extra_shards.items) |shard| posix.munmap(shard);
@@ -973,7 +974,7 @@ pub const GGUFFile = struct {
     /// Disable sequential readahead on huge lazily-gathered tables (PLE).
     /// SEQUENTIAL madvise on the shard would otherwise pull tens of GB on first nearby gemv.
     fn markLazyTensors(self: *GGUFFile) void {
-        if (comptime @import("builtin").os.tag == .freestanding) return;
+        if (comptime builtin.target.os.tag == .freestanding) return;
         const info = self.tensors.getPtr("per_layer_token_embd.weight") orelse return;
         const p = self.tensorData(info);
         const n = info.dataBytes();
@@ -1737,8 +1738,7 @@ test "GGUF fromBuffer minimal valid file" {
     // Minimal valid GGUF: magic + version 3 + 0 tensors + 0 metadata.
     // Header is 24 bytes, but data_offset is aligned to 32 (default alignment),
     // so the buffer must be at least 32 bytes.
-    var buf: [32]u8 = undefined;
-    @memset(&buf, 0);
+    var buf: [32]u8 = @splat(0);
     std.mem.writeInt(u32, buf[0..4], gguf_magic, .little);
     std.mem.writeInt(u32, buf[4..8], 3, .little);
     std.mem.writeInt(u64, buf[8..16], 0, .little);
@@ -1758,8 +1758,7 @@ test "GGUF fromBuffer truncated metadata does not leak" {
     const allocator = std.testing.allocator;
     // One KV whose key is readable so `own()` allocates, then the value
     // string length overruns the buffer so parseHeader errors.
-    var buf: [48]u8 = undefined;
-    @memset(&buf, 0);
+    var buf: [48]u8 = @splat(0);
     std.mem.writeInt(u32, buf[0..4], gguf_magic, .little);
     std.mem.writeInt(u32, buf[4..8], 3, .little);
     std.mem.writeInt(u64, buf[8..16], 0, .little); // tensor_count

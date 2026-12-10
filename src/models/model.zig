@@ -980,27 +980,27 @@ pub fn ensureKvBlock(self: anytype) TieredAppendError!void {
 pub fn resetKvCache(self: anytype) void {
     if (self.tiered_block_allocator) |*ta| {
         const fresh = ta.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.warn("KV cache reset kept the previous block table (tiered allocateSeqTable: {s})", .{@errorName(err)});
+            std.log.warn("KV cache reset kept the previous block table (tiered allocateSeqTable: {t})", .{err});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
         ta.freeSeqTable(&self.seq_table);
         self.seq_table = fresh;
         ta.appendBlock(&self.seq_table) catch |err| {
-            std.log.err("KV cache reset failed (tiered appendBlock): {s}", .{@errorName(err)});
+            std.log.err("KV cache reset failed (tiered appendBlock): {t}", .{err});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
     } else {
         const fresh = self.block_allocator.allocateSeqTable(self.n_layers) catch |err| {
-            std.log.warn("KV cache reset kept the previous block table (allocateSeqTable: {s})", .{@errorName(err)});
+            std.log.warn("KV cache reset kept the previous block table (allocateSeqTable: {t})", .{err});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
         self.block_allocator.freeSeqTable(&self.seq_table);
         self.seq_table = fresh;
         reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len) catch |err| {
-            std.log.err("KV cache reset failed (reservePagedKvBlocks): {s}", .{@errorName(err)});
+            std.log.err("KV cache reset failed (reservePagedKvBlocks): {t}", .{err});
             resetInferenceState(&self.kv_seq_len, &self.cancelled);
             return;
         };
@@ -1520,7 +1520,7 @@ test "expertStride nvfp4 delegates to expertWeightStride" {
 
 test "resetInferenceState clears position and cancel flag" {
     var kv_seq_len: usize = 42;
-    var cancelled = std.atomic.Value(bool).init(true);
+    var cancelled: std.atomic.Value(bool) = .init(true);
     resetInferenceState(&kv_seq_len, &cancelled);
     try std.testing.expectEqual(@as(usize, 0), kv_seq_len);
     try std.testing.expectEqual(false, cancelled.load(.acquire));
@@ -1528,7 +1528,7 @@ test "resetInferenceState clears position and cancel flag" {
 
 test "resetInferenceState idempotent on already-cleared state" {
     var kv_seq_len: usize = 0;
-    var cancelled = std.atomic.Value(bool).init(false);
+    var cancelled: std.atomic.Value(bool) = .init(false);
     resetInferenceState(&kv_seq_len, &cancelled);
     try std.testing.expectEqual(@as(usize, 0), kv_seq_len);
     try std.testing.expectEqual(false, cancelled.load(.acquire));
@@ -1537,13 +1537,13 @@ test "resetInferenceState idempotent on already-cleared state" {
 // ── signalCancel tests ───────────────────────────────────────────
 
 test "signalCancel sets flag" {
-    var cancelled = std.atomic.Value(bool).init(false);
+    var cancelled: std.atomic.Value(bool) = .init(false);
     signalCancel(&cancelled);
     try std.testing.expectEqual(true, cancelled.load(.acquire));
 }
 
 test "signalCancel is idempotent" {
-    var cancelled = std.atomic.Value(bool).init(true);
+    var cancelled: std.atomic.Value(bool) = .init(true);
     signalCancel(&cancelled);
     try std.testing.expectEqual(true, cancelled.load(.acquire));
 }
@@ -1733,7 +1733,7 @@ pub const SchedulerSlotMock = struct {
     n_head_kv: u32 = 1,
     kv_seq_len: usize = 0,
     logits_buf: []f32 = &.{},
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     be: struct {
         pub fn setThreadContext(_: *@This()) void {}
     } = .{},
@@ -1768,7 +1768,7 @@ const MockModel = struct {
     n_head_kv: u32 = 2,
     kv_seq_len: usize = 10,
     logits_buf: []f32 = &.{},
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     be: MockBackend = .{},
     layer_skip_start: u32 = 0,
     layer_skip_end: u32 = 0,
@@ -1821,7 +1821,7 @@ const MockKvTransferModel = struct {
     n_head_kv: u32 = 2,
     kv_seq_len: usize = 10,
     logits_buf: []f32 = &.{},
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     be: MockModel.MockBackend = .{},
     exported_n_tokens: usize = 0,
 
@@ -2375,7 +2375,7 @@ const KvMockModel = struct {
     block_allocator: BlockAllocator,
     n_layers: usize = 2,
     max_seq_len: usize = 8,
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
 };
 
 test "ensureKvBlock appends a block only when crossing a boundary" {
@@ -2454,7 +2454,7 @@ test "resetKvCache frees old blocks and resets sequence state" {
         .block_allocator = block_allocator,
         .kv_seq_len = 7,
         .max_seq_len = 12,
-        .cancelled = std.atomic.Value(bool).init(true),
+        .cancelled = .init(true),
     };
     // kv_seq_len = 7: the next position (7) needs blocks 0 and 1, and
     // ensureKvBlock appends both.
@@ -2596,7 +2596,7 @@ test "fuzz: all model functions" {
             // ── resetInferenceState ─────────────────────────────────
             {
                 var kv_len: usize = smith.valueWithHash(usize, 0);
-                var cancelled = std.atomic.Value(bool).init(smith.valueWithHash(bool, 1));
+                var cancelled: std.atomic.Value(bool) = .init(smith.valueWithHash(bool, 1));
                 resetInferenceState(&kv_len, &cancelled);
                 std.debug.assert(kv_len == 0);
                 std.debug.assert(!cancelled.load(.acquire));
@@ -2604,15 +2604,15 @@ test "fuzz: all model functions" {
 
             // ── signalCancel ────────────────────────────────────────
             {
-                var cancelled = std.atomic.Value(bool).init(smith.valueWithHash(bool, 2));
+                var cancelled: std.atomic.Value(bool) = .init(smith.valueWithHash(bool, 2));
                 signalCancel(&cancelled);
                 std.debug.assert(cancelled.load(.acquire));
             }
 
             // ── expertWeightStride (f32, 3D) ────────────────────────
             {
-                const d1 = @as(u64, smith.valueWithHash(u8, 3) | 1); // non-zero
-                const d2 = @as(u64, smith.valueWithHash(u8, 4) | 1);
+                const d1: u64 = smith.valueWithHash(u8, 3) | 1; // non-zero
+                const d2: u64 = smith.valueWithHash(u8, 4) | 1;
                 const t = format_mod.TensorInfo{
                     .name = "test",
                     .n_dims = 3,
@@ -2626,8 +2626,8 @@ test "fuzz: all model functions" {
 
             // ── expertWeightStride (nvfp4) ──────────────────────────
             {
-                const d0 = @as(u64, smith.valueWithHash(u8, 5) | 1);
-                const d1 = @as(u64, smith.valueWithHash(u8, 6) | 1);
+                const d0: u64 = smith.valueWithHash(u8, 5) | 1;
+                const d1: u64 = smith.valueWithHash(u8, 6) | 1;
                 const t = format_mod.TensorInfo{
                     .name = "test",
                     .n_dims = 3,
@@ -2641,8 +2641,8 @@ test "fuzz: all model functions" {
 
             // ── expertStride (mlx_q) ────────────────────────────────
             {
-                const d1 = @as(u64, smith.valueWithHash(u8, 7) | 1);
-                const d2 = @as(u64, smith.valueWithHash(u8, 8) | 1);
+                const d1: u64 = smith.valueWithHash(u8, 7) | 1;
+                const d2: u64 = smith.valueWithHash(u8, 8) | 1;
                 const t = format_mod.TensorInfo{
                     .name = "test",
                     .n_dims = 3,

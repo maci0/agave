@@ -391,7 +391,7 @@ pub const RadixTree = struct {
                 .query_len = tokens.len,
                 .verify_hash = hashTokens(tokens, hash_seed_verify),
             }) catch |err| {
-                std.log.debug("prefix cache hash insert failed: {s}", .{@errorName(err)});
+                std.log.debug("prefix cache hash insert failed: {t}", .{err});
             };
         }
 

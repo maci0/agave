@@ -800,8 +800,8 @@ pub const RequestManager = struct {
             }
             if (promote_failures > 0) {
                 self.metrics.recordKvPromoteFailures(promote_failures);
-                std.log.warn("req={d} kv promote: {d} request(s) had a failed block this step (first: {s}); those blocks stay on a slower tier", .{
-                    first_failed_req, promote_failures, @errorName(first_failed_err.?),
+                std.log.warn("req={d} kv promote: {d} request(s) had a failed block this step (first: {t}); those blocks stay on a slower tier", .{
+                    first_failed_req, promote_failures, first_failed_err.?,
                 });
             }
         }
@@ -2010,8 +2010,8 @@ test "fuzz: all scheduler functions" {
             }
             _ = manager.enqueue(prompt_buf[0..prompt_len], smith.valueWithHash(u64, 14)) catch return;
             // Publish sampling so step can admit (mirrors configureSchedulerSampling).
-            if (manager.waiting.items.len > 0) {
-                manager.waiting.items[manager.waiting.items.len - 1].sampling_ready.store(true, .release);
+            if (manager.waiting.last()) |last_req| {
+                last_req.sampling_ready.store(true, .release);
             }
 
             const after_enqueue = manager.getStats();

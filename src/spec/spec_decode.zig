@@ -250,7 +250,7 @@ pub fn draftMtp(state: *SpecState, model: *Model, last_token: u32) u32 {
         const tok = model.mtpForward(prev_tok, n) catch |err| {
             // Truncated draft is safe (verify covers only n tokens), but a
             // persistently failing MTP head would silently disable the mode.
-            std.log.warn("spec mtp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec mtp: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         state.draft_tokens[n] = tok;
@@ -297,7 +297,7 @@ pub fn draftDFlash2(
         state.draft_tokens[0..k],
         rows[0..k],
     ) catch |err| {
-        std.log.warn("dflash2: proposeBlock failed: {s}", .{@errorName(err)});
+        std.log.warn("dflash2: proposeBlock failed: {t}", .{err});
         state.n_draft = 0;
         return 0;
     };
@@ -373,7 +373,7 @@ pub fn draftEagle(state: *SpecState, target_model: Model, draft_model: Model, la
     while (n < state.k and n < max_draft_tokens) {
         // Draft step: use context hidden from the previous (target or draft) forward pass.
         tok = draft_model.eagleForward(tok, context_hidden) catch |err| {
-            std.log.warn("spec eagle: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec eagle: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         state.draft_tokens[n] = tok;
@@ -394,7 +394,7 @@ pub fn draftEagleWithLogits(state: *SpecState, target_model: Model, draft_model:
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         _ = draft_model.eagleForward(tok, context_hidden) catch |err| {
-            std.log.warn("spec eagle: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec eagle: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         tok = saveDraftStep(state, draft_model, n);
@@ -424,7 +424,7 @@ pub fn draftMlpSpeculator(state: *SpecState, target_model: Model, draft_model: M
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         tok = draft_model.eagleForward(tok, target_hidden) catch |err| {
-            std.log.warn("spec mlp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec mlp: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         state.draft_tokens[n] = tok;
@@ -441,7 +441,7 @@ pub fn draftMlpSpeculatorWithLogits(state: *SpecState, target_model: Model, draf
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         _ = draft_model.eagleForward(tok, target_hidden) catch |err| {
-            std.log.warn("spec mlp: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec mlp: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         tok = saveDraftStep(state, draft_model, n);
@@ -469,7 +469,7 @@ pub fn draftLookahead(state: *SpecState, target_model: *Model, last_token: u32, 
         else
             last_token;
         next_tokens[b] = target_model.forward(branch_last) catch |err| {
-            std.log.warn("spec lookahead: branch forward failed: {s}", .{@errorName(err)});
+            std.log.warn("spec lookahead: branch forward failed: {t}", .{err});
             rewindTarget(state, target_model, pre_draft_pos);
             state.n_draft = 0;
             return 0;
@@ -494,7 +494,7 @@ pub fn draft(state: *SpecState, draft_model: *Model, last_token: u32) u32 {
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         tok = draft_model.forward(tok) catch |err| {
-            std.log.warn("spec draft: stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec draft: stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         state.draft_tokens[n] = tok;
@@ -572,7 +572,7 @@ pub fn draftWithLogits(state: *SpecState, draft_model: *Model, last_token: u32) 
     var n: u32 = 0;
     while (n < state.k and n < max_draft_tokens) {
         _ = draft_model.forward(tok) catch |err| {
-            std.log.warn("spec draft: draft stopped at depth {d}: {s}", .{ n, @errorName(err) });
+            std.log.warn("spec draft: draft stopped at depth {d}: {t}", .{ n, err });
             break;
         };
         tok = saveDraftStep(state, draft_model.*, n);
@@ -688,7 +688,7 @@ pub fn verifySequential(
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         const target_next = target_model.forward(input) catch |err| {
-            std.log.warn("spec verify: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
+            std.log.warn("spec verify: target forward failed at draft {d}/{d}: {t}", .{ i, state.n_draft, err });
             return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
         const chosen = greedyWithPenalties(target_model, pen, target_next);
@@ -703,7 +703,7 @@ pub fn verifySequential(
     // All accepted, bonus token from target
     const last_draft = state.draft_tokens[state.n_draft - 1];
     const bonus = target_model.forward(last_draft) catch |err| {
-        std.log.warn("spec verify: bonus forward failed: {s}", .{@errorName(err)});
+        std.log.warn("spec verify: bonus forward failed: {t}", .{err});
         return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, greedyWithPenalties(target_model, pen, bonus));
@@ -729,7 +729,7 @@ pub fn verifySampling(
     for (0..state.n_draft) |i| {
         const input = if (i == 0) last_accepted_token else state.draft_tokens[i - 1];
         _ = target_model.forward(input) catch |err| {
-            std.log.warn("spec sampling: target forward failed at draft {d}/{d}: {s}", .{ i, state.n_draft, @errorName(err) });
+            std.log.warn("spec sampling: target forward failed at draft {d}/{d}: {t}", .{ i, state.n_draft, err });
             return abortRound(state, target_model, draft_model, @intCast(i), pre_draft_pos, last_accepted_token);
         };
 
@@ -754,7 +754,7 @@ pub fn verifySampling(
     // All accepted, sample bonus from target distribution
     const last_draft = state.draft_tokens[state.n_draft - 1];
     _ = target_model.forward(last_draft) catch |err| {
-        std.log.warn("spec sampling: bonus forward failed: {s}", .{@errorName(err)});
+        std.log.warn("spec sampling: bonus forward failed: {t}", .{err});
         return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     const bonus = sampleTarget(target_model, pen, samp, rng);
@@ -809,7 +809,7 @@ pub fn verifyDDTree(
         }
 
         target_model.forwardTree(aug_ids[0..total], aug_pos[0..total], &aug_masks, total) catch |err| {
-            std.log.warn("spec ddtree: forwardTree failed, falling back to single decode: {s}", .{@errorName(err)});
+            std.log.warn("spec ddtree: forwardTree failed, falling back to single decode: {t}", .{err});
             break :batch;
         };
 
@@ -861,7 +861,7 @@ pub fn verifyDDTree(
             return abortRound(state, target_model, draft_model, committed, pre_draft_pos, last_accepted_token);
         }
         const bonus = target_model.forward(state.draft_tokens[accepted - 1]) catch |err| {
-            std.log.warn("spec commit: bonus forward failed: {s}", .{@errorName(err)});
+            std.log.warn("spec commit: bonus forward failed: {t}", .{err});
             return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
         return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
@@ -887,7 +887,7 @@ fn verifyDDTreeSequential(
 
     while (true) {
         const target_next = target_model.forward(input_tok) catch |err| {
-            std.log.warn("spec ddtree: target forward failed after {d} accepted: {s}", .{ accepted, @errorName(err) });
+            std.log.warn("spec ddtree: target forward failed after {d} accepted: {t}", .{ accepted, err });
             return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
         };
 
@@ -904,7 +904,7 @@ fn verifyDDTreeSequential(
     }
 
     const bonus = target_model.forward(input_tok) catch |err| {
-        std.log.warn("spec ddtree: bonus forward failed: {s}", .{@errorName(err)});
+        std.log.warn("spec ddtree: bonus forward failed: {t}", .{err});
         return abortRound(state, target_model, draft_model, accepted, pre_draft_pos, last_accepted_token);
     };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, bonus);
@@ -933,7 +933,7 @@ fn commitTargetPrefix(
     var commit_tok = last_accepted_token;
     for (0..count) |i| {
         _ = target_model.forward(commit_tok) catch |err| {
-            std.log.warn("spec commit: target forward failed at token {d}/{d}: {s}", .{ i, count, @errorName(err) });
+            std.log.warn("spec commit: target forward failed at token {d}/{d}: {t}", .{ i, count, err });
             return @intCast(i);
         };
         // A full-depth chain has `count == max_draft_tokens + 1`: no input follows the last forward.
@@ -1087,7 +1087,7 @@ const RecurrentMock = struct {
     n_head_kv: u32 = 1,
     kv_seq_len: usize = 10,
     logits_buf: []f32 = &.{},
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     be: struct {
         pub fn setThreadContext(_: *@This()) void {}
     } = .{},

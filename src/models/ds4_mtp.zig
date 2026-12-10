@@ -5,6 +5,7 @@
 //! The safetensors file is mmap'd; tensor data pointers reference the mmap.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const format_mod = @import("../format/format.zig");
@@ -70,7 +71,7 @@ pub const MtpWeights = struct {
     pub fn load(self: *MtpWeights, allocator: Allocator, path: []const u8) !void {
         const fd = try posix.openat(posix.AT.FDCWD, path, .{}, 0);
         defer {
-            if (comptime @import("builtin").os.tag == .linux)
+            if (comptime builtin.target.os.tag == .linux)
                 _ = posix.system.close(fd)
             else
                 _ = std.c.close(fd);
@@ -79,7 +80,7 @@ pub const MtpWeights = struct {
         // Get file size, same pattern as gguf.zig: statx on Linux (posix fstat
         // wrappers were removed in Zig 0.16), std.c.fstat elsewhere.
         const file_size: usize = blk: {
-            if (comptime @import("builtin").os.tag == .linux) {
+            if (comptime builtin.target.os.tag == .linux) {
                 var buf: std.os.linux.Statx = undefined;
                 const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
                 if (rc != 0) return error.FileNotFound;

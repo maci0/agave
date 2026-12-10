@@ -965,7 +965,7 @@ fn nextArrayObject(arr: []const u8, pos: *usize) ?[]const u8 {
 /// joined with newlines in order. Elements of any other type are skipped.
 /// Returns an owned slice; an array with no text element yields "".
 fn joinTextElements(allocator: Allocator, arr: []const u8) ![]u8 {
-    var out = std.ArrayList(u8).empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     // Decoded text is never longer than its raw form; arr.len bounds it.
     try out.ensureTotalCapacity(allocator, arr.len);
@@ -1010,7 +1010,7 @@ const JoinedContent = struct {
 fn joinContentParts(allocator: Allocator, obj: []const u8) !?JoinedContent {
     const arr = extractObjectField(obj, "content") orelse return null;
     if (arr.len == 0 or arr[0] != '[') return null;
-    var out = std.ArrayList(u8).empty;
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     // Decoded text with plain joins is bounded by the array's raw length
     // plus one separator per element; arr.len covers both.
@@ -1072,7 +1072,7 @@ pub fn extractMessages(json: []const u8, allocator: Allocator) ?ExtractedMessage
     // keep the rest: a partial conversation is worse than none, and the caller
     // falls back to the last message only when nothing was extracted.
     return extractMessagesOrError(json, allocator) catch |err| {
-        std.log.err("extractMessages: allocation failure decoding message content ({s}); discarding partial conversation", .{@errorName(err)});
+        std.log.err("extractMessages: allocation failure decoding message content ({t}); discarding partial conversation", .{err});
         return null;
     };
 }

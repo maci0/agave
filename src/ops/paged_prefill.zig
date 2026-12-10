@@ -72,7 +72,7 @@ pub fn sdpaPrefillPaged(
         .chunked, .sliding => |n| std.debug.assert(n > 0),
     }
     const prev_len = kv.seq_len;
-    std.debug.assert((prev_len + n_tok + kv.block_size - 1) / kv.block_size <= kv.block_table.len);
+    std.debug.assert(@divCeil(prev_len + n_tok, kv.block_size) <= kv.block_table.len);
 
     // The view's position bound covers the rows this call appends.
     var full = kv;
@@ -182,7 +182,7 @@ const test_nkv: usize = 2;
 const test_hd: usize = 12;
 const test_kvd = test_nkv * test_hd;
 const test_max_tok: usize = 700;
-const test_n_blocks = (test_max_tok + test_block_size - 1) / test_block_size;
+const test_n_blocks = @divCeil(test_max_tok, test_block_size);
 /// Absolute tolerance: online and two-pass softmax round differently.
 const test_tol: f32 = 1e-5;
 

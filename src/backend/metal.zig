@@ -1155,7 +1155,7 @@ pub const MetalBackend = struct {
             .tq2_0 => self.pipe_gemv_tq2_0,
             .iq2_xxs => self.pipe_gemv_iq2_xxs,
             .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => @panic("Metal GEMV: IQ2/IQ3/IQ1 codebook types not yet implemented, add a GPU kernel"),
-            else => std.debug.panic("Metal GEMV: unsupported dtype {s}, add a GPU kernel", .{@tagName(w.dtype)}),
+            else => std.debug.panic("Metal GEMV: unsupported dtype {t}, add a GPU kernel", .{w.dtype}),
         };
 
         const w_bytes = weightBytes(w.dtype, n, k);

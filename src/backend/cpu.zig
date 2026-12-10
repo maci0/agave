@@ -1461,7 +1461,7 @@ test "CpuBackend gemvMlxQ pooled bands match inline bits at odd sizes" {
     const k: usize = 37;
     const bits: u32 = 4;
     const gs: usize = 32;
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpr = gpr * mlx_ops.wordsPerGroup(bits, gs);
     const x = try allocator.alloc(f32, k);
     defer allocator.free(x);
@@ -1502,7 +1502,7 @@ test "CpuBackend gemvMxfp4St pooled bands match inline bits at odd sizes" {
     const n: usize = 33;
     const k: usize = 37;
     const gs: usize = mlx_ops.mxfp4_group_size;
-    const gpr = (k + gs - 1) / gs;
+    const gpr = @divCeil(k, gs);
     const wpr = gpr * (gs * 4 / 32);
     const x = try allocator.alloc(f32, k);
     defer allocator.free(x);

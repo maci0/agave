@@ -206,7 +206,7 @@ pub fn runGoldenTest(
         .stdout_limit = .limited(max_child_output),
         .stderr_limit = .limited(max_child_output),
     }) catch |err| {
-        std.debug.print("FAIL: could not run {s}: {s}\n", .{ agave_bin, @errorName(err) });
+        std.debug.print("FAIL: could not run {s}: {t}\n", .{ agave_bin, err });
         return error.TestFailed;
     };
     defer allocator.free(result.stdout);
@@ -285,7 +285,7 @@ pub fn runGoldenTest(
         .stdout_limit = .limited(max_child_output),
         .stderr_limit = .limited(max_child_output),
     }) catch |err| {
-        std.debug.print("FAIL: python3 not found; golden verify needs python3 for tests/golden/verify_output.py ({s})\n", .{@errorName(err)});
+        std.debug.print("FAIL: python3 not found; golden verify needs python3 for tests/golden/verify_output.py ({t})\n", .{err});
         return error.TestFailed;
     };
     defer allocator.free(verify.stdout);

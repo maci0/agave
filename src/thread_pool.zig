@@ -35,7 +35,7 @@ pub const ThreadPool = struct {
     task_ctx: ?*anyopaque = null,
     task_total: usize = 0,
     task_grain: usize = 1,
-    task_counter: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    task_counter: std.atomic.Value(usize) = .init(0),
 
     // Pad task_counter onto its own cache line. task_counter is the hottest
     // field, every worker does fetchAdd per grain chunk. Without padding,
@@ -47,10 +47,10 @@ pub const ThreadPool = struct {
     // ── Synchronization ─────────────────────────────────────────
     /// Incremented each time new work is posted. Workers compare against
     /// their local copy to detect new work (avoids spurious wakes).
-    generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    generation: std.atomic.Value(u32) = .init(0),
     /// Number of workers still processing. Dispatcher waits until 0.
-    active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    active: std.atomic.Value(u32) = .init(0),
+    shutdown: std.atomic.Value(bool) = .init(false),
 
     const Worker = struct {
         thread: std.Thread,
@@ -102,7 +102,7 @@ pub const ThreadPool = struct {
         for (0..self.n_workers) |i| {
             self.workers[i] = .{
                 .thread = std.Thread.spawn(.{}, workerLoop, .{ self, i }) catch |err| {
-                    std.log.warn("ThreadPool: failed to spawn worker {d}: {s}", .{ i, @errorName(err) });
+                    std.log.warn("ThreadPool: failed to spawn worker {d}: {t}", .{ i, err });
                     self.n_workers = i;
                     return;
                 },
@@ -267,7 +267,7 @@ test "parallelFor basic" {
     pool.spawn(threaded.io());
     defer pool.deinit();
 
-    var ctx = SumContext{ .result = std.atomic.Value(usize).init(0) };
+    var ctx = SumContext{ .result = .init(0) };
     const n: usize = 1000;
     pool.parallelFor(n, 16, @ptrCast(&ctx), SumContext.callback);
 
@@ -284,7 +284,7 @@ test "parallelFor single element" {
     pool.spawn(threaded.io());
     defer pool.deinit();
 
-    var ctx = SumContext{ .result = std.atomic.Value(usize).init(0) };
+    var ctx = SumContext{ .result = .init(0) };
     pool.parallelFor(1, 1, @ptrCast(&ctx), SumContext.callback);
 
     // Only index 0, so sum = 0
@@ -299,7 +299,7 @@ test "parallelFor zero elements" {
     pool.spawn(threaded.io());
     defer pool.deinit();
 
-    var ctx = SumContext{ .result = std.atomic.Value(usize).init(42) };
+    var ctx = SumContext{ .result = .init(42) };
     pool.parallelFor(0, 1, @ptrCast(&ctx), SumContext.callback);
 
     // No work done, result should remain at initial value
@@ -326,7 +326,7 @@ test "init and deinit without work" {
 /// Parallel work that publishes `started` before finishing, so a racing
 /// `deinit` can overlap the batch.
 const OverlapContext = struct {
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    started: std.atomic.Value(bool) = .init(false),
     result: std.atomic.Value(usize),
 
     fn callback(ctx_ptr: *anyopaque, start: usize, end: usize) void {
@@ -349,7 +349,7 @@ test "deinit waits for in-flight parallelFor" {
     var pool = ThreadPool.init(2);
     pool.spawn(threaded.io());
 
-    var ctx = OverlapContext{ .result = std.atomic.Value(usize).init(0) };
+    var ctx = OverlapContext{ .result = .init(0) };
     const n: usize = 64;
 
     const Dispatch = struct {
@@ -386,7 +386,7 @@ test "fuzz: ThreadPool parallelFor" {
             pool.spawn(threaded.io());
             defer pool.deinit();
 
-            var ctx = SumContext{ .result = std.atomic.Value(usize).init(0) };
+            var ctx = SumContext{ .result = .init(0) };
             pool.parallelFor(total, grain, @ptrCast(&ctx), SumContext.callback);
 
             // Invariant: sum(0..total-1) must be exact regardless of grain/thread count.
@@ -456,7 +456,7 @@ test "parallelFor banded output equals one-thread output, every index once, over
     const total: usize = 257; // odd, not a multiple of the grain
     const hits = try allocator.alloc(std.atomic.Value(u32), total);
     defer allocator.free(hits);
-    for (0..total) |i| hits[i] = std.atomic.Value(u32).init(0);
+    for (0..total) |i| hits[i] = .init(0);
     const out = try allocator.alloc(f32, total);
     defer allocator.free(out);
 

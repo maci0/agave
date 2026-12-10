@@ -478,7 +478,7 @@ pub const BpeTokenizer = struct {
     /// Returns a caller-owned slice that must be freed with `self.allocator`.
     fn unicodeToBytes(self: *const BpeTokenizer, text: []const u8) ![]u8 {
         // Each unicode-mapped unit decodes to one byte, so output ≤ input len.
-        var result = std.ArrayList(u8).empty;
+        var result: std.ArrayList(u8) = .empty;
         try result.ensureTotalCapacity(self.allocator, text.len);
         var i: usize = 0;
         while (i < text.len) {
@@ -797,7 +797,7 @@ pub const BpeTokenizer = struct {
 
     /// Decode token IDs back to text using byte-level BPE mappings.
     pub fn decode(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
-        var unicode_result = std.ArrayList(u8).empty;
+        var unicode_result: std.ArrayList(u8) = .empty;
         var total: usize = 0;
         for (tokens) |id| {
             if (id < self.id_to_token.items.len) total += self.id_to_token.items[id].len;
@@ -1109,7 +1109,7 @@ pub const BpeTokenizer = struct {
 
     /// Decode for SPM tokenizer, tokens are raw UTF-8, ▁ maps to space
     pub fn decodeSpm(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
-        var result = std.ArrayList(u8).empty;
+        var result: std.ArrayList(u8) = .empty;
         var total: usize = 0;
         for (tokens) |id| {
             if (id < self.id_to_token.items.len) total += self.id_to_token.items[id].len;
@@ -1251,8 +1251,7 @@ test "SPM encode does not cross a special token inside the match window" {
     try std.testing.expectEqual(@as(u32, 0), ids[0]);
     try std.testing.expectEqual(@as(u32, 2), ids[1]);
     // A long run of unmatched '<' still encodes one byte at a time.
-    var buf: [512]u8 = undefined;
-    @memset(&buf, '<');
+    var buf: [512]u8 = @splat('<');
     const many = try tok.encodeSpmNoDummy(&buf);
     defer allocator.free(many);
     try std.testing.expectEqual(@as(usize, 512), many.len);

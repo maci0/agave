@@ -427,7 +427,7 @@ pub const SafeTensorsDir = struct {
             }
         }
         const plan = if (n_layers == 0) null else format_mod.buildPrefetchPlan(self.allocator, getTensorImpl, self, n_layers) catch |err| blk: {
-            std.log.warn("SafeTensors prefetch plan build failed ({s}): layer prefetch disabled", .{@errorName(err)});
+            std.log.warn("SafeTensors prefetch plan build failed ({t}): layer prefetch disabled", .{err});
             break :blk null;
         };
         self.prefetch_plan = plan orelse {
@@ -2261,7 +2261,7 @@ fn closeFd(fd: std.posix.fd_t) void {
 
 /// Cross-platform fstat: uses std.c.fstat on macOS, statx on Linux aarch64.
 fn fileSizeFd(fd: std.posix.fd_t) ?usize {
-    if (comptime @import("builtin").os.tag == .linux) {
+    if (comptime @import("builtin").target.os.tag == .linux) {
         var buf: std.os.linux.Statx = undefined;
         const rc = std.os.linux.statx(fd, @ptrCast(""), std.os.linux.AT.EMPTY_PATH, std.os.linux.STATX{ .SIZE = true }, &buf);
         if (rc != 0) return null;
@@ -2795,7 +2795,7 @@ fn parseDflashConfigObject(
         switch (json[i]) {
             '[' => {
                 // Integer list: store "v1,v2,..." plus element count.
-                var vals = std.ArrayList(u64).empty;
+                var vals: std.ArrayList(u64) = .empty;
                 defer vals.deinit(allocator);
                 i += 1;
                 while (true) {
@@ -2814,7 +2814,7 @@ fn parseDflashConfigObject(
                     i = skipWs(json, i);
                     if (i < json.len and json[i] == ',') i += 1;
                 }
-                var joined = std.ArrayList(u8).empty;
+                var joined: std.ArrayList(u8) = .empty;
                 defer joined.deinit(allocator);
                 for (vals.items, 0..) |v, vi| {
                     if (vi > 0) try joined.append(allocator, ',');

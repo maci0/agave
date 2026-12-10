@@ -11,6 +11,7 @@
 //! for sparse attention. Gracefully disabled when indexer tensors are absent.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const backend_mod = @import("../backend/backend.zig");
@@ -299,7 +300,7 @@ pub const Ds4Model = struct {
     compress_ratios: [max_layers]u32 = @splat(0),
 
     // Vtable compatibility
-    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
     megakernel_enabled: bool = false,
     /// True after prefaultLocalExperts device-copied the EP-local experts.
     /// When set, the FFN skips its per-token madvise(WILLNEED) prefetch,
@@ -874,7 +875,7 @@ pub const Ds4Model = struct {
         const heap = try self.allocator.alloc(u8, size);
         // Pre-fault: touch every page from CPU before memcpy.
         // Ensures page faults are resolved before Metal accesses the copy.
-        const src = @as([*]const u8, t.data_ptr);
+        const src: [*]const u8 = t.data_ptr;
         var off: usize = 0;
         while (off < size) : (off += std.heap.page_size_min) {
             const p: *const volatile u8 = @ptrCast(src + off);
@@ -1846,7 +1847,7 @@ pub const Ds4Model = struct {
             var selection: [max_experts]f32 = probs;
             // Optional: selection is unbiased without it.
             if (self.layerTensor(li, "exp_probs_b.bias")) |bias_t| {
-                const bias = @as([*]const f32, @ptrCast(@alignCast(bias_t.data_ptr)));
+                const bias: [*]const f32 = @ptrCast(@alignCast(bias_t.data_ptr));
                 const V8f = @Vector(8, f32);
                 var bi: usize = 0;
                 while (bi + 8 <= ne) : (bi += 8) {
@@ -1930,7 +1931,7 @@ pub const Ds4Model = struct {
             // without this hint each token stalls on synchronous page faults
             // for the experts it picked. madvise is advisory, so its failure
             // loses no data (prefetchRange).
-            if (!self.experts_resident and (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux)) {
+            if (!self.experts_resident and (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux)) {
                 if (self.expert_cache) |ec| {
                     // Record activations for profiling
                     if (self.expert_profile) |prof| {
@@ -2775,11 +2776,11 @@ pub const Ds4Model = struct {
                     }
                     if (@intFromPtr(tbl[eid]) == 0) continue; // NULL weight row
                     ranges.append(self.allocator, .{ .ptr = tbl[eid], .len = w_size }) catch |err| {
-                        std.log.warn("DS4 prefaultLocalExperts: range list append failed ({s}), expert {d} skipped", .{ @errorName(err), eid });
+                        std.log.warn("DS4 prefaultLocalExperts: range list append failed ({t}), expert {d} skipped", .{ err, eid });
                         break;
                     };
                     if (s_tbl) |stp| ranges.append(self.allocator, .{ .ptr = stp[eid], .len = s_size }) catch |err| {
-                        std.log.warn("DS4 prefaultLocalExperts: scale range append failed ({s}), expert {d} skipped", .{ @errorName(err), eid });
+                        std.log.warn("DS4 prefaultLocalExperts: scale range append failed ({t}), expert {d} skipped", .{ err, eid });
                         break;
                     };
                 }
@@ -3133,7 +3134,7 @@ pub const Ds4Model = struct {
         // Dequant+SGEMM disabled: dequant overhead cancels AMX speedup on page-cached weights.
         // Enable with comptime flag when page cache is cold (SSD-streamed models).
         const use_dequant_sgemm = false;
-        if (use_dequant_sgemm and comptime @import("builtin").os.tag == .macos and build_options.enable_metal) {
+        if (use_dequant_sgemm and comptime builtin.target.os.tag == .macos and build_options.enable_metal) {
             if (n_tok > 1 and t.dtype == .mlx_q and n_out * n_in <= max_dequant_f32_elems) {
                 if (model_mod.findMlxCompanion(self.fmt, t, n_in)) |comp| {
                     if (comp.bits == 4) {
@@ -3164,7 +3165,7 @@ pub const Ds4Model = struct {
         }
         // Tiled dequant+SGEMM for large MLX-Q 4-bit matrices.
         // Process in row-tiles that fit in the temp buffer.
-        if (comptime @import("builtin").os.tag == .macos and build_options.enable_metal) {
+        if (comptime builtin.target.os.tag == .macos and build_options.enable_metal) {
             if (n_tok > 1 and t.dtype == .mlx_q and n_in <= max_dequant_f32_elems) {
                 if (model_mod.findMlxCompanion(self.fmt, t, n_in)) |comp| {
                     if (comp.bits == 4) {
@@ -3735,7 +3736,7 @@ pub const Ds4Model = struct {
     /// Inspired by SP-MoE (arXiv 2510.10302) and PreScope (arXiv 2509.23638).
     pub fn prefetchAllLayers(self: *Ds4Model) void {
         const ec = self.expert_cache orelse return;
-        if (comptime @import("builtin").os.tag != .macos and @import("builtin").os.tag != .linux) return;
+        if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
         // First: madvise for ALL layers (async hint to OS). One top-resident
         // scan per layer feeds all three tensors; strides differ per tensor,
         // so each still resolves its own byte offset from the shared expert IDs.
@@ -4303,8 +4304,7 @@ test "cpuGemvQ8_0 basic correctness" {
     @memset(w[block_bytes + 2 .. 2 * block_bytes], 1);
 
     // Input: x = [1.0, 1.0, ..., 1.0] (32 ones)
-    var x: [n_in]f32 = undefined;
-    @memset(&x, 1.0);
+    var x: [n_in]f32 = @splat(1.0);
 
     var y: [n_out]f32 = undefined;
     cpuGemvQ8_0(&w, &x, &y, n_in);
@@ -4329,8 +4329,7 @@ test "cpuGemvQ8_0 odd output count" {
         @memset(w[r * block_bytes + 2 .. (r + 1) * block_bytes], 2); // i8 = 2
     }
 
-    var x: [n_in]f32 = undefined;
-    @memset(&x, 0.5);
+    var x: [n_in]f32 = @splat(0.5);
 
     var y: [3]f32 = undefined;
     cpuGemvQ8_0(&w, &x, &y, n_in);

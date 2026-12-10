@@ -3463,8 +3463,7 @@ test "fuzz: importKvPrefix over hostile KV blobs" {
             var cpu_be: backend_mod.CpuBackend = .{};
             var m = kvOnlyModel(keys, vals, &layer_tables, &cpu_be);
             m.kv_seq_len = 0;
-            var blob: [prefix_header.Header.size + cap * kvd * @sizeOf(f32) * 2]u8 = undefined;
-            @memset(&blob, 0);
+            var blob: [prefix_header.Header.size + cap * kvd * @sizeOf(f32) * 2]u8 = @splat(0);
             if (smith.valueWithHash(u8, 0) & 1 == 0) {
                 _ = prefix_header.write(&blob, m.prefixHeader(cap));
                 smith.bytesWithHash(blob[prefix_header.Header.size..], 1);
@@ -3503,7 +3502,7 @@ test "fuzz: all gemma4 functions" {
             // -- cancel: exercises the pub fn on a partially-initialized struct --
             {
                 var m: Gemma4Model = undefined;
-                m.cancelled = std.atomic.Value(bool).init(false);
+                m.cancelled = .init(false);
                 m.cancel();
                 try std.testing.expect(m.cancelled.load(.monotonic));
             }

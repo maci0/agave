@@ -261,10 +261,8 @@ test "selectPath greedy follows strongest edges" {
     const cand_ids = [_]u32{ 1, 3, 5, 7 };
     // Hidden projection all zeros → edges vanish → pure unary walk.
     const hid = [_]f32{ 0, 0, 0, 0 };
-    var a_codebook: [8 * rank]f32 = undefined;
-    @memset(&a_codebook, 1);
-    var b_codebook: [8 * rank]f32 = undefined;
-    @memset(&b_codebook, 1);
+    var a_codebook: [8 * rank]f32 = @splat(1);
+    var b_codebook: [8 * rank]f32 = @splat(1);
     var path: [2]u32 = undefined;
     var edge: [2]f32 = undefined;
     var prng = std.Random.Xoshiro256.init(1);
@@ -282,8 +280,7 @@ test "selectPath edge term overrides weak unary preference" {
     const cand_ids = [_]u32{ 0, 1 };
     // gate vector g = A[anchor]⊙H = [2, 2]; B[cand0]=[3,3] → edge 12; B[cand1]=[-3,-3] → −12.
     const hid = [_]f32{ 2.0, 2.0 };
-    var a_codebook: [4 * rank]f32 = undefined;
-    @memset(&a_codebook, 1);
+    var a_codebook: [4 * rank]f32 = @splat(1);
     var b_codebook: [2 * rank]f32 = undefined;
     b_codebook[0] = 3;
     b_codebook[1] = 3;
@@ -302,10 +299,8 @@ test "selectPath sampling produces valid distribution" {
     const unary = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const cand_ids = [_]u32{ 0, 1, 2, 3 };
     const hid = [_]f32{ 0, 0 };
-    var a_codebook: [4 * rank]f32 = undefined;
-    @memset(&a_codebook, 0);
-    var b_codebook: [4 * rank]f32 = undefined;
-    @memset(&b_codebook, 0);
+    var a_codebook: [4 * rank]f32 = @splat(0);
+    var b_codebook: [4 * rank]f32 = @splat(0);
     var path: [1]u32 = undefined;
     var edge: [4]f32 = undefined;
     var q: [4]f32 = undefined;
