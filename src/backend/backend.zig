@@ -67,6 +67,11 @@ pub const PagedKvView = @import("../kvcache/view.zig").PagedKvView;
 /// it; re-exported here because every backend spells it `backend_mod.DeltaNetParams`.
 pub const DeltaNetParams = @import("kernels/cpu/deltanet.zig").DeltaNetParams;
 
+/// Per-token state checkpoints a multi-token `deltaNetBatch` writes: the conv
+/// and SSM states after tokens 0..n-1, `stride` floats apart (layouts of the
+/// live states).
+pub const DeltaNetCkpt = struct { conv: [*]f32, ssm: [*]f32, stride: usize, n: usize };
+
 /// Backend and system startup information, partially filled by each backend
 /// during init, remainder populated by the caller (see "populated by main" fields).
 /// Displayed in the system info line after the model banner.
@@ -345,6 +350,7 @@ pub fn weightBytes(dtype: DType, n: usize, k: usize) usize {
         .q4_0 => std.math.mul(usize, std.math.mul(usize, n, nb) catch std.math.maxInt(usize), q4_0_block_bytes) catch std.math.maxInt(usize),
         .q4_1 => std.math.mul(usize, std.math.mul(usize, n, nb) catch std.math.maxInt(usize), q4_1_block_bytes) catch std.math.maxInt(usize),
         .q5_0 => std.math.mul(usize, std.math.mul(usize, n, nb) catch std.math.maxInt(usize), q5_0_block_bytes) catch std.math.maxInt(usize),
+        .q5_1 => std.math.mul(usize, std.math.mul(usize, n, nb) catch std.math.maxInt(usize), quant_ops.q5_1_block_bytes) catch std.math.maxInt(usize),
         .q4_k => std.math.mul(usize, std.math.mul(usize, n, nsb) catch std.math.maxInt(usize), q4_k_block_bytes) catch std.math.maxInt(usize),
         .q5_k => std.math.mul(usize, std.math.mul(usize, n, nsb) catch std.math.maxInt(usize), q5_k_block_bytes) catch std.math.maxInt(usize),
         .q6_k => std.math.mul(usize, std.math.mul(usize, n, nsb) catch std.math.maxInt(usize), q6_k_block_bytes) catch std.math.maxInt(usize),
@@ -490,6 +496,10 @@ pub const NullBackend = struct {
     }
 
     pub fn splitQGate(_: *NullBackend, _: [*]const f32, _: [*]f32, _: [*]f32, _: usize, _: usize) void {
+        unreachable;
+    }
+
+    pub fn hasGemvKernel(_: *const NullBackend, _: DType) bool {
         unreachable;
     }
 
@@ -667,6 +677,14 @@ pub const Backend = union(enum) {
         switch (self) {
             inline else => |be| return be.allocKvSlice(allocator, n),
         }
+    }
+
+    /// Whether `gemv` on this backend has a kernel for `dt`. A model routes a
+    /// dtype without one to the CPU backend explicitly (GPU backends fail closed).
+    pub fn hasGemvKernel(self: Backend, dt: DType) bool {
+        return switch (self) {
+            inline else => |be| be.hasGemvKernel(dt),
+        };
     }
 
     /// The CPU backend's thread pool, for CPU-side ops a model runs directly

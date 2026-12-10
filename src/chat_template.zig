@@ -293,6 +293,27 @@ pub const ChatTemplate = struct {
         .generation_prefix = "<think>\n\n</think>\n\n",
     };
 
+    /// Qwen4 (GGUF `tokenizer.ggml.pre` = `qwen4`), reasoning off. The
+    /// official template always opens with a reasoning-effort system turn and
+    /// renders a user system prompt as a second system turn after it. "off"
+    /// emits an empty `<think></think>` with no newlines (llama.cpp
+    /// `models/templates/Qwen4-35B-A3B.jinja`). A tool result is
+    /// `<|im_start|>tool\n{content}\n<|im_end|>\n`.
+    pub const qwen4 = ChatTemplate{
+        .system_prefix = "<|im_start|>system\n",
+        .system_suffix = "<|im_end|>\n",
+        .user_prefix = "<|im_start|>user\n",
+        .user_suffix = "",
+        .assistant_prefix = "<|im_end|>\n<|im_start|>assistant\n",
+        .assistant_suffix = "<|im_end|>\n",
+        .eog_tokens = &.{ "<|im_end|>", "<|endoftext|>" },
+        .default_system = "Reasoning effort is set to off.",
+        .system_role_override = .{ .prefix = "<|im_start|>system\n", .suffix = "<|im_end|>\n" },
+        .tool_prefix = "<|im_start|>tool\n",
+        .tool_suffix = "\n",
+        .generation_prefix = "<think></think>",
+    };
+
     /// Gemma 4, uses `<|turn>`/`<turn|>` markers.
     /// `generation_prefix` selects channel 0 (direct answer) and immediately
     /// closes it, preventing the model from emitting reasoning tokens.
@@ -667,6 +688,30 @@ test "qwen35 continuation includes generation prefix" {
     try std.testing.expect(std.mem.endsWith(u8, result, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 }
 
+test "qwen4 renders the official reasoning-off prompt" {
+    // Byte-exact against llama.cpp models/templates/Qwen4-35B-A3B.jinja with
+    // enable_thinking=false, a system message, and add_generation_prompt.
+    const result = try ChatTemplate.qwen4.format(std.testing.allocator, "Be brief.", "Hi");
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+            "<|im_start|>system\nBe brief.<|im_end|>\n" ++
+            "<|im_start|>user\nHi<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>",
+        result,
+    );
+}
+
+test "qwen4 frames a tool result as a tool turn" {
+    const result = try ChatTemplate.qwen4.formatConversation(std.testing.allocator, null, &.{
+        .{ .role = .user, .content = "Weather?" },
+        .{ .role = .assistant, .content = "<tool_call>x</tool_call>" },
+        .{ .role = .tool, .content = "sunny" },
+    });
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.find(u8, result, "<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>assistant\n") != null);
+}
+
 test "gemma4 format includes generation prefix for channel 0" {
     const result = try ChatTemplate.gemma4.format(std.testing.allocator, null, "Hi");
     defer std.testing.allocator.free(result);
@@ -794,7 +839,7 @@ test "continuation matches full format suffix" {
     const response = "Hi there!";
     const user2 = "what is my name?";
 
-    const templates = [_]ChatTemplate{ ChatTemplate.chatml, ChatTemplate.qwen35, ChatTemplate.gemma4, ChatTemplate.deepseek4, ChatTemplate.llama4 };
+    const templates = [_]ChatTemplate{ ChatTemplate.chatml, ChatTemplate.qwen35, ChatTemplate.qwen4, ChatTemplate.gemma4, ChatTemplate.deepseek4, ChatTemplate.llama4 };
     for (templates) |tmpl| {
         const full = try tmpl.formatConversation(alloc, null, &.{
             .{ .role = .user, .content = "hello" },

@@ -63,6 +63,7 @@ pub const TensorInfo = struct {
             .q4_0, .iq4_nl => std.math.mul(usize, ceilDiv(n, 32), 18) catch maxInt,
             .q4_1 => std.math.mul(usize, ceilDiv(n, 32), 20) catch maxInt,
             .q5_0 => std.math.mul(usize, ceilDiv(n, 32), 22) catch maxInt,
+            .q5_1 => std.math.mul(usize, ceilDiv(n, 32), 24) catch maxInt,
             .q4_k => std.math.mul(usize, ceilDiv(n, 256), 144) catch maxInt,
             .q5_k => std.math.mul(usize, ceilDiv(n, 256), 176) catch maxInt,
             .q6_k => std.math.mul(usize, ceilDiv(n, 256), 210) catch maxInt,
@@ -354,6 +355,7 @@ pub const Format = struct {
                     .q4_1 => "Q4_1",
                     .q4_k => "Q4_K",
                     .q5_0 => "Q5_0",
+                    .q5_1 => "Q5_1",
                     .q5_k => "Q5_K",
                     .q6_k => "Q6_K",
                     .q8_0 => "Q8_0",
@@ -599,6 +601,7 @@ test "TensorInfo dataByteLen all quantized dtypes" {
         .{ .iq4_nl, (256 / 32) * 18 },
         .{ .q4_1, (256 / 32) * 20 },
         .{ .q5_0, (256 / 32) * 22 },
+        .{ .q5_1, (256 / 32) * 24 },
         .{ .mxfp4, (256 / 32) * 17 },
         // 256-element super-block types
         .{ .q4_k, 144 },

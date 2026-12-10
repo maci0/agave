@@ -53,6 +53,66 @@ const no_qsa_slot: u8 = 0xff;
 const ple_null_tok: i32 = -1;
 const ple_gate_floor: f32 = 1e-6;
 const expertWeightStride = model_mod.expertWeightStride;
+/// Most tokens one `stepBatch` runs: the prefill chunk and the widest
+/// speculative verify.
+pub const batch_cap: usize = 8;
+/// Byte alignment of each `Batch` slice in the slab (float4 loads).
+const batch_row_align: usize = 64;
+
+fn wd(t: TensorInfo) backend_mod.TensorData {
+    return .{ .data = t.data_ptr, .dtype = t.dtype };
+}
+
+/// `stepBatch` activations, `batch_cap` token rows each.
+const Batch = struct {
+    /// Backing memory of every slice below (`allocKvSlice`).
+    slab: []u8 = &.{},
+    res: []f32 = &.{},
+    gate: []f32 = &.{},
+    lo: []f32 = &.{},
+    ff: []f32 = &.{},
+    x: []f32 = &.{},
+    out: []f32 = &.{},
+    moe: []f32 = &.{},
+    proj: []f32 = &.{},
+    ba: []f32 = &.{},
+    attn: []f32 = &.{},
+    k: []f32 = &.{},
+    v: []f32 = &.{},
+    qs: []f32 = &.{},
+    qg: []f32 = &.{},
+    router: []f32 = &.{},
+    w: []f32 = &.{},
+    mg: []f32 = &.{},
+    mu: []f32 = &.{},
+    md: []f32 = &.{},
+    s1: []f32 = &.{},
+    s2: []f32 = &.{},
+    idx_q: []f32 = &.{},
+    ple_emb: []f32 = &.{},
+    ple_key: []f32 = &.{},
+    ple_val: []f32 = &.{},
+    /// PLE table rows, `ple_n_heads` per token (host memory).
+    ple_rows: []u32 = &.{},
+    logits: []f32 = &.{},
+    ids: []u32 = &.{},
+    pos: []u32 = &.{},
+
+    /// Recurrent state after each token of the last `forwardBatch`, so
+    /// `keepBatchPrefix` can drop a rejected suffix without recomputing:
+    /// GDN conv and SSM states (`ckpt_stride` floats per token, in an
+    /// `allocKvSlice` the GPU copies into), PLE conv and token histories.
+    ckpt_slab: []u8 = &.{},
+    ckpt: []f32 = &.{},
+    ckpt_stride: usize = 0,
+    ple_ckpt: []f32 = &.{},
+    tok_ckpt: []i32 = &.{},
+    /// Set by `forwardBatch` while its tokens fit one `stepBatch`.
+    ckpt_on: bool = false,
+    /// Tokens the checkpoints cover (0: none valid), from KV position `ckpt_base`.
+    ckpt_n: usize = 0,
+    ckpt_base: usize = 0,
+};
 
 /// Host-side PLE n-gram hash. `prev` is oldest-first, length `n_gram-1`, with
 /// `ple_null_tok` for a missing predecessor. EOS in the window resets older
@@ -100,13 +160,6 @@ pub fn pleRowIndices(
             out[h] = @intCast(row);
         }
     }
-}
-
-fn dtypeNeedsCpuGemv(dt: DType) bool {
-    return switch (dt) {
-        .iq2_s, .iq2_xs, .iq2_xxs, .iq3_s, .iq3_xxs, .iq4_nl, .iq1_s, .iq1_m => true,
-        else => false,
-    };
 }
 
 /// Qwen3.8-Flash-Next hybrid MoE with hyper-connections, GDN, QSA, and PLE.
@@ -171,8 +224,11 @@ pub const Qwen4ExpModel = struct {
     hidden_pre_norm: []f32 = &.{},
     hidden2: []f32 = &.{},
     res_hc: []f32 = &.{},
+    /// Low-rank projection (`hc_low_rank`) then the `n_hc` scatter logits,
+    /// so a merged down+inject tensor fills both in one GEMV.
     hc_lo: []f32 = &.{},
     hc_gate: []f32 = &.{},
+    /// Tail of `hc_lo`, not a separate allocation.
     hc_inject: []f32 = &.{},
     q_buf: []f32 = &.{},
     k_buf: []f32 = &.{},
@@ -186,12 +242,18 @@ pub const Qwen4ExpModel = struct {
     router_logits: []f32 = &.{},
     logits_buf: []f32 = &.{},
     ssm_qkv_buf: []f32 = &.{},
-    ssm_z_buf: []f32 = &.{},
-    ssm_alpha_buf: []f32 = &.{},
     ssm_beta_buf: []f32 = &.{},
+    ssm_z_buf: []f32 = &.{},
+    // Batched MoE decode (`moeLayerGpu`): k expert slots back to back.
+    moe_ids: []u32 = &.{},
+    moe_w: []f32 = &.{},
+    moe_gate: []f32 = &.{},
+    moe_up: []f32 = &.{},
+    moe_down: []f32 = &.{},
+    shexp_gate: []f32 = &.{},
+    ssm_alpha_buf: []f32 = &.{},
     ssm_conv_out: []f32 = &.{},
     idx_q_buf: []f32 = &.{},
-    idx_k_buf: []f32 = &.{},
     idx_pooled: []f32 = &.{},
     idx_scores: []f32 = &.{},
     gather_k: []u8 = &.{},
@@ -220,6 +282,9 @@ pub const Qwen4ExpModel = struct {
     qsa_slot: []u8 = &.{},
     n_qsa: u32 = 0,
 
+    /// Empty unless `batchSupported`; then `forwardBatch` and `prefill` batch.
+    bt: Batch = .{},
+
     norm_cache: [max_norm_entries]NormCacheEntry = undefined,
     norm_cache_len: usize = 0,
 
@@ -227,6 +292,19 @@ pub const Qwen4ExpModel = struct {
     kv_type_k: kv_quant.KvQuantType = .f32,
     kv_type_v: kv_quant.KvQuantType = .f32,
     megakernel_enabled: bool = false,
+
+    // DFlash2 feature capture (`setCaptureLayers`). Empty ids = off.
+    /// Target layer ids; the tap for id `l` is layer `l + 1`'s hc_attn mix
+    /// output (the 2048-wide attention input built from the streams after `l`).
+    capture_ids: []u32 = &.{},
+    /// [n_capture][capture_cap][n_embd] f16, slot = position % capture_cap.
+    capture_ring: []f16 = &.{},
+    capture_cap: usize = 0,
+    /// Complete captures cover positions [kv_seq_len - capture_count, kv_seq_len).
+    capture_count: usize = 0,
+    /// Backend-visible [n_capture][batch_cap][n_embd] f32 the taps copy into
+    /// on the GPU; drained into the ring after the step's final sync.
+    capture_stage: []u8 = &.{},
 
     fn isQsa(self: *const Qwen4ExpModel, layer: u32) bool {
         if (self.full_attn_interval == 0) return true;
@@ -282,8 +360,57 @@ pub const Qwen4ExpModel = struct {
         };
     }
 
+    /// Two projections of one input, stored either as one merged weight
+    /// (rows of `a`, then rows of `b`: what the llama.cpp converter writes
+    /// since `hc_*_down_inject`, `attn_qkv_gate` and `ssm_beta_alpha`) or as
+    /// the two separate weights older files carry.
+    const RowPair = union(enum) {
+        merged: TensorInfo,
+        split: [2]TensorInfo,
+    };
+
+    /// Weight names of one `RowPair`, merged name first.
+    const PairNames = struct { merged: []const u8, a: []const u8, b: []const u8 };
+
+    const pair_hc_attn = PairNames{ .merged = "hc_attn_down_inject.weight", .a = "hc_attn_down.weight", .b = "hc_attn_inject.weight" };
+    const pair_hc_ffn = PairNames{ .merged = "hc_ffn_down_inject.weight", .a = "hc_ffn_down.weight", .b = "hc_ffn_inject.weight" };
+    const pair_qkv_gate = PairNames{ .merged = "attn_qkv_gate.weight", .a = "attn_qkv.weight", .b = "attn_gate.weight" };
+    const pair_beta_alpha = PairNames{ .merged = "ssm_beta_alpha.weight", .a = "ssm_beta.weight", .b = "ssm_alpha.weight" };
+
+    fn layerPair(self: *const Qwen4ExpModel, li: u32, names: PairNames) error{MissingTensor}!RowPair {
+        if (self.fmt.layerTensor(li, names.merged)) |t| return .{ .merged = t };
+        return .{ .split = .{ try self.layerT(li, names.a), try self.layerT(li, names.b) } };
+    }
+
+    /// `ya[0..n_a]` = a·x and `yb[0..n_b]` = b·x. A merged weight is sliced
+    /// at row `n_a`, so each half lands in its own buffer: Metal reads a
+    /// pointer into a GPU-written buffer stale until a sync (`getBufRef`).
+    fn gemvPair(self: *Qwen4ExpModel, x: [*]const f32, p: RowPair, ya: [*]f32, yb: [*]f32, n_a: usize, n_b: usize, k: usize) void {
+        const halves = pairHalves(p, n_a, k);
+        self.gemvW(x, halves[0], ya, n_a, k);
+        self.gemvW(x, halves[1], yb, n_b, k);
+    }
+
+    /// The two row ranges of a pair as tensors. Merged weights are GGUF
+    /// block formats, whose rows are whole blocks.
+    fn pairHalves(p: RowPair, n_a: usize, k: usize) [2]TensorInfo {
+        return switch (p) {
+            .split => |ts| ts,
+            .merged => |t| blk: {
+                std.debug.assert(switch (t.dtype) {
+                    .mlx_q, .nvfp4, .gptq, .awq => false,
+                    else => true,
+                });
+                var b = t;
+                b.data_ptr = t.data_ptr + backend_mod.weightBytes(t.dtype, n_a, k);
+                break :blk .{ t, b };
+            },
+        };
+    }
+
     fn gemvW(self: *Qwen4ExpModel, x: [*]const f32, t: TensorInfo, y: [*]f32, n: usize, k: usize) void {
-        if (dtypeNeedsCpuGemv(t.dtype)) {
+        // Deliberate CPU route for dtypes this backend has no GEMV kernel for.
+        if (!self.be.hasGemvKernel(t.dtype)) {
             self.be.sync();
             self.cpu.gemv(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, n, k);
             return;
@@ -317,7 +444,7 @@ pub const Qwen4ExpModel = struct {
         k: usize,
     ) void {
         for ([_]TensorInfo{ t0, t1, t2 }) |t| {
-            if (dtypeNeedsCpuGemv(t.dtype) or t.dtype == .nvfp4 or t.dtype == .gptq or t.dtype == .awq) {
+            if (!self.be.hasGemvKernel(t.dtype) or t.dtype == .nvfp4 or t.dtype == .gptq or t.dtype == .awq) {
                 self.gemvW(x, t0, y0, n0, k);
                 self.gemvW(x, t1, y1, n1, k);
                 self.gemvW(x, t2, y2, n2, k);
@@ -334,7 +461,8 @@ pub const Qwen4ExpModel = struct {
 
     fn gemvExpert(self: *Qwen4ExpModel, x: [*]const f32, t: TensorInfo, ei: usize, stride: usize, y: [*]f32, n: usize, k: usize) void {
         const data = t.data_ptr + ei * stride;
-        if (dtypeNeedsCpuGemv(t.dtype)) {
+        // Deliberate CPU route for dtypes this backend has no GEMV kernel for.
+        if (!self.be.hasGemvKernel(t.dtype)) {
             self.be.sync();
             self.cpu.gemv(x, .{ .data = data, .dtype = t.dtype }, y, n, k);
             return;
@@ -413,21 +541,21 @@ pub const Qwen4ExpModel = struct {
     /// gated-DeltaNet constants by `allocStates`.
     fn requireTensors(self: *const Qwen4ExpModel) error{MissingTensor}!void {
         const every_layer = [_][]const u8{
-            "hc_attn_down.weight",   "hc_attn_up.weight",     "hc_attn_inject.weight",
-            "hc_ffn_down.weight",    "hc_ffn_up.weight",      "hc_ffn_inject.weight",
-            "ffn_gate_inp.weight",   "ffn_gate_exps.weight",  "ffn_up_exps.weight",
-            "ffn_down_exps.weight",  "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
-            "ffn_down_shexp.weight",
+            "hc_attn_up.weight",     "hc_ffn_up.weight",    "ffn_gate_inp.weight",
+            "ffn_gate_exps.weight",  "ffn_up_exps.weight",  "ffn_down_exps.weight",
+            "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
         };
         const qsa = [_][]const u8{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" };
         const indexer = [_][]const u8{ "indexer.k_proj.weight", "indexer.q_proj.weight" };
-        const gdn = [_][]const u8{ "attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_out.weight" };
+        const gdn = [_][]const u8{"ssm_out.weight"};
         const ple = [_][]const u8{ "ple_key.weight", "ple_value.weight" };
         for ([_][]const u8{ "token_embd.weight", "output_hc_down.weight", "output_hc_up.weight" }) |name| _ = try self.globalT(name);
         if (self.ple_layer_mask != 0) _ = try self.globalT("per_layer_token_embd.weight");
         for (0..self.n_layers) |i| {
             const li: u32 = @intCast(i);
             for (every_layer) |name| _ = try self.layerT(li, name);
+            _ = try self.layerPair(li, pair_hc_attn);
+            _ = try self.layerPair(li, pair_hc_ffn);
             if (self.isQsa(li)) {
                 for (qsa) |name| _ = try self.layerT(li, name);
                 if (self.compressRatio(li) > 0) for (indexer) |name| {
@@ -435,6 +563,8 @@ pub const Qwen4ExpModel = struct {
                 };
             } else {
                 for (gdn) |name| _ = try self.layerT(li, name);
+                _ = try self.layerPair(li, pair_qkv_gate);
+                _ = try self.layerPair(li, pair_beta_alpha);
             }
             if (self.isPle(li)) for (ple) |name| {
                 _ = try self.layerT(li, name);
@@ -472,6 +602,11 @@ pub const Qwen4ExpModel = struct {
         };
         const arch = f.getMetaStr("general.architecture") orelse "qwen4exp";
         if (f.getArchU32(arch, "block_count")) |v| self.n_layers = v;
+        // block_count includes the MTP blocks a file carries after the trunk
+        // (Qwen4-35B-A3B: 40 + 1). The trunk never runs them.
+        const n_nextn = f.getArchU32(arch, "nextn_predict_layers") orelse 0;
+        if (n_nextn >= self.n_layers) return error.InvalidModelConfig;
+        self.n_layers -= n_nextn;
         if (f.getArchU32(arch, "embedding_length")) |v| self.n_embd = v;
         if (f.getArchU32(arch, "attention.head_count")) |v| self.n_head = v;
         if (f.getArchU32(arch, "attention.head_count_kv")) |v| self.n_head_kv = v;
@@ -566,6 +701,7 @@ pub const Qwen4ExpModel = struct {
         if (self.ple_layer_mask != 0) try self.checkPleRows();
         try self.allocScratch(allocator);
         try self.allocStates(allocator);
+        if (self.batchSupported()) try self.allocBatch(allocator);
         try self.warmNormCache();
         return self;
     }
@@ -596,9 +732,8 @@ pub const Qwen4ExpModel = struct {
             .{ &self.hidden_pre_norm, e },
             .{ &self.hidden2, e },
             .{ &self.res_hc, hc_dim },
-            .{ &self.hc_lo, self.hc_low_rank },
+            .{ &self.hc_lo, self.hc_low_rank + self.n_hc },
             .{ &self.hc_gate, hc_dim },
-            .{ &self.hc_inject, self.n_hc },
             .{ &self.q_buf, qg },
             .{ &self.k_buf, kvd },
             .{ &self.v_buf, kvd },
@@ -612,11 +747,15 @@ pub const Qwen4ExpModel = struct {
             .{ &self.logits_buf, self.vocab_size },
             .{ &self.ssm_qkv_buf, conv_ch },
             .{ &self.ssm_z_buf, d_inner },
-            .{ &self.ssm_alpha_buf, self.ssm_dt_rank },
+            .{ &self.moe_w, self.n_experts_active },
+            .{ &self.moe_gate, @as(usize, self.n_experts_active) * self.expert_ff_dim },
+            .{ &self.moe_up, @as(usize, self.n_experts_active) * self.expert_ff_dim },
+            .{ &self.moe_down, @as(usize, self.n_experts_active) * e },
+            .{ &self.shexp_gate, 1 },
             .{ &self.ssm_beta_buf, self.ssm_dt_rank },
+            .{ &self.ssm_alpha_buf, self.ssm_dt_rank },
             .{ &self.ssm_conv_out, conv_ch },
             .{ &self.idx_q_buf, idx_qh * idx_dim },
-            .{ &self.idx_k_buf, idx_dim },
             .{ &self.idx_pooled, n_blocks * idx_dim },
             .{ &self.idx_scores, @max(n_blocks, self.max_seq_len) },
             .{ &self.ple_emb, self.ple_n_heads * self.ple_head_dim },
@@ -630,6 +769,8 @@ pub const Qwen4ExpModel = struct {
         inline for (fields) |pair| {
             pair[0].* = try allocator.alloc(f32, pair[1]);
         }
+        self.hc_inject = self.hc_lo[self.hc_low_rank..][0..self.n_hc];
+        self.moe_ids = try allocator.alloc(u32, self.n_experts_active);
         self.gather_k = try allocator.alloc(u8, kv_quant.kvByteOffset(.f32, width * kvd));
         self.gather_v = try allocator.alloc(u8, kv_quant.kvByteOffset(.f32, width * kvd));
 
@@ -718,17 +859,18 @@ pub const Qwen4ExpModel = struct {
     pub fn deinit(self: *Qwen4ExpModel) void {
         const a = self.allocator;
         inline for (.{
-            &self.hidden,        &self.hidden_pre_norm, &self.hidden2,      &self.res_hc,       &self.hc_lo,
-            &self.hc_gate,       &self.hc_inject,       &self.q_buf,        &self.k_buf,        &self.v_buf,
-            &self.gate_buf,      &self.attn_out,        &self.scores_buf,   &self.ff_buf1,      &self.ff_buf2,
-            &self.moe_out,       &self.router_logits,   &self.logits_buf,   &self.ssm_qkv_buf,  &self.ssm_z_buf,
-            &self.ssm_alpha_buf, &self.ssm_beta_buf,    &self.ssm_conv_out, &self.idx_q_buf,    &self.idx_k_buf,
-            &self.idx_pooled,    &self.idx_scores,      &self.ple_emb,      &self.ple_key,      &self.ple_value,
-            &self.ple_query,     &self.ple_gated,       &self.ple_conv_in,  &self.ple_conv_out, &self.ple_conv_w,
-            &self.ple_conv_hist,
+            &self.hidden,        &self.hidden_pre_norm, &self.hidden2,       &self.res_hc,        &self.hc_lo,
+            &self.hc_gate,       &self.q_buf,           &self.k_buf,         &self.v_buf,         &self.gate_buf,
+            &self.attn_out,      &self.scores_buf,      &self.ff_buf1,       &self.ff_buf2,       &self.moe_out,
+            &self.router_logits, &self.logits_buf,      &self.ssm_qkv_buf,   &self.ssm_beta_buf,  &self.ssm_conv_out,
+            &self.idx_q_buf,     &self.ssm_z_buf,       &self.ssm_alpha_buf, &self.moe_w,         &self.moe_gate,
+            &self.moe_up,        &self.moe_down,        &self.shexp_gate,    &self.idx_pooled,    &self.idx_scores,
+            &self.ple_emb,       &self.ple_key,         &self.ple_value,     &self.ple_query,     &self.ple_gated,
+            &self.ple_conv_in,   &self.ple_conv_out,    &self.ple_conv_w,    &self.ple_conv_hist,
         }) |buf| {
             if (buf.len > 0) a.free(buf.*);
         }
+        if (self.moe_ids.len > 0) a.free(self.moe_ids);
         if (self.gather_k.len > 0) a.free(self.gather_k);
         if (self.gather_v.len > 0) a.free(self.gather_v);
         if (self.ple_tok_hist.len > 0) a.free(self.ple_tok_hist);
@@ -754,6 +896,8 @@ pub const Qwen4ExpModel = struct {
         if (self.qsa_v.len > 0) a.free(self.qsa_v);
         if (self.qsa_idx_k.len > 0) a.free(self.qsa_idx_k);
         for (self.norm_cache[0..self.norm_cache_len]) |entry| a.free(entry.data);
+        self.freeBatch();
+        self.clearCapture();
     }
 
     /// Ask a running forward or prefill to stop with `error.Cancelled` at the
@@ -771,7 +915,9 @@ pub const Qwen4ExpModel = struct {
     /// PLE histories, and clear a pending cancel. QSA KV rows are overwritten
     /// as positions refill, so they are not cleared.
     pub fn resetCache(self: *Qwen4ExpModel) void {
+        self.bt.ckpt_n = 0;
         self.kv_seq_len = 0;
+        self.capture_count = 0;
         @memset(self.ple_tok_hist, ple_null_tok);
         @memset(self.ple_conv_hist, 0);
         for (self.conv_states) |s| if (s.len > 0) @memset(s, 0);
@@ -808,6 +954,7 @@ pub const Qwen4ExpModel = struct {
     /// the wrong length is ignored: a partial restore would mix states from
     /// two positions, which is worse than keeping the current one.
     pub fn restoreSsmState(self: *Qwen4ExpModel, snapshot: []const u8) void {
+        self.bt.ckpt_n = 0;
         if (snapshot.len != self.ssmStateBytes()) return;
         var pos: usize = 0;
         for (self.conv_states) |s| pos += copyIn(std.mem.sliceAsBytes(s), snapshot[pos..]);
@@ -837,54 +984,74 @@ pub const Qwen4ExpModel = struct {
         }
     }
 
-    fn hcMix(self: *Qwen4ExpModel, li: u32, comptime kind: []const u8, inject_out: ?[]f32) ![]f32 {
-        const e: usize = self.n_embd;
-        const hc_dim = self.hcDim();
-        const lr: usize = self.hc_low_rank;
-        const hc: usize = self.n_hc;
-        const nw = try self.layerT(li, kind ++ "_norm.weight");
-        const dw = try self.layerT(li, kind ++ "_down.weight");
-        const uw = try self.layerT(li, kind ++ "_up.weight");
-        self.groupedRms(self.res_hc, self.normAsF32(nw), self.hc_gate);
+    /// Whether backend type `T` runs the hyper-connection stream ops
+    /// (`hcGroupedRms`, `hcScaledSilu`, `hcCollapse`, `hcCombine`) on the GPU.
+    /// Other backends take the CPU path, one sync per GPU result it reads.
+    fn hasHcKernels(comptime T: type) bool {
+        return @hasDecl(T, "hcCombine");
+    }
+
+    /// Backend ops `stepBatch` and `keepBatchPrefix` need beyond `step`'s.
+    fn batchKernels(comptime T: type) bool {
+        return hasHcKernels(T) and @hasDecl(T, "gemvExperts") and @hasDecl(T, "gemmStrided") and
+            @hasDecl(T, "addSigmoidDot") and @hasDecl(T, "copyF32");
+    }
+
+    /// Mix the hc residual streams into `hidden2` and write the scatter
+    /// logits to `hc_inject` for the matching `hcCombine`.
+    fn hcMix(self: *Qwen4ExpModel, li: u32, comptime kind: []const u8, names: PairNames) !void {
         // Inject is W @ xn, not the gated stream (llama.cpp build_hc_mix).
-        if (inject_out) |inj| {
-            const iw = try self.layerT(li, kind ++ "_inject.weight");
-            self.gemvW(self.hc_gate.ptr, iw, inj.ptr, hc, hc_dim);
+        self.hcMixInto(try self.layerT(li, kind ++ "_norm.weight"), .{ .layer = try self.layerPair(li, names) }, try self.layerT(li, kind ++ "_up.weight"), self.hidden2);
+    }
+
+    /// The head mixes with its down projection alone; a layer also projects
+    /// the `n_hc` scatter logits, merged into one tensor or split in two.
+    const HcProj = union(enum) { head: TensorInfo, layer: RowPair };
+
+    /// `hc_lo[0..lr] = down . hc_gate` and, for a layer, `hc_inject`.
+    fn hcProject(self: *Qwen4ExpModel, proj: HcProj) void {
+        const lr: usize = self.hc_low_rank;
+        const k = self.hcDim();
+        switch (proj) {
+            .head => |t| self.gemvW(self.hc_gate.ptr, t, self.hc_lo.ptr, lr, k),
+            .layer => |pair| switch (pair) {
+                .merged => |t| self.gemvW(self.hc_gate.ptr, t, self.hc_lo.ptr, lr + self.n_hc, k),
+                .split => |ts| {
+                    self.gemvW(self.hc_gate.ptr, ts[0], self.hc_lo.ptr, lr, k);
+                    self.gemvW(self.hc_gate.ptr, ts[1], self.hc_inject.ptr, self.n_hc, k);
+                },
+            },
         }
-        self.gemvW(self.hc_gate.ptr, dw, self.hc_lo.ptr, lr, hc_dim);
-        self.be.sync();
-        const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
-        for (self.hc_lo[0..lr]) |*v| v.* *= inv_hc;
-        self.be.silu(self.hc_lo.ptr, self.hc_lo.ptr, lr);
-        self.gemvW(self.hc_lo.ptr, uw, self.ff_buf1.ptr, hc_dim, lr);
-        self.be.sync();
-        for (0..hc_dim) |i| {
-            self.hc_gate[i] *= math_ops.sigmoid(self.ff_buf1[i]);
-        }
-        @memset(self.hidden2[0..e], 0);
-        var s: usize = 0;
-        while (s < hc) : (s += 1) {
-            const off = s * e;
-            var i: usize = 0;
-            while (i < e) : (i += 1) self.hidden2[i] += self.hc_gate[off + i];
-        }
-        const inv = 1.0 / @as(f32, @floatFromInt(hc));
-        for (self.hidden2[0..e]) |*v| v.* *= inv;
-        return self.hidden2;
     }
 
     fn hcMixHead(self: *Qwen4ExpModel) !void {
+        const nw = self.fmt.getTensor("output_hc_norm.weight") orelse return error.MissingTensor;
+        const dw = self.fmt.getTensor("output_hc_down.weight") orelse return error.MissingTensor;
+        const uw = self.fmt.getTensor("output_hc_up.weight") orelse return error.MissingTensor;
+        self.hcMixInto(nw, .{ .head = dw }, uw, self.hidden);
+    }
+
+    /// `out` = mean over streams of xn * sigmoid(up · silu(down · xn / hc)),
+    /// xn = groupedRms(res_hc). A layer projection also writes `hc_inject`.
+    fn hcMixInto(self: *Qwen4ExpModel, nw: TensorInfo, proj: HcProj, uw: TensorInfo, out: []f32) void {
         const e: usize = self.n_embd;
         const hc_dim = self.hcDim();
         const lr: usize = self.hc_low_rank;
         const hc: usize = self.n_hc;
-        const nw = self.fmt.getTensor("output_hc_norm.weight") orelse return error.MissingTensor;
-        const dw = self.fmt.getTensor("output_hc_down.weight") orelse return error.MissingTensor;
-        const uw = self.fmt.getTensor("output_hc_up.weight") orelse return error.MissingTensor;
-        self.groupedRms(self.res_hc, self.normAsF32(nw), self.hc_gate);
-        self.gemvW(self.hc_gate.ptr, dw, self.hc_lo.ptr, lr, hc_dim);
-        self.be.sync();
         const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
+        switch (self.be) {
+            inline else => |be| if (comptime hasHcKernels(@TypeOf(be.*))) {
+                be.hcGroupedRms(self.res_hc.ptr, self.normAsF32(nw), self.hc_gate.ptr, e, hc, self.rms_eps, 1);
+                self.hcProject(proj);
+                be.hcScaledSilu(self.hc_lo.ptr, lr, inv_hc, 1, lr);
+                self.gemvW(self.hc_lo.ptr, uw, self.ff_buf1.ptr, hc_dim, lr);
+                be.hcCollapse(self.hc_gate.ptr, self.ff_buf1.ptr, out.ptr, e, hc, 1);
+                return;
+            },
+        }
+        self.groupedRms(self.res_hc, self.normAsF32(nw), self.hc_gate);
+        self.hcProject(proj);
+        self.be.sync();
         for (self.hc_lo[0..lr]) |*v| v.* *= inv_hc;
         self.be.silu(self.hc_lo.ptr, self.hc_lo.ptr, lr);
         self.gemvW(self.hc_lo.ptr, uw, self.ff_buf1.ptr, hc_dim, lr);
@@ -892,42 +1059,48 @@ pub const Qwen4ExpModel = struct {
         for (0..hc_dim) |i| {
             self.hc_gate[i] *= math_ops.sigmoid(self.ff_buf1[i]);
         }
-        @memset(self.hidden[0..e], 0);
+        @memset(out[0..e], 0);
         var s: usize = 0;
         while (s < hc) : (s += 1) {
             const off = s * e;
             var i: usize = 0;
-            while (i < e) : (i += 1) self.hidden[i] += self.hc_gate[off + i];
+            while (i < e) : (i += 1) out[i] += self.hc_gate[off + i];
         }
-        const inv = 1.0 / @as(f32, @floatFromInt(hc));
-        for (self.hidden[0..e]) |*v| v.* *= inv;
+        for (out[0..e]) |*v| v.* *= inv_hc;
     }
 
-    fn hcCombine(self: *Qwen4ExpModel, block_out: []const f32, inject: []const f32) void {
+    /// `res_hc[s] += block_out * 2 * sigmoid(hc_inject[s] / hc)` for each stream.
+    fn hcCombine(self: *Qwen4ExpModel, block_out: []const f32) void {
         const e: usize = self.n_embd;
         const hc: usize = self.n_hc;
+        switch (self.be) {
+            inline else => |be| if (comptime hasHcKernels(@TypeOf(be.*))) {
+                be.hcCombine(self.res_hc.ptr, block_out.ptr, self.hc_inject.ptr, e, hc, 1, hc);
+                return;
+            },
+        }
+        self.be.sync();
         const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
         var s: usize = 0;
         while (s < hc) : (s += 1) {
-            const w = 2.0 * math_ops.sigmoid(inject[s] * inv_hc);
+            const w = 2.0 * math_ops.sigmoid(self.hc_inject[s] * inv_hc);
             const off = s * e;
             var i: usize = 0;
             while (i < e) : (i += 1) self.res_hc[off + i] += block_out[i] * w;
         }
     }
 
-    fn applyPle(self: *Qwen4ExpModel, li: u32, tok: u32) !void {
-        const e: usize = self.n_embd;
-        const hc_dim = self.hcDim();
-        const n_heads: usize = self.ple_n_heads;
-        const hd: usize = self.ple_head_dim;
-        const table = self.fmt.getTensor("per_layer_token_embd.weight") orelse return error.MissingTensor;
-        const hash_tok: u32 = if (self.ple_image_token != 0 and tok == self.ple_image_token)
-            self.ple_image_token
-        else
-            tok;
+    fn pleTable(self: *Qwen4ExpModel) !TensorInfo {
+        return self.fmt.getTensor("per_layer_token_embd.weight") orelse error.MissingTensor;
+    }
+
+    /// Hash `tok` with the current token history into `rows` and hint them.
+    /// The table is far too large to page in whole, and the rows a token
+    /// hashes to are scattered. Hinting them all before the first read lets
+    /// the kernel overlap the I/O instead of taking one major fault per row.
+    fn pleRows(self: *Qwen4ExpModel, table: TensorInfo, tok: u32, rows: []u32) void {
         pleRowIndices(
-            hash_tok,
+            tok,
             self.ple_tok_hist,
             self.ple_ngram,
             self.ple_heads_per_ngram,
@@ -935,37 +1108,55 @@ pub const Qwen4ExpModel = struct {
             self.ple_offsets,
             self.ple_vocabs,
             self.ple_eos,
-            self.ple_rows,
+            rows,
         );
-        // The table is far too large to page in whole, and the rows a token
-        // hashes to are scattered. Hint them all before the first read so the
-        // kernel overlaps the I/O instead of taking one major fault per row.
-        self.fmt.prefetchRows(table, self.ple_rows[0..n_heads], hd);
-        var h: usize = 0;
-        while (h < n_heads) : (h += 1) {
-            self.cpu.embLookup(.{ .data = table.data_ptr, .dtype = table.dtype }, self.ple_rows[h], self.ple_emb.ptr + h * hd, hd);
+        self.fmt.prefetchRows(table, rows, self.ple_head_dim);
+    }
+
+    /// Gather the embedding rows `rows` into `dst` (`ple_n_heads * ple_head_dim`).
+    fn pleEmbed(self: *Qwen4ExpModel, table: TensorInfo, rows: []const u32, dst: [*]f32) void {
+        const hd: usize = self.ple_head_dim;
+        for (rows, 0..) |r, h| {
+            self.cpu.embLookup(.{ .data = table.data_ptr, .dtype = table.dtype }, r, dst + h * hd, hd);
         }
-        const key_w = try self.layerT(li, "ple_key.weight");
-        const val_w = try self.layerT(li, "ple_value.weight");
-        self.gemvW(self.ple_emb.ptr, key_w, self.ple_key.ptr, hc_dim, n_heads * hd);
-        self.gemvW(self.ple_emb.ptr, val_w, self.ple_value.ptr, e, n_heads * hd);
+    }
+
+    fn applyPle(self: *Qwen4ExpModel, li: u32, tok: u32) !void {
+        // The CPU reads and writes res_hc below; drain the GPU hcCombine.
         self.be.sync();
+        const e: usize = self.n_embd;
+        const hc_dim = self.hcDim();
+        const k_in: usize = @as(usize, self.ple_n_heads) * self.ple_head_dim;
+        const table = try self.pleTable();
+        self.pleRows(table, tok, self.ple_rows);
+        self.pleEmbed(table, self.ple_rows, self.ple_emb.ptr);
+        self.gemvW(self.ple_emb.ptr, try self.layerT(li, "ple_key.weight"), self.ple_key.ptr, hc_dim, k_in);
+        self.gemvW(self.ple_emb.ptr, try self.layerT(li, "ple_value.weight"), self.ple_value.ptr, e, k_in);
+        self.be.sync();
+        try self.pleFinish(li, self.ple_key, self.ple_value);
+    }
+
+    /// PLE tail on the CPU for the token whose streams are in `res_hc`, from
+    /// its projected `key` (`hcDim`, normalized in place) and `value` (`n_embd`).
+    fn pleFinish(self: *Qwen4ExpModel, li: u32, key: []f32, value: []const f32) !void {
+        const e: usize = self.n_embd;
+        const hc_dim = self.hcDim();
         const kn = try self.layerT(li, "ple_norm_key.weight");
         const qn = try self.layerT(li, "ple_norm_query.weight");
         const cn = try self.layerT(li, "ple_norm_conv.weight");
-        self.groupedRms(self.ple_key, self.normAsF32(kn), self.ple_key);
+        self.groupedRms(key, self.normAsF32(kn), key);
         self.groupedRms(self.res_hc, self.normAsF32(qn), self.ple_query);
         const inv_sqrt = 1.0 / @sqrt(@as(f32, @floatFromInt(e)));
         const hc: usize = self.n_hc;
         var s: usize = 0;
         while (s < hc) : (s += 1) {
             const off = s * e;
-            const dot = math_ops.simdDotF32(self.ple_key.ptr + off, self.ple_query.ptr + off, e) * inv_sqrt;
+            const dot = math_ops.simdDotF32(key.ptr + off, self.ple_query.ptr + off, e) * inv_sqrt;
             const mag = @sqrt(@max(@abs(dot), ple_gate_floor));
             const sgn: f32 = if (dot > 0) 1.0 else if (dot < 0) -1.0 else 0.0;
             const g = math_ops.sigmoid(sgn * mag);
             var i: usize = 0;
-            while (i < e) : (i += 1) self.ple_gated[off + i] = self.ple_value[i] * g;
+            while (i < e) : (i += 1) self.ple_gated[off + i] = value[i] * g;
         }
         self.groupedRms(self.ple_gated, self.normAsF32(cn), self.ple_conv_in);
         const kern: usize = self.ple_conv_kernel;
@@ -985,7 +1176,8 @@ pub const Qwen4ExpModel = struct {
                 self.ple_conv_out[c] += w * src[c];
             }
         }
-        self.be.silu(self.ple_conv_out.ptr, self.ple_conv_out.ptr, hc_dim);
+        // CPU, not `be.silu`: the loop below reads the result on the CPU.
+        for (self.ple_conv_out[0..hc_dim]) |*v| v.* = math_ops.silu(v.*);
         if (hist > 0) {
             if (hist > 1) {
                 @memmove(self.ple_conv_hist[0 .. (hist - 1) * hc_dim], self.ple_conv_hist[hc_dim .. hist * hc_dim]);
@@ -1013,17 +1205,10 @@ pub const Qwen4ExpModel = struct {
         const num_k: usize = self.ssm_n_group;
         const head_k: usize = self.ssm_d_state;
         const head_v: usize = d_inner / num_v;
-        const qkv_w = try self.layerT(li, "attn_qkv.weight");
-        const gate_w = try self.layerT(li, "attn_gate.weight");
-        const alpha_w = try self.layerT(li, "ssm_alpha.weight");
-        const beta_w = try self.layerT(li, "ssm_beta.weight");
-        self.gemvW(self.hidden2.ptr, qkv_w, self.ssm_qkv_buf.ptr, conv_ch, e);
-        self.gemvW(self.hidden2.ptr, gate_w, self.ssm_z_buf.ptr, d_inner, e);
-        self.gemvW(self.hidden2.ptr, alpha_w, self.ssm_alpha_buf.ptr, num_v, e);
-        self.gemvW(self.hidden2.ptr, beta_w, self.ssm_beta_buf.ptr, num_v, e);
-        self.be.sync();
+        self.gemvPair(self.hidden2.ptr, try self.layerPair(li, pair_qkv_gate), self.ssm_qkv_buf.ptr, self.ssm_z_buf.ptr, conv_ch, d_inner, e);
+        self.gemvPair(self.hidden2.ptr, try self.layerPair(li, pair_beta_alpha), self.ssm_beta_buf.ptr, self.ssm_alpha_buf.ptr, num_v, num_v, e);
         const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_k)));
-        self.cpu.deltaNet(
+        self.be.deltaNet(
             self.ssm_qkv_buf.ptr,
             self.ssm_conv_out.ptr,
             self.ssm_z_buf.ptr,
@@ -1047,12 +1232,13 @@ pub const Qwen4ExpModel = struct {
                 .q_scale = q_scale,
                 .rms_eps = self.rms_eps,
                 .kqv_order = false,
+                // llama.cpp reorders qwen4exp V heads into ggml broadcast order.
+                .k_head_tiled = true,
                 .out_gate_sigmoid = true,
             },
         );
         const out_w = try self.layerT(li, "ssm_out.weight");
         self.gemvW(self.attn_out.ptr, out_w, self.hidden2.ptr, e, d_inner);
-        self.be.sync();
     }
 
     fn qsaLayer(self: *Qwen4ExpModel, li: u32) !void {
@@ -1079,7 +1265,6 @@ pub const Qwen4ExpModel = struct {
             kvd,
             e,
         );
-        self.be.sync();
         // GGUF qwen4exp packs Q then gate per head (HF splitQGate layout).
         self.be.splitQGate(self.q_buf.ptr, self.ff_buf2.ptr, self.gate_buf.ptr, hd, nh);
         const q_ptr: [*]f32 = self.ff_buf2.ptr;
@@ -1096,9 +1281,8 @@ pub const Qwen4ExpModel = struct {
             // the layer goes sparse, so dense steps store it too.
             const idx_dim: usize = self.indexer_head_size;
             const kq = try self.layerT(li, "indexer.k_proj.weight");
-            self.gemvW(self.hidden2.ptr, kq, self.idx_k_buf.ptr, idx_dim, e);
-            self.be.sync();
-            @memcpy(self.qsa_idx_k[slot][self.kv_seq_len * idx_dim ..][0..idx_dim], self.idx_k_buf[0..idx_dim]);
+            // Straight into the cache row; qsaSparse reads it on the CPU after a sync.
+            self.gemvW(self.hidden2.ptr, kq, self.qsa_idx_k[slot][self.kv_seq_len * idx_dim ..].ptr, idx_dim, e);
         }
         const n_after = self.kv_seq_len + 1;
         const width_cap = self.indexer_top_k + ratio -| 1;
@@ -1124,26 +1308,29 @@ pub const Qwen4ExpModel = struct {
                 .f32,
             );
         } else {
-            try self.qsaSparse(li, slot, q_ptr, scale, ratio, n_after, width_cap);
+            const nq = @as(usize, self.indexer_n_head) * self.indexer_head_size;
+            self.gemvW(self.hidden2.ptr, try self.layerT(li, "indexer.q_proj.weight"), self.idx_q_buf.ptr, nq, e);
+            try self.qsaSparse(li, slot, q_ptr, self.k_buf, self.v_buf, self.attn_out.ptr, self.idx_q_buf.ptr, self.kv_seq_len, scale, ratio, n_after, width_cap);
         }
         self.be.sigmoidMul(self.attn_out.ptr, self.gate_buf.ptr, qd);
         const ow = try self.layerT(li, "attn_output.weight");
         self.gemvW(self.attn_out.ptr, ow, self.hidden2.ptr, e, qd);
-        self.be.sync();
     }
 
-    fn qsaSparse(self: *Qwen4ExpModel, li: u32, slot: usize, q_ptr: [*]const f32, scale: f32, ratio: u32, n_after: usize, width_cap: u32) !void {
+    /// Sparse QSA for one token at `pos`: `k_new`/`v_new` are its key and
+    /// value rows, `idx_q` its raw indexer query (normalized and roped here).
+    fn qsaSparse(self: *Qwen4ExpModel, li: u32, slot: usize, q_ptr: [*]const f32, k_new: []const f32, v_new: []const f32, out: [*]f32, idx_q: [*]f32, pos: usize, scale: f32, ratio: u32, n_after: usize, width_cap: u32) !void {
         const nkv: usize = self.n_head_kv;
         const hd: usize = self.head_dim;
         const kvd = nkv * hd;
         const idx_dim: usize = self.indexer_head_size;
         const n_idx_h: usize = self.indexer_n_head;
-        const pos = self.kv_seq_len;
-        const qq = try self.layerT(li, "indexer.q_proj.weight");
         const kn = try self.layerT(li, "indexer.k_norm.weight");
         const qn = try self.layerT(li, "indexer.q_norm.weight");
-        kv_quant.kvStore(self.qsa_k[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.k_buf.ptr, kvd, .f32);
-        kv_quant.kvStore(self.qsa_v[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, self.v_buf.ptr, kvd, .f32);
+        // The CPU reads k_new, v_new and the indexer key rows below.
+        self.be.sync();
+        kv_quant.kvStore(self.qsa_k[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, k_new.ptr, kvd, .f32);
+        kv_quant.kvStore(self.qsa_v[slot][kv_quant.kvByteOffset(.f32, pos * kvd)..].ptr, v_new.ptr, kvd, .f32);
 
         const n_blocks = @divCeil(n_after, ratio);
         const knw = self.normAsF32(kn);
@@ -1165,17 +1352,17 @@ pub const Qwen4ExpModel = struct {
             self.be.rmsNorm(self.idx_pooled.ptr + b * idx_dim, knw, self.idx_pooled.ptr + b * idx_dim, idx_dim, self.rms_eps);
             self.be.rope(self.idx_pooled.ptr + b * idx_dim, start, 1, idx_dim, self.rope_dim, self.rope_theta);
         }
-        self.gemvW(self.hidden2.ptr, qq, self.idx_q_buf.ptr, n_idx_h * idx_dim, self.n_embd);
+        self.be.rmsNormMulti(idx_q, self.normAsF32(qn), n_idx_h, idx_dim, self.rms_eps);
+        self.be.rope(idx_q, pos, n_idx_h, idx_dim, self.rope_dim, self.rope_theta);
+        // The scores below read the pooled keys and idx_q on the CPU.
         self.be.sync();
-        self.be.rmsNormMulti(self.idx_q_buf.ptr, self.normAsF32(qn), n_idx_h, idx_dim, self.rms_eps);
-        self.be.rope(self.idx_q_buf.ptr, pos, n_idx_h, idx_dim, self.rope_dim, self.rope_theta);
 
         b = 0;
         while (b < n_blocks) : (b += 1) {
             var acc: f32 = 0;
             var h: usize = 0;
             while (h < n_idx_h) : (h += 1) {
-                const dot = math_ops.simdDotF32(self.idx_q_buf.ptr + h * idx_dim, self.idx_pooled.ptr + b * idx_dim, idx_dim);
+                const dot = math_ops.simdDotF32(idx_q + h * idx_dim, self.idx_pooled.ptr + b * idx_dim, idx_dim);
                 acc += @max(dot, 0.0);
             }
             self.idx_scores[b] = acc;
@@ -1226,9 +1413,9 @@ pub const Qwen4ExpModel = struct {
             q_ptr,
             self.gather_k,
             self.gather_v,
-            self.k_buf,
-            self.v_buf,
-            self.attn_out.ptr,
+            k_new,
+            v_new,
+            out,
             self.scores_buf.ptr,
             self.n_head,
             nkv,
@@ -1247,6 +1434,7 @@ pub const Qwen4ExpModel = struct {
         const ff: usize = self.expert_ff_dim;
         const n_exp: usize = self.n_experts;
         const n_active: usize = self.n_experts_active;
+        if (try self.moeLayerGpu(li)) return self.addSharedExpert(li);
         const rw = try self.layerT(li, "ffn_gate_inp.weight");
         self.gemvW(self.hidden2.ptr, rw, self.router_logits.ptr, n_exp, e);
         self.be.sync();
@@ -1280,9 +1468,42 @@ pub const Qwen4ExpModel = struct {
             self.gemvExpert(self.hidden2.ptr, up_exps, ei, up_stride, self.ff_buf2.ptr, ff, e);
             self.be.siluMul(self.ff_buf1.ptr, self.ff_buf2.ptr, self.ff_buf1.ptr, ff);
             self.gemvExpert(self.ff_buf1.ptr, down_exps, ei, down_stride, self.attn_out.ptr, e, ff);
-            self.be.sync();
             self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, top_scores[ti], e);
         }
+        try self.addSharedExpert(li);
+    }
+
+    /// Batched MoE on the GPU: routing, all k experts and the weighted sum
+    /// queue without a host read of the router. False when the backend or
+    /// an expert dtype has no expert-indexed kernel.
+    fn moeLayerGpu(self: *Qwen4ExpModel, li: u32) !bool {
+        const e: usize = self.n_embd;
+        const ff: usize = self.expert_ff_dim;
+        const n_exp: usize = self.n_experts;
+        const k: usize = self.n_experts_active;
+        const gate_exps = try self.layerT(li, "ffn_gate_exps.weight");
+        const up_exps = try self.layerT(li, "ffn_up_exps.weight");
+        const down_exps = try self.layerT(li, "ffn_down_exps.weight");
+        switch (self.be) {
+            inline else => |be| if (comptime @hasDecl(@TypeOf(be.*), "gemvExperts")) {
+                if (!be.hasExpertKernel(gate_exps.dtype) or !be.hasExpertKernel(up_exps.dtype) or !be.hasExpertKernel(down_exps.dtype)) return false;
+                self.gemvW(self.hidden2.ptr, try self.layerT(li, "ffn_gate_inp.weight"), self.router_logits.ptr, n_exp, e);
+                be.moeRoute(self.router_logits.ptr, self.moe_ids.ptr, self.moe_w.ptr, n_exp, k, 1);
+                be.gemvExperts(self.hidden2.ptr, 0, 1, .{ .data = gate_exps.data_ptr, .dtype = gate_exps.dtype }, n_exp, expertWeightStride(gate_exps), self.moe_ids.ptr, k, self.moe_gate.ptr, ff, e);
+                be.gemvExperts(self.hidden2.ptr, 0, 1, .{ .data = up_exps.data_ptr, .dtype = up_exps.dtype }, n_exp, expertWeightStride(up_exps), self.moe_ids.ptr, k, self.moe_up.ptr, ff, e);
+                be.siluMul(self.moe_gate.ptr, self.moe_up.ptr, self.moe_gate.ptr, k * ff);
+                be.gemvExperts(self.moe_gate.ptr, ff, 1, .{ .data = down_exps.data_ptr, .dtype = down_exps.dtype }, n_exp, expertWeightStride(down_exps), self.moe_ids.ptr, k, self.moe_down.ptr, e, ff);
+                be.moeWeightedSum(self.moe_down.ptr, self.moe_w.ptr, self.moe_out.ptr, e, k, 1);
+                return true;
+            },
+        }
+        return false;
+    }
+
+    /// `moe_out += shared_expert(hidden2) * gate`, gate = sigmoid(w . hidden2)
+    /// when the layer has `ffn_gate_inp_shexp`, else 1.
+    fn addSharedExpert(self: *Qwen4ExpModel, li: u32) !void {
+        const e: usize = self.n_embd;
         const sg = try self.layerT(li, "ffn_gate_shexp.weight");
         const su = try self.layerT(li, "ffn_up_shexp.weight");
         const sd = try self.layerT(li, "ffn_down_shexp.weight");
@@ -1291,24 +1512,476 @@ pub const Qwen4ExpModel = struct {
         self.gemvW(self.hidden2.ptr, su, self.ff_buf2.ptr, shared_ff, e);
         self.be.siluMul(self.ff_buf1.ptr, self.ff_buf2.ptr, self.ff_buf1.ptr, shared_ff);
         self.gemvW(self.ff_buf1.ptr, sd, self.attn_out.ptr, e, shared_ff);
+        const gw = self.fmt.layerTensor(li, "ffn_gate_inp_shexp.weight") orelse {
+            self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, 1.0, e);
+            return;
+        };
+        // GGUF keeps this gate F32 (llama.cpp convert); other dtypes take the GEMV.
+        if (gw.dtype == .f32) switch (self.be) {
+            inline else => |be| if (comptime @hasDecl(@TypeOf(be.*), "addSigmoidDot")) {
+                be.addSigmoidDot(self.attn_out.ptr, self.moe_out.ptr, @ptrCast(@alignCast(gw.data_ptr)), self.hidden2.ptr, e, e, 1);
+                return;
+            },
+        };
+        self.gemvW(self.hidden2.ptr, gw, self.shexp_gate.ptr, 1, e);
         self.be.sync();
-        // Optional: without a shared-expert gate the shared expert adds ungated.
-        var gate_val: f32 = 1.0;
-        if (self.fmt.layerTensor(li, "ffn_gate_inp_shexp.weight")) |gw| {
-            if (gw.dtype == .f32) {
-                const gp: [*]const f32 = @ptrCast(@alignCast(gw.data_ptr));
-                gate_val = math_ops.sigmoid(math_ops.simdDotF32(gp, self.hidden2.ptr, e));
-            } else {
-                self.gemvW(self.hidden2.ptr, gw, self.hc_inject.ptr, 1, e);
-                self.be.sync();
-                gate_val = math_ops.sigmoid(self.hc_inject[0]);
+        self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, math_ops.sigmoid(self.shexp_gate[0]), e);
+    }
+
+    // ── Multi-token forward ─────────────────────────────────────
+    //
+    // `stepBatch` runs up to `batch_cap` consecutive tokens layer by layer:
+    // every dense weight is read once for the whole batch (`gemmStrided`),
+    // while the recurrence, attention and expert GEMVs stay per token, in
+    // token order. Prefill and speculative verification both go through it.
+
+    /// Whether `stepBatch` can run on this backend and file: the GPU hc and
+    /// expert kernels, a multi-token GEMV, merged pair weights (one GEMM
+    /// fills both halves of a token row), an F32 shared-expert gate and at
+    /// most one PLE layer (its conv history advances token-major).
+    fn batchSupported(self: *const Qwen4ExpModel) bool {
+        switch (self.be) {
+            inline else => |be| {
+                const T = @TypeOf(be.*);
+                if (comptime !batchKernels(T)) return false;
+                return @popCount(self.ple_layer_mask) <= 1 and self.batchWeightsOk(be);
+            },
+        }
+    }
+
+    fn batchWeightsOk(self: *const Qwen4ExpModel, be: anytype) bool {
+        var li: u32 = 0;
+        while (li < self.n_layers) : (li += 1) {
+            const pairs = [_]PairNames{ pair_hc_attn, pair_hc_ffn };
+            for (pairs) |p| if (self.fmt.layerTensor(li, p.merged) == null) return false;
+            if (!self.isQsa(li)) {
+                if (self.fmt.layerTensor(li, pair_qkv_gate.merged) == null) return false;
+                if (self.fmt.layerTensor(li, pair_beta_alpha.merged) == null) return false;
+            }
+            const gw = self.fmt.layerTensor(li, "ffn_gate_inp_shexp.weight") orelse return false;
+            if (gw.dtype != .f32) return false;
+            for ([_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |name| {
+                const t = self.fmt.layerTensor(li, name) orelse return false;
+                if (!be.hasExpertKernel(t.dtype)) return false;
             }
         }
-        self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, gate_val, e);
-        @memcpy(self.hidden2[0..e], self.moe_out[0..e]);
+        return true;
+    }
+
+    fn allocBatch(self: *Qwen4ExpModel, allocator: Allocator) !void {
+        const e: usize = self.n_embd;
+        const hc_dim = self.hcDim();
+        const qd = @as(usize, self.n_head) * self.head_dim;
+        const kvd = @as(usize, self.n_head_kv) * self.head_dim;
+        const d_inner: usize = self.ssm_d_inner;
+        const k: usize = self.n_experts_active;
+        const c = batch_cap;
+        const fields = .{
+            .{ &self.bt.res, hc_dim },
+            .{ &self.bt.gate, hc_dim },
+            .{ &self.bt.lo, self.hc_low_rank + self.n_hc },
+            .{ &self.bt.ff, hc_dim },
+            .{ &self.bt.x, e },
+            .{ &self.bt.out, e },
+            .{ &self.bt.moe, e },
+            .{ &self.bt.proj, @max(self.convCh() + d_inner, 2 * qd) },
+            .{ &self.bt.ba, 2 * @as(usize, self.ssm_dt_rank) },
+            .{ &self.bt.attn, @max(qd, d_inner) },
+            .{ &self.bt.k, kvd },
+            .{ &self.bt.v, kvd },
+            .{ &self.bt.qs, qd },
+            .{ &self.bt.qg, qd },
+            .{ &self.bt.router, self.n_experts },
+            .{ &self.bt.w, k },
+            .{ &self.bt.mg, k * self.expert_ff_dim },
+            .{ &self.bt.mu, k * self.expert_ff_dim },
+            .{ &self.bt.md, k * e },
+            .{ &self.bt.s1, self.shared_expert_ff_dim },
+            .{ &self.bt.s2, self.shared_expert_ff_dim },
+            .{ &self.bt.idx_q, @as(usize, self.indexer_n_head) * self.indexer_head_size },
+            .{ &self.bt.ple_emb, @as(usize, self.ple_n_heads) * self.ple_head_dim },
+            .{ &self.bt.ple_key, hc_dim },
+            .{ &self.bt.ple_val, e },
+            .{ &self.bt.logits, self.vocab_size },
+        };
+        // One backend slab: Metal wraps it whole, so every per-token row
+        // resolves to that one buffer and GPU writes to a row are visible
+        // to a whole-buffer read in the same command buffer (`getBufRef`).
+        var total: usize = 0;
+        inline for (fields) |pair| total += std.mem.alignForward(usize, c * pair[1] * @sizeOf(f32), batch_row_align);
+        total += 2 * std.mem.alignForward(usize, c * k * @sizeOf(u32), batch_row_align);
+        self.bt.slab = try self.be.allocKvSlice(allocator, total);
+        var off: usize = 0;
+        inline for (fields) |pair| {
+            const bytes = c * pair[1] * @sizeOf(f32);
+            pair[0].* = @alignCast(std.mem.bytesAsSlice(f32, self.bt.slab[off..][0..bytes]));
+            off += std.mem.alignForward(usize, bytes, batch_row_align);
+        }
+        self.bt.ids = @alignCast(std.mem.bytesAsSlice(u32, self.bt.slab[off..][0 .. c * k * @sizeOf(u32)]));
+        off += std.mem.alignForward(usize, c * k * @sizeOf(u32), batch_row_align);
+        self.bt.pos = @alignCast(std.mem.bytesAsSlice(u32, self.bt.slab[off..][0 .. c * @sizeOf(u32)]));
+
+        var stride: usize = 0;
+        for (self.conv_states, self.ssm_states) |cs, ss| stride += cs.len + ss.len;
+        self.bt.ckpt_stride = stride;
+        self.bt.ckpt_slab = try self.be.allocKvSlice(allocator, c * stride * @sizeOf(f32));
+        self.bt.ckpt = @alignCast(std.mem.bytesAsSlice(f32, self.bt.ckpt_slab));
+        self.bt.ple_ckpt = try allocator.alloc(f32, c * self.ple_conv_hist.len);
+        self.bt.tok_ckpt = try allocator.alloc(i32, c * self.ple_tok_hist.len);
+        self.bt.ple_rows = try allocator.alloc(u32, c * self.ple_n_heads);
+    }
+
+    fn freeBatch(self: *Qwen4ExpModel) void {
+        if (self.bt.slab.len > 0) self.be.freeKvSlice(self.allocator, self.bt.slab);
+        if (self.bt.ckpt_slab.len > 0) self.be.freeKvSlice(self.allocator, self.bt.ckpt_slab);
+        self.allocator.free(self.bt.ple_ckpt);
+        self.allocator.free(self.bt.tok_ckpt);
+        self.allocator.free(self.bt.ple_rows);
+        self.bt = .{};
+    }
+
+    /// Record the PLE histories as they stand after batch token `t`.
+    fn ckptPle(self: *Qwen4ExpModel, t: usize) void {
+        const pl = self.ple_conv_hist.len;
+        @memcpy(self.bt.ple_ckpt[t * pl ..][0..pl], self.ple_conv_hist);
+        const tl = self.ple_tok_hist.len;
+        @memcpy(self.bt.tok_ckpt[t * tl ..][0..tl], self.ple_tok_hist);
+    }
+
+    /// Token `t`'s GDN states in the checkpoint slab, layer by layer.
+    fn ckptLayer(self: *Qwen4ExpModel, t: usize, li: u32) struct { conv: [*]f32, ssm: [*]f32 } {
+        var off = t * self.bt.ckpt_stride;
+        for (self.conv_states[0..li], self.ssm_states[0..li]) |cs, ss| off += cs.len + ss.len;
+        const conv = self.bt.ckpt.ptr + off;
+        return .{ .conv = conv, .ssm = conv + self.conv_states[li].len };
+    }
+
+    /// After `forwardBatch(toks, ...)` keep only `toks[0..keep]`: the KV
+    /// length and every recurrent state go back to just after token
+    /// `keep - 1` (`getLogits` still holds the last token's logits). False,
+    /// with nothing changed, when no checkpoint covers it
+    /// (more than `batch_cap` tokens, a failed batch, or another forward
+    /// since); the caller then rewinds and replays.
+    pub fn keepBatchPrefix(self: *Qwen4ExpModel, keep: usize) bool {
+        const n = self.bt.ckpt_n;
+        if (keep == 0 or keep > n or self.kv_seq_len != self.bt.ckpt_base + n) return false;
+        self.bt.ckpt_n = 0;
+        if (keep == n) return true;
+        const t = keep - 1;
+        switch (self.be) {
+            inline else => |be| {
+                const T = @TypeOf(be.*);
+                if (comptime !batchKernels(T)) unreachable;
+                var li: u32 = 0;
+                while (li < self.n_layers) : (li += 1) {
+                    const c = self.ckptLayer(t, li);
+                    if (self.conv_states[li].len > 0) be.copyF32(c.conv, self.conv_states[li].ptr, self.conv_states[li].len);
+                    if (self.ssm_states[li].len > 0) be.copyF32(c.ssm, self.ssm_states[li].ptr, self.ssm_states[li].len);
+                }
+                // `saveSsmState` reads the states on the CPU.
+                be.sync();
+            },
+        }
+        const pl = self.ple_conv_hist.len;
+        if (pl > 0) @memcpy(self.ple_conv_hist, self.bt.ple_ckpt[t * pl ..][0..pl]);
+        const tl = self.ple_tok_hist.len;
+        if (tl > 0) @memcpy(self.ple_tok_hist, self.bt.tok_ckpt[t * tl ..][0..tl]);
+        self.kv_seq_len = self.bt.ckpt_base + keep;
+        return true;
+    }
+
+    /// hc mix of the `n` hc-wide token rows at `res` into `out` (n_embd rows).
+    /// A layer projection leaves each token's scatter logits at
+    /// `bt.lo[t * loStride(proj) + hc_low_rank ..]`.
+    fn hcMixBatch(self: *Qwen4ExpModel, comptime T: type, be: *T, n: usize, res: [*]const f32, nw: TensorInfo, proj: HcProj, uw: TensorInfo, out: [*]f32) void {
+        const e: usize = self.n_embd;
+        const hc: usize = self.n_hc;
+        const hd = self.hcDim();
+        const lr: usize = self.hc_low_rank;
+        const ls = self.loStride(proj);
+        const dw = switch (proj) {
+            .head => |t| t,
+            .layer => |p| p.merged,
+        };
+        const inv_hc = 1.0 / @as(f32, @floatFromInt(hc));
+        be.hcGroupedRms(res, self.normAsF32(nw), self.bt.gate.ptr, e, hc, self.rms_eps, n);
+        be.gemmStrided(self.bt.gate.ptr, hd, wd(dw), self.bt.lo.ptr, n, ls, hd);
+        be.hcScaledSilu(self.bt.lo.ptr, lr, inv_hc, n, ls);
+        be.gemmStrided(self.bt.lo.ptr, ls, wd(uw), self.bt.ff.ptr, n, hd, lr);
+        be.hcCollapse(self.bt.gate.ptr, self.bt.ff.ptr, out, e, hc, n);
+    }
+
+    fn loStride(self: *const Qwen4ExpModel, proj: HcProj) usize {
+        return switch (proj) {
+            .head => self.hc_low_rank,
+            .layer => self.hc_low_rank + self.n_hc,
+        };
+    }
+
+    fn hcCombineBatch(self: *Qwen4ExpModel, comptime T: type, be: *T, n: usize, block_out: [*]const f32) void {
+        const e: usize = self.n_embd;
+        const ls: usize = self.hc_low_rank + self.n_hc;
+        be.hcCombine(self.bt.res.ptr, block_out, self.bt.lo.ptr + self.hc_low_rank, e, self.n_hc, n, ls);
+    }
+
+    fn gdnLayerBatch(self: *Qwen4ExpModel, comptime T: type, be: *T, li: u32, n: usize) !void {
+        const e: usize = self.n_embd;
+        const conv_ch = self.convCh();
+        const d_inner: usize = self.ssm_d_inner;
+        const num_v: usize = self.ssm_dt_rank;
+        const head_k: usize = self.ssm_d_state;
+        const ps = conv_ch + d_inner;
+        be.gemmStrided(self.bt.x.ptr, e, wd((try self.layerPair(li, pair_qkv_gate)).merged), self.bt.proj.ptr, n, ps, e);
+        be.gemmStrided(self.bt.x.ptr, e, wd((try self.layerPair(li, pair_beta_alpha)).merged), self.bt.ba.ptr, n, 2 * num_v, e);
+        const params: backend_mod.DeltaNetParams = .{
+            .conv_ch = @intCast(conv_ch),
+            .d_conv = self.ssm_d_conv,
+            .d_inner = @intCast(d_inner),
+            .num_k_heads = self.ssm_n_group,
+            .head_k_dim = @intCast(head_k),
+            .num_v_heads = @intCast(num_v),
+            .head_v_dim = @intCast(d_inner / num_v),
+            .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_k))),
+            .rms_eps = self.rms_eps,
+            .kqv_order = false,
+            .k_head_tiled = true,
+            .out_gate_sigmoid = true,
+        };
+        if (comptime @hasDecl(T, "deltaNetBatch")) {
+            // The last token's state is the live one; only earlier tokens need a checkpoint.
+            const ckpt: ?backend_mod.DeltaNetCkpt = if (self.bt.ckpt_on and n > 1) blk: {
+                const c = self.ckptLayer(0, li);
+                break :blk .{ .conv = c.conv, .ssm = c.ssm, .stride = self.bt.ckpt_stride, .n = n - 1 };
+            } else null;
+            be.deltaNetBatch(self.bt.proj.ptr, ps, self.bt.ba.ptr, 2 * num_v, self.bt.attn.ptr, d_inner, self.conv_states[li].ptr, self.ssm_states[li], self.dn_ssm_a[li].ptr, self.dn_dt_bias[li].ptr, self.dn_conv_w[li].ptr, self.dn_ssm_norm_w[li].ptr, params, n, ckpt);
+        } else for (0..n) |t| {
+            const qkv = self.bt.proj.ptr + t * ps;
+            const ba = self.bt.ba.ptr + t * 2 * num_v;
+            be.deltaNet(qkv, self.ssm_conv_out.ptr, qkv + conv_ch, ba + num_v, ba, self.bt.attn.ptr + t * d_inner, self.conv_states[li].ptr, self.ssm_states[li], self.dn_ssm_a[li].ptr, self.dn_dt_bias[li].ptr, self.dn_conv_w[li].ptr, self.dn_ssm_norm_w[li].ptr, params);
+            // The last token's state is the live one; only earlier tokens need a copy.
+            if (self.bt.ckpt_on and t + 1 < n) {
+                const c = self.ckptLayer(t, li);
+                be.copyF32(self.conv_states[li].ptr, c.conv, self.conv_states[li].len);
+                be.copyF32(self.ssm_states[li].ptr, c.ssm, self.ssm_states[li].len);
+            }
+        }
+        be.gemmStrided(self.bt.attn.ptr, d_inner, wd(try self.layerT(li, "ssm_out.weight")), self.bt.out.ptr, n, e, d_inner);
+    }
+
+    fn qsaLayerBatch(self: *Qwen4ExpModel, comptime T: type, be: *T, li: u32, n: usize) !void {
+        const e: usize = self.n_embd;
+        const nh: usize = self.n_head;
+        const nkv: usize = self.n_head_kv;
+        const hd: usize = self.head_dim;
+        const qd = nh * hd;
+        const kvd = nkv * hd;
+        const slot: usize = self.qsa_slot[li];
+        const pos0 = self.kv_seq_len;
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "attn_q.weight")), self.bt.proj.ptr, n, 2 * qd, e);
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "attn_k.weight")), self.bt.k.ptr, n, kvd, e);
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "attn_v.weight")), self.bt.v.ptr, n, kvd, e);
+        // Q then gate per head, token rows back to back: n * nh heads.
+        be.splitQGate(self.bt.proj.ptr, self.bt.qs.ptr, self.bt.qg.ptr, hd, n * nh);
+        be.rmsNormMulti(self.bt.qs.ptr, self.normAsF32(try self.layerT(li, "attn_q_norm.weight")), n * nh, hd, self.rms_eps);
+        be.rmsNormMulti(self.bt.k.ptr, self.normAsF32(try self.layerT(li, "attn_k_norm.weight")), n * nkv, hd, self.rms_eps);
+        be.ropeBatched(self.bt.qs.ptr, self.bt.pos.ptr, n, nh, hd, self.rope_dim, self.rope_theta);
+        be.ropeBatched(self.bt.k.ptr, self.bt.pos.ptr, n, nkv, hd, self.rope_dim, self.rope_theta);
+
+        const ratio = self.compressRatio(li);
+        const idx_dim: usize = self.indexer_head_size;
+        const width_cap = self.indexer_top_k + ratio -| 1;
+        const any_sparse = ratio > 0 and pos0 + n > width_cap;
+        if (ratio > 0) {
+            be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "indexer.k_proj.weight")), self.qsa_idx_k[slot][pos0 * idx_dim ..].ptr, n, idx_dim, e);
+        }
+        if (any_sparse) {
+            const nq = @as(usize, self.indexer_n_head) * idx_dim;
+            be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "indexer.q_proj.weight")), self.bt.idx_q.ptr, n, nq, e);
+        }
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        for (0..n) |t| {
+            const pos = pos0 + t;
+            const q_t = self.bt.qs.ptr + t * qd;
+            const k_t = self.bt.k[t * kvd ..][0..kvd];
+            const v_t = self.bt.v[t * kvd ..][0..kvd];
+            if (ratio > 0 and pos + 1 > width_cap) {
+                const nq = @as(usize, self.indexer_n_head) * idx_dim;
+                try self.qsaSparse(li, slot, q_t, k_t, v_t, self.bt.attn.ptr + t * qd, self.bt.idx_q.ptr + t * nq, pos, scale, ratio, pos + 1, width_cap);
+            } else {
+                attn_ops.scaledDotProductAttentionWindowed(q_t, self.qsa_k[slot], self.qsa_v[slot], k_t, v_t, self.bt.attn.ptr + t * qd, self.scores_buf.ptr, nh, nkv, hd, pos, scale, self.be, null, .f32, .f32);
+            }
+        }
+        be.sigmoidMul(self.bt.attn.ptr, self.bt.qg.ptr, n * qd);
+        be.gemmStrided(self.bt.attn.ptr, qd, wd(try self.layerT(li, "attn_output.weight")), self.bt.out.ptr, n, e, qd);
+    }
+
+    fn moeLayerBatch(self: *Qwen4ExpModel, comptime T: type, be: *T, li: u32, n: usize) !void {
+        const e: usize = self.n_embd;
+        const ff: usize = self.expert_ff_dim;
+        const sff: usize = self.shared_expert_ff_dim;
+        const n_exp: usize = self.n_experts;
+        const k: usize = self.n_experts_active;
+        const gate_exps = try self.layerT(li, "ffn_gate_exps.weight");
+        const up_exps = try self.layerT(li, "ffn_up_exps.weight");
+        const down_exps = try self.layerT(li, "ffn_down_exps.weight");
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "ffn_gate_inp.weight")), self.bt.router.ptr, n, n_exp, e);
+        be.moeRoute(self.bt.router.ptr, self.bt.ids.ptr, self.bt.w.ptr, n_exp, k, n);
+        // Slot s = t * k + j reads token t's row: x_group = k.
+        be.gemvExperts(self.bt.x.ptr, e, k, wd(gate_exps), n_exp, expertWeightStride(gate_exps), self.bt.ids.ptr, n * k, self.bt.mg.ptr, ff, e);
+        be.gemvExperts(self.bt.x.ptr, e, k, wd(up_exps), n_exp, expertWeightStride(up_exps), self.bt.ids.ptr, n * k, self.bt.mu.ptr, ff, e);
+        be.siluMul(self.bt.mg.ptr, self.bt.mu.ptr, self.bt.mg.ptr, n * k * ff);
+        // Every token's k slots in one dispatch: slot s reads its own ff row.
+        be.gemvExperts(self.bt.mg.ptr, ff, 1, wd(down_exps), n_exp, expertWeightStride(down_exps), self.bt.ids.ptr, n * k, self.bt.md.ptr, e, ff);
+        be.moeWeightedSum(self.bt.md.ptr, self.bt.w.ptr, self.bt.moe.ptr, e, k, n);
+
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "ffn_gate_shexp.weight")), self.bt.s1.ptr, n, sff, e);
+        be.gemmStrided(self.bt.x.ptr, e, wd(try self.layerT(li, "ffn_up_shexp.weight")), self.bt.s2.ptr, n, sff, e);
+        be.siluMul(self.bt.s1.ptr, self.bt.s2.ptr, self.bt.s1.ptr, n * sff);
+        be.gemmStrided(self.bt.s1.ptr, sff, wd(try self.layerT(li, "ffn_down_shexp.weight")), self.bt.out.ptr, n, e, sff);
+        const gw: [*]const f32 = @ptrCast(@alignCast((try self.layerT(li, "ffn_gate_inp_shexp.weight")).data_ptr));
+        be.addSigmoidDot(self.bt.out.ptr, self.bt.moe.ptr, gw, self.bt.x.ptr, e, e, n);
+    }
+
+    /// Run `toks` (at most `batch_cap`) at positions `kv_seq_len..` and
+    /// advance it. `want` picks which tokens get logits: `.all` writes each
+    /// token's argmax to `out` and leaves the last token's logits in
+    /// `logits_buf`, `.last` fills `logits_buf` for the last token only.
+    fn stepBatch(self: *Qwen4ExpModel, toks: []const u32, want: enum { none, last, all }, out: []u32) model_mod.ForwardError!void {
+        const n = toks.len;
+        std.debug.assert(n > 0 and n <= batch_cap);
+        self.bt.ckpt_n = 0;
+        if (self.cancelled.load(.monotonic)) return error.Cancelled;
+        if (self.kv_seq_len + n > self.max_seq_len) return error.KVCacheFull;
+        switch (self.be) {
+            inline else => |be| {
+                const T = @TypeOf(be.*);
+                if (comptime !batchKernels(T)) unreachable;
+                try self.stepBatchOn(T, be, toks, want, out);
+            },
+        }
+    }
+
+    fn stepBatchOn(self: *Qwen4ExpModel, comptime T: type, be: *T, toks: []const u32, want: anytype, out: []u32) model_mod.ForwardError!void {
+        const n = toks.len;
+        const e: usize = self.n_embd;
+        const hd = self.hcDim();
+        self.cpu.pool = self.pool;
+        for (toks, 0..) |tok, t| {
+            try self.embToken(tok);
+            @memcpy(self.bt.res[t * hd ..][0..hd], self.res_hc);
+            self.bt.pos[t] = @intCast(self.kv_seq_len + t);
+        }
+        const hist_len = self.ple_tok_hist.len;
+        var hist0: [max_ple_ngram]i32 = undefined;
+        @memcpy(hist0[0..hist_len], self.ple_tok_hist);
+        var li: u32 = 0;
+        while (li < self.n_layers) : (li += 1) {
+            if (self.cancelled.load(.monotonic)) return error.Cancelled;
+            self.fmt.prefetchLayer(li + 1);
+            if (self.isPle(li)) {
+                // Rows for every token first (one prefetch wave), then one
+                // GEMM per projection, then the CPU tail token by token:
+                // pleFinish reads and writes one token's streams through
+                // `res_hc` and advances the conv history.
+                be.sync();
+                const table = try self.pleTable();
+                const nh: usize = self.ple_n_heads;
+                const k_in = nh * self.ple_head_dim;
+                @memcpy(self.ple_tok_hist, hist0[0..hist_len]);
+                for (toks, 0..) |tok, t| {
+                    self.pleRows(table, tok, self.bt.ple_rows[t * nh ..][0..nh]);
+                    self.shiftPleHist(tok);
+                }
+                for (0..n) |t| self.pleEmbed(table, self.bt.ple_rows[t * nh ..][0..nh], self.bt.ple_emb.ptr + t * k_in);
+                const key_w = try self.layerT(li, "ple_key.weight");
+                const val_w = try self.layerT(li, "ple_value.weight");
+                if (self.be.hasGemvKernel(key_w.dtype) and self.be.hasGemvKernel(val_w.dtype)) {
+                    be.gemmStrided(self.bt.ple_emb.ptr, k_in, wd(key_w), self.bt.ple_key.ptr, n, hd, k_in);
+                    be.gemmStrided(self.bt.ple_emb.ptr, k_in, wd(val_w), self.bt.ple_val.ptr, n, e, k_in);
+                } else for (0..n) |t| {
+                    self.gemvW(self.bt.ple_emb.ptr + t * k_in, key_w, self.bt.ple_key.ptr + t * hd, hd, k_in);
+                    self.gemvW(self.bt.ple_emb.ptr + t * k_in, val_w, self.bt.ple_val.ptr + t * e, e, k_in);
+                }
+                be.sync();
+                const own = self.res_hc;
+                defer self.res_hc = own;
+                @memcpy(self.ple_tok_hist, hist0[0..hist_len]);
+                for (toks, 0..) |tok, t| {
+                    self.res_hc = self.bt.res[t * hd ..][0..hd];
+                    try self.pleFinish(li, self.bt.ple_key[t * hd ..][0..hd], self.bt.ple_val[t * e ..][0..e]);
+                    self.shiftPleHist(tok);
+                    if (self.bt.ckpt_on) self.ckptPle(t);
+                }
+            }
+            self.hcMixBatch(T, be, n, self.bt.res.ptr, try self.layerT(li, "hc_attn_norm.weight"), .{ .layer = try self.layerPair(li, pair_hc_attn) }, try self.layerT(li, "hc_attn_up.weight"), self.bt.x.ptr);
+            if (self.captureSlot(li)) |ci| be.copyF32(self.bt.x.ptr, self.captureStage(ci, 0), n * e);
+            if (self.isQsa(li)) try self.qsaLayerBatch(T, be, li, n) else try self.gdnLayerBatch(T, be, li, n);
+            self.hcCombineBatch(T, be, n, self.bt.out.ptr);
+            self.hcMixBatch(T, be, n, self.bt.res.ptr, try self.layerT(li, "hc_ffn_norm.weight"), .{ .layer = try self.layerPair(li, pair_hc_ffn) }, try self.layerT(li, "hc_ffn_up.weight"), self.bt.x.ptr);
+            try self.moeLayerBatch(T, be, li, n);
+            self.hcCombineBatch(T, be, n, self.bt.moe.ptr);
+        }
+        if (self.ple_layer_mask == 0) {
+            for (toks, 0..) |tok, t| {
+                self.shiftPleHist(tok);
+                if (self.bt.ckpt_on) self.ckptPle(t);
+            }
+        }
+        self.kv_seq_len += n;
+        if (want == .none) {
+            be.sync();
+            self.commitCapture(self.kv_seq_len - n, n);
+            return;
+        }
+        const nw = try self.globalT("output_hc_norm.weight");
+        const dw = try self.globalT("output_hc_down.weight");
+        const uw = try self.globalT("output_hc_up.weight");
+        const ow = self.fmt.getTensor("output.weight") orelse try self.globalT("token_embd.weight");
+        const first: usize = if (want == .last) n - 1 else 0;
+        const m = n - first; // only rows that need logits go through the head
+        self.hcMixBatch(T, be, m, self.bt.res.ptr + first * hd, nw, .{ .head = dw }, uw, self.bt.x.ptr);
+        be.gemmStrided(self.bt.x.ptr, e, wd(ow), self.bt.logits.ptr, m, self.vocab_size, e);
+        be.sync();
+        self.commitCapture(self.kv_seq_len - n, n);
+        const v: usize = self.vocab_size;
+        if (want == .all) {
+            for (0..n) |t| out[t] = math_ops.argmax(self.bt.logits[t * v ..][0..v]);
+        }
+        @memcpy(self.logits_buf, self.bt.logits[(m - 1) * v ..][0..v]);
+        @memcpy(self.hidden_pre_norm, self.bt.x[(m - 1) * e ..][0..e]);
+    }
+
+    /// Run `toks` at positions `kv_seq_len..`, advance it, and write the
+    /// argmax after each token to `out` (`out.len == toks.len`). `logits_buf`
+    /// ends up holding the last token's logits. Runs `batch_cap` tokens per
+    /// weight pass where `batchSupported`, else one `forward` per token.
+    /// Up to `batch_cap` tokens also leave per-token checkpoints for
+    /// `keepBatchPrefix`.
+    pub fn forwardBatch(self: *Qwen4ExpModel, toks: []const u32, out: []u32) model_mod.ForwardError!void {
+        std.debug.assert(out.len == toks.len);
+        self.bt.ckpt_n = 0;
+        self.bt.ckpt_on = self.bt.ckpt.len > 0 and toks.len <= batch_cap;
+        defer self.bt.ckpt_on = false;
+        self.bt.ckpt_base = self.kv_seq_len;
+        if (self.bt.ckpt_on) {
+            try self.stepBatch(toks, .all, out);
+            self.bt.ckpt_n = toks.len;
+            return;
+        }
+        var i: usize = 0;
+        while (i < toks.len) {
+            const c = @min(batch_cap, toks.len - i);
+            if (self.bt.res.len > 0) {
+                try self.stepBatch(toks[i..][0..c], .all, out[i..][0..c]);
+            } else {
+                for (i..i + c) |j| out[j] = try self.step(toks[j], true);
+            }
+            i += c;
+        }
     }
 
     fn step(self: *Qwen4ExpModel, token_id: u32, want_logits: bool) model_mod.ForwardError!u32 {
+        self.bt.ckpt_n = 0;
         if (self.cancelled.load(.monotonic)) return error.Cancelled;
         if (self.kv_seq_len >= self.max_seq_len) return error.KVCacheFull;
         self.cpu.pool = self.pool;
@@ -1318,17 +1991,21 @@ pub const Qwen4ExpModel = struct {
             if (self.cancelled.load(.monotonic)) return error.Cancelled;
             self.fmt.prefetchLayer(li + 1);
             if (self.isPle(li)) try self.applyPle(li, token_id);
-            _ = try self.hcMix(li, "hc_attn", self.hc_inject);
+            try self.hcMix(li, "hc_attn", pair_hc_attn);
+            if (self.captureSlot(li)) |ci| self.stageTap(ci);
             if (self.isQsa(li)) {
                 try self.qsaLayer(li);
             } else {
                 try self.gdnLayer(li);
             }
-            self.hcCombine(self.hidden2, self.hc_inject);
-            _ = try self.hcMix(li, "hc_ffn", self.hc_inject);
+            self.hcCombine(self.hidden2);
+            try self.hcMix(li, "hc_ffn", pair_hc_ffn);
             try self.moeLayer(li);
-            self.hcCombine(self.hidden2, self.hc_inject);
+            self.hcCombine(self.moe_out);
         }
+        // The next step's embToken writes res_hc on the CPU.
+        self.be.sync();
+        self.commitCapture(self.kv_seq_len, 1);
         self.shiftPleHist(token_id);
         self.kv_seq_len += 1;
         if (!want_logits) return 0;
@@ -1354,11 +2031,130 @@ pub const Qwen4ExpModel = struct {
     /// returns 0 and changes nothing.
     pub fn prefill(self: *Qwen4ExpModel, token_ids: []const u32) model_mod.ForwardError!u32 {
         if (token_ids.len == 0) return 0;
+        if (self.bt.res.len > 0) {
+            var i: usize = 0;
+            while (i < token_ids.len) {
+                const c = @min(batch_cap, token_ids.len - i);
+                const last = i + c == token_ids.len;
+                try self.stepBatch(token_ids[i..][0..c], if (last) .last else .none, &.{});
+                i += c;
+            }
+            return math_ops.argmax(self.logits_buf);
+        }
         var i: usize = 0;
         while (i + 1 < token_ids.len) : (i += 1) {
             _ = try self.step(token_ids[i], false);
         }
         return self.step(token_ids[token_ids.len - 1], true);
+    }
+
+    // ── DFlash2 feature capture ──────────────────────────────────
+
+    /// Capture DFlash2 drafter features for target layers `ids` (sorted,
+    /// unique, `< n_layers - 1`: the tap is layer `id + 1`'s hc_attn mix
+    /// output), keeping the last `capacity` positions. Replaces any previous
+    /// configuration; empty `ids` or zero `capacity` turns capture off.
+    /// Errors: `InvalidModelConfig` on bad ids, `OutOfMemory`.
+    pub fn setCaptureLayers(self: *Qwen4ExpModel, ids: []const u32, capacity: usize) !void {
+        self.clearCapture();
+        if (ids.len == 0 or capacity == 0) return;
+        for (ids, 0..) |id, i| {
+            if (id + 1 >= self.n_layers or (i > 0 and id <= ids[i - 1])) {
+                std.log.err("qwen4exp: capture layer ids must be sorted, unique, < n_layers - 1 (got {any})", .{ids});
+                return error.InvalidModelConfig;
+            }
+        }
+        const a = self.allocator;
+        const e: usize = self.n_embd;
+        const owned = try a.dupe(u32, ids);
+        errdefer a.free(owned);
+        const ring = try a.alloc(f16, ids.len * capacity * e);
+        errdefer a.free(ring);
+        const stage = try self.be.allocKvSlice(a, ids.len * batch_cap * e * @sizeOf(f32));
+        self.capture_ids = owned;
+        self.capture_ring = ring;
+        self.capture_cap = capacity;
+        self.capture_stage = stage;
+        std.log.info("qwen4exp: capturing DFlash2 features at layers {any} (window {d})", .{ ids, capacity });
+    }
+
+    fn clearCapture(self: *Qwen4ExpModel) void {
+        const a = self.allocator;
+        if (self.capture_ids.len > 0) a.free(self.capture_ids);
+        if (self.capture_ring.len > 0) a.free(self.capture_ring);
+        if (self.capture_stage.len > 0) self.be.freeKvSlice(a, self.capture_stage);
+        self.capture_ids = &.{};
+        self.capture_ring = &.{};
+        self.capture_stage = &.{};
+        self.capture_cap = 0;
+        self.capture_count = 0;
+    }
+
+    /// First position with a complete capture.
+    pub fn captureBegin(self: *const Qwen4ExpModel) usize {
+        return self.kv_seq_len -| self.capture_count;
+    }
+
+    /// One past the newest captured position.
+    pub fn captureEnd(self: *const Qwen4ExpModel) usize {
+        return self.kv_seq_len;
+    }
+
+    /// Write the features for `pos` in [captureBegin, captureEnd) to `dst`
+    /// ([n_capture * n_embd] f32, ordered like the capture ids).
+    pub fn readFeatures(self: *const Qwen4ExpModel, pos: usize, dst: []f32) void {
+        std.debug.assert(pos >= self.captureBegin() and pos < self.captureEnd());
+        const e: usize = self.n_embd;
+        const slot = pos % self.capture_cap;
+        for (0..self.capture_ids.len) |ci| {
+            const src = self.capture_ring[(ci * self.capture_cap + slot) * e ..][0..e];
+            for (dst[ci * e ..][0..e], src) |*d, s| d.* = s;
+        }
+    }
+
+    /// Capture index whose tap is layer `li`, or null.
+    fn captureSlot(self: *const Qwen4ExpModel, li: u32) ?usize {
+        if (li == 0 or self.capture_ids.len == 0) return null;
+        return std.mem.findScalar(u32, self.capture_ids, li - 1);
+    }
+
+    fn captureStage(self: *Qwen4ExpModel, ci: usize, t: usize) [*]f32 {
+        const stage: []f32 = @alignCast(std.mem.bytesAsSlice(f32, self.capture_stage));
+        return stage[(ci * batch_cap + t) * self.n_embd ..].ptr;
+    }
+
+    /// Stage the single-token tap in `hidden2` without a sync where the
+    /// backend can copy on the device.
+    fn stageTap(self: *Qwen4ExpModel, ci: usize) void {
+        const e: usize = self.n_embd;
+        const dst = self.captureStage(ci, 0);
+        switch (self.be) {
+            inline else => |be| {
+                if (comptime @hasDecl(@TypeOf(be.*), "copyF32")) {
+                    be.copyF32(self.hidden2.ptr, dst, e);
+                } else {
+                    be.sync();
+                    @memcpy(dst[0..e], self.hidden2);
+                }
+            },
+        }
+    }
+
+    /// Move `n` staged tokens at positions `base..` into the ring. Call
+    /// after the sync that finishes the step.
+    fn commitCapture(self: *Qwen4ExpModel, base: usize, n: usize) void {
+        if (self.capture_ids.len == 0) return;
+        const e: usize = self.n_embd;
+        for (0..n) |t| {
+            const slot = (base + t) % self.capture_cap;
+            for (0..self.capture_ids.len) |ci| {
+                const dst = self.capture_ring[(ci * self.capture_cap + slot) * e ..][0..e];
+                for (dst, self.captureStage(ci, t)[0..e]) |*d, s| d.* = @floatCast(s);
+            }
+        }
+        // Every position below kv_seq_len was captured when it ran; a rewind
+        // keeps them and the re-run overwrites the same slots.
+        self.capture_count = @min(self.capture_count + n, self.capture_cap);
     }
 };
 

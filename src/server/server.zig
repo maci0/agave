@@ -752,7 +752,7 @@ const Server = struct {
     /// Caller must hold self.mutex.
     fn publishCachedPromptIds(self: *Server, token_ids: []const u32, n_visual: u32) void {
         self.clearCachedPromptIds();
-        if (!prefixCacheApplies(n_visual)) return;
+        if (!prefixCacheApplies(n_visual, self.model.ssmStateBytes())) return;
         // Scheduled requests rewrite the KV cache between direct-path requests
         // and never update this memo, so with a scheduler running a later
         // direct-path prefix hit would reuse KV that no longer holds the prefix.
@@ -1176,9 +1176,11 @@ fn invalidateKvBookkeeping() void {
 /// placeholders are the same IDs for every image, so a prompt with an image
 /// must neither read nor publish it: two different images behind an identical
 /// token sequence would share KV, and the answer would come from the earlier
-/// request's picture. Text prompts keep the full prefix reuse.
-fn prefixCacheApplies(n_visual: u32) bool {
-    return n_visual == 0;
+/// request's picture. A model with recurrent state (`ssm_state_bytes > 0`)
+/// is excluded too: rewinding to the prefix leaves that state at the end of
+/// the previous request. Other text prompts keep the full prefix reuse.
+fn prefixCacheApplies(n_visual: u32, ssm_state_bytes: usize) bool {
+    return n_visual == 0 and ssm_state_bytes == 0;
 }
 
 /// Acquire the scheduler's model mutex so direct-path forward loops
@@ -5289,7 +5291,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     // those tokens (KV cache already has them). Roll back KV to the shared prefix
     // length and only process new tokens.
     var prefix_len: usize = 0;
-    if (actual_reset and prefixCacheApplies(n_visual) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
+    if (actual_reset and prefixCacheApplies(n_visual, model.ssmStateBytes()) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
         const max_match = @min(g_server.cached_prompt_ids.len, token_ids.len);
         while (prefix_len < max_match and g_server.cached_prompt_ids[prefix_len] == token_ids[prefix_len]) {
             prefix_len += 1;
@@ -7583,7 +7585,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
 
     // Prompt prefix caching (streaming): reuse KV cache for shared prefix
     var s_prefix_len: usize = 0;
-    if (prefixCacheApplies(n_visual) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
+    if (prefixCacheApplies(n_visual, model.ssmStateBytes()) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
         const s_max_match = @min(g_server.cached_prompt_ids.len, token_ids.len);
         while (s_prefix_len < s_max_match and g_server.cached_prompt_ids[s_prefix_len] == token_ids[s_prefix_len]) {
             s_prefix_len += 1;
@@ -9515,13 +9517,15 @@ test "Utf8Holdback releases invalid continuation raw like batch decode" {
     try std.testing.expectEqualStrings("z", pieces.body);
 }
 
-test "prefixCacheApplies excludes prompts that carried an image" {
+test "prefixCacheApplies excludes image prompts and recurrent-state models" {
     // Image placeholders are the same token IDs for every image, so a
     // prompt with visual embeddings must never read or publish the KV
     // prefix memo; two different images would otherwise share KV.
-    try std.testing.expect(prefixCacheApplies(0));
-    try std.testing.expect(!prefixCacheApplies(1));
-    try std.testing.expect(!prefixCacheApplies(256));
+    try std.testing.expect(prefixCacheApplies(0, 0));
+    try std.testing.expect(!prefixCacheApplies(1, 0));
+    try std.testing.expect(!prefixCacheApplies(256, 0));
+    // Rewinding to a prefix cannot rewind DeltaNet/SSM state.
+    try std.testing.expect(!prefixCacheApplies(0, 64));
 }
 
 test "Conversation.freeMessages releases tool_call_id" {

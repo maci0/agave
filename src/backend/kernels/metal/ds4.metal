@@ -3,6 +3,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// hd=512 fits one 8-row K/V block in 32KB threadgroup memory.
+constant uint ds4_sdpa_block_size = 8;
+constant uint ds4_sdpa_max_hd = 512;
+constant float ds4_sparse_v_threshold = 1e-6f;  // Skip V positions with negligible softmax weight
+
 // Forward-declare turbo dequant (defined in sdpa.metal via common include)
 // We inline the dequant logic here to avoid cross-file linkage issues.
 

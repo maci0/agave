@@ -683,6 +683,10 @@ pub fn verifySequential(
 ) SpecResult {
     if (state.n_draft == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
     rewindTarget(state, target_model, pre_draft_pos);
+    // Penalties read the logits of every position; the batch keeps only argmaxes.
+    if (!pen.active()) {
+        if (verifyBatch(state, target_model, draft_model, last_accepted_token, pre_draft_pos)) |r| return r;
+    }
     var accepted: u32 = 0;
 
     for (0..state.n_draft) |i| {
@@ -707,6 +711,38 @@ pub fn verifySequential(
         return abortRound(state, target_model, draft_model, state.n_draft, pre_draft_pos, last_accepted_token);
     };
     return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, greedyWithPenalties(target_model, pen, bonus));
+}
+
+/// Greedy verify of `[last, drafts...]` in one `forwardBatch`. Null when the
+/// target has no multi-token forward. A rejected draft leaves the cache past
+/// the accepted prefix: the target keeps the `accepted + 1` tokens the
+/// sequential path would have run through its batch checkpoints
+/// (`keepBatchPrefix`), or else rewinds and replays them.
+fn verifyBatch(state: *SpecState, target_model: *Model, draft_model: *Model, last_accepted_token: u32, pre_draft_pos: usize) ?SpecResult {
+    const n: usize = state.n_draft;
+    var toks: [max_draft_tokens + 1]u32 = undefined;
+    var outs: [max_draft_tokens + 1]u32 = undefined;
+    toks[0] = last_accepted_token;
+    @memcpy(toks[1..][0..n], state.draft_tokens[0..n]);
+    const ran = target_model.forwardBatch(toks[0 .. n + 1], outs[0 .. n + 1]) catch |err| {
+        std.log.warn("spec verify: batched forward failed: {s}", .{@errorName(err)});
+        rewindTarget(state, target_model, pre_draft_pos);
+        return abortRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+    };
+    if (!ran) return null;
+    var accepted: u32 = 0;
+    while (accepted < n and outs[accepted] == state.draft_tokens[accepted]) accepted += 1;
+    if (accepted < n and !target_model.keepBatchPrefix(accepted + 1)) {
+        rewindTarget(state, target_model, pre_draft_pos);
+        var replay_outs: [max_draft_tokens + 1]u32 = undefined;
+        const replay = toks[0 .. accepted + 1];
+        _ = target_model.forwardBatch(replay, replay_outs[0..replay.len]) catch |err| {
+            std.log.warn("spec verify: batched replay failed: {s}", .{@errorName(err)});
+            rewindTarget(state, target_model, pre_draft_pos);
+            return abortRound(state, target_model, draft_model, 0, pre_draft_pos, last_accepted_token);
+        };
+    }
+    return finishRound(state, target_model, draft_model, accepted, pre_draft_pos, outs[accepted]);
 }
 
 /// Rejection sampling verification (Leviathan et al. 2023).
@@ -1213,6 +1249,112 @@ test "verify bonus failure reports the last draft as next, not accepted" {
     const r = verifySequential(&s, &model, &model, 1, 10, .{});
     try std.testing.expectEqual(@as(u32, 1), r.accepted);
     try std.testing.expectEqual(@as(usize, 10 + r.accepted + 1), model.kvSeqLen());
+}
+
+/// Hybrid-model mock with a multi-token forward that predicts `tok + 1`.
+const BatchMock = struct {
+    eos_token_id: u32 = 42,
+    vocab_size: u32 = 64,
+    n_layers: u32 = 1,
+    n_embd: u32 = 4,
+    n_head: u32 = 1,
+    n_head_kv: u32 = 1,
+    kv_seq_len: usize = 10,
+    logits_buf: []f32 = &.{},
+    cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    be: struct {
+        pub fn setThreadContext(_: *@This()) void {}
+    } = .{},
+    /// Tokens run since the last restore; a rewind must put it back.
+    ssm_state: u32 = 0,
+    batch_calls: u32 = 0,
+    /// Whether `keepBatchPrefix` succeeds (a model with batch checkpoints).
+    keeps: bool = false,
+    /// `ssm_state` before the last `forwardBatch`.
+    batch_base: u32 = 0,
+
+    pub fn forward(_: *BatchMock, _: u32) @import("../models/model.zig").ForwardError!u32 {
+        return error.MissingTensor; // verify must take the batched path
+    }
+    pub fn forwardBatch(self: *BatchMock, toks: []const u32, out: []u32) @import("../models/model.zig").ForwardError!void {
+        for (toks, out) |t, *o| o.* = t + 1;
+        self.batch_base = self.ssm_state;
+        self.kv_seq_len += toks.len;
+        self.ssm_state += @intCast(toks.len);
+        self.batch_calls += 1;
+    }
+    pub fn keepBatchPrefix(self: *BatchMock, keep: usize) bool {
+        if (!self.keeps) return false;
+        self.kv_seq_len -= self.ssm_state - self.batch_base - keep;
+        self.ssm_state = self.batch_base + @as(u32, @intCast(keep));
+        return true;
+    }
+    pub fn prefill(_: *BatchMock, _: []const u32) @import("../models/model.zig").ForwardError!u32 {
+        return 0;
+    }
+    pub fn resetCache(_: *BatchMock) void {}
+    pub fn cancel(_: *BatchMock) void {}
+    pub fn getBlockTable(_: *BatchMock) []const u32 {
+        return &.{};
+    }
+    pub fn ssmStateBytes(_: *const BatchMock) usize {
+        return @sizeOf(u32);
+    }
+    pub fn saveSsmState(self: *const BatchMock, buf: []u8) usize {
+        @memcpy(buf[0..@sizeOf(u32)], std.mem.asBytes(&self.ssm_state));
+        return @sizeOf(u32);
+    }
+    pub fn restoreSsmState(self: *BatchMock, snapshot: []const u8) void {
+        @memcpy(std.mem.asBytes(&self.ssm_state), snapshot);
+    }
+};
+
+test "batched verify replays only the accepted prefix on a rejection" {
+    var mock = BatchMock{};
+    var model = Model.from(BatchMock, &mock);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    try s.reserveSsmRewind(std.testing.allocator, &model);
+    s.beginRound(&model);
+    // Last token 1 predicts 2, 3; the third draft (9) misses 4.
+    s.n_draft = 4;
+    s.draft_tokens[0..4].* = .{ 2, 3, 9, 10 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 2), r.accepted);
+    try std.testing.expectEqual(@as(u32, 4), r.next_token);
+    // Cache and recurrent state hold 1, 2, 3: verify pass plus one replay.
+    try std.testing.expectEqual(@as(usize, 13), model.kvSeqLen());
+    try std.testing.expectEqual(@as(u32, 3), mock.ssm_state);
+    try std.testing.expectEqual(@as(u32, 2), mock.batch_calls);
+}
+
+test "batched verify keeps the accepted prefix from checkpoints without a replay" {
+    var mock = BatchMock{ .keeps = true };
+    var model = Model.from(BatchMock, &mock);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 4;
+    s.draft_tokens[0..4].* = .{ 2, 9, 4, 5 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 1), r.accepted);
+    try std.testing.expectEqual(@as(u32, 3), r.next_token);
+    try std.testing.expectEqual(@as(usize, 12), model.kvSeqLen());
+    try std.testing.expectEqual(@as(u32, 2), mock.ssm_state);
+    try std.testing.expectEqual(@as(u32, 1), mock.batch_calls);
+}
+
+test "batched verify takes the bonus token on full acceptance" {
+    var mock = BatchMock{};
+    var model = Model.from(BatchMock, &mock);
+    var s = try SpecState.init(std.testing.allocator, 4, mock.vocab_size);
+    defer s.deinit(std.testing.allocator);
+    s.n_draft = 3;
+    s.draft_tokens[0..3].* = .{ 2, 3, 4 };
+    const r = verifySequential(&s, &model, &model, 1, 10, .{});
+    try std.testing.expectEqual(@as(u32, 3), r.accepted);
+    try std.testing.expectEqual(@as(u32, 5), r.next_token);
+    try std.testing.expectEqual(@as(usize, 14), model.kvSeqLen());
+    try std.testing.expectEqual(@as(u32, 1), mock.batch_calls);
 }
 
 test "verify keeps the separate drafter's copy of the last accepted token" {

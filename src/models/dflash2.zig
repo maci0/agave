@@ -38,6 +38,35 @@ const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
 /// Largest supported draft block (slots incl. anchor). Published checkpoints
 /// use 8; headroom avoids reallocating fixed scratch for future blocks.
 const max_block_size: usize = 64;
+/// Context positions `ingestContext` projects per weight pass.
+const ingest_chunk: usize = 32;
+/// f32 lanes per SIMD step in the CPU block attention.
+const sdpa_lanes = 8;
+const SdpaVec = @Vector(sdpa_lanes, f32);
+
+inline fn dotF32(a: []const f32, b: [*]const f32) f32 {
+    var acc: SdpaVec = @splat(0);
+    var d: usize = 0;
+    while (d + sdpa_lanes <= a.len) : (d += sdpa_lanes) {
+        const av: SdpaVec = a[d..][0..sdpa_lanes].*;
+        const bv: SdpaVec = b[d..][0..sdpa_lanes].*;
+        acc = @mulAdd(SdpaVec, av, bv, acc);
+    }
+    var s = @reduce(.Add, acc);
+    while (d < a.len) : (d += 1) s += a[d] * b[d];
+    return s;
+}
+
+/// out += w * v over out.len elements.
+inline fn axpyF32(out: []f32, w: f32, v: [*]const f32) void {
+    const wv: SdpaVec = @splat(w);
+    var d: usize = 0;
+    while (d + sdpa_lanes <= out.len) : (d += sdpa_lanes) {
+        const vv: SdpaVec = v[d..][0..sdpa_lanes].*;
+        out[d..][0..sdpa_lanes].* = @mulAdd(SdpaVec, wv, vv, out[d..][0..sdpa_lanes].*);
+    }
+    while (d < out.len) : (d += 1) out[d] += w * v[d];
+}
 
 /// DFlash2 block-diffusion drafter.
 pub const DFlash2Model = struct {
@@ -62,6 +91,9 @@ pub const DFlash2Model = struct {
     conv_group: u32 = 16,
     sel_rank: u32 = 256,
     sel_top_k: u32 = 16,
+    /// Config `is_causal`: block slot i sees block keys 0..i only. False
+    /// (the published Inco AI checkpoints) makes the block fully visible.
+    causal: bool = false,
     /// Target-model layers whose hidden states feed the context injection.
     target_layer_ids: []u32 = &.{},
     input_embedding_scale: f32 = 1.0,
@@ -72,6 +104,9 @@ pub const DFlash2Model = struct {
 
     /// True when loaded from SafeTensors (HF RMSNorm weights need +1 baked).
     is_safetensors: bool = false,
+    /// Config `use_gemma_norm`: RMSNorm scales by (1 + w). An absent key
+    /// keeps the Inco AI convention (true); RadixArk's checkpoint sets false.
+    gemma_norm: bool = true,
     /// True when weights are MLX-quantized (norm shifts already baked).
     is_mlx: bool = false,
 
@@ -121,7 +156,7 @@ pub const DFlash2Model = struct {
     conv_dyn1: []f32 = &.{}, // stage-1 dynamic coefficients [S*K*groups]
     ff_gate: []f32 = &.{}, // MLP gate activations [S*ff]
     ff_up: []f32 = &.{}, // MLP up activations [S*ff]
-    attn_scores: []f32 = &.{}, // SDPA row scratch [(cap+S) capped]
+    attn_scores: []f32 = &.{}, // block attention scores [block_size * n_head][cap + max_block_size]
 
     // ── Selector scratch ─────────────────────────────────────────
     sel_hid: []f32 = &.{}, // projected hidden [S*rank]
@@ -133,9 +168,10 @@ pub const DFlash2Model = struct {
     sel_a_row: []f32 = &.{}, // dequantized predecessor row [rank]
 
     // ── Ingestion scratch ────────────────────────────────────────
-    ing_fused: []f32 = &.{}, // fused context feature [e]
-    ing_k: []f32 = &.{}, // context key [kvd]
-    ing_v: []f32 = &.{}, // context value [kvd]
+    ing_fused: []f32 = &.{}, // fused context features [ingest_chunk][e]
+    ing_k: []f32 = &.{}, // context keys [ingest_chunk][kvd]
+    ing_v: []f32 = &.{}, // context values [ingest_chunk][kvd]
+    ing_pos: []u32 = &.{}, // absolute positions of one ingest chunk or block
 
     /// Returns the generic Model interface for this DFlash2 instance.
     pub fn model(self: *DFlash2Model) model_mod.Model {
@@ -197,16 +233,10 @@ pub const DFlash2Model = struct {
         if (metaFirst(f32, f, &.{ "dflash.final_logit_softcapping", "final_logit_softcapping" })) |v| self.softcap = v;
         if (f.getMetaU32("tokenizer.ggml.eos_token_id")) |v| self.eos_token_id = v;
 
-        // Causality: published DFlash2 checkpoints declare is_causal=false
-        // (bools surface through getMetaU32 as 0/1). A causal (DFlash1-style)
-        // drafter cannot run through this path, fail loudly rather than
-        // drafting silently wrong.
-        if (f.getMetaU32("is_causal")) |causal| {
-            if (causal != 0) {
-                std.log.err("dflash2: checkpoint requests causal drafting (DFlash1 behavior); unsupported", .{});
-                return error.MissingTensor;
-            }
-        }
+        // Block attention mask: is_causal surfaces through getMetaU32 as 0/1.
+        // RadixArk's Qwen4-35B-A3B drafter is causal; Inco AI's are not.
+        if (f.getMetaU32("is_causal")) |causal| self.causal = causal != 0;
+        if (f.getMetaU32("use_gemma_norm")) |g| self.gemma_norm = g != 0;
 
         // MLX detection: any mlx_q probe tensor marks the whole checkpoint.
         {
@@ -377,7 +407,8 @@ pub const DFlash2Model = struct {
         self.conv_dyn1 = try a.alloc(f32, S * k_groups);
         self.ff_gate = try a.alloc(f32, S * ff);
         self.ff_up = try a.alloc(f32, S * ff);
-        self.attn_scores = try a.alloc(f32, self.cap + S);
+        // One score row per (slot, head) attention task (`AttnJob`).
+        self.attn_scores = try a.alloc(f32, S * @as(usize, self.n_head) * (self.cap + max_block_size));
         self.logits_buf = try a.alloc(f32, self.vocab_size);
 
         // Selector scratch.
@@ -389,10 +420,11 @@ pub const DFlash2Model = struct {
         self.sel_b_row = try a.alloc(f32, self.sel_rank);
         self.sel_a_row = try a.alloc(f32, self.sel_rank);
 
-        // Ingestion scratch.
-        self.ing_fused = try a.alloc(f32, e);
-        self.ing_k = try a.alloc(f32, kvd);
-        self.ing_v = try a.alloc(f32, kvd);
+        // Ingestion scratch, `ingest_chunk` positions per weight pass.
+        self.ing_fused = try a.alloc(f32, ingest_chunk * e);
+        self.ing_k = try a.alloc(f32, ingest_chunk * kvd);
+        self.ing_v = try a.alloc(f32, ingest_chunk * kvd);
+        self.ing_pos = try a.alloc(u32, @max(ingest_chunk, max_block_size));
 
         std.log.info(
             "dflash2: {d} layers · hidden {d} · heads {d}/{d}x{d} · block {d} · window {d} · selector top-{d}/rank-{d} · capture layers {any}",
@@ -430,6 +462,7 @@ pub const DFlash2Model = struct {
         }
         if (self.sel_cand.len > 0) a.free(self.sel_cand);
         if (self.sel_unary.len > 0) a.free(self.sel_unary);
+        if (self.ing_pos.len > 0) a.free(self.ing_pos);
     }
 
     // ── Tensor-name resolution ───────────────────────────────────────
@@ -590,14 +623,14 @@ pub const DFlash2Model = struct {
         return buf;
     }
 
-    /// Dequantize one RMSNorm weight. SafeTensors checkpoints store raw HF
-    /// RMSNorm weights (out = x/rms * (1+w)); bake the +1 here. GGUF converters
-    /// and MLX sanitizers pre-bake it.
+    /// Dequantize one RMSNorm weight. SafeTensors checkpoints with
+    /// `gemma_norm` store raw (out = x/rms * (1+w)) weights; bake the +1 here.
+    /// GGUF converters and MLX sanitizers pre-bake it.
     fn dequantNorm(self: *DFlash2Model, t: TensorInfo, n: usize) ![]f32 {
         const buf = try self.allocator.alloc(f32, n);
         errdefer self.allocator.free(buf);
         quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        if (self.is_safetensors and !self.is_mlx) {
+        if (self.gemma_norm and self.is_safetensors and !self.is_mlx) {
             for (buf) |*v| v.* += 1.0;
         }
         return buf;
@@ -674,38 +707,36 @@ pub const DFlash2Model = struct {
         const concat_dim: usize = self.target_layer_ids.len * e;
         const fc = try self.tensor(&.{ "fc.weight", "dflash.fc.weight" }, concat_dim * e, "fusion fc");
 
-        for (0..n_pos) |pi| {
-            const abs_pos = start + pi;
-            if (abs_pos >= self.max_seq_len) return error.KVCacheFull;
+        var done: usize = 0;
+        while (done < n_pos) {
+            const pos0 = start + done;
+            // Positions below max_seq_len are written; the next chunk then
+            // fails, so the ring and the counter stay in agreement.
+            if (pos0 >= self.max_seq_len) return error.KVCacheFull;
             if (self.cancelled.load(.monotonic)) return error.Cancelled;
-            const feat = features[pi * concat_dim ..][0..concat_dim];
+            const c = @min(ingest_chunk, n_pos - done, self.max_seq_len - pos0);
+            for (self.ing_pos[0..c], 0..) |*p, i| p.* = @intCast(pos0 + i);
 
             // Fusion: h_ctx = hidden_norm(fc(concat(features)))
-            model_mod.dispatchGemv(self.be, self.fmt, feat.ptr, fc, self.ing_fused.ptr, e, concat_dim);
-            self.be.sync();
-            self.be.rmsNorm(self.ing_fused.ptr, self.norm_fc.ptr, self.ing_fused.ptr, e, self.rms_eps);
+            self.gemmRows(self.fmt, features[done * concat_dim ..].ptr, fc, self.ing_fused.ptr, c, e, concat_dim);
+            self.be.rmsNormBatched(self.ing_fused.ptr, self.norm_fc.ptr, self.ing_fused.ptr, c, e, self.rms_eps);
 
-            const slot = abs_pos % self.cap;
             for (0..self.n_layers) |li| {
                 const lid: u32 = @intCast(li);
-                const kw = try self.layerTensor(lid, "attn_k");
-                const vw = try self.layerTensor(lid, "attn_v");
-                const ops = [_]backend_mod.GemvOp{
-                    self.makeOp(kw, self.ing_k.ptr, kvd),
-                    self.makeOp(vw, self.ing_v.ptr, kvd),
-                };
-                self.be.gemvMulti(self.ing_fused.ptr, &ops, e);
-                self.be.sync();
+                self.gemmRows(self.fmt, self.ing_fused.ptr, try self.layerTensor(lid, "attn_k"), self.ing_k.ptr, c, kvd, e);
+                self.gemmRows(self.fmt, self.ing_fused.ptr, try self.layerTensor(lid, "attn_v"), self.ing_v.ptr, c, kvd, e);
                 // Per-KV-head k-norm (values are NOT normalized), then RoPE keys.
-                self.be.rmsNormMulti(self.ing_k.ptr, self.norm_k[li].ptr, self.n_head_kv, self.head_dim, self.rms_eps);
-                self.be.rope(self.ing_k.ptr, abs_pos, self.n_head_kv, self.head_dim, self.head_dim, self.rope_theta);
+                self.be.rmsNormMulti(self.ing_k.ptr, self.norm_k[li].ptr, c * self.n_head_kv, self.head_dim, self.rms_eps);
+                self.be.ropeBatched(self.ing_k.ptr, self.ing_pos.ptr, c, self.n_head_kv, self.head_dim, self.head_dim, self.rope_theta);
                 self.be.sync();
-                @memcpy(self.ctx_k[li][slot * kvd ..][0..kvd], self.ing_k[0..kvd]);
-                @memcpy(self.ctx_v[li][slot * kvd ..][0..kvd], self.ing_v[0..kvd]);
+                for (0..c) |i| {
+                    const slot = (pos0 + i) % self.cap;
+                    @memcpy(self.ctx_k[li][slot * kvd ..][0..kvd], self.ing_k[i * kvd ..][0..kvd]);
+                    @memcpy(self.ctx_v[li][slot * kvd ..][0..kvd], self.ing_v[i * kvd ..][0..kvd]);
+                }
             }
-            // Per position, so an error on a later one leaves the ring and
-            // the counter in agreement.
-            self.ctx_count = abs_pos + 1;
+            done += c;
+            self.ctx_count = start + done;
             self.kv_seq_len = self.ctx_count;
         }
     }
@@ -786,18 +817,19 @@ pub const DFlash2Model = struct {
 
         // Selector hidden projections: hid[t] = H(h_slot_{t+1}).
         const hp = try self.tensor(&.{"candidate_selector.hidden_projection.weight"}, rank * e, "selector hidden_projection");
-        for (0..@as(usize, gamma)) |t| {
-            const row = self.blk_h[(t + 1) * e ..][0..e];
-            model_mod.dispatchGemv(self.be, self.fmt, row.ptr, hp, self.sel_hid[t * rank ..].ptr, rank, e);
-        }
-        self.be.sync();
+        self.gemmRows(self.fmt, self.blk_h[e..].ptr, hp, self.sel_hid.ptr, gamma, rank, e);
 
-        // Per-slot logits from the TARGET LM head.
+        // Per-slot logits from the TARGET LM head. Rows sit back to back in
+        // the verifier's buffer; one weight pass covers them all.
         const head = self.target_lm_head.?;
         const t_fmt = self.target_fmt.?;
-        for (0..@as(usize, gamma)) |t| {
-            const row = self.blk_h[(t + 1) * e ..][0..e];
-            model_mod.dispatchGemv(self.be, t_fmt, row.ptr, head, logit_rows[t].ptr, self.vocab_size, e);
+        const vocab: usize = self.vocab_size;
+        var rows_contiguous = true;
+        for (logit_rows[0..gamma], 0..) |row, t| rows_contiguous = rows_contiguous and row.ptr == logit_rows[0].ptr + t * vocab;
+        if (rows_contiguous) {
+            self.gemmRows(t_fmt, self.blk_h[e..].ptr, head, logit_rows[0].ptr, gamma, vocab, e);
+        } else {
+            for (0..@as(usize, gamma)) |t| model_mod.dispatchGemv(self.be, t_fmt, self.blk_h[(t + 1) * e ..].ptr, head, logit_rows[t].ptr, vocab, e);
         }
         self.be.sync();
 
@@ -911,9 +943,7 @@ pub const DFlash2Model = struct {
         const proj = try self.convProj(lid, module);
         const e: usize = self.n_embd;
         const out_dim: usize = 2 * k_groups;
-        for (0..slots) |s| {
-            model_mod.dispatchGemv(self.be, self.fmt, self.blk_h[s * e ..].ptr, proj, self.conv_dyn_rows[s * out_dim ..].ptr, out_dim, e);
-        }
+        self.gemmRows(self.fmt, self.blk_h.ptr, proj, self.conv_dyn_rows.ptr, slots, out_dim, e);
         self.be.sync();
         for (0..slots) |s| {
             const row = self.conv_dyn_rows[s * out_dim ..][0..out_dim];
@@ -931,7 +961,6 @@ pub const DFlash2Model = struct {
         const nkv: usize = self.n_head_kv;
         const qd: usize = nh * hd;
         const kvd: usize = nkv * hd;
-        const heads_per_kv = nh / nkv;
 
         const qw = try self.layerTensor(lid, "attn_q");
         const kw = try self.layerTensor(lid, "attn_k");
@@ -939,42 +968,66 @@ pub const DFlash2Model = struct {
         const ow = try self.layerTensor(lid, "attn_o");
 
         // Q/K/V for all block slots.
-        for (0..slots) |s| {
-            const x = self.cnv_a[s * e ..][0..e];
-            const ops = [_]backend_mod.GemvOp{
-                self.makeOp(qw, self.blk_q.ptr + s * qd, qd),
-                self.makeOp(kw, self.blk_k.ptr + s * kvd, kvd),
-                self.makeOp(vw, self.blk_v.ptr + s * kvd, kvd),
-            };
-            self.be.gemvMulti(x.ptr, &ops, e);
-        }
-        self.be.sync();
+        self.gemmRows(self.fmt, self.cnv_a.ptr, qw, self.blk_q.ptr, slots, qd, e);
+        self.gemmRows(self.fmt, self.cnv_a.ptr, kw, self.blk_k.ptr, slots, kvd, e);
+        self.gemmRows(self.fmt, self.cnv_a.ptr, vw, self.blk_v.ptr, slots, kvd, e);
 
         // Q/K norms + RoPE at absolute block positions.
         self.be.rmsNormMulti(self.blk_q.ptr, self.norm_q[lid].ptr, slots * nh, hd, self.rms_eps);
         self.be.rmsNormMulti(self.blk_k.ptr, self.norm_k[lid].ptr, slots * nkv, hd, self.rms_eps);
-        for (0..slots) |s| {
-            const pos = anchor_pos + s;
-            self.be.rope(self.blk_q.ptr + s * qd, pos, nh, hd, hd, self.rope_theta);
-            self.be.rope(self.blk_k.ptr + s * kvd, pos, nkv, hd, hd, self.rope_theta);
-        }
+        // Whole-buffer RoPE: a per-slot row past a page boundary would bind its
+        // own Metal wrapper and race the norms above (hazards are per wrapper).
+        // `ing_pos` is free here: ingest never runs inside a proposal.
+        for (self.ing_pos[0..slots], 0..) |*p, s| p.* = @intCast(anchor_pos + s);
+        self.be.ropeBatched(self.blk_q.ptr, self.ing_pos.ptr, slots, nh, hd, hd, self.rope_theta);
+        self.be.ropeBatched(self.blk_k.ptr, self.ing_pos.ptr, slots, nkv, hd, hd, self.rope_theta);
         self.be.sync();
 
         // Manual SDPA: queries attend to (context ∪ block) keys. Context keys
         // satisfy the sliding-window constraint positionally; block keys are
-        // fully visible (is_causal=false).
-        const S_ctx = @min(self.cap, self.ctx_count);
-        const oldest = self.ctx_count - S_ctx;
-        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const window: i64 = @intCast(self.sliding_window);
-        const n_keys = S_ctx + slots;
-        const scores = self.attn_scores[0..n_keys];
+        // fully visible, or up to the query slot when `causal`.
+        var job: AttnJob = .{ .m = self, .lid = lid, .anchor_pos = anchor_pos, .slots = slots };
+        if (self.pool) |pool| {
+            pool.parallelFor(slots * nh, 1, &job, AttnJob.run);
+        } else {
+            AttnJob.run(&job, 0, slots * nh);
+        }
 
-        for (0..slots) |si| {
-            const q_abs: i64 = @intCast(anchor_pos + si);
-            for (0..nh) |h| {
+        // Output projection: attention heads were accumulated into blk_attn
+        // (per-slot qd layout); map [S*qd] -> [S*e] into blk_h.
+        self.gemmRows(self.fmt, self.blk_attn.ptr, ow, self.blk_h.ptr, slots, e, qd);
+        self.be.sync();
+    }
+
+    /// One layer's block attention, one task per (slot, head): blk_q against
+    /// the context ring and the block keys, into blk_attn ([slots][qd]).
+    /// Task t owns score row t of attn_scores.
+    const AttnJob = struct {
+        m: *DFlash2Model,
+        lid: u32,
+        anchor_pos: usize,
+        slots: usize,
+
+        fn run(ctx: *anyopaque, begin: usize, end: usize) void {
+            const job: *AttnJob = @ptrCast(@alignCast(ctx));
+            const m = job.m;
+            const hd: usize = m.head_dim;
+            const nh: usize = m.n_head;
+            const qd = nh * hd;
+            const kvd = @as(usize, m.n_head_kv) * hd;
+            const heads_per_kv = nh / m.n_head_kv;
+            const S_ctx = @min(m.cap, m.ctx_count);
+            const oldest = m.ctx_count - S_ctx;
+            const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+            const window: i64 = @intCast(m.sliding_window);
+            const n_keys = S_ctx + job.slots;
+            for (begin..end) |task| {
+                const si = task / nh;
+                const h = task % nh;
+                const scores = m.attn_scores[task * (m.cap + max_block_size) ..][0..n_keys];
+                const q_abs: i64 = @intCast(job.anchor_pos + si);
                 const kv_head = h / heads_per_kv;
-                const q = self.blk_q[si * qd + h * hd ..][0..hd];
+                const q = m.blk_q[si * qd + h * hd ..][0..hd];
                 var max_v: f32 = -std.math.inf(f32);
                 for (0..n_keys) |j| {
                     if (j < S_ctx) {
@@ -983,43 +1036,33 @@ pub const DFlash2Model = struct {
                             scores[j] = -std.math.inf(f32);
                             continue;
                         }
+                    } else if (m.causal and j - S_ctx > si) {
+                        scores[j] = -std.math.inf(f32);
+                        continue;
                     }
-                    const k = self.keyAt(lid, j, S_ctx, kv_head, kvd, hd);
-                    var dot: f32 = 0;
-                    for (0..hd) |d| dot += q[d] * k[d];
-                    const s_val = dot * scale;
+                    const s_val = dotF32(q, m.keyAt(job.lid, j, S_ctx, kv_head, kvd, hd)) * scale;
                     scores[j] = s_val;
                     if (s_val > max_v) max_v = s_val;
                 }
                 var sum: f32 = 0;
-                for (0..n_keys) |j| {
-                    if (scores[j] == -std.math.inf(f32)) continue;
-                    const ex = @exp(scores[j] - max_v);
-                    scores[j] = ex;
-                    sum += ex;
+                for (scores) |*s| {
+                    if (s.* == -std.math.inf(f32)) continue;
+                    s.* = @exp(s.* - max_v);
+                    sum += s.*;
                 }
                 const inv_sum = if (sum > 0) 1.0 / sum else 0;
-                // Head output accumulates into blk_attn ([S*qd] layout);
                 // blk_h stays reserved for the o_proj result.
-                const out_row = self.blk_attn[si * qd + h * hd ..][0..hd];
+                const out_row = m.blk_attn[si * qd + h * hd ..][0..hd];
                 @memset(out_row, 0);
-                for (0..n_keys) |j| {
-                    if (scores[j] == -std.math.inf(f32)) continue;
-                    const w = scores[j] * inv_sum;
+                for (scores, 0..) |s, j| {
+                    if (s == -std.math.inf(f32)) continue;
+                    const w = s * inv_sum;
                     if (w == 0) continue;
-                    const v = self.valueAt(lid, j, S_ctx, kv_head, kvd, hd);
-                    for (0..hd) |d| out_row[d] += w * v[d];
+                    axpyF32(out_row, w, m.valueAt(job.lid, j, S_ctx, kv_head, kvd, hd));
                 }
             }
         }
-
-        // Output projection: attention heads were accumulated into blk_attn
-        // (per-slot qd layout); map [S*qd] -> [S*e] into blk_h.
-        for (0..slots) |s| {
-            model_mod.dispatchGemv(self.be, self.fmt, self.blk_attn[s * qd ..].ptr, ow, self.blk_h[s * e ..].ptr, e, qd);
-        }
-        self.be.sync();
-    }
+    };
 
     inline fn keyAt(self: *const DFlash2Model, lid: usize, j: usize, S_ctx: usize, kv_head: usize, kvd: usize, hd: usize) [*]const f32 {
         if (j < S_ctx) {
@@ -1044,18 +1087,10 @@ pub const DFlash2Model = struct {
         const gw = try self.layerTensor(lid, "ffn_gate");
         const uw = try self.layerTensor(lid, "ffn_up");
         const dw = try self.layerTensor(lid, "ffn_down");
-        for (0..slots) |s| {
-            const x = self.cnv_a[s * e ..][0..e];
-            const ops = [_]backend_mod.GemvOp{
-                self.makeOp(gw, self.ff_gate.ptr + s * ff, ff),
-                self.makeOp(uw, self.ff_up.ptr + s * ff, ff),
-            };
-            self.be.gemvMulti(x.ptr, &ops, e);
-        }
+        self.gemmRows(self.fmt, self.cnv_a.ptr, gw, self.ff_gate.ptr, slots, ff, e);
+        self.gemmRows(self.fmt, self.cnv_a.ptr, uw, self.ff_up.ptr, slots, ff, e);
         self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, slots * ff);
-        for (0..slots) |s| {
-            model_mod.dispatchGemv(self.be, self.fmt, self.ff_gate[s * ff ..].ptr, dw, self.blk_attn[s * e ..].ptr, e, ff);
-        }
+        self.gemmRows(self.fmt, self.ff_gate.ptr, dw, self.blk_attn.ptr, slots, e, ff);
         self.be.sync();
     }
 
@@ -1071,6 +1106,17 @@ pub const DFlash2Model = struct {
 
     fn makeOp(self: *const DFlash2Model, t: TensorInfo, y: [*]f32, n: usize) backend_mod.GemvOp {
         return model_mod.makeGemvOp(self.fmt, t, y, n, 0);
+    }
+
+    /// y[r] = W . x[r] for `rows` contiguous rows (x rows `k` apart, y rows
+    /// `n` apart) in one weight pass through `be.gemm`. MLX and NVFP4 weights
+    /// need `dispatchGemv`'s companion tensors, so they loop it per row.
+    fn gemmRows(self: *DFlash2Model, fmt: Format, x: [*]const f32, t: TensorInfo, y: [*]f32, rows: usize, n: usize, k: usize) void {
+        if (self.is_mlx or t.dtype == .nvfp4 or t.dtype == .mlx_q) {
+            for (0..rows) |r| model_mod.dispatchGemv(self.be, fmt, x + r * k, t, y + r * n, n, k);
+            return;
+        }
+        self.be.gemm(x, .{ .data = t.data_ptr, .dtype = t.dtype }, y, rows, n, k);
     }
 };
 

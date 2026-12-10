@@ -110,6 +110,8 @@ pub const Model = struct {
     pub const VTable = struct {
         forward: *const fn (self: *anyopaque, token_id: u32) ForwardError!u32,
         prefill: *const fn (self: *anyopaque, token_ids: []const u32) ForwardError!u32,
+        forward_batch: *const fn (self: *anyopaque, token_ids: []const u32, out: []u32) ForwardError!bool,
+        keep_batch_prefix: *const fn (self: *anyopaque, keep: usize) bool,
         forward_tree: *const fn (self: *anyopaque, token_ids: []const u32, position_ids: []const u32, ancestor_masks: [*]const [8]u64, n_nodes: u32) ForwardError!void,
         tree_logits: *const fn (self: *anyopaque, node_i: u32) u32,
         reset_cache: *const fn (self: *anyopaque) void,
@@ -189,6 +191,21 @@ pub const Model = struct {
             .prefill = @ptrCast(&struct {
                 fn call(self: *T, token_ids: []const u32) ForwardError!u32 {
                     return self.prefill(token_ids);
+                }
+            }.call),
+            .forward_batch = @ptrCast(&struct {
+                fn call(self: *T, token_ids: []const u32, out: []u32) ForwardError!bool {
+                    if (comptime @hasDecl(T, "forwardBatch")) {
+                        try self.forwardBatch(token_ids, out);
+                        return true;
+                    }
+                    return false;
+                }
+            }.call),
+            .keep_batch_prefix = @ptrCast(&struct {
+                fn call(self: *T, keep: usize) bool {
+                    if (comptime @hasDecl(T, "keepBatchPrefix")) return self.keepBatchPrefix(keep);
+                    return false;
                 }
             }.call),
             .forward_tree = @ptrCast(&struct {
@@ -445,6 +462,22 @@ pub const Model = struct {
     /// populating the KV cache. Returns the predicted next-token ID.
     pub fn prefill(self: Model, token_ids: []const u32) ForwardError!u32 {
         return self.vtable.prefill(self.ptr, token_ids);
+    }
+
+    /// Run `token_ids` at the next KV positions, as `forward` on each in turn
+    /// would, and write the argmax after each token to `out` (same length).
+    /// `getLogits` then holds the last token's logits. Returns false, with
+    /// nothing run, when the model has no multi-token forward.
+    pub fn forwardBatch(self: Model, token_ids: []const u32, out: []u32) ForwardError!bool {
+        std.debug.assert(out.len == token_ids.len);
+        return self.vtable.forward_batch(self.ptr, token_ids, out);
+    }
+
+    /// After `forwardBatch(toks, ...)`, keep only `toks[0..keep]` in the
+    /// caches and recurrent state without recomputing. False, with nothing
+    /// changed, when the model kept no checkpoint for it; rewind and replay.
+    pub fn keepBatchPrefix(self: Model, keep: usize) bool {
+        return self.vtable.keep_batch_prefix(self.ptr, keep);
     }
 
     /// Batch tree forward: process B tree nodes through all layers using batched

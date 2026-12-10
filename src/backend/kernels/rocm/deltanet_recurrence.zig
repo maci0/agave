@@ -19,13 +19,16 @@ export fn deltanet_recurrence_kernel(
     head_v_dim: u32,
     q_scale: f32,
     rms_eps: f32,
+    k_head_tiled: u32,
+    out_gate_sigmoid: u32,
 ) callconv(.kernel) void {
     const h = cu.blockIdx();
     if (h >= num_v_heads) return;
 
     const decay = @exp(gate_vals[h]);
     const beta_h = beta_vals[h];
-    const kh = if (num_k_heads == 0 or num_v_heads == 0) 0 else h * num_k_heads / num_v_heads;
+    // Grouped: HF repeat_interleave (h * n_k / n_v). Tiled: ggml broadcast (h % n_k).
+    const kh = if (num_k_heads == 0 or num_v_heads == 0) 0 else if (k_head_tiled != 0) h % num_k_heads else h * num_k_heads / num_v_heads;
     const s_off = h * head_v_dim * head_k_dim;
     const k_base = kh * head_k_dim;
 
@@ -57,8 +60,8 @@ export fn deltanet_recurrence_kernel(
     for (0..head_v_dim) |vi| {
         const normed = output[off + vi] * ssm_norm_w[vi] * inv_rms;
         const z = z_buf[off + vi];
-        const silu_z = z / (1.0 + @exp(-z));
-        output[off + vi] = normed * silu_z;
+        const sig = 1.0 / (1.0 + @exp(-z));
+        output[off + vi] = normed * (if (out_gate_sigmoid != 0) sig else z * sig);
     }
 }
 

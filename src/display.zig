@@ -172,6 +172,8 @@ pub const ModelInfo = struct {
     format_name: []const u8 = "", // "GGUF v3", "SafeTensors"
     mtp_depth: u32 = 0,
     has_vision: bool = false,
+    /// GGUF `tokenizer.ggml.pre`, "" when absent. Borrowed from the format.
+    tokenizer_pre: []const u8 = "",
 
     /// Bits per weight: file_size * 8 / n_params. Returns 0 when n_params is 0.
     pub fn bitsPerWeight(self: ModelInfo) f32 {

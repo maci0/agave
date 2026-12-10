@@ -43,6 +43,7 @@ pub fn embLookup(data: [*]const u8, dtype: DType, token_id: u32, output: [*]f32,
     switch (dtype) {
         .q4_0 => embQ4_0(data, token_id, output, dim),
         .q5_0 => embQ5_0(data, token_id, output, dim),
+        .q5_1 => quant.dequantToF32(output[0..dim], data + token_id * quant.gemvRowBytes(.q5_1, dim), .q5_1, dim),
         .q8_0 => embQ8_0(data, token_id, output, dim),
         .q6_k => embQ6_K(data, token_id, output, dim),
         .mxfp4 => embMXFP4(data, token_id, output, dim),

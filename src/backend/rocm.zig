@@ -1452,6 +1452,15 @@ pub const RocmBackend = struct {
     }
 
     /// Commit pending GPU work and download results to host.
+    /// Whether `gemv` has a kernel for `dt`. False exactly for the codebook
+    /// dtypes its dispatch panics on; a model routes those to the CPU.
+    pub fn hasGemvKernel(_: *const RocmBackend, dt: backend_mod.DType) bool {
+        return switch (dt) {
+            .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => false,
+            else => true,
+        };
+    }
+
     pub fn sync(self: *RocmBackend) void {
         self.flushActivations();
     }
@@ -1934,6 +1943,8 @@ pub const RocmBackend = struct {
         var hvd_u: u32 = @intCast(hvd);
         var q_sc: f32 = p.q_scale;
         var eps: f32 = p.rms_eps;
+        var tiled: u32 = @intFromBool(p.k_head_tiled);
+        var gate_sigmoid: u32 = @intFromBool(p.out_gate_sigmoid);
 
         var params = [_]?*anyopaque{
             @ptrCast(&d_q),    @ptrCast(&d_k),     @ptrCast(&d_v),
@@ -1941,6 +1952,8 @@ pub const RocmBackend = struct {
             @ptrCast(&d_norm), @ptrCast(&d_state), @ptrCast(&d_out),
             @ptrCast(&nvh),    @ptrCast(&nkh),     @ptrCast(&hkd_u),
             @ptrCast(&hvd_u),  @ptrCast(&q_sc),    @ptrCast(&eps),
+            @ptrCast(&tiled),
+            @ptrCast(&gate_sigmoid),
         };
         self.launch(self.fn_deltanet_recurrence, @intCast(num_v), 1, 0, &params);
     }

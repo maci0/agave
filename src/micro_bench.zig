@@ -48,6 +48,9 @@ const default_warmup_ms: u64 = 200;
 /// Sustained warmup before sampling, set once from `--warmup-ms` at startup
 /// and read only by `collectTiming`.
 var warmup_ns: u64 = default_warmup_ms * std.time.ns_per_ms;
+/// GEMV or GEMM calls queued per sync, set once from `--batch`. `collectTiming`
+/// reports time per call, which then excludes the per-sync submit and wait.
+var gemv_batch: usize = 1;
 /// Device and driver the timed backend actually answered on, copied from
 /// `Backend.backendInfo()` at startup so every result line records which
 /// device its number came from. Empty when the backend reports neither.
@@ -94,6 +97,13 @@ const q3_k_block_bytes = backend_mod.q3_k_block_bytes;
 const q5_k_block_bytes = backend_mod.q5_k_block_bytes;
 const iq4_nl_block_bytes = backend_mod.iq4_nl_block_bytes;
 const iq4_xs_block_bytes = backend_mod.iq4_xs_block_bytes;
+const iq2_xxs_block_bytes = backend_mod.iq2_xxs_block_bytes;
+const iq2_xs_block_bytes = backend_mod.iq2_xs_block_bytes;
+const iq2_s_block_bytes = backend_mod.iq2_s_block_bytes;
+const iq3_xxs_block_bytes = backend_mod.iq3_xxs_block_bytes;
+const iq3_s_block_bytes = backend_mod.iq3_s_block_bytes;
+const iq1_s_block_bytes = backend_mod.iq1_s_block_bytes;
+const iq1_m_block_bytes = backend_mod.iq1_m_block_bytes;
 const tq1_0_block_bytes = backend_mod.tq1_0_block_bytes;
 const tq2_0_block_bytes = backend_mod.tq2_0_block_bytes;
 const quant_group_size = backend_mod.quant_block_elems;
@@ -162,12 +172,22 @@ const Kernel = enum {
     gemv_q5_k,
     gemv_iq4_nl,
     gemv_iq4_xs,
+    gemv_iq2_xxs,
+    gemv_iq2_xs,
+    gemv_iq2_s,
+    gemv_iq3_xxs,
+    gemv_iq3_s,
+    gemv_iq1_s,
+    gemv_iq1_m,
     gemv_tq1_0,
     gemv_tq2_0,
     gemv_fp8_e4m3,
     gemv_fp8_e5m2,
     gemm_q8_0,
     gemm_q4_0,
+    gemm_q4_k,
+    gemm_q5_k,
+    gemm_q6_k,
     rms_norm_batched,
     rope_batched,
     rms_norm_multi,
@@ -319,6 +339,12 @@ fn parseCli(proc_args: std.process.Args) ?CliArgs {
             if (result.iters > max_samples) {
                 eprint("Warning: clamping iters to {d}\n", .{max_samples});
                 result.iters = max_samples;
+            }
+        } else if (getArgValue(args_slice, &i, "--batch")) |v| {
+            gemv_batch = std.fmt.parseInt(usize, v, 10) catch 0;
+            if (gemv_batch == 0) {
+                eprint("Error: --batch must be a positive integer, got '{s}'\n", .{v});
+                std.process.exit(2);
             }
         } else if (std.mem.eql(u8, args_slice[i], "--reupload")) {
             result.reupload = true;
@@ -516,6 +542,8 @@ fn printUsage() void {
         \\  --validate       Re-run the kernel on the CPU backend with the same inputs
         \\                   and report the largest relative difference. Exits non-zero
         \\                   when it exceeds the tolerance, so CI can gate on it
+        \\  --batch <N>      GEMV and GEMM: queue N calls per sync and report time per
+        \\                   call, excluding submit and wait latency [default: 1]
         \\  --reupload       GEMV only: evict the weight before each iteration so the
         \\                   host-to-device transfer is timed too; the difference
         \\                   against a plain run is the upload cost
@@ -619,12 +647,13 @@ fn collectTiming(
     // itself (not only CLI parsing) never reports garbage for no work.
     var samples: [max_samples]u64 = undefined;
     const n = @min(@max(iters, 1), max_samples);
+    const div: u64 = if (runFn == runGemv or runFn == runGemm) gemv_batch else 1;
     var timer = NanoTimer.start();
 
     for (0..n) |i| {
         timer.reset();
         runFn(ctx);
-        samples[i] = timer.read();
+        samples[i] = timer.read() / div;
     }
 
     std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
@@ -838,7 +867,7 @@ fn validateVsCpu(
 }
 
 fn runGemv(ctx: *const BenchCtx) void {
-    ctx.be.gemv(ctx.x.ptr, ctx.td, ctx.y.ptr, ctx.n, ctx.k);
+    for (0..gemv_batch) |_| ctx.be.gemv(ctx.x.ptr, ctx.td, ctx.y.ptr, ctx.n, ctx.k);
     ctx.be.sync();
 }
 
@@ -860,7 +889,7 @@ fn runGemvReupload(ctx: *const BenchCtx) void {
 /// Batched prefill ops. These are the paths a multi-token prefill takes and the
 /// ones no single-token benchmark reaches, so they get their own validation.
 fn runGemm(ctx: *const BenchCtx) void {
-    ctx.be.gemm(ctx.x.ptr, ctx.td, ctx.y.ptr, ctx.n_tok, ctx.n, ctx.k);
+    for (0..gemv_batch) |_| ctx.be.gemm(ctx.x.ptr, ctx.td, ctx.y.ptr, ctx.n_tok, ctx.n, ctx.k);
     ctx.be.sync();
 }
 
@@ -1166,6 +1195,31 @@ fn fillSyntheticQ6_K(buf: []u8, n_rows: usize, k: usize) void {
 /// that harder than a tidy encoding would.
 fn fillSyntheticQuantBytes(buf: []u8) void {
     for (buf, 0..) |*v, i| v.* = @truncate(i % 64);
+}
+
+/// Seed for `fillSyntheticCodebookBytes`; fixed so a failure reproduces.
+const codebook_fill_seed: u64 = 0xc0de;
+/// Byte in an IQ1_M block whose top nibble is the f16 scale's sign and
+/// exponent high bits (scales[3] high byte, ggml block_iq1_m).
+const iq1_m_scale_top_byte: usize = 55;
+/// Clears the f16 sign and exponent MSB so the assembled scale stays finite.
+const iq1_m_scale_top_mask: u8 = 0x3F;
+
+/// Fills codebook (IQ1/IQ2/IQ3) blocks with pseudo-random bytes so every grid
+/// index, high bit, sign and sub-scale field is exercised (the `i % 64` fill
+/// reaches only the low grid indices). The f16 block scale is pinned finite.
+fn fillSyntheticCodebookBytes(buf: []u8, dtype: backend_mod.DType, block_bytes: usize) void {
+    var prng = std.Random.DefaultPrng.init(codebook_fill_seed);
+    prng.random().bytes(buf);
+    var off: usize = 0;
+    while (off + block_bytes <= buf.len) : (off += block_bytes) {
+        if (dtype == .iq1_m) {
+            buf[off + iq1_m_scale_top_byte] &= iq1_m_scale_top_mask;
+        } else {
+            buf[off] = synthetic_scale_byte_0;
+            buf[off + 1] = synthetic_scale_byte_1;
+        }
+    }
 }
 
 /// Constructs a Q4_0 weight buffer with synthetic scale + nibble data.
@@ -1490,6 +1544,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
         .gemv_q5_k,
         .gemv_iq4_nl,
         .gemv_iq4_xs,
+        .gemv_iq2_xxs,
+        .gemv_iq2_xs,
+        .gemv_iq2_s,
+        .gemv_iq3_xxs,
+        .gemv_iq3_s,
+        .gemv_iq1_s,
+        .gemv_iq1_m,
         .gemv_tq1_0,
         .gemv_tq2_0,
         .gemv_fp8_e4m3,
@@ -1502,6 +1563,13 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                 .gemv_q5_k => .{ .dtype = .q5_k, .elems = 256, .bytes = q5_k_block_bytes },
                 .gemv_iq4_nl => .{ .dtype = .iq4_nl, .elems = quant_group_size, .bytes = iq4_nl_block_bytes },
                 .gemv_iq4_xs => .{ .dtype = .iq4_xs, .elems = 256, .bytes = iq4_xs_block_bytes },
+                .gemv_iq2_xxs => .{ .dtype = .iq2_xxs, .elems = 256, .bytes = iq2_xxs_block_bytes },
+                .gemv_iq2_xs => .{ .dtype = .iq2_xs, .elems = 256, .bytes = iq2_xs_block_bytes },
+                .gemv_iq2_s => .{ .dtype = .iq2_s, .elems = 256, .bytes = iq2_s_block_bytes },
+                .gemv_iq3_xxs => .{ .dtype = .iq3_xxs, .elems = 256, .bytes = iq3_xxs_block_bytes },
+                .gemv_iq3_s => .{ .dtype = .iq3_s, .elems = 256, .bytes = iq3_s_block_bytes },
+                .gemv_iq1_s => .{ .dtype = .iq1_s, .elems = 256, .bytes = iq1_s_block_bytes },
+                .gemv_iq1_m => .{ .dtype = .iq1_m, .elems = 256, .bytes = iq1_m_block_bytes },
                 .gemv_tq1_0 => .{ .dtype = .tq1_0, .elems = 256, .bytes = tq1_0_block_bytes },
                 .gemv_tq2_0 => .{ .dtype = .tq2_0, .elems = 256, .bytes = tq2_0_block_bytes },
                 // fp8 is byte-per-element, not blocked; one "block" of one byte.
@@ -1520,7 +1588,10 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             defer page.free(w);
 
             fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
-            fillSyntheticQuantBytes(w);
+            switch (geom.dtype) {
+                .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => fillSyntheticCodebookBytes(w, geom.dtype, geom.bytes),
+                else => fillSyntheticQuantBytes(w),
+            }
 
             var ctx = BenchCtx{ .be = be, .x = x, .y = y, .n = n, .k = k, .td = TensorData{ .data = w.ptr, .dtype = geom.dtype } };
             const timing = if (reupload) collectTiming(runGemvReupload, &ctx, iters) else collectTiming(runGemv, &ctx, iters);
@@ -1584,6 +1655,32 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
             if (validate) validateVsCpu(runGemm, refillNone, &ctx, y, allocator, io, @tagName(kernel), be_name);
             const total_bytes = n * row_bytes + n_tok * (k + n) * @sizeOf(f32);
             emitJson("gemm_q4_0", be_name, timing, computeGbps(total_bytes, timing.min_ns), computeGflops(2 * n_tok * n * k, timing.min_ns), iters);
+        },
+
+        .gemm_q4_k, .gemm_q5_k, .gemm_q6_k => {
+            const geom: struct { dtype: backend_mod.DType, bytes: usize } = switch (kernel) {
+                .gemm_q4_k => .{ .dtype = .q4_k, .bytes = q4_k_block_bytes },
+                .gemm_q5_k => .{ .dtype = .q5_k, .bytes = q5_k_block_bytes },
+                .gemm_q6_k => .{ .dtype = .q6_k, .bytes = q6_k_block_bytes },
+                else => unreachable,
+            };
+            const n_tok = batched_n_tok;
+            const x = try page.alloc(f32, n_tok * k);
+            defer page.free(x);
+            const y = try page.alloc(f32, n_tok * n);
+            defer page.free(y);
+            const row_bytes = @divCeil(k, 256) * geom.bytes;
+            const w = try page.alloc(u8, n * row_bytes);
+            defer page.free(w);
+
+            fillSyntheticF32(x, synthetic_x_mod, synthetic_x_scale, synthetic_x_offset);
+            fillSyntheticQuantBytes(w);
+
+            var ctx = BenchCtx{ .be = be, .x = x, .y = y, .n_tok = n_tok, .n = n, .k = k, .td = TensorData{ .data = w.ptr, .dtype = geom.dtype } };
+            const timing = collectTiming(runGemm, &ctx, iters);
+            if (validate) validateVsCpu(runGemm, refillNone, &ctx, y, allocator, io, @tagName(kernel), be_name);
+            const total_bytes = n * row_bytes + n_tok * (k + n) * @sizeOf(f32);
+            emitJson(@tagName(kernel), be_name, timing, computeGbps(total_bytes, timing.min_ns), computeGflops(2 * n_tok * n * k, timing.min_ns), iters);
         },
 
         .rms_norm_batched => {
