@@ -776,42 +776,23 @@ pub const RequestManager = struct {
 
         // 5. Promote all blocks in running requests' block tables to VRAM (if tiered cache enabled)
         // 6. Prefetch next N blocks during attention compute (if prefetcher enabled)
+        // 7. Execute forward for all running requests.
+        //
+        // Promotion/eviction runs inside the model_mutex block below, not
+        // here: demoteToSsd frees a block's K/V buffers, and a direct-path
+        // handler thread holds that same model_mutex while its forward
+        // reads tiered views. Promoting here, before the mutex is taken,
+        // could free the buffers under a live view (use-after-free). The
+        // prefetchNext calls stay here: they only enqueue work for the
+        // prefetcher worker, which never invalidates a resident block.
         if (self.tiered_cache) |cache| {
-            // Promote failures are counted and reported once per step: the loop
-            // below runs over every running request, so a per-request warn would
-            // emit thousands of lines per second under cache pressure and hide
-            // the rest of the log.
-            var promote_failures: u64 = 0;
-            var first_failed_req: u64 = 0;
-            var first_failed_err: ?anyerror = null;
             for (self.running.items) |req| {
-                // Promote all blocks in this request's block table to VRAM.
-                // batchPromoteToVram takes tier_lock once for the whole table
-                // instead of once per block, and skips blocks already in VRAM.
-                cache.batchPromoteToVram(req.block_table) catch |err| {
-                    if (first_failed_err == null) {
-                        first_failed_req = req.id;
-                        first_failed_err = err;
-                    }
-                    promote_failures += 1;
-                };
-
-                // Prefetch next blocks asynchronously (per D-07: next 2 blocks)
-                // This overlaps SSD I/O with GPU attention compute to hide latency
                 if (self.prefetcher) |*prefetcher| {
                     const current_block_idx = @divFloor(req.kv_position, cache.block_size);
                     prefetcher.prefetchNext(req.block_table, current_block_idx);
                 }
             }
-            if (promote_failures > 0) {
-                self.metrics.recordKvPromoteFailures(promote_failures);
-                std.log.warn("req={d} kv promote: {d} request(s) had a failed block this step (first: {t}); those blocks stay on a slower tier", .{
-                    first_failed_req, promote_failures, first_failed_err.?,
-                });
-            }
         }
-
-        // 7. Execute forward for all running requests.
         // Decode-first scheduling: process all decode requests before prefill.
         // This ensures low TPOT for actively generating requests while new
         // requests' prefill is chunked to avoid blocking.
@@ -841,6 +822,37 @@ pub const RequestManager = struct {
                 }.lessThan);
             }
             self.running_dirty = false;
+
+            // Promote running requests' blocks to VRAM under model_mutex:
+            // eviction inside batchPromoteToVram frees the victim's K/V
+            // buffers, which a direct-path forward (holding this mutex)
+            // may be reading through a tiered view. Promote failures are
+            // counted and reported once per step: this loop runs over every
+            // running request, so a per-request warn would emit thousands
+            // of lines per second under cache pressure and hide the log.
+            if (self.tiered_cache) |cache| {
+                var promote_failures: u64 = 0;
+                var first_failed_req: u64 = 0;
+                var first_failed_err: ?anyerror = null;
+                for (self.running.items) |req| {
+                    // batchPromoteToVram takes tier_lock once for the whole
+                    // table instead of once per block, and skips blocks
+                    // already in VRAM.
+                    cache.batchPromoteToVram(req.block_table) catch |err| {
+                        if (first_failed_err == null) {
+                            first_failed_req = req.id;
+                            first_failed_err = err;
+                        }
+                        promote_failures += 1;
+                    };
+                }
+                if (promote_failures > 0) {
+                    self.metrics.recordKvPromoteFailures(promote_failures);
+                    std.log.warn("req={d} kv promote: {d} request(s) had a failed block this step (first: {t}); those blocks stay on a slower tier", .{
+                        first_failed_req, promote_failures, first_failed_err.?,
+                    });
+                }
+            }
 
             // Handler threads must not write Model.image_embeddings: they race
             // this forward loop. The model keeps one image and one visual

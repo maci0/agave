@@ -111,6 +111,12 @@ pub const SafeTensorsDir = struct {
     /// Set when the plan cannot be built (no layer count, or OOM), so the
     /// per-token prefetchLayer call returns the empty plan without retrying.
     prefetch_plan_unavailable: bool = false,
+    /// Spinlock guarding the lazy `prefetch_plan` build: `prefetchLayer`
+    /// runs inside every forward, and two threads forwarding on a fresh
+    /// loader would otherwise both build (leaking one plan) and race the
+    /// publication store. Plain atomic, not Io.Mutex: the format layer has
+    /// no Io in scope here (same reason as bpe.zig's word cache).
+    prefetch_plan_lock: std.atomic.Value(u8) = .init(0),
 
     /// All tensors across all shards, keyed by their original HuggingFace name.
     tensors: std.StringHashMap(TensorEntry),
@@ -417,6 +423,13 @@ pub const SafeTensorsDir = struct {
     /// converted GGUF header carries); without one there is nothing to walk.
     fn getPrefetchPlanImpl(ptr: *anyopaque) *Format.PrefetchPlan {
         const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
+        if (self.prefetch_plan) |p| return p;
+        if (self.prefetch_plan_unavailable) return &format_mod.empty_prefetch_plan;
+        // Two forwards racing on a fresh loader would both build (leaking
+        // one plan) and race the publication store; build under a spinlock.
+        while (self.prefetch_plan_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
+            std.atomic.spinLoopHint();
+        defer self.prefetch_plan_lock.store(0, .release);
         if (self.prefetch_plan) |p| return p;
         if (self.prefetch_plan_unavailable) return &format_mod.empty_prefetch_plan;
         var n_layers: u32 = 0;
