@@ -103,6 +103,13 @@ jobs:
       - name: Every test-bearing file is collected by a test root
         run: python3 scripts/check-test-collection.py
 
+      # `zig build check` runs this too (build.zig check_step): a test that
+      # does not name its optimize mode, or a timing command that invokes
+      # agave-debug, would pass the test jobs here while failing the
+      # local gate. Same script, so the two gates cannot disagree.
+      - name: Every test names its optimize mode
+        run: python3 scripts/check-build-modes.py
+
       # The product SemVer, read once here and handed to the docker-build job as
       # AGAVE_VERSION. LABEL cannot read files, so an image built without the
       # arg ships org.opencontainers.image.version="dev"; spelling the version

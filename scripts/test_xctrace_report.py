@@ -68,6 +68,7 @@ class ReportGpu(unittest.TestCase):
         proc = run_gpu('<trace><row><duration>100000</duration><formatted-label fmt="gemv_q8_0"/></row></trace>')
         self.assertEqual(proc.returncode, 0)
         self.assertIn("gemv_q8_0", proc.stdout)
+
     def test_empty_labels_export_is_refused(self) -> None:
         proc = run_empty("labels")
         self.assertEqual(proc.returncode, 1)
@@ -77,6 +78,7 @@ class ReportGpu(unittest.TestCase):
         proc = run_empty("hot")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("empty capture is a failure, not a result", proc.stderr)
+
 
 class ReportEmptyCapture(unittest.TestCase):
     def test_empty_hot_export_is_refused(self) -> None:

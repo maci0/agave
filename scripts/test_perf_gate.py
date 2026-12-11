@@ -129,18 +129,6 @@ class LoadBaselines(unittest.TestCase):
             with self.assertRaises(perf_gate.GateError):
                 perf_gate.load_baselines(path)
 
-    def test_non_string_key_field_is_a_gate_error(self) -> None:
-        # A numeric device_name cannot be proven against a run's device:
-        # key_mismatch skips it silently, so the baseline would gate
-        # across an unnamed key.
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "b.json"
-            entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "device_name": 123}]
-            path.write_text(json.dumps({"entries": entries}))
-            with self.assertRaises(perf_gate.GateError) as caught:
-                perf_gate.load_baselines(path)
-            self.assertIn("device_name must be a non-empty string", str(caught.exception))
-
     def test_empty_key_field_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"

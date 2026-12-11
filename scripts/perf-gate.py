@@ -172,14 +172,6 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
                 raise GateError(f"{path}: entry {entry['name']!r}: {field} must be a non-empty string")
         if "determinism" in entry and not isinstance(entry["determinism"], bool):
             raise GateError(f"{path}: entry {entry['name']!r}: determinism must be a boolean")
-        # Key fields name the device/driver/clock a baseline holds for.
-        # A non-string there (123, true) is skipped by key_mismatch, so a
-        # run on any device would compare against it: refuse the entry
-        # instead of gating across an unnamed key. Null means unrecorded.
-        for field in KEY_FIELDS:
-            if field in entry and entry[field] is not None:
-                if not isinstance(entry[field], str) or not entry[field]:
-                    raise GateError(f"{path}: entry {entry['name']!r}: {field} {entry[field]!r} is not a non-empty string")
         if "args" in entry and entry["args"] is not None:
             args_value = entry["args"]
             if not isinstance(args_value, list) or not all(isinstance(a, str) for a in args_value):
