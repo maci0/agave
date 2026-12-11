@@ -132,18 +132,30 @@ echo "Static musl binary ok"
 # GNU_RELRO segment, BIND_NOW flag, non-executable GNU_STACK.
 # Mach-O carries no ELF headers, so this is skipped there; the release
 # checksums cover those binaries instead.
-elf_head="$(docker run --rm --entrypoint head "$image" -c 4 /usr/local/bin/agave | od -An -tx1 | tr -d ' \n')"
+# Host-side: the runtime image ships no binutils (test tooling stays out of
+# every user image), so copy the binary out and readelf it on the runner.
+# CI runners carry binutils; a missing host readelf fails closed.
+if ! command -v readelf >/dev/null 2>&1; then
+    echo "::error::host readelf not found; refusing to pass ELF hardening unverified (install binutils on the runner)" >&2
+    exit 1
+fi
+elf_tmp="$(mktemp -d)"
+trap 'rm -rf "$elf_tmp"' EXIT
+cid="$(docker create "$image")"
+docker cp "$cid:/usr/local/bin/agave" "$elf_tmp/agave" >/dev/null
+docker rm -f "$cid" >/dev/null
+elf_head="$(head -c 4 "$elf_tmp/agave" | od -An -tx1 | tr -d ' \n')"
 if [[ "$elf_head" == "7f454c46" ]]; then
-    machine="$(docker run --rm --entrypoint readelf "$image" -h /usr/local/bin/agave 2>/dev/null || true)"
+    machine="$(readelf -h "$elf_tmp/agave" 2>/dev/null || true)"
     if [[ -z "$machine" ]]; then
-        echo "::error::Runtime image has no readelf to verify ELF hardening; refusing to pass unverified"
+        echo "::error::host readelf failed on the copied binary; refusing to pass unverified" >&2
         exit 1
     fi
     if ! grep -q 'Type:.*DYN' <<<"$machine"; then
         echo "::error::Shipped binary is not PIE (ELF Type is not DYN)"
         exit 1
     fi
-    prog="$(docker run --rm --entrypoint readelf "$image" -lW /usr/local/bin/agave 2>/dev/null || true)"
+    prog="$(readelf -lW "$elf_tmp/agave" 2>/dev/null || true)"
     if ! grep -q 'GNU_RELRO' <<<"$prog"; then
         echo "::error::Shipped binary has no GNU_RELRO segment (partial RELRO at best)"
         exit 1
@@ -152,10 +164,10 @@ if [[ "$elf_head" == "7f454c46" ]]; then
         echo "::error::Shipped binary has an executable GNU_STACK"
         exit 1
     fi
-    dyn="$(docker run --rm --entrypoint readelf "$image" -dW /usr/local/bin/agave 2>/dev/null || true)"
+    dyn="$(readelf -dW "$elf_tmp/agave" 2>/dev/null || true)"
     if ! grep -q 'BIND_NOW' <<<"$dyn"; then
         echo "::error::Shipped binary lacks BIND_NOW (full RELRO)"
         exit 1
     fi
-    echo "Hardening ok: PIE + GNU_RELRO + BIND_NOW + non-exec stack (ELF headers)"
+    echo "Hardening ok: PIE + GNU_RELRO + BIND_NOW + non-exec stack (ELF headers, host readelf)"
 fi

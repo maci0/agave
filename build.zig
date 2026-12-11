@@ -332,6 +332,15 @@ pub fn build(b: *std.Build) void {
     // that path dangling and shipped the UI bundles headerless.
     b.installFile("LICENSE", "share/doc/agave/copyright");
     b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");
+    // `<prefix>/share/agave/version`: the Docker image ships the same file at
+    // /usr/share/agave/version, parsed from build.zig.zon there. A prefix
+    // install landing at a non-default prefix previously had no version file
+    // at all, so the two install formats disagreed on what ships.
+    const version_file = b.addWriteFiles();
+    b.getInstallStep().dependOn(&b.addInstallFile(
+        version_file.add("version", package_version ++ "\n"),
+        "share/agave/version",
+    ).step);
 
     // The systemd backup unit names /usr/local/bin/conv-store-backup.sh,
     // which only the container image put there: a prefix install left the

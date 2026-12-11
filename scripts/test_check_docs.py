@@ -238,6 +238,9 @@ class PackagingInstallTest(unittest.TestCase):
                 'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
                 'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
                 'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+                'b.getInstallStep().dependOn(&b.addInstallFile(\n'
+                '    version_file.add("version", package_version ++ "\\n"),\n'
+                '    "share/agave/version",\n'
                 'b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service");\n'
                 'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
                 '"lib/systemd/system/agave-conv-store-backup.service");\n'
@@ -246,6 +249,7 @@ class PackagingInstallTest(unittest.TestCase):
                 'b.installFile("scripts/systemd/agave-backup-alert@.service", '
                 '"lib/systemd/system/agave-backup-alert@.service");\n'
             ),
+            "man/agave.1": "<install-prefix>/share/doc/agave/copyright\n",
             "LICENSE": "or (at your option) any later version.\n",
         }
         if overrides:
@@ -253,7 +257,9 @@ class PackagingInstallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, text in files.items():
-                (root / rel).write_text(text, encoding="utf-8")
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
             with patch.object(check_docs, "ROOT", root):
                 return check_docs.check_docker_packaging()
 
@@ -265,6 +271,26 @@ class PackagingInstallTest(unittest.TestCase):
         errors = self._errors({"build.zig": build})
         self.assertTrue(any("share/doc/agave/copyright" in e for e in errors), errors)
         self.assertTrue(any("third-party-notices" in e for e in errors), errors)
+
+    def test_missing_prefix_version_file_is_reported(self) -> None:
+        build = (
+            'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
+            'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
+            'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
+            'b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service");\n'
+            'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
+            '"lib/systemd/system/agave-conv-store-backup.service");\n'
+            'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
+            '"lib/systemd/system/agave-conv-store-backup.timer");\n'
+            'b.installFile("scripts/systemd/agave-backup-alert@.service", '
+            '"lib/systemd/system/agave-backup-alert@.service");\n'
+        )
+        errors = self._errors({"build.zig": build})
+        self.assertTrue(any("share/agave/version" in e for e in errors), errors)
+
+    def test_man_page_bare_usr_share_path_is_reported(self) -> None:
+        errors = self._errors({"man/agave.1": "/usr/share/doc/agave/copyright.\n"})
+        self.assertTrue(any("install-prefix" in e for e in errors), errors)
 
     def test_missing_prefix_systemd_unit_is_reported(self) -> None:
         build = (

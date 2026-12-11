@@ -655,6 +655,7 @@ def check_docker_packaging() -> list[str]:
         'b.installFile("LICENSE", "share/doc/agave/copyright")',
         'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md")',
         'b.installFile("man/agave.1", "share/man/man1/agave.1")',
+        '"share/agave/version"',
         'b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service")',
         (
             'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
@@ -671,6 +672,12 @@ def check_docker_packaging() -> list[str]:
     ):
         if want not in build:
             errors.append(f"build.zig: prefix install must ship {want}")
+    man_page = (ROOT / "man" / "agave.1").read_text(encoding="utf-8", errors="replace")
+    if "<install-prefix>/share/doc/agave/copyright" not in man_page:
+        errors.append(
+            "man/agave.1: COPYRIGHT must name <install-prefix>/share/doc/agave/copyright "
+            "(a bare /usr/share/... path is wrong for --prefix installs)"
+        )
     if "HOME=/home/agave" not in dockerfile:
         errors.append("Dockerfile: must set ENV HOME=/home/agave for non-Docker OCI runtimes")
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8", errors="replace")

@@ -191,8 +191,10 @@ ENV LC_ALL=C \
 # DEBIAN_FRONTEND and SOURCE_DATE_EPOCH are build-only: scoping them to the RUN
 # keeps them out of the image env the inference process inherits. LC_ALL and
 # TZ stay in ENV because the process needs them (log timestamps, sort order).
-# curl is only used by HEALTHCHECK (not on the inference hot path); binutils
-# (readelf) lets scripts/check-docker-image.sh verify ELF hardening in-image.
+# curl is only used by HEALTHCHECK (not on the inference hot path). No
+# binutils/readelf here: ELF hardening is verified host-side by
+# scripts/check-docker-image.sh (docker cp + host readelf), so a test tool
+# does not ship in every user's image.
 # Pin UID/GID so compose tmpfs mounts (read_only root) can match ownership.
 # Apt packages come from snapshot.debian.org (not live bookworm) for hermeticity.
 RUN set -eux; \
@@ -206,7 +208,7 @@ RUN set -eux; \
     printf 'deb https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    apt-get install -y --no-install-recommends binutils ca-certificates curl; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -r -g 10001 agave; \
     useradd -r -u 10001 -g agave -d /home/agave -m -s /sbin/nologin agave; \
