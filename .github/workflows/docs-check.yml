@@ -172,7 +172,7 @@ jobs:
           version: "0.12.20"
 
       - name: Install pinned Python
-        run: uv python install 3.12.16
+        run: uv python install 3.12.14
 
       - name: Run docs checks
         run: python3 scripts/check-docs.py

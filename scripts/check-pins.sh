@@ -755,7 +755,7 @@ echo "Uv pin OK: $uv_pin (setup-uv in every workflow job)"
 # floor that doctor.sh and test-python.sh enforce; CI installs the exact
 # patch above the floor so a runner image bump cannot move the suites
 # silently.)
-python_ci_pin="3.12.16"
+python_ci_pin="3.12.14"
 for wf in .github/workflows/*.yml; do
     [[ -e "$wf" ]] || continue
     if grep -q 'python3 scripts/' "$wf"; then

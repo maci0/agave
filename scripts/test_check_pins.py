@@ -430,20 +430,20 @@ class CheckPinsPythonPinTest(unittest.TestCase):
         docs gate on a different Python than ci.yml, silently."""
         docs = self.root / ".github/workflows/docs-check.yml"
         text = docs.read_text(encoding="utf-8")
-        docs.write_text(text.replace("uv python install 3.12.16", "uv python install 3.12.15"), encoding="utf-8")
+        docs.write_text(text.replace("uv python install 3.12.14", "uv python install 3.12.15"), encoding="utf-8")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("docs-check.yml runs 'python3 scripts/...' without 'uv python install 3.12.16'", result.stderr)
+        self.assertIn("docs-check.yml runs 'python3 scripts/...' without 'uv python install 3.12.14'", result.stderr)
 
     def test_python3_without_pinned_install_fails(self) -> None:
         """Dropping the install step leaves the job on the runner image's
         floating python3 while ci.yml ahead of it stays pinned."""
         docs = self.root / ".github/workflows/docs-check.yml"
         text = docs.read_text(encoding="utf-8")
-        docs.write_text(text.replace("run: uv python install 3.12.16", "run: true"), encoding="utf-8")
+        docs.write_text(text.replace("run: uv python install 3.12.14", "run: true"), encoding="utf-8")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("without 'uv python install 3.12.16'", result.stderr)
+        self.assertIn("without 'uv python install 3.12.14'", result.stderr)
 
 
 class CheckPinsActionPinTest(unittest.TestCase):

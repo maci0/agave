@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:39386fe4-4b76-7b52-4518-1b6f67e98b2a",
+  "serialNumber": "urn:uuid:1ab20a5e-f877-f9a7-2a3c-a3551db8bf5c",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -63,10 +63,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:generic/python@3.12.16",
+      "bom-ref": "pkg:generic/python@3.12.14",
       "name": "python",
-      "version": "3.12.16",
-      "purl": "pkg:generic/python@3.12.16",
+      "version": "3.12.14",
+      "purl": "pkg:generic/python@3.12.14",
       "scope": "optional"
     },
     {
