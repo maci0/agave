@@ -154,10 +154,10 @@ def main():
     passed = compare_outputs(agave_output, reference_output)
 
     if passed:
-        print(f"✓ {model_name} on {backend} matches reference")
+        print(f"PASS: {model_name} on {backend} matches reference")
         sys.exit(0)
     else:
-        print(f"✗ {model_name} on {backend} differs from reference", file=sys.stderr)
+        print(f"FAIL: {model_name} on {backend} differs from reference", file=sys.stderr)
         sys.exit(1)
 
 
