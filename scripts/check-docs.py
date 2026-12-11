@@ -292,6 +292,20 @@ def _check_release_section_matches_manifest(changelog: str, product: str) -> lis
     return errors
 
 
+def _unreleased_body(changelog: str) -> str:
+    """Body of `## [Unreleased]`, or empty when the heading is absent.
+
+    The heading precedes every dated section, so it runs to the first dated
+    heading (or, with no dated section, to end of file).
+    """
+    m = re.search(r"^## \[Unreleased\]\n", changelog, re.M)
+    if not m:
+        return ""
+    rest = changelog[m.end():]
+    dated = re.search(r"^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}$", rest, re.M)
+    return rest[: dated.start()] if dated else rest
+
+
 def _check_bump_matches_breaking(changelog: str) -> list[str]:
     """A `### Breaking` entry may not ride a patch release.
 
@@ -300,9 +314,30 @@ def _check_bump_matches_breaking(changelog: str) -> list[str]:
     tracks `-Dversion_patch` upgrades without reading notes keeps the breaking
     one. This is the only check that ties a section's content to its bump;
     every other guard compares strings against the manifest.
+
+    Unreleased breaks get the same heading check at the cut, not before:
+    `_released_sections` reads only dated sections, so a break committed under
+    `[Unreleased]` silently rode a patch cut that moved it into the dated
+    section by hand. Mid-cycle the check cannot know the next version, so it
+    fires only once HEAD itself is tagged `v<product>` (the release commit):
+    then staging a break under `[Unreleased]` means the tagged release either
+    carries it undocumented in a patch, or the tag was cut before the notes
+    moved. The next minor is the lowest version that can carry it.
     """
     errors: list[str] = []
     sections = _released_sections(changelog)
+    tags = _tags_at_head()
+    if sections and tags is not None and re.search(r"^### Breaking", _unreleased_body(changelog), re.M):
+        latest = max((v for v, _ in sections), key=lambda v: [int(p) for p in v.split(".")])
+        parts = latest.split(".")
+        next_minor = f"{parts[0]}.{int(parts[1]) + 1}.0"
+        for tag in tags:
+            if re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+                errors.append(
+                    f"CHANGELOG.md: HEAD is tagged {tag} with a Breaking entry still under "
+                    f"[Unreleased]; move it into a dated section cut as at least {next_minor} "
+                    f"(minor or major bump from [{latest}]), not a patch"
+                )
     prev: str | None = None
     for version, body in sections:
         if prev is not None and re.search(r"^### Breaking", body, re.M):

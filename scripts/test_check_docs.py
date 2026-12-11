@@ -143,6 +143,39 @@ class VersionConsistencyTest(unittest.TestCase):
         errors = self._errors({"CHANGELOG.md": self._changelog("### Breaking\n- A flag was removed.\n", prev="9.8.0")})
         self.assertEqual(errors, [])
 
+    def test_unreleased_breaking_entry_at_a_tagged_head_is_reported(self) -> None:
+        # A break staged under [Unreleased] only condemns the release once
+        # HEAD is tagged at the product version: mid-cycle the next version
+        # is unknown, so the gate stays silent until the cut.
+        changelog = (
+            f"Product version is **{PRODUCT}**\n\n## [Unreleased]\n\n"
+            "### Breaking\n- A flag was removed.\n\n"
+            f"## [9.8.0] - 2026-01-01\n\n### Fixed\n- Something older.\n\n"
+            f"## [{PRODUCT}] - 2026-01-02\n\n### Fixed\n- Something.\n\n"
+            f"[unreleased]: https://example.invalid/compare/v{PRODUCT}...HEAD\n"
+            f"[{PRODUCT}]: https://example.invalid/compare/v9.8.0...v{PRODUCT}\n"
+            "[9.8.0]: https://example.invalid/compare/v0.0.1...v9.8.0\n"
+        )
+        with patch.object(check_docs, "_tags_at_head", return_value=[f"v{PRODUCT}"]):
+            errors = self._errors({"CHANGELOG.md": changelog})
+        self.assertTrue(
+            any("still under [Unreleased]" in e and "9.10.0" in e for e in errors), errors
+        )
+
+    def test_unreleased_breaking_entry_before_any_tag_is_accepted(self) -> None:
+        changelog = FILES["CHANGELOG.md"].replace(
+            "## [Unreleased]\n\n", "## [Unreleased]\n\n### Breaking\n- A flag was removed.\n\n"
+        )
+        with patch.object(check_docs, "_tags_at_head", return_value=[]):
+            errors = self._errors({"CHANGELOG.md": changelog})
+        self.assertEqual(errors, [])
+
+    def test_unreleased_without_a_breaking_entry_is_accepted(self) -> None:
+        changelog = FILES["CHANGELOG.md"].replace(
+            "## [Unreleased]\n\n", "## [Unreleased]\n\n### Fixed\n- A crash.\n\n"
+        )
+        self.assertEqual(self._errors({"CHANGELOG.md": changelog}), [])
+
     def test_patch_release_without_a_breaking_entry_is_accepted(self) -> None:
         errors = self._errors({"CHANGELOG.md": self._changelog("### Fixed\n- A crash.\n", prev="9.9.8")})
         self.assertEqual(errors, [])

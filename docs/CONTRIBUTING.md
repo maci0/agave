@@ -639,7 +639,7 @@ Add user-facing entries under `## [Unreleased]` before merge, written for operat
 7. Run `python3 scripts/check-docs.py`, which enforces:
    - SemVer alignment across `build.zig.zon` and all 8 restated/stamped files above;
    - Every `[X.Y.Z]` section has a link definition, `[unreleased]` compares against `v<version>`, `.version` has a dated section, and no section is dated above `.version`;
-   - `### Breaking` cannot ride a patch bump (cut as minor);
+   - `### Breaking` cannot ride a patch bump (cut as minor); a `### Breaking` note still under `[Unreleased]` at a tagged HEAD (`v<version>`) is reported, so move it into the dated section at or above the next minor before tagging;
    - Any HEAD tag matching `v[0-9]+.[0-9]+.[0-9]+` equals `.version` (milestone tags like `v1.0` are exempt);
    - Every `cli_specs` flag is in the README CLI Options block; every model `-Denable-*` is in README, `Dockerfile`, and the Gemma4-only Compose override.
 

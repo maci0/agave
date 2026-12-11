@@ -11,9 +11,22 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Breaking
+- Distributed TCP inference now requires a shared secret. `agave` started with `--disagg`, `--peers`, `--tp` above 1, or `--pp` above 1 over TCP (any transport except pure `--transport shm`) exits 2 unless `--peer-token` or `AGAVE_PEER_TOKEN` supplies at least 16 characters; set the same token on every rank. Before, unauthenticated ranks joined over TCP and UDP discovery. Same-host shared memory (`--transport shm`) is unchanged.
+- Extra positional arguments are now a usage error (exit 2) instead of a warning with exit 0. Before, `agave model.gguf prompt extra-words` dropped the extra words and generated; `agave --version extra` and `agave help --version extra` printed the version. Now both exit 2 (`Error: unexpected argument '...'`). Quote a multi-word prompt as one argument. Invalid `--color` values on the `version` and `schema` subcommands, a `--color`/`--no-color` pair before the command, and any argument after `--` on `agave version` likewise exit 2 instead of being silently dropped, and `--output` errors now end with `Run 'agave --help' for more information.` before exiting 2.
+- `--port` / `AGAVE_PORT` values 49454, 49455, and 49456 are now rejected at parse time (`.. is reserved for distributed inference`). Before, such a port passed parsing and collided at bind. Pick a different `--port` (the default stays 49453) or unset `AGAVE_PORT`.
+- Tool calls whose `arguments` break a declared `enum` in the tool's `parameters` schema are now dropped before dispatch, where before `enum` was ignored and such calls reached the caller. Enums that cannot be read (not an array, empty, or over 64 values at a level) still pass through, so only a provable mismatch is dropped. The same pass now also covers nested objects, as with `required` / `type` (see 0.17.0).
+- Idempotency replays and duplicate-key retries on ledgered routes now increment only `agave_requests_replayed_total` (and `requests_replayed` in `/health`), where before they also incremented `requests_total` and the client-error outcome counters. A metrics reader that counted a retry as a new request or a failure must read the replay counter instead; work itself still runs once.
+
+### Added
+- `--peer-token <KEY>` and `AGAVE_PEER_TOKEN` (at least 16 characters, the environment variable wins) authenticate TP/PP/disagg peers over TCP; see Breaking above.
+- Prompt JSON (`-o json` generation output) now carries `build_mode`, `device_name`, `driver_version`, and `clock_level` (`"unpinned"`) beside `tok_per_sec`, matching `--benchmark` JSON. A reader exact-matching the JSON object must accept the new fields.
+- `POST /v1/systemone` now honors `X-Request-Id` idempotency: a keyed retry after a lost response replays the recorded answers instead of re-running every KV-resetting read. Pre-read rejects (parse errors, deterministic 400s) release the claim so the corrected retry runs fresh.
+
 ### Fixed
 - `agave update` now keeps the replaced binary at `<exe>.bak` beside the executable (fsynced), so a bad deploy rolls back without re-downloading the previous release; one generation only, and a refused update never touches it.
 - A stale SSD KV spill file left by an unclean shutdown is deleted at the next init with the same `--kv-ssd-path`, before reopening (T11).
+- `--json-schema` object properties listed in `required` are now mandatory in the generated grammar, required first and optional properties after, where before `required` was ignored and a missing field still produced schema-conforming output. A `required` name with no declared property still gates, against an unconstrained value. `additionalProperties` is still not enforced in the grammar (no key closure), so extra keys can still appear.
 
 ## [0.18.0] - 2026-12-10
 
