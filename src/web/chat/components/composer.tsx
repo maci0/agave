@@ -59,6 +59,9 @@ export type ComposerProps = {
   focusToken: number;
   /** Active conversation id, so a draft stays with its own chat. */
   draftKey: string;
+  /** Registers the failed-turn prompt restore with the turn hook. Optional
+   *  so mounted fixtures without a turn still render. */
+  onRegisterPromptRestore?: (restore: ((text: string) => void) | null) => void;
 };
 
 /** The attached image, with the control that removes it. */
@@ -381,9 +384,28 @@ const useDraftText = (draftKey: string) => {
   return { text, onText };
 };
 
+/** Registers the failed-turn prompt restore with the turn hook. Restores
+ *  only into an empty field: the reader may have typed ahead mid-turn, and
+ *  replacing that newer draft would trade one lost message for another. */
+const useFailedPromptRestore = (
+  register: ((restore: ((text: string) => void) | null) => void) | undefined,
+  text: string,
+  onText: (next: string) => void,
+) => {
+  const restore = useCallback((failedText: string) => {
+    if (text.trim() !== '') {return;}
+    onText(failedText);
+  }, [onText, text]);
+  useEffect(() => {
+    register?.(restore);
+    return function () { register?.(null); };
+  }, [register, restore]);
+};
+
 export const Composer = (props: ComposerProps) => {
   const { text, onText } = useDraftText(props.draftKey);
   const form = useComposerForm(props, text, onText);
+  useFailedPromptRestore(props.onRegisterPromptRestore, text, onText);
   const canSend = Boolean(text.trim() || props.pendingImage) && !props.streaming;
 
   return (

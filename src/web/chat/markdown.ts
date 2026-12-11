@@ -255,13 +255,41 @@ const hardenLinks = (root: HTMLElement): void => {
 };
 
 /** Copy to the clipboard. The caller owns the label and its revert timer, so
- *  this only reports whether the write landed. */
+ *  this only reports whether the write landed.
+ *
+ *  The async Clipboard API needs a secure context, but this UI is served over
+ *  plain HTTP on a LAN address (api.ts `newRequestId` makes the same point),
+ *  where `navigator.clipboard` is undefined or the write rejects: every Copy
+ *  key then read "Failed" with no way onward. Fall back to the legacy
+ *  textarea + `execCommand('copy')` path, which works in that context, so
+ *  Copy works wherever the page itself loads. */
+/** Clipboard write for insecure contexts, where the async Clipboard API is
+ *  unavailable. Deprecated, but the only path that works there. */
+const copyTextSyncPath = (text: string): boolean => {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  let copied = false;
+  try {
+    // oxlint-disable-next-line typescript/no-deprecated -- sync path for insecure contexts; see above
+    copied = document.execCommand('copy') || copied;
+  } catch { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- the caller renders the failure
+    copied = false;
+  }
+  area.remove();
+  return copied;
+};
+
 export const copyText = async (text: string): Promise<'copied' | 'failed'> => {
   try {
     await navigator.clipboard.writeText(text);
     return 'copied';
-  } catch { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- the caller renders the failure
-    return 'failed';
+  } catch { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- falls through to the legacy path below
+    return copyTextSyncPath(text) ? 'copied' : 'failed';
   }
 };
 

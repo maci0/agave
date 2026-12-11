@@ -127,7 +127,8 @@ const Transcript = (props: Pick<MessageListProps, 'bubbles' | 'loading' | 'visio
             key={bubble.id}
             bubble={bubble}
             showStats={props.showStats}
-            canRegenerate={bubble.id === props.lastAssistantId && !props.streaming}
+            canRegenerate={bubble.id === props.lastAssistantId && !props.streaming
+              && !(bubble.phase === 'error' && bubble.fromRegenerate !== true)}
             onRegenerate={props.onRegenerate}
             onRendered={props.onRendered}
           />

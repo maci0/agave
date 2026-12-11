@@ -72,7 +72,10 @@ done
 # the measurement that justified it, never as a side effect of a dependency
 # bump.
 #
-#   app.js     49753   (whole chat UI, Preact + Radix, inlined into the page)
+#   app.js     55338   (whole chat UI, Preact + Radix, inlined into the page;
+#                       raised from 55000 after the failed-turn prompt restore
+#                       and the insecure-context clipboard path: baseline was
+#                       already 55025 gzipped, the two fixes take it to 55338)
 #   style.css   6737   (Tailwind, inlined into the page)
 #   app.html.br 54884  (the assembled page, Brotli q11, sent as-is)
 #   shell.js   25410   (Preact shell, deferred script next to agave.wasm)
@@ -80,7 +83,7 @@ done
 #   agave.js    2795   (hand-written SDK, unminified for embedders, so loose)
 declare -a size_breaches=()
 for spec in \
-    "src/web/app.js 55000" \
+    "src/web/app.js 56000" \
     "src/web/style.css 8000" \
     "src/web/app.html.br 60400" \
     "web/shell.js 28000" \

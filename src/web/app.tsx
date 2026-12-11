@@ -385,7 +385,7 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     log.append(bubble);
     image.clear();
     focusComposer();
-    if (text.startsWith('/')) { runSlash(text); } else { turn.send(chatRequestBody(text, attached, settings.sampling), 'Failed to get response'); }
+    if (text.startsWith('/')) { runSlash(text); } else { turn.send(chatRequestBody(text, attached, settings.sampling), 'Failed to get response', undefined, undefined, bubble.id); }
   }, [focusComposer, image, log, pushToast, settings.sampling, turn]);
 
   const exportConversation = useExportConversation({ log, pushToast });
@@ -422,6 +422,7 @@ const Composer = ({ settings, turn, model, image, submit, focusToken, reject, dr
     onToggleSettings={settings.togglePanel}
     focusToken={focusToken}
     draftKey={draftKey}
+    onRegisterPromptRestore={turn.setPromptRestore}
   />
 );
 

@@ -29,8 +29,9 @@ type ChatTurn = {
   streaming: boolean;
   busy: () => boolean;
   tps: number | null;
-  send: (body: string, errorLabel: string, url?: string, retryKey?: string) => void;
+  send: (body: string, errorLabel: string, url?: string, retryKey?: string, userBubbleId?: number) => void;
   failedRequestId: () => string | null;
+  setPromptRestore: (restore: ((text: string) => void) | null) => void;
   stop: () => void;
 };
 
@@ -107,10 +108,10 @@ const mountHost = (): HTMLDivElement => {
 /** A complete `LogApi`. The hook reads nothing off it that the stub has to
  *  answer, so every method is present; `flushNow` records the final paint so a
  *  test can assert a turn actually finished. */
-const stubLog = (flushed: Array<string>): LogApi => {
+const stubLog = (flushed: Array<string>, held: Array<Bubble> = []): LogApi => {
   const blank: Bubble = { id: 1, role: 'assistant', text: '', phase: 'thinking' };
   return {
-    bubbles: [],
+    bubbles: held,
     allocate (bubble) { return { ...blank, ...bubble }; },
     addTurn: () => blank.id,
     append () { flushed.push('append'); },
@@ -119,6 +120,13 @@ const stubLog = (flushed: Array<string>): LogApi => {
     clear () { flushed.push('clear'); },
     dropLastAssistant () { flushed.push('dropLastAssistant'); },
     dropLastUser () { flushed.push('dropLastUser'); },
+    removeBubble (id) {
+      flushed.push(`removeBubble:${String(id)}`);
+      const at = held.findIndex((bubble) => bubble.id === id);
+      if (at === -1) {return null;}
+      const [gone] = held.splice(at, 1);
+      return gone === undefined ? null : { role: gone.role, text: gone.text };
+    },
     schedulePaint () { flushed.push('schedulePaint'); },
     flushNow (_id, content) { flushed.push(content); },
     lastAssistantId: null,
@@ -126,7 +134,7 @@ const stubLog = (flushed: Array<string>): LogApi => {
 };
 
 /** Mount the hook and hand back its `send`, its recorder and a teardown. */
-const mountTurn = async (): Promise<{ send: ChatTurn['send']; busy: ChatTurn['busy']; tps: () => number | null; failedRequestId: ChatTurn['failedRequestId']; paints: Paints; unmount: () => void }> => {
+const mountTurn = async (held: Array<Bubble> = []): Promise<{ send: ChatTurn['send']; busy: ChatTurn['busy']; setPromptRestore: ChatTurn['setPromptRestore']; tps: () => number | null; failedRequestId: ChatTurn['failedRequestId']; paints: Paints; unmount: () => void }> => {
   const { createRoot } = await import('react-dom/client');
   const { useChatTurn } = await import('./hooks');
   const root = createRoot(mountHost());
@@ -135,13 +143,14 @@ const mountTurn = async (): Promise<{ send: ChatTurn['send']; busy: ChatTurn['bu
   const spoke = (text: string): void => { painted.calls.push(`announce:${text}`); };
   let api: ChatTurn | null = null;
   const Probe = (): null => {
-    api = useChatTurn({ log: stubLog(painted.calls), announce: spoke, onTurnEnd: settled });
+    api = useChatTurn({ log: stubLog(painted.calls, held), announce: spoke, onTurnEnd: settled });
     return null;
   };
   root.render(<Probe />);
   expect(await waitFor(() => api !== null)).toBe(true);
   return {
-    send (body: string, errorLabel: string, url?: string, retryKey?: string) { present(api, 'turn').send(body, errorLabel, url, retryKey); },
+    send (body: string, errorLabel: string, url?: string, retryKey?: string, userBubbleId?: number) { present(api, 'turn').send(body, errorLabel, url, retryKey, userBubbleId); },
+    setPromptRestore (restore: ((text: string) => void) | null) { present(api, 'turn').setPromptRestore(restore); },
     busy () { return present(api, 'turn').busy(); },
     failedRequestId () { return present(api, 'turn').failedRequestId(); },
     tps () { return present(api, 'turn').tps; },
@@ -346,6 +355,25 @@ test('a successful turn clears the failed key', async () => {
   present(seen.release[0], 'stream release')();
   expect(await waitFor(() => turn.busy() === false)).toBe(true);
   expect(turn.failedRequestId()).toBeNull();
+  turn.unmount();
+});
+
+test('a failed regular turn rolls back its own user bubble and restores its text', async () => {
+  const seen = stubFailingServer(503);
+  const held: Array<Bubble> = [
+    { id: 3, role: 'user', text: 'earlier question', phase: 'done' },
+    { id: 7, role: 'user', text: 'hello', phase: 'done' },
+  ];
+  const turn = await mountTurn(held);
+  const restored: Array<string> = [];
+  turn.setPromptRestore((text) => { restored.push(text); });
+
+  turn.send('message=hello', 'Failed to get response', undefined, undefined, 7);
+  expect(await waitFor(() => turn.failedRequestId() !== null)).toBe(true);
+  expect(seen.urls).toEqual(['/v1/chat']);
+  expect(turn.paints.calls).toContain('removeBubble:7');
+  expect(restored).toEqual(['hello']);
+  expect(held.map((bubble) => bubble.id)).toEqual([3]);
   turn.unmount();
 });
 

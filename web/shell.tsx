@@ -571,6 +571,12 @@ const useShellChat = (engine: AgaveEngine) => {
       } catch (error) { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- rendered as an alert in the log
         failed = true;
         addMessage('error', friendlyGenerateError(error));
+        /* The prompt was cleared at send, so a failed turn left the reader
+           retyping from the bubble above (this shell saves no draft to
+           reload into). Put the words back when the field is still empty,
+           so the next action is edit-and-resend, not retype. A newer draft
+           typed mid-turn is never overwritten. */
+        setPrompt((previous) => (previous === '' ? text : previous));
       } finally {
         setSending(false);
         /* Only a landed report may be announced ready: a failed turn

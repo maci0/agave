@@ -155,6 +155,9 @@ export type LogApi = {
   dropLastAssistant: () => void;
   /** Drop the newest user bubble (a staged `/clear` the reader declined). */
   dropLastUser: () => void;
+  /** Remove one bubble by id, returning what it held. A failed turn rolls
+   *  back only its own user bubble, never whatever is newest now. */
+  removeBubble: (id: number) => { role: string; text: string } | null;
   schedulePaint: (id: number, content: string) => void;
   flushNow: (id: number, content: string, change: Partial<Bubble>) => void;
   lastAssistantId: number | null;
@@ -233,6 +236,14 @@ export const useBubbleLog = (): LogApi => {
   const dropLastUser = useCallback(() => {
     dropLastWhere((bubble) => bubble.role === 'user');
   }, [dropLastWhere]);
+  const bubblesRef = useRef<Array<Bubble>>([]);
+  bubblesRef.current = bubbles;
+  const removeBubble = useCallback((id: number): { role: string; text: string } | null => {
+    const held = bubblesRef.current.find((bubble) => bubble.id === id);
+    if (held === undefined) {return null;}
+    setBubbles((previous) => previous.filter((bubble) => bubble.id !== id));
+    return { role: held.role, text: held.text };
+  }, []);
 
   const { schedulePaint, flushNow } = useStreamPaint(patch, flushTimer, pendingText);
 
@@ -244,7 +255,7 @@ export const useBubbleLog = (): LogApi => {
     return null;
   }, [bubbles]);
 
-  return { bubbles, allocate, addTurn, append, replaceAll, patch, clear, dropLastAssistant, dropLastUser, schedulePaint, flushNow, lastAssistantId };
+  return { bubbles, allocate, addTurn, append, replaceAll, patch, clear, dropLastAssistant, dropLastUser, removeBubble, schedulePaint, flushNow, lastAssistantId };
 };
 
 /** How a turn ended. `error` is the message already written into the failed
@@ -305,10 +316,15 @@ export type ChatTurn = {
    *  before handing off to `send` reads this first. */
   busy: () => boolean;
   tps: number | null;
-  /** `retryKey` replays a failed turn under its original key. */
-  send: (body: string, errorLabel: string, url?: string, retryKey?: string) => void;
+  /** `retryKey` replays a failed turn under its original key. `userBubbleId`
+   *  names the user bubble this send added, so a failure can roll back
+   *  exactly that bubble; regenerate sends none. */
+  send: (body: string, errorLabel: string, url?: string, retryKey?: string, userBubbleId?: number) => void;
   /** Key of the last failed turn, or null. Retry passes it back to `send`. */
   failedRequestId: () => string | null;
+  /** Hands a failed regular prompt back to the composer. Set by the caller
+   *  that owns the field; null when no field is mounted to receive it. */
+  setPromptRestore: (restore: ((text: string) => void) | null) => void;
   stop: () => void;
 };
 
@@ -334,12 +350,16 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
      Retry reuses it so the ledger collapses onto the first execution.
      Cleared on success, on stop, and when a fresh send supersedes it. */
   const failedKey = useRef<string | null>(null);
+  const promptRestore = useRef<((text: string) => void) | null>(null);
   const busy = useCallback((): boolean => inFlight.current, []);
   const failedRequestId = useCallback((): string | null => failedKey.current, []);
 
   const stop = useCallback(() => { abortRef.current?.abort(); }, []);
+  const setPromptRestore = useCallback((restore: ((text: string) => void) | null): void => {
+    promptRestore.current = restore;
+  }, []);
 
-  const send = useCallback((body: string, errorLabel: string, url?: string, retryKey?: string): void => {
+  const send = useCallback((body: string, errorLabel: string, url?: string, retryKey?: string, userBubbleId?: number): void => {
     if (inFlight.current) {return;}
     inFlight.current = true;
     const requestId = retryKey ?? newRequestId();
@@ -368,6 +388,20 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
            Stop still mutated server-side, but its bubble reads done, so no
            Retry is offered for it. */
         failedKey.current = failure === null ? null : requestId;
+        /* A failed regular turn leaves server state ambiguous: its user
+           turn may or may not have landed, so resending the same words
+           could double-post. Roll back only the bubble this send added
+           (the regenerate path posts no user bubble, so it never rolls
+           back) and hand its words to the composer, where the reader
+           sees them again and chooses: edit, resend as a new turn, or
+           leave them as a draft. The failed assistant bubble stays as
+           the record that the turn did not complete. */
+        if (failure !== null && url !== '/v1/chat/regenerate' && userBubbleId !== undefined) {
+          const removedUser = log.removeBubble(userBubbleId);
+          if (removedUser?.role === 'user') {
+            promptRestore.current?.(removedUser.text);
+          }
+        }
         setStreaming(false);
         setTps(null);
         onTurnEnd();
@@ -382,7 +416,7 @@ export const useChatTurn = ({ log, announce, onTurnEnd }: { log: LogApi; announc
       setTps);
   }, [announce, log, onTurnEnd]);
 
-  return { streaming, busy, tps, send, failedRequestId, stop };
+  return { streaming, busy, tps, send, failedRequestId, setPromptRestore, stop };
 };
 
 type ConversationsInput = {
