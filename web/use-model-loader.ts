@@ -135,6 +135,10 @@ const useEngineInit = (engine: AgaveEngine, state: LoadState, onReport: Report, 
     engineReady.catch(() => undefined);
     try {
       await load(() => engineReady, controller.signal);
+      /* A retry that lands clears the field's error: it described the URL
+         field until the next edit, long after the load it belonged to had
+         succeeded. */
+      state.setUrlError(null);
       onReport(engine.initMessage || 'Model loaded', 'info');
       state.setStatus(READY_HINT);
       state.setReady(true);
@@ -143,11 +147,19 @@ const useEngineInit = (engine: AgaveEngine, state: LoadState, onReport: Report, 
       setTimeout(() => { focusPrompt(); }, 0);
     } catch (error) { // oxlint-disable-line @rikalabs/no-silent-catch-fallback -- reported to the reader, not swallowed
       const cancelled = error instanceof Error && error.name === 'AbortError';
-      state.setStatus(cancelled ? 'Model load cancelled.' : friendlyLoadError(error));
-      onReport(cancelled ? 'Model load cancelled.' : friendlyLoadError(error), cancelled ? 'info' : 'error');
+      /* A failed reload that leaves the previous model loaded must say so in
+         the status line, not only restore `ready`: the status read as "no
+         model loaded" while the composer was enabled, and pressing Done
+         collapsed the panel over it, hiding the failure behind the working
+         model's name. The field's error keeps the failure; the status names
+         what still works. */
+      const stillLoaded = hadModel.current && engine.hasModel;
+      let message = cancelled ? 'Model load cancelled.' : friendlyLoadError(error);
+      if (stillLoaded) { message += ' The previous model is still loaded.'; }
+      state.setStatus(message);
+      onReport(message, cancelled ? 'info' : 'error');
       if (fromUrl && !cancelled) { state.setUrlError(friendlyLoadError(error)); }
-      // A failed reload must not disable chat if the previous model is still loaded.
-      if (hadModel.current && engine.hasModel) { state.setReady(true); }
+      if (stillLoaded) { state.setReady(true); }
     } finally {
       if (abortRef.current === controller) { abortRef.current = null; }
       state.setLoading(false);

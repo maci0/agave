@@ -261,6 +261,14 @@ const canRegenerateFrom = (bubbles: ReturnType<typeof useBubbleLog>['bubbles']):
   return last.phase === 'done' && stored.at(-2)?.role === 'user';
 };
 
+/** The `/model` reply. "Model: unknown" named no way onward and read as a
+ *  model name while the same page's badge offered a retry for exactly this
+ *  state. Name the unresolved state the way the badge does, and point at
+ *  `/help` like every other dead end in this log. */
+const modelReply = (name: string): string => name === ''
+  ? 'No model loaded yet. The server may be offline; use the Retry control by the model name at the top, or type `/help` for commands.'
+  : `Model: **${name}**`;
+
 /** The markdown export, the log downloaded as `agave-chat-<date>.md`. Defined
  *  after its caller here only because lint reads const order top-down; the
  *  call above runs after module init either way. */
@@ -339,7 +347,7 @@ const useChatCommands = ({ log, model, convs, image, turn, settings, announce, p
     };
     if (text === '/help') { reply(HELP_TEXT); return; }
     if (text === '/stats') { settings.toggleStats(); reply(`Statistics ${settings.showStats ? 'disabled' : 'enabled'}.`); return; }
-    if (text === '/model') { reply(`Model: **${model.modelName || 'unknown'}**`); return; }
+    if (text === '/model') { reply(modelReply(model.modelName)); return; }
     /* `requestClear` arms the in-page question and runs nothing yet. The
        "/clear" bubble staged above stays while the question is pending;
        confirming drops the whole log with it, and declining drops just the

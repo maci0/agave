@@ -543,12 +543,22 @@ const useConversationConfirms = (
  *  question lives here so every control (header, sidebar, slash command)
  *  arms the same one and the single confirm bar answers it. */
 const useConversationActions = (input: ConversationActionsInput) => {
-  const open = useOpenConversation(input);
-  const startNew = useCreateConversation(input);
   const runClear = useClearConversation(input);
   const runDelete = useDeleteConversation(input);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const { requestClear, requestDelete, cancelPending } = useConversationConfirms(input, setPendingConfirm, runClear, runDelete);
+  /* Switching conversations must disarm a question armed in the one being
+     left: a pending clear carries no conversation id and would wipe the
+     chat it lands on, and a pending delete confirmation outliving its row
+     asks about a conversation the reader has left. Dropping the question
+     here (through `cancelPending`, so a staged `/clear` bubble goes with it)
+     mirrors the WASM shell, which disarms when a turn starts. Wrapping the
+     open/new callbacks keeps every caller site (sidebar, header) covered
+     without each one remembering to cancel first. */
+  const openConversation = useOpenConversation(input);
+  const startNewConversation = useCreateConversation(input);
+  const open = useCallback((id: string) => { cancelPending(); openConversation(id); }, [cancelPending, openConversation]);
+  const startNew = useCallback(() => { cancelPending(); startNewConversation(); }, [cancelPending, startNewConversation]);
 
   /* Answering the question runs the action it named. A pending clear armed
      from `/clear` already staged its command bubble, so confirming drops
