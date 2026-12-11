@@ -991,6 +991,11 @@ fn linkPlatform(
     // engine parses attacker-controlled GGUF headers and weights, so the one
     // overflow worth guarding is the one in a decode loop.
     mod.stack_protector = true;
+    // FORTIFY_SOURCE=2 needs optimization (`-O1` or above) to take effect;
+    // every module this function serves is ReleaseSafe or ReleaseFast.
+    // WASM/musl have no hardened lib calls to redirect, but the macro is
+    // inert there, so it stays one line on every target.
+    mod.addCMacro("_FORTIFY_SOURCE", "2");
     if (sanitize_c != .off) mod.sanitize_c = sanitize_c;
     // zig 0.16 ReleaseFast defaults to a non-PIE ET_EXEC on Linux.
     switch (resolved.result.os.tag) {

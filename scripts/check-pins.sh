@@ -1171,6 +1171,10 @@ if ! grep -q 'compile\.pie = true' build.zig; then
     echo "check-pins: build.zig linkPlatform must set compile.pie = true on Linux/macOS; a non-PIE ET_EXEC ships without ASLR" >&2
     exit 1
 fi
+if ! grep -q 'addCMacro("_FORTIFY_SOURCE", "2")' build.zig; then
+    echo "check-pins: build.zig linkPlatform must set _FORTIFY_SOURCE=2; without it the shipped binary gets no checked lib calls for its bounds-checked C surface" >&2
+    exit 1
+fi
 # Every ReleaseFast and ReleaseSmall module must stay stripped: an unstripped
 # ELF embeds host paths and breaks the byte-identical rebuild gate. Check
 # each such module block, not a global count, so dropping strip from the
@@ -1181,7 +1185,7 @@ for mod_var in mod_rel mod_bench wasm_mod; do
         exit 1
     fi
 done
-echo "Hardening OK: PIE + stack-protector in linkPlatform, ReleaseFast/WASM stripped (RELRO/BIND_NOW follow from PIE in Zig's ELF linker)"
+echo "Hardening OK: PIE + stack-protector + FORTIFY_SOURCE in linkPlatform, ReleaseFast/WASM stripped (RELRO/BIND_NOW follow from PIE in Zig's ELF linker)"
 
 # Every Run step must inherit the pinned locale/timezone/color env, by the
 # build.zig comment's own rule ("pin once, apply to every step"). The ROCm

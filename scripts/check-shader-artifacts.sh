@@ -11,6 +11,8 @@
 # Canonical regeneration commands:
 #   CUDA PTX   zig build ptx -Dcuda-sm=sm_120     (see docs/KERNELS.md)
 #              then copy zig-out/ptx/*.ptx to src/backend/kernels/cuda/
+#   ROCm HSACO zig build amdgcn                    (needs ld.lld; see below)
+#              then copy zig-out/rocm/kernels.hsaco to src/backend/kernels/rocm/
 #   SPIR-V     glslangValidator -V --target-env vulkan1.1 foo.comp -o foo.spv
 #
 # Exit 0 when everything matches; exit 1 on drift or missing copies.
@@ -82,6 +84,32 @@ if $PTX_ONLY; then
 fi
 
 echo
+echo "== ROCm HSACO (zig build amdgcn)"
+# The committed HSACO is embedded by rocm.zig and not rebuilt by `zig build`,
+# so a ROCm kernel edit without regeneration ships stale code silently.
+# Fail closed when ld.lld is missing, like the PTX leg fails without zig:
+# a SKIP here would report drift 0 having checked nothing.
+HSACO_COMMITTED="$REPO_ROOT/src/backend/kernels/rocm/kernels.hsaco"
+if [[ ! -f "$HSACO_COMMITTED" ]]; then
+    echo "MISSING committed copy: src/backend/kernels/rocm/kernels.hsaco"
+    drift=$((drift + 1))
+elif ! command -v ld.lld >/dev/null 2>&1; then
+    echo "error: ld.lld not in PATH (required to rebuild the ROCm HSACO; ROCm ships it at /opt/rocm/lib/llvm/bin/ld.lld)" >&2
+    exit 1
+else
+    zig build amdgcn --prefix "$SCRATCH/amdgcn-out"
+    if [[ ! -f "$SCRATCH/amdgcn-out/rocm/kernels.hsaco" ]]; then
+        echo "error: zig build amdgcn produced no kernels.hsaco" >&2
+        exit 1
+    elif ! cmp -s "$SCRATCH/amdgcn-out/rocm/kernels.hsaco" "$HSACO_COMMITTED"; then
+        echo "STALE: src/backend/kernels/rocm/kernels.hsaco differs from fresh build"
+        drift=$((drift + 1))
+    else
+        echo "OK: committed HSACO matches a fresh build"
+    fi
+fi
+
+echo
 echo "== Vulkan SPIR-V (glslangValidator -V --target-env vulkan1.1)"
 # Pinned glslangValidator version: SPIR-V word 2 (generator) embeds the
 # compiler, so an unpinned tool makes every byte-compare false drift (or,
@@ -140,6 +168,7 @@ if [[ $drift -gt 0 ]]; then
     echo "Result: $drift artifact(s) drifted from sources."
     echo "Regenerate with:"
     echo "  zig build ptx -Dcuda-sm=sm_120 && cp zig-out/ptx/*.ptx src/backend/kernels/cuda/"
+    echo "  zig build amdgcn && cp zig-out/rocm/kernels.hsaco src/backend/kernels/rocm/"
     echo "  cd src/backend/kernels/vulkan && for f in *.comp; do glslangValidator -V --target-env vulkan1.1 \"\$f\" -o \"\${f%.comp}.spv\"; done"
     exit 1
 fi
