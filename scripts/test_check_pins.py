@@ -567,6 +567,21 @@ class CheckPinsBunGlobalPinTest(unittest.TestCase):
         self.assertIn("brew install", result.stderr)
         self.assertIn("does not pin one exact version", result.stderr)
 
+    def test_prose_brew_install_mention_passes(self) -> None:
+        """A backticked prose mention installs nothing and must not fail.
+
+        docs/THREAT_MODEL.md names the BREW_INSTALL reader in prose; the
+        fence gate keeps that from reading as a setup command, while the
+        fenced bare install above still fails.
+        """
+        prose = self.root / "docs" / "THREAT_MODEL.md"
+        prose.write_text(
+            "manual `brew install` specs inside `BREW_INSTALL`\n",
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_unpinned_git_clone_fails(self) -> None:
         """A clone-and-build line with no checkout builds floating HEAD."""
         doc = self.root / "docs" / "DS4_BENCHMARK.md"

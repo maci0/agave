@@ -124,3 +124,38 @@ if ! grep -qiE 'not a dynamic|statically linked' <<<"$ldd_out"; then
     exit 1
 fi
 echo "Static musl binary ok"
+
+# Hardening must hold in the emitted ELF, not only in the build.zig
+# spellings check-pins greps for. A PIE regression that keeps those
+# spellings ships a non-PIE binary while source checks stay green.
+# Read program headers from the image binary: ET_DYN (PIE) on ELF only,
+# GNU_RELRO segment, BIND_NOW flag, non-executable GNU_STACK.
+# Mach-O carries no ELF headers, so this is skipped there; the release
+# checksums cover those binaries instead.
+elf_head="$(docker run --rm --entrypoint head "$image" -c 4 /usr/local/bin/agave | od -An -tx1 | tr -d ' \n')"
+if [[ "$elf_head" == "7f454c46" ]]; then
+    machine="$(docker run --rm --entrypoint readelf "$image" -h /usr/local/bin/agave 2>/dev/null || true)"
+    if [[ -z "$machine" ]]; then
+        echo "::error::Runtime image has no readelf to verify ELF hardening; refusing to pass unverified"
+        exit 1
+    fi
+    if ! grep -q 'Type:.*DYN' <<<"$machine"; then
+        echo "::error::Shipped binary is not PIE (ELF Type is not DYN)"
+        exit 1
+    fi
+    prog="$(docker run --rm --entrypoint readelf "$image" -lW /usr/local/bin/agave 2>/dev/null || true)"
+    if ! grep -q 'GNU_RELRO' <<<"$prog"; then
+        echo "::error::Shipped binary has no GNU_RELRO segment (partial RELRO at best)"
+        exit 1
+    fi
+    if grep -qE 'GNU_STACK.*RWE' <<<"$prog"; then
+        echo "::error::Shipped binary has an executable GNU_STACK"
+        exit 1
+    fi
+    dyn="$(docker run --rm --entrypoint readelf "$image" -dW /usr/local/bin/agave 2>/dev/null || true)"
+    if ! grep -q 'BIND_NOW' <<<"$dyn"; then
+        echo "::error::Shipped binary lacks BIND_NOW (full RELRO)"
+        exit 1
+    fi
+    echo "Hardening ok: PIE + GNU_RELRO + BIND_NOW + non-exec stack (ELF headers)"
+fi

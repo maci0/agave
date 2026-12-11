@@ -1141,9 +1141,14 @@ done < <(grep -rl 'uv pip install "' research docs tools tests scripts --include
 # `@version` suffix, so require it in the form the notices script reads
 # (BREW_INSTALL, folded there to `name==version`); a bare
 # `brew install name` would follow the formula HEAD a reader gets.
+# Scan fenced bash blocks only: a prose mention (docs/THREAT_MODEL.md names
+# the BREW_INSTALL reader inside backticks) is not a setup command, and this
+# grep+sed took its first token as a spec and failed the gate on a doc that
+# installs nothing. The python readers already skip it (their regex needs
+# whitespace after "install", which the backticked prose lacks).
 brew_fail=0
 while IFS= read -r brew_file; do
-    brew_specs="$(grep -h 'brew install' "$brew_file" | sed 's/.*brew install[[:space:]][[:space:]]*//; s/[[:space:]]*$//; s/^"//; s/"$//; s/[[:space:]].*//' || true)"
+    brew_specs="$(awk 'BEGIN { in_fence = 0 } in_fence { if ($0 ~ /^```/) { in_fence = 0 } else { print } next } $0 ~ /^```bash/ { in_fence = 1 }' "$brew_file" | grep -h 'brew install' | sed 's/.*brew install[[:space:]][[:space:]]*//; s/[[:space:]]*$//; s/^"//; s/"$//; s/[[:space:]].*//' || true)"
     [[ -n "$brew_specs" ]] || continue
     while IFS= read -r spec; do
         [[ -n "$spec" ]] || continue
