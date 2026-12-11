@@ -961,7 +961,10 @@ test('the skip link target is focusable, so activating it lands focus on the fie
   const skip = present(document.querySelector<HTMLAnchorElement>('a[href="#msg"]'), 'skip link');
   const input = present(document.querySelector<HTMLTextAreaElement>('#msg'), 'composer input');
   expect(skip.getAttribute('href')).toBe('#msg');
-  expect(input.tabIndex).toBe(-1);
+  /* tabIndex 0, not -1: the field is a normal tab stop (WCAG 2.1.1), and the
+     skip still works because browsers move focus to a focusable fragment
+     target on activation (WCAG 2.4.3). */
+  expect(input.tabIndex).toBe(0);
 });
 
 test('a code block is a scroll stop without an ignored accessible name', () => {
@@ -1218,10 +1221,10 @@ test('the header keys keep their visible words in their accessible names', async
   );
   await tick(2);
   const offline = present(host.querySelector<HTMLButtonElement>('button[aria-label*="Offline"]'), 'offline key');
-  expect(offline.getAttribute('aria-label')).toBe('Offline. Retry connection');
+  expect(offline.getAttribute('aria-label')).toBe('offline - retry: Offline. Retry connection');
   expect(offline.textContent).toContain('offline - retry');
   const about = present(host.querySelector<HTMLButtonElement>('[id="about-toggle"]'), 'about key');
-  expect(about.getAttribute('aria-label')).toBe('About Agave');
+  expect(about.getAttribute('aria-label')).toBe('Info: About Agave');
   expect(about.getAttribute('title')).toBe('About Agave');
   root.unmount();
   host.remove();

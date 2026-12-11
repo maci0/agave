@@ -181,7 +181,7 @@ const useFocusToken = () => {
 
 /** The chrome around the conversation: the About dialog, the mobile drawer, the
  *  viewport breakpoint, and the Escape ladder that closes one layer at a time. */
-const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration: () => void, pendingConfirm: ReturnType<typeof useConversations>['pendingConfirm'], cancelPending: () => void) => {
+const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration: () => void, pendingConfirm: ReturnType<typeof useConversations>['pendingConfirm'], cancelPending: () => void, focusComposer: () => void) => {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isDrawer, setIsDrawer] = useState(false);
@@ -203,11 +203,14 @@ const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration
   const onEscapeKey = useCallback((event: KeyboardEvent) => {
     if (event.key !== 'Escape') {return;}
     if (aboutOpen) { setAboutOpen(false); }
-    else if (pendingConfirm !== null) { cancelPending(); }
+    /* Escape is the confirm bar's cancel key (its own handler returns focus
+       on a pointer cancel); routing it through the composer keeps the one
+       Escape path from dropping focus to the body (WCAG 2.4.3). */
+    else if (pendingConfirm !== null) { cancelPending(); focusComposer(); }
     else if (drawerOpen) { setDrawerOpen(false); }
     else if (settingsOpen) { closeSettings(); }
     else { stopGeneration(); }
-  }, [aboutOpen, cancelPending, closeSettings, drawerOpen, pendingConfirm, settingsOpen, stopGeneration]);
+  }, [aboutOpen, cancelPending, closeSettings, drawerOpen, focusComposer, pendingConfirm, settingsOpen, stopGeneration]);
 
   useEffect(() => {
     document.addEventListener('keydown', onEscapeKey);
@@ -492,7 +495,7 @@ const ChatApp = () => {
   const { announcement, announce } = useAnnouncer();
   const { focusToken, focusComposer } = useFocusToken();
   const { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings, activeId } = useChatState(announce, focusComposer);
-  const chrome = useShellChrome(settings, turn.stop, convs.pendingConfirm, convs.cancelPending);
+  const chrome = useShellChrome(settings, turn.stop, convs.pendingConfirm, convs.cancelPending, focusComposer);
   const commands = { ...useChatCommands({ log, model, convs, image, turn, settings, announce, pushToast, focusComposer }), announce };
   /* Below the drawer breakpoint the sidebar is a modal sheet: selecting,
      creating or deleting a conversation must close it, otherwise the chat

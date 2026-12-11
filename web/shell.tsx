@@ -398,7 +398,15 @@ const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, o
   onClear: () => void;
   onConfirmClear: () => void;
   onCancelClear: () => void;
-}) => (
+}) => {
+  /* The confirm key takes focus when the question arms, as it does on the
+     serve UI (confirm-bar.tsx): the next Enter is the answer. Queried by
+     name, not ref: preact/compat passes no ref through a component that
+     expects React's prop form. */
+  useEffect(() => {
+    if (confirming) { document.querySelector<HTMLButtonElement>('button[aria-label="Confirm clear conversation"]')?.focus(); }
+  }, [confirming]);
+  return (
   <header className="flex items-center justify-between gap-4 border-b border-divider bg-card px-gutter py-4 max-drawer:flex-wrap max-drawer:px-4 max-drawer:py-3">
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
       {/* No `tracking-tight`: the lockup's wordmark is outlined Adwaita Mono
@@ -436,7 +444,8 @@ const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, o
       </Button>
     )}
   </header>
-);
+  );
+};
 
 type ComposerProps = {
   prompt: string;
@@ -467,7 +476,6 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
           <Input
             ref={inputRef}
             id="prompt"
-            tabIndex={-1}
             placeholder={ready ? 'Prompt' : 'Load a model first'}
             aria-label="Message input"
             enterKeyHint="send"
@@ -608,7 +616,7 @@ const useShellChat = (engine: AgaveEngine) => {
     focus();
   }, [announce, sending]);
 
-  useEscapeToCancel(confirmingClear, cancelClear);
+  useEscapeToCancel(confirmingClear, function () { cancelClear(); document.getElementById('prompt')?.focus(); });
 
   /* A transcript that empties some other way (never today) or a turn that
      starts while armed must not leave a confirm aimed at nothing: sending

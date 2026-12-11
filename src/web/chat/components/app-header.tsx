@@ -81,7 +81,7 @@ const HeaderActions = (props: AppHeaderProps) => (
       <ClearIcon className="size-4" aria-hidden="true" />
       <span className="max-drawer:hidden">Clear</span>
     </Button>
-    <Button id="about-toggle" type="button" variant="plain" size="sm" onClick={props.onAbout} title="About Agave" aria-label="About Agave">
+    <Button id="about-toggle" type="button" variant="plain" size="sm" onClick={props.onAbout} title="About Agave" aria-label="Info: About Agave">
       <AboutIcon className="size-4" aria-hidden="true" />
       <span className="max-drawer:hidden">Info</span>
     </Button>
@@ -136,7 +136,7 @@ export const AppHeader = (props: AppHeaderProps) => {
             type="button"
             size="sm"
             variant="primaryOutline"
-            aria-label="Offline. Retry connection"
+            aria-label="offline - retry: Offline. Retry connection"
             onClick={props.onRetryModel}
           >
             offline - retry

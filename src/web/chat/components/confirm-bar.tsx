@@ -11,14 +11,21 @@ import type { PendingConfirm } from '../hooks';
  *  key takes focus when the bar appears: the next Enter is the answer the
  *  reader is being asked for, and leaving focus on a control that just
  *  armed (or unmounted) would strand it on the body. Escape cancels, as it
- *  closes every other layer in this shell. */
+ *  closes every other layer in this shell: it returns focus to the field
+ *  that asked, the same return a Radix dialog makes on close. Confirming
+ *  lets the caller move focus itself (the composer after a clear, the
+ *  next row after a delete). */
+/* Accessible names start with the visible words the reader sees on the key,
+   so voice control still matches (WCAG 2.5.3 Label in Name): "Keep" is
+   announced as the cancel it performs without losing the printed word. */
 const confirmCopy = (pending: PendingConfirm) => {
   if (pending.kind === 'clear') {
-    return { question: 'Clear this conversation?', confirmLabel: 'Confirm clear conversation', confirmText: 'Clear it' };
+    return { question: 'Clear this conversation?', confirmLabel: 'Clear it: Confirm clear conversation', cancelLabel: 'Keep: Cancel clear conversation', confirmText: 'Clear it' };
   }
   return {
     question: `Delete "${pending.label}"?`,
-    confirmLabel: `Confirm delete conversation: ${pending.label}`,
+    confirmLabel: `Delete it: Confirm delete conversation: ${pending.label}`,
+    cancelLabel: `Keep: Cancel delete conversation: ${pending.label}`,
     confirmText: 'Delete it',
   };
 };
@@ -29,9 +36,26 @@ export const ConfirmBar = ({ pending, onConfirm, onCancel }: {
   onCancel: () => void;
 }) => {
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const returnRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (pending !== null) { confirmRef.current?.focus(); }
+    if (pending === null) { return; }
+    /* The asking control: the composer field for a slash command, the
+       focused sidebar row or header key otherwise. Captured before the
+       confirming key takes focus, returned to on cancel (WCAG 2.4.3). */
+    returnRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    confirmRef.current?.focus();
   }, [pending]);
+  /* `pending` identity in the effect above re-arms on every new ask (each
+     `requestDelete`/`requestClear` builds a fresh object), so a re-arm
+     while the bar is up simply re-captures the confirm key it focused;
+     `onCancel` then returns there. Guarded by the contains check below. */
+  const cancel = (): void => {
+    onCancel();
+    const target = returnRef.current;
+    if (target !== null && target.isConnected && target !== confirmRef.current) {
+      target.focus();
+    }
+  };
 
   if (pending === null) { return null; }
   const copy = confirmCopy(pending);
@@ -53,7 +77,7 @@ export const ConfirmBar = ({ pending, onConfirm, onCancel }: {
       >
         {copy.confirmText}
       </Button>
-      <Button type="button" size="sm" onClick={onCancel} aria-label="Cancel">
+      <Button type="button" size="sm" onClick={cancel} aria-label={copy.cancelLabel}>
         Keep
       </Button>
     </div>

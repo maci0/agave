@@ -43,8 +43,11 @@
   --color-popover-foreground: #ebe3db;
   --color-muted: #2c2825;
   --color-muted-foreground: #aba39b;
-  /* Tertiary text: one step below muted-foreground, still 4.8:1 on --popover. */
-  --color-faint: #9a928b;
+  /* Tertiary text: one step below muted-foreground, lifted so thin chrome
+     sits on visible fill: 4.64:1 on the darkest 10% wash (--primary over
+     --popover), where #9a928b measured 3.97:1. Still below muted-foreground,
+     so the order cannot invert. */
+  --color-faint: #a8a099;
   /* Layout separators (header rule, sidebar edge, table rules, code frames).
      Decorative, so exempt from 1.4.11; anything that marks the edge of a
      control uses --color-border instead. */
@@ -183,7 +186,9 @@
       --color-popover-foreground: #2a2522;
       --color-muted: #ece6df;
       --color-muted-foreground: #5f5750;
-      --color-faint: #6b625b;
+      /* One step darker than #6b625b (4.48:1 on the destructive wash over
+         --card) so the faintest step clears 4.5:1 on every wash. */
+      --color-faint: #645b54;
       --color-divider: #e2dcd5;
       --color-border: #8a8179;
       --color-border-strong: #6b625b;
@@ -746,7 +751,7 @@
      steps already clear 4.5:1, so this buys margin for readers who asked the
      OS for more, without inventing colors outside the reviewed sets. */
   :root {
-    --color-faint: #aba39b;
+    --color-faint: #c4beb8;
     --color-muted-foreground: #ebe3db;
     --color-border: #8a837c;
     --color-input: #8a837c;
@@ -755,7 +760,7 @@
 
   @media (prefers-color-scheme: light) {
     :root {
-      --color-faint: #5f5750;
+      --color-faint: #544d47;
       --color-muted-foreground: #2a2522;
       --color-border: #6b625b;
       --color-input: #6b625b;

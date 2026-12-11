@@ -61,7 +61,7 @@ const ToastItem = ({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
       <button
         type="button"
         onClick={function () { onDismiss(toast.id); }}
-        aria-label="Dismiss notification"
+        aria-label={`Dismiss notification: ${toast.text}`}
         className="inline-flex size-11 shrink-0 items-center justify-center opacity-70 transition-opacity hover:opacity-100"
       >
         <CloseIcon className="size-5" aria-hidden="true" />
@@ -249,7 +249,7 @@ return (
       });
     }}
     className={cn(
-      'agave-scroll flex flex-1 flex-col gap-6 overflow-y-auto px-gutter pt-6 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-primary max-drawer:px-4 max-drawer:pt-4',
+      'agave-scroll flex flex-1 flex-col gap-6 overflow-y-auto px-gutter pt-6 focus-visible:outline-2 focus-visible:outline-primary max-drawer:px-4 max-drawer:pt-4',
       // Room for the jump key alone, so the newest turn clears it.
       // Toasts carry their own bottom clearance in the overlay padding.
       showJump ? 'pb-16' : 'pb-2',
