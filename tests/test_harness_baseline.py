@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Unit tests for the regression comparison in tests/harness.py.
+
+A baseline check that cannot compare must fail the run, not pass it: a
+missing file, a wrong-shaped file, a dropped scenario, or a non-numeric
+stored baseline all used to read as "no regressions" and exit 0.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import harness
+
+
+def result(tps: float = 100.0, arch: str = "qwen", quant: str = "q4", backend: str = "cpu") -> harness.RunResult:
+    return harness.RunResult(model="m.gguf", arch=arch, quant=quant, backend=backend, status="pass", tokens_per_sec=tps)
+
+
+def baseline_file(tmp: str, entries: object) -> Path:
+    path = Path(tmp) / "baseline.json"
+    path.write_text(json.dumps({"inference_results": entries}))
+    return path
+
+
+GOOD = {"arch": "qwen", "quant": "q4", "backend": "cpu", "tokens_per_sec": 100.0}
+
+
+class CompareToBaseline(unittest.TestCase):
+    def test_missing_baseline_file_is_a_regression_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result()], Path(tmp) / "nope.json")
+        self.assertEqual(len(regs), 1)
+        self.assertIn("baseline not found", regs[0]["error"])
+
+    def test_wrong_shaped_baseline_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            path.write_text(json.dumps({"entries": []}))
+            regs = harness.compare_to_baseline([result()], path)
+        self.assertEqual(len(regs), 1)
+        self.assertIn("no 'inference_results' array", regs[0]["error"])
+
+    def test_malformed_baseline_entry_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result()], baseline_file(tmp, [{"arch": "x"}]))
+        self.assertEqual(len(regs), 1)
+        self.assertIn("lacks arch/quant/backend", regs[0]["error"])
+
+    def test_bool_baseline_tps_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result()], baseline_file(tmp, [dict(GOOD, tokens_per_sec=True)]))
+        self.assertEqual(len(regs), 1)
+        self.assertIn("not a positive number", regs[0]["error"])
+
+    def test_dropped_scenario_is_reported(self) -> None:
+        dropped = {"arch": "llama", "quant": "q8", "backend": "cuda", "tokens_per_sec": 50.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result()], baseline_file(tmp, [GOOD, dropped]))
+        self.assertEqual(len(regs), 1)
+        self.assertEqual(regs[0]["arch"], "llama")
+        self.assertIn("no passing current result", regs[0]["error"])
+
+    def test_slower_than_threshold_is_a_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result(tps=10.0)], baseline_file(tmp, [GOOD]))
+        self.assertEqual(len(regs), 1)
+        self.assertNotIn("error", regs[0])
+        self.assertAlmostEqual(regs[0]["delta_pct"], -90.0)
+
+    def test_at_baseline_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(harness.compare_to_baseline([result()], baseline_file(tmp, [GOOD])), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -597,9 +597,10 @@ const NanoTimer = struct {
     }
 };
 
-/// Collects timing samples for a kernel invocation, returning the median in nanoseconds.
-/// Runs warmup_iters untimed iterations, then `iters` timed iterations with per-iteration
-/// timing via NanoTimer. Returns median of the sorted sample array.
+/// Collects timing samples for a kernel invocation. Runs warmup untimed
+/// iterations, then `iters` timed iterations with per-iteration timing via
+/// NanoTimer, and returns both the minimum and the median sample (rates
+/// derive from the minimum; see `Timing`).
 /// Timing of one kernel across its samples.
 pub const Timing = struct {
     /// Fastest sample. This is the number every rate is derived from.
@@ -637,6 +638,32 @@ pub const Timing = struct {
     }
 };
 
+/// Make a bench run's output observable so the optimizer cannot delete
+/// the timed work as dead: every runner writes `ctx.y` or one of the
+/// optional output slices, and nothing else reads them in bench mode.
+/// Reading the first element of each written slice covers all runners
+/// (GEMV/GEMM `y`, norm `norm_out`, rope `x` in place, SDPA `sdpa_out`).
+/// `y` defaults to an empty slice so a runner that writes only another
+/// field (batched rmsNorm) never feeds the sink an undefined slice.
+fn sinkBenchOutputs(ctx: *const BenchCtx) void {
+    var acc: f32 = 0;
+    if (ctx.y.len > 0) acc += ctx.y[0];
+    if (ctx.norm_out) |o| {
+        if (o.len > 0) acc += o[0];
+    }
+    if (ctx.sdpa_out) |o| {
+        if (o.len > 0) acc += o[0];
+    }
+    if (ctx.x.len > 0) acc += ctx.x[0];
+    // An empty volatile asm barrier on the accumulator is the sink: the
+    // loads (and the writes feeding them) stay observable, so ReleaseFast
+    // cannot delete the timed work as dead.
+    asm volatile (""
+        : [acc] "+r" (acc),
+        :
+        : .{ .memory = true });
+}
+
 fn collectTiming(
     comptime runFn: fn (*const BenchCtx) void,
     ctx: *const BenchCtx,
@@ -648,6 +675,7 @@ fn collectTiming(
     var warmed: usize = 0;
     while (warmed < warmup_iters or warm.read() < warmup_ns) : (warmed += 1) {
         runFn(ctx);
+        sinkBenchOutputs(ctx);
     }
 
     // Collect samples. `iters == 0` would leave `n == 0` and read
@@ -661,7 +689,12 @@ fn collectTiming(
     for (0..n) |i| {
         timer.reset();
         runFn(ctx);
-        samples[i] = timer.read() / div;
+        const elapsed = timer.read();
+        // Sink after the clock read: the result must be observable (so
+        // ReleaseFast cannot delete the work as dead), but the sink's own
+        // cost stays out of the sample it belongs to.
+        sinkBenchOutputs(ctx);
+        samples[i] = elapsed / div;
     }
 
     std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
@@ -673,7 +706,7 @@ const BenchCtx = struct {
     be: Backend,
     // Input/output buffers (f32 slices)
     x: []f32,
-    y: []f32 = undefined,
+    y: []f32 = &.{},
     norm_weight: ?[]f32 = null,
     norm_out: ?[]f32 = null,
     // SDPA buffers
@@ -1242,13 +1275,13 @@ fn fillSyntheticQ4_0(buf: []u8, n_rows: usize, k: usize) void {
 
 // ── Metrics computation ──────────────────────────────────────────
 
-/// Computes bandwidth in GB/s given total bytes transferred and median nanoseconds.
+/// Computes bandwidth in GB/s given total bytes transferred and the timed nanoseconds.
 fn computeGbps(total_bytes: usize, ns: u64) f64 {
     if (ns == 0) return 0.0;
     return @as(f64, @floatFromInt(total_bytes)) / @as(f64, @floatFromInt(ns));
 }
 
-/// Computes GFLOP/s given total flops and median nanoseconds.
+/// Computes GFLOP/s given total flops and the timed nanoseconds.
 fn computeGflops(total_flops: usize, ns: u64) f64 {
     if (ns == 0) return 0.0;
     return @as(f64, @floatFromInt(total_flops)) / @as(f64, @floatFromInt(ns));

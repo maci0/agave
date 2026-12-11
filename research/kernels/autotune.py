@@ -144,7 +144,7 @@ def ensure_built(e2e: bool = False):
         subprocess.run(cmd, cwd=AGAVE_ROOT, check=True)
 
 
-def _run_json_cmd(cmd: list[str]) -> dict:
+def run_json_cmd(cmd: list[str]) -> dict:
     """Run a command that outputs JSON, returning parsed dict or error status."""
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=str(AGAVE_ROOT), check=False)
@@ -152,15 +152,22 @@ def _run_json_cmd(cmd: list[str]) -> dict:
         return {"status": "TIMEOUT"}
     if result.returncode != 0:
         return {"status": "FAIL", "error": result.stderr[:200]}
-    try:
-        return json.loads(result.stdout.strip())
-    except json.JSONDecodeError:
-        return {"status": "FAIL", "error": f"Bad JSON: {result.stdout[:100]}"}
+    # agave-bench emits one JSON object per result line; other stdout lines
+    # (help text, warnings) must not make a good run read as FAIL. Take the
+    # last line that parses as a JSON object, as perf-gate.py does.
+    for raw in reversed(result.stdout.splitlines()):
+        line = raw.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                continue
+    return {"status": "FAIL", "error": f"Bad JSON: {result.stdout[:100]}"}
 
 
 def run_micro_bench(kernel: str, backend: str = "cpu", n: int = 4096, k: int = 4096, iters: int = 100) -> dict:
     """Run micro-benchmark for a single kernel."""
-    return _run_json_cmd(
+    return run_json_cmd(
         [
             str(BENCH_BINARY),
             kernel,
@@ -174,7 +181,7 @@ def run_micro_bench(kernel: str, backend: str = "cpu", n: int = 4096, k: int = 4
 
 def run_e2e(model_path: str, backend: str = "cpu", n_tokens: int = 10) -> dict:
     """Run end-to-end inference benchmark."""
-    return _run_json_cmd(
+    return run_json_cmd(
         [
             str(BENCH_BINARY),
             "e2e",
@@ -227,6 +234,22 @@ def log_result(kernel_name: str, backend: str, metric_value: float, metric_name:
         f.write(f"{ts}\t{kernel_name}\t{backend}\t{metric_name}\t{metric_value:.2f}\t{status}\t{description}\n")
 
 
+def pass_metric(stats: dict, metric: str) -> float:
+    """Metric from a run that measured something, else 0.
+
+    A FAIL/TIMEOUT run (or a missing/non-positive/bool value) is not a
+    measurement: optimizing on its leftover metric key picks the config
+    whose run failed fastest. Kernel JSON has no "status" (absence = the
+    exit code was clean); e2e JSON reports PASS/FAIL.
+    """
+    if stats.get("status") not in (None, "PASS"):
+        return 0.0
+    value = stats.get(metric)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return 0.0
+    return float(value)
+
+
 def measure(kernel: Kernel, backend: str, e2e: bool, metric: str) -> float | None:
     """Run a measurement and return the requested metric."""
     if e2e:
@@ -237,10 +260,12 @@ def measure(kernel: Kernel, backend: str, e2e: bool, metric: str) -> float | Non
     else:
         stats = run_micro_bench(kernel.name, backend=backend)
 
-    # Return metric even from non-PASS results if the key exists
-    if stats.get("status") not in ("PASS", None) and metric not in stats:
-        return None
-    return stats.get(metric)
+    # A FAIL/TIMEOUT run did not measure anything: a metric key on such a
+    # result (from a partial line or a default) must not be optimized on.
+    # Kernel JSON carries no "status", so absence means the run succeeded
+    # (exit code was checked in run_json_cmd).
+    value = pass_metric(stats, metric)
+    return value if value > 0 else None
 
 
 # ── Commands ──────────────────────────────────────────────────────
@@ -294,8 +319,8 @@ def cmd_bench(args):
                 r["backend"] = backend
                 r["kernels"] = [kernel.name]
                 results.append(r)
-                if "ns_median" in r:
-                    print(f"{r['ns_median']:>8} ns  ({r.get('gb_s', 0):.1f} GB/s)")
+                if "ns_min" in r:
+                    print(f"{r['ns_min']:>8} ns  ({r.get('gb_s', 0):.1f} GB/s, median {r.get('ns_median', 0)} ns)")
                 else:
                     print(f"{r.get('status', 'FAIL')}: {r.get('error', '')[:60]}")
     else:
@@ -323,8 +348,10 @@ def cmd_bench(args):
 
     if parsed.save_baseline:
         save_baseline(results)
-    if parsed.compare:
-        compare_with_baseline(results)
+    if parsed.compare and compare_with_baseline(results):
+        # run.py delegates here without wrapping the return, so the process
+        # exit code is decided here.
+        sys.exit(1)
 
     tag = parsed.tag or (",".join(k.name for k in selected) if selected else "")
     append_tsv(results, tag=tag)
@@ -337,16 +364,25 @@ def save_baseline(results):
 
 
 def compare_with_baseline(results):
+    """Print deltas vs the saved baseline; return the regression count.
+
+    Unmatched entries are named, not skipped: a current result with no
+    baseline entry, or a baseline entry with no current result (dropped or
+    renamed case), means part of the comparison never ran, and a caller
+    that only looks at matched deltas would pass it silently.
+    """
     if not BASELINE_FILE.exists():
         print("No baseline found. Run with --save-baseline first.", file=sys.stderr)
-        return
+        return 1
     with open(BASELINE_FILE) as f:
         baseline = json.load(f)
 
-    # Detect mode: micro results have ns_median, e2e results have tok_per_sec
-    is_micro = any(r.get("ns_median") for r in results)
+    # Detect mode: micro results have ns_min, e2e results have tok_per_sec
+    is_micro = any(r.get("ns_min") for r in results)
 
     matched = False
+    regressions = 0
+    seen_keys: set = set()
     if is_micro:
         # Micro-benchmark: key by kernel name(s) + backend
         baseline_map = {}
@@ -358,17 +394,24 @@ def compare_with_baseline(results):
         for r in results:
             knames = ",".join(r.get("kernels", []))
             key = (knames, r.get("backend", ""))
+            seen_keys.add(key)
             if key not in baseline_map:
+                print(f"  {knames}/{r.get('backend', '')}: no baseline entry (not compared)", file=sys.stderr)
                 continue
             base = baseline_map[key]
-            base_ns = base.get("ns_median", 0)
-            curr_ns = r.get("ns_median", 0)
+            # Judge on ns_min: the median moves with machine load (156 vs
+            # 332 GFLOP/s for one shape, benchmarks/README.md), so a median
+            # delta flags load, not the kernel. ns_median stays in the TSV.
+            base_ns = base.get("ns_min", 0)
+            curr_ns = r.get("ns_min", 0)
             if base_ns > 0:
                 matched = True
                 change = (curr_ns - base_ns) / base_ns * 100
                 marker = "+" if change > 0 else ""
                 # For ns, positive change = slower = regression
                 flag = " <-- REGRESSION" if change > 5 else ""
+                if change > 5:
+                    regressions += 1
                 label = f"{knames}/{r.get('backend', '')}"
                 print(f"  {label:<20} {base_ns:>8} ns {curr_ns:>8} ns {marker}{change:>8.1f}%{flag}")
     else:
@@ -377,7 +420,12 @@ def compare_with_baseline(results):
         print(f"\n  {'Config':<16} {'Baseline':>10} {'Current':>10} {'Delta':>10}")
         for r in results:
             key = (r.get("quant", ""), r.get("backend", ""))
+            seen_keys.add(key)
             if key not in baseline_map:
+                print(
+                    f"  {r.get('quant', '')}/{r.get('backend', '')}: no baseline entry (not compared)",
+                    file=sys.stderr,
+                )
                 continue
             base = baseline_map[key]
             base_tps = base.get("tok_per_sec", 0)
@@ -387,17 +435,37 @@ def compare_with_baseline(results):
                 change = (curr_tps - base_tps) / base_tps * 100
                 marker = "+" if change > 0 else ""
                 flag = " <-- REGRESSION" if change < -5 else ""
+                if change < -5:
+                    regressions += 1
                 print(
                     f"  {r.get('quant', '')}/{r.get('backend', ''):<10} "
                     f"{base_tps:>9.1f} {curr_tps:>9.1f} {marker}{change:>8.1f}%{flag}"
                 )
 
+    for key in sorted(set(baseline_map) - seen_keys):
+        print(f"  {key}: baseline entry with no current result (dropped, renamed, or not run)", file=sys.stderr)
+        regressions += 1
     if not matched:
         print("  (no matching baseline entries, was baseline saved in the same mode?)", file=sys.stderr)
+        regressions += 1
+    return regressions
 
 
 def append_tsv(results, tag=""):
-    header = "timestamp\ttag\tkernels\tquant\tbackend\ttok_per_sec\tprefill_ms\tgen_ms\tns_median\tgb_s\tstatus\n"
+    header = (
+        "timestamp\ttag\tkernels\tquant\tbackend\ttok_per_sec\tprefill_ms\tgen_ms\tns_min\tns_median\tgb_s\tstatus\n"
+    )
+    if RESULTS_FILE.exists():
+        with open(RESULTS_FILE) as f:
+            existing = f.readline()
+        if existing != header:
+            # Appending 12-column rows under an 11-column header (or any older
+            # shape) silently misaligns every later reader. Refuse and name
+            # the remedy instead of corrupting the record.
+            die(
+                f"{RESULTS_FILE} header does not match the current columns; rename it aside "
+                "(e.g. results-legacy.tsv) so a fresh one starts"
+            )
     if not RESULTS_FILE.exists():
         with open(RESULTS_FILE, "w") as f:
             f.write(header)
@@ -408,7 +476,7 @@ def append_tsv(results, tag=""):
             f.write(
                 f"{ts}\t{tag}\t{knames}\t{r.get('quant', '')}\t{r.get('backend', '')}\t"
                 f"{r.get('tok_per_sec', 0):.1f}\t{r.get('prefill_ms', 0):.0f}\t"
-                f"{r.get('gen_ms', 0):.0f}\t{r.get('ns_median', 0)}\t"
+                f"{r.get('gen_ms', 0):.0f}\t{r.get('ns_min', 0)}\t{r.get('ns_median', 0)}\t"
                 f"{r.get('gb_s', 0):.1f}\t{r.get('status', '')}\n"
             )
 
@@ -457,8 +525,8 @@ def cmd_tune(args):
                 print(f"{metric_val:.1f} tok/s (model: {quant})")
             else:
                 stats = run_micro_bench(kernel.name, backend=backend)
-                metric_name = "ns_median"
-                metric_val = stats.get("ns_median", 0)
+                metric_name = "ns_min"
+                metric_val = pass_metric(stats, "ns_min")
                 print(f"{metric_val} ns ({stats.get('gb_s', 0):.1f} GB/s)")
 
             log_result(kernel.name, backend, metric_val, metric_name, stats.get("status", "PASS"), parsed.description)
@@ -544,7 +612,7 @@ def cmd_grid(args):
                 unit = "tok/s"
             else:
                 stats = run_micro_bench(kernel.name, backend=parsed.backend)
-                metric = stats.get("ns_median", 0)
+                metric = pass_metric(stats, "ns_min")
                 unit = "ns"
 
             status = stats.get("status", "PASS")
@@ -575,7 +643,7 @@ def cmd_grid(args):
                 "description": f"grid:{parsed.param}={best_v}",
                 "param": parsed.param,
                 "value": best_v,
-                "metric_name": "tok_per_sec" if unit == "tok/s" else "ns_median",
+                "metric_name": "tok_per_sec" if unit == "tok/s" else "ns_min",
                 "metric_value": best_metric,
                 "backend": parsed.backend,
             },
@@ -595,8 +663,8 @@ def cmd_auto(args):
     )
     parser.add_argument(
         "--metric",
-        default="ns_median",
-        help="Metric to optimize: ns_median (lower=better) or tok_per_sec (higher=better)",
+        default="ns_min",
+        help="Metric to optimize: ns_min (lower=better) or tok_per_sec (higher=better)",
     )
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--max-iters", type=int, default=30)
@@ -635,7 +703,12 @@ def cmd_auto(args):
         print("Aborted.")
         return
 
-    lower_is_better = parsed.metric in ("ns_median",)
+    # ns_min is the README verdict figure (minimums resist machine load);
+    # a median metric tracks load, so accept both spellings but judge on
+    # the minimum either way.
+    if parsed.metric == "ns_median":
+        parsed.metric = "ns_min"
+    lower_is_better = parsed.metric in ("ns_min",)
 
     # Measure baseline
     print(f"{'=' * 60}")

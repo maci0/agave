@@ -121,6 +121,35 @@ class LoadBaselines(unittest.TestCase):
             path.write_text(json.dumps({"entries": entries}))
             self.assertEqual(len(perf_gate.load_baselines(path)), 1)
 
+    def test_args_overriding_a_gate_fixed_flag_is_a_gate_error(self) -> None:
+        # Entry args are appended after the flags the gate fixes, and the
+        # CLI parser keeps the last duplicate: `-n 1` would gate a 512-token
+        # baseline against a 1-token run, `--seed 7` would judge determinism
+        # at an unnamed seed. Refuse every fixed flag in either form.
+        for bad in (
+            ["-n", "1"],
+            ["--max-tokens=1"],
+            ["--backend", "cpu"],
+            ["-t", "0"],
+            ["--temperature=0.7"],
+            ["--seed", "7"],
+            ["--sim-clock-ms", "5"],
+            ["-qn512"],
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "b.json"
+                entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": bad}]
+                path.write_text(json.dumps({"entries": entries}))
+                with self.assertRaises(perf_gate.GateError) as caught:
+                    perf_gate.load_baselines(path)
+                self.assertIn("overrides a flag the gate fixes", str(caught.exception))
+        # A workload knob the gate does not fix stays allowed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": ["--kv-type", "turbo4"]}]
+            path.write_text(json.dumps({"entries": entries}))
+            self.assertEqual(len(perf_gate.load_baselines(path)), 1)
+
     def test_string_args_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
@@ -518,12 +547,17 @@ class MainUpdateBaselines(unittest.TestCase):
             binary = root / perf_gate.BINARY
             binary.parent.mkdir(parents=True)
             binary.write_text("")
+            before = path.read_text()
             with (
                 patch.object(perf_gate, "find_root", return_value=root),
                 patch.object(perf_gate, "check_entry", side_effect=perf_gate.GateError("boom")),
                 patch("sys.argv", ["perf-gate.py", "--update-baselines"]),
             ):
                 self.assertEqual(perf_gate.main(), 1)
+            # No partial write: a mixed-generation file (new numbers for the
+            # entries that ran, old ones for the rest) would gate later runs
+            # as if it were one recording.
+            self.assertEqual(path.read_text(), before)
 
 
     def test_update_baselines_refuses_mixed_skip_set_without_writing(self) -> None:

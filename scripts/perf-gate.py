@@ -60,6 +60,23 @@ RUN_TIMEOUT_S = 900
 # `clock_level` stays "unpinned" until a run holds clocks fixed; nothing
 # here pins them. Older entries without these fields still load and gate.
 KEY_FIELDS = ("device_name", "driver_version", "clock_level")
+# Flags run_benchmark/run_greedy pass themselves, before entry args. The
+# CLI parser overwrites duplicates, so an entry arg with one of these names
+# replaces the gate's value (see the check in load_baselines).
+GATE_FIXED_FLAGS = {
+    "--backend",
+    "--benchmark",
+    "--json",
+    "--output",
+    "--quiet",
+    "--seed",
+    "--sim-clock-ms",
+    "--serve",
+    "-n",
+    "--max-tokens",
+    "-t",
+    "--temperature",
+}
 # `--backend` value in an entry -> `backend_name` a run must answer with.
 # `BackendState.init` falls back to CPU when a requested GPU backend is
 # unavailable, so without this check a GPU entry silently gates (and, with
@@ -176,12 +193,34 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
             args_value = entry["args"]
             if not isinstance(args_value, list) or not all(isinstance(a, str) for a in args_value):
                 raise GateError(f"{path}: entry {entry['name']!r}: args must be an array of strings")
-            for arg in args_value:
-                flag = arg.split("=", 1)[0]
-                if flag in GATE_OWNED_FLAGS:
+            # run_benchmark/run_greedy append entry args after the flags they
+            # fix/own themselves, and the CLI parser keeps the last duplicate
+            # (src/cli.zig options.put / ParseResult.option). An entry arg
+            # naming one of those flags therefore silently replaces the gate's
+            # own choice: `-n 1` would gate a baseline recorded over 512 tokens
+            # against a 1-token run, `--seed 7` would judge determinism at a
+            # seed the gate never named, a second `--backend` would switch the
+            # measured backend under this entry's name, and `--benchmark` in a
+            # greedy run would replace generation with the benchmark. Refuse
+            # the override at load instead of measuring different work than
+            # the entry says. Both `--flag value` and `--flag=value` forms
+            # (and the short aliases) count.
+            gated_flags = GATE_FIXED_FLAGS | GATE_OWNED_FLAGS
+            for a in args_value:
+                if a.startswith("--"):
+                    flag = "--" + a[2:].split("=", 1)[0]
+                elif a.startswith("-") and len(a) > 1 and not a[1].isdigit():
+                    # Short form: `-n`, `-n512`, `-n=512` and clusters ending
+                    # in an option char (`-qn512`) all carry the option;
+                    # check each char so none slips past as a cluster.
+                    flag = next((f"-{c}" for c in a[1:].split("=", 1)[0] if f"-{c}" in gated_flags), a[:2])
+                else:
+                    continue
+                if flag in gated_flags:
                     raise GateError(
-                        f"{path}: entry {entry['name']!r}: args {arg!r} redefines a gate-owned flag "
-                        f"({flag}); the gate sets it itself, so this entry would measure different "
+                        f"{path}: entry {entry['name']!r}: args {a!r} overrides a flag the gate fixes "
+                        f"({flag}, gate-owned); refusing to gate or record different work "
+                        "than the entry names, so this entry would measure different "
                         "work than its name and baseline claim"
                     )
     return entries
@@ -557,13 +596,27 @@ def main() -> int:
         # Refuse to record a mixed set: writing measured entries beside
         # stale baselines for skipped ones produces a file that reads as
         # freshly recorded everywhere while half its numbers name another
-        # machine/day. Fail without writing, like a failed entry.
-        if skipped:
+        # machine/day, and a failed entry likewise must not let measured
+        # entries take this run's numbers beside old baselines, leaving a
+        # mixed-generation file that later gates read as one recording
+        # (exit 1 is easy for a script to ignore; the file on disk is what
+        # the next gate trusts). Fail without writing, like a failed entry
+        # and like the loader refusing a malformed file.
+        if skipped or failures:
+            reasons: list[str] = []
+            if skipped:
+                reasons.append("entries were skipped")
+            if failures:
+                reasons.append(f"{len(failures)} entr(ies) failed")
             for note in skipped:
                 print(f"perf-gate: skipped {note}", file=sys.stderr)
+            for failure in failures:
+                print(f"perf-gate: FAIL {failure}", file=sys.stderr)
             print(
-                "perf-gate: --update-baselines refused: entries were skipped; "
-                "refusing to write a partially refreshed baselines file",
+                "perf-gate: --update-baselines refused: "
+                + "; ".join(reasons)
+                + f"; refusing to write a partially refreshed baselines file, {BASELINES} left unchanged"
+                + (" (fix the failures and re-record)" if failures else ""),
                 file=sys.stderr,
             )
             return 1
@@ -581,10 +634,6 @@ def main() -> int:
         print(f"perf-gate: wrote {len(measured)} measured baselines to {BASELINES}")
         for note in skipped:
             print(f"perf-gate: skipped {note}")
-        for failure in failures:
-            print(f"perf-gate: FAIL {failure}", file=sys.stderr)
-        if failures:
-            return 1
         return 0
 
     for note in skipped:

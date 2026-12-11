@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Verdict tests for the research autotuner (no binary, no device).
+
+A failed run must not supply the metric a grid/auto search optimizes on,
+the baseline comparison must judge on ns_min (the documented verdict
+figure) and must return a nonzero count for regressions, unmatched
+entries, and a missing baseline, and JSON parsing must take the result
+line out of mixed stdout.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import autotune
+
+
+class PassMetric(unittest.TestCase):
+    def test_failed_run_supplies_no_metric(self) -> None:
+        self.assertEqual(autotune.pass_metric({"status": "FAIL", "ns_min": 5}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"status": "TIMEOUT", "ns_min": 5}, "ns_min"), 0.0)
+
+    def test_kernel_json_without_status_counts(self) -> None:
+        self.assertEqual(autotune.pass_metric({"ns_min": 42}, "ns_min"), 42.0)
+
+    def test_bool_and_zero_are_not_measurements(self) -> None:
+        self.assertEqual(autotune.pass_metric({"status": "PASS", "ns_min": True}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"status": "PASS", "ns_min": 0}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"status": "PASS"}, "ns_min"), 0.0)
+
+
+class CompareWithBaseline(unittest.TestCase):
+    def _baseline(self, tmp: str, entries: list[dict]) -> Path:
+        path = Path(tmp) / "baseline.json"
+        path.write_text(json.dumps(entries))
+        return path
+
+    def _compare(self, tmp: str, results: list[dict]) -> int:
+        with patch.object(autotune, "BASELINE_FILE", Path(tmp) / "baseline.json"):
+            return autotune.compare_with_baseline(results)
+
+    def test_missing_baseline_counts_as_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._compare(tmp, [{"kernels": ["k"], "backend": "cpu", "ns_min": 1}]), 1)
+
+    def test_ns_min_regression_counted_median_spike_ignored(self) -> None:
+        base = [{"kernels": ["k"], "backend": "cpu", "ns_min": 100, "ns_median": 100}]
+        curr = [{"kernels": ["k"], "backend": "cpu", "ns_min": 100, "ns_median": 900}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._baseline(tmp, base)
+            self.assertEqual(self._compare(tmp, curr), 0)
+            slow = [dict(curr[0], ns_min=120)]
+            self.assertEqual(self._compare(tmp, slow), 1)
+
+    def test_unmatched_entries_count(self) -> None:
+        base = [{"kernels": ["gone"], "backend": "cpu", "ns_min": 100}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._baseline(tmp, base)
+            # No overlap at all, plus the dropped baseline entry.
+            self.assertGreaterEqual(self._compare(tmp, [{"kernels": ["new"], "backend": "cpu", "ns_min": 5}]), 1)
+
+
+class RunJsonCmd(unittest.TestCase):
+    def test_last_json_line_wins_over_other_stdout(self) -> None:
+        class Proc:
+            returncode = 0
+            stdout = 'warning: something\n{"ns_min": 7}\n'
+            stderr = ""
+
+        with patch.object(autotune.subprocess, "run", return_value=Proc()):
+            self.assertEqual(autotune.run_json_cmd(["x"]), {"ns_min": 7})
+
+    def test_no_json_line_is_fail(self) -> None:
+        class Proc:
+            returncode = 0
+            stdout = "no json here\n"
+            stderr = ""
+
+        with patch.object(autotune.subprocess, "run", return_value=Proc()):
+            self.assertEqual(autotune.run_json_cmd(["x"])["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

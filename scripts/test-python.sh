@@ -33,6 +33,8 @@ suites=(
     scripts/test_perf_gate.py
     scripts/test_test_file.py
     scripts/test_xctrace_report.py
+    tests/test_harness_baseline.py
+    research/kernels/test_autotune_verdicts.py
     tools/mixed-quant/test_splice_mixed_experts.py
     tools/quality-testing/test_collect_continuations.py
 )

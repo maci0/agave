@@ -1074,32 +1074,85 @@ def profile_with_instruments(
 # ---------------------------------------------------------------------------
 
 
+def _baseline_error(message: str) -> dict:
+    """One regression-shaped entry for a baseline that cannot gate."""
+    return {
+        "arch": "?",
+        "quant": "?",
+        "backend": "?",
+        "baseline_tps": 0.0,
+        "current_tps": 0.0,
+        "delta_pct": 0.0,
+        "error": message,
+    }
+
+
 def compare_to_baseline(
     results: list[RunResult],
     baseline_path: Path,
     regression_threshold: float = 0.05,
 ) -> list[dict]:
+    # A missing or malformed baseline is a failed verdict, not an empty one:
+    # returning [] here made `harness.py --baseline <typo>` exit 0 having
+    # compared nothing, and a baseline written in the wrong shape (no
+    # `inference_results`) did the same. Name the refusing entry kind the
+    # way the regression dicts below do, so main() fails the run.
     if not baseline_path.exists():
-        return []
+        return [_baseline_error(f"baseline not found: {baseline_path}")]
 
     with open(baseline_path, encoding="utf-8") as f:
         baseline_data = json.load(f)
 
+    baseline_entries = baseline_data.get("inference_results") if isinstance(baseline_data, dict) else None
+    if not isinstance(baseline_entries, list):
+        return [
+            _baseline_error(
+                f"{baseline_path}: no 'inference_results' array; "
+                "refusing to pass a regression check that compared nothing"
+            )
+        ]
+
     baseline_map = {}
-    for entry in baseline_data.get("inference_results", []):
+    for entry in baseline_entries:
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(k), str) and entry.get(k) for k in ("arch", "quant", "backend")
+        ):
+            return [
+                _baseline_error(
+                    f"{baseline_path}: baseline entry {entry!r} lacks arch/quant/backend; refusing to gate on it"
+                )
+            ]
         key = (entry["arch"], entry["quant"], entry["backend"])
         baseline_map[key] = entry
 
     regressions = []
+    current_keys: set[tuple[str, str, str]] = set()
     for r in results:
         if r.status != "pass":
             continue
         key = (r.arch, r.quant, r.backend)
+        current_keys.add(key)
         base = baseline_map.get(key)
-        if not base or base.get("tokens_per_sec", 0) == 0:
+        if not base:
+            continue
+        base_tps = base.get("tokens_per_sec", 0) or 0
+        if isinstance(base_tps, bool) or not isinstance(base_tps, (int, float)) or base_tps <= 0:
+            regressions.append(
+                {
+                    "arch": r.arch,
+                    "quant": r.quant,
+                    "backend": r.backend,
+                    "baseline_tps": 0.0,
+                    "current_tps": r.tokens_per_sec,
+                    "delta_pct": 0.0,
+                    "error": (
+                        f"stored baseline tokens_per_sec {base.get('tokens_per_sec')!r} "
+                        "is not a positive number; refusing to gate against it"
+                    ),
+                }
+            )
             continue
 
-        base_tps = base["tokens_per_sec"]
         delta = (r.tokens_per_sec - base_tps) / base_tps
 
         if delta < -regression_threshold:
@@ -1113,6 +1166,21 @@ def compare_to_baseline(
                     "delta_pct": delta * 100,
                 }
             )
+
+    # A baseline scenario with no current result was dropped or renamed:
+    # passing it silently lets a case vanish from the gate.
+    for key in sorted(set(baseline_map) - current_keys):
+        regressions.append(
+            {
+                "arch": key[0],
+                "quant": key[1],
+                "backend": key[2],
+                "baseline_tps": baseline_map[key].get("tokens_per_sec", 0) or 0,
+                "current_tps": 0.0,
+                "delta_pct": 0.0,
+                "error": "baseline scenario has no passing current result (dropped, renamed, or not run)",
+            }
+        )
 
     return regressions
 
@@ -1478,11 +1546,14 @@ def print_summary(
     if regressions:
         reg_lines = []
         for reg in regressions:
-            reg_lines.append(
-                f"[red]{reg['arch']}/{reg['quant']}[/] on {reg['backend']}: "
-                f"{reg['baseline_tps']:.1f} -> {reg['current_tps']:.1f} tok/s "
-                f"([bold red]{reg['delta_pct']:+.1f}%[/])"
-            )
+            if reg.get("error"):
+                reg_lines.append(f"[red]{reg['arch']}/{reg['quant']}[/] on {reg['backend']}: {reg['error']}")
+            else:
+                reg_lines.append(
+                    f"[red]{reg['arch']}/{reg['quant']}[/] on {reg['backend']}: "
+                    f"{reg['baseline_tps']:.1f} -> {reg['current_tps']:.1f} tok/s "
+                    f"([bold red]{reg['delta_pct']:+.1f}%[/])"
+                )
         console.print(
             Panel(
                 "\n".join(reg_lines),
