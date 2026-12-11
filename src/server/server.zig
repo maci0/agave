@@ -1556,8 +1556,16 @@ fn sanitizeForLog(input: []const u8, buf: []u8) []const u8 {
         var cp_it = std.unicode.Utf8View.initUnchecked(bounded[i..][0..seq_len]).iterator();
         const cp = cp_it.nextCodepoint().?;
         const is_control = (cp < 0x20 and cp != ' ') or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
+        // Bidi controls (U+202A..U+202E, U+2066..U+2069) and U+200F/U+200E
+        // reorder the line after them in a terminal, letting a path spell
+        // one thing and render another (Trojan Source, CWE-116). They
+        // print as invisible in the log, so strip them outright rather
+        // than replacing with '?': the path keeps a readable form.
+        const is_bidi = (cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069) or cp == 0x200E or cp == 0x200F;
         if (out + seq_len > buf.len) break; // clip: never '?' past the cap
-        if (is_control) {
+        if (is_bidi) {
+            // emit nothing
+        } else if (is_control) {
             buf[out] = '?';
             out += 1;
         } else {
@@ -1713,7 +1721,12 @@ const PositiveQueryParam = union(enum) {
 /// Empty, zero, and non-numeric values are `.invalid` (not `.missing`).
 fn parsePositiveQueryParam(query: []const u8, key: []const u8) PositiveQueryParam {
     const raw = http.extractQueryParam(query, key) orelse return .missing;
-    const n = std.fmt.parseInt(usize, raw, 10) catch return .invalid;
+    // The web UI percent-encodes form values (see the `message` field
+    // above), so `%35%31%32` must read as 512, not as junk: decode only
+    // escape-only ASCII and let a raw `+` or high byte stay invalid.
+    var buf: [64]u8 = undefined;
+    const decoded = http.percentDecodeAsciiValueInto(&buf, raw) orelse return .invalid;
+    const n = std.fmt.parseInt(usize, decoded, 10) catch return .invalid;
     if (n == 0) return .invalid;
     return .{ .value = n };
 }
@@ -1730,7 +1743,12 @@ const FormConversationId = union(enum) {
 fn parseFormConversationId(body: []const u8) FormConversationId {
     const raw = json.extractFormField(body, "id") orelse return .missing;
     if (raw.len == 0) return .invalid;
-    const id = std.fmt.parseInt(u32, raw, 10) catch return .invalid;
+    // Same percent-decoding as `parsePositiveQueryParam`: the UI sends
+    // `id=%31` for id 1, and a raw read would call that a bad id.
+    var buf: [64]u8 = undefined;
+    const decoded = http.percentDecodeAsciiValueInto(&buf, raw) orelse return .invalid;
+    if (decoded.len == 0) return .invalid;
+    const id = std.fmt.parseInt(u32, decoded, 10) catch return .invalid;
     if (id == 0) return .invalid;
     return .{ .value = id };
 }
@@ -2008,7 +2026,7 @@ fn sendHtmlPage(stream: http.TcpStream, req_headers: []const u8) u16 {
 
 /// True when this request should inject tools and parse <tool_call> output.
 fn toolsWanted(tp: *const json.ToolParams) bool {
-    if (std.mem.eql(u8, tp.tool_choice, "none")) return false;
+    if (json.jsonStringEquals(tp.tool_choice, "none")) return false;
     return tp.tool_count > 0 or g_server.tool_registry.count() > 0;
 }
 
@@ -2059,7 +2077,7 @@ fn buildToolSystemPrompt(allocator: Allocator, tmpl: ChatTemplate, tp: *const js
     try buf.appendSlice(allocator, "{\"name\": \"tool_name\", \"arguments\": {\"param\": \"value\"}}");
     try buf.appendSlice(allocator, tags.close);
     try buf.appendSlice(allocator, "\nYou may call multiple tools.");
-    if (std.mem.eql(u8, tp.tool_choice, "required")) {
+    if (json.jsonStringEquals(tp.tool_choice, "required")) {
         try buf.appendSlice(allocator, " You MUST call at least one tool.");
     } else {
         try buf.appendSlice(allocator, " Only call tools when needed.");
@@ -3960,7 +3978,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // Tools (Anthropic flat format). Normalize Anthropic tool_choice values:
         // "any"/"tool" mean the model must call a tool, matching OpenAI "required".
         var tool_params_m = json.parseToolsAnthropic(body);
-        if (std.mem.eql(u8, tool_params_m.tool_choice, "any") or std.mem.eql(u8, tool_params_m.tool_choice, "tool")) {
+        if (json.jsonStringEquals(tool_params_m.tool_choice, "any") or json.jsonStringEquals(tool_params_m.tool_choice, "tool")) {
             tool_params_m.tool_choice = "required";
         }
         const want_tools_m = toolsWanted(&tool_params_m);
@@ -4185,7 +4203,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // All conversation mutations must be mutex-protected to prevent
         // races with concurrent generate() calls that read kv_valid.
         const body = req.body;
-        const action = json.extractFormField(body, "action") orelse "new";
+        const action_raw = json.extractFormField(body, "action") orelse "new";
+        // The UI percent-encodes form values: decode so `action=%6Eew`
+        // reads as `new` here like `message`/`system` below, instead of
+        // falling through to "Unknown conversation action". A decode
+        // failure keeps the raw spelling, which then misses every known
+        // action and 400s, the same outcome the raw read gave it.
+        var action_buf: [64]u8 = undefined;
+        const action = http.percentDecodeAsciiValueInto(&action_buf, action_raw) orelse action_raw;
         if (std.mem.eql(u8, action, "new")) {
             // `new` allocates an id and persists another conversation row, so a
             // retry after a lost response leaves two conversations for one user
@@ -9392,6 +9417,11 @@ test "parsePositiveQueryParam distinguishes missing and invalid" {
     try std.testing.expectEqual(@as(usize, 512), a.value);
     const b = parsePositiveQueryParam("foo=1&n_tokens=64&bar=2", "n_tokens");
     try std.testing.expectEqual(@as(usize, 64), b.value);
+    // Percent-encoded digits decode like the form `message` field does.
+    const enc = parsePositiveQueryParam("n_tokens=%35%31%32", "n_tokens");
+    try std.testing.expectEqual(@as(usize, 512), enc.value);
+    try std.testing.expect(std.meta.activeTag(parsePositiveQueryParam("n_tokens=%30", "n_tokens")) == .invalid);
+    try std.testing.expect(std.meta.activeTag(parsePositiveQueryParam("n_tokens=+512", "n_tokens")) == .invalid);
 }
 
 test "parseFormConversationId rejects missing zero and non-numeric" {
@@ -9404,6 +9434,8 @@ test "parseFormConversationId rejects missing zero and non-numeric" {
     try std.testing.expectEqual(@as(u32, 1), a.value);
     const b = parseFormConversationId("id=42");
     try std.testing.expectEqual(@as(u32, 42), b.value);
+    const enc = parseFormConversationId("action=select&id=%34%32");
+    try std.testing.expectEqual(@as(u32, 42), enc.value);
 }
 
 test "extractMaxGenTokens prefers first present alias" {
@@ -9598,6 +9630,16 @@ test "writeSelectMessages keeps tool_call_id the store wrote" {
     var tiny: [8]u8 = undefined;
     var w4: std.Io.Writer = .fixed(&tiny);
     try std.testing.expectError(error.NoSpaceLeft, writeSelectMessages(allocator, &w4, &msgs));
+}
+
+test "sanitizeForLog strips bidi controls" {
+    var buf: [256]u8 = undefined;
+    // U+202E RIGHT-TO-LEFT OVERRIDE between readable text.
+    try std.testing.expectEqualStrings("ab/cd", sanitizeForLog("ab\u{202E}/cd", &buf));
+    try std.testing.expectEqualStrings("ab", sanitizeForLog("a\u{200F}b", &buf));
+    try std.testing.expectEqualStrings("ab", sanitizeForLog("a\u{2066}b", &buf));
+    // Ordinary multibyte text survives untouched.
+    try std.testing.expectEqualStrings("caf\xc3\xa9", sanitizeForLog("caf\xc3\xa9", &buf));
 }
 
 test "Conversation.setTitle keeps trailing multi-byte characters" {

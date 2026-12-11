@@ -297,6 +297,86 @@ pub fn parseRequestLine(req_line: []const u8) ?struct { method: []const u8, path
     return .{ .method = method, .path = pq.path, .query = pq.query, .version = version };
 }
 
+/// True when `raw` uses only ASCII protocol bytes (no percent escapes, no
+/// non-ASCII). A percent-encoded numeric value (`n_tokens=%35%31%32`) is
+/// still the same number once decoded, so the percent-decode path accepts
+/// it; raw non-ASCII bytes are never a number and stay invalid.
+fn isPercentEncodedAscii(raw: []const u8) bool {
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '%') {
+            if (i + 2 >= raw.len or !std.ascii.isHex(raw[i + 1]) or !std.ascii.isHex(raw[i + 2])) return false;
+            i += 2;
+        } else if (raw[i] >= 0x80 or raw[i] == '+') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Percent-decode a query/form numeric value: returns the decoded form
+/// when `raw` is escape-only ASCII, else null. Digits never need
+/// escaping, so this only canonicalizes `%35%31%32` to `512`; a raw `+`
+/// or high byte stays invalid rather than decoding to a digit. Caller
+/// owns the returned slice.
+fn hexDigitValue(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+pub fn percentDecodeAsciiValue(allocator: Allocator, raw: []const u8) ?[]u8 {
+    if (!isPercentEncodedAscii(raw)) return null;
+    const out = allocator.alloc(u8, raw.len) catch return null;
+    errdefer allocator.free(out);
+    var o: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%') {
+            const hi = hexDigitValue(raw[i + 1]) orelse return null;
+            const lo = hexDigitValue(raw[i + 2]) orelse return null;
+            out[o] = hi * 16 + lo;
+            o += 1;
+            i += 3;
+        } else {
+            out[o] = raw[i];
+            o += 1;
+            i += 1;
+        }
+    }
+    if (o == out.len) return out;
+    const trimmed = allocator.alloc(u8, o) catch return null;
+    @memcpy(trimmed, out[0..o]);
+    allocator.free(out);
+    return trimmed;
+}
+
+/// Percent-decode `raw` (escape-only ASCII, see `percentDecodeAsciiValue`)
+/// into `buf` without allocating. Returns the decoded slice, or null when
+/// `raw` is not escape-only ASCII or the decoded form does not fit.
+pub fn percentDecodeAsciiValueInto(buf: []u8, raw: []const u8) ?[]const u8 {
+    if (!isPercentEncodedAscii(raw)) return null;
+    var o: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%') {
+            if (o >= buf.len) return null;
+            const hi = hexDigitValue(raw[i + 1]) orelse return null;
+            const lo = hexDigitValue(raw[i + 2]) orelse return null;
+            buf[o] = hi * 16 + lo;
+            o += 1;
+            i += 3;
+        } else {
+            if (o >= buf.len) return null;
+            buf[o] = raw[i];
+            o += 1;
+            i += 1;
+        }
+    }
+    return buf[0..o];
+}
+
 /// Extract a single query parameter value (`key=value`). Returns null if absent.
 pub fn extractQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
     var iter = std.mem.splitScalar(u8, query, '&');
@@ -485,4 +565,21 @@ test "fuzz: HTTP request-line, header, and host parsers" {
             _ = splitPathQuery(fuzzed);
         }
     }.f, .{});
+}
+
+test "percentDecodeAsciiValue decodes escapes and rejects raw forms" {
+    const a = std.testing.allocator;
+    const d1 = percentDecodeAsciiValue(a, "%35%31%32").?;
+    defer a.free(d1);
+    try std.testing.expectEqualStrings("512", d1);
+    const d2 = percentDecodeAsciiValue(a, "512").?;
+    defer a.free(d2);
+    try std.testing.expectEqualStrings("512", d2);
+    try std.testing.expect(percentDecodeAsciiValue(a, "+512") == null);
+    try std.testing.expect(percentDecodeAsciiValue(a, "5%3") == null);
+    try std.testing.expect(percentDecodeAsciiValue(a, "5%zz") == null);
+    try std.testing.expect(percentDecodeAsciiValue(a, "caf\xc3\xa9") == null);
+    const empty = percentDecodeAsciiValue(a, "").?;
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("", empty);
 }

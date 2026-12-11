@@ -840,7 +840,7 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
 
     // Parse truncation_side: "left" drops beginning of prompt; "right" (default) drops tail.
     if (extractField(body, "truncation_side")) |ts| {
-        if (std.mem.eql(u8, ts, "left")) result.truncation_side = .left;
+        if (jsonStringEquals(ts, "left")) result.truncation_side = .left;
     }
 
     // Parse thinking budget: Anthropic API "thinking": {"type": "enabled", "budget_tokens": N}
@@ -973,7 +973,7 @@ fn joinTextElements(allocator: Allocator, arr: []const u8) ![]u8 {
     var first = true;
     while (nextArrayObject(arr, &pos)) |part| {
         const type_val = extractField(part, "type") orelse continue;
-        if (!std.mem.eql(u8, type_val, "text")) continue;
+        if (!jsonStringEquals(type_val, "text")) continue;
         const raw = extractField(part, "text") orelse "";
         const decoded = try jsonUnescapeOwned(allocator, raw);
         defer allocator.free(decoded);
@@ -1020,8 +1020,8 @@ fn joinContentParts(allocator: Allocator, obj: []const u8) !?JoinedContent {
     var first = true;
     while (nextArrayObject(arr, &pos)) |part| {
         const type_val = extractField(part, "type") orelse continue;
-        const is_tool_result = std.mem.eql(u8, type_val, "tool_result");
-        if (!is_tool_result and !std.mem.eql(u8, type_val, "text")) continue;
+        const is_tool_result = jsonStringEquals(type_val, "tool_result");
+        if (!is_tool_result and !jsonStringEquals(type_val, "text")) continue;
         if (is_tool_result and tool_use_id == null) {
             tool_use_id = extractField(part, "tool_use_id");
         }
@@ -1127,7 +1127,7 @@ fn extractMessagesOrError(json: []const u8, allocator: Allocator) !?ExtractedMes
         // Array format: [{"type":"text","text":"..."}, {"type":"image_url",...}]
         // Assistant tool-call turns legitimately carry "content": null; keep them
         // with empty text so multi-turn tool conversations stay intact.
-        const is_assistant = std.mem.eql(u8, role_str, "assistant");
+        const is_assistant = jsonStringEquals(role_str, "assistant");
         // An Anthropic tool result is a user message whose content array holds
         // a `tool_result` block; keep the tool role and its id for that turn.
         var tool_use_id: ?[]const u8 = null;
@@ -1145,20 +1145,20 @@ fn extractMessagesOrError(json: []const u8, allocator: Allocator) !?ExtractedMes
             continue;
 
         // OpenAI o1/o3 SDK sends "developer" role instead of "system", normalize.
-        if (std.mem.eql(u8, role_str, "system") or std.mem.eql(u8, role_str, "developer")) {
+        if (jsonStringEquals(role_str, "system") or jsonStringEquals(role_str, "developer")) {
             if (system_msg) |prev_sys| wipeFree(allocator, @constCast(prev_sys));
             system_msg = owned_content;
-        } else if (tool_use_id != null or std.mem.eql(u8, role_str, "tool")) {
-            const tcid = if (std.mem.eql(u8, role_str, "tool"))
+        } else if (tool_use_id != null or jsonStringEquals(role_str, "tool")) {
+            const tcid = if (jsonStringEquals(role_str, "tool"))
                 extractField(obj_slice, "tool_call_id")
             else
                 tool_use_id;
             messages_buf[count] = .{ .role = .tool, .content = owned_content, .tool_call_id = tcid };
             count += 1;
-        } else if (std.mem.eql(u8, role_str, "user")) {
+        } else if (jsonStringEquals(role_str, "user")) {
             messages_buf[count] = .{ .role = .user, .content = owned_content };
             count += 1;
-        } else if (std.mem.eql(u8, role_str, "assistant")) {
+        } else if (jsonStringEquals(role_str, "assistant")) {
             messages_buf[count] = .{ .role = .assistant, .content = owned_content };
             count += 1;
         } else {
@@ -1318,7 +1318,7 @@ fn jsonHasTypeValue(body: []const u8, want: []const u8) bool {
             continue;
         };
         const end = findJsonStringEnd(body, start);
-        if (std.mem.eql(u8, body[start..end], want)) return true;
+        if (jsonStringEquals(body[start..end], want)) return true;
         search_start = after;
     }
     return false;
@@ -1417,7 +1417,49 @@ pub const jsonUnescapeOwned = json_string.jsonUnescapeOwned;
 pub const htmlEscape = json_string.htmlEscape;
 const utf8_replacement = json_string.utf8_replacement;
 
+/// True when raw JSON string contents `raw` (escapes intact) decode to
+/// exactly `want`. Protocol values (`"type"`, `"role"`, `"tool_choice"`)
+/// compared byte-wise against the raw slice read `"\u0074ext"` as a
+/// different value from `"text"`, so a client spelling the same token
+/// with escapes had it silently treated as an unknown part or role while
+/// the content decoder (which unescapes) kept the text. Decoding through
+/// `jsonUnescapeInto` into a stack buffer keeps the comparison
+/// escape-aware without allocating. Lone-surrogate escapes decode to
+/// U+FFFD, which can never equal the ASCII protocol tokens this gates.
+pub fn jsonStringEquals(raw: []const u8, want: []const u8) bool {
+    if (std.mem.eql(u8, raw, want)) return true;
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return false;
+    var buf: [256]u8 = undefined;
+    const decoded = json_string.jsonUnescapeInto(&buf, raw) orelse return false;
+    return std.mem.eql(u8, decoded, want);
+}
+
 // ── Tests ───────────────────────────────────────────────────────
+
+test "jsonStringEquals matches escaped spellings of protocol tokens" {
+    try std.testing.expect(jsonStringEquals("text", "text"));
+    try std.testing.expect(jsonStringEquals("\\u0074ext", "text"));
+    try std.testing.expect(jsonStringEquals("a\\/b", "a/b"));
+    try std.testing.expect(!jsonStringEquals("\\u0074ext", "tool_result"));
+    try std.testing.expect(!jsonStringEquals("user", "assistant"));
+    // Lone surrogate escape decodes to U+FFFD, not to any protocol token.
+    try std.testing.expect(!jsonStringEquals("\\ud800", "text"));
+    try std.testing.expect(!jsonStringEquals("plain", "other"));
+}
+
+test "extractMessages reads escaped role and type tokens" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"messages\":[{\"role\":\"\\u0075ser\",\"content\":[{\"type\":\"\\u0074ext\",\"text\":\"hi\"}]}]}";
+    const extracted = extractMessages(body, allocator) orelse return error.TestUnexpectedResult;
+    defer {
+        for (extracted.messages) |m| allocator.free(m.content);
+        allocator.free(extracted.messages);
+        if (extracted.system) |sys| allocator.free(sys);
+    }
+    try std.testing.expectEqual(@as(usize, 1), extracted.messages.len);
+    try std.testing.expectEqualStrings("hi", extracted.messages[0].content);
+}
 
 test "extractField skips false matches in string values" {
     // "system" appears as a value before it appears as a key
