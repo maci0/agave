@@ -50,6 +50,7 @@ on:
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'
+      - '.github/dependabot.yml'
       # Widened to proven reads (scripts/check-docs.py DOCS_CHECK_PATH_INPUTS):
       # check_doc_line_refs cites src/** and web/** targets, check_links
       # resolves non-md targets under src/web/scripts/tools/research,
@@ -118,6 +119,7 @@ on:
       - 'vendor/react/package.json'
       - 'vendor/react-dom/package.json'
       - '.github/actions/setup-zig/action.yml'
+      - '.github/dependabot.yml'
       - 'src/**'
       - 'web/**'
       - 'research/**'

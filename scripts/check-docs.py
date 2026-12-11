@@ -842,6 +842,10 @@ def check_ci_runner_pins() -> list[str]:
 #   (it reads .zigversion itself); ci.yml path-ignored markdown does not
 #   cover it either, and a broken setup would otherwise only fail a full
 #   push run rather than the docs PR that touched it.
+# - ".github/dependabot.yml": check_ci_runner_pins also scans it (tab
+#   indentation, duplicate top-level keys, unbalanced flow brackets), so
+#   a dependabot edit breaking that scan ran no docs check until some
+#   other covered path changed in the same push.
 # The workflow must list every glob below verbatim (or a wider pattern that
 # covered() accepts); keep the two lists in step when a check learns a read.
 DOCS_CHECK_PATH_INPUTS = (
@@ -882,6 +886,7 @@ DOCS_CHECK_PATH_INPUTS = (
     ".github/workflows/golden_tests.yml",
     ".github/workflows/new-workflow.yml",
     ".github/actions/setup-zig/action.yml",
+    ".github/dependabot.yml",
     "vendor/react/package.json",
     "vendor/react-dom/package.json",
     "docs/render-diagrams.mjs",
