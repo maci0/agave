@@ -6146,7 +6146,10 @@ fn emitChatStreamEvent(stream: http.TcpStream, text: []const u8) bool {
             return true;
         }
     }
-    const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
+    const escaped = json.jsonEscape(g_server.allocator, text) catch |err| {
+        std.log.warn("req={d} SSE token escape failed ({d} bytes): {}", .{ log_request_id, text.len, err });
+        return false;
+    };
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
     const event = std.mem.print(&buf, "data: {{\"t\":\"{s}\"}}\n\n", .{escaped}) catch {
         std.log.warn("req={d} SSE token event exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
@@ -6775,7 +6778,10 @@ fn emitAnthropicDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
             return sseWriteEvent(stream, "content_block_delta", buf[0 .. prefix.len + escaped.len + suffix.len]);
         }
     }
-    const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
+    const escaped = json.jsonEscape(g_server.allocator, text) catch |err| {
+        std.log.warn("req={d} SSE token escape failed ({d} bytes): {}", .{ log_request_id, text.len, err });
+        return false;
+    };
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
     const data = std.mem.print(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
         std.log.warn("req={d} anthropic SSE delta exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
@@ -6916,7 +6922,10 @@ fn emitResponsesDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
             return sseWriteEvent(stream, "response.output_text.delta", buf[0 .. prefix.len + escaped.len + suffix.len]);
         }
     }
-    const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
+    const escaped = json.jsonEscape(g_server.allocator, text) catch |err| {
+        std.log.warn("req={d} SSE token escape failed ({d} bytes): {}", .{ log_request_id, text.len, err });
+        return false;
+    };
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
     const data = std.mem.print(&buf, "{s}{s}{s}", .{ prefix, escaped, suffix }) catch {
         std.log.warn("req={d} responses SSE delta exceeded buffer ({d} bytes escaped)", .{ log_request_id, escaped.len });
@@ -7441,7 +7450,10 @@ fn writeOpenAiChunk(
     lp_info: ?LogprobInfo,
 ) bool {
     if (text.len == 0) return true;
-    const escaped = json.jsonEscape(g_server.allocator, text) catch return true;
+    const escaped = json.jsonEscape(g_server.allocator, text) catch |err| {
+        std.log.warn("req={d} SSE token escape failed ({d} bytes): {}", .{ log_request_id, text.len, err });
+        return false;
+    };
     defer if (escaped.ptr != text.ptr) g_server.allocator.free(escaped);
 
     var lp_buf: [logprob_buf_size]u8 = undefined;

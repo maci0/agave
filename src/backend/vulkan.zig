@@ -2392,11 +2392,11 @@ pub const VulkanBackend = struct {
     /// NVFP4 SafeTensors GEMV.
     pub fn gemvNvfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize) void {
         if (n == 0) return;
-        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const nk = std.math.mul(usize, n, k) catch return;
+        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("Vulkan gemvNvfp4St: size overflows usize");
+        const nk = std.math.mul(usize, n, k) catch @panic("Vulkan gemvNvfp4St: size overflows usize");
         const w_sz = nk / 2;
         const s_sz = nk / 16;
-        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("Vulkan gemvNvfp4St: size overflows usize");
         self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
@@ -2418,13 +2418,13 @@ pub const VulkanBackend = struct {
         if (n == 0) return;
         if (bits != 4 or gs != mlx_ops.mlx_group_size)
             std.debug.panic("Vulkan MLX GEMV: no shader for bits={d} group_size={d} (only 4-bit, group {d})", .{ bits, gs, mlx_ops.mlx_group_size });
-        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
+        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("Vulkan gemvMlxQ: size overflows usize");
         const gpr = @divCeil(k, mlx_ops.mlx_group_size);
         const wpr = gpr * mlx_ops.mlx_group_size * bits / @bitSizeOf(u32);
-        const w_sz = std.math.mul(usize, std.math.mul(usize, n, wpr) catch return, @sizeOf(u32)) catch return;
-        const s_sz = std.math.mul(usize, n, gpr * @sizeOf(u16)) catch return;
+        const w_sz = std.math.mul(usize, std.math.mul(usize, n, wpr) catch @panic("Vulkan gemvMlxQ: size overflows usize"), @sizeOf(u32)) catch @panic("Vulkan gemvMlxQ: size overflows usize");
+        const s_sz = std.math.mul(usize, n, gpr * @sizeOf(u16)) catch @panic("Vulkan gemvMlxQ: size overflows usize");
         const b_sz = s_sz;
-        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("Vulkan gemvMlxQ: size overflows usize");
         self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
@@ -2451,12 +2451,12 @@ pub const VulkanBackend = struct {
     pub fn gemvMxfp4St(self: *VulkanBackend, x: [*]const f32, w_packed: [*]const u8, w_scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         if (n == 0) return;
         const group_size: u32 = @intCast(@max(gs, mxfp4_min_group_size));
-        const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch return) / @as(usize, group_size);
+        const gpr = (std.math.add(usize, k, @as(usize, group_size) - 1) catch @panic("Vulkan gemvMxfp4St: size overflows usize")) / @as(usize, group_size);
         const wpg = @as(usize, group_size) / 8;
-        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch return;
-        const w_sz = std.math.mul(usize, std.math.mul(usize, n, gpr) catch return, wpg * @sizeOf(u32)) catch return;
-        const s_sz = @max(std.math.mul(usize, n, gpr) catch return, 4);
-        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch return;
+        const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("Vulkan gemvMxfp4St: size overflows usize");
+        const w_sz = std.math.mul(usize, std.math.mul(usize, n, gpr) catch @panic("Vulkan gemvMxfp4St: size overflows usize"), wpg * @sizeOf(u32)) catch @panic("Vulkan gemvMxfp4St: size overflows usize");
+        const s_sz = @max(std.math.mul(usize, n, gpr) catch @panic("Vulkan gemvMxfp4St: size overflows usize"), 4);
+        const y_sz = std.math.mul(usize, n, @sizeOf(f32)) catch @panic("Vulkan gemvMxfp4St: size overflows usize");
         self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
         const x_pool = self.getPooledBuf(x_sz);
         defer self.releasePooledBuf(x_pool);
@@ -3050,13 +3050,13 @@ pub const VulkanBackend = struct {
         @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
 
         // Gather scattered blocks into flat contiguous buffers.
-        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch return) / @as(usize, kv_view.block_size);
+        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch @panic("Vulkan sdpaPaged: size overflows usize")) / @as(usize, kv_view.block_size);
         var max_phys: u32 = 0;
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch return;
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch return;
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch return;
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch return;
+        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("Vulkan sdpaPaged: size overflows usize");
+        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("Vulkan sdpaPaged: size overflows usize");
+        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("Vulkan sdpaPaged: size overflows usize");
+        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("Vulkan sdpaPaged: size overflows usize");
 
         // Reuse persistent staging buffers (grow 2x as needed, never shrink)
         if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {

@@ -1741,13 +1741,13 @@ pub const RocmBackend = struct {
         @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
         @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
 
-        const n_logical_blocks = (std.math.add(usize, sl, kv_view.block_size - 1) catch return) / kv_view.block_size;
+        const n_logical_blocks = (std.math.add(usize, sl, kv_view.block_size - 1) catch @panic("ROCm sdpaPaged: size overflows usize")) / kv_view.block_size;
         var max_phys: u32 = 0;
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch return;
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch return;
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch return;
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch return;
+        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("ROCm sdpaPaged: size overflows usize");
+        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("ROCm sdpaPaged: size overflows usize");
+        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("ROCm sdpaPaged: size overflows usize");
+        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("ROCm sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
         if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
