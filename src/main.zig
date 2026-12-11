@@ -78,6 +78,9 @@ pub const panic = std.debug.FullPanic(logRequestPanic);
 
 /// Last-resort base for extracted video frames when no env var resolves one.
 const default_tmp_base = "/tmp";
+/// Mode for the extracted-frame directory: owner-only, holding personal
+/// data (video frames) for the run's duration.
+const video_frame_dir_mode: std.posix.mode_t = 0o700;
 /// Buffer size for composing the video frame directory path.
 const tmp_path_buf_size = 256;
 
@@ -4189,7 +4192,11 @@ fn initAndRun(
                     };
                 }
             }
-            Io.Dir.cwd().createDir(g_io, tmp_dir_slice, .default_dir) catch |err| {
+            // Frames are personal data (copies of the user's video), so the
+            // directory is owner-only like the conversation store: the
+            // default 0777&~umask leaves ~0755 under a typical umask, letting
+            // any local user read the frames while the run is in flight.
+            Io.Dir.cwd().createDir(g_io, tmp_dir_slice, .fromMode(video_frame_dir_mode)) catch |err| {
                 eprint("Error: could not create video temp directory '{s}': {t}\n", .{ tmp_dir_slice, err });
                 return false;
             };
@@ -6438,6 +6445,13 @@ test "closeMatch detects substitutions" {
     try std.testing.expect(closeMatch("bakcend", "backend")); // same len, 2 subs
     try std.testing.expect(!closeMatch("xyz", "temperature")); // completely different
     try std.testing.expect(!closeMatch("temperature", "temperature")); // exact match not a typo
+}
+
+test "video frame directory permits owner only" {
+    // Extracted frames are personal data; the directory must not be
+    // traversable by other local users while a run is in flight.
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), video_frame_dir_mode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0), video_frame_dir_mode & 0o077);
 }
 
 test "videoFrameBase uses absolute TMPDIR only" {
