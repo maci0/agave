@@ -408,7 +408,7 @@ const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, o
           the mono stack does not match the mark beside it. (Spelled out:
           Tailwind scans comments too, so naming the utility here would
           ship it.) */}
-      <h1 className="inline-flex items-center gap-2 font-mono text-lg font-semibold text-primary">
+      <h1 className="inline-flex items-center gap-2 font-mono text-lg font-medium text-primary">
         <Mark />
         agave
       </h1>

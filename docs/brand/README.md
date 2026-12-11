@@ -40,7 +40,7 @@ UI uses system fonts (no web fonts) so both chat surfaces ship self-contained:
 | Prose | `--font-sans`: system UI, Noto for CJK/Arabic | Model output, user turns, dialog copy |
 | Chrome | `--font-mono`: `ui-monospace`, Cascadia Code, Menlo, Consolas | Buttons, labels, badges, stats, header wordmark |
 
-Type scale (~1.2x steps): `2xs` 11px, `xs` 12px, `sm` 13px, `base` 15px, `lg` 18px, plus `touch` 16px for phone inputs (prevents iOS auto-zoom).
+Type scale (~1.2x steps): `2xs` 11px, `xs` 12px, `sm` 13px, `base` 15px, `lg` 18px, plus `touch` 16px for phone inputs (prevents iOS auto-zoom). Headings are the mono face at `lg`, medium weight (wordmark, dialog title, empty state); prose headings in `.agave-prose` are sans at 1.4em/1.2em/1.1em, weight 600. No semibold mono, the stock shadcn title weight.
 
 Radius ramp (`theme.css` `--radius-*`): `xs` 3px (inline marks), `sm` 4px (small controls), `md` 6px (cards, inputs, fields, dialogs, toasts), `lg` 8px (messages, primary buttons), `pill` only for the circular image remove and range track/thumb. `slider` = `pill`, `sidebar` = 260px.
 
@@ -61,7 +61,7 @@ Follows system color scheme via shared tokens in `@theme` (dark: desert night) a
 | `foreground` | Sand `#ebe3db` | Ink `#2a2522` | Text | 11.5:1 on Ash / 13.2:1 on Linen |
 | `muted-foreground` | Dust `#aba39b` | Umber `#5f5750` | Secondary text | 5.9:1 / 6.2:1 |
 | `faint` | `#a8a099` | `#645b54` | Tertiary text, hints | 5.7:1 / 5.4:1 on the hover fill (muted); 4.7:1 / 4.7:1 on the primary wash over popover/muted. Both lifted from the paper set (`#9a928b` / Stone `#6b625b`) where the 10% wash fell below 4.5:1; see theme.css |
-| `primary` | Amber `#d4a574` | Amber Deep `#8a531c` | Actions, focus ring, links | 6.9:1 / 5.3:1 on the amber wash |
+| `primary` | Amber `#d4a574` | Amber Deep `#8a531c` | Actions, focus ring, links | 6.9:1 / 5.46:1 on bg-primary/10 over popover (4.45:1 over muted, so primary text never sits on the muted wash) |
 | `success` | Sage `#8faa7b` | Sage Deep `#4f6f3f` | The mark, success states | 5.7:1 / 4.6:1 on the muted fill (see theme.css; the static mark on light pages keeps the paper set's `#5a7a48`, which is not a text step) |
 | `destructive` | Signal `#e57373` | Signal Deep `#a8322a` | Errors, destructive keys | 6.0:1 / 6.3:1 on the page |
 | `scrim` | `rgb(26 23 20 / 0.6)` | `rgb(42 37 34 / 0.45)` | The wash behind a dialog or drawer | Each scheme's own near-black, never stock black |

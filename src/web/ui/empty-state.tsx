@@ -17,7 +17,7 @@ import { Mark } from './icons';
 export const EmptyState = ({ title, line, hints }: { title: string; line: string; hints: ReactNode }) => (
   <div className="m-auto w-full agave-measure py-10 text-start">
     <Mark size="lg" />
-    <h2 className="mb-2 font-mono text-lg font-semibold text-foreground">{title}</h2>
+    <h2 className="mb-2 font-mono text-lg font-medium text-foreground">{title}</h2>
     <p className="mb-6 text-base text-muted-foreground">{line}</p>
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">{hints}</div>
   </div>

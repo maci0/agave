@@ -70,7 +70,7 @@ export const DialogContent = ({ className, children, side = 'center', hideClose,
 );
 
 export const DialogTitle = ({ className, children, ...props }: ComponentProps<typeof Title>) => (
-  <Title className={cn('flex items-center gap-2 font-mono text-lg font-semibold text-primary', className)} {...props}>{children}</Title>
+  <Title className={cn('flex items-center gap-2 font-mono text-lg font-medium text-foreground', className)} {...props}>{children}</Title>
 );
 
 /** The dialog's accessible description. Radix warns in the console and omits

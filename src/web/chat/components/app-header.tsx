@@ -113,7 +113,7 @@ export const AppHeader = (props: AppHeaderProps) => {
             match the mark beside it. The mono stack at this step is the
             whole identity. (Spelled out: Tailwind scans comments too, so
             naming the utility here would ship it.) */}
-        <h1 className="inline-flex items-center gap-2 font-mono text-lg font-semibold text-primary">
+        <h1 className="inline-flex items-center gap-2 font-mono text-lg font-medium text-primary">
           <Mark />
           agave
         </h1>
