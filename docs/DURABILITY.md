@@ -18,6 +18,7 @@ Durable state lives under `config.cacheDir`: absolute `$XDG_CACHE_HOME/agave/`, 
 | SSD KV spill (`--kv-tiers vram+ram+ssd`) | `--kv-ssd-path` (caller-supplied, relative) | yes (cache only) | Prompt-derived KV blocks, deleted on close; never backed up |
 | Expert profile | caller-supplied path | yes | Re-record profile |
 | TriAttention calibration | `<model>.cal` next to model | yes (`agave calibrate <model.gguf>`) | Re-measured at full cost; outside cache dir and backup tier |
+| Previous binary after `agave update` | `<exe>.bak` beside the executable | no (re-download previous release) | Bad-deploy rollback copy; one generation only, refreshed on each successful-verdict install |
 | Sampling settings and stats toggle | browser `localStorage` (`agave_*`) | yes (re-set in UI) | Resets to defaults; client-side, outside backup tier |
 | System prompt | browser `sessionStorage` (`agave_system_prompt`) | only by retyping | Cleared when tab closes (intentional); do not rely on it |
 
@@ -34,6 +35,7 @@ Verified properties:
 - **Cap overflow and duplicate IDs** (`preserveOverflow`, `src/server/conv_store.zig`): stores over load caps (100 conversations, 1000 messages each) are capped rather than rejected, so load first copies the full original to `{path}.overflow` (same 8-slot rule: `{path}.overflow.1`, etc.) before the next save writes only the capped subset. Duplicate conversation IDs keep the first record, drop later ones, and trigger the same `{path}.overflow` copy.
 - **Relocated or disabled store**: `--conv-store PATH` moves the store; `--no-conv-store` keeps conversations in memory only. Pass `--store PATH` to the backup script for relocated stores.
 - **Atomic backups** (`copy_atomic` in `scripts/conv-store-backup.sh`): sibling tmp, file `sync`, rename, destination-dir `sync`. Missing `sync` fails the backup.
+- **Self-update rollback** (`src/update.zig` `keepPreviousBinary`): before `replaceVerified` installs a new binary, the replaced binary is copied to `<exe>.bak` beside it (fsynced, parent-dir synced), so a bad deploy rolls back by restoring that copy. One generation only; a refused verdict never touches it, and an unreadable previous binary fails the install rather than reporting `replaced` with no rollback copy.
 
 ## Permissions
 
@@ -53,7 +55,9 @@ Message content is owner-only user data:
 | Logical corruption (bad build writing wrong but well-formed store) | interval between backups | seconds to restore | `verify` checks structure, not meaning; see below |
 | Mass API deletion + retention window | interval between backups | seconds to restore | Dated copies are the only evidence; they rotate on `AGAVE_KEEP` (logged) |
 | Single conversation deleted or cleared | seconds | seconds to restore | `{store}.deleted` is written before overwrite; restoring reverts later changes too |
-| Bad deploy | none expected | n/a | Envelope version 1 validated on load; unreadable versions stay in place, not quarantined |
+| Bad deploy (store) | none expected | n/a | Envelope version 1 validated on load; unreadable versions stay in place, not quarantined |
+| Bad deploy (`agave update`) | previous binary | seconds | Restore `<exe>.bak` beside the executable (see Rollback below); a forward-only format bump has no store down-path |
+| Stale SSD spill after crash | n/a (cache) | next init | Leftover `--kv-ssd-path` file is deleted at init before reopening; no prompt data to restore, KV re-derives from the prompt |
 
 RPO is "last server save", not "last token": the server saves once per completed turn (user + assistant messages together), so a mid-generation crash loses at most the in-flight turn (including the user message).
 
@@ -243,6 +247,18 @@ Not covered by the self-test: a store rejected by the running server for a reaso
 ## Configuration and secrets
 
 `AGAVE_API_KEY` and `HF_TOKEN` exist only in `.env` (gitignored, never in the image) and process environment (`docs/THREAT_MODEL.md`), never in the cache volume or backups. A lost `.env` requires issuing a new key and updating clients; rotate by editing `.env` and running `docker compose up -d`. Keep copies in an external password manager.
+
+## Rollback
+
+`agave update` keeps the replaced binary at `<exe>.bak` (same directory, mode `0755`, fsynced with its parent). To roll back a bad deploy:
+
+```bash
+cp agave.bak agave   # beside the installed binary; then restart the service
+```
+
+One generation only: the next `agave update` overwrites `.bak` with the then-current binary, so rolling back twice (update, update, expect the first binary) re-downloads the older release instead. A refused update (checksum mismatch, untrusted URL, current) never touches `.bak`.
+
+Store rollback across a format bump has no down-path: `verify` and the server both reject envelope versions other than 1, and a newer store stays at the live path with persistence disabled rather than being quarantined, so downgrading after a bump that wrote version 2 loses writes made since until the new binary returns. Forward-fix (ship a build that reads version 2) or restore the last version-1 backup, accepting the RPO between it and the bump.
 
 ## Out of scope
 

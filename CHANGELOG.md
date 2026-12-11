@@ -11,6 +11,10 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Fixed
+- `agave update` now keeps the replaced binary at `<exe>.bak` beside the executable (fsynced), so a bad deploy rolls back without re-downloading the previous release; one generation only, and a refused update never touches it.
+- A stale SSD KV spill file left by an unclean shutdown is deleted at the next init with the same `--kv-ssd-path`, before reopening (T11).
+
 ## [0.18.0] - 2026-12-10
 
 ### Added

@@ -207,9 +207,57 @@ pub fn decide(in: Inputs) Verdict {
     return .replaced;
 }
 
+/// Copy the binary at `target` (relative to `dir`) to `<target>.bak`,
+/// overwriting any earlier rollback copy, and fsync the copy and its
+/// parent directory so the rollback survives the same crash the install
+/// fsyncs against. No file at `target` (first install) is not an error:
+/// there is nothing to roll back to. Any other read failure propagates,
+/// since silently skipping the copy would leave a reported `replaced`
+/// with no way back.
+fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) !void {
+    var bak_buf: [4096]u8 = undefined;
+    const bak_name = std.mem.print(&bak_buf, "{s}.bak", .{target}) catch return error.NameTooLong;
+
+    var prev = dir.openFile(io, target, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer prev.close(io);
+    const stat = try prev.stat(io);
+
+    var out = try dir.createFile(io, bak_name, .{ .truncate = true, .read = true, .permissions = exec_mode });
+    defer out.close(io);
+    var remaining: u64 = stat.size;
+    var buf: [64 * 1024]u8 = undefined;
+    while (remaining > 0) {
+        const n = try prev.readStreaming(io, &.{buf[0..@min(remaining, buf.len)]});
+        if (n == 0) break;
+        try out.writeStreamingAll(io, buf[0..n]);
+        remaining -= n;
+    }
+    try durable.syncFd(out.handle);
+    // Parent dir sync, same openat pattern replaceVerified uses below:
+    // `dir.handle` is Io-managed and fsync on it returns EBADF.
+    if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding) {
+        const dfd = try std.posix.openat(dir.handle, ".", .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+        }, 0);
+        defer _ = std.posix.system.close(dfd);
+        try durable.syncFd(dfd);
+    }
+}
+
 /// Writes `asset` over `dest_name` only when the verdict is `replaced`.
 /// Follows symlinks to ensure the real target binary is replaced rather
 /// than breaking the link. Permissions are set to executable (0755).
+/// Before overwriting, the replaced binary is copied to `<dest>.bak` in
+/// the same directory (best-effort) so a bad deploy can be rolled back
+/// without re-downloading the previous release; a failed copy never
+/// blocks the install. Refreshing `.bak` fails the install only when the
+/// previous binary exists but cannot be read: skipping the copy then
+/// would report `replaced` with no rollback copy at all. A leftover
+/// `.bak` from a refused or earlier update is left untouched.
 pub fn replaceVerified(
     io: std.Io,
     dir: std.Io.Dir,
@@ -230,6 +278,7 @@ pub fn replaceVerified(
         else => return err,
     };
 
+    try keepPreviousBinary(io, dir, target);
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, asset);
@@ -909,6 +958,34 @@ test "update: checksum match replaces a copy; mismatch, missing sidecar, and a b
     const got = try copyOf(io, tmp.dir);
     defer alloc.free(got);
     try std.testing.expectEqualStrings("abc", got);
+}
+
+test "update: replaceVerified keeps the previous binary beside the destination" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "agave", .data = "previous-binary" });
+    try replaceVerified(io, tmp.dir, "agave", .replaced, "abc");
+
+    const got = try tmp.dir.readFileAlloc(io, "agave", alloc, .limited(64));
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("abc", got);
+
+    // The replaced bytes survive under the rollback name so a bad deploy
+    // can be undone without re-downloading the previous release.
+    const prev = try tmp.dir.readFileAlloc(io, "agave.bak", alloc, .limited(64));
+    defer alloc.free(prev);
+    try std.testing.expectEqualStrings("previous-binary", prev);
+
+    // A refused replace keeps the rollback copy of the last good install.
+    try std.testing.expectError(error.Refused, replaceVerified(io, tmp.dir, "agave", .current, "abc"));
+    const kept = try tmp.dir.readFileAlloc(io, "agave.bak", alloc, .limited(64));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("previous-binary", kept);
 }
 
 test "update: replaceVerified follows a symlinked destination" {

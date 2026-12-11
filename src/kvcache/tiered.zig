@@ -278,7 +278,14 @@ pub const TieredKvCache = struct {
         };
         if (ssd_path) |path| {
             const total_size = std.math.mul(u64, ssd_blocks, block_bytes) catch return error.OutOfMemory;
-            ssd_file = if (comptime is_freestanding) return error.SsdNotConfigured else try openSpill(io, path, total_size);
+            if (comptime is_freestanding) return error.SsdNotConfigured;
+            // A spill left by an unclean shutdown holds only prompt-derived
+            // KV state no live cache references (T11). Remove it before
+            // reopening: openSpill would truncate and resize it anyway,
+            // but an explicit delete keeps a failed init from leaving the
+            // stale file behind and bounds the leftover to this run.
+            deleteSpill(io, path);
+            ssd_file = try openSpill(io, path, total_size);
         }
 
         var init_count: usize = 0;
@@ -1049,6 +1056,29 @@ test "TieredKvCache SSD round-trip preserves data" {
     }
 
     cache.freeBlock(b0);
+}
+
+test "reopening a stale spill from an unclean shutdown truncates and resizes it" {
+    const allocator = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_stale_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    defer deleteSpill(std.testing.io, ssd_path);
+
+    // Simulate a crashed run: spill file left behind with larger content.
+    {
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, ssd_path, .{ .read = true, .truncate = true });
+        defer f.close(std.testing.io);
+        const filler: [8192]u8 = @splat(0xAB);
+        try f.writePositionalAll(std.testing.io, &filler, 0);
+    }
+
+    // New init with 1 SSD block of 512 bytes must not keep the 8192-byte
+    // stale file: openSpill truncates via setLength, so blocks reduced
+    // after a crash cannot resurrect bytes past the new size.
+    var cache = try TieredKvCache.initIo(allocator, std.testing.io, 1, 4, 0, 0, 1, 16, ssd_path);
+    defer cache.deinit();
+    const stat = try cache.ssd_file.?.stat(std.testing.io);
+    try std.testing.expectEqual(@as(u64, 512), stat.size);
 }
 
 test "freed SSD slot is not resurrected with a stale spill" {

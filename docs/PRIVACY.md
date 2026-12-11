@@ -24,7 +24,7 @@ Model files, KV cache, calibration files, and metrics counters contain only down
 | REPL history | process memory only, up to 256 lines, wiped on eviction and `/clear` (`src/readline.zig:12,59,76`) | never written to disk |
 | Request logs | stderr | method, sanitized path, request id, status, duration; no prompt, reply, header value, or key (`src/server/server.zig:1221,1236`) |
 | Prometheus metrics | `/metrics`, in memory | counters and histograms only, no free-text labels |
-| SSD KV tier (opt-in) | `--kv-ssd-path` file, raw per-block K/V arrays written on tier demotion (`src/kvcache/tiered.zig:549`) | owner-only mode 0600, tightened on every open; deleted on teardown (unclean shutdown leaves it behind) (`src/kvcache/tiered.zig:245,344`) |
+| SSD KV tier (opt-in) | `--kv-ssd-path` file, raw per-block K/V arrays written on tier demotion (`src/kvcache/tiered.zig:549`) | owner-only mode 0600, tightened on every open; deleted on teardown, and a leftover from an unclean shutdown is deleted at the next init with the same path (`src/kvcache/tiered.zig:245,344`) |
 | TriAttention calibration | `<model>.cal` beside the model (`src/calibrate.zig:539`) | aggregate per-head statistics, no prompt content; read only under `--kv-eviction tri` |
 
 Nothing is written outside these locations. There is no telemetry, crash reporting, third-party script, or web UI analytics; every `fetch()` is same-origin against the local server (`src/web/chat/api.ts`).
