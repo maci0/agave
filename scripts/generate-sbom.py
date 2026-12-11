@@ -102,10 +102,7 @@ def _bun_lock_scopes(data: dict) -> dict[str, str]:
     workspace = data.get("workspaces", {}).get("", {})
     production = closure(list(workspace.get("dependencies", {})))
     development = closure(list(workspace.get("devDependencies", {})))
-    return {
-        name: ("required" if name in production else "optional")
-        for name in set(production) | set(development)
-    }
+    return {name: ("required" if name in production else "optional") for name in set(production) | set(development)}
 
 
 def parse_bun_lock(root: Path) -> list[dict]:
@@ -212,6 +209,7 @@ def parse_inline_requirements(root: Path) -> list[dict]:
                 continue
             for body in PEP723_DEPENDENCIES.findall(text):
                 requirements.update(re.findall(r'"([^"]+)"', body))
+    npm_requirements: set[str] = set()
     for base in ("scripts", "tools", "docs", "web", "src"):
         for path in sorted((root / base).rglob("*")):
             if path.is_dir() or path.suffix not in (".mjs", ".js", ".ts", ".tsx"):
@@ -219,7 +217,10 @@ def parse_inline_requirements(root: Path) -> list[dict]:
             for specs in GLOBAL_BUN_ADD.findall(path.read_text(encoding="utf-8", errors="replace")):
                 for spec in specs.split():
                     at = spec.rfind("@")
-                    requirements.add(f"{spec[:at]}=={spec[at + 1 :]}" if at > 0 else spec)
+                    folded = f"{spec[:at]}=={spec[at + 1 :]}" if at > 0 else spec
+                    requirements.add(folded)
+                    if "==" in folded:
+                        npm_requirements.add(folded.partition("==")[0])
     for base in ("research", "docs", "tools", "tests", "scripts"):
         for path in sorted((root / base).rglob("*.md")):
             if ".venv" in path.parts:
@@ -232,7 +233,15 @@ def parse_inline_requirements(root: Path) -> list[dict]:
         if "==" not in req:
             continue
         name, _, version = req.partition("==")
-        purl = f"pkg:npm/{name}@{version}" if name.startswith("@") else f"pkg:pypi/{name}@{version}"
+        # Ecosystem comes from the header that named the package, not the
+        # scope prefix: `bun add -g` installs npm packages unscoped too
+        # (beautiful-mermaid beside @resvg/resvg-js in docs/render-diagrams.mjs),
+        # so purling by `name.startswith("@")` filed an npm package as PyPI
+        # and a scanner looking up pkg:npm/beautiful-mermaid never saw it.
+        # The bun set is rebuilt here from its header lines rather than
+        # carried through the folded `name==version` set, which loses which
+        # ecosystem each pin came from.
+        purl = f"pkg:npm/{name}@{version}" if name in npm_requirements else f"pkg:pypi/{name}@{version}"
         components.append(
             {
                 "type": "library",

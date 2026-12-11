@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:eaf46b77-d062-6591-1bf8-55461014f759",
+  "serialNumber": "urn:uuid:3c00d578-113b-ec95-5bee-d58084cffceb",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -1963,6 +1963,14 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:npm/beautiful-mermaid@1.1.3",
+      "name": "beautiful-mermaid",
+      "version": "1.1.3",
+      "purl": "pkg:npm/beautiful-mermaid@1.1.3",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:npm/braces@3.0.3",
       "name": "braces",
       "version": "3.0.3",
@@ -2854,14 +2862,6 @@
           "content": "2aa5c8ece3144dad11afd6d0f10191d03cdb368bbcd9c92f9fb919f35906223d"
         }
       ]
-    },
-    {
-      "type": "library",
-      "bom-ref": "pkg:pypi/beautiful-mermaid@1.1.3",
-      "name": "beautiful-mermaid",
-      "version": "1.1.3",
-      "purl": "pkg:pypi/beautiful-mermaid@1.1.3",
-      "scope": "optional"
     },
     {
       "type": "library",
