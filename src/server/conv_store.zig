@@ -24,9 +24,11 @@
 //! the store aside first, at `{path}.deleted[.N]` (`snapshotBeforeDelete`),
 //! which the backup tier carries like the other sidecars.
 //! That copy is personal data the user asked to erase, so it is kept only
-//! inside `deleted_snapshot_retention_sec` (24 hours): load purges copies
-//! past that window, and a later deletion reuses the oldest expired slot
-//! instead of letting erased content sit beside the live store indefinitely.
+//! inside `deleted_snapshot_retention_sec` (24 hours): load and every save
+//! purge copies past that window (a server that never restarts would
+//! otherwise keep them indefinitely), and a later deletion reuses the
+//! oldest expired slot instead of letting erased content sit beside the
+//! live store indefinitely.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -144,6 +146,10 @@ pub fn save(
     next_id: u32,
     convs: []const ConvView,
 ) !void {
+    // A long-running server may never load again, so the retention purge
+    // cannot wait for the next restart: every save is the next moment
+    // erased content's deadline can be enforced.
+    purgeExpiredDeletedSnapshots(path);
     ensureParent(path) catch |err| {
         std.log.err("conversation store: could not create parent directory for {s}: {}", .{ path, err });
         return err;
@@ -1474,6 +1480,24 @@ test "load purges expired pre-deletion copies and keeps fresh ones" {
     defer snap.deinit();
     try std.testing.expectEqual(@as(?u32, null), testPathMode(old_copy));
     try std.testing.expect(testPathMode(fresh_copy) != null);
+}
+
+test "save purges expired pre-deletion copies without a load" {
+    // A server that stays up past the window (no restart, so no load)
+    // must still drop erased content on its next persistence moment.
+    const allocator = std.testing.allocator;
+    sim_clock.setOverrideMs(sim_clock.milliNow());
+    defer sim_clock.setOverrideMs(null);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = testPath(&path_buf, "deleted-save-purge.json");
+    defer deleteSidecarFile(path);
+    var old_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const old_copy = deletedSidecarName(&old_buf, path, 0).?;
+    defer deleteSidecarFile(old_copy);
+    try durable.replacePrivate(old_copy, "{\"version\":1,\"active_id\":0,\"next_id\":1,\"conversations\":[]}");
+    backdateForTest(old_copy, deleted_snapshot_retention_sec + 3600);
+    try save(allocator, path, 0, 1, &.{});
+    try std.testing.expectEqual(@as(?u32, null), testPathMode(old_copy));
 }
 
 test "retentionExpired handles backward steps and extreme stamps" {
