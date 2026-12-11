@@ -627,8 +627,11 @@ pub const Timing = struct {
     median_ns: u64,
 
     /// How much slower the median ran than the best sample, in percent.
+    /// A zero minimum is a broken/empty sample, not zero spread: report
+    /// NaN so emitJson never prints 0.0% beside ns_min=0 (a reader would
+    /// read a run that did no timed work as perfectly consistent).
     pub fn spreadPct(self: Timing) f64 {
-        if (self.min_ns == 0) return 0.0;
+        if (self.min_ns == 0) return std.math.nan(f64);
         const ratio = @as(f64, @floatFromInt(self.median_ns)) / @as(f64, @floatFromInt(self.min_ns));
         return (ratio - 1.0) * 100.0;
     }
@@ -2722,6 +2725,18 @@ test "parseBackendName valid" {
 test "parseBackendName invalid" {
     try std.testing.expect(parseBackendName("fpga") == null);
     try std.testing.expect(parseBackendName("") == null);
+}
+
+test "Timing.spreadPct: zero minimum is not zero spread" {
+    // min_ns==0 means the timed region read no elapsed time (empty or
+    // broken sample). 0.0% spread beside it reads as a perfectly
+    // consistent run; NaN keeps the JSON witness honest (no reading).
+    const broken = Timing{ .min_ns = 0, .median_ns = 500 };
+    try std.testing.expect(!std.math.isFinite(broken.spreadPct()));
+    const ok = Timing{ .min_ns = 100, .median_ns = 150 };
+    try std.testing.expectEqual(@as(f64, 50.0), ok.spreadPct());
+    const flat = Timing{ .min_ns = 100, .median_ns = 100 };
+    try std.testing.expectEqual(@as(f64, 0.0), flat.spreadPct());
 }
 
 test "fuzz: micro_bench pure functions" {

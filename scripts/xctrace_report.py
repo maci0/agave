@@ -128,8 +128,12 @@ def report_hot(args: argparse.Namespace) -> int:
 
     self_ns, total_ns = accumulate_time_profile(data, args.filter)
     if not self_ns:
-        print("  (no symbol data, open the .trace in Instruments)")
-        return 0
+        # An empty time-profile export is a failed capture, not a quiet
+        # program: exit 0 here lets profile.sh/profile-server.sh
+        # call chains read no samples as a verified result.
+        print("xctrace_report: no time-profile data (empty capture is a failure, not a result)", file=sys.stderr)
+        print("  (open the .trace in Instruments)")
+        return 1
 
     grand = sum(self_ns.values())
     ranked = sorted(self_ns.items(), key=lambda item: -item[1])[: args.top]
@@ -241,7 +245,12 @@ def report_labels(args: argparse.Namespace) -> int:
     for name in seen:
         print(f"  {name}")
     if not seen:
-        print("  (no GPU data, open the .trace in Instruments)")
+        # No labels means no GPU work was captured (or the capture
+        # missed the submission path): fail like the gpu command, not
+        # 0, so a wrapper cannot read an unlabelled capture as success.
+        print("xctrace_report: no GPU labels (empty capture is a failure, not an idle GPU)", file=sys.stderr)
+        print("  (open the .trace in Instruments)")
+        return 1
     return 0
 
 

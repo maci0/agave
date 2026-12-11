@@ -103,6 +103,24 @@ class LoadBaselines(unittest.TestCase):
                 perf_gate.load_baselines(path)
             self.assertIn("duplicate entry name", str(caught.exception))
 
+    def test_non_string_key_field_is_a_gate_error(self) -> None:
+        # 123/true as a stored device names no device; key_mismatch
+        # skips non-strings, so any run would gate against it. Refuse
+        # at load, like a bool decode_tps. Null means unrecorded.
+        for bad in (123, True, ""):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "b.json"
+                entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "device_name": bad}]
+                path.write_text(json.dumps({"entries": entries}))
+                with self.assertRaises(perf_gate.GateError) as caught:
+                    perf_gate.load_baselines(path)
+                self.assertIn("device_name", str(caught.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "b.json"
+            entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "device_name": None}]
+            path.write_text(json.dumps({"entries": entries}))
+            self.assertEqual(len(perf_gate.load_baselines(path)), 1)
+
     def test_string_args_is_a_gate_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"

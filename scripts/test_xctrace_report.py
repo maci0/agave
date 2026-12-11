@@ -31,6 +31,19 @@ def run_gpu(xml: str) -> subprocess.CompletedProcess[str]:
         )
 
 
+def run_empty(*argv: str) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        export = Path(tmp) / "export.xml"
+        export.write_text("<trace></trace>", encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(REPORT), *argv, str(export)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+
 class ReportGpu(unittest.TestCase):
     def test_empty_gpu_export_is_refused(self) -> None:
         proc = run_gpu("<trace><row><duration>100000</duration></row></trace>")
@@ -41,7 +54,15 @@ class ReportGpu(unittest.TestCase):
         proc = run_gpu('<trace><row><duration>100000</duration><formatted-label fmt="gemv_q8_0"/></row></trace>')
         self.assertEqual(proc.returncode, 0)
         self.assertIn("gemv_q8_0", proc.stdout)
+    def test_empty_labels_export_is_refused(self) -> None:
+        proc = run_empty("labels")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("empty capture is a failure, not an idle GPU", proc.stderr)
 
+    def test_empty_hot_export_is_refused(self) -> None:
+        proc = run_empty("hot")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("empty capture is a failure, not a result", proc.stderr)
 
 if __name__ == "__main__":
     unittest.main()
