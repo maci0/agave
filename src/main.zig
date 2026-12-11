@@ -2632,7 +2632,10 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         var drv_buf: [512]u8 = undefined;
         var be_buf: [64]u8 = undefined;
         if (cli.json) {
-            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch continue;
+            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch {
+                snapshot_failed = true;
+                break;
+            };
             if (emitted > 0 and !writeAllStdout(",")) snapshot_failed = true;
             if (writeAllStdout(msg)) {
                 emitted += 1;
@@ -2640,8 +2643,17 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
                 snapshot_failed = true;
             }
         } else {
-            const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch continue;
-            if (!writeAllStdout(msg)) snapshot_failed = true;
+            const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch {
+                // Formatting failure on one frontier must not silently drop
+                // it: count it as failed so the run refuses below.
+                snapshot_failed = true;
+                break;
+            };
+            if (writeAllStdout(msg)) {
+                emitted += 1;
+            } else {
+                snapshot_failed = true;
+            }
         }
         // A failed restore was reported above with this frontier's numbers
         // already emitted; stop here so no later frontier is measured (or

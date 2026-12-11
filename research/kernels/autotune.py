@@ -331,7 +331,10 @@ def cmd_bench(args):
         for quant in sorted(quants):
             model_path = BENCH_MODELS.get(quant)
             if not model_path or not (AGAVE_ROOT / model_path).exists():
-                continue
+                # Fewer results than cases: a missing-model quant silently
+                # vanishing lets a partial run read as a full suite (and
+                # save-baseline / TSV record only the survivors). Refuse.
+                die(f"E2E benchmark: no model for quant {quant!r} ({model_path}); refusing a partial result set")
             for backend in parsed.backend:
                 label = f"{quant}/{backend}"
                 print(f"  {label:<16}", end="", flush=True)
@@ -345,6 +348,15 @@ def cmd_bench(args):
                     print(f"{tps:>6.1f} tok/s")
                 else:
                     print(f"{r.get('status', 'FAIL')}: {r.get('error', '')[:60]}")
+
+    # Fewer results than cases must refuse, not save/compare/record a
+    # partial set as if it were the requested suite.
+    expected_cases = (len(selected) * len(parsed.backend)) if not parsed.e2e else (len(quants) * len(parsed.backend))
+    if len(results) != expected_cases:
+        die(
+            f"bench: {len(results)} of {expected_cases} cases produced a result; "
+            "refusing to save/compare/record a partial set"
+        )
 
     if parsed.save_baseline:
         save_baseline(results)
