@@ -101,7 +101,7 @@ rsync -a --delete --chmod=F600,D700 "$AGAVE_BACKUP_DIR"/ backup@second-host:/srv
 
 The script is idempotent and safe while serving; run it on a schedule (cron or systemd timer).
 
-`scripts/systemd/agave-conv-store-backup.service` and `agave-conv-store-backup.timer` run hourly (`backup`, `check`, and `drill`, retrying failures), with `Persistent=true` to catch up after missed `:17` runs and a UTC-qualified calendar trigger to avoid a 2-hour DST fall-back gap. Before enabling, edit `User=` and `AGAVE_BACKUP_DIR` and create both (`useradd --system`, `install -d -o <user> -g <user> -m 0700`); missing ones fail unit start. Nothing in this repo installs or enables them. Prefix installs (`zig build --prefix /usr/local`) and the container image ship the script at `/usr/local/bin/conv-store-backup.sh` and units at `/usr/local/share/systemd/system/`; from a source checkout, install all three (missing script fails with `203/EXEC`):
+`scripts/systemd/agave-conv-store-backup.service` and `agave-conv-store-backup.timer` run hourly (`backup`, `check`, and `drill`, retrying failures), with `Persistent=true` to catch up after missed `:17` runs and a UTC-qualified calendar trigger to avoid a 2-hour DST fall-back gap. Before enabling, edit `User=` and `AGAVE_BACKUP_DIR` and create both (`useradd --system`, `install -d -o <user> -g <user> -m 0700`); missing ones fail unit start. Nothing in this repo installs or enables them. Prefix installs (`zig build --prefix /usr/local`) and the container image ship the script at `/usr/local/bin/conv-store-backup.sh` and units at `/usr/local/lib/systemd/system/`; from a source checkout, install all three (missing script fails with `203/EXEC`):
 
 ```bash
 install -Dm0755 scripts/conv-store-backup.sh /usr/local/bin/conv-store-backup.sh
@@ -115,12 +115,12 @@ systemctl daemon-reload
 systemctl enable --now agave-conv-store-backup.timer
 ```
 
-For systemd server hosting, `scripts/systemd/agave.service` (also shipped under `share/systemd/system/`) defaults to loopback bind and names `AGAVE_MODEL` (`/srv/agave/model.gguf`; align `ReadOnlyPaths=`). Both server and backup units pin `XDG_CACHE_HOME=/var/lib/agave/.cache` (after `EnvironmentFile=` in the server unit so it cannot drift alone), because systemd's `CacheDirectory=` sets `$CACHE_DIRECTORY` rather than `XDG_CACHE_HOME`. `OnFailure=` must stay in `[Unit]` (`[Service]` ignores it). Create the `agave` account, edit `AGAVE_MODEL`, install, and enable all three:
+For systemd server hosting, `scripts/systemd/agave.service` (also shipped under `lib/systemd/system/`) defaults to loopback bind and names `AGAVE_MODEL` (`/srv/agave/model.gguf`; align `ReadOnlyPaths=`). Both server and backup units pin `XDG_CACHE_HOME=/var/lib/agave/.cache` (after `EnvironmentFile=` in the server unit so it cannot drift alone), because systemd's `CacheDirectory=` sets `$CACHE_DIRECTORY` rather than `XDG_CACHE_HOME`. `OnFailure=` must stay in `[Unit]` (`[Service]` ignores it). Create the `agave` account, edit `AGAVE_MODEL`, install, and enable all three:
 
 ```bash
-install -Dm0644 /usr/local/share/systemd/system/agave.service \
+install -Dm0644 /usr/local/lib/systemd/system/agave.service \
   /etc/systemd/system/agave.service
-install -Dm0644 /usr/local/share/systemd/system/agave-backup-alert@.service \
+install -Dm0644 /usr/local/lib/systemd/system/agave-backup-alert@.service \
   /etc/systemd/system/agave-backup-alert@.service
 systemctl daemon-reload
 systemctl enable --now agave.service agave-conv-store-backup.timer

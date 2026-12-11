@@ -345,13 +345,15 @@ pub fn build(b: *std.Build) void {
     // from a source checkout, and the `--serve` daemon had no unit at all,
     // so a host running the server under systemd wrote a conversation
     // store the backup timer could not cover. Ship all four under
-    // share/systemd/system/ next to the man page; the operator copies them
-    // into /etc/systemd/system/ (install -Dm0644) and enables them there.
-    b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");
-    b.installFile("scripts/systemd/agave-conv-store-backup.service", "share/systemd/system/agave-conv-store-backup.service");
-    b.installFile("scripts/systemd/agave-conv-store-backup.timer", "share/systemd/system/agave-conv-store-backup.timer");
+    // lib/systemd/system/ (the directory systemd searches for vendor units;
+    // share/systemd/system/ is not searched) next to the man page; the
+    // operator copies them into /etc/systemd/system/ (install -Dm0644)
+    // and enables them there.
+    b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service");
+    b.installFile("scripts/systemd/agave-conv-store-backup.service", "lib/systemd/system/agave-conv-store-backup.service");
+    b.installFile("scripts/systemd/agave-conv-store-backup.timer", "lib/systemd/system/agave-conv-store-backup.timer");
     // OnFailure= target of the backup service: without it a stopped backup only journals.
-    b.installFile("scripts/systemd/agave-backup-alert@.service", "share/systemd/system/agave-backup-alert@.service");
+    b.installFile("scripts/systemd/agave-backup-alert@.service", "lib/systemd/system/agave-backup-alert@.service");
 
     // ── Debug executable (opt-in install; `zig build debug` step) ───
     // ReleaseSafe keeps every safety check a Debug build has while linking

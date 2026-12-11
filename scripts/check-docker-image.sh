@@ -62,14 +62,14 @@ fi
 echo "Man page ok: /usr/share/man/man1/agave.1"
 
 # The systemd units ship in the image at the same paths the prefix install
-# uses under share/systemd/system/, so `docker cp` extraction and a host
+# uses under lib/systemd/system/, so `docker cp` extraction and a host
 # prefix install deliver identical files.
 for unit in agave.service agave-conv-store-backup.service agave-conv-store-backup.timer agave-backup-alert@.service; do
-    if ! docker run --rm --entrypoint test "$image" -s "/usr/share/systemd/system/$unit"; then
-        echo "::error::Runtime image missing systemd unit at /usr/share/systemd/system/$unit"
+    if ! docker run --rm --entrypoint test "$image" -s "/usr/lib/systemd/system/$unit"; then
+        echo "::error::Runtime image missing systemd unit at /usr/lib/systemd/system/$unit"
         exit 1
     fi
-    echo "systemd unit ok: /usr/share/systemd/system/$unit"
+    echo "systemd unit ok: /usr/lib/systemd/system/$unit"
 done
 
 # HOME must be set in the image config (k8s/podman do not copy passwd HOME).

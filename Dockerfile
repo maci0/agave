@@ -185,7 +185,8 @@ ENV LC_ALL=C \
 # DEBIAN_FRONTEND and SOURCE_DATE_EPOCH are build-only: scoping them to the RUN
 # keeps them out of the image env the inference process inherits. LC_ALL and
 # TZ stay in ENV because the process needs them (log timestamps, sort order).
-# curl is only used by HEALTHCHECK (not on the inference hot path).
+# curl is only used by HEALTHCHECK (not on the inference hot path); binutils
+# (readelf) lets scripts/check-docker-image.sh verify ELF hardening in-image.
 # Pin UID/GID so compose tmpfs mounts (read_only root) can match ownership.
 # Apt packages come from snapshot.debian.org (not live bookworm) for hermeticity.
 RUN set -eux; \
@@ -199,7 +200,7 @@ RUN set -eux; \
     printf 'deb https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/security.list; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
+    apt-get install -y --no-install-recommends binutils ca-certificates curl; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -r -g 10001 agave; \
     useradd -r -u 10001 -g agave -d /home/agave -m -s /sbin/nologin agave; \
@@ -230,13 +231,14 @@ COPY --link --chmod=0644 man/agave.1 /usr/share/man/man1/agave.1
 #   -v agave-cache:/home/agave/.cache -v "$PWD/backups:/backups" \
 #   -e AGAVE_BACKUP_DIR=/backups agave:local backup
 COPY --link --chmod=0755 scripts/conv-store-backup.sh /usr/local/bin/conv-store-backup.sh
-# The systemd units a prefix install ships under share/systemd/system/, so a
-# host that extracts them from the image (docker cp) gets the same files
-# `zig build --prefix /usr/local` installs on the host.
-COPY --link --chmod=0644 scripts/systemd/agave.service /usr/share/systemd/system/agave.service
-COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.service /usr/share/systemd/system/agave-conv-store-backup.service
-COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.timer /usr/share/systemd/system/agave-conv-store-backup.timer
-COPY --link --chmod=0644 scripts/systemd/agave-backup-alert@.service /usr/share/systemd/system/agave-backup-alert@.service
+# The systemd units a prefix install ships under lib/systemd/system/ (the
+# directory systemd searches for vendor units), so a host that extracts them
+# from the image (docker cp) gets the same files `zig build --prefix
+# /usr/local` installs on the host.
+COPY --link --chmod=0644 scripts/systemd/agave.service /usr/lib/systemd/system/agave.service
+COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.service /usr/lib/systemd/system/agave-conv-store-backup.service
+COPY --link --chmod=0644 scripts/systemd/agave-conv-store-backup.timer /usr/lib/systemd/system/agave-conv-store-backup.timer
+COPY --link --chmod=0644 scripts/systemd/agave-backup-alert@.service /usr/lib/systemd/system/agave-backup-alert@.service
 
 # Writable workdir for non-root runtime (logs, temp files, bind-mount targets).
 WORKDIR /home/agave

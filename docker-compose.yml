@@ -99,7 +99,7 @@ services:
     # Inherits image HEALTHCHECK (/ready). Explicit here so compose overrides stay clear.
     # start_period allows slow model load before probes count as failures.
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:$${AGAVE_PORT:-49453}/ready || exit 1"]
+      test: ["CMD-SHELL", "curl -sf --connect-timeout 5 --max-time 10 http://localhost:$${AGAVE_PORT:-49453}/ready || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

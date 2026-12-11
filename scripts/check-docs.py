@@ -655,18 +655,18 @@ def check_docker_packaging() -> list[str]:
         'b.installFile("LICENSE", "share/doc/agave/copyright")',
         'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md")',
         'b.installFile("man/agave.1", "share/man/man1/agave.1")',
-        'b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service")',
+        'b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service")',
         (
             'b.installFile("scripts/systemd/agave-conv-store-backup.service", '
-            '"share/systemd/system/agave-conv-store-backup.service")'
+            '"lib/systemd/system/agave-conv-store-backup.service")'
         ),
         (
             'b.installFile("scripts/systemd/agave-conv-store-backup.timer", '
-            '"share/systemd/system/agave-conv-store-backup.timer")'
+            '"lib/systemd/system/agave-conv-store-backup.timer")'
         ),
         (
             'b.installFile("scripts/systemd/agave-backup-alert@.service", '
-            '"share/systemd/system/agave-backup-alert@.service")'
+            '"lib/systemd/system/agave-backup-alert@.service")'
         ),
     ):
         if want not in build:
