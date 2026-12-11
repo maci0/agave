@@ -109,7 +109,12 @@ pub fn selectBlocks(state: *PFlashState) void {
     // Enforce max_kept_ratio cap (strict floor: 25% of 16 = 4, not 5).
     // @floor makes the truncation explicit: @intFromFloat on a non-integer
     // operand is a safety panic in ReleaseSafe and UB in ReleaseFast.
-    const max_blocks = @max(1, @as(usize, @intFromFloat(@floor(@as(f32, @floatFromInt(n_blocks)) * cfg.max_kept_ratio))));
+    // A non-finite/negative ratio (config is a struct field, callers build
+    // it directly) floor-casts to garbage/UB too; fall back to keeping none
+    // beyond the structural minimum of 1 block.
+    const ratio: f32 = if (std.math.isFinite(cfg.max_kept_ratio) and cfg.max_kept_ratio > 0) cfg.max_kept_ratio else 0;
+    const capped = @min(@as(f32, @floatFromInt(n_blocks)) * ratio, @as(f32, @floatFromInt(n_blocks)));
+    const max_blocks = @max(1, @as(usize, @intFromFloat(@floor(capped))));
     if (n_selected > max_blocks) {
         // Trim lowest-scoring selected blocks until within cap.
         // Collect selected (score, index) pairs once, then keep the top

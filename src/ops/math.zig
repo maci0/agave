@@ -284,8 +284,11 @@ const UniqTokenSet = struct {
 /// be suppressed by 1.2^30 (about 237x) instead of 1.2x, and the error grows
 /// with the length of the output rather than staying a fixed nudge.
 pub fn applyRepeatPenalty(logits: []f32, recent_ids: []const u32, penalty: f32) void {
+    // Non-finite or non-positive penalty (NaN from a caller) would turn
+    // penalized logits NaN via / or *; ReleaseFast drops any assert here,
+    // so guard before it.
+    if (penalty == 1.0 or !(penalty > 0) or !std.math.isFinite(penalty) or recent_ids.len == 0) return;
     std.debug.assert(penalty > 0);
-    if (penalty == 1.0 or recent_ids.len == 0) return;
     var seen: UniqTokenSet = undefined;
     seen.init(recent_ids.len);
     for (recent_ids) |tok_id| {
@@ -529,7 +532,13 @@ pub fn applyXtc(logits: []f32, xtc_probability: f32, xtc_threshold: f32, rng: st
 pub fn sampleMirostat(logits: []f32, tau: f32, eta: f32, mu: *f32, temperature: f32, rng: std.Random) u32 {
     const n = logits.len;
     if (n == 0) return 0;
-    if (temperature == 0) return argmax(logits);
+    // NaN/negative temperature must not fall through to the T=1 path below
+    // (the `temperature > 0` scaling guard skips it), silently sampling
+    // instead of greedy. Same for tau/eta: NaN mu poisons every later step.
+    if (!(temperature > 0) or !std.math.isFinite(temperature)) return argmax(logits);
+    const tau_eff: f32 = if (std.math.isFinite(tau) and tau > 0) tau else 5.0;
+    const eta_eff: f32 = if (std.math.isFinite(eta) and eta > 0) eta else 0.1;
+    if (!std.math.isFinite(mu.*)) mu.* = tau_eff * 2.0;
 
     // Temperature scaling (needed for max computation)
     if (temperature > 0 and temperature != 1.0) {
@@ -610,11 +619,11 @@ pub fn sampleMirostat(logits: []f32, tau: f32, eta: f32, mu: *f32, temperature: 
     // Update mu: normalize only the chosen token's probability
     const chosen_p = if (new_sum > 0) logits[chosen] / new_sum else log_prob_epsilon;
     const chosen_surprise = -@log(if (chosen_p > log_prob_epsilon) chosen_p else log_prob_epsilon);
-    mu.* -= eta * (chosen_surprise - tau);
+    mu.* -= eta_eff * (chosen_surprise - tau_eff);
 
     // Clamp mu to [0, 2*tau] to prevent exp(-mu) overflow when mu drifts very negative
     // (which would zero all candidates and lock generation onto token 0).
-    mu.* = @max(0.0, @min(mu.*, mirostat_mu_clamp_factor * tau));
+    mu.* = @max(0.0, @min(mu.*, mirostat_mu_clamp_factor * tau_eff));
 
     return chosen;
 }
@@ -644,6 +653,19 @@ pub const Dist = struct {
 ///      probability >= top_p (nucleus filtering), zero the rest, recompute sum.
 pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Dist {
     if (logits.len == 0) return .{ .sum = 0, .fallback = 0 };
+    // Invalid temperature/top_p must not silently become T=1 / no nucleus:
+    // every `temperature > 0` / `top_p in (0,1)` guard below is false for
+    // NaN and scaling is skipped for negatives, so temp=-1 sampled at T=1
+    // and top_p=NaN disabled filtering. CLI/server already reject these;
+    // this keeps direct callers honest. Greedy is safe: collapse to argmax.
+    const eff_temp: f32 = if (std.math.isFinite(temperature) and temperature >= 0) temperature else 0;
+    const eff_top_p: f32 = if (std.math.isFinite(top_p) and top_p > 0 and top_p <= 1.0) top_p else 1.0;
+    if (eff_temp == 0) {
+        const best = argmax(logits);
+        @memset(logits, 0);
+        logits[best] = 1.0;
+        return .{ .sum = 1.0, .fallback = best };
+    }
 
     const n = logits.len;
     const neg_inf = -std.math.inf(f32);
@@ -656,8 +678,8 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
     var fallback: u32 = 0;
 
     // 1. Temperature scaling (SIMD), skip identity scaling
-    if (temperature != 1.0 and temperature > 0) {
-        const inv_temp = 1.0 / temperature;
+    if (eff_temp != 1.0) {
+        const inv_temp = 1.0 / eff_temp;
         const inv_v: V8 = @splat(inv_temp);
         var si: usize = 0;
         while (si + 8 <= n) : (si += 8) {
@@ -738,7 +760,7 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
     // below it. Buffer stores (value, index) pairs so the threshold is
     // applied to exactly the counted tokens, not to value-twins outside the
     // candidate set — near-tie over-counting could otherwise exceed top_p.
-    if (top_p < 1.0 and top_p > 0.0) {
+    if (eff_top_p < 1.0) {
         const Cand = struct { v: f32, idx: u32 };
         var top_cands: [nucleus_max_candidates]Cand = undefined;
         var n_top: usize = 0;
@@ -780,7 +802,7 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
         var keep_count: usize = n_top;
         for (top_cands[0..n_top], 0..) |cand, ci| {
             cumsum += cand.v;
-            if (cumsum >= top_p * sum) {
+            if (cumsum >= eff_top_p * sum) {
                 keep_count = ci + 1;
                 break;
             }
@@ -1153,6 +1175,27 @@ test "argmax all-NaN and empty report index zero" {
     const nans = [_]f32{ std.math.nan(f32), std.math.nan(f32), std.math.nan(f32) };
     try std.testing.expectEqual(@as(u32, 0), argmax(&nans));
     try std.testing.expectEqual(@as(u32, 0), argmax(&[_]f32{}));
+}
+
+test "sampleToken invalid temperature and penalty fall back safely" {
+    var neg = [_]f32{ 1.0, 5.0, 2.0 };
+    var p1 = std.Random.DefaultPrng.init(7);
+    try std.testing.expectEqual(@as(u32, 1), sampleToken(&neg, -1.0, 0, 1.0, p1.random()));
+    var nan_t = [_]f32{ 1.0, 5.0, 2.0 };
+    var p2 = std.Random.DefaultPrng.init(7);
+    try std.testing.expectEqual(@as(u32, 1), sampleToken(&nan_t, std.math.nan(f32), 0, 1.0, p2.random()));
+    var nan_p = [_]f32{ 1.0, 5.0, 2.0 };
+    var p3 = std.Random.DefaultPrng.init(7);
+    const tok = sampleToken(&nan_p, 1.0, 0, std.math.nan(f32), p3.random());
+    try std.testing.expect(tok < 3);
+    var lits = [_]f32{ 2.0, -1.0 };
+    applyRepeatPenalty(&lits, &[_]u32{ 0, 1 }, std.math.nan(f32));
+    try std.testing.expectEqual(@as(f32, 2.0), lits[0]);
+    try std.testing.expectEqual(@as(f32, -1.0), lits[1]);
+    var ml = [_]f32{ 1.0, 5.0, 2.0 };
+    var mu: f32 = 10.0;
+    var p4 = std.Random.DefaultPrng.init(7);
+    try std.testing.expectEqual(@as(u32, 1), sampleMirostat(&ml, 5.0, 0.1, &mu, std.math.nan(f32), p4.random()));
 }
 
 test "sampleToken greedy" {
