@@ -37,6 +37,9 @@ class PassMetric(unittest.TestCase):
     def test_non_shipped_and_non_finite_are_not_measurements(self) -> None:
         self.assertEqual(autotune.pass_metric({"ns_min": 5, "build_mode": "ReleaseSafe"}, "ns_min"), 0.0)
         self.assertEqual(autotune.pass_metric({"ns_min": float("nan")}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"tok_per_sec": float("inf")}, "tok_per_sec"), 0.0)
+        self.assertEqual(autotune.pass_metric({"ns_min": float("inf")}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"ns_min": float("-inf")}, "ns_min"), 0.0)
         self.assertEqual(autotune.pass_metric({"ns_min": 5, "build_mode": "ReleaseFast"}, "ns_min"), 5.0)
 
 
@@ -107,6 +110,82 @@ class RunJsonCmd(unittest.TestCase):
 
         with patch.object(autotune.subprocess, "run", return_value=Proc()):
             self.assertEqual(autotune.run_json_cmd(["x"])["status"], "FAIL")
+
+
+class AppendTsv(unittest.TestCase):
+    def test_non_finite_reading_stored_as_no_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.tsv"
+            with patch.object(autotune, "RESULTS_FILE", path):
+                autotune.append_tsv(
+                    [
+                        {
+                            "kernels": ["k"],
+                            "backend": "cuda",
+                            "tok_per_sec": float("inf"),
+                            "gb_s": None,
+                            "status": "PASS",
+                        }
+                    ]
+                )
+            row = path.read_text().splitlines()[-1].split("\t")
+            tok_idx = path.read_text().splitlines()[0].split("\t").index("tok_per_sec")
+            self.assertEqual(row[tok_idx], "0.0")
+            self.assertNotIn("inf", "\t".join(row))
+            self.assertNotIn("nan", "\t".join(row))
+
+
+class KeyMismatchCompare(unittest.TestCase):
+    def _compare(self, tmp: str, baseline: list[dict], current: list[dict]) -> int:
+        path = Path(tmp) / "baseline.json"
+        path.write_text(json.dumps(baseline))
+        with patch.object(autotune, "BASELINE_FILE", path):
+            return autotune.compare_with_baseline(current)
+
+    def test_cross_device_baseline_refused(self) -> None:
+        base = [
+            {
+                "kernels": ["k"],
+                "backend": "cuda",
+                "ns_min": 100,
+                "device_name": "GPU A",
+                "driver_version": "1",
+                "clock_level": "unpinned",
+            }
+        ]
+        curr = [
+            {
+                "kernels": ["k"],
+                "backend": "cuda",
+                "ns_min": 90,
+                "device_name": "GPU B",
+                "driver_version": "1",
+                "clock_level": "unpinned",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertGreaterEqual(self._compare(tmp, base, curr), 1)
+
+    def test_same_key_still_compares(self) -> None:
+        base = [
+            {
+                "kernels": ["k"],
+                "backend": "cuda",
+                "ns_min": 100,
+                "device_name": "GPU A",
+                "driver_version": "1",
+                "clock_level": "unpinned",
+            }
+        ]
+        curr = [dict(base[0], ns_min=100)]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._compare(tmp, base, curr), 0)
+
+    def test_unkeyed_baseline_still_compares(self) -> None:
+        base = [{"kernels": ["k"], "backend": "cuda", "ns_min": 100}]
+        curr = [{"kernels": ["k"], "backend": "cuda", "ns_min": 100, "device_name": "GPU B"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._compare(tmp, base, curr), 0)
 
 
 if __name__ == "__main__":

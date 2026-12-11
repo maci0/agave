@@ -1324,8 +1324,17 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
     }
     print(
         "{{\"mode\":\"kernel\",\"build_mode\":\"{s}\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
-        .{ display_mod.build_mode, kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },
+        .{ display_mod.build_mode, kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), finiteRate(gb_s), finiteRate(gflop_s), iters },
     );
+}
+
+/// Caps a derived rate at the largest finite f64 before it reaches JSON.
+/// A huge byte/flop count over a 1 ns sample overflows f64 to inf, which
+/// strict JSON readers refuse; NaN likewise becomes 0 (no reading) rather
+/// than text. Finite rates pass through unchanged.
+fn finiteRate(v: f64) f64 {
+    if (v != v) return 0;
+    return @min(v, std.math.floatMax(f64));
 }
 
 /// Copies `src` into `buf` escaped for a JSON string (no surrounding
@@ -2791,6 +2800,12 @@ test "Timing.spreadPct: zero minimum is not zero spread" {
     try std.testing.expectEqual(@as(f64, 50.0), ok.spreadPct());
     const flat = Timing{ .min_ns = 100, .median_ns = 100 };
     try std.testing.expectEqual(@as(f64, 0.0), flat.spreadPct());
+}
+
+test "finiteRate: overflow and NaN become no reading, finite passes" {
+    try std.testing.expectEqual(@as(f64, std.math.floatMax(f64)), finiteRate(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(f64, 0.0), finiteRate(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(f64, 3.5), finiteRate(3.5));
 }
 
 test "computeGbps and computeGflops refuse a zero sample" {

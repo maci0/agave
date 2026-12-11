@@ -262,7 +262,7 @@ def pass_metric(stats: dict, metric: str) -> float:
     value = stats.get(metric)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return 0.0
-    if isinstance(value, float) and math.isnan(value):
+    if isinstance(value, float) and not math.isfinite(value):
         return 0.0
     return float(value)
 
@@ -386,9 +386,26 @@ def cmd_bench(args):
     append_tsv(results, tag=tag)
 
 
+def _key_mismatch(base, current):
+    """Return why a comparison is not comparable, or None.
+
+    A verdict holds for one GPU, driver and clock level. Entries recorded
+    before those fields existed carry no key and stay comparable (they
+    cannot be told apart); a stored key that differs from the current
+    run's key refuses the comparison instead of judging across hardware.
+    """
+    for field in ("device_name", "driver_version", "clock_level"):
+        stored = base.get(field)
+        if isinstance(stored, str) and stored:
+            now = current.get(field, "")
+            if not isinstance(now, str) or now != stored:
+                return f"{field} baseline={stored!r} current={now!r}"
+    return None
+
+
 def save_baseline(results):
     with open(BASELINE_FILE, "w") as f:
-        json.dump(results, f, indent=2)
+        json.dump(results, f, indent=2, allow_nan=False)
     print(f"\nBaseline saved to {BASELINE_FILE}")
 
 
@@ -433,6 +450,15 @@ def compare_with_baseline(results):
                 print(f"  {knames}/{r.get('backend', '')}: no baseline entry (not compared)", file=sys.stderr)
                 continue
             base = baseline_map[key]
+            mismatch = _key_mismatch(base, r)
+            if mismatch:
+                print(
+                    f"  {knames}/{r.get('backend', '')}: not comparable ({mismatch}); "
+                    "re-record the baseline on this device/driver/clock level",
+                    file=sys.stderr,
+                )
+                regressions += 1
+                continue
             # Judge on ns_min: the median moves with machine load (156 vs
             # 332 GFLOP/s for one shape, benchmarks/README.md), so a median
             # delta flags load, not the kernel. ns_median stays in the TSV.
@@ -473,6 +499,15 @@ def compare_with_baseline(results):
                 )
                 continue
             base = baseline_map[key]
+            mismatch = _key_mismatch(base, r)
+            if mismatch:
+                print(
+                    f"  {r.get('quant', '')}/{r.get('backend', '')}: not comparable ({mismatch}); "
+                    "re-record the baseline on this device/driver/clock level",
+                    file=sys.stderr,
+                )
+                regressions += 1
+                continue
             # Same refusal as the micro branch: a failed/empty e2e run
             # supplies no tok_per_sec verdict, however its leftover keys read.
             if pass_metric(r, "tok_per_sec") <= 0:
@@ -525,14 +560,26 @@ def append_tsv(results, tag=""):
         with open(RESULTS_FILE, "w") as f:
             f.write(header)
     ts = utc_stamp("%Y-%m-%dT%H:%M:%SZ")
+
+    def _num(v, fmt):
+        # A missing/non-finite reading is stored as no reading (0), never
+        # as "inf"/"nan" text a later reader reads back as a measurement.
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+            v = 0
+        return format(v, fmt)
+
+    def _int(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
     with open(RESULTS_FILE, "a") as f:
         for r in results:
             knames = ",".join(r.get("kernels", ["all"]))
             f.write(
                 f"{ts}\t{tag}\t{knames}\t{r.get('quant', '')}\t{r.get('backend', '')}\t"
-                f"{r.get('tok_per_sec', 0):.1f}\t{r.get('prefill_ms', 0):.0f}\t"
-                f"{r.get('gen_ms', 0):.0f}\t{r.get('ns_min', 0)}\t{r.get('ns_median', 0)}\t"
-                f"{r.get('gb_s', 0):.1f}\t{r.get('status', '')}\n"
+                f"{_num(r.get('tok_per_sec', 0), '.1f')}\t{_num(r.get('prefill_ms', 0), '.0f')}\t"
+                f"{_num(r.get('gen_ms', 0), '.0f')}\t{_int(r.get('ns_min', 0))}\t"
+                f"{_int(r.get('ns_median', 0))}\t"
+                f"{_num(r.get('gb_s', 0), '.1f')}\t{r.get('status', '')}\n"
             )
 
 

@@ -417,10 +417,12 @@ def record_key_fields(entry: dict[str, Any], measured_json: dict[str, float]) ->
         value = measured_json.get(field)
         if isinstance(value, str) and value:
             entry[field] = value
-        elif field in entry and not (isinstance(entry[field], str) and entry[field]):
-            # Drop a stale wrongly-typed key a hand-edited file carried in:
-            # keeping it would write a non-string key beside the new number.
-            del entry[field]
+        else:
+            # This run did not report the field. Drop any stored key so
+            # the recorded number never sits under the previous device's
+            # name; a missing key gates (key_mismatch skips it) rather
+            # than misnaming the run.
+            entry.pop(field, None)
     clock = measured_json.get("clock_level")
     entry["clock_level"] = clock if isinstance(clock, str) and clock else "unpinned"
 

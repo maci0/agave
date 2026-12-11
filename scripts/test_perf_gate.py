@@ -338,6 +338,18 @@ class CheckEntry(unittest.TestCase):
         self.assertEqual(entry["driver_version"], "1.2")
         self.assertEqual(entry["clock_level"], "unpinned")
 
+    def test_unreported_key_field_drops_stale_key_on_record(self) -> None:
+        # A run that reports no device/driver must not record its number
+        # under the previous device's name.
+        entry = dict(self.ENTRY, device_name="GPU Old", driver_version="9.9")
+        del entry["decode_tps"]
+        run = dict(self.helper(100.0))  # no device_name/driver_version keys
+        with patch.object(perf_gate, "run_benchmark", return_value=run):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertNotIn("device_name", entry)
+        self.assertNotIn("driver_version", entry)
+        self.assertEqual(entry["clock_level"], "unpinned")
+
     def test_clock_level_recorded_from_run_not_kept_stale(self) -> None:
         # A stored clock level from an older recording must not survive a
         # run that answered at another level: the recorded key has to name
