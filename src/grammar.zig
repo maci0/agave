@@ -139,11 +139,23 @@ pub const Grammar = struct {
     /// properties stay optional. A `required` name with no declared property
     /// still gates, with an unconstrained `value`. `additionalProperties` is
     /// not enforced here (no key closure), so extra keys can still appear.
+    /// UTF-8 BOM (EF BB BF), dropped at ingestion: a grammar or schema file
+    /// saved by a BOM-writing editor would otherwise lose its first rule
+    /// (the parser reads the BOM as an empty rule name and skips the line)
+    /// or fail JSON-schema conversion outright. Matches the prompt path in
+    /// `main.zig` and the JSON string decoder (`format/json_string.zig`).
+    const utf8_bom = "\xef\xbb\xbf";
+
+    fn stripBom(s: []const u8) []const u8 {
+        return if (std.mem.startsWith(u8, s, utf8_bom)) s[utf8_bom.len..] else s;
+    }
+
     pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) Error!Grammar {
-        if (schema_json.len > max_grammar_input_size) return error.GrammarTooLarge;
+        const schema = stripBom(schema_json);
+        if (schema.len > max_grammar_input_size) return error.GrammarTooLarge;
         var converter = SchemaConverter.init(allocator);
         defer converter.deinit();
-        const gbnf = try converter.convert(schema_json);
+        const gbnf = try converter.convert(schema);
         defer allocator.free(gbnf);
         return parse(allocator, gbnf);
     }
@@ -152,8 +164,9 @@ pub const Grammar = struct {
     /// allocated rule data; call `deinit` to release it.
     /// Returns `error.GrammarTooLarge` if `input` exceeds `max_grammar_input_size`.
     pub fn parse(allocator: std.mem.Allocator, input: []const u8) Error!Grammar {
-        if (input.len > max_grammar_input_size) return error.GrammarTooLarge;
-        var parser = Parser.init(allocator, input);
+        const text = stripBom(input);
+        if (text.len > max_grammar_input_size) return error.GrammarTooLarge;
+        var parser = Parser.init(allocator, text);
         return parser.parseGrammar();
     }
 
@@ -1184,6 +1197,20 @@ test "parse simple grammar" {
     defer grammar.deinit();
     try std.testing.expectEqual(@as(usize, 1), grammar.rules.len);
     try std.testing.expectEqualStrings("root", grammar.rules[0].name);
+}
+
+test "parse strips a leading UTF-8 BOM" {
+    // A grammar file saved by a BOM-writing editor must parse like the same
+    // file without one: the BOM is not a rule name, and skipping to end of
+    // line dropped the first rule (and with it the root) silently.
+    var grammar = try Grammar.parse(std.testing.allocator, "\xef\xbb\xbfroot ::= \"hello\"");
+    defer grammar.deinit();
+    try std.testing.expectEqual(@as(usize, 1), grammar.rules.len);
+    try std.testing.expectEqualStrings("root", grammar.rules[0].name);
+
+    var schema_grammar = try Grammar.fromJsonSchema(std.testing.allocator, "\xef\xbb\xbf{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}");
+    defer schema_grammar.deinit();
+    try std.testing.expect(schema_grammar.rules.len > 0);
 }
 
 test "parse bool grammar" {

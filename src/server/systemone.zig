@@ -32,9 +32,10 @@ pub const max_choices: usize = 26;
 pub const max_score_levels: usize = 10;
 pub const min_choices: usize = 2;
 pub const min_score_levels: usize = 2;
-/// Longest question name echoed back in `answers`.
+/// Longest question name echoed back in `answers`, in decoded UTF-8 bytes.
 pub const max_name_len: usize = 64;
-/// Longest option label text (the value for a choice, the level for a score).
+/// Longest option label text (the value for a choice, the level for a score),
+/// in decoded UTF-8 bytes.
 pub const max_option_len: usize = 128;
 
 /// Labels a choice question's options take, in request order. Each has to be
@@ -131,7 +132,9 @@ pub fn parseRequest(allocator: std.mem.Allocator, body: []const u8) ParseError!R
     var it = json.ObjectIterator.init(questions_obj);
     while (it.next()) |member| {
         if (list.items.len >= max_questions) return error.QuestionCount;
-        if (member.key.len > max_name_len) return error.TooLong;
+        // Measure the decoded name: a raw-length check reads each `\uXXXX`
+        // escape as six bytes, so an escaped non-ASCII name within the cap
+        // is rejected while its decoded form fits (see `dupeBoundedJsonString`).
         if (member.value.len == 0 or member.value[0] != '{') return error.MalformedRequest;
         try list.append(a, try parseQuestion(a, member.key, member.value));
     }
@@ -166,7 +169,7 @@ fn parseQuestion(a: std.mem.Allocator, name: []const u8, obj: []const u8) ParseE
         "";
 
     var q = Question{
-        .name = try json.jsonUnescapeOwned(a, name),
+        .name = try dupeBoundedJsonString(a, name, max_name_len),
         .kind = kind,
         .instructions = instructions,
     };
@@ -194,9 +197,8 @@ fn parseChoiceCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]
     var it = json.ObjectIterator.init(criteria);
     while (it.next()) |member| {
         if (list.items.len >= max_choices) return error.OptionCount;
-        if (member.key.len > max_option_len) return error.TooLong;
         try list.append(a, .{
-            .value = try json.jsonUnescapeOwned(a, member.key),
+            .value = try dupeBoundedJsonString(a, member.key, max_option_len),
             .description = try dupeJsonString(a, member.value),
         });
     }
@@ -213,9 +215,8 @@ fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]O
         if (list.items.len >= max_score_levels) return error.OptionCount;
         if (element.len > 0 and element[0] == '{') {
             const label_text = json.extractField(element, "label") orelse return error.MalformedRequest;
-            if (label_text.len > max_option_len) return error.TooLong;
             try list.append(a, .{
-                .value = try json.jsonUnescapeOwned(a, label_text),
+                .value = try dupeBoundedJsonString(a, label_text, max_option_len),
                 .description = if (json.extractField(element, "description")) |d|
                     try json.jsonUnescapeOwned(a, d)
                 else
@@ -228,12 +229,26 @@ fn parseScoreCriteria(a: std.mem.Allocator, criteria: []const u8) ParseError![]O
     return try list.toOwnedSlice(a);
 }
 
+/// Unescape raw JSON string contents `raw` (escapes intact, surrounding
+/// quotes already stripped) and reject when the decoded text exceeds
+/// `max_len` bytes. Decoding first keeps the cap in decoded UTF-8 bytes:
+/// `\u00e9` counts once as its two decoded bytes, not six raw ones, so a
+/// name spelled with escapes is measured by the same unit as the plain
+/// spelling. A plain (escape-free) slice over the cap is rejected before
+/// allocating.
+fn dupeBoundedJsonString(a: std.mem.Allocator, raw: []const u8, max_len: usize) ParseError![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null and raw.len > max_len) return error.TooLong;
+    const decoded = try json.jsonUnescapeOwned(a, raw);
+    errdefer a.free(decoded);
+    if (decoded.len > max_len) return error.TooLong;
+    return decoded;
+}
+
 /// Unescape a raw JSON value that should be a string, yielding "" for
 /// anything else so a non-string description does not fail the request.
 fn dupeJsonString(a: std.mem.Allocator, raw: []const u8) ParseError![]const u8 {
     if (raw.len < 2 or raw[0] != '"') return "";
-    if (raw.len - 2 > max_option_len) return error.TooLong;
-    return json.jsonUnescapeOwned(a, raw[1 .. raw.len - 1]);
+    return dupeBoundedJsonString(a, raw[1 .. raw.len - 1], max_option_len);
 }
 
 /// Two options with the same value would produce two probabilities the caller
@@ -425,6 +440,43 @@ test "rejects the bodies that would otherwise answer nonsense" {
     for (cases) |c| {
         try std.testing.expectError(c.want, parseRequest(allocator, c.body));
     }
+}
+
+test "length caps measure decoded text, not raw JSON escapes" {
+    // `\u00e9` is six raw bytes for two decoded bytes. Twenty of them are a
+    // 40-byte name within `max_name_len`; measured raw (120) they were
+    // refused, so the same name spelled two ways had two verdicts.
+    const a = std.testing.allocator;
+    const body =
+        \\{"state":"s","questions":{"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9":{"type":"noul","instructions":"go"}}}
+    ;
+    var req = try parseRequest(a, body);
+    defer req.deinit();
+    const want_name: [40]u8 = blk: {
+        const u: [20][2]u8 = @splat("\xc3\xa9".*);
+        var flat: [40]u8 = undefined;
+        @memcpy(&flat, std.mem.sliceAsBytes(&u));
+        break :blk flat;
+    };
+    try std.testing.expectEqualStrings(&want_name, req.questions[0].name);
+
+    // Sixty escaped é option values decode to 120 bytes, within the cap.
+    var opt_buf: std.ArrayList(u8) = .empty;
+    defer opt_buf.deinit(a);
+    try opt_buf.appendSlice(a, "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":{\"");
+    for (0..60) |_| try opt_buf.appendSlice(a, "\\u00e9");
+    try opt_buf.appendSlice(a, "\":\"d\",\"b\":\"e\"}}}}");
+    var req2 = try parseRequest(a, opt_buf.items);
+    defer req2.deinit();
+    try std.testing.expectEqual(@as(usize, 120), req2.questions[0].options[0].value.len);
+
+    // Thirty-three escaped é decode to 66 bytes, past the name cap.
+    var long_buf: std.ArrayList(u8) = .empty;
+    defer long_buf.deinit(a);
+    try long_buf.appendSlice(a, "{\"state\":\"s\",\"questions\":{\"");
+    for (0..33) |_| try long_buf.appendSlice(a, "\\u00e9");
+    try long_buf.appendSlice(a, "\":{\"type\":\"noul\"}}}");
+    try std.testing.expectError(error.TooLong, parseRequest(a, long_buf.items));
 }
 
 test "rejects more score levels and choices than a label alphabet holds" {
