@@ -78,5 +78,26 @@ class CompareToBaseline(unittest.TestCase):
             self.assertEqual(harness.compare_to_baseline([result()], baseline_file(tmp, [GOOD])), [])
 
 
+class FallbackRefusals(unittest.TestCase):
+    def test_text_fallback_keeps_no_timing(self) -> None:
+        # A tok/s scraped from human output carries no build_mode, so it
+        # must not read as a shipped-mode measurement.
+        r = harness.RunResult(model="m.gguf", arch="qwen", quant="q4", backend="cpu", status="error")
+        harness._parse_stats_fallback(
+            "ready\nhello world\n8 tok \u00b7 26.8 tok/s \u00b7 prefill 9 tok in 391ms (23 tok/s)\n", r
+        )
+        self.assertEqual(r.tokens_per_sec, 26.8)
+        # run_inference zeroes it; the parser alone must not invent a mode.
+        self.assertEqual(r.build_mode, "")
+
+    def test_empty_bench_output_is_refused(self) -> None:
+        # A clean exit with no parseable kernel line timed nothing.
+        self.assertEqual(harness._parse_bench_output('{"mode":"kernel","ns_min":123}\n'), {})
+
+    def test_bench_text_output_still_parses(self) -> None:
+        metrics = harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n")
+        self.assertTrue(metrics)
+
+
 if __name__ == "__main__":
     unittest.main()

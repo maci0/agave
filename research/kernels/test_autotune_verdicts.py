@@ -34,6 +34,11 @@ class PassMetric(unittest.TestCase):
         self.assertEqual(autotune.pass_metric({"status": "PASS", "ns_min": 0}, "ns_min"), 0.0)
         self.assertEqual(autotune.pass_metric({"status": "PASS"}, "ns_min"), 0.0)
 
+    def test_non_shipped_and_non_finite_are_not_measurements(self) -> None:
+        self.assertEqual(autotune.pass_metric({"ns_min": 5, "build_mode": "ReleaseSafe"}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"ns_min": float("nan")}, "ns_min"), 0.0)
+        self.assertEqual(autotune.pass_metric({"ns_min": 5, "build_mode": "ReleaseFast"}, "ns_min"), 5.0)
+
 
 class CompareWithBaseline(unittest.TestCase):
     def _baseline(self, tmp: str, entries: list[dict]) -> Path:
@@ -64,6 +69,24 @@ class CompareWithBaseline(unittest.TestCase):
             self._baseline(tmp, base)
             # No overlap at all, plus the dropped baseline entry.
             self.assertGreaterEqual(self._compare(tmp, [{"kernels": ["new"], "backend": "cpu", "ns_min": 5}]), 1)
+
+    def test_failed_current_run_is_refused_not_compared(self) -> None:
+        # A leftover metric on a FAIL run must not pass as a verdict, and a
+        # run with no metric at all must not flip the comparison to e2e.
+        base = [{"kernels": ["k"], "backend": "cpu", "ns_min": 100}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._baseline(tmp, base)
+            failed = [{"kernels": ["k"], "backend": "cpu", "status": "FAIL", "ns_min": 1}]
+            self.assertGreaterEqual(self._compare(tmp, failed), 1)
+            empty = [{"kernels": ["k"], "backend": "cpu", "status": "FAIL"}]
+            self.assertGreaterEqual(self._compare(tmp, empty), 1)
+
+    def test_failed_e2e_run_is_refused(self) -> None:
+        base = [{"quant": "q4_0", "backend": "cpu", "tok_per_sec": 100}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._baseline(tmp, base)
+            failed = [{"quant": "q4_0", "backend": "cpu", "status": "FAIL", "tok_per_sec": 9999}]
+            self.assertGreaterEqual(self._compare(tmp, failed), 1)
 
 
 class RunJsonCmd(unittest.TestCase):

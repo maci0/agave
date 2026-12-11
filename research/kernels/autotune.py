@@ -14,6 +14,7 @@ Modes:
 import subprocess
 import sys
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -202,9 +203,16 @@ def resolve_quants(kernels: list[Kernel] | None) -> set[str]:
     return quants if quants else set(BENCH_MODELS.keys())
 
 
-def rebuild() -> bool:
-    """Unconditionally rebuild Agave. Returns False on failure."""
-    result = subprocess.run(["zig", "build"], cwd=AGAVE_ROOT, capture_output=True, text=True, timeout=120, check=False)
+def rebuild(e2e: bool = False) -> bool:
+    """Unconditionally rebuild Agave. Returns False on failure.
+
+    Micro measurements run `agave-bench`, so a plain `zig build` (which
+    installs only `agave`) leaves a stale bench binary beside freshly
+    patched sources: the verdict then measures the old kernel. Build the
+    binary the next measurement runs, as `ensure_built` does.
+    """
+    cmd = ["zig", "build"] if e2e else ["zig", "build", "bench"]
+    result = subprocess.run(cmd, cwd=AGAVE_ROOT, capture_output=True, text=True, timeout=120, check=False)
     if result.returncode != 0:
         print(f"BUILD FAILED:\n{result.stderr[:500]}", file=sys.stderr)
         return False
@@ -244,8 +252,17 @@ def pass_metric(stats: dict, metric: str) -> float:
     """
     if stats.get("status") not in (None, "PASS"):
         return 0.0
+    # A run that answered in a non-shipped mode measured a build whose
+    # numbers do not predict the shipped binary; never optimize on it.
+    # Absence still counts: the JSON lines carry build_mode, but older
+    # saved results may not.
+    mode = stats.get("build_mode")
+    if mode is not None and mode != "ReleaseFast":
+        return 0.0
     value = stats.get(metric)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return 0.0
+    if isinstance(value, float) and math.isnan(value):
         return 0.0
     return float(value)
 
@@ -389,8 +406,13 @@ def compare_with_baseline(results):
     with open(BASELINE_FILE) as f:
         baseline = json.load(f)
 
-    # Detect mode: micro results have ns_min, e2e results have tok_per_sec
-    is_micro = any(r.get("ns_min") for r in results)
+    # Detect mode from the baseline, never from the current runs: a
+    # current run that measured nothing (FAIL, or a missing/zero metric)
+    # carries no ns_min and would flip a micro comparison into the e2e
+    # branch, where its empty quant key matches nothing and the verdict
+    # rests on any leftover tok_per_sec. The baseline file's own entries
+    # name the mode the recording was taken in.
+    is_micro = any(r.get("ns_min") for r in baseline) if baseline else False
 
     matched = False
     regressions = 0
@@ -414,8 +436,19 @@ def compare_with_baseline(results):
             # Judge on ns_min: the median moves with machine load (156 vs
             # 332 GFLOP/s for one shape, benchmarks/README.md), so a median
             # delta flags load, not the kernel. ns_median stays in the TSV.
-            base_ns = base.get("ns_min", 0)
-            curr_ns = r.get("ns_min", 0)
+            # A failed or unmeasured current run is not a measurement: its
+            # leftover ns_min (pass_metric refuses it for good reason) must
+            # not pass as a verdict, so count it instead of comparing it.
+            if pass_metric(r, "ns_min") <= 0:
+                print(
+                    f"  {knames}/{r.get('backend', '')}: current run measured no ns_min "
+                    f"(status {r.get('status', 'PASS')!r}); refusing to judge it against the baseline",
+                    file=sys.stderr,
+                )
+                regressions += 1
+                continue
+            base_ns = pass_metric(base, "ns_min")
+            curr_ns = pass_metric(r, "ns_min")
             if base_ns > 0:
                 matched = True
                 change = (curr_ns - base_ns) / base_ns * 100
@@ -440,8 +473,18 @@ def compare_with_baseline(results):
                 )
                 continue
             base = baseline_map[key]
-            base_tps = base.get("tok_per_sec", 0)
-            curr_tps = r.get("tok_per_sec", 0)
+            # Same refusal as the micro branch: a failed/empty e2e run
+            # supplies no tok_per_sec verdict, however its leftover keys read.
+            if pass_metric(r, "tok_per_sec") <= 0:
+                print(
+                    f"  {r.get('quant', '')}/{r.get('backend', '')}: current run measured no tok_per_sec "
+                    f"(status {r.get('status', 'PASS')!r}); refusing to judge it against the baseline",
+                    file=sys.stderr,
+                )
+                regressions += 1
+                continue
+            base_tps = pass_metric(base, "tok_per_sec")
+            curr_tps = pass_metric(r, "tok_per_sec")
             if base_tps > 0:
                 matched = True
                 change = (curr_tps - base_tps) / base_tps * 100
@@ -517,7 +560,7 @@ def cmd_tune(args):
             print(f"{'=' * 60}")
 
             print("Building...", end=" ", flush=True)
-            if not rebuild():
+            if not rebuild(e2e=parsed.e2e):
                 if parsed.auto_revert:
                     print("Reverting...")
                     revert_sources(kernel)
@@ -533,7 +576,11 @@ def cmd_tune(args):
                     continue
                 stats = run_e2e(BENCH_MODELS[quant], backend=backend)
                 metric_name = "tok_per_sec"
-                metric_val = stats.get("tok_per_sec", 0)
+                metric_val = pass_metric(stats, "tok_per_sec")
+                if stats.get("status") not in (None, "PASS") or metric_val <= 0:
+                    print(f"FAIL: no tok_per_sec measured ({stats.get('status', 'PASS')})")
+                    log_result(kernel.name, backend, 0, metric_name, stats.get("status", "FAIL"), parsed.description)
+                    continue
                 print(f"{metric_val:.1f} tok/s (model: {quant})")
             else:
                 stats = run_micro_bench(kernel.name, backend=backend)
@@ -611,7 +658,7 @@ def cmd_grid(args):
 
             print(f"\n  {parsed.param}={v}:", end=" ", flush=True)
 
-            if not rebuild():
+            if not rebuild(e2e=parsed.e2e):
                 print("BUILD FAILED")
                 log_result(kernel.name, parsed.backend, 0, parsed.param, "FAIL", f"grid:{parsed.param}={v}")
                 results.append((v, 0, "FAIL", None))
@@ -620,7 +667,7 @@ def cmd_grid(args):
             if parsed.e2e:
                 quant = find_bench_quant(kernel)
                 stats = run_e2e(BENCH_MODELS[quant], backend=parsed.backend) if quant else {}
-                metric = stats.get("tok_per_sec", 0)
+                metric = pass_metric(stats, "tok_per_sec")
                 unit = "tok/s"
             else:
                 stats = run_micro_bench(kernel.name, backend=parsed.backend)
@@ -819,7 +866,7 @@ def cmd_auto(args):
 
             print(f"\n  [{iteration}] {dim_name}={value}", end=" ", flush=True)
 
-            if not rebuild():
+            if not rebuild(e2e=parsed.e2e):
                 print("BUILD FAILED")
                 full_path.write_text(current_source)
                 consecutive_build_failures += 1
@@ -929,7 +976,7 @@ def run_bayesian(kernel, parsed, params, dimensions, full_path, original_source,
 
         full_path.write_text(current_source)
 
-        if not rebuild():
+        if not rebuild(e2e=parsed.e2e):
             full_path.write_text(original_source)
             return float("inf") if lower_is_better else 0.0
 

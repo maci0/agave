@@ -674,7 +674,17 @@ def run_inference(
                 # the generic --json path must refuse too, or a debug build
                 # handed to this harness records a slow-looking "pass".
                 recorded_mode = result.build_mode
-                if recorded_mode and recorded_mode != "ReleaseFast":
+                if not recorded_mode:
+                    # The --json line names its build mode unconditionally
+                    # (src/display.zig); a missing one proves nothing about
+                    # the binary that produced this timing. Refuse the
+                    # figure instead of recording it as shipped-mode speed.
+                    result.status = "error"
+                    result.error_message = (
+                        f"no build_mode in --json output ({AGAVE_BIN}); refusing to record a timing "
+                        "from an unproven build (rebuild ReleaseFast with `zig build`)"
+                    )
+                elif recorded_mode != "ReleaseFast":
                     result.status = "error"
                     result.error_message = (
                         f"refusing timing from non-shipped build_mode {recorded_mode!r} "
@@ -702,10 +712,20 @@ def run_inference(
                     result.error_message = wrong_mode_error
 
             except json.JSONDecodeError:
-                # Fallback: try parsing human-readable output
+                # Fallback: parse human-readable output for the text, but a
+                # tok/s figure scraped from it carries no build_mode, so it
+                # cannot prove a shipped-mode timing. Keep the text/coherence
+                # verdict and refuse the figure: report it as decided by
+                # nothing rather than passing it as a measurement.
                 _parse_stats_fallback(proc.stdout, result)
                 if result.tokens_generated > 0:
-                    result.status = "pass"
+                    if result.output_text.strip() and not check_coherence(result.output_text):
+                        result.status = "pass"
+                    else:
+                        result.status = "fail"
+                        result.error_message = "Empty or incoherent output"
+                    result.tokens_per_sec = 0.0
+                    result.total_time_ms = 0.0
                 else:
                     result.status = "fail"
                     result.error_message = "Non-JSON output with no parseable token stats"
@@ -782,7 +802,14 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
             result.status = "error"
             result.error_message = _truncate(result.raw_output, 500)
         else:
-            result.metrics = _parse_bench_output(result.raw_output)
+            parsed = _parse_bench_output(result.raw_output)
+            result.metrics = parsed
+            if not parsed:
+                # agave-bench emits one JSON line per kernel; a clean exit
+                # with no parseable figure timed nothing a reader can use.
+                # Passing it would report a bench run that measured no work.
+                result.status = "error"
+                result.error_message = "agave-bench exited 0 with no parseable kernel metrics"
     except subprocess.TimeoutExpired:
         result.status = "timeout"
         result.error_message = f"Timed out after {timeout}s"
