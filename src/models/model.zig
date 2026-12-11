@@ -391,6 +391,10 @@ pub const Model = struct {
                 fn call(self: *T) []f32 {
                     if (comptime @hasField(T, "mtp_logits_buf"))
                         return self.mtp_logits_buf;
+                    // Ds4 mtpForward writes the shared logits_buf; expose it
+                    // here, mirroring Qwen35's dedicated mtp_logits_buf.
+                    if (comptime @hasField(T, "logits_buf"))
+                        return self.logits_buf;
                     return &.{};
                 }
             }.call),

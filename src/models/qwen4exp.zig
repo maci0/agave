@@ -593,6 +593,7 @@ pub const Qwen4ExpModel = struct {
     /// `InvalidModelConfig` on metadata outside what the buffers support.
     pub fn init(allocator: Allocator, f: Format, be: Backend, ctx_size: u32, kv_type_k: kv_quant.KvQuantType, kv_type_v: kv_quant.KvQuantType, tiered_cache: ?*TieredKvCache) InitError!Qwen4ExpModel {
         _ = tiered_cache;
+        model_mod.warnKvTypesIgnored("qwen4exp", kv_type_k, kv_type_v);
         var self = Qwen4ExpModel{
             .fmt = f,
             .be = be,
