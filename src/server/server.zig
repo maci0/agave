@@ -3434,6 +3434,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if (is_post and std.mem.eql(u8, path, "/v1/systemone")) {
         logRequest(method, path);
         g_server.metrics.recordRequest();
+        // Each question costs a prefill and resets the KV cache, so a retry
+        // after a lost response redoes every read and reclobbers whatever
+        // advanced KV state since. A keyed retry replays the recorded
+        // answers instead. Rejects before any read release the claim;
+        // once a read has run the key completes under its actual status.
+        if (resolveIdempotency(stream, method, path, request_start)) return;
+        defer g_server.releaseIdempotencyKey();
         var decision_req = systemone.parseRequest(g_server.allocator, req.body) catch |err| {
             const msg: []const u8 = switch (err) {
                 error.MalformedRequest => "Provide a state and a questions object",
@@ -3506,6 +3513,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
         }
         if (failure) |bad| {
+            // A failed forward already reset and refilled KV, so its claim
+            // completes with the 500 actually produced: a retry must not
+            // redo the reads. The 400 arms below and `kv_slot_unavailable`
+            // ran (or can rerun) deterministically nothing new, so the
+            // deferred release lets the retry run fresh.
+            if (std.meta.activeTag(bad) == .forward_failed) {
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
+            }
             switch (bad) {
                 .multi_token_label => |label| {
                     var msg_buf: [160]u8 = undefined;
@@ -3530,6 +3545,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         if (too_large) {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         }
@@ -3538,10 +3554,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         w.print("}},\"model\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}", .{ g_server.model_name, input_tokens }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
             g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
         sendJson(stream, w.buffered());
+        g_server.completeIdempotencyKey("200 OK", "application/json", w.buffered());
         g_server.metrics.recordCompletion();
         logRequestDone(method, path, 200, elapsedMs(request_start));
         return;
@@ -9889,6 +9907,54 @@ test "a new request on a reused handler thread cannot complete under the prior r
     try std.testing.expect(retry == .replay);
     defer retry.replay.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("turn one", retry.replay.body);
+}
+
+test "re-run: /v1/systemone replays instead of re-reading" {
+    // Each question costs a prefill and resets KV (readDecision). A keyed
+    // retry after a lost response must replay the recorded answers instead
+    // of redoing every read. Pin the handler's claim/complete/release
+    // round trip on its own route scope, including that a pre-read reject
+    // (parse error, deterministic 400, no KV slot) releases the claim so
+    // the corrected retry runs.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    defer log_client_rid_len = 0;
+    defer log_idem_token = 0;
+    defer log_idem_route_len = 0;
+
+    log_client_rid_len = http.sanitizeClientRequestId("sysone-retry-1", &log_client_rid);
+    const first = server.claimIdempotencyKey("/v1/systemone");
+    try std.testing.expect(first == .fresh);
+    try std.testing.expect(first.fresh != 0);
+    server.completeIdempotencyKey("200 OK", "application/json", "{\"answers\":{}}");
+    const retry = server.idem.claim("sysone-retry-1", "/v1/systemone", Idempotency.anonymous_owner, milliTimestamp());
+    try std.testing.expect(retry == .replay);
+    defer retry.replay.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("{\"answers\":{}}", retry.replay.body);
+
+    // A pre-read reject releases: the retry with the same key runs fresh.
+    log_client_rid_len = http.sanitizeClientRequestId("sysone-rejected-1", &log_client_rid);
+    const rejected = server.claimIdempotencyKey("/v1/systemone");
+    try std.testing.expect(rejected == .fresh);
+    try std.testing.expect(rejected.fresh != 0);
+    server.releaseIdempotencyKey();
+    log_idem_token = 0;
+    const corrected = server.claimIdempotencyKey("/v1/systemone");
+    try std.testing.expect(corrected == .fresh);
+    try std.testing.expect(corrected.fresh != 0);
+    server.releaseIdempotencyKey();
 }
 
 test "re-run: stateless generation routes replay instead of generating twice" {

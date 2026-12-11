@@ -335,7 +335,7 @@ POST /v1/systemone
 
 Limits: 1 to 64 questions, 2 to 26 choices, 2 to 10 score levels. Exceeding limits, unknown `type`, duplicate choice values, overflowing the 32 KiB prompt buffer, or a label not tokenizing to a single token all return `400` (`code: invalid_value`).
 
-Labels: `yes`/`no` (`noul`), `A` through `Z` in request order (`choice`), `0` through `9` (`score`). Softmax normalizes over those labels only, independent of vocabulary verbosity. Each question resets the KV cache, invalidating any cached prompt prefix.
+Labels: `yes`/`no` (`noul`), `A` through `Z` in request order (`choice`), `0` through `9` (`score`). Softmax normalizes over those labels only, independent of vocabulary verbosity. Each question resets the KV cache, invalidating any cached prompt prefix. Honors `X-Request-Id` as an idempotency key (see [Idempotency](#idempotency)), so a retry after a lost response replays the recorded answers instead of re-running every read.
 
 ### POST /v1/tokenize
 
@@ -713,7 +713,7 @@ Returns `401` on missing/invalid key. Auth is disabled when neither `--api-key` 
 
 ## Idempotency
 
-Mutating or rate-limit-charged routes honor the sanitized `X-Request-Id` header (up to 64 chars of `A-Za-z0-9-_.`) as an idempotency key (one key per logical operation, reused across retries): `POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` (`action=new`, `action=delete`), `POST /v1/kv_cache` (KV prefix import), destructive chat commands `/clear` and `/reset`, and stateless generation routes `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, and `POST /v1/messages`. This prevents retries after lost responses from duplicating turns, popping a second reply, creating duplicate conversations, clobbering newer KV state, re-clearing (and burning another snapshot sidecar copy), or double-generating / double-charging rate limits.
+Mutating or rate-limit-charged routes honor the sanitized `X-Request-Id` header (up to 64 chars of `A-Za-z0-9-_.`) as an idempotency key (one key per logical operation, reused across retries): `POST /v1/chat`, `POST /v1/chat/regenerate`, `POST /v1/conversations` (`action=new`, `action=delete`), `POST /v1/kv_cache` (KV prefix import), destructive chat commands `/clear` and `/reset`, stateless generation routes `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, and `POST /v1/messages`, and decision reads `POST /v1/systemone`. This prevents retries after lost responses from duplicating turns, popping a second reply, creating duplicate conversations, clobbering newer KV state, re-clearing (and burning another snapshot sidecar copy), re-running decision reads, or double-generating / double-charging rate limits.
 
 | Situation | Result |
 |-----------|--------|
