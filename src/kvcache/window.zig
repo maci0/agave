@@ -304,3 +304,65 @@ test "resetting the base restarts a sequence cleanly" {
     try std.testing.expectEqual(@as(usize, 0), p.base);
     try std.testing.expectEqual(@as(?usize, null), p.move_from);
 }
+
+test "fuzz: window placement invariants over hostile dims" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            // Small dims keep the walk bounded; the invariants are the point,
+            // not the magnitudes. window 0 is the global (no-window) case.
+            const window: usize = smith.valueWithHash(u8, 0) % 65;
+            const max_batch: usize = smith.valueWithHash(u8, 1) % 65;
+            var max_seq_len: usize = @as(usize, smith.valueWithHash(u8, 2)) % 512;
+            if (max_seq_len == 0) max_seq_len = 1;
+
+            const cap = capacityFor(window, max_batch, max_seq_len);
+            try std.testing.expect(cap <= max_seq_len);
+            try std.testing.expect(cap > 0);
+
+            // Dense single-token walk: every placement in range, window live.
+            var base: usize = 0;
+            var pos: usize = 0;
+            const steps = smith.indexWithHash(301, 3);
+            while (pos < steps) : (pos += 1) {
+                const p = place(window, cap, base, pos);
+                base = p.base;
+                try std.testing.expect(p.local < cap or cap == 0);
+                try std.testing.expectEqual(pos - base, p.local);
+                if (p.move_from) |from| {
+                    try std.testing.expect(from + p.keep <= cap);
+                    try std.testing.expect(p.keep <= cap);
+                    try std.testing.expect(from >= p.base -| base);
+                }
+                const lo = windowStart(window, pos);
+                try std.testing.expect(lo >= base);
+                try std.testing.expect(lo - base <= p.local);
+            }
+
+            // Batched walk: base fixed across the batch, batch fits in cap
+            // whenever cap was sized for this batch (capacityFor contract).
+            var bbase: usize = 0;
+            var bpos: usize = 0;
+            const n_batch: usize = @max(@as(usize, 1), @as(usize, smith.valueWithHash(u8, 4)) % 32);
+            const bcap = capacityFor(window, n_batch, max_seq_len);
+            const bsteps = smith.indexWithHash(301, 5);
+            while (bpos < bsteps) : (bpos += n_batch) {
+                const n = @min(n_batch, bsteps - bpos);
+                if (n == 0) break;
+                const p = placeBatch(window, bcap, bbase, bpos, n);
+                bbase = p.base;
+                for (0..n) |i| {
+                    const local = (bpos + i) - bbase;
+                    try std.testing.expect(local < bcap);
+                }
+                const last = bpos + n - 1;
+                try std.testing.expect(windowStart(window, last) >= bbase);
+            }
+
+            // windowStart never exceeds pos, never underflows.
+            try std.testing.expect(windowStart(window, 0) == 0);
+            if (window == 0) {
+                try std.testing.expect(windowStart(0, 12345) == 0);
+            }
+        }
+    }.f, .{});
+}

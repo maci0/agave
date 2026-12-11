@@ -369,3 +369,86 @@ pub fn jsonUnescapeOwned(allocator: Allocator, input: []const u8) ![]u8 {
 pub fn htmlEscape(allocator: Allocator, input: []const u8) ![]u8 {
     return escapeWith(allocator, input, htmlEscapeChar);
 }
+
+test "fuzz: json_string escape/unescape over hostile bytes" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            const allocator = std.testing.allocator;
+
+            // Raw hostile bytes cover invalid UTF-8, which the escapers must
+            // replace with U+FFFD, never emit raw.
+            var buf: [256]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const len = smith.indexWithHash(buf.len + 1, 1);
+            const input = buf[0..len];
+
+            // Allocating escape: output is valid UTF-8, no raw controls.
+            const escaped = jsonEscape(allocator, input) catch return;
+            defer if (escaped.ptr != input.ptr) allocator.free(escaped);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(escaped));
+            for (escaped) |c| try std.testing.expect(c >= 0x20);
+
+            // Bounded escape: whole steps only, valid UTF-8 prefix.
+            var bounded_buf: [512]u8 = undefined;
+            const bounded = jsonEscapeBounded(input, &bounded_buf);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(bounded));
+            var prefix_buf: [512]u8 = undefined;
+            const prefix = jsonEscapeBounded(input, prefix_buf[0..bounded.len]);
+            try std.testing.expectEqualSlices(u8, bounded, prefix);
+
+            // Fixed-buffer escape: agrees with allocating escape when it fits.
+            var into_buf: [1024]u8 = undefined;
+            if (jsonEscapeInto(&into_buf, input)) |into| {
+                try std.testing.expectEqualSlices(u8, escaped, into);
+            }
+
+            // Allocating + fixed-buffer unescape agree; output never longer.
+            const unescaped = jsonUnescape(allocator, input) catch return;
+            defer if (unescaped.ptr != input.ptr) allocator.free(unescaped);
+            try std.testing.expect(unescaped.len <= input.len);
+            var unesc_buf: [256]u8 = undefined;
+            if (jsonUnescapeInto(&unesc_buf, input)) |into_un| {
+                try std.testing.expectEqualSlices(u8, unescaped, into_un);
+            } else {
+                // dst.len == input.len always fits (output <= input), so null
+                // here is a contract break, not a size outcome.
+                try std.testing.expect(false);
+            }
+
+            // Owned unescape: always allocated, never longer, BOM dropped.
+            const owned = jsonUnescapeOwned(allocator, input) catch return;
+            defer allocator.free(owned);
+            try std.testing.expect(owned.len <= input.len);
+            try std.testing.expect(!std.mem.startsWith(u8, owned, "\xef\xbb\xbf"));
+
+            // Round-trip on the escaped form: unescape(escape(x)) decodes back
+            // to x with invalid UTF-8 normalised to U+FFFD. Re-escape must be
+            // a fixed point, which catches split escapes a length check misses.
+            const roundtrip = jsonUnescape(allocator, escaped) catch return;
+            defer if (roundtrip.ptr != escaped.ptr) allocator.free(roundtrip);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(roundtrip));
+            const reescaped = jsonEscape(allocator, roundtrip) catch return;
+            defer if (reescaped.ptr != roundtrip.ptr) allocator.free(reescaped);
+            try std.testing.expectEqualSlices(u8, escaped, reescaped);
+
+            // HTML escape: valid UTF-8, no raw markup metacharacters.
+            const html = htmlEscape(allocator, input) catch return;
+            defer if (html.ptr != input.ptr) allocator.free(html);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(html));
+            for (html) |c| try std.testing.expect(c != '<' and c != '>');
+
+            // \uXXXX-focused second slice: splice an escape-shaped prefix so
+            // surrogate-pair and truncated-\u paths in jsonUnescapeInto run
+            // every iteration, not only when random bytes happen to form one.
+            var esc_buf: [64]u8 = undefined;
+            @memcpy(esc_buf[0..6], "\\uD83D");
+            smith.bytesWithHash(esc_buf[6..], 2);
+            const esc_len = 6 + smith.indexWithHash(esc_buf.len - 6 + 1, 3);
+            const esc_input = esc_buf[0..esc_len];
+            const esc_out = jsonUnescapeOwned(allocator, esc_input) catch return;
+            defer allocator.free(esc_out);
+            try std.testing.expect(esc_out.len <= esc_input.len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(esc_out));
+        }
+    }.f, .{});
+}
