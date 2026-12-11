@@ -497,6 +497,7 @@ for f in tests/models/test_*.zig; do zig test -OReleaseSafe "$f" --test-filter C
 ```bash
 uv sync --frozen --directory tests
 tests/.venv/bin/python tests/harness.py --model-dir ./models
+python3 tests/harness.py --dry-run --model-dir ./models  # no venv needed: lists commands only
 ```
 
 ---

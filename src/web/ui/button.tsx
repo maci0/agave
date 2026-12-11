@@ -1,5 +1,5 @@
 import { cva, type VariantProps } from 'class-variance-authority';
-import type { ButtonHTMLAttributes, Ref } from 'react';
+import { forwardRef, type ButtonHTMLAttributes } from 'react';
 import { cn } from './cn';
 
 /**
@@ -59,17 +59,18 @@ const buttonVariants = cva(
   },
 );
 
-type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants> & {
-  /** The framework passes `ref` as an ordinary prop, so a plain function
-   *  component forwards it without `forwardRef` (same as Input). */
-  ref?: Ref<HTMLButtonElement>;
-};
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants>;
 
 /** A `<button>`, always. shadcn's `asChild` escape hatch came with the Radix
  *  Slot primitive; nothing in either surface rendered anything but a button, so
- *  the primitive and the prop went with it. */
-export const Button = ({ className, variant, size, active, ref, ...props }: ButtonProps) => (
-  <button ref={ref} className={cn(buttonVariants({ variant, size, active }), className)} {...props} />
+ *  the primitive and the prop went with it. `forwardRef` is load-bearing:
+ *  under the Preact compat shim a plain function component's `ref` prop
+ *  receives the component instance, not the DOM node, so a caller ref
+ *  (confirm-bar's focus move) would never reach the button. */
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ className, variant, size, active, ...props }, ref) => (
+    <button ref={ref} className={cn(buttonVariants({ variant, size, active }), className)} {...props} />
+  ),
 );
 
 export { buttonVariants };

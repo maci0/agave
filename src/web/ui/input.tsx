@@ -1,5 +1,5 @@
 import { cva, type VariantProps } from 'class-variance-authority';
-import type { InputHTMLAttributes, Ref } from 'react';
+import { forwardRef, type InputHTMLAttributes } from 'react';
 import { cn } from './cn';
 
 /**
@@ -27,12 +27,12 @@ const inputVariants = cva(
   },
 );
 
-type InputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'size'> & VariantProps<typeof inputVariants> & {
-  /** The framework passes `ref` as an ordinary prop, so a plain function
-   *  component forwards it without `forwardRef`. */
-  ref?: Ref<HTMLInputElement>;
-};
+type InputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'size'> & VariantProps<typeof inputVariants>;
 
-export const Input = ({ className, type, font, size, ...props }: InputProps) => (
-  <input type={type} className={cn(inputVariants({ font, size }), className)} {...props} />
+/** `forwardRef` for the same reason as Button: under the Preact compat
+ *  shim a plain function component's `ref` never reaches the DOM node. */
+export const Input = forwardRef<HTMLInputElement, InputProps>(
+  ({ className, type, font, size, ...props }, ref) => (
+    <input ref={ref} type={type} className={cn(inputVariants({ font, size }), className)} {...props} />
+  ),
 );

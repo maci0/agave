@@ -612,7 +612,7 @@ const useShellChat = (engine: AgaveEngine) => {
     focus();
   }, [announce, sending]);
 
-  useEscapeToCancel(confirmingClear, function () { cancelClear(); document.getElementById('prompt')?.focus(); });
+  useEscapeToCancel(confirmingClear, () => { cancelClear(); document.querySelector<HTMLElement>('#prompt')?.focus(); });
 
   /* A transcript that empties some other way (never today) or a turn that
      starts while armed must not leave a confirm aimed at nothing: sending

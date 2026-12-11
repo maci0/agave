@@ -108,6 +108,7 @@ examples below are the output of `agave --help`.
        --tp <N>              Tensor parallelism degree [default: 1; 1 or 2 (2-rank pair)]
        --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
        --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
+       --peer-token <KEY>    Shared secret authenticating TP/PP/disagg peers over TCP (prefer AGAVE_PEER_TOKEN; at least 16 chars; set on every rank)
        --rank <N>            This node's rank for TP/PP/disagg [default: 0]
        --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
        --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
@@ -170,6 +171,7 @@ examples below are the output of `agave --help`.
    TERM                 Set to dumb to disable color and TTY decorations
    AGAVE_API_KEY        API key for server auth (preferred over --api-key; wins if both set)
                           Empty/whitespace is unset (does not override --api-key)
+   AGAVE_PEER_TOKEN     Shared secret for TP/PP/disagg TCP peer auth (preferred over --peer-token; wins if both set; at least 16 chars)
    AGAVE_PORT           Server port when --port is omitted [default: 49453]
                           Empty/whitespace is unset; --port wins if both set
    AGAVE_HOST           Server bind address when --host is omitted [default: 127.0.0.1]

@@ -961,7 +961,7 @@ test('the skip link target is focusable, so activating it lands focus on the fie
   const skip = present(document.querySelector<HTMLAnchorElement>('a[href="#msg"]'), 'skip link');
   const input = present(document.querySelector<HTMLTextAreaElement>('#msg'), 'composer input');
   expect(skip.getAttribute('href')).toBe('#msg');
-  /* tabIndex 0, not -1: the field is a normal tab stop (WCAG 2.1.1), and the
+  /* TabIndex 0, not -1: the field is a normal tab stop (WCAG 2.1.1), and the
      skip still works because browsers move focus to a focusable fragment
      target on activation (WCAG 2.4.3). */
   expect(input.tabIndex).toBe(0);

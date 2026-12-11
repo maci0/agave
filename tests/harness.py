@@ -79,19 +79,111 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Self
 
 try:
     from rich.console import Console
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
     from rich.table import Table
-    from rich import box
+    from rich import box as _rich_box
 
     _rich_missing = False
+    box = _rich_box
 except ImportError:
+    # Plain fallback so `--help` and `--dry-run` work before `uv sync`.
+    # Real runs still need rich (see main), because tables/progress below
+    # would degrade to unreadable text; listing what would run does not.
     _rich_missing = True
-    Console = Panel = Progress = SpinnerColumn = TextColumn = BarColumn = TimeElapsedColumn = Table = None  # type: ignore[assignment]
-    box = None  # type: ignore[assignment]
+
+    import contextlib as _contextlib
+    import re as _re
+
+    def _strip_markup(text: object) -> str:
+        return _re.sub(r"\[/?[^\[\]]*\]", "", str(text))
+
+    class _PlainBox:
+        ROUNDED = "rounded"
+        SIMPLE = "simple"
+        SIMPLE_HEAVY = "simple_heavy"
+
+    box = _PlainBox()  # type: ignore[assignment]
+
+    class _PlainConsole:
+        def print(self, *objects: object, **_kw: object) -> None:
+            parts = []
+            for obj in objects:
+                if hasattr(obj, "plain_rows"):  # _PlainTable
+                    parts.extend(obj.plain_rows())
+                elif hasattr(obj, "plain_text"):  # _PlainPanel
+                    parts.append(obj.plain_text())
+                else:
+                    parts.append(_strip_markup(obj))
+            print("\n".join(parts) if parts else "")
+
+        def print_json(self, data: object) -> None:
+            print(data)
+
+        @_contextlib.contextmanager
+        def status(self, _text: object = ""):
+            yield
+
+    class _PlainPanel:
+        def __init__(self, text: object = "", title: object = None, **_kw: object) -> None:
+            self._text = str(text)
+            self._title = str(title) if title is not None else None
+
+        @classmethod
+        def fit(cls, text: object = "", **kw: object) -> _PlainPanel:
+            return cls(text, **kw)
+
+        def plain_text(self) -> str:
+            body = _strip_markup(self._text)
+            title = _strip_markup(self._title) if self._title else None
+            return f"{title}: {body}" if title else body
+
+    class _PlainTable:
+        def __init__(self, title: object = None, **_kw: object) -> None:
+            self._title = str(title) if title else None
+            self._cols: list[str] = []
+            self._rows: list[list[str]] = []
+
+        def add_column(self, name: str = "", **_kw: object) -> None:
+            self._cols.append(_strip_markup(name))
+
+        def add_row(self, *cells: object) -> None:
+            self._rows.append([_strip_markup(c) for c in cells])
+
+        def plain_rows(self) -> list[str]:
+            lines = []
+            if self._title:
+                lines.append(self._title)
+            if self._cols:
+                lines.append(" | ".join(self._cols))
+            lines.extend(" | ".join(row) for row in self._rows)
+            return lines
+
+    class _PlainProgress:
+        def __init__(self, *a: object, **kw: object) -> None:
+            pass
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def add_task(self, _name: object = "", **_kw: object) -> int:
+            return 0
+
+        def update(self, *_a: object, **_kw: object) -> None:
+            pass
+
+    Console = _PlainConsole  # type: ignore[assignment,misc]
+    Panel = _PlainPanel  # type: ignore[assignment,misc]
+    Table = _PlainTable  # type: ignore[assignment,misc]
+    Progress = _PlainProgress  # type: ignore[assignment,misc]
+    SpinnerColumn = TextColumn = BarColumn = TimeElapsedColumn = object  # type: ignore[assignment,misc]
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +270,7 @@ PLATFORM_BACKENDS: dict[str, list[str]] = {
     "Linux": ["cuda", "vulkan", "cpu"],
 }
 
-console = Console() if not _rich_missing else None  # type: ignore[assignment]
+console = Console()
 
 
 @dataclass
@@ -1800,12 +1892,13 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    if _rich_missing:
+    if _rich_missing and not args.dry_run:
         sys.stderr.write(
-            "harness: the 'rich' package is required. From the repo root run:\n"
+            "harness: the 'rich' package is required for a run. From the repo root run:\n"
             "  uv sync --frozen --directory tests\n"
             "then:\n"
             "  tests/.venv/bin/python tests/harness.py --help\n"
+            "`--dry-run` works without it (plain output).\n"
         )
         return 1
 

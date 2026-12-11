@@ -9,6 +9,7 @@ stored baseline all used to read as "no regressions" and exit 0.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,6 +98,33 @@ class FallbackRefusals(unittest.TestCase):
     def test_bench_text_output_still_parses(self) -> None:
         metrics = harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n")
         self.assertTrue(metrics)
+
+
+class DryRunWithoutRich(unittest.TestCase):
+    def test_dry_run_lists_commands_without_rich(self) -> None:
+        # A fresh clone has no tests/.venv yet; --dry-run must not demand
+        # `uv sync` just to list what would run. Simulate the missing
+        # package by hiding it on PYTHONPATH for this subprocess.
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp) / "models"
+            models.mkdir()
+            (models / "Qwen3.5-0.8B-Q4_K_M.gguf").write_bytes(b"x" * 1024)
+            blocker = Path(tmp) / "sitecustomize.py"
+            blocker.write_text("import sys; sys.modules['rich'] = None\n")
+            env = {"PYTHONPATH": tmp, "PATH": "/usr/bin:/bin:/usr/local/bin"}
+            proc = subprocess.run(
+                [sys.executable, str(root / "tests" / "harness.py"), "--dry-run", "--model-dir", str(models)],
+                capture_output=True,
+                text=True,
+                cwd=root,
+                env=env,
+                timeout=60,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("DRY RUN", proc.stdout)
+        self.assertIn("Qwen3.5-0.8B-Q4_K_M.gguf", proc.stdout)
 
 
 if __name__ == "__main__":

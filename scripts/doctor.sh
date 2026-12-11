@@ -163,6 +163,20 @@ else
     gap uv "not on PATH (zig build check needs it: check-pins.sh runs uv lock --check; pin ${uv_pin}; https://docs.astral.sh/uv/)"
 fi
 
+# tests/.venv (rich) is only for tests/harness.py; `zig build ci` does not
+# need it, and the harness `--dry-run` works without it. Name it optional so
+# a fresh clone does not discover the venv step only from a harness failure.
+if [[ -x tests/.venv/bin/python ]]; then
+    ok_rich="$(tests/.venv/bin/python -c 'import rich; print(rich.__version__)' 2>/dev/null || true)"
+    if [[ -n "$ok_rich" ]]; then
+        ok "harness venv" "tests/.venv (rich ${ok_rich}; tests/harness.py e2e runs)"
+    else
+        optional "harness venv" "tests/.venv exists but rich missing (uv sync --frozen --directory tests)"
+    fi
+else
+    optional "harness venv" "absent (only tests/harness.py e2e runs need it; uv sync --frozen --directory tests; --dry-run works without)"
+fi
+
 if ((missing == 0)); then
     echo "RESULT: ready for \`zig build ci\`"
 else
