@@ -75,6 +75,14 @@ VIRTUAL_ENV=$PWD/.venv uv pip install "torch==2.8.0+rocm6.4" --index-url https:/
 README_WITHOUT_MANUAL_PIN = "## Setup\n\n```bash\nuv pip install .\n```\n"
 
 # The MLX setup block: a tool-environment install, pinned by the line itself.
+# The llama.cpp setup block: a brew formula pinned by its `@version` suffix.
+README_WITH_BREW_PIN = """### llama.cpp (when DS V4 support is added)
+```bash
+brew install llama.cpp@b10360
+llama-cli -m model.gguf -ngl 99 -c 512 -p "prompt" -n 32 --temp 0
+```
+"""
+
 README_WITH_TOOL_PIN = """### MLX (when deepseek_v4 module is added)
 ```bash
 uv tool install mlx-lm==0.31.1
@@ -205,6 +213,19 @@ class ManualRequirementsTest(unittest.TestCase):
         found = self._requirements({"docs/DS4_BENCHMARK.md": README_WITH_TOOL_PIN})
         self.assertEqual(found, {"mlx-lm==0.31.1"})
 
+    def test_reads_the_brew_pin_off_the_line(self) -> None:
+        # Brew's `@version` suffix folds to the `name==version` inventory
+        # form, so the notices row and the setup line cannot drift apart.
+        found = self._requirements({"docs/DS4_BENCHMARK.md": README_WITH_BREW_PIN})
+        self.assertEqual(found, {"llama.cpp==b10360"})
+
+    def test_a_bare_brew_spec_is_reported_rather_than_accepted(self) -> None:
+        # A bare `brew install llama.cpp` follows the formula; reporting it
+        # here is what lets check-pins.sh reject the unpinned form.
+        bare = README_WITH_BREW_PIN.replace("llama.cpp@b10360", "llama.cpp")
+        found = self._requirements({"docs/DS4_BENCHMARK.md": bare})
+        self.assertEqual(found, {"llama.cpp"})
+
     def test_a_floating_uv_tool_spec_is_reported_rather_than_accepted(self) -> None:
         # A bare `uv tool install mlx-lm` follows PyPI; reporting it here is
         # what lets check-pins.sh reject it, so it must not parse to empty.
@@ -272,10 +293,11 @@ class RealTreeTest(unittest.TestCase):
     def test_the_inline_inventory_is_the_set_expected(self) -> None:
         # Pins the inventory to what the tree is expected to hold, so a new
         # inline dependency is a manifest diff here and not a silent arrival.
-        # All four header forms are in here: the Python headers carry
+        # All five header forms are in here: the Python headers carry
         # fonttools and numpy, the diagram renderer installs its two packages
         # with `bun add -g`, the tilelang README pins its ROCm torch, and the
-        # DS4 benchmark doc installs mlx-lm with `uv tool install`.
+        # DS4 benchmark doc installs mlx-lm with `uv tool install` and
+        # llama.cpp with `brew install`.
         root = notices.find_root()
         self.assertEqual(notices.pep723_requirements(root), {"fonttools==4.66.0", "numpy==2.4.6"})
         self.assertEqual(
@@ -284,7 +306,7 @@ class RealTreeTest(unittest.TestCase):
         )
         self.assertEqual(
             notices.manual_requirements(root),
-            {"torch==2.8.0+rocm6.4", "mlx-lm==0.31.1"},
+            {"torch==2.8.0+rocm6.4", "mlx-lm==0.31.1", "llama.cpp==b10360"},
         )
 
     def test_sbom_matches_the_shipped_closure(self) -> None:

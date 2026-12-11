@@ -95,8 +95,9 @@ Dependency sets that live in the tree but in no lockfile, so neither
 | `@resvg/resvg-js==2.6.2` | MPL-2.0 | `docs/render-diagrams.mjs` | The same line: the layout engine emits SVG, and the committed PNG copies need a rasterizer. |
 | `torch==2.8.0+rocm6.4` | BSD-3-Clause | `research/kernels/tilelang/README.md` | Setup block: `uv pip install "torch==2.8.0+rocm6.4"` from the ROCm 6.4 index. The ROCm wheel cannot carry a `uv.lock` entry (the PyPI wheel would break ROCm hosts), so the README line is the pin `scripts/check-third-party-notices.py` reads. Research-only: nothing here ships. |
 | `mlx-lm==0.31.1` | MIT | `docs/DS4_BENCHMARK.md` | Setup block: `uv tool install mlx-lm==0.31.1` installs the MLX comparison engine into uv's tool environment, outside every lockfile, so the line itself is the pin `scripts/check-third-party-notices.py` reads. Documentation-only: nothing here ships. |
+| `llama.cpp==b10360` | MIT | `docs/DS4_BENCHMARK.md` | Setup block: `brew install llama.cpp@b10360` installs the llama.cpp comparison engine, outside every lockfile, so the line itself is the pin `scripts/check-third-party-notices.py` reads (folded to this form) and `scripts/check-pins.sh` holds the brew `@version` form exact. Documentation-only: nothing here ships. |
 
-`scripts/check-third-party-notices.py` reads all four header forms, so a pin that
+`scripts/check-third-party-notices.py` reads all five header forms, so a pin that
 drifts from the header carrying it, or a header that gains a package, fails the
 gate rather than only this file.
 

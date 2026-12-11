@@ -290,7 +290,7 @@ GGUF=~/.cache/huggingface/hub/models--ggml-org--DeepSeek-V4-Flash-0731-GGUF/blob
 
 ### ds4 (DwarfStar)
 ```bash
-git clone https://github.com/antirez/ds4.git && cd ds4 && make
+git clone https://github.com/antirez/ds4.git && cd ds4 && git checkout "${DS4_REF:?set DS4_REF to the pinned ds4 commit or tag}" && make
 ./download_model.sh ds4f-q2              # 81GB download
 ./ds4 -m ds4flash.gguf --ssd-streaming -p "prompt" --temp 0 --tokens 32
 ```

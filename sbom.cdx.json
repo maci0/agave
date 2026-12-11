@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:3c00d578-113b-ec95-5bee-d58084cffceb",
+  "serialNumber": "urn:uuid:39386fe4-4b76-7b52-4518-1b6f67e98b2a",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -21,6 +21,78 @@
     }
   },
   "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian@bookworm-20261123-slim",
+      "name": "debian",
+      "version": "bookworm-20261123-slim",
+      "purl": "pkg:deb/debian@bookworm-20261123-slim",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:docker/docker/dockerfile@1.28.0",
+      "name": "docker/dockerfile",
+      "version": "1.28.0",
+      "purl": "pkg:docker/docker/dockerfile@1.28.0",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/bun@1.4.2",
+      "name": "bun",
+      "version": "1.4.2",
+      "purl": "pkg:generic/bun@1.4.2",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/glslangValidator@11",
+      "name": "glslangValidator",
+      "version": "11",
+      "purl": "pkg:generic/glslangValidator@11",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/llama.cpp@b10360",
+      "name": "llama.cpp",
+      "version": "b10360",
+      "purl": "pkg:generic/llama.cpp@b10360",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/python@3.12.16",
+      "name": "python",
+      "version": "3.12.16",
+      "purl": "pkg:generic/python@3.12.16",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/shellcheck@0.10.0",
+      "name": "shellcheck",
+      "version": "0.10.0",
+      "purl": "pkg:generic/shellcheck@0.10.0",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/vulkan-sdk@1.4.313.0~rc3-1lunarg24.04-1",
+      "name": "vulkan-sdk",
+      "version": "1.4.313.0~rc3-1lunarg24.04-1",
+      "purl": "pkg:generic/vulkan-sdk@1.4.313.0~rc3-1lunarg24.04-1",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/zig@0.17.1",
+      "name": "zig",
+      "version": "0.17.1",
+      "purl": "pkg:generic/zig@0.17.1",
+      "scope": "optional"
+    },
     {
       "type": "library",
       "bom-ref": "pkg:githubactions/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
@@ -3651,6 +3723,14 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/ruff@0.16.4",
+      "name": "ruff",
+      "version": "0.16.4",
+      "purl": "pkg:pypi/ruff@0.16.4",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/setuptools@82.0.1",
       "name": "setuptools",
       "version": "82.0.1",
@@ -3852,6 +3932,14 @@
           "content": "63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63"
         }
       ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/uv@0.12.20",
+      "name": "uv",
+      "version": "0.12.20",
+      "purl": "pkg:pypi/uv@0.12.20",
+      "scope": "optional"
     },
     {
       "type": "library",

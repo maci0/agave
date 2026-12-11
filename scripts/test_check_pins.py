@@ -78,6 +78,7 @@ FIXTURE_FILES = (
     "tests/uv.lock",
     "research/kernels/pyproject.toml",
     "research/kernels/uv.lock",
+    "research/kernels/tilelang/README.md",
     "vendor/patches/@rikalabs%2Foxlint-standards@0.8.1.patch",
 )
 
@@ -534,7 +535,7 @@ class CheckPinsBunGlobalPinTest(unittest.TestCase):
     def test_exact_bun_global_pins_pass(self) -> None:
         result = self.fixture.run()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("bun add -g lines and uv tool install lines are exact", result.stdout)
+        self.assertIn("brew install lines and pinned git clones are exact", result.stdout)
 
     def test_floating_uv_tool_spec_fails(self) -> None:
         """A floating uv tool install resolves outside every lockfile."""
@@ -545,6 +546,38 @@ class CheckPinsBunGlobalPinTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("does not pin one exact version", result.stderr)
         self.assertIn("mlx-lm>=0.31", result.stderr)
+
+    def test_floating_uv_pip_spec_fails(self) -> None:
+        """A floating quoted uv pip install resolves outside every lockfile."""
+        doc = self.root / "research" / "kernels" / "tilelang" / "README.md"
+        text = doc.read_text(encoding="utf-8")
+        doc.write_text(text.replace("torch==2.8.0+rocm6.4", "torch>=2.8"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not pin one exact version", result.stderr)
+        self.assertIn("torch>=2.8", result.stderr)
+
+    def test_bare_brew_install_fails(self) -> None:
+        """A bare brew install follows the formula, not a pinned version."""
+        doc = self.root / "docs" / "DS4_BENCHMARK.md"
+        text = doc.read_text(encoding="utf-8")
+        doc.write_text(text.replace("llama.cpp@b10360", "llama.cpp"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("brew install", result.stderr)
+        self.assertIn("does not pin one exact version", result.stderr)
+
+    def test_unpinned_git_clone_fails(self) -> None:
+        """A clone-and-build line with no checkout builds floating HEAD."""
+        doc = self.root / "docs" / "DS4_BENCHMARK.md"
+        text = doc.read_text(encoding="utf-8")
+        start = text.index("git clone")
+        end = text.index("\n", start)
+        bare = "git clone https://github.com/antirez/ds4.git && cd ds4 && make"
+        doc.write_text(text[:start] + bare + text[end:], encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("without a pinned checkout", result.stderr)
 
     def test_floating_bun_global_spec_fails(self) -> None:
         render = self.root / "docs" / "render-diagrams.mjs"

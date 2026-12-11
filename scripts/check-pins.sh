@@ -1114,11 +1114,70 @@ while IFS= read -r uv_file; do
     done <<< "$uv_specs"
 done < <(grep -rl 'uv tool install' research docs tools tests scripts --include='*.md' 2>/dev/null | LC_ALL=C sort)
 
-if ((exact_pin_fail || pep723_fail || bun_global_fail || uv_tool_fail)); then
+# A quoted `uv pip install "name==x.y.z"` line in a doc setup block is the
+# same class of manifest, one spelling over: research/kernels/tilelang/
+# README.md installs a hand-built ROCm torch wheel outside every lockfile,
+# so a range there would follow the index on the day a reader re-runs it.
+# Require the one exact `name==version` form the notices script reads
+# (MANUAL_PIP_INSTALL), in the markdown trees that script scans. The
+# unquoted local-directory form (`uv pip install .`) names no requirement
+# and is skipped, as is every other unquoted spelling.
+uv_pip_fail=0
+while IFS= read -r uv_pip_file; do
+    uv_pip_specs="$(grep -h 'uv pip install "' "$uv_pip_file" | sed 's/.*uv pip install "//; s/".*//' || true)"
+    [[ -n "$uv_pip_specs" ]] || continue
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        if [[ ! "$spec" =~ ^[A-Za-z0-9._-]+==[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "check-pins: $uv_pip_file (uv pip install): '$spec' does not pin one exact version" >&2
+            uv_pip_fail=1
+        fi
+    done <<< "$uv_pip_specs"
+done < <(grep -rl 'uv pip install "' research docs tools tests scripts --include='*.md' 2>/dev/null | LC_ALL=C sort)
+
+# A `brew install name@version` line in a doc setup block is the same class
+# again, on macOS: docs/DS4_BENCHMARK.md installs the llama.cpp comparison
+# engine by formula, outside every lockfile. Brew's pin spelling is the
+# `@version` suffix, so require it in the form the notices script reads
+# (BREW_INSTALL, folded there to `name==version`); a bare
+# `brew install name` would follow the formula HEAD a reader gets.
+brew_fail=0
+while IFS= read -r brew_file; do
+    brew_specs="$(grep -h 'brew install' "$brew_file" | sed 's/.*brew install[[:space:]][[:space:]]*//; s/[[:space:]]*$//; s/^"//; s/"$//; s/[[:space:]].*//' || true)"
+    [[ -n "$brew_specs" ]] || continue
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        if [[ ! "$spec" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "check-pins: $brew_file (brew install): '$spec' does not pin one exact version (@version form)" >&2
+            brew_fail=1
+        fi
+    done <<< "$brew_specs"
+done < <(grep -rl 'brew install' research docs tools tests scripts --include='*.md' 2>/dev/null | LC_ALL=C sort)
+
+# A clone-and-build setup line must pin what it checks out: a bare
+# `git clone ... && make` builds whatever HEAD is that day, outside every
+# pin this script reconciles, and no lockfile can name it. Require the
+# checkout on the same line (docs/DS4_BENCHMARK.md pins ds4 through
+# ${DS4_REF:?set DS4_REF ...}, which fails closed until a reader names
+# the commit or tag to benchmark against).
+clone_fail=0
+while IFS= read -r clone_file; do
+    clone_lines="$(grep -h 'git clone' "$clone_file" || true)"
+    [[ -n "$clone_lines" ]] || continue
+    while IFS= read -r line_text; do
+        [[ -n "$line_text" ]] || continue
+        if [[ "$line_text" != *"git checkout"* ]]; then
+            echo "check-pins: $clone_file (git clone without a pinned checkout): '$line_text' must pin a commit or tag on the same line" >&2
+            clone_fail=1
+        fi
+    done <<< "$clone_lines"
+done < <(grep -rl 'git clone' research docs tools tests scripts --include='*.md' 2>/dev/null | LC_ALL=C sort)
+
+if ((exact_pin_fail || pep723_fail || bun_global_fail || uv_tool_fail || uv_pip_fail || brew_fail || clone_fail)); then
     echo "check-pins: every third-party requirement must pin one exact version" >&2
     exit 1
 fi
-echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements, PEP 723 headers, bun add -g lines and uv tool install lines are exact"
+echo "Dependency pins OK: package.json dependencies, devDependencies, pyproject requirements, PEP 723 headers, bun add -g lines, uv tool install lines, uv pip install lines, brew install lines and pinned git clones are exact"
 
 # Lifecycle scripts are install-time code execution. Bun runs none for a
 # dependency that is not named in package.json trustedDependencies, so the

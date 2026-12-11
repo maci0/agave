@@ -257,6 +257,14 @@ MANUAL_PIP_INSTALL = re.compile(r'uv pip install "([^"\s]+)"')
 # scripts/check-pins.sh rather than passing unseen.
 UV_TOOL_INSTALL = re.compile(r"""uv tool install[ \t]+"?(?P<spec>[^\s"'`]+)""")
 
+# The same class again, on macOS: a `brew install name@version` setup line
+# (docs/DS4_BENCHMARK.md installs the llama.cpp comparison engine). The
+# `@version` suffix is brew's pin form, folded to `name==version` so it
+# lands in the same inline inventory as the uv forms; a bare
+# `brew install name` reads as the unpinned specifier itself and is
+# rejected by scripts/check-pins.sh rather than passing unseen.
+BREW_INSTALL = re.compile(r"""brew install[ \t]+"?(?P<spec>[^\s"'`]+)""")
+
 
 def manual_requirements(root: Path) -> set[str]:
     """Every quoted pin a README setup block installs by hand."""
@@ -268,6 +276,9 @@ def manual_requirements(root: Path) -> set[str]:
             text = path.read_text(encoding="utf-8", errors="replace")
             found.update(MANUAL_PIP_INSTALL.findall(text))
             found.update(UV_TOOL_INSTALL.findall(text))
+            for spec in BREW_INSTALL.findall(text):
+                at = spec.rfind("@")
+                found.add(f"{spec[:at]}=={spec[at + 1 :]}" if at > 0 else spec)
     return found
 
 
@@ -345,8 +356,9 @@ def main() -> int:
         )
 
     # PEP 723 headers, `bun add -g` header lines, README `uv pip install`
-    # pins and `uv tool install` lines are all manifests a package.json cannot hold, so they share one
-    # inventory and one notices section: a package installed by none of the
+    # pins, `uv tool install` lines and `brew install` lines are all
+    # manifests a package.json cannot hold, so they share one inventory
+    # and one notices section: a package installed by none of the
     # headed forms is silently unaccounted for.
     inline = pep723_requirements(root) | global_bun_requirements(root) | manual_requirements(root)
     listed_inline = listed_pep508(notices)

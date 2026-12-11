@@ -26,6 +26,14 @@ This reads only in-tree lockfiles (no network, stdlib only):
   against `THIRD_PARTY_NOTICES.md`. Without these, a package a script
   installs by hand is invisible to a vulnerability scanner even though the
   notices file names it.
+- Pinned build/CI toolchains fetched outside every lockfile (Zig, the
+  Debian base and Dockerfile frontend, bun, uv, the CI Python, ruff,
+  ShellCheck, glslangValidator, the Vulkan SDK), each read from the pin
+  that already owns it and that `scripts/check-pins.sh` reconciles. A
+  scanner reading only the lockfiles never sees these, yet a compromised
+  toolchain release is exactly the supply-chain event an SBOM exists to
+  name; the Node pin is a floor (`>=22`, `.nvmrc`), not an exact install,
+  so it is deliberately not listed as an exact version.
 
 Output is deterministic for a given lockfile set: components sorted by
 purl, a fixed timestamp, and a serial number derived from the component
@@ -184,9 +192,10 @@ def parse_actions(root: Path) -> list[dict]:
     return list(seen.values())
 
 
-# Inline requirements in no lockfile: the same three header forms
+# Inline requirements in no lockfile: the same header forms
 # `scripts/check-third-party-notices.py` reads (PEP 723 `dependencies`,
-# `bun add -g` specs, README `uv pip install` / `uv tool install` pins),
+# `bun add -g` specs, README `uv pip install` / `uv tool install` /
+# `brew install` pins),
 # folded to `name==version`. Duplicated here rather than imported so the
 # generator stays runnable as a standalone `uv run` script with no repo
 # package on the path; the two readers must change together.
@@ -195,6 +204,7 @@ PEP723_MARKER = re.compile(r"^# /// script$", re.MULTILINE)
 GLOBAL_BUN_ADD = re.compile(r"bun add -g (?P<specs>[^\n*]+)")
 MANUAL_PIP_INSTALL = re.compile(r'uv pip install "([^"\s]+)"')
 UV_TOOL_INSTALL = re.compile(r"""uv tool install[ \t]+"?(?P<spec>[^\s"'`]+)""")
+BREW_INSTALL = re.compile(r"""brew install[ \t]+"?(?P<spec>[^\s"'`]+)""")
 
 
 def parse_inline_requirements(root: Path) -> list[dict]:
@@ -209,6 +219,7 @@ def parse_inline_requirements(root: Path) -> list[dict]:
                 continue
             for body in PEP723_DEPENDENCIES.findall(text):
                 requirements.update(re.findall(r'"([^"]+)"', body))
+    brew_requirements: set[str] = set()
     npm_requirements: set[str] = set()
     for base in ("scripts", "tools", "docs", "web", "src"):
         for path in sorted((root / base).rglob("*")):
@@ -228,6 +239,12 @@ def parse_inline_requirements(root: Path) -> list[dict]:
             text = path.read_text(encoding="utf-8", errors="replace")
             requirements.update(MANUAL_PIP_INSTALL.findall(text))
             requirements.update(UV_TOOL_INSTALL.findall(text))
+            for spec in BREW_INSTALL.findall(text):
+                at = spec.rfind("@")
+                folded = f"{spec[:at]}=={spec[at + 1 :]}" if at > 0 else spec
+                requirements.add(folded)
+                if "==" in folded:
+                    brew_requirements.add(folded.partition("==")[0])
     components = []
     for req in sorted(requirements):
         if "==" not in req:
@@ -241,7 +258,15 @@ def parse_inline_requirements(root: Path) -> list[dict]:
         # The bun set is rebuilt here from its header lines rather than
         # carried through the folded `name==version` set, which loses which
         # ecosystem each pin came from.
-        purl = f"pkg:npm/{name}@{version}" if name in npm_requirements else f"pkg:pypi/{name}@{version}"
+        if name in brew_requirements:
+            # A brew formula has no ecosystem purl type in scanner use;
+            # generic names the pinned formula version without claiming
+            # an npm or PyPI resolution a reader never performs.
+            purl = f"pkg:generic/{name}@{version}"
+        elif name in npm_requirements:
+            purl = f"pkg:npm/{name}@{version}"
+        else:
+            purl = f"pkg:pypi/{name}@{version}"
         components.append(
             {
                 "type": "library",
@@ -253,6 +278,90 @@ def parse_inline_requirements(root: Path) -> list[dict]:
             }
         )
     return components
+
+
+def _pinned(root: Path, rel: str, pattern: str, owner: str) -> str:
+    """One exact pin from its owning file, or fail naming that file.
+
+    The owners are the spellings `scripts/check-pins.sh` already
+    reconciles, so a pin that moved or changed shape fails here with the
+    file to fix instead of silently dropping a toolchain a scanner
+    should see.
+    """
+    try:
+        text = (root / rel).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise SystemExit(f"generate-sbom: could not parse {owner} from {rel} (missing)") from None
+    match = re.search(pattern, text, re.MULTILINE)
+    if not match:
+        raise SystemExit(f"generate-sbom: could not parse {owner} from {rel}")
+    return match.group(1)
+
+
+def parse_toolchains(root: Path) -> list[dict]:
+    """Pinned toolchains CI installs outside every lockfile.
+
+    Scope is optional throughout: none of these ships in a release
+    artifact, which is the same convention the bun parser uses for
+    dev-only roots. `glslangValidator` carries its pinned major only,
+    because the owner pins a major (`11`), not a release.
+    """
+    pins = [
+        ("zig", "generic", _pinned(root, ".zigversion", r"^\s*(\S+)\s*$", "the Zig pin")),
+        (
+            "debian",
+            "deb",
+            _pinned(root, "Dockerfile", r"^FROM .*debian:([^\s]+)", "the Debian base tag"),
+        ),
+        (
+            "docker/dockerfile",
+            "docker",
+            _pinned(root, "Dockerfile", r"^# syntax=docker/dockerfile:([^\s]+)", "the Dockerfile frontend pin"),
+        ),
+        (
+            "bun",
+            "generic",
+            _pinned(root, "package.json", r'"packageManager":\s*"bun@([^"]+)"', "the bun pin"),
+        ),
+        ("uv", "pypi", _pinned(root, "scripts/check-pins.sh", r'^uv_pin="([^"]+)"', "the uv pin")),
+        (
+            "python",
+            "generic",
+            _pinned(root, "scripts/check-pins.sh", r'^python_ci_pin="([^"]+)"', "the CI Python pin"),
+        ),
+        ("ruff", "pypi", _pinned(root, "ruff.toml", r'required-version\s*=\s*"==([^"]+)"', "the ruff pin")),
+        (
+            "shellcheck",
+            "generic",
+            _pinned(root, "scripts/lint-shell.sh", r"shellcheck_pin=([^\s]+)", "the ShellCheck pin"),
+        ),
+        (
+            "glslangValidator",
+            "generic",
+            _pinned(
+                root,
+                "scripts/check-shader-artifacts.sh",
+                r'GLSLANG_PIN="\$\{GLSLANG_VERSION:-([^}]+)\}"',
+                "the glslangValidator pin",
+            ),
+        ),
+        (
+            "vulkan-sdk",
+            "generic",
+            _pinned(root, "scripts/install-vulkan-sdk.sh", r'VULKAN_SDK_VERSION="([^"]+)"', "the Vulkan SDK pin"),
+        ),
+    ]
+    return [
+        {
+            "type": "library",
+            "bom-ref": f"pkg:{ecosystem}/{name}@{version}",
+            "name": name,
+            "version": version,
+            "purl": f"pkg:{ecosystem}/{name}@{version}",
+            "scope": "optional",
+        }
+        for name, ecosystem, version in pins
+    ]
 
 
 def build_sbom(root: Path) -> dict:
@@ -271,6 +380,8 @@ def build_sbom(root: Path) -> dict:
         # A pin already resolved by a lockfile (numpy, the PyPI torch) is
         # listed once, with its lockfile hash; only lockfile-less pins and
         # distinct variants (the ROCm torch wheel) add a component.
+        by_purl.setdefault(component["bom-ref"], component)
+    for component in parse_toolchains(root):
         by_purl.setdefault(component["bom-ref"], component)
     components = [by_purl[purl] for purl in sorted(by_purl)]
 
