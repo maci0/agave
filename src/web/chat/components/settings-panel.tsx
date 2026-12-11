@@ -163,7 +163,7 @@ const SystemPromptField = ({ sampling, onChange, onClear }: {
 export const SettingsPanel = ({ sampling, onChange, onClearSystem, onClose }: SettingsPanelProps) => (
   <fieldset
     id="settings-panel"
-    className="relative mx-auto mb-3 agave-measure rounded-lg border border-divider bg-popover p-4"
+    className="relative mx-auto mb-3 agave-measure rounded-md border border-divider bg-popover p-4"
   >
     <legend className="font-mono text-xs font-medium text-faint">Sampling settings</legend>
     {onClose === undefined ? null : (

@@ -1241,7 +1241,7 @@ test('the header keys keep their visible words in their accessible names', async
   await tick(2);
   const offline = present(host.querySelector<HTMLButtonElement>('button[aria-label*="Offline"]'), 'offline key');
   expect(offline.getAttribute('aria-label')).toBe('offline - retry: Offline. Retry connection');
-  expect(offline.textContent).toContain('offline - retry');
+  expect(offline.textContent).toContain('Offline, retry');
   const about = present(host.querySelector<HTMLButtonElement>('[id="about-toggle"]'), 'about key');
   expect(about.getAttribute('aria-label')).toBe('Info: About Agave');
   expect(about.getAttribute('title')).toBe('About Agave');

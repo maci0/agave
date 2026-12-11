@@ -109,7 +109,7 @@ const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
     onDragLeave={loader.onDragLeave}
     onDrop={loader.onDrop}
     className={cn(
-      'relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-60',
+      'relative inline-flex min-h-11 cursor-pointer items-center rounded-md border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-60',
       loader.dragOver ? 'border-primary text-primary' : 'border-border text-faint',
     )}
   >
@@ -195,7 +195,7 @@ const ModelBarExpanded = ({ loader, closePanel }: { loader: ModelLoader; closePa
     aria-label="Model loading"
     className="flex flex-wrap items-center gap-2 border-b border-divider bg-card px-gutter py-4 max-drawer:flex-col max-drawer:items-stretch max-drawer:px-4"
   >
-    <label htmlFor="model-url" className="flex-none font-mono text-sm text-faint">Model URL</label>
+    <label htmlFor="model-url" className="flex-none font-mono text-xs text-faint">Model URL</label>
     <Input
       id="model-url"
       type="url"
@@ -249,7 +249,7 @@ const ModelBar = ({ loader }: { loader: ModelLoader }) => {
         aria-label="Loaded model"
         className="flex items-center gap-2 border-b border-divider bg-card px-gutter py-2 max-drawer:px-4"
       >
-        <span className="min-w-0 flex-1 truncate font-mono text-sm text-faint" title={name}>{name}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-faint" title={name}>{name}</span>
         <Button id={CHANGE_MODEL_ID} type="button" size="sm" onClick={function () { setEditing(true); }}>Change model</Button>
       </div>
     );
@@ -359,7 +359,7 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
     </div>
     <p id="chat-scroll-hint" className="sr-only">Scrollable chat history. Use the Jump to latest button to return to the newest message.</p>
     {showJump ? (
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center p-4">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center px-gutter pb-4 max-drawer:px-4">
         <Button type="button" variant="floating" size="sm" onClick={jumpToLatest} className="pointer-events-auto">
           <JumpToLatestIcon className="size-4" aria-hidden="true" />
           Jump to latest
@@ -370,14 +370,6 @@ const ChatLog = ({ messages, sending, ready }: { messages: Array<Message>; sendi
   );
 };
 
-/** The product line, and the control that clears the transcript.
- *  Disabled on an empty transcript, matching the serve UI's clear key: an
- *  enabled clear that silently does nothing (or asks to confirm nothing)
- *  is the dead end the serve UI already names. A failed model load leaves
- *  a transcript the reader still needs to clear, so `ready` must not join
- *  the disabled reasons. `disabled` while busy but always mounted:
- *  removing it on clear shifted the header layout and made the remaining
- *  controls jump. */
 /** The product line, and the control that clears the transcript.
  *  Disabled on an empty transcript, matching the serve UI's clear key: an
  *  enabled clear that silently does nothing (or asks to confirm nothing)
@@ -519,7 +511,7 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
           </Button>
         </div>
       </form>
-      <p id="input-hint" className="mx-auto w-full agave-measure px-gutter pt-2 pb-4 font-mono text-xs text-faint max-drawer:px-4">
+      <p id="input-hint" className="mx-auto w-full agave-measure pt-2 pb-4 font-mono text-2xs text-faint">
         {hint}
       </p>
     </>

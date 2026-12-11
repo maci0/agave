@@ -69,7 +69,7 @@ const ImagePreview = ({ src, onRemove }: { src: string; onRemove: () => void }) 
   <div className="mx-auto block w-full agave-measure p-2 max-drawer:px-0">
     <div className="relative inline-block max-w-full">
       <img
-        className="block max-h-20 max-w-50 rounded-lg border border-divider"
+        className="block max-h-20 max-w-50 rounded-md border border-divider"
         src={src}
         alt="Attached image preview"
         width={200}
@@ -146,7 +146,7 @@ const PromptField = (props: PromptFieldProps) => (
     // Min-width: 0 lets the field shrink below its intrinsic width.
     // The field is never disabled (the draft stays editable mid-turn).
     // Its disabled wash matches Button's 60% for the day that changes.
-    className="max-h-50 min-h-12 min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-4 py-3 leading-normal text-base text-foreground transition-border duration-instant focus-visible:border-primary focus-visible:shadow-focus disabled:opacity-60 max-drawer:text-touch"
+    className="max-h-50 min-h-12 min-w-0 flex-1 resize-none rounded-md border border-input bg-background px-4 py-3 leading-normal text-base text-foreground transition-border duration-instant focus-visible:border-primary focus-visible:shadow-focus disabled:opacity-60 max-drawer:text-touch"
   />
 );
 

@@ -141,7 +141,7 @@ export const AppHeader = (props: AppHeaderProps) => {
             aria-label="offline - retry: Offline. Retry connection"
             onClick={props.onRetryModel}
           >
-            offline - retry
+            Offline, retry
           </Button>
         )}
         <ContextBadge ctx={props.ctx} />

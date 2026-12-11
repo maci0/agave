@@ -42,6 +42,8 @@ UI uses system fonts (no web fonts) so both chat surfaces ship self-contained:
 
 Type scale (~1.2x steps): `2xs` 11px, `xs` 12px, `sm` 13px, `base` 15px, `lg` 18px, plus `touch` 16px for phone inputs (prevents iOS auto-zoom).
 
+Radius ramp (`theme.css` `--radius-*`): `xs` 3px (inline marks), `sm` 4px (small controls), `md` 6px (cards, inputs, fields, dialogs, toasts), `lg` 8px (messages, primary buttons), `pill` only for the circular image remove and range track/thumb. `slider` = `pill`, `sidebar` = 260px.
+
 ## Color
 
 ![Agave palette](palette.svg)

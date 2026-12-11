@@ -62,7 +62,7 @@ export const ConfirmBar = ({ pending, onConfirm, onCancel }: {
       role="alertdialog"
       aria-label={copy.question}
       aria-describedby="confirm-bar-question"
-      className="pointer-events-auto mx-auto flex w-full agave-measure flex-wrap items-center gap-2 rounded-lg border border-border-strong bg-popover px-4.5 py-3 text-sm shadow-overlay"
+      className="pointer-events-auto mx-auto flex w-full agave-measure flex-wrap items-center gap-2 rounded-md border border-border-strong bg-popover px-4.5 py-3 text-sm shadow-overlay"
     >
       <span id="confirm-bar-question" className="flex-1">{copy.question}</span>
       <Button

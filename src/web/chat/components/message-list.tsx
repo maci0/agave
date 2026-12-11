@@ -41,7 +41,7 @@ const ToastItem = ({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
            floating notice is the stock chat-UI tell, and it would slide sideways
            against the column it is announcing. Layout centers the box; the
            content stays on the measure's leading edge. */
-        'mx-auto flex w-full agave-measure items-center gap-2 rounded-lg border px-4.5 py-3 text-sm shadow-overlay',
+        'mx-auto flex w-full agave-measure items-center gap-2 rounded-md border px-4.5 py-3 text-sm shadow-overlay',
         toast.level === 'error'
           ? 'border-destructive bg-destructive/10 text-destructive-foreground'
           : 'border-border-strong bg-popover text-muted-foreground',

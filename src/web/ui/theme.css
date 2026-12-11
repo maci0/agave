@@ -100,8 +100,9 @@
   --text-touch: 16px;
 
   /* One radius ramp, deliberately shallow so the UI reads as an instrument
-     panel. xs inline marks, sm small controls, md cards and inputs, lg
-     messages and primary buttons, pill only for the circular image remove. */
+     panel. xs inline marks, sm small controls, md cards, inputs, fields,
+     settings, toasts and dialogs, lg messages and primary buttons, pill
+     only for the circular image remove. */
   --radius-xs: 3px;
   --radius-sm: 4px;
   --radius-md: 6px;
