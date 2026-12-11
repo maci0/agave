@@ -4215,7 +4215,13 @@ fn initAndRun(
                     break :blk ve.image_size;
                 };
                 const side = @max(orig.width, orig.height);
-                const rounded = (@divCeil(side, grid)) * grid;
+                // getImageDimensions bounds PNG dims at the decoder cap, but
+                // the rounding multiply still owns its overflow: a side near
+                // u32 max would wrap past the cap check below.
+                const rounded = std.math.mul(u32, @divCeil(side, grid), grid) catch overflow_blk: {
+                    std.log.warn("Qwen VL: native resolution exceeds u32, capping to {d}", .{ve.image_size});
+                    break :overflow_blk ve.image_size + 1;
+                };
                 if (rounded > ve.image_size) {
                     std.log.warn("Qwen VL: native resolution {d}×{d} exceeds allocated buffer size {d}, capping to {d}", .{ rounded, rounded, ve.image_size, ve.image_size });
                     break :blk ve.image_size;

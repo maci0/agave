@@ -328,6 +328,10 @@ pub fn getImageDimensions(io: Io, path: []const u8) !ImageDims {
         // PNG: IHDR chunk starts at offset 8 (4 len + 4 type), width/height at offset 16/20 (big-endian u32)
         const w = std.mem.readInt(u32, header[16..20], .big);
         const h = std.mem.readInt(u32, header[20..24], .big);
+        // Same bound the decoders enforce (PPM via parsePpmHeader, PNG in
+        // decodePng): this probe feeds a rounding multiply at the caller, so
+        // an unbounded IHDR must not survive it.
+        if (w == 0 or h == 0 or w > max_image_dimension or h > max_image_dimension) return error.InvalidImageSize;
         return .{ .width = w, .height = h };
     }
     if (std.mem.eql(u8, header[0..ppm_magic.len], &ppm_magic)) {
@@ -876,4 +880,25 @@ test "decodePpm rejects a pixel run past the end of the buffer" {
     @memcpy(buf[0..hdr.len], hdr);
     @memset(buf[hdr.len..], 0);
     try std.testing.expectError(error.InvalidImageSize, decodePpm(buf[0 .. hdr.len + 3]));
+}
+
+test "getImageDimensions rejects IHDR dimensions over the decoder cap" {
+    const io = std.testing.io;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "test_image_dims_{d}.png", .{std.c.getpid()});
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    // Header only: signature + IHDR length/type + 10000x10000 (over the 4096
+    // cap both decoders enforce), padded to the 24 bytes the probe reads.
+    var buf: [32]u8 = @splat(0);
+    @memcpy(buf[0..png_signature.len], &png_signature);
+    buf[11] = 13;
+    @memcpy(buf[12..16], &chunk_ihdr);
+    std.mem.writeInt(u32, buf[16..20], 10000, .big);
+    std.mem.writeInt(u32, buf[20..24], 10000, .big);
+    buf[24] = 8;
+    buf[25] = 2;
+    try file.writePositionalAll(io, &buf, 0);
+    file.close(io);
+    try std.testing.expectError(error.InvalidImageSize, getImageDimensions(io, path));
 }

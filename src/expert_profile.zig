@@ -22,6 +22,11 @@ const Allocator = std.mem.Allocator;
 const max_layers: usize = 256;
 /// Maximum supported number of experts per layer.
 const max_experts: usize = 512;
+/// Maximum profile file size `loadJson` reads. `writeJson` output for the
+/// largest admitted profile (256 layers x 512 experts, 20-digit counts) is
+/// ~3 MB; 16 MB leaves headroom for whitespace while refusing a whole-file
+/// allocation sized by an untrusted stat before any dimension is parsed.
+const max_profile_file_size: usize = 16 * 1024 * 1024;
 
 /// Tracks per-layer, per-expert activation counts across inference runs.
 /// Used to identify hot/cold experts for SSD streaming and expert caching
@@ -148,6 +153,7 @@ pub const ExpertProfile = struct {
             }
         };
         if (fsize == 0) return error.EmptyFile;
+        if (fsize > max_profile_file_size) return error.ProfileTooLarge;
         const data = try allocator.alloc(u8, fsize);
         defer allocator.free(data);
         var got: usize = 0;
@@ -303,6 +309,20 @@ test "ExpertProfile.loadJson rejects an unparsable count instead of shifting the
     try file.writePositionalAll(io, "{\n  \"n_layers\": 1,\n  \"n_experts\": 3,\n  \"total_tokens\": 5,\n  \"layers\": [\n    [1,x,3]\n  ]\n}\n", 0);
     file.close(io);
     try std.testing.expectError(error.InvalidProfileJson, ExpertProfile.loadJson(std.testing.allocator, path));
+}
+
+test "ExpertProfile.loadJson refuses a file over the size bound before reading it" {
+    const io = std.testing.io;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "test_expert_profile_big_{d}.json", .{std.c.getpid()});
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    // Padding past the bound: the stat size alone must refuse it, without a
+    // whole-file allocation sized by that stat.
+    try file.writePositionalAll(io, "{\"n_layers\": 1, \"pad\": \"", 0);
+    if (std.c.ftruncate64(file.handle, @intCast(max_profile_file_size + 1)) != 0) return error.TruncateFailed;
+    file.close(io);
+    try std.testing.expectError(error.ProfileTooLarge, ExpertProfile.loadJson(std.testing.allocator, path));
 }
 
 test "fuzz: loadJson over hostile profile JSON" {
