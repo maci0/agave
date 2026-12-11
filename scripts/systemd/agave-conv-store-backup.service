@@ -1,13 +1,15 @@
 # Scheduled backup of the web-UI conversation store, the only state Agave
 # owns that cannot be regenerated. After a prefix install
 # (`zig build --prefix /usr/local`), which ships the script in bin/ and this
-# pair under share/systemd/system/, install the two unit files and enable
-# the timer:
+# pair under share/systemd/system/, install the unit, timer, and alert
+# template files and enable the timer:
 #
 #   install -Dm0644 /usr/local/share/systemd/system/agave-conv-store-backup.service \
 #     /etc/systemd/system/agave-conv-store-backup.service
 #   install -Dm0644 /usr/local/share/systemd/system/agave-conv-store-backup.timer \
 #     /etc/systemd/system/agave-conv-store-backup.timer
+#   install -Dm0644 /usr/local/share/systemd/system/agave-backup-alert@.service \
+#     /etc/systemd/system/agave-backup-alert@.service
 #   systemctl daemon-reload
 #   systemctl enable --now agave-conv-store-backup.timer
 #

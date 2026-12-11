@@ -105,6 +105,8 @@ install -Dm0644 scripts/systemd/agave-conv-store-backup.service \
   /etc/systemd/system/agave-conv-store-backup.service
 install -Dm0644 scripts/systemd/agave-conv-store-backup.timer \
   /etc/systemd/system/agave-conv-store-backup.timer
+install -Dm0644 scripts/systemd/agave-backup-alert@.service \
+  /etc/systemd/system/agave-backup-alert@.service
 systemctl daemon-reload
 systemctl enable --now agave-conv-store-backup.timer
 ```
@@ -114,6 +116,8 @@ For systemd server hosting, `scripts/systemd/agave.service` (also shipped under 
 ```bash
 install -Dm0644 /usr/local/share/systemd/system/agave.service \
   /etc/systemd/system/agave.service
+install -Dm0644 /usr/local/share/systemd/system/agave-backup-alert@.service \
+  /etc/systemd/system/agave-backup-alert@.service
 systemctl daemon-reload
 systemctl enable --now agave.service agave-conv-store-backup.timer
 ```

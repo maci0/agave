@@ -344,7 +344,7 @@ pub fn build(b: *std.Build) void {
     // the documented host schedule (docs/DURABILITY.md) copied them by hand
     // from a source checkout, and the `--serve` daemon had no unit at all,
     // so a host running the server under systemd wrote a conversation
-    // store the backup timer could not cover. Ship all three under
+    // store the backup timer could not cover. Ship all four under
     // share/systemd/system/ next to the man page; the operator copies them
     // into /etc/systemd/system/ (install -Dm0644) and enables them there.
     b.installFile("scripts/systemd/agave.service", "share/systemd/system/agave.service");

@@ -73,8 +73,11 @@ services:
     cap_drop:
       - ALL
     read_only: true
+    # mode=0700 with uid/gid 10001: the single non-root process owns /tmp,
+    # so a sticky world-writable 1777 would only open the scratch dir to
+    # other uids. tmpfs honours uid/gid/mode.
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=64m,uid=10001,gid=10001,mode=0700
       - /home/agave:size=64m,uid=10001,gid=10001,mode=0755
       # POSIX shm transport (--transport auto on localhost peers, the
       # zero-copy same-node IPC the README advertises) allocates one 16 MiB
@@ -127,7 +130,7 @@ services:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=64m,uid=10001,gid=10001,mode=0700
       - /home/agave:size=64m,uid=10001,gid=10001,mode=0755
     # Bounds for the one-shot: without them a looping backup script runs
     # unbounded (host memory, PID table) and its stdout grows the default

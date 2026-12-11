@@ -23,12 +23,14 @@ __pycache__/
 .planning/
 .scratch/
 progress.md
-# The runtime stage copies scripts/conv-store-backup.sh and the three
+# The runtime stage copies scripts/conv-store-backup.sh and the four
 # systemd units out of the build context, so those files must survive.
 # `/scripts/*` rather than `/scripts/`: a directory-level exclude prunes
 # the tree before any `!` re-include can match. `/scripts/systemd/*`
-# excludes the directory contents first so the three re-includes below
-# match files, not a pruned tree.
+# excludes the directory contents first so the re-includes below
+# match files, not a pruned tree. The template unit is re-included by
+# name as well: relying on the `*` re-include alone would let a future
+# narrower pattern silently drop it from the image.
 /scripts/*
 !/scripts/conv-store-backup.sh
 !/scripts/systemd/
@@ -36,6 +38,7 @@ progress.md
 !/scripts/systemd/agave.service
 !/scripts/systemd/agave-conv-store-backup.service
 !/scripts/systemd/agave-conv-store-backup.timer
+!/scripts/systemd/agave-backup-alert@.service
 /graphify-out/
 .pi-subagents/
 .review-loop.lock
