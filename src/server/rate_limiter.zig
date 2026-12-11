@@ -194,29 +194,10 @@ pub const RateLimiter = struct {
     }
 };
 
-/// Process-lifetime Io for tests. Returning `Threaded.io()` from a local
-/// `Threaded` leaves the mutex futex pointing at freed stack.
-fn testIo() Io {
-    const G = struct {
-        var lock: std.atomic.Value(u8) = .init(0);
-        var threaded: Io.Threaded = undefined;
-        var ready: std.atomic.Value(bool) = .init(false);
-    };
-    if (!G.ready.load(.acquire)) {
-        while (G.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer G.lock.store(0, .release);
-        if (!G.ready.load(.acquire)) {
-            G.threaded = Io.Threaded.init(std.heap.page_allocator, .{});
-            G.ready.store(true, .release);
-        }
-    }
-    return G.threaded.io();
-}
-
 test "consume full capacity then fail" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(10, 100, testIo());
+    var limiter = RateLimiter.init(10, 100, sim_clock.testIo());
 
     // Consume all 10 requests
     var i: u32 = 0;
@@ -231,7 +212,7 @@ test "consume full capacity then fail" {
 test "refill after 1 second" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(60, 600, testIo());
+    var limiter = RateLimiter.init(60, 600, sim_clock.testIo());
 
     // Consume one request
     try std.testing.expect(limiter.tryConsumeRequest(10));
@@ -246,7 +227,7 @@ test "refill after 1 second" {
 test "stale refill timestamps do not grant tokens twice" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(60, 600, testIo());
+    var limiter = RateLimiter.init(60, 600, sim_clock.testIo());
     try std.testing.expect(limiter.tryConsumeRequest(10));
 
     limiter.refillBuckets(999_000);
@@ -260,7 +241,7 @@ test "stale refill timestamps do not grant tokens twice" {
 test "long idle clamps to capacity" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(10, 100, testIo());
+    var limiter = RateLimiter.init(10, 100, sim_clock.testIo());
 
     // Consume 5 requests
     var i: u32 = 0;
@@ -282,7 +263,7 @@ test "long idle clamps to capacity" {
 test "retry after matches calculation" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(60, 600, testIo());
+    var limiter = RateLimiter.init(60, 600, sim_clock.testIo());
 
     // Consume all requests (60)
     var i: u32 = 0;
@@ -300,7 +281,7 @@ test "token bucket exhaustion blocks even with requests available" {
     // Verifies the dual-bucket check: both must have capacity.
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(100, 5, testIo());
+    var limiter = RateLimiter.init(100, 5, sim_clock.testIo());
 
     // Consume 5 requests with 1 token each, exhausts token bucket
     var i: u32 = 0;
@@ -320,13 +301,13 @@ test "token bucket exhaustion blocks even with requests available" {
 test "recordAuthFailure consumes request bucket and is a no-op when unconfigured" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(2, 100, testIo());
+    var limiter = RateLimiter.init(2, 100, sim_clock.testIo());
     limiter.recordAuthFailure();
     try std.testing.expect(limiter.tryConsumeRequest(1));
     limiter.recordAuthFailure();
     try std.testing.expect(!limiter.tryConsumeRequest(1));
 
-    var off = RateLimiter.init(0, 0, testIo());
+    var off = RateLimiter.init(0, 0, sim_clock.testIo());
     off.recordAuthFailure();
     try std.testing.expect(off.request_bucket.tokens == 0);
 }
@@ -334,7 +315,7 @@ test "recordAuthFailure consumes request bucket and is a no-op when unconfigured
 test "authRetryAfter reports a delay only once the request bucket is empty" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(2, 100, testIo());
+    var limiter = RateLimiter.init(2, 100, sim_clock.testIo());
     try std.testing.expectEqual(@as(?u32, null), limiter.authRetryAfter());
     limiter.recordAuthFailure();
     try std.testing.expectEqual(@as(?u32, null), limiter.authRetryAfter());
@@ -342,7 +323,7 @@ test "authRetryAfter reports a delay only once the request bucket is empty" {
     // Two failures spent both tokens: 2/min refills one per 30s.
     try std.testing.expectEqual(@as(?u32, 30), limiter.authRetryAfter());
 
-    var off = RateLimiter.init(0, 0, testIo());
+    var off = RateLimiter.init(0, 0, sim_clock.testIo());
     off.recordAuthFailure();
     try std.testing.expectEqual(@as(?u32, null), off.authRetryAfter());
 }
@@ -350,7 +331,7 @@ test "authRetryAfter reports a delay only once the request bucket is empty" {
 test "tryConsumeOrRetryAfter combines check and retry" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
-    var limiter = RateLimiter.init(10, 100, testIo());
+    var limiter = RateLimiter.init(10, 100, sim_clock.testIo());
 
     // Should succeed (returns null) when capacity is available
     try std.testing.expectEqual(@as(?u32, null), limiter.tryConsumeOrRetryAfter(1));
@@ -399,7 +380,7 @@ test "fuzz: TokenBucket and RateLimiter" {
             try std.testing.expect(bucket.tokens >= old_tokens or time_delta <= bucket.last_refill);
 
             // RateLimiter: consume some requests.
-            const io = testIo();
+            const io = sim_clock.testIo();
             const req_pm = @as(u32, std.mem.readInt(u16, raw[8..10], .little) % 1000) + 1;
             const tok_pm = @as(u32, std.mem.readInt(u16, raw[10..12], .little) % 10000) + 1;
             var limiter = RateLimiter.init(req_pm, tok_pm, io);

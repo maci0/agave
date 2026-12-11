@@ -1044,25 +1044,6 @@ fn drainForShutdown(manager: *RequestManager) void {
     manager.waiting.clearRetainingCapacity();
 }
 
-/// Process-lifetime Io for tests. Returning `Threaded.io()` from a local
-/// `Threaded` leaves the mutex futex pointing at freed stack.
-fn testIo() Io {
-    const G = struct {
-        var lock: std.atomic.Value(u8) = .init(0);
-        var threaded: Io.Threaded = undefined;
-        var ready: std.atomic.Value(bool) = .init(false);
-    };
-    if (!G.ready.load(.acquire)) {
-        while (G.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer G.lock.store(0, .release);
-        if (!G.ready.load(.acquire)) {
-            G.threaded = Io.Threaded.init(std.heap.page_allocator, .{});
-            G.ready.store(true, .release);
-        }
-    }
-    return G.threaded.io();
-}
-
 /// Tests enqueue without configureSchedulerSampling, mark ready so step can admit.
 fn markSamplingReady(req: *Request) void {
     req.sampling_ready.store(true, .release);
@@ -1086,7 +1067,7 @@ fn testRequest(tokens: std.ArrayList(u32), allocator: Allocator) Request {
 test "prefillTokensInFlight counts only unprefilled tokens of running requests" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     // Queued requests are not in flight: their prefill has not started.
@@ -1118,7 +1099,7 @@ test "prefillTokensInFlight counts only unprefilled tokens of running requests" 
 test "enqueue increments waiting count" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const tokens_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1140,7 +1121,7 @@ test "enqueue increments waiting count" {
 test "enqueue uses HTTP request id for log correlation" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1152,7 +1133,7 @@ test "enqueue uses HTTP request id for log correlation" {
 test "step admits one request at a time while KV is single-sequence" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     // Enqueue 3 requests, all freed by manager.deinit() (still in queues at test end)
@@ -1186,7 +1167,7 @@ test "a direct-path slot claim keeps scheduled requests out of that sequence" {
     // scheduler selected last, overwriting a running request's KV.
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
     var mock_model = MockModel{};
     var model = Model.from(MockModel, &mock_model);
@@ -1208,7 +1189,7 @@ test "a direct-path slot claim keeps scheduled requests out of that sequence" {
 test "a last_released claim takes the sequence its last owner left, or waits for it" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
     const slots = 4;
 
@@ -1229,7 +1210,7 @@ test "a last_released claim takes the sequence its last owner left, or waits for
 test "admission pauses while a direct-path generator waits for a sequence" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
     var mock_model = MockModel{};
     var model = Model.from(MockModel, &mock_model);
@@ -1249,7 +1230,7 @@ test "step forwards BOS before the prompt" {
     // a scheduled request that skipped it ran Gemma without one.
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
     manager.bos_token_id = 7;
 
@@ -1269,7 +1250,7 @@ test "step clears recurrent state when a request starts its prefill" {
     const prompt = [_]u32{ 1, 2, 3 };
     for ([_]usize{ 0, 64 }, [_]u32{ 0, 1 }) |ssm_bytes, want_resets| {
         var metrics = Metrics{};
-        var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+        var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
         defer manager.deinit();
         markSamplingReady(try manager.enqueue(&prompt, 4));
         var mock_model = MockModel{ .ssm_bytes = ssm_bytes };
@@ -1283,7 +1264,7 @@ test "step clears recurrent state when a request starts its prefill" {
 test "step reports whether it ran a forward, so the loop sleeps only when idle" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
     var mock_model = MockModel{};
     var model = Model.from(MockModel, &mock_model);
@@ -1304,7 +1285,7 @@ test "step keeps the visual token index across prefill chunks" {
     // step re-injected embeddings 0..chunk-1 into each chunk of a long image.
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 1, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const pad: u32 = 9;
@@ -1334,7 +1315,7 @@ test "drainForShutdown hands queued requests to their handlers" {
     // spinning on freed memory after deinit.
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, sim_clock.testIo());
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
     const running_req = try manager.enqueue(&dummy_tokens, 1);
@@ -1372,7 +1353,7 @@ test "drainForShutdown hands queued requests to their handlers" {
 test "step removes finished requests" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1418,7 +1399,7 @@ test "step cancels timed-out requests" {
     sim_clock.setOverrideMs(10_000);
 
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 1, null, testIo()); // 1 second timeout
+    var manager = try RequestManager.init(allocator, &metrics, 2, 1, null, sim_clock.testIo()); // 1 second timeout
     defer manager.deinit();
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1462,7 +1443,7 @@ test "step cancels timed-out waiting requests without admitting them" {
     sim_clock.setOverrideMs(10_000);
 
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 1, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 2, 1, null, sim_clock.testIo());
     defer manager.deinit();
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1506,7 +1487,7 @@ test "step cancels timed-out waiting requests without admitting them" {
 test "step does not admit until sampling_ready" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1531,7 +1512,7 @@ test "step does not admit until sampling_ready" {
 test "enqueue placeholder PRNG ignores the connection-order request id" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 2, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const dummy_tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
@@ -1797,7 +1778,7 @@ test "requestPriority older request has lower priority" {
 test "getStats reports queue membership on a fresh manager" {
     const allocator = std.testing.allocator;
     var metrics = Metrics{};
-    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, testIo());
+    var manager = try RequestManager.init(allocator, &metrics, 4, 30, null, sim_clock.testIo());
     defer manager.deinit();
 
     const empty = manager.getStats();
@@ -2065,7 +2046,7 @@ test "fuzz: all scheduler functions" {
             var metrics = Metrics{};
             const batch_size = @as(usize, @intCast((smith.valueWithHash(u8, 10) % 8))) + 1;
             const timeout = @as(u32, smith.valueWithHash(u16, 11)) + 1;
-            var manager = RequestManager.init(allocator, &metrics, batch_size, timeout, null, testIo()) catch return;
+            var manager = RequestManager.init(allocator, &metrics, batch_size, timeout, null, sim_clock.testIo()) catch return;
             defer manager.deinit(); // exercises RequestManager.deinit
 
             // RequestManager.getStats

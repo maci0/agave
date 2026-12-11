@@ -69,6 +69,26 @@ pub fn setOverrideMs(ms: ?i64) void {
     override_ms.store(ms orelse no_override);
 }
 
+/// Process-lifetime `Io` for tests. Returning `Threaded.io()` from a local
+/// `Threaded` leaves the mutex futex pointing at freed stack, so the
+/// `Threaded` lives in static storage initialized once (spinlock-guarded).
+pub fn testIo() std.Io {
+    const G = struct {
+        var lock: std.atomic.Value(u8) = .init(0);
+        var threaded: std.Io.Threaded = undefined;
+        var ready: std.atomic.Value(bool) = .init(false);
+    };
+    if (!G.ready.load(.acquire)) {
+        while (G.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        defer G.lock.store(0, .release);
+        if (!G.ready.load(.acquire)) {
+            G.threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            G.ready.store(true, .release);
+        }
+    }
+    return G.threaded.io();
+}
+
 /// True when milliNow/nanoNow/monoMilli/monoNano/sleepNs are driven by the override.
 pub fn isOverridden() bool {
     return override_ms.load() != no_override;

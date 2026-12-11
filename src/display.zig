@@ -80,14 +80,6 @@ pub fn versionDecorate(tty: bool, term_val: ?[]const u8, no_color: ?[]const u8) 
     return tty and !termIsDumbValue(term_val) and !noColorValue(no_color);
 }
 
-fn getenvTerm() ?[]const u8 {
-    return config.getenv("TERM");
-}
-
-fn getenvNoColor() ?[]const u8 {
-    return config.getenv("NO_COLOR");
-}
-
 /// Print version to stdout. Cactus emoji only when `decorate` is true.
 /// The build mode rides along (`agave 0.16.1 (ReleaseFast)`) so a version
 /// line copied into a bench log, bug report or baseline names its mode.
@@ -102,7 +94,7 @@ pub fn printVersionWith(decorate: bool) void {
 /// Print version to stdout. Cactus emoji only on a TTY whose TERM is not dumb
 /// and NO_COLOR is unset.
 pub fn printVersion() void {
-    printVersionWith(versionDecorate(isTty(stdout_file.handle), getenvTerm(), getenvNoColor()));
+    printVersionWith(versionDecorate(isTty(stdout_file.handle), config.getenv("TERM"), config.getenv("NO_COLOR")));
 }
 
 /// Bits per byte, used for bits-per-weight (bpw) calculation.
