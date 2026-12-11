@@ -444,6 +444,19 @@ const softmax_width: comptime_int = 8; // SIMD width for softmax: 4, 8, or 16
 // ── Parallel computation constants ──────────────────────────────
 /// Minimum output rows to justify thread pool dispatch overhead.
 const parallel_min_rows: usize = 32;
+/// Minimum total weight bytes to justify thread pool dispatch overhead.
+/// Row count alone is the wrong gate: a 256x512 f32 GEMV (512 KiB) runs in
+/// ~6 us sequentially but costs tens of us in futex wake + spin join, while
+/// a 32x8192 f32 GEMV (1 MiB) has real work. Measured crossover on the bench
+/// host (4 cores): parallel wins only above ~2-4 MiB of weights. Below the
+/// gate the sequential kernel is never materially slower; above it the
+/// dispatch cost amortizes.
+const parallel_min_weight_bytes: usize = 2 * 1024 * 1024;
+/// Element-count equivalent for paths without a row-byte stride (MLX-Q,
+/// MXFP4, GPTQ): work scales with n*k, at roughly 0.5-1 byte per element,
+/// so 4M elements sits just above the byte gate. Kept conservative so a
+/// borderline call stays sequential, which is cheap either way.
+const parallel_min_elements: usize = 4 * 1024 * 1024;
 /// Row granularity for work-stealing (aligned to 4-row batch size).
 const parallel_grain: usize = 16;
 const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
@@ -484,7 +497,7 @@ pub const CpuBackend = struct {
         if (self.pool) |pool| {
             if (n >= parallel_min_rows) {
                 const rb = gemvRowBytes(w.dtype, k);
-                if (rb > 0) {
+                if (rb > 0 and n *| rb >= parallel_min_weight_bytes) {
                     var ctx = GemvCtx{
                         .x = x,
                         .w_data = w.data,
@@ -760,7 +773,7 @@ pub const CpuBackend = struct {
     pub noinline fn gemvMlxQ(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scales: [*]const u8, biases: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, group_size: u32) void {
         const gs: usize = group_size;
         if (self.pool) |pool| {
-            if (n >= parallel_min_rows) {
+            if (n >= parallel_min_rows and n *| k >= parallel_min_elements) {
                 var ctx = MlxGemvCtx{
                     .x = x,
                     .pw = @ptrCast(@alignCast(weight)),
@@ -799,7 +812,7 @@ pub const CpuBackend = struct {
     /// MXFP4 GEMV. Noinline for identical code across backend dispatch contexts.
     pub noinline fn gemvMxfp4St(self: *CpuBackend, x: [*]const f32, weight: [*]const u8, scale: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         if (self.pool) |pool| {
-            if (n >= parallel_min_rows) {
+            if (n >= parallel_min_rows and n *| k >= parallel_min_elements) {
                 var ctx = Mxfp4StCtx{
                     .x = x,
                     .pw = @ptrCast(@alignCast(weight)),
@@ -843,7 +856,7 @@ pub const CpuBackend = struct {
     /// GPTQ INT4 GEMV with thread pool parallelism.
     pub fn gemvGptq(self: *CpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (self.pool) |pool| {
-            if (n >= parallel_min_rows) {
+            if (n >= parallel_min_rows and n *| k >= parallel_min_elements) {
                 var ctx = GptqCtx{ .x = x, .qw = qweight, .scales = scales, .qzeros = qzeros, .y = y, .n = n, .k = k, .gs = group_size };
                 pool.parallelFor(n, parallel_grain, @ptrCast(&ctx), GptqCtx.work);
                 return;
@@ -897,7 +910,7 @@ pub const CpuBackend = struct {
                 if (op.w.dtype != dtype or op.mlx_scales != null) all_same = false;
             }
 
-            if (all_same and total_n >= parallel_min_rows) {
+            if (all_same and total_n >= parallel_min_rows and total_n *| @as(usize, @intCast(rb)) >= parallel_min_weight_bytes) {
                 var ctx = GemvMultiCtx{
                     .x = x,
                     .k = k,
@@ -1002,7 +1015,7 @@ pub const CpuBackend = struct {
                 const q_off = t * n_h_hd;
                 const out_off = q_off;
                 if (self.pool) |pool| {
-                    if (nh >= sdpa_parallel_min_heads) {
+                    if (nh >= sdpa_parallel_min_heads and nh *| sl >= sdpa_parallel_min_elems) {
                         var ctx = SdpaF32Ctx{
                             .q = q + q_off,
                             .keys = f32_keys,
@@ -1027,7 +1040,7 @@ pub const CpuBackend = struct {
                 const q_off = t * n_h_hd2;
                 const out_off = q_off;
                 if (self.pool) |pool| {
-                    if (nh >= sdpa_parallel_min_heads) {
+                    if (nh >= sdpa_parallel_min_heads and nh *| sl >= sdpa_parallel_min_elems) {
                         var ctx = SdpaQuantCtx{
                             .q = q + q_off,
                             .keys = kv_keys.ptr,
@@ -1054,6 +1067,11 @@ pub const CpuBackend = struct {
     const sdpa_parallel_min_heads: usize = 4;
 
     const KvQuantType = kv_quant.KvQuantType;
+    /// Minimum score-matrix elements (nh*sl) for SDPA pool dispatch. At short
+    /// context each head's work is a few microseconds, below dispatch cost;
+    /// the head-count gate alone parallelized every layer every token even
+    /// at seq_len=1.
+    const sdpa_parallel_min_elems: usize = 8192;
 
     /// CPU scaled dot-product attention with KV cache append.
     /// Parallelizes across query heads when a thread pool is available.
@@ -1075,7 +1093,7 @@ pub const CpuBackend = struct {
             const f32_keys: [*]const f32 = @ptrCast(@alignCast(keys.ptr));
             const f32_vals: [*]const f32 = @ptrCast(@alignCast(values.ptr));
             if (self.pool) |pool| {
-                if (nh >= sdpa_parallel_min_heads) {
+                if (nh >= sdpa_parallel_min_heads and nh *| (seq_len + 1) >= sdpa_parallel_min_elems) {
                     var ctx = SdpaF32Ctx{
                         .q = q,
                         .keys = f32_keys,
@@ -1097,7 +1115,7 @@ pub const CpuBackend = struct {
 
         // Quantized path: use kvDot/kvMulAccum
         if (self.pool) |pool| {
-            if (nh >= sdpa_parallel_min_heads) {
+            if (nh >= sdpa_parallel_min_heads and nh *| (seq_len + 1) >= sdpa_parallel_min_elems) {
                 var ctx = SdpaQuantCtx{
                     .q = q,
                     .keys = keys.ptr,
@@ -1165,7 +1183,7 @@ pub const CpuBackend = struct {
     pub fn sdpaPaged(self: *CpuBackend, q: [*]const f32, kv_view: backend_mod.PagedKvView, k_new: [*]const f32, v_new: [*]const f32, output: [*]f32, nh: usize, nkv: usize, hd: usize, scale: f32, _: KvQuantType, _: KvQuantType) void {
         // Thread-parallel dispatch across query heads
         if (self.pool) |pool| {
-            if (nh >= sdpa_parallel_min_heads) {
+            if (nh >= sdpa_parallel_min_heads and nh *| (kv_view.seq_len + 1) >= sdpa_parallel_min_elems) {
                 // Append KV first (single-threaded, one position)
                 const kvd = nkv * hd;
                 const k_dst = kv_view.keyPtrMut(kv_view.seq_len);
@@ -1219,7 +1237,7 @@ pub const CpuBackend = struct {
         kv_quant.kvStore(values.ptr + v_byte_off, v_new, kvd, kv_type_v);
 
         if (self.pool) |pool| {
-            if (nh >= sdpa_parallel_min_heads) {
+            if (nh >= sdpa_parallel_min_heads and nh *| (seq_len + 1) >= sdpa_parallel_min_elems) {
                 var ctx = SdpaQuantWithStatsCtx{
                     .q = q,
                     .keys = keys.ptr,
