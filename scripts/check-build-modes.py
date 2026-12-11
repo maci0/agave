@@ -35,9 +35,15 @@ def find_root() -> Path:
 
 ROOT = find_root()
 
-SCAN_DIRS = ("scripts", ".github/workflows", "tests")
+# Every tree that can hold a runnable command. `zig build` itself is not
+# here: its test artifacts name a mode in build.zig, not by scanning prose.
+SCAN_DIRS = ("scripts", ".github/workflows", "tests", "tools", "research")
 SELF = {"scripts/check-build-modes.py", "scripts/test_check_build_modes.py"}
 
+# agave-bench has no timing flag: every invocation times (kernel mode and
+# e2e mode alike), and --validate still runs the timed kernel. Naming
+# only the agave flags left `agave-debug ... gemv_f32` and `agave-bench`
+# under a debug path unjudged.
 TIMING_FLAGS = ("--benchmark", "--frontier-bench", "--profile")
 DEBUG_BINARY = "agave-debug"
 
@@ -87,6 +93,20 @@ def _logical_lines(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _bench_positional(args: list[str]) -> bool:
+    """True when args name a benchmark kernel or e2e, not a model path.
+
+    agave-bench takes no timing flag, so a debug binary running it is
+    told apart by its first positional: a bare kernel name or `e2e`,
+    where a model path carries a directory or a `.gguf` suffix.
+    """
+    for arg in args:
+        if arg.startswith("-"):
+            continue
+        return "/" not in arg and "." not in arg
+    return False
+
+
 def _python_violations(text: str, rel: str) -> list[str] | None:
     """Violations from literal Python argv lists, or None if unparseable.
 
@@ -101,7 +121,10 @@ def _python_violations(text: str, rel: str) -> list[str] | None:
         return None
     errors: list[str] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.List) or not node.elts:
+        # subprocess and helpers such as `subprocess.run` accept a tuple
+        # argv exactly like a list; judging only lists let a tuple slip
+        # past with no error.
+        if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
             continue
         parts: list[str] = []
         for elt in node.elts:
@@ -120,7 +143,7 @@ def _python_violations(text: str, rel: str) -> list[str] | None:
                 f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "
                 f"not the shipped ReleaseFast agave: {snippet}"
             )
-        if DEBUG_BINARY in parts[0] and "agave-bench" in joined:
+        if DEBUG_BINARY in parts[0] and _bench_positional(parts[1:]):
             errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
     return errors
 
@@ -133,11 +156,14 @@ def violations_for(path: Path, rel: str) -> list[str]:
         found = _python_violations(text, rel)
         if found is not None:
             return found
+        # Unparseable Python: fail closed. Falling through to the shell
+        # scan judged nothing here (the scan skips Python lines), so a
+        # syntax error silently cleared the file.
+        return [f"{rel}:1: unparseable Python; check-build-modes cannot judge its argv"]
     raw_lines = text.splitlines()
     # Shell/YAML invocations may wrap across `\`-continued lines; judge the
     # joined logical line so a mode flag on a continuation line belongs to
-    # its invocation. A Python file that does not parse falls back to the
-    # shell scan below.
+    # its invocation.
     indexed = _logical_lines(raw_lines)
     for lineno, raw in indexed:
         line = raw if is_python else strip_comment(raw)
@@ -173,8 +199,14 @@ def violations_for(path: Path, rel: str) -> list[str]:
                     f"not the shipped ReleaseFast agave: {snippet}"
                 )
                 break
-        if DEBUG_BINARY in line and "agave-bench" in line:
-            errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
+        # agave-bench with no timing flag still times: judge it per
+        # command and only in command position (first token), so a
+        # case guard or echo mentioning agave-debug is not an invocation.
+        for command in re.split(r"[;|&]|\|\||&&", line):
+            tokens = command.split()
+            if tokens and DEBUG_BINARY in tokens[0] and _bench_positional(tokens[1:]):
+                errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
+                break
     return errors
 
 

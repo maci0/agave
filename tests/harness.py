@@ -767,7 +767,16 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
         if proc.returncode != 0:
             result.error_message = _truncate(result.raw_output, 500)
         else:
-            result.metrics = _parse_bench_output(result.raw_output)
+            # agave-bench timestamps its own build mode on every JSON line
+            # and warns on stderr outside ReleaseFast; a non-shipped mode
+            # must not read as a passing shipped-mode figure here either.
+            # The text parser below finds no build_mode token, so refuse
+            # on the warning instead of recording the numbers.
+            if "not ReleaseFast" in result.raw_output:
+                result.status = "error"
+                result.error_message = _truncate(result.raw_output, 500)
+            else:
+                result.metrics = _parse_bench_output(result.raw_output)
     except subprocess.TimeoutExpired:
         result.status = "timeout"
         result.error_message = f"Timed out after {timeout}s"

@@ -53,6 +53,18 @@ class TestZigTestMode(unittest.TestCase):
         errs = violations_for("x.py", 'subprocess.run(["zig", "test", "-OReleaseSafe", "src/x.zig"])\n')
         self.assertEqual([], errs)
 
+    def test_tuple_argv_bare_zig_test_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(("zig", "test", "src/x.zig"))\n')
+        self.assertTrue(any("argv" in e for e in errs), errs)
+
+    def test_tuple_argv_releasesafe_passes(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(("zig", "test", "-OReleaseSafe", "src/x.zig"))\n')
+        self.assertEqual([], errs)
+
+    def test_unparseable_python_fails_closed(self) -> None:
+        errs = violations_for("x.py", '["zig", "test",\n')
+        self.assertTrue(any("unparseable" in e for e in errs), errs)
+
     def test_debug_mode_does_not_clear_shell_test(self) -> None:
         errs = violations_for("x.sh", "zig test -ODebug tests/x.zig\n")
         self.assertTrue(any("defaults" in e for e in errs), errs)
@@ -85,6 +97,18 @@ class TestMultiCommandLine(unittest.TestCase):
         errs = violations_for("x.sh", "echo agave-debug; ./zig-out/bin/agave m.gguf --profile\n")
         self.assertEqual([], errs)
 
+    def test_shell_agave_bench_on_debug_binary_is_flagged(self) -> None:
+        errs = violations_for("x.sh", "./zig-out/bin/agave-debug gemv_f32 --n=4096\n")
+        self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_shell_agave_bench_on_shipped_binary_passes(self) -> None:
+        errs = violations_for("x.sh", "./zig-out/bin/agave-bench gemv_f32 --n=4096\n")
+        self.assertEqual([], errs)
+
+    def test_shell_agave_bench_word_in_echo_passes(self) -> None:
+        errs = violations_for("x.sh", 'echo "agave-debug agave-bench"\n')
+        self.assertEqual([], errs)
+
     def test_debug_without_timing_in_later_command_passes(self) -> None:
         errs = violations_for("x.sh", "./zig-out/bin/agave-debug m.gguf; ./zig-out/bin/agave m.gguf --profile\n")
         self.assertEqual([], errs)
@@ -110,6 +134,18 @@ class TestTimingBinary(unittest.TestCase):
     def test_wrapped_python_benchmark_on_debug_binary_is_flagged(self) -> None:
         errs = violations_for("x.py", 'subprocess.run([\n"./zig-out/bin/agave-debug", "m", "--benchmark"])\n')
         self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_tuple_benchmark_on_debug_binary_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(("./zig-out/bin/agave-debug", "m.gguf", "--benchmark"))\n')
+        self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_python_agave_bench_on_debug_binary_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(["./zig-out/bin/agave-debug", "gemv_f32"])\n')
+        self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_python_agave_bench_e2e_on_shipped_binary_passes(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(["./zig-out/bin/agave-bench", "e2e", "--model=m.gguf"])\n')
+        self.assertEqual([], errs)
 
     def test_python_profile_on_shipped_binary_passes(self) -> None:
         errs = violations_for("x.py", 'subprocess.run(["./zig-out/bin/agave", "m.gguf", "--profile"])\n')

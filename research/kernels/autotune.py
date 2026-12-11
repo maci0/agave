@@ -137,6 +137,9 @@ def ensure_built(e2e: bool = False):
     binary = (AGAVE_ROOT / "zig-out" / "bin" / "agave") if e2e else BENCH_BINARY
     if not binary.exists():
         print(f"Building {'agave' if e2e else 'agave-bench'}...")
+        # `zig build` alone installs only the shipped ReleaseFast agave;
+        # agave-bench needs its named step, or the check above keeps
+        # reporting it missing and every run rebuilds.
         cmd = ["zig", "build"] + ([target] if target else [])
         subprocess.run(cmd, cwd=AGAVE_ROOT, check=True)
 

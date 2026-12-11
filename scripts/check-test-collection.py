@@ -57,6 +57,18 @@ TEST_ROOTS = [
     "src/wasm_entry.zig",
 ]
 
+# Test-bearing helpers under tests/ that a build.zig test binary already
+# collects as its own root, so they need no second collection check. The
+# SDPA oracle is also imported by tests/sdpa_harness.zig, which the CUDA
+# and Metal SDPA tests import, but those tests are gated on
+# enable_cuda/enable_metal and skip at runtime with no device: on a
+# CPU-only build the harness path collects nothing, so the dedicated
+# oracle binary in build.zig is the only guaranteed runner.
+TEST_ROOTS += [
+    "tests/sdpa_oracle.zig",
+    "tests/models/golden_harness.zig",
+]
+
 # Files allowed to hold tests while reachable from no root above. Each entry
 # needs a reason. The CUDA/ROCm kernel trees are compiled only for
 # nvptx64/amdgcn (ptx/amdgcn steps), never as host test binaries, so their
@@ -124,6 +136,18 @@ def main() -> int:
             exempt.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
         else:
             orphans.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
+    # Helpers under tests/ that hold tests but are reachable from no test
+    # root above run nowhere. Hardware test roots (tests/test_*.zig,
+    # tests/models/test_*.zig) are binaries in their own right in
+    # build.zig, so they are roots, not helpers, and are skipped here.
+    for path in sorted((ROOT / "tests").rglob("*.zig")):
+        rel = str(path.relative_to(ROOT))
+        count = test_count(path)
+        if not count or rel in seen:
+            continue
+        if rel.startswith("tests/test_") or rel.startswith("tests/models/test_"):
+            continue
+        orphans.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
     if exempt:
         print(
             "check-test-collection: test-bearing files reachable from no test root (known-unreachable, exempted):",
