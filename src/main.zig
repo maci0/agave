@@ -4233,7 +4233,11 @@ fn initAndRun(
             const frame_pattern = std.mem.print(&fp_buf, "{s}{c}frame_%04d.png", .{ tmp_dir_slice, std.Io.Dir.path.sep }) catch "";
             var ffmpeg_failed = false;
             {
-                const ffmpeg_argv = [_][]const u8{ "ffmpeg", "-i", video_path, "-vf", fps_str, frame_pattern, "-y", "-loglevel", "quiet" };
+                // `-protocol_whitelist file` keeps a URL-shaped --video value
+                // (`https://…`, `concat:…`) from making ffmpeg fetch or probe
+                // network/share inputs: the path is a local file by contract.
+                // `-nostdin` stops ffmpeg consuming the terminal's stdin.
+                const ffmpeg_argv = [_][]const u8{ "ffmpeg", "-protocol_whitelist", "file", "-nostdin", "-i", video_path, "-vf", fps_str, frame_pattern, "-y", "-loglevel", "quiet" };
                 if (std.process.spawn(g_io, .{ .argv = &ffmpeg_argv })) |ffmpeg_proc_val| {
                     var ffmpeg_proc = ffmpeg_proc_val;
                     // The exit status is the only signal that distinguishes an

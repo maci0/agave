@@ -11477,3 +11477,43 @@ test "every response header says Connection: close" {
     try std.testing.expect(std.mem.find(u8, source, "Connection: " ++ "keep-alive") == null);
     try std.testing.expect(std.mem.find(u8, source, "Connection: " ++ "{s}") == null);
 }
+
+test "CSP script-src pins the inline bundle hash and the exact CDN URLs" {
+    // The served page carries one inline script (body.html + app.js). Its
+    // SHA-256 must be the hash-source in http.zig's CSP, or the browser
+    // refuses the bundle; recomputing from the assembled page makes a
+    // bundle rebuild without a CSP update fail here instead of in users'
+    // browsers. The three deferred CDN libraries are pinned by exact URL
+    // (markdown.ts owns the version + SRI), never by bare origin, and
+    // script-src carries no 'unsafe-inline' for a sanitizer gap to use.
+    const open = std.mem.indexOf(u8, html_page, "<script>") orelse return error.NoInlineScript;
+    const content_start = open + "<script>".len;
+    const close = std.mem.indexOf(u8, html_page[content_start..], "</script>") orelse return error.NoInlineScript;
+    const script = html_page[content_start..][0..close];
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(script, &digest, .{});
+    var b64_buf: [48]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &digest);
+    var hash_buf: [64]u8 = undefined;
+    const hash_src = std.mem.print(&hash_buf, "'sha256-{s}'", .{b64}) catch return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, http.security_headers_base, hash_src) != null);
+    const script_start = std.mem.indexOf(u8, http.security_headers_base, "script-src ").?;
+    const script_end = std.mem.findScalarPos(u8, http.security_headers_base[script_start..], 0, ';') orelse return error.TestUnexpectedResult;
+    const script_src = http.security_headers_base[script_start .. script_start + script_end];
+    try std.testing.expect(std.mem.find(u8, script_src, "'unsafe-inline'") == null);
+    try std.testing.expect(std.mem.find(u8, script_src, "https://cdn.jsdelivr.net;") == null);
+    try std.testing.expect(std.mem.find(u8, script_src, "https://cdn.jsdelivr.net ") == null);
+    const pinned_urls = [_][]const u8{
+        "https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js",
+        "https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js",
+        "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js",
+    };
+    for (pinned_urls) |url| {
+        try std.testing.expect(std.mem.find(u8, script_src, url) != null);
+    }
+    // The bundle itself must name the same three URLs (markdown.ts).
+    const markdown_source = @embedFile("../web/chat/markdown.ts");
+    for (pinned_urls) |url| {
+        try std.testing.expect(std.mem.find(u8, markdown_source, url) != null);
+    }
+}

@@ -524,12 +524,23 @@ pub fn readHttpRequest(stream: TcpStream, buf: []u8, max_body: usize) HttpReadRe
 /// No HSTS: this listener is plain HTTP, where browsers ignore the header,
 /// and a TLS-terminating proxy in front would inherit a year-long pin for a
 /// loopback name. Terminate TLS at the proxy and set HSTS there.
+///
+/// `script-src` pins the inline chat bundle by SHA-256 and the three CDN
+/// libraries by exact URL (never the bare jsDelivr origin): a page that
+/// once held the API key in `localStorage` must not run any other script
+/// the CDN happens to serve, and `'unsafe-inline'` would run one injected
+/// through a sanitizer gap. The hash covers the script element's text
+/// exactly (body.html tail + app.js + the newline closing it in
+/// `server.zig`'s page assembly); a bundle rebuild that does not update
+/// it fails the server test that recomputes it from the served page.
+/// Version bumps of the libraries in `src/web/chat/markdown.ts` must
+/// update the three URLs here to match (same test).
 pub const security_headers_base =
     "X-Content-Type-Options: nosniff\r\n" ++
     "X-Frame-Options: DENY\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "Permissions-Policy: geolocation=(), microphone=(), camera=(), accelerometer=(), gyroscope=()\r\n" ++
-    "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-oeFAgAIlyaXTC86QIVu5lAF9XFYJBdMSqxFuoh/nU9Q=' https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
 
 /// Common security headers appended to every API/SSE/error response.
 pub const security_headers = security_headers_base ++ "Cache-Control: no-store\r\n";
