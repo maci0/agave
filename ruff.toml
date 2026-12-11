@@ -16,13 +16,9 @@ required-version = "==0.16.4"
 
 line-length = 120
 target-version = "py311"
-extend-exclude = [
-    # TileLang benchmark experiments: generated-kernel harnesses whose
-    # assert/benchmark idioms are scoped in per-file-ignores below, not
-    # hidden wholesale. probes/ stays gated (first-party, runs the same
-    # lint-python check as scripts/).
-    "research/kernels/tilelang/experiments",
-]
+# TileLang benchmark experiments (research/kernels/tilelang/experiments) are
+# gated like every other Python file: their assert/benchmark idioms are
+# scoped in per-file-ignores below, not hidden wholesale; probes/ likewise.
 
 [lint]
 # Bug-prone and correctness groups first, then simplification, then style.
@@ -278,6 +274,13 @@ select = [
     "PLC2401",
     "PLC2403",
     "PLC3002",
+    # Framework defect groups: Airflow, FastAPI, Django. No file imports
+    # those frameworks today, so each reports zero; selected anyway so the
+    # day one lands, its rules gate merges instead of arriving unlinted.
+    # Proven clean: `--extend-select AIR,FAST,DJ` reports zero.
+    "AIR",
+    "FAST",
+    "DJ",
 ]
 ignore = [
     # The test suites are unittest-based, not pytest.
@@ -296,3 +299,8 @@ ignore = [
 # vocabulary of the reference implementations and kernels.
 "research/**" = ["N803", "N806", "N812"]  # N812: torch convention is `import torch.nn.functional as F`
 "tests/golden/**" = ["N803", "N806"]
+# TileLang generated-kernel harnesses: assert is the input-validation idiom
+# here (shapes from the GGUF header), and S101 is off for exactly these two
+# files and no wider path. Every other rule, B023 included, gates them.
+"research/kernels/tilelang/experiments/agave_ops.py" = ["S101"]
+"research/kernels/tilelang/experiments/qwen38_q4k.py" = ["S101"]

@@ -47,8 +47,10 @@ def dequant_q4_k_rows(raw, n_rows, k):
     def sm(j):
         if j < 4:
             return np.int32(scl[:, j] & 63), np.int32(scl[:, j + 4] & 63)
-        return (np.int32((scl[:, j + 4] & 0xF) | ((scl[:, j - 4] >> 6) << 4)),
-                np.int32((scl[:, j + 4] >> 4) | ((scl[:, j] >> 6) << 4)))
+        return (
+            np.int32((scl[:, j + 4] & 0xF) | ((scl[:, j - 4] >> 6) << 4)),
+            np.int32((scl[:, j + 4] >> 4) | ((scl[:, j] >> 6) << 4)),
+        )
 
     out = np.empty((n_rows * sb, 256), dtype=np.float32)
     for g in range(4):
@@ -56,12 +58,13 @@ def dequant_q4_k_rows(raw, n_rows, k):
         s1, m1 = sm(2 * g + 1)
         lo = np.float32(qs[:, g, :] & 0xF)
         hi = np.float32(qs[:, g, :] >> 4)
-        out[:, g*64:g*64+32] = np.float32(d*s0)[:, None]*lo - np.float32(dmin*m0)[:, None]
-        out[:, g*64+32:g*64+64] = np.float32(d*s1)[:, None]*hi - np.float32(dmin*m1)[:, None]
+        out[:, g * 64 : g * 64 + 32] = np.float32(d * s0)[:, None] * lo - np.float32(dmin * m0)[:, None]
+        out[:, g * 64 + 32 : g * 64 + 64] = np.float32(d * s1)[:, None] * hi - np.float32(dmin * m1)[:, None]
     return out.reshape(n_rows, k)
 
 
 # -- Kernel -------------------------------------------------------------------
+
 
 def make_gemv_q4k(m, k, lanes=8, threads=128):
     nblk = k // 256
@@ -70,8 +73,8 @@ def make_gemv_q4k(m, k, lanes=8, threads=128):
 
     @T.prim_func
     def gemv(
-        Wq: T.Tensor((m * nblk * 144,), "uint8"),    # packed gguf payload (flat)
-        Wh: T.Tensor((m * nblk * 72,), "float16"),   # SAME bytes viewed as fp16
+        Wq: T.Tensor((m * nblk * 144,), "uint8"),  # packed gguf payload (flat)
+        Wh: T.Tensor((m * nblk * 72,), "float16"),  # SAME bytes viewed as fp16
         X: T.Tensor((k,), "bfloat16"),
         Y: T.Tensor((m,), "float32"),
     ):
@@ -111,8 +114,7 @@ def make_gemv_q4k(m, k, lanes=8, threads=128):
                         for e in T.serial(32):
                             u = Wq[qb + e]
                             nib = (u >> sh) & 15
-                            wv = dv * T.Cast("float32", scv) * T.Cast("float32", nib) \
-                                - dmv * T.Cast("float32", mnv)
+                            wv = dv * T.Cast("float32", scv) * T.Cast("float32", nib) - dmv * T.Cast("float32", mnv)
                             part[t] += wv * T.Cast("float32", X[xb + e])
             T.reduce_sum(part, tot, dim=0)
             Y[bx] = tot[0]
@@ -130,7 +132,7 @@ def make_gemv_q4k_v2(m, k, lanes=8, threads=128):
     @T.prim_func
     def gemv(
         Wq: T.Tensor((m * nblk * 144,), "uint8"),
-        Wq32: T.Tensor((m * nblk * 36,), "uint32"),   # SAME bytes as uint32
+        Wq32: T.Tensor((m * nblk * 36,), "uint32"),  # SAME bytes as uint32
         Wh: T.Tensor((m * nblk * 72,), "float16"),
         X: T.Tensor((k,), "float16"),
         Y: T.Tensor((m,), "float32"),
@@ -151,12 +153,8 @@ def make_gemv_q4k_v2(m, k, lanes=8, threads=128):
                         BB = rbase * 144
                         q1 = Wq[BB + 4 + ln]
                         q2 = Wq[BB + 8 + ln]
-                        scf = T.Cast("float32", T.if_then_else(
-                            ln < 4, q1 & 63,
-                            (q2 & 15) | ((Wq[BB + ln] >> 6) << 4)))
-                        mnf = T.Cast("float32", T.if_then_else(
-                            ln < 4, q2 & 63,
-                            (q2 >> 4) | ((q1 >> 6) << 4)))
+                        scf = T.Cast("float32", T.if_then_else(ln < 4, q1 & 63, (q2 & 15) | ((Wq[BB + ln] >> 6) << 4)))
+                        mnf = T.Cast("float32", T.if_then_else(ln < 4, q2 & 63, (q2 >> 4) | ((q1 >> 6) << 4)))
                         g = ln // 2
                         sh = 4 * (ln % 2)
                         wbase = rbase * 36 + 4 + g * 8
@@ -183,7 +181,7 @@ def load_tensor(path, name):
     r = gguf.GGUFReader(path)
     ts = next(t for t in r.tensors if t.name == name)
     assert ts.tensor_type == gguf.GGMLQuantizationType.Q4_K, ts.tensor_type
-    ne = list(ts.shape)              # [k, m] gguf order (fastest first)
+    ne = list(ts.shape)  # [k, m] gguf order (fastest first)
     k, m = int(ne[0]), int(ne[1])
     raw = np.frombuffer(ts.data, dtype=np.uint8)
     assert raw.nbytes == m * k // 256 * 144
@@ -228,8 +226,7 @@ def main():
     deq = dequant_q4_k_rows(raw_full, vr, K)
     ref = torch.from_numpy(deq).to(DEV) @ x.float()
     rel = ((y - ref).abs().max() / ref.abs().max()).item()
-    results["gemv_q4_k"] = {"tensor": "blk.1.ffn_gate.weight", "val_rows": vr,
-                            "shape": [M, K], "rel_err": rel}
+    results["gemv_q4_k"] = {"tensor": "blk.1.ffn_gate.weight", "val_rows": vr, "shape": [M, K], "rel_err": rel}
     ok &= rel < 2e-3
     print(f"v1 validate rows={vr}: rel_err={rel:.3e}")
 
@@ -260,11 +257,17 @@ def main():
             maker = make_gemv_q4k_v2 if use_v2 else make_gemv_q4k
             kt = tilelang.JITKernel(maker(tm, tk, threads=args.threads), target=TILELANG_TARGET, out_idx=[-1])
             if use_v2:
-                us = bench(lambda: kt(u8, w32, h16, xv16))
+                # Default-arg binding: bench calls fn immediately (same
+                # iteration), so B023's late-binding trap cannot fire; bind anyway.
+                us = bench(lambda kt=kt, u8=u8, w32=w32, h16=h16, xv16=xv16: kt(u8, w32, h16, xv16))
             else:
-                us = bench(lambda: kt(u8, h16, xvbf))
-            results[label] = {"shape": [tm, tk], "tilelang_us": us,
-                              "weight_MB": need / 1e6, "eff_GBps": need / us / 1e3}
+                us = bench(lambda kt=kt, u8=u8, h16=h16, xvbf=xvbf: kt(u8, h16, xvbf))
+            results[label] = {
+                "shape": [tm, tk],
+                "tilelang_us": us,
+                "weight_MB": need / 1e6,
+                "eff_GBps": need / us / 1e3,
+            }
             del u8, h16, w32, kt
             torch.cuda.empty_cache()
 

@@ -21,6 +21,7 @@
     "exactOptionalPropertyTypes": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
     "noUncheckedSideEffectImports": true,
     "erasableSyntaxOnly": true,
     "forceConsistentCasingInFileNames": true,
@@ -61,6 +62,9 @@
     "web/shell.tsx",
     "web/load-errors.ts",
     "web/use-model-loader.ts",
-    "scripts/**/*.ts"
+    "scripts/**/*.ts",
+    "tools/oxlint/anti-slop/index.ts",
+    "tools/oxlint/anti-slop/rules/*.ts",
+    "tools/oxlint/anti-slop/shared/*.ts"
   ]
 }
