@@ -576,7 +576,8 @@ pub fn printUsage() void {
         \\      --repo <OWNER/R> GitHub repository to check [default: maci0/agave]
         \\
         \\ENVIRONMENT:
-        \\  GITHUB_TOKEN         GitHub personal access token (avoids API rate limits)
+        \\  GITHUB_TOKEN         GitHub token for `agave update` rate limits (optional)
+        \\                       Empty/whitespace is unset; update runs unauthenticated without it
         \\
     ;
     _ = std.posix.system.write(stdout_file.handle, usage.ptr, usage.len);

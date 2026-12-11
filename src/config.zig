@@ -45,6 +45,17 @@ pub fn unsupportedEnvFlagValue(val: ?[]const u8) ?[]const u8 {
 /// Longest environment variable name `getenv` looks up; longer names are unset.
 const max_env_name_len = 255;
 
+/// Reservations for the fixed distributed-inference port block
+/// (49454-49456). `tp_discovery_port`, `pp_discovery_port`, and
+/// `disagg_default_port` in `main.zig` are the canonical definitions; this
+/// predicate is the single decision point for HTTP-port collision checks.
+/// Ports are reserved unconditionally so a clash fails at startup with a
+/// named fix instead of surfacing as a mid-bind `AddressInUse` (see
+/// `SECURITY.md` "nothing reserves 49454-49456").
+pub fn isReservedDistributedPort(port: u16) bool {
+    return port == 49454 or port == 49455 or port == 49456;
+}
+
 /// Get an environment variable through C getenv.
 /// Empty and whitespace-only values are unset (see `nonemptyEnv`).
 pub fn getenv(name: []const u8) ?[]const u8 {
@@ -200,6 +211,16 @@ test "formatCacheDir trims trailing separators from env values" {
     try std.testing.expectEqualStrings("/.cache", formatCacheDir(&buf, null, "/", false).?);
     try std.testing.expectEqualStrings("/Library/Caches", formatCacheDir(&buf, null, "/", true).?);
     try std.testing.expectEqualStrings("/.cache", formatCacheDir(&buf, null, "//", false).?);
+}
+
+test "isReservedDistributedPort covers the fixed distributed block only" {
+    try std.testing.expect(isReservedDistributedPort(49454));
+    try std.testing.expect(isReservedDistributedPort(49455));
+    try std.testing.expect(isReservedDistributedPort(49456));
+    try std.testing.expect(!isReservedDistributedPort(49453));
+    try std.testing.expect(!isReservedDistributedPort(49457));
+    try std.testing.expect(!isReservedDistributedPort(0));
+    try std.testing.expect(!isReservedDistributedPort(65535));
 }
 
 test "joinPath trims trailing separator and handles root base" {

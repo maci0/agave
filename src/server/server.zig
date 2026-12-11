@@ -8221,11 +8221,17 @@ pub fn run(config: ServerConfig) !void {
     var conv_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (config.no_conv_store) {
         server.conv_store_path = null;
+        std.log.info("conversation store: disabled (--no-conv-store)", .{});
     } else if (config.conv_store_path) |p| {
         server.conv_store_path = p;
+        var safe_buf: [max_log_path_len]u8 = undefined;
+        std.log.info("conversation store: {s}", .{sanitizeForLog(p, &safe_buf)});
     } else {
         server.conv_store_path = conv_store.defaultPath(&conv_path_buf);
-        if (server.conv_store_path == null) {
+        if (server.conv_store_path) |p| {
+            var safe_buf: [max_log_path_len]u8 = undefined;
+            std.log.info("conversation store: {s}", .{sanitizeForLog(p, &safe_buf)});
+        } else {
             std.log.warn("conversation store disabled: no XDG_CACHE_HOME or HOME (pass --conv-store PATH)", .{});
         }
     }

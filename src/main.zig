@@ -1483,20 +1483,16 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             eprint("Error: {s} must be in range 1-65535\n", .{port_label});
             usageExit();
         }
+        if (config.isReservedDistributedPort(p)) {
+            eprint("Error: {s} {d} is reserved for distributed inference (TP discovery 49454, PP discovery 49455, disagg transport 49456)\n", .{ port_label, p });
+            eprint("  Pick a different --port (default 49453) or unset AGAVE_PORT.\n", .{});
+            usageExit();
+        }
         break :blk p;
     };
 
-    // Debug env flags enable on exactly `1`; `0` is a deliberate off. Any other
-    // value (`true`, `yes`, an env-file typo) leaves the switch off, so name it
-    // here instead of letting the flag look ignored.
-    for ([_]struct { name: []const u8, value: ?[]const u8 }{
-        .{ .name = "AGAVE_DF2_DEBUG", .value = g_environ.get("AGAVE_DF2_DEBUG") },
-        .{ .name = "AGAVE_VISION_DEBUG", .value = g_environ.get("AGAVE_VISION_DEBUG") },
-    }) |flag| {
-        if (config.unsupportedEnvFlagValue(flag.value)) |bad| {
-            eprint("Warning: {s}='{s}' is not 1 or 0; the flag stays off\n", .{ flag.name, bad });
-        }
-    }
+    // Debug-flag warnings already ran in `main` before subcommand dispatch;
+    // `parseCli` runs after, so a second pass would double-print.
 
     // Validate max-batch-size (0 would silently fall back inside the server)
     if (parseU32(res.option("max-batch-size"), "max-batch-size")) |mbs| {
@@ -2947,6 +2943,20 @@ pub fn main(init: std.process.Init) !void {
     init_args = init.minimal.args;
     g_environ = init.environ_map;
     const allocator = init.gpa;
+
+    // Fail fast on malformed debug toggles before any subcommand dispatches:
+    // `pull`/`update` never reach `parseCli`, and a `=true` typo there would
+    // otherwise read as a silently-off switch. `vision.zig` reads
+    // `AGAVE_VISION_DEBUG` lazily via `getenv`; warn once here so every path
+    // names the bad value the same way.
+    for ([_]struct { name: []const u8, value: ?[]const u8 }{
+        .{ .name = "AGAVE_DF2_DEBUG", .value = g_environ.get("AGAVE_DF2_DEBUG") },
+        .{ .name = "AGAVE_VISION_DEBUG", .value = g_environ.get("AGAVE_VISION_DEBUG") },
+    }) |flag| {
+        if (config.unsupportedEnvFlagValue(flag.value)) |bad| {
+            eprint("Warning: {s}='{s}' is not 1 or 0; the flag stays off\n", .{ flag.name, bad });
+        }
+    }
 
     // Check for subcommands before CLI parsing
     if (checkSubcommand(allocator)) return;
@@ -6696,6 +6706,15 @@ test "preferredSecret empty env does not override CLI" {
     try std.testing.expect(preferredSecret(null, null) == null);
     try std.testing.expectEqualStrings("", preferredSecret(null, "").?);
     try std.testing.expectEqualStrings("key", preferredSecret("  key  ", "cli").?);
+}
+
+test "serve port reservation rejects distributed block" {
+    // config.isReservedDistributedPort is the parse-time gate; these pin
+    // that the HTTP default (49453) stays usable while 49454-49456 do not.
+    try std.testing.expect(!config.isReservedDistributedPort(default_port));
+    try std.testing.expect(config.isReservedDistributedPort(tp_discovery_port));
+    try std.testing.expect(config.isReservedDistributedPort(pp_discovery_port));
+    try std.testing.expect(config.isReservedDistributedPort(disagg_default_port));
 }
 
 test "portValueUsable accepts 1..65535 only" {

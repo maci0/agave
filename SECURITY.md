@@ -24,7 +24,7 @@ Peer discovery has **no dedicated port**: `discoverPeer` (`src/parallel/peer_dis
 
 The API key authenticates on 49453 without principal isolation: KV cache, prompt-prefix cache, conversation store, and `X-Request-Id` replay ledger are shared across all requests accepted under one key. Every key holder shares one trust domain. See T4, T9 in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md#risk-ranked-summary).
 
-`docker-compose.yml` publishes HTTP on 127.0.0.1 (`docker-compose.yml:32`), requires `AGAVE_API_KEY` (`:36`), and omits distributed ports; raw `docker run` lacks this isolation. Nothing reserves 49454-49456 against `--port`/`AGAVE_PORT` (`default_port` `src/main.zig:202`, parse `src/main.zig:1474`), so overlapping ports collide at bind rather than failing up front.
+`docker-compose.yml` publishes HTTP on 127.0.0.1 (`docker-compose.yml:32`), requires `AGAVE_API_KEY` (`:36`), and omits distributed ports; raw `docker run` lacks this isolation. `--port`/`AGAVE_PORT` in 49454-49456 is rejected at parse time (`config.isReservedDistributedPort` `src/config.zig`, gate in `parseCli` `src/main.zig`); the HTTP default is 49453 (`default_port` `src/main.zig:202`).
 
 ## Operator notes
 
