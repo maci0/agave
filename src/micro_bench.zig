@@ -476,7 +476,12 @@ fn wrapWords(out: []u8, words: []const u8, indent: []const u8, width: usize) []c
     var pos: usize = 0;
     const write = struct {
         fn bytes(buf: []u8, p: *usize, s: []const u8) void {
-            const n = @min(s.len, buf.len - p.*);
+            // Clip on a codepoint boundary: a byte cap inside a multi-byte
+            // sequence would leave invalid UTF-8 in the help text.
+            var n: usize = @min(s.len, buf.len - p.*);
+            while (n > 0 and n < s.len) : (n -= 1) {
+                if (s[n] & 0xC0 != 0x80) break;
+            }
             if (n == 0) return;
             @memcpy(buf[p.*..][0..n], s[0..n]);
             p.* += n;

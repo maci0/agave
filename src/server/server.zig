@@ -3087,14 +3087,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
         if (rejectBadImage(stream, body, false, false, request_start, method, path)) return;
         const fallback_str = fallback_raw orelse "";
-        const fallback_content = json.jsonUnescape(g_server.allocator, fallback_str) catch |err| {
+        const fallback_content = json.jsonUnescapeOwned(g_server.allocator, fallback_str) catch |err| {
             std.log.err("req={d} chat fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str.len, extracted == null, err });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode message content");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer if (fallback_content.ptr != fallback_str.ptr) wipeFree(g_server.allocator, fallback_content);
+        defer wipeFree(g_server.allocator, fallback_content);
 
         // Inject tool definitions into system prompt
         var tool_system: ?[]u8 = null;
@@ -3313,14 +3313,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
-        const prompt = json.jsonUnescape(g_server.allocator, prompt_raw) catch |err| {
+        const prompt = json.jsonUnescapeOwned(g_server.allocator, prompt_raw) catch |err| {
             std.log.err("req={d} prompt unescape failed ({d} bytes input): {}", .{ log_request_id, prompt_raw.len, err });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode prompt");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer if (prompt.ptr != prompt_raw.ptr) wipeFree(g_server.allocator, prompt);
+        defer wipeFree(g_server.allocator, prompt);
         const max_tokens = extractMaxGenTokens(body, &.{"max_tokens"});
         var sampling_c = json.SamplingParams{};
         json.parseSampling(&sampling_c, body);
@@ -3569,14 +3569,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             return;
         };
         const text = input_text;
-        const unescaped = json.jsonUnescape(g_server.allocator, text) catch |err| {
+        const unescaped = json.jsonUnescapeOwned(g_server.allocator, text) catch |err| {
             std.log.err("req={d} tokenize input unescape failed ({d} bytes input): {}", .{ log_request_id, text.len, err });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode input");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer if (unescaped.ptr != text.ptr) wipeFree(g_server.allocator, unescaped);
+        defer wipeFree(g_server.allocator, unescaped);
         const token_ids = g_server.tokenizer.encode(unescaped) catch |err| {
             std.log.err("req={d} tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, unescaped.len, err });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Tokenization failed");
@@ -3816,14 +3816,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
-        const input = json.jsonUnescape(g_server.allocator, input_raw) catch |err| {
+        const input = json.jsonUnescapeOwned(g_server.allocator, input_raw) catch |err| {
             std.log.err("req={d} responses input unescape failed ({d} bytes input): {}", .{ log_request_id, input_raw.len, err });
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Failed to decode input");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer if (input.ptr != input_raw.ptr) wipeFree(g_server.allocator, input);
+        defer wipeFree(g_server.allocator, input);
         const max_tokens = extractMaxGenTokens(body, &.{ "max_output_tokens", "max_tokens", "max_completion_tokens" });
         var sampling_r = json.SamplingParams{};
         json.parseSampling(&sampling_r, body);
@@ -4000,14 +4000,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
         if (rejectBadImage(stream, body, false, true, request_start, method, path)) return;
         const fallback_str_m = fallback_raw_m orelse "";
-        const fallback_content_m = json.jsonUnescape(g_server.allocator, fallback_str_m) catch |err| {
+        const fallback_content_m = json.jsonUnescapeOwned(g_server.allocator, fallback_str_m) catch |err| {
             std.log.err("req={d} anthropic fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str_m.len, extracted_m == null, err });
             sendAnthropicError(stream, "500", "api_error", "Failed to decode message content");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer if (fallback_content_m.ptr != fallback_str_m.ptr) wipeFree(g_server.allocator, fallback_content_m);
+        defer wipeFree(g_server.allocator, fallback_content_m);
 
         // Format with full conversation context when available. Fail closed
         // on formatting failure (see /v1/chat/completions): the raw fallback

@@ -611,7 +611,26 @@ pub fn printDeviceJson(list: *const DeviceList) void {
         fn f(b: []u8, p: *usize, s: []const u8) bool {
             const hex = "0123456789abcdef";
             if (!append(b, p, "\"")) return false;
-            for (s) |c| {
+            var si: usize = 0;
+            while (si < s.len) {
+                // Emit only well-formed UTF-8 sequences: a backend-reported
+                // name may hold arbitrary bytes, and raw invalid bytes would
+                // make the JSON document unparseable. Drop invalid bytes.
+                const seq_len = std.unicode.utf8ByteSequenceLength(s[si]) catch {
+                    si += 1;
+                    continue;
+                };
+                if (si + seq_len > s.len or !std.unicode.utf8ValidateSlice(s[si..][0..seq_len])) {
+                    si += 1;
+                    continue;
+                }
+                if (seq_len != 1) {
+                    if (!append(b, p, s[si..][0..seq_len])) return false;
+                    si += seq_len;
+                    continue;
+                }
+                const c = s[si];
+                si += 1;
                 const esc: ?[]const u8 = switch (c) {
                     '"' => "\\\"",
                     '\\' => "\\\\",
