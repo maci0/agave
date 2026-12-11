@@ -749,6 +749,19 @@
     opacity: 1;
     pointer-events: auto;
   }
+
+  /* The drop-zone target is a `div` whose dashed border the forced palette
+    * drops with the rest of the author colors, leaving the one region that
+    * accepts a file with no visible boundary (WCAG 1.4.11). CanvasText is
+    * the border the system draws for text, so the zone reads again. */
+  .agave-dropzone {
+    border-color: CanvasText;
+  }
+
+  .agave-dropzone[data-drag="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 @media (prefers-contrast: more) {

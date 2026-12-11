@@ -633,7 +633,7 @@ test('opening settings moves focus in, and closing returns it to the gear key', 
   root.render(<Composer {...COMPOSER_PROPS} />);
   await tick(2);
   const gear = present(host.querySelector<HTMLButtonElement>('button[aria-label="Open sampling settings"]'), 'settings gear key');
-  expect(gear.getAttribute('aria-controls')).toBe('settings-panel');
+  expect(gear.getAttribute('aria-controls')).toBeNull();
   root.render(<Composer {...COMPOSER_PROPS} settingsOpen />);
   expect(await waitFor(() => host.querySelector('[id="settings-panel"]') !== null)).toBe(true);
   await tick(2);
@@ -1108,8 +1108,45 @@ test('the confirm bar keep key is named for what it says (SC 2.5.3)', async () =
   await tick(2);
   const keep = present(host.querySelector<HTMLButtonElement>('button[aria-label="Keep"]'), 'keep key');
   expect(keep.textContent).toContain('Keep');
-  const confirm = present(host.querySelector<HTMLButtonElement>('button[aria-label="Confirm clear conversation"]'), 'confirm key');
+  const confirm = present(host.querySelector<HTMLButtonElement>('button[aria-label="Clear it. Confirm clear conversation"]'), 'confirm key');
   expect(confirm.textContent).toContain('Clear it');
+  root.unmount();
+  host.remove();
+});
+
+test('an error toast does not auto-dismiss away from a reader still reaching for it (SC 2.2.1)', async () => {
+  const { createRoot } = await import('react-dom/client');
+  const { MessageList } = await import('./chat/components/message-list');
+  const host = mountHost();
+  const root = createRoot(host);
+  let dismissed = 0;
+  const onDismissToast = () => { dismissed += 1; };
+  root.render(<MessageList {...TOAST_PROPS} onDismissToast={onDismissToast} toasts={[{ id: 7, text: 'Could not reach the server.', level: 'error' }]} />);
+  await tick(2);
+  const dismiss = present(host.querySelector<HTMLButtonElement>('button[aria-label="Dismiss notification: Could not reach the server."]'), 'dismiss key');
+  await tick(3);
+  expect(dismissed).toBe(0);
+  expect(host.contains(dismiss)).toBe(true);
+  dismiss.click();
+  expect(dismissed).toBe(1);
+  root.unmount();
+  host.remove();
+});
+
+test('the thinking glyph names the state it shows (SC 4.1.3)', async () => {
+  const { createRoot } = await import('react-dom/client');
+  const { Message } = await import('./chat/components/message');
+  const host = mountHost();
+  const root = createRoot(host);
+  const base: Bubble = { id: 3, role: 'assistant', text: '', phase: 'thinking' };
+  root.render(<Message bubble={{ ...base, phase: 'thinking' }} showStats={false} canRegenerate={false} onRegenerate={VOID} onRendered={VOID} />);
+  await tick(2);
+  const thinking = present(host.querySelector('.agave-prose'), 'message body');
+  expect(thinking.getAttribute('aria-label')).toBe('Thinking');
+  expect(thinking.getAttribute('aria-busy')).toBe('true');
+  root.render(<Message bubble={{ ...base, phase: 'streaming', text: 'Hello' }} showStats={false} canRegenerate={false} onRegenerate={VOID} onRendered={VOID} />);
+  await tick(2);
+  expect(thinking.getAttribute('aria-label')).toBeNull();
   root.unmount();
   host.remove();
 });

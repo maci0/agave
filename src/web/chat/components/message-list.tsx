@@ -9,20 +9,28 @@ import { cn } from '../../ui/cn';
 import type { PendingConfirm } from '../hooks';
 import { ConfirmBar } from './confirm-bar';
 
+/**
+ * Auto-dismiss windows. An essential toast (an error, or one carrying a
+ * retry action the reader must reach) never expires on its own: a reader
+ * still tabbing toward the dismiss or retry key loses the message and its
+ * only recovery path (WCAG 2.2.1 Timing Adjustable). An informational
+ * toast with no action still leaves on a timer, paused while hovered or
+ * focused, and longer under reduced motion.
+ */
 const TOAST_INFO_MS = 5000;
-const TOAST_ERROR_MS = 12_000;
 /** A message the user is reading gets twice as long before it leaves. */
 const REDUCED_MOTION_FACTOR = 2;
 
 const ToastItem = ({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number) => void }) => {
   const [paused, setPaused] = useState(false);
+  const sticky = toast.level === 'error' || toast.action !== undefined;
   useEffect(() => {
-    if (paused) { return undefined; }
-    const base = toast.level === 'error' ? TOAST_ERROR_MS : TOAST_INFO_MS;
+    if (paused || sticky) { return undefined; }
+    const base = TOAST_INFO_MS;
     const doubled = globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const timer = setTimeout(() => { onDismiss(toast.id); }, doubled ? base * REDUCED_MOTION_FACTOR : base);
     return function () { clearTimeout(timer); };
-  }, [paused, toast.id, toast.level, onDismiss]);
+  }, [paused, sticky, toast.id, onDismiss]);
 
   /* No live-region role of its own: the region it is rendered into (see
      LogOverlay) is mounted with the page and holds the live semantics, so the

@@ -235,7 +235,10 @@ const InputRow = (props: ComposerProps & {
       title="Sampling settings"
       aria-label={props.settingsOpen ? 'Close sampling settings' : 'Open sampling settings'}
       aria-expanded={props.settingsOpen}
-      aria-controls="settings-panel"
+      /* The panel mounts only while open, so the reference exists only
+         then: pointing at an absent id while closed left a dangling
+         `aria-controls` for assistive tech to resolve to nothing. */
+      aria-controls={props.settingsOpen ? 'settings-panel' : undefined}
     >
       <SettingsIcon className="size-5" aria-hidden="true" />
     </Button>

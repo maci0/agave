@@ -79,8 +79,15 @@ export const MessageBody = memo(({ text, phase, onRendered }: MessageBodyProps) 
   }, [text, phase, onRendered]);
 
   return (
+    /* While thinking, the node holds only the "…" glyph: a screen reader
+       browsing the turn hears a bare ellipsis (or nothing), never that the
+       model is still working. The visible glyph stays the paint target the
+       streaming path replaces; the state is named on the element itself
+       (WCAG 4.1.3), and the name clears with the glyph once text lands. */
     <div
       ref={ref}
+      aria-label={phase === 'thinking' ? 'Thinking' : undefined}
+      aria-busy={phase === 'thinking' || phase === 'streaming' ? true : undefined}
       className={cn('agave-prose min-w-0', phase === 'thinking' && 'animate-pulse-soft text-faint')}
     />
   );

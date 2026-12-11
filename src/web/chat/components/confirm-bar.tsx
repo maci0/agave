@@ -15,15 +15,18 @@ import type { PendingConfirm } from '../hooks';
  *  that asked, the same return a Radix dialog makes on close. Confirming
  *  lets the caller move focus itself (the composer after a clear, the
  *  next row after a delete). */
-/* Accessible names are the action, not the printed word: voice control
-   names the key it matched, and the printed word still reads on screen. */
+/* Accessible names start with the printed word, so voice control can name
+   what it sees (WCAG 2.5.3 Label in Name): "click Clear it" matches a key
+   named "Clear it. Confirm clear conversation", where the old name
+   ("Confirm clear conversation") matched nothing on screen. The action
+   still rides in the name for a reader who lands on the key cold. */
 const confirmCopy = (pending: PendingConfirm) => {
   if (pending.kind === 'clear') {
-    return { question: 'Clear this conversation?', confirmLabel: 'Confirm clear conversation', confirmText: 'Clear it' };
+    return { question: 'Clear this conversation?', confirmLabel: 'Clear it. Confirm clear conversation', confirmText: 'Clear it' };
   }
   return {
     question: `Delete "${pending.label}"?`,
-    confirmLabel: `Confirm delete conversation: ${pending.label}`,
+    confirmLabel: `Delete it. Confirm delete conversation: ${pending.label}`,
     confirmText: 'Delete it',
   };
 };

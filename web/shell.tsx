@@ -94,36 +94,39 @@ const ShellMessage = ({ message }: { message: Message }) => (
 /** The file drop zone. The label wraps the file input, so the same control
  *  takes a click and a drop, and the highlight follows the drag.
  *
- *  The input sits inside the label and carries its text as its name, clipped
- *  off the visual layout rather than `display: none`: a display-hidden input
- *  is not focusable, so the one keyboard route to the drop zone (tab to it,
- *  press Enter) disappeared, and a clipped one still takes focus and opens
- *  the picker. Nesting is what makes the label's `:focus-within` ring true:
- *  a sibling input never matched it, so focus landed on an invisible 1px box
- *  with no visible indicator (WCAG 2.4.7), and a wrapping click forwards to
- *  the input once instead of twice. */
+ *  The input is the tab stop, not the 1px clipped box an earlier shell
+ *  carried: `tabIndex={-1}` plus `aria-hidden` on it left a keyboard user
+ *  with no route at all (the label never takes focus, the hidden input
+ *  never enters the tab order, Enter on it opens nothing), so the first
+ *  action on the page was mouse-only (WCAG 2.1.1). Now the input itself is
+ *  focusable and named by the wrapping label, and the label's
+ *  `:focus-within` ring shows where focus landed (WCAG 2.4.7). The input
+ *  is stretched over the label's box but kept visually transparent, so
+ *  the visible dashed target and the tab stop are the one control; the
+ *  native picker still opens from the input, and a wrapping click
+ *  forwards to it once. */
 const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
   <label
     htmlFor="file-input"
+    data-drag={loader.dragOver ? 'true' : undefined}
     onDragOver={loader.onDragOver}
     onDragLeave={loader.onDragLeave}
     onDrop={loader.onDrop}
     className={cn(
-      'relative inline-flex min-h-11 cursor-pointer items-center rounded-md border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-60',
+      'agave-dropzone relative inline-flex min-h-11 cursor-pointer items-center rounded-md border-2 border-dashed px-4 py-2 font-mono text-sm transition-colors hover:border-primary hover:text-primary focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary aria-disabled:pointer-events-none aria-disabled:opacity-60',
       loader.dragOver ? 'border-primary text-primary' : 'border-border text-faint',
     )}
   >
     Choose or drop a GGUF file
     <input
       id="file-input"
-      aria-hidden="true"
-      tabIndex={-1}
       type="file"
       accept=".gguf"
-      /* The visually-hidden pattern, not Tailwind's `sr-only`: that utility is
-         a fixed 1px box rather than a clip, so the control stayed in the tab
-         order with no visible indication of where focus was. */
-      className="absolute size-px overflow-hidden border-0 p-0 opacity-0"
+      /* Stretched over the label box so the focusable control is the visible
+         target; transparent so the label text reads through it. The label
+         names it (WCAG 4.1.2), and the `:focus-within` ring on the label
+         carries the visible indicator. */
+      className="absolute inset-0 size-full cursor-pointer opacity-0"
       disabled={loader.busy}
       onChange={function (event) {
         const { files } = event.target;
