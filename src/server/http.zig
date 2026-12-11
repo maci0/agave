@@ -328,7 +328,21 @@ fn hexDigitValue(c: u8) ?u8 {
 
 pub fn percentDecodeAsciiValue(allocator: Allocator, raw: []const u8) ?[]u8 {
     if (!isPercentEncodedAscii(raw)) return null;
-    const out = allocator.alloc(u8, raw.len) catch return null;
+    // Decoded length is raw.len minus 2 per render escape; count first so the
+    // single allocation below is exact (no second alloc + copy to trim).
+    var decoded_len: usize = 0;
+    {
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '%') {
+                i += 3;
+            } else {
+                i += 1;
+            }
+            decoded_len += 1;
+        }
+    }
+    const out = allocator.alloc(u8, decoded_len) catch return null;
     errdefer allocator.free(out);
     var o: usize = 0;
     var i: usize = 0;
@@ -345,11 +359,8 @@ pub fn percentDecodeAsciiValue(allocator: Allocator, raw: []const u8) ?[]u8 {
             i += 1;
         }
     }
-    if (o == out.len) return out;
-    const trimmed = allocator.alloc(u8, o) catch return null;
-    @memcpy(trimmed, out[0..o]);
-    allocator.free(out);
-    return trimmed;
+    std.debug.assert(o == out.len);
+    return out;
 }
 
 /// Percent-decode `raw` (escape-only ASCII, see `percentDecodeAsciiValue`)

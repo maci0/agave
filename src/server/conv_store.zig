@@ -254,6 +254,17 @@ fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8)
             return;
         }
     }
+    // Escape step-by-step into `buf` using its pre-reserved capacity (see
+    // encode's 6x estimate). `jsonEscapeInto` writes into a fixed slice and
+    // returns null when the escaped form does not fit; fall back to the
+    // allocating `jsonEscape` then. jsonEscapeInto's step logic is the same
+    // as jsonEscape's, so output is byte-identical.
+    if (buf.capacity - buf.items.len >= src.len * 6) {
+        const dst = buf.allocatedSlice()[buf.items.len..buf.capacity];
+        const written = json.jsonEscapeInto(dst, src) orelse unreachable;
+        buf.items.len += written.len;
+        return;
+    }
     const esc = try json.jsonEscape(allocator, src);
     defer if (esc.ptr != src.ptr) allocator.free(esc);
     try buf.appendSlice(allocator, esc);

@@ -49,19 +49,37 @@ fn historyPush(history: []u32, len: *usize, token: u32) void {
 /// Bounded: `pos` walks from `hist.len - pattern.len - 1` down to 0.
 /// Returns the continuation index `pos + pattern.len` (always > 0 and
 /// < hist.len) when the latest match has a following token, else null.
+///
+/// The scan jumps candidate positions with `nextCandidate`, which skips
+/// positions whose first token cannot start `pattern`. For patterns whose
+/// first token repeats (e.g. all same token) no position is skipped, so the
+/// worst case stays the same rightmost scan.
 fn findLatestContinuation(hist: []const u32, pattern: []const u32) ?usize {
     const n = pattern.len;
     if (n == 0) return null;
     if (hist.len < n + 1) return null;
+    const first = pattern[0];
     var pos: usize = hist.len - n;
     while (pos > 0) {
-        pos -= 1;
-        if (std.mem.eql(u32, hist[pos .. pos + n], pattern)) {
+        pos = prevOccurrence(hist[0..pos], first) orelse return null;
+        if (n == 1 or std.mem.eql(u32, hist[pos .. pos + n], pattern)) {
             const cont_pos = pos + n;
             std.debug.assert(cont_pos > 0);
             std.debug.assert(cont_pos < hist.len);
             return cont_pos;
         }
+    }
+    return null;
+}
+
+/// Index of the last `needle` in `buf`, or null. Scans backwards so the
+/// rightmost-first search above can jump straight to candidate starts
+/// instead of testing every position.
+fn prevOccurrence(buf: []const u32, needle: u32) ?usize {
+    var i: usize = buf.len;
+    while (i > 0) {
+        i -= 1;
+        if (buf[i] == needle) return i;
     }
     return null;
 }

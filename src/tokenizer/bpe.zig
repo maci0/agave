@@ -666,7 +666,11 @@ pub const BpeTokenizer = struct {
         if (text.len == 0) return try self.allocator.alloc(u32, 0);
         var result: std.ArrayList(u32) = .empty;
         errdefer result.deinit(self.allocator);
-        try result.ensureTotalCapacity(self.allocator, text.len);
+        // Upper bound on token count is text.len, but reserving all of it
+        // over-allocates about 4x for typical text (multi-byte tokens). Start
+        // at half and let ArrayList growth (doubling) cover the rare
+        // byte-per-token worst case with one extra realloc.
+        try result.ensureTotalCapacity(self.allocator, text.len / 2);
 
         // Split by special tokens first
         var segments: std.ArrayList([]const u8) = .empty;
@@ -990,7 +994,8 @@ pub const BpeTokenizer = struct {
         std.debug.assert(self.spm_trie.built);
         var result: std.ArrayList(u32) = .empty;
         errdefer result.deinit(self.allocator);
-        try result.ensureTotalCapacity(self.allocator, text.len);
+        // See encode(): text.len is a loose upper bound (one token per byte).
+        try result.ensureTotalCapacity(self.allocator, text.len / 2);
 
         // When add_dummy_prefix is true (traditional SPM), the first word and
         // every word after whitespace/special tokens/newlines gets a ▁ prefix.
