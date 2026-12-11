@@ -386,7 +386,7 @@ Modes via `--spec-mode` (including `auto`, `none`, and `medusa` alias for `mtp`)
 | `spec_decode.zig` | Orchestrator: all draft/verify modes, adaptive K, FR-Spec masking, EAGLE/MLP/Lookahead drafting, DSpark confidence trim, DFlash2 ingest |
 | `caps.zig` | Per-mode provider requirements; missing provider is a named wait, not a crash in `forward_tree` |
 | `ddtree.zig` | DDTree tree construction: best-first heap, compile, acceptance walk |
-| `ngram.zig` | N-gram, SharedNgramPool (server cross-request), SuffixState (10k cache), LookaheadState (Jacobi) |
+| `ngram.zig` | N-gram, SharedNgramPool (cross-request pool type; server slots only clear it, never speculate), SuffixState (10k per-request cache), LookaheadState (Jacobi) |
 | `pflash.zig` | PFlash speculative prefill: block scoring, alpha-threshold selection, compressed prefill |
 | `dflash2.zig` | DFlash2 block-diffusion draft kernels (parallel block + candidate path selector); model wrapper is `src/models/dflash2.zig` |
 
@@ -404,7 +404,7 @@ Modes via `--spec-mode` (including `auto`, `none`, and `medusa` alias for `mtp`)
 | `ddtree` | Separate draft model, tree-based | Optional (self-draft) |
 | `self` | Target model with layer skip | No |
 | `ngram` | Output history ring buffer | No |
-| `suffix` | Cross-request suffix cache (10k tokens) | No |
+| `suffix` | Per-request suffix cache (10k tokens) | No |
 | `lookahead` | Jacobi parallel branch exploration | No |
 | `mtp` | Built-in MTP prediction heads | MTP heads (`waiting for mtp` if missing) |
 | `medusa` | Built-in Medusa MLP heads (MTP alias) | MTP heads |

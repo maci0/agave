@@ -381,8 +381,8 @@ agave model-mtp.gguf --spec-mode mtp "What is quantum computing?"
 # With custom draft depth
 agave model-mtp.gguf --spec-mode mtp --spec-tokens 1 "Hello"
 
-# Server mode (transparent to API clients)
-agave model-mtp.gguf --spec-mode mtp --serve
+# Server mode has no speculative decoding: `--serve` warns and discards
+# --spec-mode/--draft-model (single-token scheduled generation only).
 ```
 
 MTP GGUFs must include `nextn` tensors ("-MTP" in filename, e.g., `Qwen3.5-9B-MTP-Q4_K_M.gguf`). Standard GGUFs without them report `n_mtp_layers=0` and fall back to single-token decode.

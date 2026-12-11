@@ -285,7 +285,7 @@ sdpaPaged(q, kv_view, k_new, v_new, output, nh, nkv, hd, scale, kv_type_k, kv_ty
 
 **Implementation:** [`src/backend/backend.zig`](../../src/backend/backend.zig) (`Backend.sdpaPaged`)
 
-Replaces flat `keys[t * kvd]` indexing with `block_table[t / block_size]` → physical block → `keys[pos_in_block * kvd]` over on-demand 16-token blocks, scaling memory with sequence length rather than max context. Implemented natively on all six backends (CPU thread-pool across query heads; GPU compute shaders on Metal, CUDA, Vulkan, ROCm, WebGPU) with no CPU fallback.
+Replaces flat `keys[t * kvd]` indexing with `block_table[t / block_size]` → physical block → `keys[pos_in_block * kvd]` over on-demand blocks (256 tokens per block in Agave models; `block_size` is a `PagedKvView` parameter, not a constant), scaling memory with sequence length rather than max context. Implemented natively on all six backends (CPU thread-pool across query heads; GPU compute shaders on Metal, CUDA, Vulkan, ROCm, WebGPU) with no CPU fallback.
 
 ```mermaid
 flowchart TD
@@ -298,7 +298,7 @@ flowchart TD
 
     Token["Logical token position t"]:::setup
     BlockIdx["Block table index\nblock_table[t / block_size]"]:::migration
-    PhysBlock["Physical block ID\n(16-token block, on-demand alloc)"]:::migration
+    PhysBlock["Physical block ID\n(256-token block, on-demand alloc)"]:::migration
     KVSlot["KV slot within block\nkeys[pos_in_block * kvd]"]:::migration
     SDPA["SDPA kernel\nattention output"]:::success
 
@@ -316,10 +316,10 @@ flowchart TD
 
     subgraph PhysPool["Physical KV pool (non-contiguous blocks)"]
         direction LR
-        P2["Block #2\ntokens 32-47"]:::sync
-        P4["Block #4\ntokens 0-15"]:::sync
-        P7["Block #7\ntokens 48-63"]:::sync
-        P11["Block #11\ntokens 16-31"]:::sync
+        P2["Block #2\ntokens 512-767"]:::sync
+        P4["Block #4\ntokens 0-255"]:::sync
+        P7["Block #7\ntokens 768-1023"]:::sync
+        P11["Block #11\ntokens 256-511"]:::sync
     end
 
     BlockIdx --> BlockTable

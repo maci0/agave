@@ -4,7 +4,7 @@
 
 **Time:** ~29 min
 
-> After this chapter you can explain draft/verify/accept, DDTree, self-speculative, EAGLE, MTP overview, and all 15 speculative decoding modes.
+> After this chapter you can explain draft/verify/accept, DDTree, self-speculative, EAGLE, MTP overview, and every `--spec-mode` value.
 
 Standard autoregressive decoding generates one token per forward pass. On large models, each pass takes tens of milliseconds, so generation rate is bottlenecked by model size rather than memory bandwidth. Speculative decoding avoids this by proposing multiple tokens with a cheap draft model and verifying them against the target model.
 
@@ -169,11 +169,11 @@ Next attempt after "Date\n5. ":
   Falls back to single-token decode
 ```
 
-Zero draft-weight memory overhead; the history buffer is 8 KB. In **server mode**, a thread-safe spinlock `SharedNgramPool` (~32 KB / 8,192 tokens) accumulates tokens across concurrent requests, providing warm-start drafts when local history misses.
+Zero draft-weight memory overhead; the per-request history buffer is 8 KB (2,048 tokens). `SharedNgramPool` (~32 KB / 8,192 tokens, spinlock-guarded) exists for cross-request sharing, but no server slot speculates today: the server only clears `global_pool`, and the CLI speculative loop runs with `global_pool == null` (`src/spec/ngram.zig`). Treat cross-request warm starts as unbuilt.
 
 ### Suffix Decoding (`--spec-mode suffix`)
 
-Like n-gram, with a larger cross-request cache (10,000 tokens), **exact suffix matching**, and **dynamic speculation depth** (longer matches propose more tokens).
+Like n-gram, with a larger per-request cache (10,000 tokens; `SuffixState.cache_capacity` in `src/spec/ngram.zig`), **exact suffix matching**, and **dynamic speculation depth** (longer matches propose more tokens).
 
 ```bash
 agave model.gguf --spec-mode suffix "Complete this function:"
@@ -321,8 +321,8 @@ src/spec/
 ├── ddtree.zig       , DDTree: heap, tree build, compile, acceptance walk
 ├── pflash.zig       , PFlash: block scoring, adaptive selection, compressed prefill
 ├── dflash2.zig      , DFlash2 block-diffusion draft kernels + path selector
-└── ngram.zig        , N-gram history + SharedNgramPool (server cross-request)
-                        SuffixState (10k cache, dynamic k)
+└── ngram.zig        , N-gram history + SharedNgramPool (cross-request type; unused by server slots)
+                        SuffixState (10k per-request cache, dynamic k)
                         LookaheadState (Jacobi branches)
 
 src/backend/kernels/cpu/
@@ -332,7 +332,7 @@ src/models/model.zig
 └── VTable: get_hidden_state, eagle_forward , EAGLE hidden-state conditioning
 ```
 
-Agave supports **15 speculative decoding modes**:
+The CLI accepts 17 `--spec-mode` values. `SpecMode` (`src/spec/caps.zig`) has 14 variants: `auto`, `medusa`, and `dflash` normalize at parse time in `src/main.zig` (`medusa` → `mtp`, `dflash` → `dflash2`, `auto` → `ddtree` with `--draft-model` else `ngram`), and `none` disables speculation. The table lists the 15 non-`none` values:
 
 | Mode | Flag | Draft source | Draft model needed? |
 |------|------|------|------|
@@ -341,7 +341,7 @@ Agave supports **15 speculative decoding modes**:
 | DDTree | `--spec-mode ddtree` | Draft model, tree | Yes |
 | Self | `--spec-mode self` | Layer-skipped target | No |
 | N-gram | `--spec-mode ngram` | History buffer (2048 tokens) | No |
-| Suffix | `--spec-mode suffix` | Cross-request exact match | No |
+| Suffix | `--spec-mode suffix` | Per-request exact match (10k-token history) | No |
 | Lookahead | `--spec-mode lookahead` | Jacobi parallel branches | No |
 | MTP | `--spec-mode mtp` | Built-in MTP heads | No (in model) |
 | Medusa | `--spec-mode medusa` | Built-in MLP heads | No (in model) |
@@ -743,23 +743,14 @@ See [Chapter 19: PFlash and Block Sparse Attention](19-pflash-and-block-sparse.m
 
 ## Server Mode
 
-All `--serve` API endpoints (OpenAI, Anthropic, Responses) support speculative decoding in streaming and non-streaming modes.
-
-```bash
-agave model.gguf --draft-model draft.gguf --serve
-agave model.gguf --draft-model draft.gguf --spec-mode ddtree --serve
-agave model.gguf --spec-mode self --serve
-agave model-mtp.gguf --spec-mode mtp --serve
-agave model.gguf --spec-mode suffix --serve           # shared pool auto-enabled
-agave model.gguf --spec-mode ngram --serve            # cross-request history
-```
+Speculative decoding is CLI-only. `--serve` routes every request through the continuous-batching scheduler with single-token generation, so `--draft-model`, `--spec-mode`, and `--pflash-scorer` have no effect there: startup warns and discards them, and no draft or scorer model loads (`src/main.zig`). Do not pass them with `--serve` expecting server-side speculation.
 
 ```bash
 curl http://localhost:49453/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-Server mode runs the same speculative loop as CLI: draft prefill runs once per request, then accepted tokens stream in batches via SSE.
+Server requests stream one scheduled token at a time via SSE; there is no draft prefill or batched acceptance.
 
 ### References
 
@@ -778,7 +769,7 @@ Server mode runs the same speculative loop as CLI: draft prefill runs once per r
 - **Skip rollback on full acceptance (`A = K`).** Both caches are already consistent at `P + K`; calling `setKvSeqLen()` anyway risks an off-by-one (`P + K + 1`) bonus-token corruption that surfaces only after many full-acceptance rounds.
 - **Suffix mode uses `is_self_draft` (DS4 case study).** Without `--draft-model`, `target.ptr == draft_model.ptr` routes through `is_self_draft`, accepting all drafts without verification and running one `forward()` for the bonus token. DS4 requires this because `forwardTree` (no Hyper Connections, shared experts only) gets 0% acceptance against the full model.
 - **Expert budget during fallback is the top lever for SSD-streamed MoE.** In suffix mode, ~75% of rounds are zero-draft fallbacks running a full `forward()` over routed experts. Cutting the fallback expert budget from 6→3 halves SSD reads on those rounds (+66% decode throughput on DS4, 141GB MLX 4-bit on NVMe). Keep a higher budget (4) for the bonus forward after successful suffix rounds, since its output drives subsequent matches.
-- **Filter special tokens from suffix history.** Chat template tokens (`<｜Assistant｜>`, `</think>`) in suffix history cause formatting echoes. Filter IDs ≥ 128000 (or the model's special-token range) before insertion; see `special_token_start` in `main.zig`.
+- **Filter special tokens from suffix history.** Chat template tokens (`<｜Assistant｜>`, `</think>`) in suffix history cause formatting echoes. Filter by membership in the tokenizer's loaded special-token table (`tok.isSpecialId(tid)` in `src/main.zig`), not by ID range: specials are not always at the top of the ID range (Gemma's `<start_of_turn>` sits at 105).
 
 ---
 
@@ -807,9 +798,9 @@ Server mode runs the same speculative loop as CLI: draft prefill runs once per r
 - **RAG (Retrieval-Augmented Generation)**: Pipeline that retrieves documents into the prompt for grounded generation.
 - **rejection sampling**: Accepts drafts with probability min(1, p_target/p_draft) to preserve the target distribution during stochastic decoding.
 - **self-speculative decoding**: Drafting with the target model itself by skipping middle layers.
-- **SharedNgramPool**: Thread-safe ~32 KB pool accumulating tokens across concurrent server requests for cross-request n-gram drafts.
+- **SharedNgramPool**: Thread-safe ~32 KB pool type for cross-request n-gram drafts; server slots do not push to it today (they only clear it), so cross-request warm starts are unbuilt.
 - **speculative decoding**: Using a cheap draft to propose multiple tokens verified by a larger target model.
-- **suffix decoding**: Exact suffix matching over a 10,000-token cross-request cache with dynamic depth.
+- **suffix decoding**: Exact suffix matching over a 10,000-token per-request cache with dynamic depth.
 - **target model**: Full model that verifies drafts and produces the final output.
 - **tree attention**: Modified SDPA where each tree node attends only to prefix tokens and its tree ancestors.
 - **TTFT (Time To First Token)**: Latency from request arrival to first emitted token.

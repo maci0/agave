@@ -190,9 +190,9 @@ flowchart LR
     classDef danger    fill:#e8c3c3,stroke:#c05c5c,color:#4a1c1c
     classDef optional  fill:#d2bcb6,stroke:#a97f75,color:#3d2520
 
-    L0["Positions 0-15"]:::setup
-    L1["Positions 16-31"]:::setup
-    L2["Positions 32-47"]:::setup
+    L0["Positions 0-255"]:::setup
+    L1["Positions 256-511"]:::setup
+    L2["Positions 512-767"]:::setup
     BT0["slot 0 → block 4"]:::migration
     BT1["slot 1 → block 1"]:::migration
     BT2["slot 2 → block 7"]:::migration
@@ -201,7 +201,7 @@ flowchart LR
     B7["Block 7\n(active)"]:::sync
     BX["Block 2, 3, 5, 6…\n(free, available)"]:::success
 
-    subgraph Logical["Logical sequence (Request A, 48 tokens)"]
+    subgraph Logical["Logical sequence (Request A, 768 tokens)"]
         L0
         L1
         L2
@@ -227,7 +227,7 @@ flowchart LR
 
 **Contiguous allocation waste:** Without paging, each sequence pre-allocates max_ctx. A 50-token response with max_ctx=4096 wastes 99% of its buffer, and 10 concurrent requests reserve 10 × 4096 × 128 KB/token = 5 GB for 50 MB of actual use because contiguous caches cannot reclaim unused space.
 
-[PagedAttention (Kwon et al., 2023)](https://arxiv.org/abs/2309.06180) splits the cache into fixed-size **blocks** (default 16 positions) allocated on demand:
+[PagedAttention (Kwon et al., 2023)](https://arxiv.org/abs/2309.06180) splits the cache into fixed-size **blocks** allocated on demand. Agave models pass `paged_block_size = 256` (`gemma4.zig`, `qwen35.zig`, `diffusion_gemma.zig`, `llama4.zig`); the paper's 16-position default is not used here:
 
 ```
 physical_block = block_table[position / block_size]
@@ -242,7 +242,7 @@ Benefits:
 
 Each `CacheBlock` tracks `keys`, `values`, `used` count, `ref_count` (sharing), and `access_count` (eviction).
 
-**Paged SDPA:** The CPU SDPA kernel reads non-contiguous 16-token blocks through `PagedKvView`, iterating the block table to gather K/V, score attention, and accumulate weighted values so memory scales with actual sequence length rather than max context.
+**Paged SDPA:** The CPU SDPA kernel reads non-contiguous blocks (256 tokens per block in the models above) through `PagedKvView`, iterating the block table to gather K/V, score attention, and accumulate weighted values so memory scales with actual sequence length rather than max context.
 
 ## RadixAttention
 
@@ -302,7 +302,7 @@ Request B path: root → "You are helpful." → " Tell me a" → " joke." → "W
                         computed once, reused by both requests
 
 Eviction (planned): Shared blocks (ref_count > 1) will be weighted 100× against eviction to preserve reuse, tracking infrastructure is in place but policy dispatch is not yet deployed.
-Benefit: 3 shared blocks = 48 positions × 2 requests = 96 positions saved
+Benefit: 3 shared blocks = 768 positions × 2 requests = 1536 positions saved
 ```
 
 Scheduler-layer operations (never on the token-generation hot path):
