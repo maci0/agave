@@ -779,6 +779,29 @@ test "Metrics: recordRequest increments counter" {
     try std.testing.expectEqual(@as(u64, 3), metrics.requests_total.load(.monotonic));
 }
 
+const simple_counter_cases = [_]struct {
+    record: *const fn (*Metrics) void,
+    counter: []const u8,
+    calls: u64,
+}{
+    .{ .record = Metrics.recordCompletion, .counter = "requests_completed", .calls = 3 },
+    .{ .record = Metrics.recordCancellation, .counter = "requests_cancelled", .calls = 2 },
+    .{ .record = Metrics.recordFailure, .counter = "requests_failed", .calls = 1 },
+    .{ .record = Metrics.recordAuthFailure, .counter = "requests_auth_failed", .calls = 2 },
+    .{ .record = Metrics.recordRateLimit, .counter = "requests_rate_limited", .calls = 1 },
+    .{ .record = Metrics.recordConnectionRejection, .counter = "connections_rejected", .calls = 3 },
+    .{ .record = Metrics.recordTimeout, .counter = "requests_timeout", .calls = 1 },
+    .{ .record = Metrics.recordSchedulerError, .counter = "scheduler_errors", .calls = 2 },
+};
+
+test "Metrics: simple counters increment by one per call" {
+    inline for (simple_counter_cases) |case| {
+        var metrics = Metrics{};
+        for (0..case.calls) |_| case.record(&metrics);
+        try std.testing.expectEqual(case.calls, @field(metrics, case.counter).load(.monotonic));
+    }
+}
+
 test "Metrics: recordLatency increments correct bucket" {
     var metrics = Metrics{};
 
@@ -956,32 +979,6 @@ test "Metrics: recordReplay leaves one-run totals intact on rerun" {
     try std.testing.expectEqual(@as(u64, 2), metrics.requests_replayed.load(.monotonic));
 }
 
-test "Metrics: recordCompletion increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_completed.load(.monotonic));
-    metrics.recordCompletion();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_completed.load(.monotonic));
-    metrics.recordCompletion();
-    metrics.recordCompletion();
-    try std.testing.expectEqual(@as(u64, 3), metrics.requests_completed.load(.monotonic));
-}
-
-test "Metrics: recordCancellation increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_cancelled.load(.monotonic));
-    metrics.recordCancellation();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_cancelled.load(.monotonic));
-    metrics.recordCancellation();
-    try std.testing.expectEqual(@as(u64, 2), metrics.requests_cancelled.load(.monotonic));
-}
-
-test "Metrics: recordFailure increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_failed.load(.monotonic));
-    metrics.recordFailure();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_failed.load(.monotonic));
-}
-
 test "Metrics: recordClientError increments counter without touching failed" {
     var metrics = Metrics{};
     metrics.recordClientError();
@@ -998,39 +995,6 @@ test "Metrics: updateSleeping sets gauge" {
     try std.testing.expectEqual(@as(u32, 0), metrics.sleeping.load(.monotonic));
 }
 
-test "Metrics: recordAuthFailure increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_auth_failed.load(.monotonic));
-    metrics.recordAuthFailure();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_auth_failed.load(.monotonic));
-    metrics.recordAuthFailure();
-    try std.testing.expectEqual(@as(u64, 2), metrics.requests_auth_failed.load(.monotonic));
-}
-
-test "Metrics: recordRateLimit increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_rate_limited.load(.monotonic));
-    metrics.recordRateLimit();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_rate_limited.load(.monotonic));
-}
-
-test "Metrics: recordConnectionRejection increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.connections_rejected.load(.monotonic));
-    metrics.recordConnectionRejection();
-    try std.testing.expectEqual(@as(u64, 1), metrics.connections_rejected.load(.monotonic));
-    metrics.recordConnectionRejection();
-    metrics.recordConnectionRejection();
-    try std.testing.expectEqual(@as(u64, 3), metrics.connections_rejected.load(.monotonic));
-}
-
-test "Metrics: recordTimeout increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.requests_timeout.load(.monotonic));
-    metrics.recordTimeout();
-    try std.testing.expectEqual(@as(u64, 1), metrics.requests_timeout.load(.monotonic));
-}
-
 test "Metrics: promote and conversation store failures accumulate" {
     var metrics = Metrics{};
     try std.testing.expectEqual(@as(u64, 0), metrics.kv_promote_failures.load(.monotonic));
@@ -1041,15 +1005,6 @@ test "Metrics: promote and conversation store failures accumulate" {
     try std.testing.expectEqual(@as(u64, 0), metrics.conv_store_save_failures.load(.monotonic));
     metrics.recordConvStoreSaveFailure();
     try std.testing.expectEqual(@as(u64, 1), metrics.conv_store_save_failures.load(.monotonic));
-}
-
-test "Metrics: recordSchedulerError increments counter" {
-    var metrics = Metrics{};
-    try std.testing.expectEqual(@as(u64, 0), metrics.scheduler_errors.load(.monotonic));
-    metrics.recordSchedulerError();
-    try std.testing.expectEqual(@as(u64, 1), metrics.scheduler_errors.load(.monotonic));
-    metrics.recordSchedulerError();
-    try std.testing.expectEqual(@as(u64, 2), metrics.scheduler_errors.load(.monotonic));
 }
 
 test "Metrics: updateKvTiers sets per-tier gauges" {

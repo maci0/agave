@@ -134,19 +134,16 @@ kernel void megakernel_qwen35_q4k(
             p.n_embd, p.n_tgs, p.rms_eps, shared, tgid, tid, tg_size);
 
         // ── 4. FFN: gate + up + SiLU*mul ─────────────────────────────────
-        // Gate GEMV: ff_gate = W_gate @ hidden2
         mega_gemv_q4k(hidden2, weights + lo.ffn_gate,
             ff_gate, p.n_ff, p.n_embd, shared, tgid, tid, tg_size);
         mega_grid_sync(&sync_ctrs[sync_idx++ % 32], p.n_tgs, tgid, tid);
         mega_sync_reset(&sync_ctrs[(sync_idx-1) % 32], tgid, tid);
 
-        // Up GEMV: ff_up = W_up @ hidden2
         mega_gemv_q4k(hidden2, weights + lo.ffn_up,
             ff_up, p.n_ff, p.n_embd, shared, tgid, tid, tg_size);
         mega_grid_sync(&sync_ctrs[sync_idx++ % 32], p.n_tgs, tgid, tid);
         mega_sync_reset(&sync_ctrs[(sync_idx-1) % 32], tgid, tid);
 
-        // SiLU activation: ff_gate = silu(ff_gate) * ff_up
         mega_silu_mul(ff_gate, ff_up, p.n_ff, tgid, tid, tg_size);
         mega_grid_sync(&sync_ctrs[sync_idx++ % 32], p.n_tgs, tgid, tid);
         mega_sync_reset(&sync_ctrs[(sync_idx-1) % 32], tgid, tid);

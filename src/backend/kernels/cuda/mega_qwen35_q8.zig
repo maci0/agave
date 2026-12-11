@@ -514,21 +514,18 @@ export fn megakernel_qwen35_q8_kernel(
         sync_idx += 1;
 
         // ── 4. FFN: gate + up + SiLU*mul ─────────────────────────
-        // Gate GEMV: ff_gate = W_gate @ hidden2
         const gate_off = readLayerOffset(layer_offsets, li, off_ffn_gate);
         gemvQ8Stage(hidden2, weights + gate_off, ff_gate, n_ff, n_embd);
         gridSync(&sync_ctrs[sync_idx % n_sync_slots]);
         gridSyncReset(&sync_ctrs[sync_idx % n_sync_slots]);
         sync_idx += 1;
 
-        // Up GEMV: ff_up = W_up @ hidden2
         const up_off = readLayerOffset(layer_offsets, li, off_ffn_up);
         gemvQ8Stage(hidden2, weights + up_off, ff_up, n_ff, n_embd);
         gridSync(&sync_ctrs[sync_idx % n_sync_slots]);
         gridSyncReset(&sync_ctrs[sync_idx % n_sync_slots]);
         sync_idx += 1;
 
-        // SiLU activation: ff_gate = silu(ff_gate) * ff_up
         siluMulStage(ff_gate, ff_up, n_ff);
         gridSync(&sync_ctrs[sync_idx % n_sync_slots]);
         gridSyncReset(&sync_ctrs[sync_idx % n_sync_slots]);
