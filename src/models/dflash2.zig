@@ -281,7 +281,12 @@ pub const DFlash2Model = struct {
             };
             const ids = try allocator.alloc(u32, self.n_layers);
             for (ids, 0..) |*id, i| {
-                id.* = @intFromFloat(@as(f32, @floatFromInt((i + 1) * num_target)) / @as(f32, @floatFromInt(self.n_layers + 1)));
+                // Integer division: f32 cannot represent (i+1)*num_target
+                // exactly once the product exceeds 2^24, shifting the
+                // sampled layer by one. u64 intermediate cannot overflow
+                // (both factors are u32).
+                const num: u64 = @as(u64, @intCast(i + 1)) * @as(u64, num_target);
+                id.* = @intCast(num / @as(u64, self.n_layers + 1));
             }
             self.target_layer_ids = ids;
         }

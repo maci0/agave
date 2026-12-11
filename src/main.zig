@@ -3265,7 +3265,10 @@ pub fn main(init: std.process.Init) !void {
             else
                 @intFromFloat(@ceil(kv_bytes_f));
             const model_bytes = disp_info.file_size_bytes;
-            const usable = if (avail_mem > model_bytes * 2) avail_mem - model_bytes * 2 else avail_mem / 4;
+            // `model_bytes * 2` wraps on a hostile >usize/2 file size and
+            // makes the comparison pass with a huge usable budget; compare
+            // in the halved domain instead (avail/2 > model <=> avail > 2*model).
+            const usable = if (avail_mem / 2 > model_bytes) avail_mem - model_bytes * 2 else avail_mem / 4;
             const kv_budget = std.math.mul(usize, usable, auto_ctx_kv_percent) catch std.math.maxInt(usize);
             const kv_cost = std.math.mul(usize, per_token_bytes, 100) catch std.math.maxInt(usize);
             const fit_ctx = if (per_token_bytes > 0 and per_token_bytes < max_kv_bytes_per_token)
@@ -3701,8 +3704,11 @@ fn initAndRun(
         };
         const ctx = if (cli.ctx_size > 0) cli.ctx_size else default_ctx_size;
         const vram_blocks: usize = @divCeil(@as(usize, ctx), block_size);
-        const ram_blocks: usize = if (has_ram and bytes_per_block > 0) (ram_gb * gib_bytes) / bytes_per_block else 0;
-        const ssd_blocks: usize = if (has_ssd and bytes_per_block > 0) (ssd_gb * gib_bytes) / bytes_per_block else 0;
+        // Budgets are u32 GiB from the CLI; `ram_gb * gib_bytes` wraps past
+        // ~16 TiB (u32 max * 2^30 overflows usize on 32-bit, and a wrapped
+        // product silently shrinks the tier). Saturate via checked mul.
+        const ram_blocks: usize = if (has_ram and bytes_per_block > 0) (std.math.mul(usize, ram_gb, gib_bytes) catch std.math.maxInt(usize)) / bytes_per_block else 0;
+        const ssd_blocks: usize = if (has_ssd and bytes_per_block > 0) (std.math.mul(usize, ssd_gb, gib_bytes) catch std.math.maxInt(usize)) / bytes_per_block else 0;
 
         tiered_cache_storage = TieredKvCache.initIo(
             allocator,

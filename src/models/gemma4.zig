@@ -474,12 +474,12 @@ pub const Gemma4Model = struct {
         const gl_rope_theta = getArchAny.f32_(f, arch, "rope.freq_base") orelse
             getArchAny.f32_(f, arch, "rope.freq_base_global") orelse
             f.getMetaF32("global_rope_theta") orelse default_gl_rope_theta;
-        const gl_partial_rotary = std.math.clamp(
-            getArchAny.f32_(f, arch, "rope.partial_rotary_factor") orelse
-                f.getMetaF32("partial_rotary_factor") orelse default_gl_partial_rotary,
-            0.0,
-            1.0,
-        );
+        const gl_partial_rotary = blk: {
+            const raw = getArchAny.f32_(f, arch, "rope.partial_rotary_factor") orelse
+                f.getMetaF32("partial_rotary_factor") orelse default_gl_partial_rotary;
+            // NaN raw: clamp returns 1.0 (full rotation) instead of none.
+            break :blk if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0;
+        };
         const gl_rope_dim = getArchAny.u32_(f, arch, "rope.dimension_count") orelse gl_head_dim;
 
         // MoE params, detect dense variants by checking for expert tensors.

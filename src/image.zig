@@ -372,14 +372,18 @@ pub fn resize(allocator: Allocator, src: []const u8, src_w: u32, src_h: u32, dst
     const scale_y: f64 = @as(f64, @floatFromInt(sh)) / @as(f64, @floatFromInt(dh));
     const scale_x: f64 = @as(f64, @floatFromInt(sw)) / @as(f64, @floatFromInt(dw));
     for (0..dh) |dy| {
-        const sy_f: f64 = (@as(f64, @floatFromInt(dy)) + 0.5) * scale_y - 0.5;
-        const sy0: usize = @intFromFloat(@max(0.0, @floor(sy_f)));
+        // Clamp the source coordinate to the valid range before splitting
+        // into tap + fraction: sampling outside [0, sh-1] with a negative
+        // fraction extrapolates (e.g. rows 100,200 upscaled 2x gave 75 at
+        // the top edge instead of the edge value 100).
+        const sy_f: f64 = std.math.clamp((@as(f64, @floatFromInt(dy)) + 0.5) * scale_y - 0.5, 0.0, @as(f64, @floatFromInt(sh - 1)));
+        const sy0: usize = @intFromFloat(@floor(sy_f));
         const sy1: usize = @min(sy0 + 1, sh - 1);
         const fy: f64 = sy_f - @as(f64, @floatFromInt(sy0));
 
         for (0..dw) |dx| {
-            const sx_f: f64 = (@as(f64, @floatFromInt(dx)) + 0.5) * scale_x - 0.5;
-            const sx0: usize = @intFromFloat(@max(0.0, @floor(sx_f)));
+            const sx_f: f64 = std.math.clamp((@as(f64, @floatFromInt(dx)) + 0.5) * scale_x - 0.5, 0.0, @as(f64, @floatFromInt(sw - 1)));
+            const sx0: usize = @intFromFloat(@floor(sx_f));
             const sx1: usize = @min(sx0 + 1, sw - 1);
             const fx: f64 = sx_f - @as(f64, @floatFromInt(sx0));
 
@@ -623,6 +627,32 @@ test "resize 2x2 to 1x1 averages pixels" {
     try std.testing.expectApproxEqAbs(@as(f32, 127.5), @as(f32, @floatFromInt(result[0])), 2.0);
     try std.testing.expectApproxEqAbs(@as(f32, 127.5), @as(f32, @floatFromInt(result[1])), 2.0);
     try std.testing.expectApproxEqAbs(@as(f32, 127.5), @as(f32, @floatFromInt(result[2])), 2.0);
+}
+
+test "resize upscale clamps outside taps to the edge pixel" {
+    // 2x2 -> 4x4: the corner destination centers fall outside the source
+    // grid (sy_f = -0.25). Extrapolating gives 100*1.25 - 200*0.25 = 75 at
+    // the top edge instead of the edge value 100; clamping keeps 100.
+    const allocator = std.testing.allocator;
+    const src = [_]u8{
+        100, 100, 100,
+        200, 200, 200,
+        200, 200, 200,
+        100, 100, 100,
+    };
+    const result = try resize(allocator, &src, 2, 2, 4, 4);
+    defer allocator.free(result);
+    // Corners reproduce the nearest source pixel, clamped to the edge:
+    // (0,0)=100, (3,0)=200, (0,3)=200, (3,3)=100. Without the clamp the
+    // top-left corner extrapolated to 75 instead of 100.
+    try std.testing.expectEqual(@as(u8, 100), result[0 * 3]);
+    try std.testing.expectEqual(@as(u8, 200), result[3 * 3]);
+    try std.testing.expectEqual(@as(u8, 200), result[12 * 3]);
+    try std.testing.expectEqual(@as(u8, 100), result[15 * 3]);
+    // Interior still interpolates: pixel (1,1) blends all four source
+    // pixels at (0.25,0.25): 0.5625*100 + 0.1875*200 + 0.1875*200 + 0.0625*100
+    // = 137.5, rounded to 138.
+    try std.testing.expectEqual(@as(u8, 138), result[(1 * 4 + 1) * 3]);
 }
 
 test "resize identity (same dimensions)" {

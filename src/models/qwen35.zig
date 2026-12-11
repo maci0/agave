@@ -303,7 +303,9 @@ pub const Qwen35Model = struct {
         self.rope_dim = f.getArchU32(arch, "rope.dimension_count") orelse blk: {
             // SafeTensors: compute from head_dim × partial_rotary_factor
             if (f.getArchF32(arch, "partial_rotary_factor")) |raw_prf| {
-                const prf = std.math.clamp(raw_prf, 0.0, 1.0);
+                // NaN prf: clamp returns the max bound (1.0), silently
+                // rotating the full head instead of none. Reject to 0.
+                const prf = if (std.math.isFinite(raw_prf)) std.math.clamp(raw_prf, 0.0, 1.0) else 0;
                 break :blk @intFromFloat(@floor(@as(f32, @floatFromInt(self.head_dim)) * prf));
             }
             break :blk self.head_dim;

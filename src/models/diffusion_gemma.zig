@@ -225,12 +225,12 @@ pub const DiffusionGemmaModel = struct {
             f.getMetaU32("global_head_dim") orelse default_gl_head_dim;
         self.gl_rope_theta = f.getMetaF32("text_config.global_rope_theta") orelse
             f.getMetaF32("global_rope_theta") orelse default_gl_rope_theta;
-        self.gl_partial_rotary = std.math.clamp(
-            f.getMetaF32("text_config.partial_rotary_factor") orelse
-                f.getMetaF32("partial_rotary_factor") orelse default_gl_partial_rotary,
-            0.0,
-            1.0,
-        );
+        self.gl_partial_rotary = blk: {
+            const raw = f.getMetaF32("text_config.partial_rotary_factor") orelse
+                f.getMetaF32("partial_rotary_factor") orelse default_gl_partial_rotary;
+            // NaN raw: clamp returns 1.0 (full rotation) instead of none.
+            break :blk if (std.math.isFinite(raw)) std.math.clamp(raw, 0.0, 1.0) else 0;
+        };
         self.gl_rope_dim = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
 
         // MoE.
