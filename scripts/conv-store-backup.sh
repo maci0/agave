@@ -115,6 +115,21 @@ chmod_path() {
     chmod "$mode" "$path"
 }
 
+# Flush `path` (a file or a directory) to disk. GNU coreutils sync and
+# busybox sync take an operand and flush only it; BSD/macOS sync takes no
+# operand at all, and passing one is an error there. Probed once instead of
+# guessed from uname, like the stat flavor below. The fallback is a bare
+# sync, which flushes every filesystem, so it covers the operand's file too,
+# at the cost of flushing more than this backup's copy. The probe target is
+# `.`, which always exists and needs no cleanup.
+sync_path() {
+    local path="$1"
+    if sync -- "$path" 2>/dev/null; then
+        return 0
+    fi
+    sync
+}
+
 note() {
     echo "conv-store-backup: $*"
 }
@@ -534,9 +549,9 @@ copy_atomic() {
     if ! command -v sync >/dev/null 2>&1; then
         die "no sync command available; cannot flush $dest.tmp to disk (install coreutils or busybox)"
     fi
-    sync "$dest.tmp" || die "could not flush $dest.tmp to disk"
+    sync_path "$dest.tmp" || die "could not flush $dest.tmp to disk"
     mv -- "$dest.tmp" "$dest" || die "rename $dest.tmp -> $dest failed"
-    sync -- "$(dirname -- "$dest")" || die "could not flush the directory holding $dest"
+    sync_path "$(dirname -- "$dest")" || die "could not flush the directory holding $dest"
 }
 
 # True when this kind already carries these bytes in the tier.

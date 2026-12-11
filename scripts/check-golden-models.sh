@@ -17,11 +17,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # Hosted runners have no weights; self-hosted / manual runs must provide models/.
-# `find` on a missing models/ prints nothing, so grep fails and the error
-# below fires. grep reads a process substitution, not a pipe: with
-# `set -o pipefail`, grep -q closing the pipe early can SIGPIPE find and make
-# the pipeline report failure even though a match was found.
-if ! grep -q . < <(find models -type f \( -name '*.gguf' -o -name '*.GGUF' \) -print -quit 2>/dev/null); then
+# `find` on a missing models/ prints nothing, so the error below fires. A
+# read loop with an early break, not `find -quit` (a GNU extension BSD/macOS
+# find rejects, which would report no models even when present on the macOS
+# Metal golden leg) and not a pipe into grep/head: with `set -o pipefail`,
+# the reader closing the pipe early can SIGPIPE find and make the pipeline
+# report failure even though a match was found. Reading from a process
+# substitution keeps any such SIGPIPE in the subshell.
+found_model=0
+while IFS= read -r _model_path; do
+    found_model=1
+    break
+done < <(find models -type f \( -name '*.gguf' -o -name '*.GGUF' \) -print 2>/dev/null)
+if [[ "$found_model" -ne 1 ]]; then
     echo "::error::Golden tests need at least one .gguf under models/. Re-dispatch with the 'runner' input set to a self-hosted label whose checkout has ./models mounted; GitHub-hosted runners never have weights."
     exit 1
 fi
