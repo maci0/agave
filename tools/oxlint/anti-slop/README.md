@@ -7,7 +7,16 @@ Custom oxlint rules loaded by `.oxlintrc.json` via `jsPlugins[].specifier: ./too
 
 ## Local patches
 
-None (unmodified upstream).
+Two minimal, behaviour-preserving edits so the vendored sources typecheck
+under this repo's `tsconfig.json` (which includes this directory):
+
+- `rules/no-runtime-typeof.ts`: `option.allowInTypeGuards` becomes
+  `option["allowInTypeGuards"]` (TS4111: index-signature access).
+- `shared/dictionary-types.ts`: the `unsafeMembers[0]` ternary binds
+  `first` and checks `first !== undefined` (TS2322 under
+  `noUncheckedIndexedAccess`).
+
+Everything else is unmodified upstream.
 
 ## Pinning
 

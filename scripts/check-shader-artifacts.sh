@@ -65,6 +65,7 @@ shopt -u nullglob
 for committed in "${committed_ptx[@]}"; do
     name="$(basename "$committed")"
     if [[ "$name" == "fused_ffn_q8_0_sm120.ptx" ]]; then
+        echo "SKIP (allowlisted orphan, no source): src/backend/kernels/cuda/$name"
         continue
     fi
     if [[ ! -f "$SCRATCH/ptx-out/ptx/$name" ]]; then

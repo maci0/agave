@@ -42,8 +42,10 @@ for suite in "${suites[@]}"; do
         echo "test-python: missing suite $suite" >&2
         exit 1
     fi
+    suite_start=$SECONDS
     echo "test-python: $suite"
     python3 "$suite"
+    echo "test-python: $suite took $((SECONDS - suite_start))s"
 done
 
 echo "test-python: ${#suites[@]} suite(s) passed"

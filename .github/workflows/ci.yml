@@ -18,6 +18,16 @@ on:
       # Re-inclusion after the '**/*.md' and 'docs/**' it overrides, same
       # ordering rule as the notices negation above.
       - '!docs/KERNELS.md'
+      # fmt-check's SBOM/notices/pins legs read install pins out of markdown
+      # and code in ignored trees: docs/DS4_BENCHMARK.md (`uv tool install`
+      # line), research/kernels/tilelang/README.md (`uv pip install` pin) and
+      # docs/render-diagrams.mjs (`bun add -g` lines). Ignoring them let a
+      # range pin or a version bump there pass green here while the same
+      # checks fail locally and in `zig build check`. Re-inclusion after the
+      # '**/*.md' / 'docs/**' they override, same ordering rule as above.
+      - '!docs/DS4_BENCHMARK.md'
+      - '!research/kernels/tilelang/README.md'
+      - '!docs/render-diagrams.mjs'
       - 'LICENSE'
       - '.planning/**'
   pull_request:
@@ -27,6 +37,9 @@ on:
       - '!THIRD_PARTY_NOTICES.md'
       - 'docs/**'
       - '!docs/KERNELS.md'
+      - '!docs/DS4_BENCHMARK.md'
+      - '!research/kernels/tilelang/README.md'
+      - '!docs/render-diagrams.mjs'
       - 'LICENSE'
       - '.planning/**'
   workflow_dispatch:
