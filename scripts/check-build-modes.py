@@ -5,12 +5,14 @@ Section 4 of the build review: a command that takes a timing, benchmark or
 profile figure must run the shipped (ReleaseFast) binary, and a bare
 `zig test` defaults to Debug, which miscompiles or mismeasures where the
 suite needs ReleaseSafe. This checks the commands CI and scripts actually
-run, not prose: every shell or YAML `zig test` invocation names an optimize
-mode, every Python argv-form `zig test` does too, and no timing command
-names `agave-debug`. The binaries themselves still warn (src/main.zig,
-src/micro_bench.zig) and perf-gate.py still refuses non-ReleaseFast
-answers; this guard keeps a new call site from quietly producing an
-unoptimized figure before it reaches those gates.
+run, not prose: every shell or YAML `zig test` invocation names a non-Debug
+optimize mode, every Python argv-form `zig test` does too (argv may wrap
+across physical lines), and no timing command names `agave-debug` in shell
+or Python argv form. Shell variable indirection (`BIN=...agave-debug;
+$BIN ... --benchmark`) is not chased: no such call site exists, and the
+binaries themselves warn outside ReleaseFast. perf-gate.py still refuses
+non-ReleaseFast answers; this guard keeps a new call site from quietly
+producing an unoptimized figure before it reaches those gates.
 
 Run directly: `python3 scripts/check-build-modes.py`
 Wired into `zig build check`.
@@ -18,6 +20,7 @@ Wired into `zig build check`.
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -42,8 +45,10 @@ DEBUG_BINARY = "agave-debug"
 # separator, `$(`, `run:` or `=`. Prose mentions (docstrings, comments)
 # do not match. Comments are stripped first.
 SHELL_TEST_RE = re.compile(r"(?:^|[\s;|&(\$=:])zig\s+test\b")
-# Python argv form: ["zig", "test", ...] or ['zig', 'test', ...].
-PY_TEST_RE = re.compile(r"""\[["']zig["']\s*,\s*["']test["']""")
+# Modes that satisfy the guard. -ODebug is the bare-`zig test` default the
+# guard exists to refuse (GCC 16 .sframe link break, no safety checks the
+# suite relies on), so naming it must not clear an invocation.
+NAMED_MODES = ("-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall")
 
 
 def strip_comment(line: str) -> str:
@@ -54,7 +59,7 @@ def strip_comment(line: str) -> str:
 
 
 def has_mode(text: str) -> bool:
-    if any(mode in text for mode in ("-OReleaseSafe", "-ODebug", "-OReleaseFast", "-OReleaseSmall")):
+    if any(mode in text for mode in NAMED_MODES):
         return True
     return "zig build" in text and " test" in text
 
@@ -82,22 +87,64 @@ def _logical_lines(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _python_violations(text: str, rel: str) -> list[str] | None:
+    """Violations from literal Python argv lists, or None if unparseable.
+
+    An AST walk sees a wrapped list whole (continuation lines included) and
+    never mistakes prose or a comment for an argv list. Only literal string
+    elements count: a list built from variables (``[bin, ...]``) is not
+    judged, so a variable holding the shipped binary cannot false-positive.
+    """
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.List) or not node.elts:
+            continue
+        parts: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                parts.append(elt.value)
+            else:
+                parts.append("")
+        lineno = node.lineno
+        snippet = ast.get_source_segment(text, node) or ""
+        snippet = " ".join(snippet.split())[:120]
+        if len(parts) >= 2 and parts[0] == "zig" and parts[1] == "test" and not has_mode(" ".join(parts)):
+            errors.append(f"{rel}:{lineno}: bare zig test argv defaults to Debug; name -OReleaseSafe: {snippet}")
+        joined = " ".join(parts)
+        if any(flag in p for p in parts for flag in TIMING_FLAGS) and DEBUG_BINARY in parts[0]:
+            errors.append(
+                f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "
+                f"not the shipped ReleaseFast agave: {snippet}"
+            )
+        if DEBUG_BINARY in parts[0] and "agave-bench" in joined:
+            errors.append(f"{rel}:{lineno}: benchmark via {DEBUG_BINARY}: {snippet}")
+    return errors
+
+
 def violations_for(path: Path, rel: str) -> list[str]:
     text = path.read_text(encoding="utf-8", errors="replace")
     errors: list[str] = []
     is_python = path.suffix == ".py"
+    if is_python:
+        found = _python_violations(text, rel)
+        if found is not None:
+            return found
     raw_lines = text.splitlines()
     # Shell/YAML invocations may wrap across `\`-continued lines; judge the
-    # joined logical line. Python argv stays per physical line.
-    indexed: list[tuple[int, str]] = list(enumerate(raw_lines, 1)) if is_python else _logical_lines(raw_lines)
+    # joined logical line so a mode flag on a continuation line belongs to
+    # its invocation. A Python file that does not parse falls back to the
+    # shell scan below.
+    indexed = _logical_lines(raw_lines)
     for lineno, raw in indexed:
         line = raw if is_python else strip_comment(raw)
         if not line.strip():
             continue
         snippet = raw.strip()[:120]
         if is_python:
-            if PY_TEST_RE.search(line) and not has_mode(line):
-                errors.append(f"{rel}:{lineno}: bare zig test argv defaults to Debug; name -OReleaseSafe: {snippet}")
             continue
         for match in SHELL_TEST_RE.finditer(line):
             # Judge the rest of this invocation only: a mode flag belonging

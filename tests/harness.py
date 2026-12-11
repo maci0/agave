@@ -279,6 +279,7 @@ class RunResult:
     exit_code: int = 0
     command: str = ""
     correctness: str = ""  # "match", "mismatch", "no_golden", ""
+    build_mode: str = ""  # binary optimize mode from --json; "" = unknown (non-JSON fallback)
     kv_type_k: str = ""  # KV key cache type (empty = default f16)
     kv_type_v: str = ""  # KV value cache type (empty = default f16)
 
@@ -650,12 +651,28 @@ def run_inference(
                 raw_output = data.get("output", "")
                 result.output_text = raw_output if isinstance(raw_output, str) else str(raw_output)
                 result.tokens_generated = data.get("tokens", 0)
+                result.build_mode = str(data.get("build_mode", ""))
                 result.tokens_per_sec = data.get("tok_per_sec", 0.0)
+                # A tok/s figure is only comparable from the shipped mode.
+                # perf-gate.py already refuses other modes for --benchmark;
+                # the generic --json path must refuse too, or a debug build
+                # handed to this harness records a slow-looking "pass".
+                recorded_mode = result.build_mode
+                if recorded_mode and recorded_mode != "ReleaseFast":
+                    result.status = "error"
+                    result.error_message = (
+                        f"refusing timing from non-shipped build_mode {recorded_mode!r} "
+                        f"({AGAVE_BIN}); rebuild ReleaseFast (zig build) before measuring, "
+                        "or run correctness-only checks without the perf figure"
+                    )
                 result.time_to_first_token_ms = data.get("prefill_ms", 0.0)
                 result.total_time_ms = data.get("gen_ms", 0.0)
                 result.load_time_ms = data.get("load_ms", 0.0)
 
-                # Basic correctness: output should be non-empty and coherent
+                # Basic correctness: output should be non-empty and coherent.
+                # A refused (non-shipped) timing stays refused even when the
+                # text itself is coherent or empty.
+                wrong_mode_error = result.error_message if result.status == "error" else ""
                 if not result.output_text.strip():
                     result.status = "fail"
                     result.error_message = "Empty output text"
@@ -664,6 +681,9 @@ def run_inference(
                     if coherence:
                         result.status = "fail"
                         result.error_message = f"Incoherent output: {coherence}"
+                if wrong_mode_error:
+                    result.status = "error"
+                    result.error_message = wrong_mode_error
 
             except json.JSONDecodeError:
                 # Fallback: try parsing human-readable output

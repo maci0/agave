@@ -54,7 +54,7 @@ const commands = [_]Command{
         .name = "run",
         .description = "Generate, serve, print model info, or benchmark. Invoked as agave [options] <model> [prompt], without the word run. A retry is not safe.",
         .effects = "non_idempotent",
-        .tail = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"model\",\"type\":\"string\"},{\"name\":\"arch\",\"type\":\"string\"},{\"name\":\"quant\",\"type\":\"string\"},{\"name\":\"backend\",\"type\":\"string\"},{\"name\":\"version\",\"type\":\"string\"},{\"name\":\"output\",\"type\":\"string\"},{\"name\":\"tokens\",\"type\":\"integer\"},{\"name\":\"tok_per_sec\",\"type\":\"number\"},{\"name\":\"prefill_tokens\",\"type\":\"integer\"},{\"name\":\"prefill_ms\",\"type\":\"integer\"},{\"name\":\"prefill_tok_per_sec\",\"type\":\"number\"},{\"name\":\"gen_ms\",\"type\":\"integer\"}]",
+        .tail = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"model\",\"type\":\"string\"},{\"name\":\"arch\",\"type\":\"string\"},{\"name\":\"quant\",\"type\":\"string\"},{\"name\":\"backend\",\"type\":\"string\"},{\"name\":\"version\",\"type\":\"string\"},{\"name\":\"output\",\"type\":\"string\"},{\"name\":\"build_mode\",\"type\":\"string\"},{\"name\":\"tokens\",\"type\":\"integer\"},{\"name\":\"tok_per_sec\",\"type\":\"number\"},{\"name\":\"prefill_tokens\",\"type\":\"integer\"},{\"name\":\"prefill_ms\",\"type\":\"integer\"},{\"name\":\"prefill_tok_per_sec\",\"type\":\"number\"},{\"name\":\"gen_ms\",\"type\":\"integer\"}]",
     },
 };
 

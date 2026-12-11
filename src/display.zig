@@ -855,7 +855,13 @@ pub const Display = struct {
         try jw.objectField("output");
         try jw.write(output_text);
 
-        // Stats
+        // Stats. build_mode rides beside the timing fields so a recorded
+        // tok/s figure names the mode that produced it, as --benchmark
+        // JSON and agave-bench JSON already do; a reader gating on
+        // tok_per_sec can refuse a non-shipped build instead of trusting
+        // its name.
+        try jw.objectField("build_mode");
+        try jw.write(build_mode);
         try jw.objectField("tokens");
         try jw.write(stats.token_count);
         try jw.objectField("tok_per_sec");

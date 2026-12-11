@@ -53,6 +53,28 @@ class TestZigTestMode(unittest.TestCase):
         errs = violations_for("x.py", 'subprocess.run(["zig", "test", "-OReleaseSafe", "src/x.zig"])\n')
         self.assertEqual([], errs)
 
+    def test_debug_mode_does_not_clear_shell_test(self) -> None:
+        errs = violations_for("x.sh", "zig test -ODebug tests/x.zig\n")
+        self.assertTrue(any("defaults" in e for e in errs), errs)
+
+    def test_debug_mode_does_not_clear_python_argv(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(["zig", "test", "-ODebug", "src/x.zig"])\n')
+        self.assertTrue(any("argv" in e for e in errs), errs)
+
+    def test_wrapped_python_argv_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run([\n "zig", "test", "src/x.zig"])\n')
+        self.assertTrue(any("argv" in e for e in errs), errs)
+
+    def test_wrapped_python_argv_mode_clears_it(self) -> None:
+        errs = violations_for("x.py", 'x = ["zig", "test",\n "-OReleaseSafe", "src/x.zig"]\n')
+        self.assertEqual([], errs)
+
+    def test_python_prose_and_variable_argv_are_not_judged(self) -> None:
+        prose = '# not an argv list: zig test in a comment\ns = "zig test in a string"\n'
+        self.assertEqual([], violations_for("x.py", prose))
+        errs = violations_for("x.py", 'bin = "zig-out/bin/agave-debug"\nsubprocess.run([bin, "m", "--profile"])\n')
+        self.assertEqual([], errs)
+
 
 class TestMultiCommandLine(unittest.TestCase):
     def test_bare_test_before_ampersand_is_flagged(self) -> None:
@@ -80,6 +102,18 @@ class TestTimingBinary(unittest.TestCase):
     def test_benchmark_on_debug_binary_is_flagged(self) -> None:
         errs = violations_for("x.sh", "./zig-out/bin/agave-debug model.gguf --benchmark\n")
         self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_python_benchmark_on_debug_binary_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(["./zig-out/bin/agave-debug", "m.gguf", "--benchmark"])\n')
+        self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_wrapped_python_benchmark_on_debug_binary_is_flagged(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run([\n"./zig-out/bin/agave-debug", "m", "--benchmark"])\n')
+        self.assertTrue(any("agave-debug" in e for e in errs), errs)
+
+    def test_python_profile_on_shipped_binary_passes(self) -> None:
+        errs = violations_for("x.py", 'subprocess.run(["./zig-out/bin/agave", "m.gguf", "--profile"])\n')
+        self.assertEqual([], errs)
 
 
 if __name__ == "__main__":
