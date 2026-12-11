@@ -2607,6 +2607,37 @@ test "vision writeDump replaces a longer earlier dump" {
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&short), got);
 }
 
+test "vision encode pooled bands match inline bits" {
+    // fullAttention splits heads across the pool; each head owns disjoint
+    // scores/attn_out rows, so pooled output must equal inline bit-for-bit.
+    // Two encoders over the same mock weights: a pool ignored by the pooled
+    // encoder would compare one-thread code with itself and pass, so the
+    // pool must actually be attached. Deterministic weights make any band
+    // offset (a head written late, a chunk boundary missed) visible.
+    const allocator = std.testing.allocator;
+    var threaded = Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(2);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const tv = try newTestQwenVit();
+    defer allocator.destroy(tv);
+    var inline_enc = try VisionEncoder.init(allocator, tv.mock.format(), .{ .cpu = &tv.cpu_be }, null);
+    defer inline_enc.deinit();
+    var pooled_enc = try VisionEncoder.init(allocator, tv.mock.format(), .{ .cpu = &tv.cpu_be }, &pool);
+    defer pooled_enc.deinit();
+
+    var pixels: [TestQwenVit.image * TestQwenVit.image * n_channels]u8 = undefined;
+    for (&pixels, 0..) |*p, i| p.* = @intCast(i * 37 % 256);
+    const out_inline = try inline_enc.encode(&pixels);
+    const buf_inline = try allocator.dupe(f32, out_inline);
+    defer allocator.free(buf_inline);
+    const out_pooled = try pooled_enc.encode(&pixels);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(buf_inline), std.mem.sliceAsBytes(out_pooled));
+}
+
 test "attention_chunk_size guard" {
     // Verify the chunk constant is reasonable: with chunk_size=64 and 4096 patches,
     // scores buffer is 16 * 64 * 4096 * 4 = 16MB (bounded, vs 1GB for full n^2).

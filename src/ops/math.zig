@@ -1105,6 +1105,63 @@ test "applyGelu lanes keep scalar bits, spare lanes untouched" {
     }
 }
 
+test "simdDotF32 lanes keep reference lane-order bits at odd sizes" {
+    // Pin the shipped lane order: eight accumulators by position i mod 8,
+    // @reduce(.Add) in lane order, scalar tail after. This differs from a
+    // left-to-right scalar sum by reassociation, but every caller uses this
+    // one function, so its order is the contract; a width/order change or a
+    // dropped tail element flips bits here while tolerance compares pass.
+    var prng = std.Random.DefaultPrng.init(2024);
+    const rand = prng.random();
+    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 37, 64 };
+    for (lens) |n| {
+        var a: [64]f32 = undefined;
+        var b: [64]f32 = undefined;
+        for (0..n) |i| {
+            a[i] = switch (rand.int(u8) % 10) {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0e20,
+                3 => 1.0e-20,
+                else => rand.float(f32) * 200.0 - 100.0,
+            };
+            b[i] = switch (rand.int(u8) % 8) {
+                0 => -1.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+        }
+        if (n > 16) {
+            a[0] = 1.0e20;
+            b[0] = 1.0;
+            a[8] = -1.0e20;
+            b[8] = 1.0;
+            a[n - 1] = 3.25;
+            b[n - 1] = -2.0;
+        }
+        var lanes: [8]f32 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            for (0..8) |lane| lanes[lane] = @mulAdd(f32, a[i + lane], b[i + lane], lanes[lane]);
+        }
+        var want: f32 = lanes[0];
+        for (1..8) |lane| want += lanes[lane];
+        while (i < n) : (i += 1) want += a[i] * b[i];
+        const got = simdDotF32(&a, &b, n);
+        try std.testing.expect(f32SameBits(want, got));
+    }
+    var x: [37]f32 = undefined;
+    for (&x) |*v| v.* = rand.float(f32) * 20.0 - 10.0;
+    var lanes2: [8]f32 = @splat(0.0);
+    var j: usize = 0;
+    while (j + 8 <= x.len) : (j += 8) {
+        for (0..8) |lane| lanes2[lane] = @mulAdd(f32, x[j + lane], x[j + lane], lanes2[lane]);
+    }
+    var want2: f32 = lanes2[0];
+    for (1..8) |lane| want2 += lanes2[lane];
+    while (j < x.len) : (j += 1) want2 += x[j] * x[j];
+    try std.testing.expect(f32SameBits(want2, simdDotF32(&x, &x, x.len)));
+}
+
 test "applyMinP lanes keep scalar bits on random and edge inputs" {
     var prng = std.Random.DefaultPrng.init(779);
     const rand = prng.random();
