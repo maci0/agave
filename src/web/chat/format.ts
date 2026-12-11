@@ -93,8 +93,15 @@ export const fmtMilliseconds = (ms: number, locales?: Locales): string =>
 export const truncateAnnounce = (text: string, maxChars: number): string => {
   const clusters = Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
   if (clusters.length <= maxChars) {return text;}
-  return `${clusters.slice(0, maxChars).join('')}...`;
+  return `${clusters.slice(0, maxChars).join('')}\u2026`;
 };
+
+/** A list of names as the locale joins them: `Intl.ListFormat` supplies the
+ *  conjunction and punctuation (`a, b and c` en, `a, b und c` de, `a وb` ar),
+ *  so a caller joins nothing with a hardcoded ", ". A single item passes
+ *  through and an empty list is empty, matching `join` on those inputs. */
+export const fmtList = (items: Array<string>, locales?: Locales): string =>
+  new Intl.ListFormat(locales, { type: 'conjunction' }).format(items);
 
 /** Digit zero of a script, for each decimal digit set a locale may write a
  *  number in. The zero runs contiguously to nine in every one of them (ASCII,

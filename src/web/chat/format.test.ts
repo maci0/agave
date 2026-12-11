@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { fmtBytes, fmtInt, fmtNum, fmtTokensPerSecond, localDateYmd, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
+import { fmtBytes, fmtInt, fmtList, fmtNum, fmtTokensPerSecond, localDateYmd, parseLocaleInt, parseLocaleNumber, truncateAnnounce, writingDirection } from './format';
 
 /** One user-perceived character spread over several code points. Truncating
  *  mid-cluster announces a lone ZWJ or half a flag, so each of these must come
@@ -26,22 +26,22 @@ const COMBINING_NFD = 'é';
 
 test('a ZWJ sequence is announced whole or not at all', () => {
   // Cut after one cluster the family must survive intact, not as "👨‍".
-  expect(truncateAnnounce(`${ZWJ_FAMILY} tail`, 1)).toBe(`${ZWJ_FAMILY}...`);
-  expect(truncateAnnounce(`${ZWJ_FAMILY} tail`, 1)).not.toBe('\u{1F468}‍...');
+  expect(truncateAnnounce(`${ZWJ_FAMILY} tail`, 1)).toBe(`${ZWJ_FAMILY}…`);
+  expect(truncateAnnounce(`${ZWJ_FAMILY} tail`, 1)).not.toBe('\u{1F468}‍…');
 });
 
 test('a regional-indicator pair is announced whole or not at all', () => {
-  expect(truncateAnnounce(`${REGIONAL_FLAG} tail`, 1)).toBe(`${REGIONAL_FLAG}...`);
+  expect(truncateAnnounce(`${REGIONAL_FLAG} tail`, 1)).toBe(`${REGIONAL_FLAG}…`);
 });
 
 test('a skin-tone modifier stays with its base', () => {
-  expect(truncateAnnounce(`${SKIN_TONE} tail`, 1)).toBe(`${SKIN_TONE}...`);
+  expect(truncateAnnounce(`${SKIN_TONE} tail`, 1)).toBe(`${SKIN_TONE}…`);
 });
 
 test('a combining mark stays with its base, in either spelling', () => {
-  expect(truncateAnnounce(`${COMBINING_NFD} tail`, 1)).toBe(`${COMBINING_NFD}...`);
+  expect(truncateAnnounce(`${COMBINING_NFD} tail`, 1)).toBe(`${COMBINING_NFD}…`);
   // NFC "é" is the same character and must truncate to itself, not "e".
-  expect(truncateAnnounce('é tail', 1)).toBe('é...');
+  expect(truncateAnnounce('é tail', 1)).toBe('é…');
 });
 
 test('text at or under the limit is returned untouched', () => {
@@ -52,8 +52,8 @@ test('text at or under the limit is returned untouched', () => {
 
 test('truncation cuts whole clusters across a mixed run', () => {
   const run = `${REGIONAL_FLAG}${ZWJ_FAMILY}cafe`;
-  expect(truncateAnnounce(run, 3)).toBe(`${REGIONAL_FLAG}${ZWJ_FAMILY}c...`);
-  expect(truncateAnnounce(run, 2)).toBe(`${REGIONAL_FLAG}${ZWJ_FAMILY}...`);
+  expect(truncateAnnounce(run, 3)).toBe(`${REGIONAL_FLAG}${ZWJ_FAMILY}c…`);
+  expect(truncateAnnounce(run, 2)).toBe(`${REGIONAL_FLAG}${ZWJ_FAMILY}…`);
   expect(truncateAnnounce(run, 6)).toBe(`${REGIONAL_FLAG}${ZWJ_FAMILY}cafe`);
 });
 
@@ -61,7 +61,7 @@ test('truncation cuts whole clusters across a mixed run', () => {
  *  stated about the characters that were kept rather than about the ellipsis. */
 const kept = (text: string, max: number): string => {
   const out = truncateAnnounce(text, max);
-  return out.endsWith('...') ? out.slice(0, -3) : out;
+  return out.endsWith('…') ? out.slice(0, -1) : out;
 };
 
 /** Count regional indicators in `text`: an odd count means one lost its flag
@@ -217,4 +217,12 @@ test('localDateYmd is the local calendar date, zero-padded', () => {
   expect(localDateYmd(new Date(2026, 11, 31, 0, 30))).toBe('2026-12-31');
   // A pre-1000 year keeps four digits, so the stamp still parses as YYYY-MM-DD.
   expect(localDateYmd(new Date(999, 5, 15, 12, 0))).toBe('0999-06-15');
+});
+
+test('a list joins with the locale conjunction, not a pasted comma', () => {
+  expect(fmtList(['a.png', 'b.png'], 'en-US')).toBe('a.png and b.png');
+  expect(fmtList(['a.png', 'b.png', 'c.png'], 'en-US')).toBe('a.png, b.png, and c.png');
+  expect(fmtList(['a.png', 'b.png', 'c.png'], 'de-DE')).toBe('a.png, b.png und c.png');
+  expect(fmtList(['a.png'], 'en-US')).toBe('a.png');
+  expect(fmtList([], 'en-US')).toBe('');
 });

@@ -19,6 +19,7 @@
     unitDisplay: "long",
     maximumFractionDigits: 0
   });
+  var fmtInt = (amount) => amount.toLocaleString(undefined, { maximumFractionDigits: 0 });
   var fmtMegabytes = (bytes) => (bytes / 1e6).toLocaleString(undefined, {
     style: "unit",
     unit: "megabyte",
@@ -312,7 +313,7 @@
       const requested = options.maxTokens;
       const out_of_range = requested !== undefined && requested !== 0 && (!Number.isInteger(requested) || requested < 0 || requested > max_tokens_cap);
       if (out_of_range) {
-        throw new AgaveError("invalid_argument", `maxTokens must be a non-negative integer up to ${max_tokens_cap} (0 uses the default)`);
+        throw new AgaveError("invalid_argument", `maxTokens must be a non-negative integer up to ${fmtInt(max_tokens_cap)} (${fmtInt(0)} uses the default)`);
       }
       const maxTokens = requested === undefined || requested === 0 ? default_max_tokens : requested;
       const encoder = new TextEncoder;

@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { friendlyLoadError } from './load-errors';
-import { fmtMegabytes, fmtPercent } from '../src/web/chat/format';
+import { fmtList, fmtMegabytes, fmtPercent } from '../src/web/chat/format';
 
 const IDLE_HINT = 'Load a GGUF model to begin';
 /* The status names the state the engine is actually in. "Ready" read as "a
@@ -81,7 +81,7 @@ export const pickModelFile = (files: Iterable<File>): PickedModel => {
 
 /** The report copy for files a drop carried past the one that loaded. */
 export const ignoredModelsMessage = (ignored: Array<string>): string =>
-  `Only the first model was loaded. ${ignored.join(', ')} ignored. Drop one GGUF file at a time.`;
+  `Only the first model was loaded. ${fmtList(ignored)} ignored. Drop one GGUF file at a time.`;
 
 const isGgufBuffer = (modelBytes: ArrayBuffer): boolean => {
   if (modelBytes.byteLength < GGUF_MAGIC.length) {return false;}

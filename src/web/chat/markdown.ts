@@ -10,6 +10,8 @@
  *  text, and a rebuild is queued for when the libraries land.
  */
 
+import { fmtInt } from './format';
+
 const MARKED_URL = 'https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js';
 const MARKED_INTEGRITY = 'sha384-zbcZAIxlvJtNE3Dp5nxLXdXtXyxwOdnILY1TDPVmKFhl4r4nSUG1r8bcFXGVa4Te';
 const PURIFY_URL = 'https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js';
@@ -147,7 +149,7 @@ const expandThinkBlocks = (content: string): string => {
     const thought = part.trim();
     if (!thought) {return '';}
     thinkIndex += 1;
-    return `<details class="think-block"><summary>Chain of thought ${thinkIndex}</summary><div class="think-content agave-scroll" tabindex="0" aria-label="Chain of thought ${thinkIndex}, scrollable">${escapeHtmlText(thought)}</div></details>`;
+    return `<details class="think-block"><summary>Chain of thought ${fmtInt(thinkIndex)}</summary><div class="think-content agave-scroll" tabindex="0" aria-label="Chain of thought ${fmtInt(thinkIndex)}, scrollable">${escapeHtmlText(thought)}</div></details>`;
   });
   if (expanded.startsWith('<think>')) {return escapeHtmlEntities(expanded.slice(7));}
   return expanded;
@@ -174,7 +176,7 @@ const wrapTables = (root: HTMLElement): void => {
     const wrapper = document.createElement('div');
     wrapper.className = 'table-wrap';
     wrapper.setAttribute('tabindex', '0');
-    wrapper.setAttribute('aria-label', `Data table ${index}, scrollable`);
+    wrapper.setAttribute('aria-label', `Data table ${fmtInt(index)}, scrollable`);
     /* No `role="region"`: a landmark needs a distinct name a reader navigates
        by, and tables already carry their own semantics, so the wrapper is a
        scroll stop, not a landmark (WCAG 4.1.2). The numbered label still

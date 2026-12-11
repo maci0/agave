@@ -187,7 +187,7 @@ export const SettingsPanel = ({ sampling, onChange, onClearSystem, onClose }: Se
         max={TEMPERATURE_MAX}
         step={0.1}
         digits={1}
-        hint="0 is focused, higher is more random"
+        hint={`${fmtNum(0, 1)} is focused, higher is more random`}
         onChange={function (next) { onChange({ ...sampling, temperature: next }); }}
       />
       <SettingSlider
@@ -197,7 +197,7 @@ export const SettingsPanel = ({ sampling, onChange, onClearSystem, onClose }: Se
         max={TOP_P_MAX}
         step={0.05}
         digits={2}
-        hint="1.0 considers all tokens"
+        hint={`${fmtNum(1, 1)} considers all tokens`}
         onChange={function (next) { onChange({ ...sampling, topP: next }); }}
       />
       <MaxTokensField sampling={sampling} onChange={onChange} />

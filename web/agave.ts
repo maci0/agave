@@ -114,6 +114,8 @@ const fmtBytes = (bytes: number): string =>
     unitDisplay: 'long',
     maximumFractionDigits: 0,
   });
+const fmtInt = (amount: number): string =>
+  amount.toLocaleString(undefined, { maximumFractionDigits: 0 });
 const fmtMegabytes = (bytes: number): string =>
   (bytes / 1_000_000).toLocaleString(undefined, {
     style: 'unit',
@@ -549,7 +551,7 @@ class AgaveEngine {
     if (out_of_range) {
       throw new AgaveError(
         'invalid_argument',
-        `maxTokens must be a non-negative integer up to ${max_tokens_cap} (0 uses the default)`,
+        `maxTokens must be a non-negative integer up to ${fmtInt(max_tokens_cap)} (${fmtInt(0)} uses the default)`,
       );
     }
     // Both an omitted and an explicitly zero budget mean "use the default".

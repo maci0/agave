@@ -2,7 +2,7 @@ import { AttachImageIcon, CloseIcon, SettingsIcon } from '../../ui/icons';
 import { useCallback, useEffect, useRef, useState, type RefObject, type SyntheticEvent } from 'react';
 import { Button } from '../../ui/button';
 import { SettingsPanel } from './settings-panel';
-import { fmtTokensPerSecond } from '../format';
+import { fmtList, fmtTokensPerSecond } from '../format';
 import { readDraft, writeDraft, clearDraft } from '../storage';
 import { cn } from '../../ui/cn';
 import type { Sampling } from '../types';
@@ -33,7 +33,7 @@ export const pickDroppedImage = (files: Iterable<File>, vision: boolean): Droppe
 
 /** The toast copy for files a drop carried past the one that attached. */
 export const droppedIgnoredMessage = (ignored: Array<string>): string =>
-  `Only the first image was attached. ${ignored.join(', ')} ignored. Drop one image at a time.`;
+  `Only the first image was attached. ${fmtList(ignored)} ignored. Drop one image at a time.`;
 
 /** Exported so the smoke test can mount the real composer with one prop set
  *  rather than restating it and drifting from the component. */

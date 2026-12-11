@@ -1,6 +1,6 @@
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
 import { Mark } from '../../ui/icons';
-import { fmtCtx } from '../format';
+import { fmtCtx, fmtInt } from '../format';
 import { cn } from '../../ui/cn';
 
 type AboutDialogProps = {
@@ -67,7 +67,7 @@ export const AboutDialog = ({ open, onOpenChange, modelName, backendName, ctxSiz
         <Section>Context</Section>
         <dl>
           <Row label="Window" value={ctxSize > 0 ? fmtCtx(ctxSize) : 'unknown'} />
-          <Row label="In use" value={kvUsed > 0 ? fmtCtx(kvUsed) : '0'} />
+          <Row label="In use" value={kvUsed > 0 ? fmtCtx(kvUsed) : fmtInt(0)} />
         </dl>
         <Section>Privacy</Section>
         <p>
