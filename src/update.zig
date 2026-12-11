@@ -1052,11 +1052,20 @@ test "update: replaceVerified follows a symlinked destination" {
     try std.testing.expectEqualStrings("new-content", got);
 }
 
-test "update: printUsage writes to stdout with Silencer" {
+test "update: printUsage writes the documented help to stdout" {
+    // Capture, do not discard: Silencer proved only that printUsage did
+    // not crash, so empty output, a truncated write, or a mangled flag
+    // all passed. Assert the load-bearing lines a user copy-pastes.
     const test_stdout = @import("test_stdout.zig");
-    const s = try test_stdout.Silencer.init();
-    defer s.release();
+    const cap = try test_stdout.Capturer.init();
     printUsage();
+    const got = try cap.restore(std.testing.allocator);
+    defer std.testing.allocator.free(got);
+    try std.testing.expect(std.mem.startsWith(u8, got, "Usage: agave update [OPTIONS]\n"));
+    try std.testing.expect(std.mem.find(u8, got, "-h, --help") != null);
+    try std.testing.expect(std.mem.find(u8, got, "--check") != null);
+    try std.testing.expect(std.mem.find(u8, got, "--repo <OWNER/R>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, got, "\n"));
 }
 
 test "fuzz: parseRelease over hostile GitHub API JSON" {

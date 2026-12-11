@@ -214,6 +214,67 @@ test "Prefetcher, default field values" {
     }
 }
 
+test "prefetchNext queues exactly the next prefetch_count blocks needing promotion" {
+    // Behavior, not layout: prefetchNext must queue blocks
+    // current_idx+1 .. +prefetch_count (2 blocks) only when they are
+    // allocated and below VRAM (needsPromotion), skip resident blocks,
+    // drop out-of-range ids, and bump `generation` once so the worker
+    // wakes. The pre-existing tests asserted struct sizes and constant
+    // values only, so an off-by-one in start_idx, a dropped
+    // needsPromotion filter, or a missing wake passed them all.
+    const allocator = std.testing.allocator;
+    // 1 VRAM + 4 RAM blocks: indices 0=vram, 1..4=ram.
+    var cache = try TieredKvCache.initIo(allocator, std.testing.io, 1, 2, 1, 4, 0, 16, null);
+    defer cache.deinit();
+    var pref = Prefetcher.init(&cache);
+    pref.io = std.testing.io;
+
+    const b_vram = try cache.allocBlock(); // block 0, VRAM
+    const b_ram1 = try cache.allocBlock(); // block 1, RAM (VRAM full)
+    const b_ram2 = try cache.allocBlock(); // block 2, RAM
+    const b_ram3 = try cache.allocBlock(); // block 3, RAM
+    defer {
+        cache.freeBlock(b_vram);
+        cache.freeBlock(b_ram1);
+        cache.freeBlock(b_ram2);
+        cache.freeBlock(b_ram3);
+    }
+    try std.testing.expect(cache.needsPromotion(b_ram1));
+    try std.testing.expect(!cache.needsPromotion(b_vram));
+
+    // Window: next 2 after index 0 in table [vram, ram1, ram2, ram3] are
+    // ram1, ram2 — both need promotion, both queued in order.
+    pref.prefetchNext(&.{ b_vram, b_ram1, b_ram2, b_ram3 }, 0);
+    try std.testing.expectEqual(@as(usize, 2), pref.ring_len);
+    try std.testing.expectEqual(b_ram1, pref.ring[pref.ring_head].block_id);
+    try std.testing.expectEqual(b_ram2, pref.ring[(pref.ring_head + 1) % Prefetcher.max_queue_size].block_id);
+    try std.testing.expectEqual(@as(u32, 1), pref.generation.load(.monotonic));
+
+    // Dequeue both (as the worker does) so the ring is empty again.
+    pref.ring_head = (pref.ring_head + 2) % Prefetcher.max_queue_size;
+    pref.ring_len = 0;
+
+    // Window starting past the last element queues nothing and does not wake.
+    pref.prefetchNext(&.{ b_vram, b_ram1, b_ram2, b_ram3 }, 3);
+    try std.testing.expectEqual(@as(usize, 0), pref.ring_len);
+    try std.testing.expectEqual(@as(u32, 1), pref.generation.load(.monotonic));
+
+    // Out-of-range ids are skipped, in-range neighbour in same window queued.
+    pref.prefetchNext(&.{ b_vram, 9999, b_ram1 }, 0);
+    try std.testing.expectEqual(@as(usize, 1), pref.ring_len);
+    try std.testing.expectEqual(b_ram1, pref.ring[pref.ring_head].block_id);
+    try std.testing.expectEqual(@as(u32, 2), pref.generation.load(.monotonic));
+
+    // start() + deinit() join path: worker exits on shutdown without hang.
+    var pref2 = Prefetcher.init(&cache);
+    try pref2.start(std.testing.io);
+    pref2.deinit();
+    try std.testing.expect(pref2.thread == null);
+    // deinit without start is a no-op (io/thread unset guard).
+    var pref3 = Prefetcher.init(&cache);
+    pref3.deinit();
+}
+
 test "fuzz: all prefetch functions" {
     // All pub functions (init, start, deinit, prefetchNext) require a live
     // TieredKvCache + Io context with futex/thread support. Cannot safely

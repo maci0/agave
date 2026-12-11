@@ -1872,12 +1872,29 @@ test "weightBytes, NVFP4" {
 }
 
 test "weightBytes, all dtypes handled" {
-    // Ensure weightBytes doesn't panic for any DType variant and stays bounded.
+    // Every dtype must size a [256,256] matrix exactly, not merely stay
+    // under an f32 upper bound: a deleted or wrong-block-size arm (e.g.
+    // q4_0 returning 0 or the q8_0 stride) satisfies `<= n*k*4` while
+    // mis-sizing every buffer GPU upload and TP sharding derive from it.
+    // Row-strided dtypes must equal n * gemvRowBytes(dtype, k) (the
+    // invariant gemvRowBytes' own TQ pins); companion/unsupported
+    // dtypes pin their documented fallbacks (gptq/awq/hqq pack two
+    // nibbles per byte with companion tensors elsewhere; mlx_q/unknown
+    // fall back to f32). k=256 is a whole number of both block (32) and
+    // super-block (256) elems, so no ceil padding hides a wrong stride.
     inline for (comptime std.enums.values(DType)) |dtype| {
         const bytes = weightBytes(dtype, 256, 256);
-        // n*k f32 is an upper bound for dense/quantized layouts at these dims.
-        try std.testing.expect(bytes <= 256 * 256 * @sizeOf(f32));
+        switch (dtype) {
+            .gptq, .awq, .hqq => try std.testing.expectEqual(@as(usize, 256 * 256 / 2), bytes),
+            .mlx_q, .unknown => try std.testing.expectEqual(@as(usize, 256 * 256 * @sizeOf(f32)), bytes),
+            else => try std.testing.expectEqual(256 * gemvRowBytes(dtype, 256), bytes),
+        }
+        try std.testing.expect(bytes > 0);
     }
+    // Untouched-by-the-loop cross-checks: a partial block still rounds up
+    // (k=33 is two q4_0 blocks, one nvfp4 group of 16 rounds to 3).
+    try std.testing.expectEqual(@as(usize, 2 * q4_0_block_bytes), weightBytes(.q4_0, 1, 33));
+    try std.testing.expectEqual(@as(usize, 3 * nvfp4_block_bytes), weightBytes(.nvfp4, 1, 33));
 }
 
 test "weightBytes, consistency with gemvRowBytes" {

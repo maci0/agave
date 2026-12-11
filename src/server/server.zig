@@ -11068,7 +11068,13 @@ test "reasoning split follows the template's markers" {
 }
 
 test "every chat template declares usable tool and reasoning delimiters" {
-    // An empty open or close tag would make hasToolCalls match everything.
+    // An empty open or close tag would make hasToolCalls match everything,
+    // and an empty reasoning delimiter would make splitThinking treat
+    // every response as reasoning-free (reasoning lands in `content`
+    // with its tags still in it, see ChatTemplate.reasoning_open).
+    // Pin both pairs per template, open != close, and the pairs disjoint:
+    // a template whose reasoning_open equals its tool_call_open would
+    // route tool calls through the reasoning split first.
     const templates = [_]chat_tmpl_mod.ChatTemplate{
         chat_tmpl_mod.ChatTemplate.chatml,
         chat_tmpl_mod.ChatTemplate.qwen35,
@@ -11081,6 +11087,11 @@ test "every chat template declares usable tool and reasoning delimiters" {
         try std.testing.expect(t.tool_call_open.len > 0);
         try std.testing.expect(t.tool_call_close.len > 0);
         try std.testing.expect(!std.mem.eql(u8, t.tool_call_open, t.tool_call_close));
+        try std.testing.expect(t.reasoning_open.len > 0);
+        try std.testing.expect(t.reasoning_close.len > 0);
+        try std.testing.expect(!std.mem.eql(u8, t.reasoning_open, t.reasoning_close));
+        try std.testing.expect(!std.mem.eql(u8, t.tool_call_open, t.reasoning_open));
+        try std.testing.expect(!std.mem.eql(u8, t.tool_call_close, t.reasoning_close));
     }
 }
 

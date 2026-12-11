@@ -36,6 +36,65 @@ pub const Silencer = struct {
     }
 };
 
+/// Redirects fd 1 to a pipe so a test can assert on stdout output instead
+/// of discarding it via `Silencer` (which proves only that printing did
+/// not crash, never what it printed). Same contract as `Silencer`: not
+/// reentrant, not thread-safe, one per process at a time. Call
+/// `restore` before reading: it puts fd 1 back first, then collects the
+/// drained pipe contents allocated from `allocator`.
+pub const Capturer = struct {
+    saved: c_int,
+    read_fd: c_int,
+
+    /// Points fd 1 at a fresh pipe and saves the original fd 1.
+    pub fn init() !Capturer {
+        var fds: [2]c_int = undefined;
+        if (std.c.pipe(&fds) != 0) return error.DupFailed;
+        errdefer {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+        }
+        const saved = std.c.dup(posix.STDOUT_FILENO);
+        if (saved < 0) return error.DupFailed;
+        errdefer _ = std.c.close(saved);
+        if (std.c.dup2(fds[1], posix.STDOUT_FILENO) < 0) return error.DupFailed;
+        _ = std.c.close(fds[1]);
+        // The write end survives only as fd 1; closing it in `restore`
+        // after dup2-ing fd 1 back gives the reader EOF.
+        return .{ .saved = saved, .read_fd = fds[0] };
+    }
+
+    /// Restores fd 1, closes the pipe write end, and returns everything
+    /// written to stdout while captured. Allocates; caller frees.
+    pub fn restore(self: Capturer, allocator: std.mem.Allocator) ![]u8 {
+        if (std.c.dup2(self.saved, posix.STDOUT_FILENO) < 0) @panic("test_stdout: could not restore stdout");
+        _ = std.c.close(self.saved);
+        defer _ = std.c.close(self.read_fd);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var buf: [512]u8 = undefined;
+        while (true) {
+            const n = std.c.read(self.read_fd, &buf, buf.len);
+            if (n < 0) {
+                if (.INTR == std.posix.errno(@as(c_int, @intCast(n)))) continue;
+                return error.ReadFailed;
+            }
+            if (n == 0) break;
+            try out.appendSlice(allocator, buf[0..@intCast(n)]);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+test "capturer collects stdout writes verbatim and restores fd 1" {
+    const cap = try Capturer.init();
+    _ = posix.system.write(posix.STDOUT_FILENO, "captured line\n", 14);
+    const got = try cap.restore(std.testing.allocator);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("captured line\n", got);
+    try std.testing.expectEqual(@as(isize, 0), @as(isize, @intCast(posix.system.write(posix.STDOUT_FILENO, "", 0))));
+}
+
 test "silencer swallows stdout writes and restores fd 1" {
     const before = std.c.dup(posix.STDOUT_FILENO);
     try std.testing.expect(before >= 0);
