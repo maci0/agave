@@ -55,7 +55,10 @@ const sysfs_cache_level_buf_size: usize = 8;
 // ── CPU model detection ─────────────────────────────────────────
 
 var cpu_model_buf: [cpu_model_buf_size]u8 = @splat(0);
-var cpu_model_len: usize = 0;
+/// Length of the published name in `cpu_model_buf`. Atomic: written under
+/// `cpu_model_init_lock` before the release store to `cpu_model_detected`,
+/// read on the acquire fast path by every backendInfo caller.
+var cpu_model_len: std.atomic.Value(usize) = .init(0);
 /// Set only after the buffer is fully written (release). Readers use acquire.
 var cpu_model_detected: std.atomic.Value(bool) = .init(false);
 /// Spinlock for one-time detection (avoids torn buffer under concurrent first calls).
@@ -63,22 +66,22 @@ var cpu_model_init_lock: std.atomic.Value(u8) = .init(0);
 
 /// Detect CPU model name from the OS. Called once at first backendInfo() call.
 fn detectCpuModel() []const u8 {
-    if (cpu_model_detected.load(.acquire)) return cpu_model_buf[0..cpu_model_len];
+    if (cpu_model_detected.load(.acquire)) return cpu_model_buf[0..cpu_model_len.load(.acquire)];
 
     while (cpu_model_init_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
         std.atomic.spinLoopHint();
     defer cpu_model_init_lock.store(0, .release);
 
-    if (cpu_model_detected.load(.acquire)) return cpu_model_buf[0..cpu_model_len];
+    if (cpu_model_detected.load(.acquire)) return cpu_model_buf[0..cpu_model_len.load(.acquire)];
 
     if (comptime builtin.target.os.tag == .macos) {
         var len: usize = cpu_model_buf.len;
         const rc = std.c.sysctlbyname("machdep.cpu.brand_string", &cpu_model_buf, &len, null, 0);
         if (rc == 0 and len > 0) {
             // Strip trailing null
-            cpu_model_len = if (cpu_model_buf[len - 1] == 0) len - 1 else len;
+            cpu_model_len.store(if (cpu_model_buf[len - 1] == 0) len - 1 else len, .release);
             cpu_model_detected.store(true, .release);
-            return cpu_model_buf[0..cpu_model_len];
+            return cpu_model_buf[0..cpu_model_len.load(.acquire)];
         }
     } else if (comptime builtin.target.os.tag == .linux) {
         // x86 uses "model name\t: ...", ARM uses "Model\t: ..." or "Hardware\t: ...".
@@ -100,9 +103,9 @@ fn detectCpuModel() []const u8 {
                 const end = std.mem.findScalarPos(u8, data, start, '\n') orelse data.len;
                 const name_len = @min(end - start, cpu_model_buf.len);
                 @memcpy(cpu_model_buf[0..name_len], data[start..][0..name_len]);
-                cpu_model_len = name_len;
+                cpu_model_len.store(name_len, .release);
                 cpu_model_detected.store(true, .release);
-                return cpu_model_buf[0..cpu_model_len];
+                return cpu_model_buf[0..cpu_model_len.load(.acquire)];
             }
         }
         // ARM/RISC-V without a friendly name: return implementer+part as fallback.
@@ -119,9 +122,9 @@ fn detectCpuModel() []const u8 {
                     cpu_model_detected.store(true, .release);
                     return "";
                 };
-                cpu_model_len = n.len;
+                cpu_model_len.store(n.len, .release);
                 cpu_model_detected.store(true, .release);
-                return cpu_model_buf[0..cpu_model_len];
+                return cpu_model_buf[0..cpu_model_len.load(.acquire)];
             }
         }
     }
@@ -389,19 +392,22 @@ const os_version_buf_size: usize = 128;
 /// Length of the "macOS " / "Linux " prefix prepended to OS version strings.
 const os_prefix_len: usize = 6;
 var os_version_buf: [os_version_buf_size]u8 = @splat(0);
-var os_version_len: usize = 0;
+/// Length of the published version in `os_version_buf`. Atomic: written
+/// under `os_version_init_lock` before the release store to
+/// `os_version_detected`, read on the acquire fast path.
+var os_version_len: std.atomic.Value(usize) = .init(0);
 var os_version_detected: std.atomic.Value(bool) = .init(false);
 var os_version_init_lock: std.atomic.Value(u8) = .init(0);
 
 /// Detect OS version string. Returns "macOS 14.2.1" or "Linux 6.5.0" style strings.
 pub fn detectOsVersion() []const u8 {
-    if (os_version_detected.load(.acquire)) return os_version_buf[0..os_version_len];
+    if (os_version_detected.load(.acquire)) return os_version_buf[0..os_version_len.load(.acquire)];
 
     while (os_version_init_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
         std.atomic.spinLoopHint();
     defer os_version_init_lock.store(0, .release);
 
-    if (os_version_detected.load(.acquire)) return os_version_buf[0..os_version_len];
+    if (os_version_detected.load(.acquire)) return os_version_buf[0..os_version_len.load(.acquire)];
 
     if (comptime builtin.target.os.tag == .macos) {
         // macOS: Try kern.osproductversion first (e.g., "14.2.1"), fall back to kern.osrelease
@@ -411,9 +417,9 @@ pub fn detectOsVersion() []const u8 {
             @memcpy(os_version_buf[0..os_prefix_len], "macOS ");
             // Strip trailing null
             const total_len = os_prefix_len + (if (os_version_buf[os_prefix_len + len - 1] == 0) len - 1 else len);
-            os_version_len = total_len;
+            os_version_len.store(total_len, .release);
             os_version_detected.store(true, .release);
-            return os_version_buf[0..os_version_len];
+            return os_version_buf[0..os_version_len.load(.acquire)];
         }
     } else if (comptime builtin.target.os.tag == .linux) {
         const uts = std.posix.uname();
@@ -422,9 +428,9 @@ pub fn detectOsVersion() []const u8 {
         const release_slice = std.mem.sliceTo(&uts.release, 0);
         const copy_len = @min(release_slice.len, os_version_buf.len - os_prefix_len);
         @memcpy(os_version_buf[os_prefix_len..][0..copy_len], release_slice[0..copy_len]);
-        os_version_len = os_prefix_len + copy_len;
+        os_version_len.store(os_prefix_len + copy_len, .release);
         os_version_detected.store(true, .release);
-        return os_version_buf[0..os_version_len];
+        return os_version_buf[0..os_version_len.load(.acquire)];
     }
     os_version_detected.store(true, .release);
     return "";
@@ -1858,7 +1864,7 @@ test "cacheSlot, skips instruction and maps data/unified by level" {
 test "detectCpuModel, returns non-empty on supported platforms" {
     // Reset detection state for a clean test.
     cpu_model_detected.store(false, .release);
-    cpu_model_len = 0;
+    cpu_model_len.store(0, .release);
     const model = detectCpuModel();
     if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
         try std.testing.expect(model.len > 0);

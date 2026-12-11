@@ -305,10 +305,19 @@ pub const GGUFFile = struct {
     lora_overrides: std.StringHashMapUnmanaged(LoraOverride) = .empty,
     /// Lazily-built per-layer weight prefetch ranges, owned by this file and
     /// freed in deinit(). Built from `block_count` on the first prefetchLayer.
+    /// Published via `prefetch_plan_ready` (release store after the store
+    /// here, acquire load on the fast path): the pointer itself is written
+    /// once under `prefetch_plan_lock`, never mutated after publication.
     prefetch_plan: ?*Format.PrefetchPlan = null,
+    /// Publication flag for `prefetch_plan`: set once with release ordering
+    /// after the pointer store, so fast-path readers that observe it also
+    /// observe the fully-built plan.
+    prefetch_plan_ready: std.atomic.Value(bool) = .init(false),
     /// Set when the plan cannot be built (no layer count, or OOM), so the
     /// per-token prefetchLayer call returns the empty plan without retrying.
-    prefetch_plan_unavailable: bool = false,
+    /// Atomic: read on the unlocked fast path by every forwarding thread,
+    /// written once under `prefetch_plan_lock`.
+    prefetch_plan_unavailable: std.atomic.Value(bool) = .init(false),
     /// Spinlock guarding the lazy `prefetch_plan` build: `prefetchLayer`
     /// runs inside every forward, and two threads forwarding on a fresh
     /// loader would otherwise both build (leaking one plan) and race the
@@ -671,26 +680,27 @@ pub const GGUFFile = struct {
     /// gives the layer count; a model without it has no per-layer weight
     /// layout to walk. A failed build is recorded and not retried.
     fn fmtGetPrefetchPlan(self: *GGUFFile) *Format.PrefetchPlan {
-        if (self.prefetch_plan) |p| return p;
-        if (self.prefetch_plan_unavailable) return &fmt.empty_prefetch_plan;
+        if (self.prefetch_plan_ready.load(.acquire)) return self.prefetch_plan.?;
+        if (self.prefetch_plan_unavailable.load(.acquire)) return &fmt.empty_prefetch_plan;
         // Two forwards racing on a fresh loader would both build (leaking
         // one plan) and race the publication store; build under a spinlock.
         while (self.prefetch_plan_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
             std.atomic.spinLoopHint();
         defer self.prefetch_plan_lock.store(0, .release);
-        if (self.prefetch_plan) |p| return p;
-        if (self.prefetch_plan_unavailable) return &fmt.empty_prefetch_plan;
+        if (self.prefetch_plan_ready.load(.acquire)) return self.prefetch_plan.?;
+        if (self.prefetch_plan_unavailable.load(.acquire)) return &fmt.empty_prefetch_plan;
         // The HF key maps to the arch-prefixed `{arch}.block_count`.
         const n_layers = fmtGetMetaU32(self, "num_hidden_layers") orelse {
-            self.prefetch_plan_unavailable = true;
+            self.prefetch_plan_unavailable.store(true, .release);
             return &fmt.empty_prefetch_plan;
         };
         const plan = fmt.buildPrefetchPlan(self.allocator, getTensorByPtr, self, n_layers) catch |err| {
             std.log.warn("GGUF prefetch plan build failed ({t}): layer prefetch disabled", .{err});
-            self.prefetch_plan_unavailable = true;
+            self.prefetch_plan_unavailable.store(true, .release);
             return &fmt.empty_prefetch_plan;
         };
         self.prefetch_plan = plan;
+        self.prefetch_plan_ready.store(true, .release);
         return plan;
     }
 

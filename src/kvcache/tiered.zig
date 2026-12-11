@@ -735,14 +735,22 @@ pub const TieredKvCache = struct {
     /// spin pre-empts the prefetcher lookahead every token. A block demoted
     /// after the probe is still promoted on the next step's call.
     pub fn batchPromoteToVram(self: *TieredKvCache, block_ids: []const u32) PromoteError!void {
+        // The probe runs under tier_lock: the prefetcher thread mutates
+        // tier/ref_count under the same lock, so an unlocked needsPromotion
+        // read races demoteToRam/promoteToVramInner writes (TSan-confirmed,
+        // tiered.zig:779 read vs :492 write). The probe is a few loads and
+        // shares the lock hold with the promotion loop below.
+        self.lockTier();
         var all_resident = true;
         for (block_ids) |bid| {
             if (!self.needsPromotion(bid)) continue;
             all_resident = false;
             break;
         }
-        if (all_resident) return;
-        self.lockTier();
+        if (all_resident) {
+            self.unlockTier();
+            return;
+        }
         defer self.unlockTier();
         for (block_ids) |bid| try self.promoteToVramInner(bid);
     }

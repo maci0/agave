@@ -107,10 +107,19 @@ pub const SafeTensorsDir = struct {
 
     /// Lazily-built per-layer weight prefetch ranges, owned by this loader and
     /// freed in deinit(). Built on the first Format.prefetchLayer call.
+    /// Published via `prefetch_plan_ready` (release store after the store
+    /// here, acquire load on the fast path): the pointer itself is written
+    /// once under `prefetch_plan_lock`, never mutated after publication.
     prefetch_plan: ?*Format.PrefetchPlan = null,
+    /// Publication flag for `prefetch_plan`: set once with release ordering
+    /// after the pointer store, so fast-path readers that observe it also
+    /// observe the fully-built plan.
+    prefetch_plan_ready: std.atomic.Value(bool) = .init(false),
     /// Set when the plan cannot be built (no layer count, or OOM), so the
     /// per-token prefetchLayer call returns the empty plan without retrying.
-    prefetch_plan_unavailable: bool = false,
+    /// Atomic: read on the unlocked fast path by every forwarding thread,
+    /// written once under `prefetch_plan_lock`.
+    prefetch_plan_unavailable: std.atomic.Value(bool) = .init(false),
     /// Spinlock guarding the lazy `prefetch_plan` build: `prefetchLayer`
     /// runs inside every forward, and two threads forwarding on a fresh
     /// loader would otherwise both build (leaking one plan) and race the
@@ -423,15 +432,15 @@ pub const SafeTensorsDir = struct {
     /// converted GGUF header carries); without one there is nothing to walk.
     fn getPrefetchPlanImpl(ptr: *anyopaque) *Format.PrefetchPlan {
         const self: *SafeTensorsDir = @ptrCast(@alignCast(ptr));
-        if (self.prefetch_plan) |p| return p;
-        if (self.prefetch_plan_unavailable) return &format_mod.empty_prefetch_plan;
+        if (self.prefetch_plan_ready.load(.acquire)) return self.prefetch_plan.?;
+        if (self.prefetch_plan_unavailable.load(.acquire)) return &format_mod.empty_prefetch_plan;
         // Two forwards racing on a fresh loader would both build (leaking
         // one plan) and race the publication store; build under a spinlock.
         while (self.prefetch_plan_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
             std.atomic.spinLoopHint();
         defer self.prefetch_plan_lock.store(0, .release);
-        if (self.prefetch_plan) |p| return p;
-        if (self.prefetch_plan_unavailable) return &format_mod.empty_prefetch_plan;
+        if (self.prefetch_plan_ready.load(.acquire)) return self.prefetch_plan.?;
+        if (self.prefetch_plan_unavailable.load(.acquire)) return &format_mod.empty_prefetch_plan;
         var n_layers: u32 = 0;
         for (layer_count_keys) |key| {
             if (getMetaU32Impl(ptr, key)) |v| {
@@ -443,11 +452,13 @@ pub const SafeTensorsDir = struct {
             std.log.warn("SafeTensors prefetch plan build failed ({t}): layer prefetch disabled", .{err});
             break :blk null;
         };
-        self.prefetch_plan = plan orelse {
-            self.prefetch_plan_unavailable = true;
-            return &format_mod.empty_prefetch_plan;
-        };
-        return self.prefetch_plan.?;
+        if (plan) |p| {
+            self.prefetch_plan = p;
+            self.prefetch_plan_ready.store(true, .release);
+            return p;
+        }
+        self.prefetch_plan_unavailable.store(true, .release);
+        return &format_mod.empty_prefetch_plan;
     }
 
     /// Look up a tensor by name. Tries exact GGUF-style name first, then
