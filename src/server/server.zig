@@ -363,19 +363,25 @@ fn serverImageTokens() ImageTokens {
 /// Rolling UTF-8 window for stop-sequence matching (same size as direct path).
 const scheduler_stop_buf_size: usize = json.max_stop_len;
 
-fn appendStopWindow(buf: *[scheduler_stop_buf_size]u8, len: *usize, piece: []const u8) void {
-    if (piece.len == 0) return;
-    if (piece.len >= scheduler_stop_buf_size) {
-        @memcpy(buf, piece[piece.len - scheduler_stop_buf_size ..]);
-        len.* = scheduler_stop_buf_size;
-    } else if (len.* + piece.len <= scheduler_stop_buf_size) {
+fn appendStopWindow(buf: *[scheduler_stop_buf_size]u8, len: *usize, piece: []const u8, keep_tail: usize) void {
+    // Keep only the trailing `keep_tail` bytes (the longest stop that can
+    // match, clamped to the buffer). A full 1024-byte window memmoved per
+    // token for a 3-byte stop is the waste this removes; the match result
+    // is identical because `matchesStop` only ever tests suffixes, and any
+    // stop ending in the retained tail ends in the full text too.
+    const cap = @min(keep_tail, scheduler_stop_buf_size);
+    if (cap == 0 or piece.len == 0) return;
+    if (piece.len >= cap) {
+        @memcpy(buf, piece[piece.len - cap ..]);
+        len.* = cap;
+    } else if (len.* + piece.len <= cap) {
         @memcpy(buf[len.*..][0..piece.len], piece);
         len.* += piece.len;
     } else {
-        const keep = scheduler_stop_buf_size - piece.len;
-        @memmove(buf[0..keep], buf[len.* - keep .. len.*]);
+        const keep = cap - piece.len;
+        if (len.* > keep) @memmove(buf[0..keep], buf[len.* - keep .. len.*]);
         @memcpy(buf[keep..][0..piece.len], piece);
-        len.* = scheduler_stop_buf_size;
+        len.* = cap;
     }
 }
 
@@ -399,7 +405,7 @@ fn pollSchedulerStop(
         const id = req.tokens.items[checked_len.*];
         // Fast path: decode into a stack buffer (no per-token heap traffic).
         if (tok.decodeOne(id, &piece_buf)) |piece| {
-            appendStopWindow(stop_buf, stop_len, piece);
+            appendStopWindow(stop_buf, stop_len, piece, sampling.maxStopLen());
         } else {
             const piece = tok.decode(&[_]u32{id}) catch |err| {
                 std.log.warn("req={d} stop-sequence decode failed (id={d}): {}", .{ req.id, id, err });
@@ -407,7 +413,7 @@ fn pollSchedulerStop(
                 continue;
             };
             defer allocator.free(piece);
-            appendStopWindow(stop_buf, stop_len, piece);
+            appendStopWindow(stop_buf, stop_len, piece, sampling.maxStopLen());
         }
         checked_len.* += 1;
         if (sampling.matchesStop(stop_buf[0..stop_len.*])) {
@@ -5692,19 +5698,22 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
                 break;
             }
         }
-        // Stop sequence check using rolling text buffer (no per-token allocation)
+        // Stop sequence check using rolling text buffer (no per-token allocation).
+        // Keep only the longest-stop tail: longer windows cannot change
+        // matchesStop (it tests suffixes only) but cost a 1KB memmove per token.
         if (sampling.hasStop() and tok_text.len > 0) {
-            if (tok_text.len >= stop_buf_size) {
-                @memcpy(&stop_text_buf, tok_text[tok_text.len - stop_buf_size ..]);
-                stop_text_len = stop_buf_size;
-            } else if (stop_text_len + tok_text.len <= stop_buf_size) {
+            const cap = sampling.maxStopLen();
+            if (tok_text.len >= cap) {
+                @memcpy(stop_text_buf[0..cap], tok_text[tok_text.len - cap ..]);
+                stop_text_len = cap;
+            } else if (stop_text_len + tok_text.len <= cap) {
                 @memcpy(stop_text_buf[stop_text_len..][0..tok_text.len], tok_text);
                 stop_text_len += tok_text.len;
             } else {
-                const keep = stop_buf_size - tok_text.len;
-                @memmove(stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
+                const keep = cap - tok_text.len;
+                if (stop_text_len > keep) @memmove(stop_text_buf[0..keep], stop_text_buf[stop_text_len - keep .. stop_text_len]);
                 @memcpy(stop_text_buf[keep..][0..tok_text.len], tok_text);
-                stop_text_len = stop_buf_size;
+                stop_text_len = cap;
             }
             if (sampling.matchesStop(stop_text_buf[0..stop_text_len])) {
                 token_count += 1;
@@ -7851,7 +7860,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     var s_stop_len: usize = 0;
     if (sampling.hasStop() and token_count > 0) {
         var first_text_buf: [stream_decode_buf_size]u8 = undefined;
-        if (g_server.tokenizer.decodeOne(first_gen_token, &first_text_buf)) |ft| appendStopWindow(&s_stop_buf, &s_stop_len, ft);
+        if (g_server.tokenizer.decodeOne(first_gen_token, &first_text_buf)) |ft| appendStopWindow(&s_stop_buf, &s_stop_len, ft, sampling.maxStopLen());
     }
 
     // Thinking budget state (Anthropic-style: limit reasoning token count).
@@ -7959,7 +7968,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         if (sampling.hasStop()) {
             var stop_text_buf: [stream_decode_buf_size]u8 = undefined;
             if (g_server.tokenizer.decodeOne(next, &stop_text_buf)) |stext| {
-                appendStopWindow(&s_stop_buf, &s_stop_len, stext);
+                appendStopWindow(&s_stop_buf, &s_stop_len, stext, sampling.maxStopLen());
             } else {
                 // Fallback for oversized tokens: allocating batch decode.
                 const stok = [1]u32{next};
@@ -7968,7 +7977,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
                     break :blk null;
                 };
                 defer if (stext) |st| g_server.allocator.free(st);
-                if (stext) |st| appendStopWindow(&s_stop_buf, &s_stop_len, st);
+                if (stext) |st| appendStopWindow(&s_stop_buf, &s_stop_len, st, sampling.maxStopLen());
             }
             if (sampling.matchesStop(s_stop_buf[0..s_stop_len])) {
                 token_count += 1;

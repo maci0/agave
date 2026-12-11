@@ -162,6 +162,18 @@ pub const SamplingParams = struct {
         }
         return false;
     }
+
+    /// Longest non-empty stop sequence. Generation loops keep only this
+    /// many trailing bytes in their rolling stop window: a longer window
+    /// can never change the outcome of `matchesStop`, but costs a
+    /// full-window memmove on every token past the window.
+    pub fn maxStopLen(self: *const SamplingParams) usize {
+        var m: usize = 0;
+        for (self.stop[0..self.n_stop]) |s| {
+            if (s) |seq| m = @max(m, seq.len);
+        }
+        return @min(m, max_stop_len);
+    }
 };
 
 /// Result of extracting messages from an OpenAI/Anthropic-format JSON body.

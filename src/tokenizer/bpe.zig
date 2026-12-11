@@ -511,22 +511,23 @@ pub const BpeTokenizer = struct {
         return result;
     }
 
-    /// Reverse the GPT-2 unicode mapping: convert unicode-encoded token text back
-    /// to raw bytes. Unmapped multi-byte sequences are replaced with `'?'`.
-    /// Returns a caller-owned slice that must be freed with `self.allocator`.
-    fn unicodeToBytes(self: *const BpeTokenizer, text: []const u8) ![]u8 {
-        // Each unicode-mapped unit decodes to one byte, so output ≤ input len.
-        var result: std.ArrayList(u8) = .empty;
-        try result.ensureTotalCapacity(self.allocator, text.len);
+    /// Reverse the GPT-2 unicode mapping for one token's text into `out`
+    /// (capacity must hold the token text length: each unicode-mapped unit
+    /// decodes to one byte, so output ≤ text len, and `?` fallbacks are
+    /// one byte per unit). Returns bytes written. Mirrors the batch
+    /// char-walk exactly so single-pass decode matches the old two-pass one.
+    fn unicodeTokenToBytes(self: *const BpeTokenizer, text: []const u8, out: []u8) usize {
+        var n: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
             var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (i + char_len > text.len) char_len = 1;
             const uc = text[i .. i + char_len];
-            result.appendAssumeCapacity(self.unicodeCharByte(uc));
+            out[n] = self.unicodeCharByte(uc);
+            n += 1;
             i += char_len;
         }
-        return result.toOwnedSlice(self.allocator);
+        return n;
     }
 
     /// Split a UTF-8 string into individual codepoint slices (each pointing into `text`).
@@ -838,26 +839,43 @@ pub const BpeTokenizer = struct {
     /// mapped unit decodes to one byte, so the summed token lengths bound
     /// the output. Char-walk and '?' fallback mirror `decodeOneBpe`.
     pub fn decode(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
+        // Exact-size single allocation: the output length is not the
+        // concatenated token-text length, because multi-byte unicode units
+        // collapse to one byte each. Count units first (same char-walk the
+        // decode below performs), then decode once into the exact buffer.
+        // One allocation and no intermediate unicode copy, replacing the
+        // old two-allocation decode; the counting pass is a cheap scan
+        // over token texts with no hash lookups.
         var total: usize = 0;
         for (tokens) |id| {
-            if (id < self.id_to_token.items.len) total += self.id_to_token.items[id].len;
+            if (id >= self.id_to_token.items.len) continue;
+            total += self.unicodeTokenByteCount(self.id_to_token.items[id]);
         }
-        var result: std.ArrayList(u8) = .empty;
-        errdefer result.deinit(self.allocator);
-        try result.ensureTotalCapacity(self.allocator, total);
+        const result = try self.allocator.alloc(u8, total);
+        errdefer self.allocator.free(result);
+        var pos: usize = 0;
         for (tokens) |id| {
             if (id >= self.id_to_token.items.len) continue;
-            const text = self.id_to_token.items[id];
-            var i: usize = 0;
-            while (i < text.len) {
-                var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-                if (i + char_len > text.len) char_len = 1;
-                const uc = text[i .. i + char_len];
-                result.appendAssumeCapacity(self.unicodeCharByte(uc));
-                i += char_len;
-            }
+            const tok = self.id_to_token.items[id];
+            pos += self.unicodeTokenToBytes(tok, result[pos..]);
         }
-        return result.toOwnedSlice(self.allocator);
+        std.debug.assert(pos == result.len);
+        return result;
+    }
+
+    /// Number of bytes one token's unicode text decodes to, using the same
+    /// char-walk as `unicodeTokenToBytes`.
+    fn unicodeTokenByteCount(self: *const BpeTokenizer, text: []const u8) usize {
+        _ = self;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+            if (i + char_len > text.len) char_len = 1;
+            n += 1;
+            i += char_len;
+        }
+        return n;
     }
 
     /// Decode a single token ID into `buf` without allocating.
