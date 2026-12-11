@@ -52,7 +52,12 @@ pub const CompiledTree = struct {
     base_pos: u32 = 0,
 
     /// O(k) child lookup where k = number of children (typically 1-3).
+    /// `parent_idx` is -1 for the root (prompt token), else a node index
+    /// in `[0, n_nodes)`. Indexes >= max_budget panic in safe builds
+    /// instead of indexing the sentinel row or beyond.
     pub fn findChild(self: *const CompiledTree, parent_idx: i32, token_id: u32) ?u32 {
+        std.debug.assert(parent_idx >= -1);
+        if (parent_idx >= 0) std.debug.assert(parent_idx < @as(i32, @intCast(max_budget)));
         const idx: usize = if (parent_idx < 0) max_budget else @intCast(parent_idx);
         const count = self.child_counts[idx];
         for (0..count) |c| {
@@ -63,7 +68,10 @@ pub const CompiledTree = struct {
     }
 
     /// Test whether bit j is set in an ancestor mask.
+    /// `j` must be < max_budget (512 = 8 words x 64 bits); larger indexes
+    /// would index past the mask. Callers pass node indexes < n_nodes.
     pub inline fn isAncestor(mask: [8]u64, j: usize) bool {
+        std.debug.assert(j < max_budget);
         return mask[j / 64] & (@as(u64, 1) << @as(u6, @truncate(j))) != 0;
     }
 };
@@ -119,7 +127,12 @@ pub const DDTreeBuilder = struct {
 
     /// Pre-sort top-B tokens at each depth from logit distributions.
     /// `logits_per_depth[d]` is a slice of vocab_size f32 log-probabilities.
+    /// `budget` must not exceed `max_budget`: `buildTree` indexes fixed
+    /// `[max_budget]` buffers with it, so a larger budget would overflow
+    /// `nodes`/`sorted_*` instead of clamping. Callers clamp (spec_decode
+    /// caps at `max_budget - 1` for the root row).
     pub fn presort(self: *DDTreeBuilder, logits_per_depth: []const []const f32) void {
+        std.debug.assert(self.budget <= max_budget);
         self.n_depths = @intCast(@min(logits_per_depth.len, max_depth));
         for (0..self.n_depths) |d| {
             const logits = logits_per_depth[d];
@@ -133,7 +146,10 @@ pub const DDTreeBuilder = struct {
     }
 
     /// Build tree via best-first expansion.
+    /// Requires `presort` first (so `n_sorted` matches `budget`); see
+    /// `presort` for the `budget <= max_budget` bound.
     pub fn buildTree(self: *DDTreeBuilder) void {
+        std.debug.assert(self.budget <= max_budget);
         self.n_nodes = 0;
         if (self.n_depths == 0) return;
 
@@ -203,7 +219,12 @@ pub const DDTreeBuilder = struct {
     }
 
     /// Compile tree into flat arrays for verification.
+    /// Requires `n_nodes <= max_budget` and every node's `parent` to be
+    /// -1 or an earlier node index: the parent-chain walk is unbounded
+    /// otherwise (a cycle or forward parent never terminates / indexes
+    /// the wrong mask row). `buildTree` guarantees both.
     pub fn compile(self: *const DDTreeBuilder, base_pos: u32) CompiledTree {
+        std.debug.assert(self.n_nodes <= max_budget);
         var result = CompiledTree{};
         result.base_pos = base_pos;
         result.n_nodes = self.n_nodes;
@@ -217,11 +238,18 @@ pub const DDTreeBuilder = struct {
             @memset(&result.ancestor_masks[i], 0);
             result.ancestor_masks[i][i / 64] |= @as(u64, 1) << @as(u6, @truncate(i));
             var p = node.parent;
-            while (p >= 0) {
+            var steps: usize = 0;
+            while (p >= 0) : (steps += 1) {
+                // Parent links form a chain of length at most i (parents
+                // precede children), so more steps than nodes is a cycle.
+                // Fail fast instead of walking forever on a malformed tree.
+                std.debug.assert(steps <= i);
+                std.debug.assert(p < @as(i32, @intCast(i)));
                 const pi: usize = @intCast(p);
                 result.ancestor_masks[i][pi / 64] |= @as(u64, 1) << @as(u6, @truncate(pi));
                 p = self.nodes[pi].parent;
             }
+            std.debug.assert(steps <= i);
 
             // Build child index for parent
             const pidx: usize = if (node.parent < 0) max_budget else @intCast(node.parent);

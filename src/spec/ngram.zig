@@ -47,6 +47,8 @@ fn historyPush(history: []u32, len: *usize, token: u32) void {
 ///
 /// Searches `hist[0 .. hist.len - pattern.len]` from the right so recency wins.
 /// Bounded: `pos` walks from `hist.len - pattern.len - 1` down to 0.
+/// Returns the continuation index `pos + pattern.len` (always > 0 and
+/// < hist.len) when the latest match has a following token, else null.
 fn findLatestContinuation(hist: []const u32, pattern: []const u32) ?usize {
     const n = pattern.len;
     if (n == 0) return null;
@@ -54,7 +56,12 @@ fn findLatestContinuation(hist: []const u32, pattern: []const u32) ?usize {
     var pos: usize = hist.len - n;
     while (pos > 0) {
         pos -= 1;
-        if (std.mem.eql(u32, hist[pos .. pos + n], pattern)) return pos + n;
+        if (std.mem.eql(u32, hist[pos .. pos + n], pattern)) {
+            const cont_pos = pos + n;
+            std.debug.assert(cont_pos > 0);
+            std.debug.assert(cont_pos < hist.len);
+            return cont_pos;
+        }
     }
     return null;
 }

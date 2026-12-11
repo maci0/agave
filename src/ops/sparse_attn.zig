@@ -39,28 +39,44 @@ pub const BlockMask = struct {
 
     const bits_per_word: u64 = @bitSizeOf(u64);
 
+    fn bitIndex(self: BlockMask, qi: u32, ki: u32) u64 {
+        std.debug.assert(qi < self.n_blocks);
+        std.debug.assert(ki < self.n_blocks);
+        return @as(u64, qi) * self.n_blocks + ki;
+    }
+
     /// Returns true if query block qi should attend to key block ki.
+    /// Indexes must be < n_blocks; out-of-range indexes are a caller bug.
+    /// Causal pairs (ki > qi) return false without touching the bitset.
     pub fn get(self: BlockMask, qi: u32, ki: u32) bool {
+        std.debug.assert(ki < self.n_blocks);
+        std.debug.assert(qi < self.n_blocks);
         if (ki > qi) return false; // causal
-        const bit_idx = @as(u64, qi) * self.n_blocks + ki;
-        const word = bit_idx / bits_per_word;
-        const bit: u6 = @truncate(bit_idx % bits_per_word);
+        const bit_idx = self.bitIndex(qi, ki);
+        const word = @divFloor(bit_idx, bits_per_word);
+        const bit: u6 = @truncate(@mod(bit_idx, bits_per_word));
+        std.debug.assert(word < self.data.len);
         return (self.data[word] >> bit) & 1 == 1;
     }
 
-    /// Set bit (qi, ki) = 1.
+    /// Set bit (qi, ki) = 1. Indexes must be < n_blocks.
     fn set(self: BlockMask, qi: u32, ki: u32) void {
+        std.debug.assert(ki < self.n_blocks);
+        std.debug.assert(qi < self.n_blocks);
         if (ki > qi) return;
-        const bit_idx = @as(u64, qi) * self.n_blocks + ki;
-        const word = bit_idx / bits_per_word;
-        const bit: u6 = @truncate(bit_idx % bits_per_word);
+        const bit_idx = self.bitIndex(qi, ki);
+        const word = @divFloor(bit_idx, bits_per_word);
+        const bit: u6 = @truncate(@mod(bit_idx, bits_per_word));
+        std.debug.assert(word < self.data.len);
         self.data[word] |= @as(u64, 1) << bit;
     }
 };
 
 /// Build a block mask for the given pattern and sequence length.
 /// Pattern: global blocks + sliding window.
+/// `pattern.block_size` must be > 0 (it divides `seq_len` and token indexes).
 pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_len: usize) std.mem.Allocator.Error!BlockMask {
+    std.debug.assert(pattern.block_size > 0);
     const bs: usize = pattern.block_size;
     const n_blocks: u32 = @intCast(@divCeil(seq_len, bs));
     const n_bits = @as(u64, n_blocks) * n_blocks;
@@ -94,7 +110,10 @@ pub fn buildMask(allocator: std.mem.Allocator, pattern: BlockSparsePattern, seq_
     return mask;
 }
 
-/// Compute block sparsity ratio (fraction of blocks skipped).
+/// Compute block sparsity ratio (fraction of causal block pairs skipped).
+/// Denominator counts causal pairs only: 1 + 2 + ... + n_blocks, since
+/// `buildMask` never sets bits above the diagonal. Floor division in the
+/// closed form is exact on each branch (one factor is even).
 pub fn sparsityRatio(mask: BlockMask) f32 {
     var attended: u64 = 0;
     const nb: u64 = mask.n_blocks;
@@ -103,7 +122,8 @@ pub fn sparsityRatio(mask: BlockMask) f32 {
             if (mask.get(@intCast(qi), @intCast(ki))) attended += 1;
         }
     }
-    const total: u64 = if (@mod(nb, 2) == 0) (nb / 2) * (nb + 1) else nb * ((nb + 1) / 2);
+    const total: u64 = if (@mod(nb, 2) == 0) @divFloor(nb, 2) * (nb + 1) else nb * @divFloor(nb + 1, 2);
+    std.debug.assert(attended <= total);
     if (total == 0) return 0;
     return 1.0 - @as(f32, @floatFromInt(attended)) / @as(f32, @floatFromInt(total));
 }
@@ -139,12 +159,23 @@ pub fn sdpaHeadSparse(
     if (sl > max_seq_len or hd > max_hd) {
         @panic("sparse SDPA: sequence or head dim exceeds stack buffer limit");
     }
+    // Contract checks on the required shape: the divisions below assume a
+    // non-empty sequence, a positive block size, GQA grouping, and a mask
+    // built for this sequence length. In safe builds these fail fast
+    // instead of dividing by zero, wrapping (sl - 1), or reading a mask
+    // bit past its storage.
+    std.debug.assert(sl > 0);
+    std.debug.assert(mask.block_size > 0);
+    std.debug.assert(nkv > 0);
+    std.debug.assert(h < nh);
+    std.debug.assert(nh % nkv == 0);
+    std.debug.assert(@divCeil(sl, @as(usize, mask.block_size)) <= mask.n_blocks);
     const kvd = nkv * hd;
     const hpg = nh / nkv;
     const kvh = h / hpg;
     const q_base = h * hd;
     const bs: usize = mask.block_size;
-    const qi: u32 = @intCast((sl - 1) / bs); // current query block index
+    const qi: u32 = @intCast(@divFloor(sl - 1, bs)); // current query block index
 
     var scores_buf: [max_seq_len]f32 = undefined;
     var q_cached: [max_hd]f32 = undefined;
@@ -152,7 +183,7 @@ pub fn sdpaHeadSparse(
 
     // QK dot products, skip entire key blocks where mask is 0
     for (0..sl) |t| {
-        const ki: u32 = @intCast(t / bs);
+        const ki: u32 = @intCast(@divFloor(t, bs));
         if (!mask.get(qi, ki)) {
             scores_buf[t] = -std.math.inf(f32);
             continue;

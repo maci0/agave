@@ -9,13 +9,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Escape one byte for HTML: `escape_fn` replacement, or null (pass through).
-/// Callers must compare `result.ptr != input.ptr` before freeing the result.
-fn htmlEscapeStep(src: []const u8, i: usize, comptime escape_fn: fn (u8) ?[]const u8) struct { out: []const u8, n: usize } {
+/// U+FFFD as UTF-8. Substituted for invalid byte sequences so JSON stays well-formed.
+pub const utf8_replacement = "\xef\xbf\xbd";
+
+/// One escape step: bytes to emit and source bytes consumed.
+const EscapeStep = struct { out: []const u8, n: usize };
+
+/// Pass-through step for `src[i]`: the valid UTF-8 sequence starting at `i`,
+/// or U+FFFD consuming one byte when `i` does not start a valid sequence
+/// that fits in `src`. Shared by the HTML and JSON escape steps, which
+/// differed only in which bytes they escape before delegating here.
+fn utf8PassthroughStep(src: []const u8, i: usize) EscapeStep {
+    std.debug.assert(i < src.len);
     const c = src[i];
-    if (escape_fn(c)) |rep| return .{ .out = rep, .n = 1 };
-    // Responses declare charset=utf-8 (sendHtml), so invalid UTF-8 must not
-    // pass through raw: mirror jsonEscapeStep and emit U+FFFD per bad byte.
     const seq_len = std.unicode.utf8ByteSequenceLength(c) catch
         return .{ .out = utf8_replacement, .n = 1 };
     if (i + seq_len > src.len)
@@ -23,6 +29,16 @@ fn htmlEscapeStep(src: []const u8, i: usize, comptime escape_fn: fn (u8) ?[]cons
     if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len]))
         return .{ .out = utf8_replacement, .n = 1 };
     return .{ .out = src[i .. i + seq_len], .n = seq_len };
+}
+
+/// Escape one byte for HTML: `escape_fn` replacement, or null (pass through).
+/// Callers must compare `result.ptr != input.ptr` before freeing the result.
+fn htmlEscapeStep(src: []const u8, i: usize, comptime escape_fn: fn (u8) ?[]const u8) EscapeStep {
+    const c = src[i];
+    if (escape_fn(c)) |rep| return .{ .out = rep, .n = 1 };
+    // Responses declare charset=utf-8 (sendHtml), so invalid UTF-8 must not
+    // pass through raw: emit U+FFFD per bad byte, as the JSON path does.
+    return utf8PassthroughStep(src, i);
 }
 
 /// HTML-escape `input`, replacing invalid UTF-8 with U+FFFD.
@@ -50,22 +66,13 @@ fn escapeWith(allocator: Allocator, input: []const u8, comptime escape_fn: fn (u
     return buf;
 }
 
-/// U+FFFD as UTF-8. Substituted for invalid byte sequences so JSON stays well-formed.
-pub const utf8_replacement = "\xef\xbf\xbd";
-
 /// One JSON-escape step at `src[i]`: the bytes to emit and how many source bytes
 /// were consumed. Invalid UTF-8 is replaced with U+FFFD rather than copied raw
 /// (raw invalid bytes make the whole JSON document illegal).
-fn jsonEscapeStep(src: []const u8, i: usize) struct { out: []const u8, n: usize } {
+fn jsonEscapeStep(src: []const u8, i: usize) EscapeStep {
     const c = src[i];
     if (jsonEscapeChar(c)) |rep| return .{ .out = rep, .n = 1 };
-    const seq_len = std.unicode.utf8ByteSequenceLength(c) catch
-        return .{ .out = utf8_replacement, .n = 1 };
-    if (i + seq_len > src.len)
-        return .{ .out = utf8_replacement, .n = 1 };
-    if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len]))
-        return .{ .out = utf8_replacement, .n = 1 };
-    return .{ .out = src[i .. i + seq_len], .n = seq_len };
+    return utf8PassthroughStep(src, i);
 }
 
 /// Bounded JSON escape into a fixed buffer, for callers with no allocator
