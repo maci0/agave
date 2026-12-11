@@ -447,7 +447,6 @@ fn wipeControls(bytes: []const u8, buf: []u8) []const u8 {
         i += seq_len;
     }
     if (out + tail <= buf.len) {
-        @memcpy(buf[out..][0..tail], body[body.len..][0..0]);
         @memcpy(buf[out..][0..tail], bytes[bytes.len - tail ..]);
         out += tail;
     }
@@ -1050,6 +1049,24 @@ test "update: replaceVerified follows a symlinked destination" {
     const got = try tmp.dir.readFileAlloc(io, "real_bin", alloc, .limited(64));
     defer alloc.free(got);
     try std.testing.expectEqualStrings("new-content", got);
+}
+
+test "wipeControls preserves trailing newlines without panicking" {
+    // Every status line ends in \n; the tail copy must emit exactly those
+    // newlines. Regression: dest slice was sized [0..tail] over a
+    // zero-length source, panicking on any trailing-newline input, so
+    // `agave update` crashed (exit 134) instead of printing its error.
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("hello\n", wipeControls("hello\n", &buf));
+    try std.testing.expectEqualStrings("hello\n\n", wipeControls("hello\n\n", &buf));
+    try std.testing.expectEqualStrings("hello", wipeControls("hello", &buf));
+    try std.testing.expectEqualStrings("\n", wipeControls("\n", &buf));
+    try std.testing.expectEqualStrings("", wipeControls("", &buf));
+    try std.testing.expectEqualStrings("a?b\n", wipeControls("a\x1bb\n", &buf));
+    try std.testing.expectEqualStrings("a?b\n\n", wipeControls("a\x1bb\n\n", &buf));
+    try std.testing.expectEqualStrings("a?b\n", wipeControls("a\nb\n", &buf));
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("hell", wipeControls("hello\n", &small));
 }
 
 test "update: printUsage writes the documented help to stdout" {

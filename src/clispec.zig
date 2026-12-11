@@ -73,6 +73,10 @@ fn parseMode(value: []const u8) ?[]const u8 {
     return null;
 }
 
+fn isColorValue(value: []const u8) bool {
+    return std.mem.eql(u8, value, "auto") or std.mem.eql(u8, value, "always") or std.mem.eql(u8, value, "never");
+}
+
 const Scan = struct {
     word: ?[]const u8 = null,
     bad: ?[]const u8 = null,
@@ -442,7 +446,10 @@ fn schemaPath(args: std.process.Args, storage: [][]const u8) ![]const []const u8
             // as before it (`version -o json`), and the document is
             // always JSON either way. Consume and validate the value.
             if (std.mem.eql(u8, arg, "--color")) {
-                _ = iter.next() orelse return error.BadFlag;
+                const got = iter.next() orelse return error.BadFlag;
+                if (!isColorValue(got)) return error.BadFlag;
+            } else if (std.mem.startsWith(u8, arg, "--color=")) {
+                if (!isColorValue(arg["--color=".len..])) return error.BadFlag;
             } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
                 const got = iter.next() orelse return error.BadFlag;
                 if (parseMode(got) == null) return error.BadFlag;
@@ -554,6 +561,42 @@ test "schema document is clispec 0.4" {
     try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"pull\"") != null);
     try std.testing.expect(std.mem.find(u8, filtered, "\"name\":\"version\"") == null);
     try std.testing.expectError(error.Unknown, renderSchema(&buf, "0.13.0", &.{"nope"}));
+}
+
+test "schemaPath validates --color values after the schema word" {
+    // `--color bogus schema` and `version --color=bogus` are usage errors;
+    // `schema --color bogus` / `--color=bogus` must match (exit 2 path),
+    // not silently print the document with exit 0.
+    var storage: [8][]const u8 = undefined;
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color", "bogus" };
+        try std.testing.expectError(error.BadFlag, schemaPath(.{ .vector = &argv }, &storage));
+    }
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color=bogus" };
+        try std.testing.expectError(error.BadFlag, schemaPath(.{ .vector = &argv }, &storage));
+    }
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color=" };
+        try std.testing.expectError(error.BadFlag, schemaPath(.{ .vector = &argv }, &storage));
+    }
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color", "never" };
+        const path = try schemaPath(.{ .vector = &argv }, &storage);
+        try std.testing.expectEqual(@as(usize, 0), path.len);
+    }
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color=never", "pull" };
+        const path = try schemaPath(.{ .vector = &argv }, &storage);
+        try std.testing.expectEqual(@as(usize, 1), path.len);
+        try std.testing.expectEqualStrings("pull", path[0]);
+    }
+    {
+        const argv = [_][*:0]const u8{ "agave", "schema", "--color", "always", "pull" };
+        const path = try schemaPath(.{ .vector = &argv }, &storage);
+        try std.testing.expectEqual(@as(usize, 1), path.len);
+        try std.testing.expectEqualStrings("pull", path[0]);
+    }
 }
 
 test "commandWord skips global flags before the subcommand" {
