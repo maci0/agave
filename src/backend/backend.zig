@@ -1436,6 +1436,13 @@ pub const BackendState = struct {
             err == error.KernelNotFound;
     }
 
+    /// Record why `--backend auto` passed over a backend, so landing on a
+    /// later backend (or CPU) names the device that was skipped and why.
+    /// Explicit-backend arms log their own fallback warning.
+    fn noteAutoFallback(name: []const u8, err: anyerror) void {
+        std.log.warn("--backend auto: {s} unavailable ({t}), trying next backend", .{ name, err });
+    }
+
     /// Initialize the requested compute backend, with automatic fallback.
     /// Must be called on a stack-allocated `BackendState`, the `be` field
     /// stores pointers into the struct's own backend fields.
@@ -1565,12 +1572,15 @@ pub const BackendState = struct {
                     if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
                         self.metal_be = MetalBackend.init(allocator) catch |metal_err| {
                             failClosedOnKernelDefect("Metal", metal_err);
+                            noteAutoFallback("Metal", metal_err);
                             if (comptime build_options.enable_cuda) {
                                 self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
                                     failClosedOnKernelDefect("CUDA", cuda_err);
+                                    noteAutoFallback("CUDA", cuda_err);
                                     if (comptime build_options.enable_vulkan) {
                                         self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                                             failClosedOnKernelDefect("Vulkan", vulkan_err);
+                                            noteAutoFallback("Vulkan", vulkan_err);
                                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                         };
                                         self.name = "Vulkan";
@@ -1584,6 +1594,7 @@ pub const BackendState = struct {
                             } else if (comptime build_options.enable_vulkan) {
                                 self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                                     failClosedOnKernelDefect("Vulkan", vulkan_err);
+                                    noteAutoFallback("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1602,12 +1613,15 @@ pub const BackendState = struct {
                     if (comptime build_options.enable_cuda) {
                         self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
                             failClosedOnKernelDefect("CUDA", cuda_err);
+                            noteAutoFallback("CUDA", cuda_err);
                             if (comptime build_options.enable_rocm) {
                                 self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
                                     failClosedOnKernelDefect("ROCm", rocm_err);
+                                    noteAutoFallback("ROCm", rocm_err);
                                     if (comptime build_options.enable_vulkan) {
                                         self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                                             failClosedOnKernelDefect("Vulkan", vulkan_err);
+                                            noteAutoFallback("Vulkan", vulkan_err);
                                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                         };
                                         self.name = "Vulkan";
@@ -1622,6 +1636,7 @@ pub const BackendState = struct {
                             if (comptime build_options.enable_vulkan) {
                                 self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                                     failClosedOnKernelDefect("Vulkan", vulkan_err);
+                                    noteAutoFallback("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1637,9 +1652,11 @@ pub const BackendState = struct {
                     if (comptime build_options.enable_rocm) {
                         self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
                             failClosedOnKernelDefect("ROCm", rocm_err);
+                            noteAutoFallback("ROCm", rocm_err);
                             if (comptime build_options.enable_vulkan) {
                                 self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                                     failClosedOnKernelDefect("Vulkan", vulkan_err);
+                                    noteAutoFallback("Vulkan", vulkan_err);
                                     if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
                                 };
                                 self.name = "Vulkan";
@@ -1655,6 +1672,7 @@ pub const BackendState = struct {
                     if (comptime build_options.enable_vulkan) {
                         self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
                             failClosedOnKernelDefect("Vulkan", vulkan_err);
+                            noteAutoFallback("Vulkan", vulkan_err);
                             if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
                         };
                         self.name = "Vulkan";

@@ -2460,7 +2460,12 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
             \\  TTFT:    {d:.1} ms
             \\
         , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms });
-    if (msg) |m| _ = std.posix.system.write(stdout_file.handle, m.ptr, m.len) else |_| {}
+    if (msg) |m| {
+        if (!writeAllStdout(m)) return false;
+    } else |_| {
+        eprint("Benchmark: result formatting failed\n", .{});
+        return false;
+    }
     return true;
 }
 
@@ -2628,19 +2633,22 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         var be_buf: [64]u8 = undefined;
         if (cli.json) {
             const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch continue;
-            if (emitted > 0) _ = std.posix.system.write(stdout_file.handle, ",", 1);
-            _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
-            emitted += 1;
+            if (emitted > 0 and !writeAllStdout(",")) snapshot_failed = true;
+            if (writeAllStdout(msg)) {
+                emitted += 1;
+            } else {
+                snapshot_failed = true;
+            }
         } else {
             const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch continue;
-            _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
+            if (!writeAllStdout(msg)) snapshot_failed = true;
         }
         // A failed restore was reported above with this frontier's numbers
         // already emitted; stop here so no later frontier is measured (or
         // reported) on the probe-polluted state it left behind.
         if (snapshot_failed) break;
     }
-    if (cli.json) _ = std.posix.system.write(stdout_file.handle, "]\n", 2);
+    if (cli.json and !writeAllStdout("]\n")) snapshot_failed = true;
     // Fewer results than cases means a frontier never reached the timed
     // work (duplicate context, prompt truncated by OOM, prefill failure):
     // a reader counting JSON elements against `--frontier-ctx` would
@@ -4720,10 +4728,12 @@ fn initAndRun(
     // Save expert activation profile if requested.
     if (cli.expert_profile_out) |out_path| {
         if (expert_profile_opt) |*prof| {
+            var written = true;
             prof.writeJson(allocator, out_path) catch |e| {
                 eprint("Warning: failed to write expert profile to '{s}': {t}\n", .{ out_path, e });
+                written = false;
             };
-            eprint("expert profile written to '{s}' ({d} tokens profiled)\n", .{ out_path, prof.total_tokens });
+            if (written) eprint("expert profile written to '{s}' ({d} tokens profiled)\n", .{ out_path, prof.total_tokens });
         }
     }
 
@@ -5351,6 +5361,7 @@ fn generateSpeculative(
     var gen_ids_buf: [gen_ids_buf_size]u32 = undefined;
     var batch_start: u32 = 0;
     var started_output = false;
+    var output_failed = false;
     const batch_size: u32 = if (g_tty) tty_batch_size else pipe_batch_size;
 
     if (!isEogToken(first_target, eog)) {
@@ -5785,21 +5796,24 @@ fn generateSpeculative(
 
         // Stream
         if (emit and token_count - batch_start >= batch_size) {
-            flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+            if (!flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output)) {
+                output_failed = true;
+                break :spec_loop;
+            }
             batch_start = token_count;
         }
     }
 
     // Flush remaining
-    if (emit and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+    if (!output_failed and emit and token_count > batch_start and token_count <= gen_ids_buf.len) {
+        if (!flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output)) output_failed = true;
     }
     if (emit and !g_tty and started_output) {
         _ = std.posix.system.write(stdout_file.handle, "\n", 1);
     }
 
     const gen_ms = milliTimestamp() - gen_start;
-    if (emit and show_stats and token_count > 0) {
+    if (!output_failed and emit and show_stats and token_count > 0) {
         const tok_per_sec = if (gen_ms > 0) @as(f32, @floatFromInt(token_count)) / @as(f32, @floatFromInt(gen_ms)) * ms_per_second else 0;
         eprint("\n{d} tok · {d:.1} tok/s · {d}ms prefill · spec: {d:.0}% accept ({d:.1} mean)\n", .{
             token_count,
@@ -6045,6 +6059,7 @@ fn generateAndPrintInner(
     var repeat_count: u32 = 0;
     var prev_token: u32 = 0;
     var started_output = false;
+    var output_failed = false;
     const batch_size: u32 = if (g_tty) tty_batch_size else pipe_batch_size;
 
     // Handle first generated token (from prefill's last forward call)
@@ -6191,15 +6206,21 @@ fn generateAndPrintInner(
         // Stream batches, small batches for TTY (responsive), larger for pipes (efficient)
         if (emitGeneratedTokens(cli) and token_count - batch_start >= batch_size) {
             if (display.mode != .json) {
-                flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output);
+                if (!flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..@min(token_count, gen_ids_buf.len)], &started_output)) {
+                    output_failed = true;
+                    break;
+                }
                 batch_start = token_count;
             }
         }
     }
     // Flush remaining tokens
-    if (emitGeneratedTokens(cli) and display.mode != .json and token_count > batch_start and token_count <= gen_ids_buf.len) {
-        flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output);
+    if (!output_failed and emitGeneratedTokens(cli) and display.mode != .json and token_count > batch_start and token_count <= gen_ids_buf.len) {
+        if (!flushTokenBatch(tok, allocator, gen_ids_buf[batch_start..token_count], &started_output)) output_failed = true;
     }
+    // Output the user never received is not a completed reply: return null
+    // so callers do not store it in REPL history or report it as generated.
+    if (output_failed) return null;
     // Ensure a trailing newline for piped output (not TTY, not JSON)
     if (emitGeneratedTokens(cli) and !g_tty and display.mode != .json and started_output) {
         _ = std.posix.system.write(stdout_file.handle, "\n", 1);
@@ -6257,7 +6278,9 @@ const token_batch_out_size: usize = 4096;
 /// Skips a single leading newline on the first batch (common model artifact).
 /// Decodes token by token into stack buffers, so the decode loop allocates
 /// only for token text longer than `token_piece_buf_size`.
-fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []const u32, started: *bool) void {
+/// Returns false when a stdout write fails or short-writes past repair:
+/// generated text the caller never saw must not read as a completed reply.
+fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []const u32, started: *bool) bool {
     var piece_buf: [token_piece_buf_size]u8 = undefined;
     var out_buf: [token_batch_out_size]u8 = undefined;
     var out_len: usize = 0;
@@ -6279,17 +6302,45 @@ fn flushTokenBatch(tok: *BpeTokenizer, allocator: std.mem.Allocator, batch: []co
         if (text.len == 0) continue;
         started.* = true;
         if (out_len + text.len > out_buf.len) {
-            _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
+            if (!writeAllStdout(out_buf[0..out_len])) return false;
             out_len = 0;
         }
         if (text.len > out_buf.len) {
-            _ = std.posix.system.write(stdout_file.handle, text.ptr, text.len);
+            if (!writeAllStdout(text)) return false;
             continue;
         }
         @memcpy(out_buf[out_len..][0..text.len], text);
         out_len += text.len;
     }
-    if (out_len > 0) _ = std.posix.system.write(stdout_file.handle, &out_buf, out_len);
+    if (out_len > 0 and !writeAllStdout(out_buf[0..out_len])) return false;
+    return true;
+}
+
+/// Write all of `data` to stdout, retrying EINTR and short writes. A single
+/// `write` may accept only part of a batch (pipe buffer, interrupted call);
+/// dropping the rest silently truncates generated text. Returns false on
+/// failure (`ENOSPC`, `EIO`, ...); `EPIPE` normally kills the process via
+/// `SIGPIPE` before `write` returns.
+fn writeAllStdout(data: []const u8) bool {
+    var written: usize = 0;
+    while (written < data.len) {
+        const n = std.posix.system.write(stdout_file.handle, data[written..].ptr, data[written..].len);
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            if (written == 0) {
+                eprint("\nError: failed to write generated output to stdout: {}\n", .{std.c.errno(n)});
+            } else {
+                eprint("\nError: failed to write generated output to stdout after {d}/{d} bytes: {}\n", .{ written, data.len, std.c.errno(n) });
+            }
+            return false;
+        }
+        if (n == 0) {
+            eprint("\nError: failed to write generated output to stdout: wrote 0 of {d} bytes\n", .{data.len});
+            return false;
+        }
+        written += @intCast(n);
+    }
+    return true;
 }
 
 test {
