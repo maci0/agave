@@ -53,10 +53,66 @@ def find_root() -> Path:
     raise SystemExit("generate-sbom: could not find repo root (no package.json)")
 
 
+def _bun_lock_scopes(data: dict) -> dict[str, str]:
+    """Map package name to CycloneDX scope from the workspace roots.
+
+    bun.lock records the root dependencies under workspaces."" and every
+    package's declared dependencies. A package reachable only from a
+    devDependency root is optional in CycloneDX terms (build/test only,
+    never shipped); anything reachable from a production root is
+    required. Peer and optionalPeer edges count, matching the resolver:
+    a peer that bun resolved (for example @types/react through a Radix
+    primitive) ships or not exactly as its parent does. Names map to
+    their first resolved entry; a name resolved at two versions (for
+    example detect-libc, 1.x under @parcel/watcher and 2.x under
+    lightningcss) keeps the stricter scope of either edge.
+    """
+    packages: dict[str, list] = {}
+    for value in data.get("packages", {}).values():
+        if value and isinstance(value[0], str) and "@" in value[0]:
+            name = value[0].rpartition("@")[0]
+            if name:
+                packages.setdefault(name, []).append(value)
+
+    def edges(value: list) -> list[str]:
+        names: list[str] = []
+        if len(value) > 2 and isinstance(value[2], dict):
+            for key in ("dependencies", "peerDependencies", "optionalDependencies"):
+                declared = value[2].get(key)
+                if isinstance(declared, dict):
+                    names.extend(declared)
+            # optionalPeers that bun actually resolved into the tree.
+            for name in value[2].get("optionalPeers") or []:
+                if name in packages:
+                    names.append(name)
+        return names
+
+    def closure(roots: list[str]) -> set[str]:
+        seen: set[str] = set()
+        stack = list(roots)
+        while stack:
+            name = stack.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for value in packages.get(name, []):
+                stack.extend(edges(value))
+        return seen
+
+    workspace = data.get("workspaces", {}).get("", {})
+    production = closure(list(workspace.get("dependencies", {})))
+    development = closure(list(workspace.get("devDependencies", {})))
+    return {
+        name: ("required" if name in production else "optional")
+        for name in set(production) | set(development)
+    }
+
+
 def parse_bun_lock(root: Path) -> list[dict]:
     """Components from bun.lock (JSONC with trailing commas)."""
     text = (root / "bun.lock").read_text(encoding="utf-8")
     data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
+    scopes = _bun_lock_scopes(data)
     components = []
     for value in data.get("packages", {}).values():
         if not value or not isinstance(value[0], str) or "@" not in value[0]:
@@ -71,7 +127,7 @@ def parse_bun_lock(root: Path) -> list[dict]:
             "name": name,
             "version": version,
             "purl": purl,
-            "scope": "required",
+            "scope": scopes.get(name, "optional"),
         }
         integrity = value[3] if len(value) > 3 else None
         if isinstance(integrity, str) and integrity:
