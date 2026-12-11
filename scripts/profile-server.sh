@@ -63,7 +63,7 @@ case "$target_exe" in
 esac
 
 DURATION="${2:-30}"
-OUTPUT="${3:-$ROOT/.scratch/agave-server-$(date +%Y%m%d_%H%M%S)-$$.trace}"
+OUTPUT="${3:-$ROOT/.scratch/agave-server-$(date -u +%Y%m%d_%H%M%S)-$$.trace}"
 HOT_N="${4:-25}"
 
 # Generate dSYM if we have ReleaseFast binary (helps symbol resolution)

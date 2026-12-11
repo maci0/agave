@@ -76,11 +76,18 @@ pub fn isOverridden() bool {
 
 /// Advance the simulated clock by `delta` ms. If no override is set, seeds it
 /// from the current wall clock first so subsequent reads stay virtual.
+/// Saturates at the i64 bounds instead of wrapping: a wrapped virtual clock
+/// (near maxInt, or a negative delta underflow) would read as a huge
+/// backward step, expiring every monotonic deadline at once or pinning
+/// timeouts live. `no_override` (minInt) is the unset sentinel, so a base
+/// already there saturates in place rather than advancing past it.
 pub fn advanceMs(delta: i64) void {
     while (true) {
         const cur = override_ms.load();
         const base = if (cur != no_override) cur else milliNowWall();
-        const next = base + delta;
+        const next: i64 = std.math.add(i64, base, delta) catch |err| switch (err) {
+            error.Overflow => if (delta > 0) @as(i64, std.math.maxInt(i64)) else @as(i64, std.math.minInt(i64)) + 1,
+        };
         if (override_ms.cmpxchg(cur, next) == null) return;
         // Lost the race (concurrent advanceMs/setOverrideMs); retry with fresh base.
     }
@@ -195,6 +202,22 @@ test "override freezes milliNow" {
     advanceMs(500);
     try std.testing.expectEqual(@as(i64, 1_700_000_000_500), milliNow());
     try std.testing.expectEqual(@as(i96, 1_700_000_000_500) * 1_000_000, nanoNow());
+}
+
+test "advanceMs saturates instead of wrapping at the bounds" {
+    defer setOverrideMs(null);
+    setOverrideMs(std.math.maxInt(i64) - 10);
+    advanceMs(100);
+    try std.testing.expectEqual(std.math.maxInt(i64), milliNow());
+    // A negative step off the top comes back down normally.
+    advanceMs(-100);
+    try std.testing.expectEqual(std.math.maxInt(i64) - 100, milliNow());
+    setOverrideMs(std.math.minInt(i64) + 11);
+    advanceMs(-100);
+    // minInt+1 is the lowest reachable virtual time (minInt itself is the
+    // no-override sentinel, so wrapping or landing on it would unfreeze).
+    try std.testing.expectEqual(std.math.minInt(i64) + 1, milliNow());
+    try std.testing.expect(isOverridden());
 }
 
 test "advanceMs accumulates from wall when unset" {

@@ -93,8 +93,11 @@ done
 
 [[ "$METAL" == true ]] && TEMPLATE="Metal System Trace"
 
-TS=$(date +%Y%m%d_%H%M%S)
-# A wall-clock second-resolution stamp repeats for two runs in the same
+TS=$(date -u +%Y%m%d_%H%M%S)
+# UTC, not local: a local stamp repeats for the whole repeated hour at a
+# fall-back transition, so the pid suffix alone kept two runs an hour apart
+# sorting as if simultaneous (and reading as the same wall time). A
+# wall-clock second-resolution stamp also repeats for two runs in the same
 # second (and across an NTP step backward); xctrace would overwrite the
 # first trace. Suffix with the pid so concurrent runs stay distinct.
 TRACE_FILE="${OUTPUT:-$ROOT/.scratch/agave-${TS}-$$.trace}"

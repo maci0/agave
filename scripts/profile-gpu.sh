@@ -53,7 +53,7 @@ case "$target_exe" in
 esac
 
 DURATION="${2:-25}"
-OUTPUT="${3:-$ROOT/.scratch/agave-gpu-$(date +%Y%m%d_%H%M%S)-$$.trace}"
+OUTPUT="${3:-$ROOT/.scratch/agave-gpu-$(date -u +%Y%m%d_%H%M%S)-$$.trace}"
 
 echo "=================================================="
 echo "agave GPU profiling (Metal System Trace)"

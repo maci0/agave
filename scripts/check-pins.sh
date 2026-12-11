@@ -22,9 +22,30 @@ cd "$ROOT"
 # Days-from-civil needs no date(1), no locale and no timezone database, so both
 # platforms compute the same number. The known-epoch table below is what pins
 # the arithmetic; it was cross-checked against GNU date(1) when it was written.
+# The formula alone rolls an invalid date into the next month (2026-02-30
+# reads as 2026-03-02, 1989-02-29 as 1989-03-01), so a mistyped snapshot day
+# whose rolled epoch happened to match SOURCE_DATE_EPOCH passed silently.
+# Validate the calendar date first, leap years included.
+valid_calendar_date() {
+    local year=$((10#$1)) month=$((10#$2)) day=$((10#$3))
+    local leap=0 days_in_month
+    if (( (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 )); then
+        leap=1
+    fi
+    case $month in
+        1 | 3 | 5 | 7 | 8 | 10 | 12) days_in_month=31 ;;
+        4 | 6 | 9 | 11) days_in_month=30 ;;
+        2) days_in_month=$((28 + leap)) ;;
+        *) return 1 ;;
+    esac
+    (( day >= 1 && day <= days_in_month ))
+}
+
 midnight_epoch() {
     # 10# keeps a zero-padded "08" out of bash's octal-integer parsing.
     local year=$((10#$1)) month=$((10#$2)) day=$((10#$3))
+    valid_calendar_date "$year" "$month" "$day" ||
+        { echo "check-pins: not a calendar date: $1-$2-$3" >&2; return 1; }
     local y era yoe doy doe days
     if ((month <= 2)); then
         y=$((year - 1))
