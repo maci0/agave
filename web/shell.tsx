@@ -116,6 +116,8 @@ const ModelDropZone = ({ loader }: { loader: ModelLoader }) => (
     Choose or drop a GGUF file
     <input
       id="file-input"
+      aria-hidden="true"
+      tabIndex={-1}
       type="file"
       accept=".gguf"
       /* The visually-hidden pattern, not Tailwind's `sr-only`: that utility is
@@ -427,7 +429,7 @@ const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, o
         <Button type="button" size="sm" variant="destructiveSolid" onClick={onConfirmClear} aria-label="Confirm clear conversation">
           Clear it
         </Button>
-        <Button type="button" size="sm" onClick={onCancelClear} aria-label="Cancel clear conversation">
+        <Button type="button" size="sm" onClick={onCancelClear} aria-label="Keep">
           Keep
         </Button>
       </div>

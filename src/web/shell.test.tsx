@@ -270,10 +270,15 @@ test('the file picker is reachable by keyboard and carries a name', async () => 
 
   const file = present(document.querySelector<HTMLInputElement>('#file-input'), 'file input');
   expect(file.type).toBe('file');
-  expect(file.tabIndex).toBe(0);
-  expect(file.tabIndex >= 0).toBe(true);
-  /* Not `sr-only`: that utility is a 1px box rather than a clip, so the control
-     stayed in the tab order with nothing on screen to say where focus was. */
+  /* The wrapping label is the keyboard stop: it is a native control, so
+     Space/Enter opens the picker, and the input sits out of the tab order
+     with aria-hidden, so a reader meets one named control ("Choose or drop
+     a GGUF file, button") instead of two stops for one action, the second
+     of them a nameless 1px box (WCAG 2.1.1, 4.1.2). */
+  expect(file.tabIndex).toBe(-1);
+  expect(file.getAttribute('aria-hidden')).toBe('true');
+  /* Not `sr-only`: that utility is a 1px box rather than a clip, so the input
+     stayed a focus stop with nothing on screen to say where focus was. */
   expect(file.className).toContain('overflow-hidden');
   expect(file.className).not.toContain('sr-only');
 

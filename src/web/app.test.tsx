@@ -1095,6 +1095,25 @@ test('a toast reaches a screen reader through a region that was already on the p
   host.remove();
 });
 
+test('the confirm bar keep key is named for what it says (SC 2.5.3)', async () => {
+  /* The key read "Keep" but its name said "Cancel", so voice control could
+     not name what it sees (WCAG 2.5.3): "click Cancel" found no such key.
+     The name now starts with the visible word, as every other key in this
+     shell already does. */
+  const { createRoot } = await import('react-dom/client');
+  const { MessageList } = await import('./chat/components/message-list');
+  const host = mountHost();
+  const root = createRoot(host);
+  root.render(<MessageList {...TOAST_PROPS} toasts={[]} pendingConfirm={{ kind: 'clear' }} />);
+  await tick(2);
+  const keep = present(host.querySelector<HTMLButtonElement>('button[aria-label="Keep"]'), 'keep key');
+  expect(keep.textContent).toContain('Keep');
+  const confirm = present(host.querySelector<HTMLButtonElement>('button[aria-label="Confirm clear conversation"]'), 'confirm key');
+  expect(confirm.textContent).toContain('Clear it');
+  root.unmount();
+  host.remove();
+});
+
 test('the copy key names the outcome it just reported', async () => {
   /* The visible label swapped to "Copied" or "Failed" while the accessible
      name stayed "Copy response", so a screen-reader user pressing the key

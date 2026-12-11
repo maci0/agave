@@ -174,7 +174,8 @@
 
   /* Paper: the light scheme, from the paper set in docs/brand/README.md. Every
      text step clears 4.5:1 on every surface it sits on, the amber wash
-     included (primary 5.3:1 on bg-primary/10); control borders clear 3:1;
+     included (primary 5.3:1 on bg-primary/10 over --color-muted, the one
+     wash that measured 4.45:1 at #8a531c, SC 1.4.3); control borders clear 3:1;
      syntax colors clear 5.6:1 on --background. */
   @media (prefers-color-scheme: light) {
     :root {
@@ -193,7 +194,7 @@
       --color-border: #8a8179;
       --color-border-strong: #6b625b;
       --color-input: #8a8179;
-      --color-primary: #8a531c;
+      --color-primary: #7d4714;
       --color-primary-foreground: #ffffff;
       --color-secondary: #ece6df;
       --color-secondary-foreground: #2a2522;
@@ -206,12 +207,12 @@
          hint-chip mark is decorative, but the token is the text-green step).
          #4f6f3f measures 4.61:1 on --color-muted, 4.99:1 on --color-card. */
       --color-success: #4f6f3f;
-      --color-ring: #8a531c;
+      --color-ring: #7d4714;
       --color-syntax-base: #2a2522;
       --color-syntax-comment: #6b625b;
       --color-syntax-keyword: #8a3f5a;
       --color-syntax-tag: #a8322a;
-      --color-syntax-literal: #8a531c;
+      --color-syntax-literal: #7d4714;
       --color-syntax-string: #4d6b3a;
       --color-syntax-title: #9a4a1a;
       --color-shadow: rgb(42 37 34 / 0.16);

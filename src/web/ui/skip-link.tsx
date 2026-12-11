@@ -13,7 +13,11 @@ export const SkipLink = ({ href, children }: { href: string; children: string })
     href={href}
     className={
       'sr-only z-100 rounded-md bg-primary px-4 py-2 font-mono text-sm font-medium text-primary-foreground ' +
-      'focus:not-sr-only focus:fixed focus:start-4 focus:top-4'
+      /* `not-sr-only` zeroes the padding (Tailwind's utility resets it), so
+         the focused link would show bare text on the amber: re-assert the
+         padding after it, or the one control a keyboard reader meets first
+         has no visible padding or focus offset (SC 2.4.7). */
+      'focus:not-sr-only focus:fixed focus:start-4 focus:top-4 focus:px-4 focus:py-2'
     }
   >
     {children}
