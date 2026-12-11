@@ -1177,6 +1177,12 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
         Io.Dir.cwd().deleteFile(mod_io, tmp_path) catch |del_err| {
             eprint("Warning: could not clean up temp file '{s}': {}\n", .{ tmp_path, del_err });
         };
+        return;
+    };
+    // Best-effort convenience link: a failed dir sync still warns, since
+    // without it the rename may not survive a crash.
+    durable.syncParent(link_path) catch |err| {
+        eprint("Warning: could not sync directory for agave symlink: {}\n", .{err});
     };
 }
 
@@ -1984,6 +1990,15 @@ fn atomicSymlink(pa: Allocator, target: []const u8, link_path: []const u8) !void
         };
         return error.SymlinkFailed;
     };
+    // The blob is fsynced before this rename, but the rename itself is only
+    // durable once its parent directory is synced: without it a crash can
+    // drop the snapshot link (or resurrect the previous target) while the
+    // fsynced blob survives, leaving a published path that vanished or
+    // points at a stale revision. Same contract as durable_file.replace.
+    durable.syncParent(link_path) catch |err| {
+        eprint("Error: could not sync directory for symlink '{s}': {}\n", .{ link_path, err });
+        return error.SymlinkFailed;
+    };
 }
 
 /// Write the commit SHA to refs/main.
@@ -2395,6 +2410,26 @@ test "verifyGgufBlob accepts valid header and short-magic file is removed" {
     }
     try std.testing.expect(!verifyGgufBlob(io, path));
     if (Io.Dir.cwd().statFile(io, path, .{})) |_| return error.TestFailed else |_| {}
+}
+
+test "atomicSymlink publishes link and syncs parent" {
+    const io = std.testing.io;
+    mod_io = io;
+    const allocator = std.testing.allocator;
+    var stem_buf: [96]u8 = undefined;
+    const stem = try std.mem.print(&stem_buf, "test_pull_link_{d}", .{std.c.getpid()});
+    const target = try allocator.print("../../blobs/{s}.gguf", .{stem});
+    defer allocator.free(target);
+    var link_buf: [128]u8 = undefined;
+    const link_path = try std.mem.print(&link_buf, "{s}_link", .{stem});
+    defer Io.Dir.cwd().deleteFile(io, link_path) catch {};
+    // Second publish overwrites the first, so the parent fsync after a
+    // rename-over is exercised as well as after first-create.
+    try atomicSymlink(allocator, target, link_path);
+    try atomicSymlink(allocator, target, link_path);
+    var read_buf: [256]u8 = undefined;
+    const n = try Io.Dir.cwd().readLink(io, link_path, &read_buf);
+    try std.testing.expectEqualStrings(target, read_buf[0..n]);
 }
 
 test "verifyGgufBlob missing file passes without acting" {
