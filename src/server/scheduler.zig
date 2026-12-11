@@ -1833,18 +1833,41 @@ test "Request.deinit frees tokens" {
     req.deinit();
 }
 
-test "milliTimestamp returns positive value" {
-    const ts = milliTimestamp();
-    try std.testing.expect(ts > 0);
+test "milliTimestamp follows the sim_clock override exactly" {
+    // The old test only asserted the live value is > 0, which a REALTIME
+    // (wall) implementation passes on every host while silently breaking
+    // the scheduler's timeout math on an NTP step. The contract is that
+    // milliTimestamp is monoMilli: under override both must agree exactly,
+    // and a backwards wall step cannot make successive reads decrease.
+    defer sim_clock.setOverrideMs(null);
+    sim_clock.setOverrideMs(1_700_000_000_000);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), milliTimestamp());
+    try std.testing.expectEqual(sim_clock.milliNow(), milliTimestamp());
+    sim_clock.advanceMs(250);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_250), milliTimestamp());
+
+    sim_clock.setOverrideMs(null);
+    const a = milliTimestamp();
+    const b = milliTimestamp();
+    try std.testing.expect(b >= a);
 }
 
-test "sleepNs does not crash" {
-    // Zero-duration and short sleep must complete; clock must not go backwards.
-    // The exact virtual-time behaviour is pinned by the override test below,
-    // which is the only place a sleep's duration is asserted exactly.
+test "sleepNs does not move the clock on a zero or sub-ms poll" {
+    // Zero-duration and sub-millisecond sleeps must complete without moving
+    // the (virtual) clock; exact advancing behaviour is pinned by the
+    // override test below. The wall-clock form only checks monotonicity,
+    // which is the property timeouts depend on.
+    defer sim_clock.setOverrideMs(null);
+    sim_clock.setOverrideMs(50_000);
+    sleepNs(0);
+    try std.testing.expectEqual(@as(i64, 50_000), milliTimestamp());
+    sleepNs(1_000); // 1 microsecond: below the ms clock's resolution
+    try std.testing.expectEqual(@as(i64, 50_000), milliTimestamp());
+
+    sim_clock.setOverrideMs(null);
     const before = milliTimestamp();
     sleepNs(0);
-    sleepNs(1_000); // 1 microsecond
+    sleepNs(1_000);
     const after = milliTimestamp();
     try std.testing.expect(after >= before);
 }

@@ -153,7 +153,12 @@ fn sysctlU64(comptime name: [*:0]const u8) usize {
 fn parseSysfsCacheSize(path: []const u8) usize {
     if (comptime builtin.target.os.tag != .linux) return 0;
     var buf: [32]u8 = undefined;
-    const raw = readSmallFile(path, &buf);
+    return parseSysfsCacheSizeText(readSmallFile(path, &buf));
+}
+
+/// Pure text half of `parseSysfsCacheSize`, separated so the K/M scaling
+/// and malformed-input handling are testable without a real sysfs.
+fn parseSysfsCacheSizeText(raw: []const u8) usize {
     if (raw.len == 0) return 0;
     const data = std.mem.trimEnd(u8, raw, "\n ");
     const digits = digitPrefix(data);
@@ -1793,16 +1798,51 @@ test "parallel constants, values are reasonable" {
 
 // ── Autotune tests ───────────────────────────────────────────────
 
-test "parseSysfsCacheSize, returns 0 on non-linux or valid size" {
-    if (comptime builtin.target.os.tag == .linux) {
-        // index0 exists on real hardware; it may be L1i or L1d depending on arch.
-        const size = parseSysfsCacheSize("/sys/devices/system/cpu/cpu0/cache/index0/size");
-        try std.testing.expect(size > 0);
-        try std.testing.expectEqual(@as(usize, 0), size % kb_to_bytes);
+test "parseSysfsCacheSizeText scales K and M and rejects junk" {
+    // The old test only asserted the live sysfs file yields some positive
+    // multiple of 1024: a K/M swap (32K reported as 32 bytes, or 16M as 16K)
+    // still passed on any host. Pin exact byte values instead.
+    try std.testing.expectEqual(@as(usize, 32 * kb_to_bytes), parseSysfsCacheSizeText("32K\n"));
+    try std.testing.expectEqual(@as(usize, 4096 * kb_to_bytes), parseSysfsCacheSizeText("4096K"));
+    try std.testing.expectEqual(@as(usize, 16 * mb_to_bytes), parseSysfsCacheSizeText("16M\n"));
+    try std.testing.expectEqual(@as(usize, 2048), parseSysfsCacheSizeText("2048"));
+    try std.testing.expectEqual(@as(usize, 0), parseSysfsCacheSizeText(""));
+    try std.testing.expectEqual(@as(usize, 0), parseSysfsCacheSizeText("abc\n"));
+    try std.testing.expectEqual(@as(usize, 0), parseSysfsCacheSizeText("/nonexistent-cache-size"));
+    if (comptime builtin.target.os.tag != .linux) {
+        try std.testing.expectEqual(@as(usize, 0), parseSysfsCacheSize("/sys/devices/system/cpu/cpu0/cache/index0/size"));
     } else {
-        const val = parseSysfsCacheSize("/sys/devices/system/cpu/cpu0/cache/index0/size");
-        try std.testing.expectEqual(@as(usize, 0), val);
+        // On Linux the wrapper is the text parser over the file contents;
+        // a machine without sysfs topology legitimately reports 0, which
+        // must equal parsing the empty/missing read, never a guessed size.
+        const size = parseSysfsCacheSize("/sys/devices/system/cpu/cpu0/cache/index0/size");
+        try std.testing.expectEqual(@as(usize, 0), size % kb_to_bytes);
     }
+}
+
+test "parseMeminfoKb converts kB to bytes and returns 0 when absent" {
+    // detectSystemMem/detectAvailMem only asserted "> 256MB" / "> 0" on the
+    // live host: a missing x1024 (raw kB returned as bytes) still passed the
+    // 256MB check on any machine with >256M kB... and a x1024 on an already
+    // byte value passed "> 0" everywhere. Pin exact conversions.
+    const meminfo = "MemTotal:       16342156 kB\nMemAvailable:    8192000 kB\n";
+    try std.testing.expectEqual(@as(usize, 16342156 * kb_to_bytes), parseMeminfoKb(meminfo, "MemTotal:"));
+    try std.testing.expectEqual(@as(usize, 8192000 * kb_to_bytes), parseMeminfoKb(meminfo, "MemAvailable:"));
+    try std.testing.expectEqual(@as(usize, 0), parseMeminfoKb(meminfo, "MemFree:"));
+    try std.testing.expectEqual(@as(usize, 0), parseMeminfoKb("", "MemTotal:"));
+    try std.testing.expectEqual(@as(usize, 0), parseMeminfoKb("MemTotal: notanumber kB\n", "MemTotal:"));
+    // A needle that is a prefix of a longer key must not be handed the
+    // longer key's digits by accident in a swapped-needle bug: MemTotal
+    // must not satisfy a MemAvailable lookup.
+    try std.testing.expectEqual(@as(usize, 0), parseMeminfoKb("MemTotal: 1024 kB\n", "MemAvailable:"));
+}
+
+test "digitPrefix splits the leading decimal run" {
+    try std.testing.expectEqualStrings("32", digitPrefix("32K"));
+    try std.testing.expectEqualStrings("4096", digitPrefix("4096K\n"));
+    try std.testing.expectEqualStrings("", digitPrefix("K32"));
+    try std.testing.expectEqualStrings("", digitPrefix(""));
+    try std.testing.expectEqualStrings("7", digitPrefix("7"));
 }
 
 test "cacheSlot, skips instruction and maps data/unified by level" {
@@ -2188,12 +2228,13 @@ test "CpuBackend, sdpaWithStats f32 single token" {
     var head_max: [1]f32 = undefined;
     var head_sum: [1]f32 = undefined;
     be.sdpaWithStats(&q, &keys, &values, &k_new, &v_new, &output, &head_max, &head_sum, nh, nkv, hd, 0, 1.0, .f32, .f32);
-    // Output should match sdpa single token
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), output[0], 1e-3);
-    // Stats should be finite and sum > 0
-    try std.testing.expect(std.math.isFinite(head_max[0]));
-    try std.testing.expect(std.math.isFinite(head_sum[0]));
-    try std.testing.expect(head_sum[0] > 0);
+    // Single token: softmax weight is exactly 1, so every output lane is
+    // v_new, and the online-softmax stats are pinned exactly (max logit
+    // 1.0, sum exp(1-1)=1) rather than merely finite/>0, which any
+    // non-NaN garbage would pass.
+    for (output) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.5), v, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), head_max[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), head_sum[0], 1e-6);
 }
 
 test "CpuBackend, sdpa nvfp4_ds_mla 512-d decode" {
@@ -2223,6 +2264,10 @@ test "CpuBackend, sdpa nvfp4_ds_mla 512-d decode" {
     }
     var output: [hd]f32 = undefined;
     be.sdpa(&q, keys[0..], values[0..], &k0, &v0, &output, nh, nkv, hd, 0, 1.0, .nvfp4_ds_mla, .nvfp4_ds_mla);
+    // Nope dims are NVFP4-quantized: 0.6 is the E2M1 half-gap bound at this
+    // block scale (see kv_quant "nvfp4 roundtrip"), not a loose tolerance.
+    // A tighter bound would flake on a correct kernel; the rope dims below
+    // are stored verbatim as f16 and keep the tight 1e-4 pin.
     for (0..kv_quant.ds_mla_nope_dim) |i| {
         try std.testing.expectApproxEqAbs(v0[i], output[i], 0.6);
     }

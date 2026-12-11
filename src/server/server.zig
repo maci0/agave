@@ -10721,6 +10721,38 @@ test "auth chokepoint denies every protected route" {
     try std.testing.expect(!authorizedForPath(&server, "/V1/MODELS", bad));
 }
 
+test "validateAuth accepts Bearer and x-api-key, rejects smuggled credentials" {
+    // The route matrix above only ever presents one bad and one good Bearer
+    // token, so a regression in the x-api-key branch, the case-insensitive
+    // scheme check, or the line-anchored parse (a key substring inside
+    // another header's value) would pass it. Pin each branch here.
+    var server: Server = undefined;
+    server.api_key = "matrix-secret";
+
+    try std.testing.expect(validateAuth(&server, "Authorization: Bearer matrix-secret\r\n"));
+    try std.testing.expect(validateAuth(&server, "authorization: bearer matrix-secret\r\n"));
+    try std.testing.expect(validateAuth(&server, "Authorization:  Bearer   matrix-secret \t\r\n"));
+    try std.testing.expect(validateAuth(&server, "x-api-key: matrix-secret\r\n"));
+    try std.testing.expect(validateAuth(&server, "X-API-KEY:  matrix-secret \r\n"));
+    try std.testing.expect(validateAuth(&server, "Host: localhost\r\nAuthorization: Bearer matrix-secret\r\n"));
+
+    try std.testing.expect(!validateAuth(&server, "Authorization: Bearer matrix-secretX\r\n"));
+    try std.testing.expect(!validateAuth(&server, "Authorization: Bearer matrix-secre\r\n"));
+    try std.testing.expect(!validateAuth(&server, "Authorization: matrix-secret\r\n"));
+    try std.testing.expect(!validateAuth(&server, "x-api-key: matrix-secretX\r\n"));
+    try std.testing.expect(!validateAuth(&server, "Host: localhost\r\n"));
+    try std.testing.expect(!validateAuth(&server, ""));
+    // A credential inside another header's value must not authenticate
+    // (CWE-287 substring bug the line parser exists to prevent).
+    try std.testing.expect(!validateAuth(&server, "X-Note: Authorization: Bearer matrix-secret\r\n"));
+    try std.testing.expect(!validateAuth(&server, "X-Note: x-api-key: matrix-secret\r\n"));
+
+    // No key configured: every request passes, whatever it presents.
+    server.api_key = null;
+    try std.testing.expect(validateAuth(&server, ""));
+    try std.testing.expect(validateAuth(&server, "Authorization: Bearer anything\r\n"));
+}
+
 test "sanitizeForLog replaces C1 controls and invalid UTF-8" {
     var buf: [64]u8 = undefined;
     // U+009B (CSI) reaches the log as two ordinary bytes (C2 9B); a byte filter

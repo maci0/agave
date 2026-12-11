@@ -1283,75 +1283,60 @@ test "json grammar parses" {
     try std.testing.expect(found_value);
     try std.testing.expect(found_string);
 
-    var state = try grammar.initState();
-    defer state.deinit();
-
-    // Should accept start of valid JSON
-    try std.testing.expect(state.acceptChar('{'));
+    // Full documents, not just a leading '{': a grammar that accepts the
+    // opener but mangles the body (or never completes) must fail here.
+    try expectAccepts(&grammar, "{}");
+    try expectAccepts(&grammar, "{\"a\":1}");
+    try expectAccepts(&grammar, "[1,2]");
+    try expectRejects(&grammar, "{\"a\":}");
+    try expectRejects(&grammar, "[1,");
 }
 
 test "integer grammar" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.parse(allocator, Grammar.integer_grammar);
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
 
-    // Positive integer
-    try std.testing.expect(state.acceptChar('4'));
-    try std.testing.expect(state.acceptChar('2'));
-    try std.testing.expect(state.acceptChar('a') == false);
+    try expectAcceptsPrefix(&grammar, "42");
+    try expectAcceptsPrefix(&grammar, "0");
+    try expectRejects(&grammar, "4a");
+    try expectRejects(&grammar, "");
+    try expectRejects(&grammar, "-");
+    try expectRejects(&grammar, "4.5");
 }
 
 test "integer grammar negative" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.parse(allocator, Grammar.integer_grammar);
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
 
-    // Negative integer
-    try std.testing.expect(state.acceptChar('-'));
-    try std.testing.expect(state.acceptChar('7'));
-    try std.testing.expect(state.acceptChar('x') == false);
+    try expectAcceptsPrefix(&grammar, "-7");
+    try expectRejects(&grammar, "-x");
+    try expectRejects(&grammar, "--7");
 }
 
 test "json schema string type" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.fromJsonSchema(allocator, "{\"type\": \"string\"}");
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
 
-    try std.testing.expect(state.acceptChar('"'));
-    try std.testing.expect(state.acceptChar('h'));
-    try std.testing.expect(state.acceptChar('i'));
-    try std.testing.expect(state.acceptChar('"'));
-    // Non-quote start should be rejected
-    var state2 = try grammar.initState();
-    defer state2.deinit();
-    try std.testing.expect(!state2.acceptChar('h'));
+    try expectAccepts(&grammar, "\"hi\"");
+    try expectAccepts(&grammar, "\"\"");
+    try expectRejects(&grammar, "hi");
+    try expectRejects(&grammar, "\"hi");
+    try expectRejects(&grammar, "\"hi\"x");
 }
 
 test "json schema boolean type" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.fromJsonSchema(allocator, "{\"type\": \"boolean\"}");
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
-
-    try std.testing.expect(state.acceptChar('t'));
-    try std.testing.expect(state.acceptChar('r'));
-    try std.testing.expect(state.acceptChar('u'));
-    try std.testing.expect(state.acceptChar('e'));
-    // Also verify "false" path works
-    var state2 = try grammar.initState();
-    defer state2.deinit();
-    try std.testing.expect(state2.acceptChar('f'));
-    try std.testing.expect(state2.acceptChar('a'));
-    try std.testing.expect(state2.acceptChar('l'));
-    try std.testing.expect(state2.acceptChar('s'));
-    try std.testing.expect(state2.acceptChar('e'));
+    try expectAccepts(&grammar, "true");
+    try expectAccepts(&grammar, "false");
+    try expectRejects(&grammar, "tru");
+    try expectRejects(&grammar, "truex");
+    try expectRejects(&grammar, "True");
+    try expectRejects(&grammar, "yes");
 }
 
 test "json schema enum" {
@@ -1373,41 +1358,36 @@ test "json schema object" {
     ;
     var grammar = try Grammar.fromJsonSchema(allocator, schema);
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
-
-    // Opening brace accepted
-    try std.testing.expect(state.acceptChar('{'));
-    // Non-object start rejected from fresh state
-    var state2 = try grammar.initState();
-    defer state2.deinit();
-    try std.testing.expect(!state2.acceptChar('['));
+    try expectAccepts(&grammar, "{\"name\":\"x\",\"age\":3}");
+    try expectAccepts(&grammar, "{}");
+    try expectRejects(&grammar, "[1]");
+    try expectRejects(&grammar, "{\"name\":1}");
+    try expectRejects(&grammar, "{\"age\":\"three\"}");
+    try expectRejects(&grammar, "{\"name\":\"x\"");
 }
 
 test "json schema array" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.fromJsonSchema(allocator, "{\"type\": \"array\", \"items\": {\"type\": \"integer\"}}");
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
 
-    try std.testing.expect(state.acceptChar('['));
-    // Non-array start rejected from fresh state
-    var state2 = try grammar.initState();
-    defer state2.deinit();
-    try std.testing.expect(!state2.acceptChar('{'));
+    try expectAccepts(&grammar, "[1,2]");
+    try expectAccepts(&grammar, "[]");
+    try expectRejects(&grammar, "{\"a\":1}");
+    try expectRejects(&grammar, "[\"x\"]");
+    try expectRejects(&grammar, "[1,]");
 }
 
 test "json schema integer" {
     const allocator = std.testing.allocator;
     var grammar = try Grammar.fromJsonSchema(allocator, "{\"type\": \"integer\"}");
     defer grammar.deinit();
-    var state = try grammar.initState();
-    defer state.deinit();
 
-    try std.testing.expect(state.acceptChar('-'));
-    try std.testing.expect(state.acceptChar('5'));
-    try std.testing.expect(state.acceptChar('a') == false);
+    try expectAcceptsPrefix(&grammar, "-5");
+    try expectAcceptsPrefix(&grammar, "0");
+    try expectRejects(&grammar, "5a");
+    try expectRejects(&grammar, "\"5\"");
+    try expectRejects(&grammar, "5.0");
 }
 
 test "parse empty input returns MissingRootRule" {
@@ -1766,6 +1746,21 @@ fn expectAccepts(g: *const Grammar, text: []const u8) !void {
         }
     }
     try std.testing.expect(state.isComplete());
+}
+
+/// Every byte accepted, with no completeness claim: for grammars whose tail
+/// can always repeat (`[0-9]+`), `isComplete` is never true after digits, so
+/// the only pinable contract is per-byte acceptance plus rejection of the
+/// first invalid byte (covered by `expectRejects` on the same inputs).
+fn expectAcceptsPrefix(g: *const Grammar, text: []const u8) !void {
+    var state = try g.initState();
+    defer state.deinit();
+    for (text, 0..) |ch, i| {
+        if (!state.acceptChar(ch)) {
+            std.debug.print("rejected prefix {s} at byte {d}\n", .{ text, i });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "Grammar.fromJsonSchema enforces required properties" {

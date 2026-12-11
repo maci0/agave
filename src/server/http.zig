@@ -609,3 +609,32 @@ test "percentDecodeAsciiValue decodes escapes and rejects raw forms" {
     defer a.free(empty);
     try std.testing.expectEqualStrings("", empty);
 }
+
+test "presentedApiCredential takes x-api-key first, then Bearer, trimmed" {
+    // validateAuth is only covered inside the fuzz harness; a deterministic
+    // pin stops a precedence swap (Bearer wrongly beating x-api-key, so the
+    // idempotency owner names the wrong principal) passing whenever the
+    // fuzzer inputs happen not to hit the branch.
+    try std.testing.expectEqualStrings("k2", presentedApiCredential(
+        "Authorization: Bearer k1\r\nx-api-key: k2\r\n",
+    ).?);
+    try std.testing.expectEqualStrings("k2", presentedApiCredential(
+        "x-api-key: k2\r\nAuthorization: Bearer k1\r\n",
+    ).?);
+    try std.testing.expectEqualStrings("k1", presentedApiCredential(
+        "Authorization: Bearer k1\r\n",
+    ).?);
+    try std.testing.expectEqualStrings("k2", presentedApiCredential(
+        "x-api-key:   k2 \t\r\n",
+    ).?);
+    try std.testing.expectEqualStrings("k1", presentedApiCredential(
+        "authorization: bearer   k1\t\r\n",
+    ).?);
+    try std.testing.expectEqualStrings("first", presentedApiCredential(
+        "Authorization: Bearer first\r\nAuthorization: Bearer second\r\n",
+    ).?);
+    try std.testing.expect(presentedApiCredential("Host: localhost\r\n") == null);
+    try std.testing.expect(presentedApiCredential("x-api-key:  \r\n") == null);
+    try std.testing.expect(presentedApiCredential("Authorization: Basic abc\r\n") == null);
+    try std.testing.expect(presentedApiCredential("X-Note: x-api-key: k9\r\n") == null);
+}

@@ -73,7 +73,13 @@ pub fn getenv(name: []const u8) ?[]const u8 {
 /// claimed platforms are Linux/macOS only, so this is a fallback for running
 /// the POSIX binary under a Windows-hosted shell, not a Windows port.
 pub fn homeDir() ?[]const u8 {
-    return getenv("HOME") orelse getenv("USERPROFILE");
+    return homeDirFrom(getenv("HOME"), getenv("USERPROFILE"));
+}
+
+/// Separated from the env reads so the preference order is testable without
+/// mutating the process environment (which would leak across tests).
+fn homeDirFrom(home: ?[]const u8, userprofile: ?[]const u8) ?[]const u8 {
+    return home orelse userprofile;
 }
 
 /// Strip trailing path separators from `dir`, keeping a root-only value
@@ -170,9 +176,15 @@ test "getenv returns null for a variable that is not set" {
 }
 
 test "homeDir prefers HOME over USERPROFILE" {
-    // homeDir is a thin getenv chain; its ordering is what matters.
-    const expected = getenv("HOME") orelse getenv("USERPROFILE");
-    try std.testing.expectEqual(homeDir(), expected);
+    // The old form compared homeDir() against the same getenv chain it
+    // wraps, so swapping the order (or dropping USERPROFILE) still passed.
+    // Pin the order against fixed values instead, via the pure seam.
+    try std.testing.expectEqualStrings("/home/u", homeDirFrom("/home/u", "/win/u").?);
+    try std.testing.expectEqualStrings("/home/u", homeDirFrom("/home/u", null).?);
+    try std.testing.expectEqualStrings("/win/u", homeDirFrom(null, "/win/u").?);
+    try std.testing.expect(homeDirFrom(null, null) == null);
+    // And the live wrapper agrees with that order on this process's env.
+    try std.testing.expectEqual(homeDirFrom(getenv("HOME"), getenv("USERPROFILE")), homeDir());
 }
 
 test "unsupportedEnvFlagValue reports only values that leave the flag off" {
