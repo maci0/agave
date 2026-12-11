@@ -242,6 +242,9 @@ def report_labels(args: argparse.Namespace) -> int:
     for match in ANY_NAME_RE.finditer(data):
         if match.group(1) not in seen:
             seen.append(match.group(1))
+    # Only an agave GPU label proves the capture saw the submission path;
+    # an unrelated name (window server, thread) is not GPU work by agave.
+    seen = [n for n in seen if "agave" in n or any(k in n for k in AGAVE_GPU_LABELS)]
     for name in seen:
         print(f"  {name}")
     if not seen:

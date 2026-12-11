@@ -3152,6 +3152,8 @@ pub fn main(init: std.process.Init) !void {
         .warmup_ms = 0, // updated after preload
         .system_mem = backend_mod.detectSystemMem(),
         .tokenizer_pre = fmt.getMetaStr("tokenizer.ggml.pre") orelse "",
+        .device_name = bs.be.backendInfo().device_name,
+        .driver_version = bs.be.backendInfo().driver_version,
     };
 
     // ── Recipe defaults ─────────────────────────────────────────

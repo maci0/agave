@@ -174,6 +174,11 @@ pub const ModelInfo = struct {
     has_vision: bool = false,
     /// GGUF `tokenizer.ggml.pre`, "" when absent. Borrowed from the format.
     tokenizer_pre: []const u8 = "",
+    /// GPU device that answered, "" when unknown. Beside timing fields in
+    /// prompt JSON so a tok/s figure names its key, as --benchmark does.
+    device_name: []const u8 = "",
+    /// Driver/API version beside `device_name`; "" when unknown.
+    driver_version: []const u8 = "",
 
     /// Bits per weight: file_size * 8 / n_params. Returns 0 when n_params is 0.
     pub fn bitsPerWeight(self: ModelInfo) f32 {
@@ -862,6 +867,16 @@ pub const Display = struct {
         // its name.
         try jw.objectField("build_mode");
         try jw.write(build_mode);
+        // Key fields: a recorded tok/s without device/driver/clock cannot
+        // be told apart from one taken on another GPU at another clock
+        // level. "unpinned" matches --benchmark/agave-bench: no clock
+        // level is held anywhere in this codebase.
+        try jw.objectField("device_name");
+        try jw.write(info.device_name);
+        try jw.objectField("driver_version");
+        try jw.write(info.driver_version);
+        try jw.objectField("clock_level");
+        try jw.write("unpinned");
         try jw.objectField("tokens");
         try jw.write(stats.token_count);
         try jw.objectField("tok_per_sec");

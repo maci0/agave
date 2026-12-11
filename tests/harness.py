@@ -653,6 +653,15 @@ def run_inference(
                 result.tokens_generated = data.get("tokens", 0)
                 result.build_mode = str(data.get("build_mode", ""))
                 result.tokens_per_sec = data.get("tok_per_sec", 0.0)
+                # Python's json parses bare Infinity/NaN; a non-finite reading
+                # stored as a speed passes >0 checks downstream and ranks
+                # as fastest. Store no reading instead, status error below
+                # via the same refusal path as a wrong build mode.
+                tps_value = result.tokens_per_sec
+                if isinstance(tps_value, bool) or not isinstance(tps_value, (int, float)) or not math.isfinite(tps_value):
+                    result.tokens_per_sec = 0.0
+                    result.status = "error"
+                    result.error_message = f"refusing non-finite tok_per_sec {data.get('tok_per_sec')!r} ({AGAVE_BIN}); no reading recorded"
                 # A tok/s figure is only comparable from the shipped mode.
                 # perf-gate.py already refuses other modes for --benchmark;
                 # the generic --json path must refuse too, or a debug build
