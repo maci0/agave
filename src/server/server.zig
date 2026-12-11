@@ -29,6 +29,7 @@ const json = @import("json.zig");
 const http = @import("http.zig");
 const term = @import("../term.zig");
 const conv_store = @import("conv_store.zig");
+const durable = @import("../durable_file.zig");
 const Idempotency = @import("idempotency.zig");
 const tools_mod = @import("tools.zig");
 const SamplingParams = json.SamplingParams;
@@ -58,6 +59,10 @@ const response_buf_size: usize = 65536;
 /// ledger alongside the failed request: the turn is already stored, so a retry
 /// has to collapse onto this page rather than append a second one.
 const render_error_page: []const u8 = "<div class=\"msg assistant\">Error: could not render response</div>";
+/// Page returned when /clear or /reset cleared in memory but its save
+/// failed: the reply must not claim "Conversation cleared" for history a
+/// restart brings back, and the call site answers it as the 500 it was.
+const persist_error_page: []const u8 = "<div class=\"msg assistant\">Error: conversation was not persisted; history is unchanged on disk</div>";
 const cmd_buf_size: usize = 1024;
 const gen_ids_buf_size: usize = 4096;
 /// Hard cap on `max_tokens` per request. Equal to `gen_ids_buf_size` by design: the
@@ -1010,6 +1015,10 @@ const Server = struct {
     /// durably, unless a newer snapshot (`seq` past this one) already
     /// landed. Takes no lock: `conv_store.save` runs two fsyncs, so it must
     /// not run while `mutex` is held, or every other request stalls on it.
+    /// Returns true when a snapshot at or past `seq` is durably on disk:
+    /// this save landed, or a newer one already did (stale-skip). False
+    /// means the live file still lacks this mutation, so the caller must
+    /// not ack success for it.
     fn saveConversationSnapshot(
         self: *Server,
         path: []const u8,
@@ -1017,7 +1026,7 @@ const Server = struct {
         next_id: u32,
         views: []const conv_store.ConvView,
         seq: u64,
-    ) void {
+    ) bool {
         // `persist_mutex` serializes the unlocked write, and the sequence
         // check orders it: snapshots are taken in mutation order under
         // `mutex`, but the thread holding the older one can still lose the
@@ -1029,16 +1038,17 @@ const Server = struct {
         // round.
         self.persist_mutex.lockUncancelable(self.io);
         defer self.persist_mutex.unlock(self.io);
-        if (seq <= self.persist_saved_seq) return;
+        if (seq <= self.persist_saved_seq) return true;
         conv_store.save(self.allocator, path, active_id, next_id, views) catch |err| {
             self.metrics.recordConvStoreSaveFailure();
             var log_path_buf: [max_log_path_len]u8 = undefined;
             std.log.err("conversation store save failed ({s}): {}; conversation history is not persisted", .{ sanitizeForLog(path, &log_path_buf), err });
-            return;
+            return false;
         };
         // Only a landed save advances the watermark: a failed newer save
         // leaves the slot open for the older snapshot still to win.
         self.persist_saved_seq = seq;
+        return true;
     }
 
     /// Write conversations to `conv_store_path`. Caller must hold self.mutex.
@@ -1079,8 +1089,11 @@ const Server = struct {
     /// `mutex` only to snapshot the store. `conv_store.save` runs two fsyncs,
     /// so the write itself runs unlocked; holding `mutex` across it stalls
     /// every other request for the duration of the sync.
-    fn persistConversations(self: *Server) void {
-        if (self.conv_store_path == null) return;
+    /// True when the mutation is durably on disk (or no store is
+    /// configured, so nothing can be lost). False: the caller must not
+    /// ack success for the mutation it just applied in memory.
+    fn persistConversations(self: *Server) bool {
+        if (self.conv_store_path == null) return true;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1096,13 +1109,13 @@ const Server = struct {
             views = self.snapshotConversationsLocked(arena) catch |err| {
                 self.metrics.recordConvStoreSaveFailure();
                 std.log.err("conversation snapshot failed: {}; history is not persisted", .{err});
-                return;
+                return false;
             };
             active_id = self.active_id;
             next_id = self.next_id;
             seq = self.persist_seq;
         }
-        self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views, seq);
+        return self.saveConversationSnapshot(self.conv_store_path.?, active_id, next_id, views, seq);
     }
 
     /// Restore conversations from `conv_store_path`. Caller must hold self.mutex
@@ -4293,7 +4306,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 logRequestDone(method, path, 503, elapsedMs(request_start));
                 return;
             }
-            g_server.persistConversations();
+            if (!g_server.persistConversations()) {
+                sendJsonErrorEx(stream, "500 Internal Server Error", "server_error", "Conversation was not persisted", null, "conv_store_save_failed");
+                g_server.metrics.recordFailure();
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "{\"ok\":false}");
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            }
             var nbuf: [clear_response_buf_size]u8 = undefined;
             const njson = std.mem.print(&nbuf,
                 \\{{"ok":true,"id":{d}}}
@@ -4328,7 +4347,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     return;
                 },
                 .format_ok => {
-                    if (switched) g_server.persistConversations();
+                    if (switched and !g_server.persistConversations()) {
+                        sendJsonErrorEx(stream, "500 Internal Server Error", "server_error", "Conversation selection was not persisted", null, "conv_store_save_failed");
+                        g_server.metrics.recordFailure();
+                        logRequestDone(method, path, 500, elapsedMs(request_start));
+                        return;
+                    }
                     sendJson(stream, mw.buffered());
                     g_server.metrics.recordCompletion();
                     logRequestDone(method, path, 200, elapsedMs(request_start));
@@ -4391,7 +4415,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 return;
             }
             const was_active = delete_result.?;
-            g_server.persistConversations();
+            if (!g_server.persistConversations()) {
+                sendJsonErrorEx(stream, "500 Internal Server Error", "server_error", "Deletion was not persisted", null, "conv_store_save_failed");
+                g_server.metrics.recordFailure();
+                g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "{\"ok\":false}");
+                logRequestDone(method, path, 500, elapsedMs(request_start));
+                return;
+            }
             var dbuf: [clear_response_buf_size]u8 = undefined;
             const djson = std.mem.print(&dbuf,
                 \\{{"ok":true,"cleared":{s}}}
@@ -4533,12 +4563,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
             const regen_result = chatStreamGeneratePre(stream, regen_formatted, regen_max_tokens, regen_sampling, regen_prompt_ids_owned);
             defer wipeFree(g_server.allocator, regen_result.data);
-            storeConversationResponse(regen_result.data, regen_result.stats);
+            const regen_persisted = storeConversationResponse(regen_result.data, regen_result.stats);
             // Streamed bytes are not buffered for replay, but the key still
             // has to be marked done so a retry does not pop another message.
             // The status recorded is the one this execution actually produced,
-            // so a retry is never handed a false success.
-            const stream_failed = std.mem.eql(u8, regen_result.finish_reason, "error");
+            // so a retry is never handed a false success. Headers already
+            // went out 200; the ledger and metric are the only honest signal.
+            const stream_failed = std.mem.eql(u8, regen_result.finish_reason, "error") or !regen_persisted;
             g_server.completeIdempotencyKey(if (stream_failed) "500 Internal Server Error" else "200 OK", "text/event-stream", "");
             logRequestDone(method, path, if (stream_failed) 500 else 200, elapsedMs(request_start));
             return;
@@ -4548,7 +4579,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const regen_result = generateNPre(regen_formatted, true, regen_max_tokens, regen_sampling, regen_prompt_ids_owned);
         defer wipeFree(g_server.allocator, regen_result.data);
 
-        storeConversationResponse(regen_result.data, regen_result.stats);
+        const regen_persisted = storeConversationResponse(regen_result.data, regen_result.stats);
 
         g_server.metrics.recordLatency(regen_result.stats.time_ms);
         g_server.metrics.recordTokens(regen_result.stats.tokens_generated);
@@ -4557,7 +4588,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // second reply. Record the failure instead, under the status it
         // actually was. Completing it as 200 would replay a false success for
         // the whole replay window and never regenerate.
-        const regen_failed = std.mem.eql(u8, regen_result.finish_reason, "error");
+        const regen_failed = std.mem.eql(u8, regen_result.finish_reason, "error") or !regen_persisted;
         if (regen_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
         const regen_status: []const u8 = if (regen_failed) "500 Internal Server Error" else "200 OK";
         const regen_code: u16 = if (regen_failed) 500 else 200;
@@ -4658,6 +4689,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             if (destructive and resolveIdempotency(stream, method, path, request_start)) return;
             if (handleChatCommand(trimmed)) |html| {
                 g_server.metrics.recordRequest();
+                if (destructive and html.ptr == persist_error_page.ptr) {
+                    sendHtmlResponse(stream, "500 Internal Server Error", html);
+                    g_server.completeIdempotencyKey("500 Internal Server Error", "text/html; charset=utf-8", html);
+                    g_server.metrics.recordFailure();
+                    logRequestDone(method, path, 500, elapsedMs(request_start));
+                    return;
+                }
                 sendHtml(stream, html);
                 if (destructive) g_server.completeIdempotencyKey("200 OK", "text/html; charset=utf-8", html);
                 g_server.metrics.recordCompletion();
@@ -4814,12 +4852,12 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
             const result = chatStreamGeneratePre(stream, formatted, chat_max_tokens, chat_sampling, chat_prompt_ids_owned);
             defer wipeFree(g_server.allocator, result.data);
-            storeConversationResponse(result.data, result.stats);
+            const chat_persisted = storeConversationResponse(result.data, result.stats);
             // Streamed bytes are not buffered for replay, but the key still
             // has to be marked done so a retry does not append a second turn.
             // The headers went out as 200 long before this, so the recorded
             // status is the only place a retry can still see the failure.
-            const stream_failed = std.mem.eql(u8, result.finish_reason, "error");
+            const stream_failed = std.mem.eql(u8, result.finish_reason, "error") or !chat_persisted;
             g_server.completeIdempotencyKey(if (stream_failed) "500 Internal Server Error" else "200 OK", "text/event-stream", "");
             logRequestDone(method, path, if (stream_failed) 500 else 200, elapsedMs(request_start));
             return;
@@ -4827,7 +4865,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         const result = generateNPre(formatted, need_reset, chat_max_tokens, chat_sampling, chat_prompt_ids_owned);
         defer wipeFree(g_server.allocator, result.data);
-        storeConversationResponse(result.data, result.stats);
+        const chat_persisted = storeConversationResponse(result.data, result.stats);
 
         g_server.metrics.recordLatency(result.stats.time_ms);
         g_server.metrics.recordTokens(result.stats.tokens_generated);
@@ -4837,7 +4875,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // failure instead, under the status it actually was. Completing it as
         // 200 would replay a false success for the whole replay window, and a
         // client retrying a lost response would never regenerate.
-        const chat_failed = std.mem.eql(u8, result.finish_reason, "error");
+        const chat_failed = std.mem.eql(u8, result.finish_reason, "error") or !chat_persisted;
         if (chat_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
         const chat_status: []const u8 = if (chat_failed) "500 Internal Server Error" else "200 OK";
         const chat_code: u16 = if (chat_failed) 500 else 200;
@@ -4941,7 +4979,11 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
             g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
-        g_server.persistConversations();
+        if (!g_server.persistConversations()) {
+            if (ngram_mod.global_pool) |*pool| pool.clear();
+            std.log.info("req={d} chat command /clear", .{log_request_id});
+            return persist_error_page;
+        }
         if (ngram_mod.global_pool) |*pool| pool.clear();
         std.log.info("req={d} chat command /clear", .{log_request_id});
         return "<div class=\"msg assistant\" data-tokens=\"0\" data-time=\"0\" data-tps=\"0\">Conversation cleared.</div>";
@@ -4954,7 +4996,11 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
             g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
-        g_server.persistConversations();
+        if (!g_server.persistConversations()) {
+            if (ngram_mod.global_pool) |*pool| pool.clear();
+            std.log.info("req={d} chat command /reset", .{log_request_id});
+            return persist_error_page;
+        }
         if (ngram_mod.global_pool) |*pool| pool.clear();
         std.log.info("req={d} chat command /reset", .{log_request_id});
         return "<div class=\"msg assistant\" data-tokens=\"0\" data-time=\"0\" data-tps=\"0\">Conversation cleared.</div>";
@@ -5111,7 +5157,10 @@ const GeneratedEscaped = struct {
 /// Store a generation result in the active conversation under mutex.
 /// Sets kv_valid, logs generation stats, and appends the trimmed response
 /// as an assistant message. Used by both streaming and non-streaming chat/regen paths.
-fn storeConversationResponse(result_data: []const u8, stats: Stats) void {
+/// True when nothing was appended (empty/OOM: no new history to lose) or the
+/// turn including the assistant reply is durably saved. False: the turn is
+/// in memory only and will be lost on restart; the caller must not ack 200.
+fn storeConversationResponse(result_data: []const u8, stats: Stats) bool {
     var arena_state = std.heap.ArenaAllocator.init(g_server.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5127,26 +5176,27 @@ fn storeConversationResponse(result_data: []const u8, stats: Stats) void {
         g_server.kv_valid = true;
         logGeneration(stats.tokens_generated, stats.time_ms, stats.tokens_per_sec);
         const trimmed = std.mem.trimEnd(u8, result_data, " \t\r\n");
-        if (trimmed.len == 0) return;
+        if (trimmed.len == 0) return true;
         const duped = g_server.allocator.dupe(u8, trimmed) catch {
             std.log.warn("req={d} OOM storing response ({d} bytes)", .{ log_request_id, trimmed.len });
-            return;
+            return true;
         };
         const conv = g_server.getActiveConv() orelse {
             @memset(duped, 0);
             g_server.allocator.free(duped);
-            return;
+            return true;
         };
         conv.messages.append(g_server.allocator, .{ .role = .assistant, .content = duped }) catch {
             std.log.warn("req={d} OOM appending response to conversation", .{log_request_id});
             @memset(duped, 0);
             g_server.allocator.free(duped);
-            return;
+            return true;
         };
         if (g_server.conv_store_path) |_| {
             views = g_server.snapshotConversationsLocked(arena) catch |err| {
+                g_server.metrics.recordConvStoreSaveFailure();
                 std.log.err("req={d} conversation snapshot failed: {}; history is not persisted", .{ log_request_id, err });
-                return;
+                return false;
             };
             active_id = g_server.active_id;
             next_id = g_server.next_id;
@@ -5155,8 +5205,9 @@ fn storeConversationResponse(result_data: []const u8, stats: Stats) void {
     }
 
     if (g_server.conv_store_path) |path| {
-        g_server.saveConversationSnapshot(path, active_id, next_id, views, seq);
+        return g_server.saveConversationSnapshot(path, active_id, next_id, views, seq);
     }
+    return true;
 }
 
 fn generateEscapedN(prompt: []const u8, reset: bool, max_tokens: usize, sampling: SamplingParams) GeneratedEscaped {
@@ -9913,7 +9964,7 @@ test "re-run: a replayed conversation create changes no stored state" {
                 break :blk if (s.createConv()) |nc| nc.id else 0;
             };
             try std.testing.expect(new_id != 0);
-            s.persistConversations();
+            _ = s.persistConversations();
             var nbuf: [clear_response_buf_size]u8 = undefined;
             const body = std.mem.print(&nbuf, "{{\"ok\":true,\"id\":{d}}}", .{new_id}) catch unreachable;
             s.completeIdempotencyKey("200 OK", "application/json", body);
@@ -11154,6 +11205,41 @@ test "every chat template declares usable tool and reasoning delimiters" {
     }
 }
 
+test "re-run: a conversation save reports durable only once it lands" {
+    // The bool is the ack contract: a landed save returns true and
+    // advances the watermark; a stale snapshot (seq at or below it)
+    // also returns true, because a newer snapshot is already durable
+    // and nothing the older one carried is lost by skipping it. The
+    // failure path (false, counter moves, callers answer 500) is not
+    // driven here: saveConversationSnapshot logs at err on failure,
+    // and the terminal test runner fails the whole file run for any
+    // err-level log. SOURCE_PINS below pin that plumbing instead.
+    var path_buf: [256]u8 = undefined;
+    const store_path = std.mem.print(&path_buf, "test_server_save_bool_{d}.json", .{std.c.getpid()}) catch unreachable;
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, store_path) catch {};
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = std.testing.io,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    const views: []const conv_store.ConvView = &.{};
+    try std.testing.expect(server.saveConversationSnapshot(store_path, 0, 1, views, 1));
+    try std.testing.expectEqual(@as(u64, 1), server.persist_saved_seq);
+    // Stale-skip: seq 1 again is below-or-equal the watermark, so it
+    // reports durable without rewriting.
+    try std.testing.expect(server.saveConversationSnapshot(store_path, 0, 1, views, 1));
+    try std.testing.expectEqual(@as(u64, 1), server.persist_saved_seq);
+}
+
 test "re-run: a stale conversation snapshot cannot overwrite a newer save" {
     // Two request threads snapshot under `mutex` in mutation order, drop
     // the lock, then race for `persist_mutex`. The lock serializes the
@@ -11216,7 +11302,7 @@ test "re-run: a stale conversation snapshot cannot overwrite a newer save" {
 
     // B lands first (it won the persist lock), then A's stale save runs,
     // twice: a retry of the losing thread must still not overwrite.
-    server.saveConversationSnapshot(store_path, active_b, next_b, views_b, seq_b);
+    try std.testing.expect(server.saveConversationSnapshot(store_path, active_b, next_b, views_b, seq_b));
     defer {
         var tmp_buf: [320]u8 = undefined;
         if (std.mem.print(&tmp_buf, "{s}.tmp.{d}", .{ store_path, std.c.getpid() })) |tmp_path| {
@@ -11232,8 +11318,10 @@ test "re-run: a stale conversation snapshot cannot overwrite a newer save" {
     try std.testing.expectEqual(@as(usize, 2), after_b.conversations.len);
     try std.testing.expectEqual(next_b, after_b.next_id);
 
-    server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a);
-    server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a);
+    // A stale save reports durable: a newer snapshot (B) is already on
+    // disk, so nothing this mutation carried is lost by skipping it.
+    try std.testing.expect(server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a));
+    try std.testing.expect(server.saveConversationSnapshot(store_path, active_a, next_a, views_a, seq_a));
 
     var after_a = try conv_store.load(std.testing.allocator, store_path);
     defer after_a.deinit();
@@ -11276,6 +11364,16 @@ test "conversation saves are serialized in snapshot order" {
     const locked_at = std.mem.find(u8, source, "fn persistConversationsLocked") orelse return error.LockedSaveMissing;
     const locked_body = source[locked_at..][0..5000];
     try std.testing.expect(std.mem.find(u8, locked_body, "persist_mutex") == null);
+    // Ack-before-durable: a failed save must not be answered 200. Pin the
+    // plumbing: every mutating caller folds the bool into its status, and
+    // the chat/regen tails mark failure on it. The HTTP paths need a live
+    // socket and a fault seam in the rename to drive, so this stays a
+    // source pin like the checks above.
+    try std.testing.expect(std.mem.find(u8, source, "!g_server.persistConversations()") != null);
+    try std.testing.expect(std.mem.find(u8, source, "or !chat_persisted") != null);
+    try std.testing.expect(std.mem.find(u8, source, "or !regen_persisted") != null);
+    try std.testing.expect(std.mem.find(u8, source, "html.ptr == persist_error_page.ptr") != null);
+    try std.testing.expect(std.mem.find(u8, body, "return false;") != null);
 }
 
 test "conversation snapshot survives a delete and keeps tool_call_id" {

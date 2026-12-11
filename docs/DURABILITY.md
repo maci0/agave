@@ -59,7 +59,7 @@ Message content is owner-only user data:
 | Bad deploy (`agave update`) | previous binary | seconds | Restore `<exe>.bak` beside the executable (see Rollback below); a forward-only format bump has no store down-path |
 | Stale SSD spill after crash | n/a (cache) | next init | Leftover `--kv-ssd-path` file is deleted at init before reopening; no prompt data to restore, KV re-derives from the prompt |
 
-RPO is "last server save", not "last token": the server saves once per completed turn (user + assistant messages together), so a mid-generation crash loses at most the in-flight turn (including the user message).
+RPO is "last server save", not "last token": the server saves once per completed turn (user + assistant messages together), so a mid-generation crash loses at most the in-flight turn (including the user message). A save that fails (disk full, permission lost) answers 500 for that turn instead of acking it: the turn stays in memory only until a later save lands, and `agave_conv_store_save_failures_total` counts the failures. Streamed turns already sent their 200 headers, so they record 500 in the replay ledger and count here instead.
 
 There is no point-in-time recovery beyond the backup tier (each save replaces the live file). Valid JSON with envelope version 1 and balanced braces but mangled content passes `verify` and enters the next backup, so backup frequency sets RPO for logical corruption.
 

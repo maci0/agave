@@ -103,8 +103,10 @@ pub const Metrics = extern struct {
     /// counters, so a retry counts the same work as one run: running an
     /// operation twice leaves requests_total where one run left it.
     requests_replayed: std.atomic.Value(u64) = .init(0),
-    /// Conversation store writes that failed. Requests still return 200, so this
-    /// counter is the only signal that user history is being dropped.
+    /// Conversation store writes that failed. Mutating requests answer 500
+    /// for the failed turn (streamed turns, whose 200 headers already left,
+    /// record 500 in the replay ledger instead), so this counter totals the
+    /// history dropped since start even where the client saw a stream.
     conv_store_save_failures: std.atomic.Value(u64) = .init(0),
     /// 1 when idle sleep mode is active (see --sleep-after); 0 otherwise.
     sleeping: std.atomic.Value(u32) = .init(0),
@@ -320,8 +322,8 @@ pub const Metrics = extern struct {
     }
 
     /// Increment the conversation store save failure counter. A flat counter
-    /// means persistence is healthy; any growth means history is being lost
-    /// while requests keep returning success.
+    /// means persistence is healthy; any growth means history was lost for
+    /// the affected turn(s) even though an in-memory copy survives.
     pub fn recordConvStoreSaveFailure(self: *Metrics) void {
         _ = self.conv_store_save_failures.fetchAdd(1, .monotonic);
     }

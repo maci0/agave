@@ -44,7 +44,7 @@ Rate and error signals (use `rate()` or `increase()`):
 | `agave_connections_rejected_total` | Rejected at connection capacity. |
 | `agave_scheduler_errors_total` | Scheduler step failures. |
 | `agave_kv_promote_failures_total` | Failed VRAM promotions. Blocks remain on slower tiers, causing latency that demotion counters alone read as cache pressure; one log line per scheduler step reports count and first error. |
-| `agave_conv_store_save_failures_total` | Failed conversation-store writes. Requests still succeed, so this is the only signal of dropped user history. |
+| `agave_conv_store_save_failures_total` | Failed conversation-store writes. Non-streaming mutating requests answer 500 for the turn; streamed turns already sent 200 headers, so their ledger entry records 500 and this counter is the signal that history was dropped. |
 
 Latency histograms (`histogram_quantile` over `_bucket`):
 
