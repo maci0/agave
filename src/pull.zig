@@ -1057,7 +1057,7 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
         // is a common shell assignment, and concatenating "/hub/..." onto
         // it untrimmed names a doubled-separator path no other tool
         // (hf_hub_cache, ds4-benchmark.sh) produces for the same base.
-        const leaf = try std.fmt.allocPrint(allocator, "models--{s}", .{repo_escaped});
+        const leaf = try allocator.print("models--{s}", .{repo_escaped});
         defer allocator.free(leaf);
         return std.Io.Dir.path.join(allocator, &.{ config.trimTrailingSep(hf_home), "hub", leaf }) catch
             return error.OutOfMemory;
@@ -1070,7 +1070,7 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
         return PullError.HomeNotSet;
     };
 
-    const leaf = try std.fmt.allocPrint(allocator, "models--{s}", .{repo_escaped});
+    const leaf = try allocator.print("models--{s}", .{repo_escaped});
     defer allocator.free(leaf);
     return std.Io.Dir.path.join(allocator, &.{ base, "huggingface", "hub", leaf }) catch
         return error.OutOfMemory;

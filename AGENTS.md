@@ -13,19 +13,19 @@ zig build test                     # unit tests at ReleaseSafe so asserts fire
 zig build test-fast                # main src/ suite at ReleaseFast (asserts no-op there). CI runs it as its own job, not in `check`; run before a release. -Dtest-filter applies.
 zig build test -Dsanitize-c=full   # ASan+UBSan (`trap` = UBSan only). Off by default.
 zig build ci                        # full local CI gate: check + lint-web (incl. check-web) + lint-shell + lint-python
-zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + SBOM check + test-collection + build-modes + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
-zig build check-pins               # Zig/Debian/SOURCE_DATE_EPOCH pins, uv.lock freshness (CI fmt-check job)
+zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + SBOM + test-collection + build-modes + unit tests + Python unit tests + conv-store backup self-test (local CI gate; in `ci`)
+zig build check-pins               # Zig/Debian/SOURCE_DATE_EPOCH pins + uv.lock freshness (CI fmt-check job; in `check`)
 zig build check-reproducible       # build twice from different paths, byte-compare (CI reproducible-build job)
 zig build docs-check               # docs link and count hygiene (scripts/check-docs.py)
 zig build check-third-party        # THIRD_PARTY_NOTICES.md covers every package bundled into the committed web artifacts (CI fmt-check job)
 zig build check-sbom               # sbom.cdx.json matches bun.lock, uv.lock trees and pinned Actions (CI fmt-check job)
 zig build build-sbom               # regenerate committed sbom.cdx.json from lockfiles
-zig build check-test-collection    # every test-bearing file under src/ is reachable from a test root (scripts/check-test-collection.py; part of `zig build check`)
-zig build check-build-modes         # every zig test names its mode; no timing command uses agave-debug (scripts/check-build-modes.py; part of `zig build check`)
+zig build check-test-collection    # every test-bearing file under src/ is reachable from a test root (scripts/check-test-collection.py; in `check`)
+zig build check-build-modes        # every zig test names its mode; no timing command uses agave-debug (scripts/check-build-modes.py; in `check`)
 zig build conv-store-backup-test   # conversation store backup + restore self-test (docs/DURABILITY.md)
 zig build lint-web                 # oxlint + tsc + UI smoke test + oxlint plugin tests + W3C (vnu) + ignorePatterns ratchet (needs pinned bun, Node 22+, Java)
 zig build lint-shell               # shellcheck on scripts/*.sh
-zig build lint-python              # ruff check + format --check on scripts/, tests/, tools/, research/ Python
+zig build lint-python              # ruff check + format --check (ruff.toml; scripts/, tests/, tools/, research/)
 zig build check-web                # committed bundles/stylesheets match a fresh bun + Tailwind build (in `lint-web`)
 zig build build-web                  # regenerate committed browser bundles (scripts/build-web.sh)
 zig build test-python              # Python unit tests under scripts/ and tools/ (stdlib only)
@@ -44,7 +44,7 @@ zig build -Denable-<model>=false   # one per model; the flag slugs are not the d
 zig build -Denable-<backend>=false # cpu cuda metal rocm vulkan webgpu (each is `-Denable-<name>=false`). -Denable-debug/-Denable-bench=true also install agave-debug/agave-bench on the default target (off by default; `zig build debug`/`bench` build on demand)
 zig build test -Dtest-filter=<str> # substring filter, repeat to AND. Matches nothing: aborts (see build.zig `rejectEmptyTestFilters`).
 zig build test-file -- src/<file>.zig # every test in ONE file: the edit-test loop (scripts/test-file.sh). `zig test <src file>` dies with "import of file outside module path", so this bridges into src/ and cleans up after itself. Trailing args assert a test name exists; they do not filter.
-zig build wasm                     # browser WASM module into zig-out/web/ (agave.wasm + the index.html, style.css, agave.js, shell.js the page loads), not src/web/. Compile only, see Gotchas.
+zig build wasm                     # browser WASM module into zig-out/web/ (agave.wasm + page assets the shell loads), not src/web/. Compile only; Gemma4 only, see Gotchas.
 zig build validate                 # every GPU kernel against the CPU backend. Needs the GPU; -Dvalidate-backend= picks it (default rocm).
 zig build ptx [-Dcuda-sm=sm_120] # CUDA kernels to zig-out/ptx/*.ptx (see Build: commit them)
 zig build amdgcn -Drocm-arch=gfx1100  # ROCm kernels to zig-out/rocm/kernels.hsaco (see Build). The gfx1100 default matches the committed HSACO; no CI job checks ROCm freshness.
@@ -54,7 +54,7 @@ Flags (including `--spec-mode`): `agave --help` or `cli_specs` in `src/main.zig`
 
 After backend or model interface changes, run `zig build`, not only `zig build test`.
 
-`zig build ci` is the local CI gate. CI additionally runs: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build, and `test-fast`. Matrix: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md); index: [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
+`zig build ci` is the local CI gate. CI additionally runs: macOS tests, Docker build, cross-compile matrix, WASM (`scripts/build-wasm.sh`), PTX freshness (`scripts/check-shader-artifacts.sh --ptx-only`), fuzz (`zig build test --fuzz=1000`), ASan+UBSan, reproducible-build, and `test-fast`. Matrix and index: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md), [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md).
 
 Dispatchers: `src/backend/backend.zig`, `src/models/model.zig`, `src/format/format.zig`, `src/tokenizer/tokenizer.zig`. `--serve` UI lives in `src/web/` (Preact in `app.tsx`, Tailwind 4 in `app.css`, shadcn primitives in `ui/`; `scripts/build-web.sh` outputs committed `src/web/app.js`, `src/web/style.css`, `src/web/app.html.br`). Browser WASM shell lives in `web/` (`shell.tsx`, `shell.css`), not `src/web/`. Both use Preact via `vendor/react` shims, not React.
 
@@ -86,7 +86,7 @@ Every change must uphold these invariants.
 
 ### GPU backends
 - A kernel that exists for the backend but is missing at load `@panic`s. Fail closed; never `@panic` into a CPU path on load failure.
-- Per op, a backend either implements the kernel or deliberately routes to CPU with a comment; silent, unjustified routing is a defect. Current CPU-routed ops (non-exhaustive; match neighbors): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU dequantizes one row on CPU), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` <= `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384, CPU at or below), CPU SDPA for KV layouts without a GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan/CUDA/ROCm/Metal IQ2/IQ3/IQ1 GEMV (Metal keeps native IQ2_XXS), CPU IQ1.
+- Per op, a backend either implements the kernel or deliberately routes to CPU with a comment; silent, unjustified routing is a defect. Current CPU-routed ops (non-exhaustive; match neighbors): `embLookup` on CUDA/ROCm/Metal (Vulkan GPU for f32/bf16/f16, CPU otherwise; WebGPU CPU-dequantizes one row for f32/q8_0/bf16/f16, CPU otherwise), Metal `softmax` below `softmax_cpu_threshold` (128) and `rmsNorm` <= `rms_norm_cpu_max_elems` (8192), `clampedSiluMul` on CUDA/ROCm/Vulkan/WebGPU (CPU; verified in each backend's `clampedSiluMul`; Metal: GPU above `clamped_silu_mul_cpu_max_elems` 16384, CPU at or below), CPU SDPA for KV layouts without a GPU kernel (`KvQuantType.cpuSdpaOnly` / `discreteGpuUsesCpuSdpa` in `src/ops/kv_quant.zig`), `gemm` as loop-of-GEMV where no batched kernel exists (ROCm/Vulkan/WebGPU always; CUDA except Q8_0; Metal also F16 and n_tok <= 3), CUDA `deltaNet` when `fn_deltanet_recurrence` is null. Fail-closed instead: WebGPU/Vulkan/CUDA/ROCm/Metal IQ2/IQ3/IQ1 GEMV (Metal keeps native IQ2_XXS), CPU IQ1.
 - Gate routing in one place per op via a `KvQuantType` predicate or function-pointer null check, not backend name.
 - `--allow-cpu-fallback` is a stub (warns, no-op). Do not add fallbacks behind it.
 
@@ -156,7 +156,7 @@ Pin is `.zigversion`; `build.zig` panics on mismatch. Keep only rules the compil
 - No `errdefer |err|` capture: record needed state as it is raised (`replaceWithMode` in `src/durable_file.zig`).
 - **`@hasDecl` sees only `pub` decls.** Optional model methods probed by `Model.from` (including test mocks) must be `pub fn` or the capability silently disables. Probes live in `src/models/model.zig`.
 - Array repeat: `@splat(v)` against a known result type (`var x: [N]T = @splat(0)`); repeated multi-byte string: splat unit and flatten (`const u: [N][3]u8 = @splat("─".*); std.mem.sliceAsBytes(&u)`).
-- Do not reintroduce deprecated aliases (removed after 0.18): `std.fmt.bufPrint` -> `std.mem.print`; `std.fmt.allocPrint(a, ...)` -> `a.print(...)`; `std.mem.indexOf*`/`lastIndexOf*` -> `find*`; `std.fs.max_path_bytes`/`std.fs.path` -> `std.Io.Dir.max_path_bytes`/`std.Io.Dir.path`; `@import("builtin").os` -> `builtin.target.os`; `std.debug.runtime_safety` -> `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` -> `utf8ValidateSlice` (validate) / `Utf8View` (decode); `allocator.dupeZ(T, m)` -> `allocator.dupeSentinel(T, m, 0)`; `std.ascii.indexOfIgnoreCase` -> `findIgnoreCase`.
+- Do not reintroduce deprecated aliases removed after 0.18 (still compile on 0.17.1; compiler does not warn): `std.fmt.bufPrint` -> `std.mem.print`; `std.fmt.allocPrint(a, ...)` -> `a.print(...)`; `std.mem.indexOf(u8, haystack, needle)` -> `std.mem.find(u8, haystack, needle)`, scalar search -> `std.mem.findScalar` (do not rename `indexOfScalar`/`indexOfPos` call sites: `indexOf` is the deprecated generic, `indexOfScalar` is current); `std.mem.lastIndexOf(u8, haystack, needle)` -> `std.mem.findLast`; `std.fs.max_path_bytes`/`std.fs.path` -> `std.Io.Dir.max_path_bytes`/`std.Io.Dir.path`; `@import("builtin").os` -> `builtin.target.os`; `std.debug.runtime_safety` -> `builtin.mode.runtimeSafety()`; `std.unicode.utf8Decode` -> `utf8ValidateSlice` (validate) / `Utf8View` (decode); `allocator.dupeZ(T, m)` -> `allocator.dupeSentinel(T, m, 0)`; `std.ascii.indexOfIgnoreCase` -> `findIgnoreCase`.
 - Ceil division: `@divCeil(a, b)` in host code; `src/backend/kernels/` keeps the manual form (changing it regenerates committed artifacts and requires perf numbers).
 - `@bitCast` is logical-bit: int to `[N]u8` puts LSB first on every target and rejects extern structs; use `std.mem.toBytes` / `@ptrCast` for memory bytes.
 - Optimize modes are lowercase (`.debug`/`.safe`/`.fast`/`.small`); `.Debug`/`.ReleaseFast` aliases are removed after 0.18.
