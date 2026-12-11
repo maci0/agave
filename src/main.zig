@@ -1085,6 +1085,12 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             return true;
         }
         if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-v")) {
+            // `help --version extra` behaves like `version extra`.
+            if (args_iter.next()) |extra| {
+                eprint("Error: unexpected argument '{s}'\n", .{extra});
+                eprint("Run 'agave help --help' for more information.\n", .{});
+                usageExit();
+            }
             if (clispec.versionMain(init_args) == 2) usageExit();
             return true;
         }

@@ -198,11 +198,12 @@ pub fn wantsJson(args: std.process.Args) bool {
     _ = iter.next();
     var json = false;
     var seen_output = false;
+    var bad_output = false;
     var word: ?[]const u8 = null;
     while (iter.next()) |arg| {
         if (std.mem.eql(u8, arg, "--")) break;
         if (std.mem.eql(u8, arg, "--json")) {
-            if (!seen_output) json = true;
+            if (!seen_output and !bad_output) json = true;
             continue;
         }
         const short_o = arg.len > 2 and arg[0] == '-' and arg[1] == 'o';
@@ -220,7 +221,18 @@ pub fn wantsJson(args: std.process.Args) bool {
             if (word != null and std.mem.eql(u8, word.?, "calibrate")) continue;
             seen_output = true;
             if (value) |got| {
-                if (parseMode(got)) |mode| json = std.mem.eql(u8, mode, "json");
+                if (parseMode(got)) |mode| {
+                    json = std.mem.eql(u8, mode, "json");
+                } else {
+                    // A bad --output is a usage error before format
+                    // selection settles: `--output=bogus --json` must not
+                    // acquire a JSON error line from the trailing --json.
+                    bad_output = true;
+                    json = false;
+                }
+            } else {
+                bad_output = true;
+                json = false;
             }
             continue;
         }
@@ -237,6 +249,31 @@ pub fn writeError(args: std.process.Args, kind: []const u8, message: []const u8)
     writeStderr(line);
 }
 
+/// Whether a `--color`/`--no-color` token in `args` suppresses the version
+/// cactus: `--color never` and `--no-color` anywhere, plus `--color` with a
+/// missing value. `--color always` forces it. Mirrors the run-path
+/// `--version` decorate logic in main.zig so `agave --color=never version`
+/// and `agave --color=never --version` print the same line; values are
+/// validated by the caller, never echoed here.
+fn versionDecorateFromArgs(args: std.process.Args) ?bool {
+    var iter = args.iterate();
+    _ = iter.next();
+    var decorate: ?bool = null;
+    while (iter.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--no-color")) {
+            decorate = false;
+        } else if (std.mem.eql(u8, arg, "--color")) {
+            const val = iter.next() orelse break;
+            if (std.mem.eql(u8, val, "never")) decorate = false else if (std.mem.eql(u8, val, "always")) decorate = true;
+        } else if (std.mem.startsWith(u8, arg, "--color=")) {
+            const val = arg["--color=".len..];
+            if (std.mem.eql(u8, val, "never")) decorate = false else if (std.mem.eql(u8, val, "always")) decorate = true;
+        }
+    }
+    return decorate;
+}
+
 /// Prints the version as JSON or text, following the selected output mode.
 /// The JSON form carries `build_mode` beside the version so a recorded
 /// version line names its compile mode, matching the text form.
@@ -247,7 +284,11 @@ pub fn printVersionCommand(args: std.process.Args) void {
         writeStdout(line);
         return;
     }
-    display.printVersion();
+    if (versionDecorateFromArgs(args)) |decorate| {
+        display.printVersionWith(decorate);
+    } else {
+        display.printVersion();
+    }
 }
 
 /// Entry point for `agave version`: like the sibling subcommands, trailing
@@ -390,7 +431,29 @@ fn schemaPath(args: std.process.Args, storage: [][]const u8) ![]const []const u8
             continue;
         }
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help")) {
+            // `schema --help extra` must not print help to stdout and exit
+            // 0 with a trailing bad argument silently dropped, matching
+            // `version --help extra` and `help pull extra` (exit 2).
+            if (iter.next()) |_| return error.BadFlag;
             return error.Help;
+        }
+        if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "--no-color") or std.mem.eql(u8, arg, "--color") or std.mem.startsWith(u8, arg, "--color=") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=") or (arg.len > 2 and arg[0] == '-' and arg[1] == 'o')) {
+            // Output flags after the schema word select the same format
+            // as before it (`version -o json`), and the document is
+            // always JSON either way. Consume and validate the value.
+            if (std.mem.eql(u8, arg, "--color")) {
+                _ = iter.next() orelse return error.BadFlag;
+            } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+                const got = iter.next() orelse return error.BadFlag;
+                if (parseMode(got) == null) return error.BadFlag;
+            } else if (std.mem.startsWith(u8, arg, "--output=")) {
+                if (parseMode(arg["--output=".len..]) == null) return error.BadFlag;
+            } else if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') {
+                const rest = arg[2..];
+                const got = if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+                if (parseMode(got) == null) return error.BadFlag;
+            }
+            continue;
         }
         if (std.mem.eql(u8, arg, "--")) continue;
         if (arg.len > 0 and arg[0] == '-') return error.BadFlag;
