@@ -82,7 +82,7 @@ Two-tier retention:
 | Dated backup | `conversations-<stamp>.json` | `AGAVE_KEEP` | 14 |
 | Quarantined store, overflow store, pre-deletion store, pre-restore snapshot | `conversations-corrupt-<stamp>.json`, `conversations-overflow-<stamp>.json`, `conversations-deleted-<stamp>.json`, `conversations-prerestore-<stamp>.json` (numbered sidecars end in `-<slot>.json`) | `AGAVE_KEEP_SNAPSHOT` per kind | 5 |
 
-Dated rotation never touches snapshots. Snapshots rotate per kind (`AGAVE_KEEP_SNAPSHOT` is a floor for each of the four kinds, at most 4× files total). Unchanged sidecars are copied once so repeated runs do not evict earlier sidecars. Pruning matches only the exact patterns above.
+Dated rotation never prunes the newest dated copy that verifies: an oversize or truncated live store fails `verify` hourly, and count-only pruning would evict the last good copy within `AGAVE_KEEP` runs. Unverified copies ahead of it still rotate by count. Dated rotation never touches snapshots. Snapshots rotate per kind (`AGAVE_KEEP_SNAPSHOT` is a floor for each of the four kinds, at most 4× files total). Unchanged sidecars are copied once so repeated runs do not evict earlier sidecars. Pruning matches only the exact patterns above.
 
 Before deleting any rotated file, the script logs its name, size, and envelope version in `{backup dir}/.conversations-rotated.log` (tagged `pruned` or `pruned snapshot`). The log holds no conversation text, sits outside both tiers, and never rotates. `check` reads it and flags a tier that has the log with no dated backups (external deletion rather than unprimed).
 

@@ -755,6 +755,26 @@ clean_stale_tmps() {
 # DATED_RE and SNAPSHOT_RE: ordinary rotation must never reach it. It carries
 # no conversation text (file name, byte size, envelope version), so it is not
 # another copy of the history to protect.
+#
+# Newest dated copy that verifies, or nothing. An oversize or truncated
+# live store fails verify every hourly run, so its dated copies pile up at
+# the head of the tier: count-only pruning then evicts the last good copy
+# within AGAVE_KEEP runs, turning a loud alert into total loss of the
+# recovery path it alerted about. `do_backup` keeps the failing copy for
+# inspection, so the tier may hold unverified copies; this is the floor
+# the count retention must never cross.
+newest_verifying_dated() {
+    local dir="$1" f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if (verify_store "$f") >/dev/null 2>&1; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done < <(list_backups "$dir" "$DATED_RE")
+    return 1
+}
+
 prune_dated() {
     local dir="$1"
     # `=()` not just `-a`: under `set -u` an array that was declared but never
@@ -768,11 +788,26 @@ prune_dated() {
     done < <(list_backups "$dir" "$DATED_RE")
     (( ${#files[@]} > KEEP )) || return 0
 
-    local log="$dir/$ROTATION_LOG_NAME" when version
+    local log="$dir/$ROTATION_LOG_NAME" when version keep_floor=""
     when="$(stamp)"
     local i
     for ((i = KEEP; i < ${#files[@]}; i++)); do
         f="${files[i]}"
+        # Never prune the last verifying copy, however far past KEEP the
+        # unverified copies ahead of it have pushed it. The search runs
+        # once, on the first candidate past the count: every later
+        # candidate is older than the newest verifying copy, so it falls
+        # by the count rule as before.
+        if [[ -z "$keep_floor" ]]; then
+            keep_floor="$(newest_verifying_dated "$dir")" || keep_floor="none"
+            if [[ "$keep_floor" == "none" ]]; then
+                note "no dated backup in $dir verifies; pruning by count only, inspect the tier"
+            fi
+        fi
+        if [[ "$f" == "$keep_floor" ]]; then
+            note "kept $f: newest dated backup that verifies, past AGAVE_KEEP=$KEEP by unverified copies ahead of it"
+            continue
+        fi
         version="$(envelope_version "$f" 2>/dev/null || printf 'unreadable')"
         printf '%s pruned %s bytes=%s version=%s\n' \
             "$when" "${f##*/}" "$(file_size "$f")" "$version" >>"$log" ||
@@ -1148,6 +1183,30 @@ do_self_test() {
     fi
     grep -q . < <(find "$tmp/backups2" -name 'conversations-deleted-*.json' 2>/dev/null) || {
         echo "conv-store-backup: self-test FAILED: an oversize live store stranded its pre-deletion sidecar" >&2
+        status=1
+    }
+
+    # Count-only pruning must not let those unverified dated copies evict
+    # the last verifying one: a frozen bad live store meets `backup` hourly,
+    # so within AGAVE_KEEP runs the tier held only copies nothing can
+    # restore. Keep the newest verifying copy past the count; unverified
+    # copies ahead of it still rotate.
+    local frozen_live="$tmp/cache3/agave/conversations.json"
+    mkdir -p "$(dirname "$frozen_live")"
+    printf '%s' '{"version":1,"active_id":1,"next_id":2,"conversations":[{"id":1,"title":"t","messages":[{"role":"user","content":"last-good"}]}]}' >"$frozen_live"
+    ( KEEP=2; AGAVE_BACKUP_DIR="$tmp/backups3" XDG_CACHE_HOME="$tmp/cache3" do_backup ) >/dev/null || {
+        echo "conv-store-backup: self-test FAILED: backup of the last-good store failed" >&2
+        status=1
+    }
+    printf '%s' '{"version":1,' >"$frozen_live"
+    sleep 1
+    # Expected to fail (the alert): `|| true` keeps `set -e` from ending
+    # the self-test on the nonzero subshell exit.
+    ( KEEP=2; AGAVE_BACKUP_DIR="$tmp/backups3" XDG_CACHE_HOME="$tmp/cache3" do_backup ) >/dev/null 2>&1 || true
+    sleep 1
+    ( KEEP=2; AGAVE_BACKUP_DIR="$tmp/backups3" XDG_CACHE_HOME="$tmp/cache3" do_backup ) >/dev/null 2>&1 || true
+    grep -q 'last-good' < <(cat "$tmp"/backups3/conversations-2*.json) || {
+        echo "conv-store-backup: self-test FAILED: unverified dated copies evicted the last verifying backup" >&2
         status=1
     }
 
@@ -1633,7 +1692,7 @@ do_self_test() {
     fi
 
     if (( status == 0 )); then
-        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, oversize-live-still-copies-sidecars, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, stale-drill-scratch-cleanup, check-verifies-dated-tier, trailing-separator-path, drill-restore"
+        note "self-test passed: backup, verify, reject-truncated, reject-other-version, reject-version-quoted-in-content, reject-quoted-version, reject-missing-version, format-version-agrees, load-cap-agrees, reject-oversize, oversize-live-still-copies-sidecars, braces-in-content, restore, pre-restore snapshot, retention, snapshot-tier-retention, snapshot-rotation-record, sidecars, pre-deletion-sidecars, retention-scope, reject-same-filesystem, check-fresh, check-missing, check-stale, check-rejects-shared-filesystem, check-without-a-store, reject-bad-retention, store-override, whole-help, per-kind-snapshot-retention, slot-collision-snapshot, stale-tmp-cleanup, stale-drill-scratch-cleanup, check-verifies-dated-tier, retention-keeps-last-verifying, trailing-separator-path, drill-restore"
     fi
     return "$status"
 }

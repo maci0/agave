@@ -10,6 +10,7 @@
 //! Saves results to a binary .cal file consumed by TriAttention scoring.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 /// On-disk `.cal` data is little-endian on every host. This only selects the
 /// zero-copy fast path; the byte-swapping branch keeps big-endian hosts correct.
@@ -534,7 +535,39 @@ fn writeCalFile(io: Io, result: *const CalibrationResult, path: []const u8) !voi
     // Pid-qualified so a concurrent calibration of the same path cannot
     // truncate this tmp or rename its own bytes into the live file.
     const tmp_path = std.mem.print(&tmp_buf, "{s}.tmp.{d}", .{ path, std.c.getpid() }) catch return error.NameTooLong;
-    const file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .read = true });
+    // EXCL: refuse a pre-planted symlink or file at the predictable tmp
+    // name (the model directory is often readable by other users) instead
+    // of truncating its target, matching durable_file.replaceWithMode.
+    // A stale regular tmp from a killed run of this pid is removed and
+    // retried once; a symlink is never followed or unlinked here, so the
+    // error propagates and the live .cal is untouched.
+    var file: Io.File = undefined;
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        file = Io.Dir.cwd().createFile(io, tmp_path, .{ .read = true, .exclusive = true }) catch |err| {
+            if (err != error.PathAlreadyExists or attempt > 0) return err;
+            var stat_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (tmp_path.len >= stat_buf.len) return err;
+            @memcpy(stat_buf[0..tmp_path.len], tmp_path);
+            stat_buf[tmp_path.len] = 0;
+            const c_path: [*:0]const u8 = @ptrCast(stat_buf[0..tmp_path.len :0].ptr);
+            // Regular files only, by the same no-follow discipline as
+            // durable_file and conv_store: a symlink at the tmp name
+            // is not ours to unlink or follow.
+            const is_reg: bool = if (comptime builtin.target.os.tag == .linux) blk: {
+                var sx: std.os.linux.Statx = undefined;
+                const rc = std.os.linux.statx(std.posix.AT.FDCWD, c_path, std.os.linux.AT.SYMLINK_NOFOLLOW, std.os.linux.STATX{ .MODE = true }, &sx);
+                break :blk rc == 0 and (sx.mode & 0o170000) == 0o100000;
+            } else blk: {
+                var st: std.posix.Stat = undefined;
+                break :blk std.c.fstatat(std.posix.AT.FDCWD, c_path, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and (st.mode & 0o170000) == 0o100000;
+            };
+            if (!is_reg) return err;
+            Io.Dir.cwd().deleteFile(io, tmp_path) catch return err;
+            continue;
+        };
+        break;
+    }
     var fd_open = true;
     errdefer {
         if (fd_open) file.close(io);
@@ -910,6 +943,60 @@ test "fillRandomGaussian produces reasonable values" {
     try std.testing.expect(max_abs < 4.0);
     // Verify non-trivial spread (not all zeros)
     try std.testing.expect(max_abs > 0.1);
+}
+
+test "writeCalFile refuses a pre-planted symlink at the tmp name" {
+    // The tmp name is predictable (`<path>.tmp.<pid>`) in a model directory
+    // other users can write: following it would truncate the link target
+    // and rename calibration bytes over path. EXCL creation must fail and
+    // leave both the target and the live .cal untouched, matching
+    // durable_file.replaceWithMode.
+    const allocator = std.testing.allocator;
+    _ = allocator;
+    var cn = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var cp = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+    var en = [_]f32{ 5.0, 6.0, 7.0, 8.0 };
+    var conc = [_]f32{ 0.5, 0.6, 0.7, 0.8 };
+    var freqs = [_]f32{ 1.0, 0.01 };
+    const result = CalibrationResult{
+        .n_layers = 1,
+        .n_q_heads = 2,
+        .head_dim = 4,
+        .n_bands = 2,
+        .rope_theta = 10000.0,
+        .q_center_norm = &cn,
+        .q_center_phase = &cp,
+        .q_expected_norm = &en,
+        .concentration = &conc,
+        .rope_freqs = &freqs,
+    };
+    var path_buf: [128]u8 = undefined;
+    const cal_path = std.mem.print(&path_buf, "test_cal_link_{d}.cal", .{std.c.getpid()}) catch unreachable;
+    defer Io.Dir.cwd().deleteFile(std.testing.io, cal_path) catch {};
+    var victim_buf: [128]u8 = undefined;
+    const victim_path = std.mem.print(&victim_buf, "test_cal_victim_{d}.txt", .{std.c.getpid()}) catch unreachable;
+    defer Io.Dir.cwd().deleteFile(std.testing.io, victim_path) catch {};
+    try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = victim_path, .data = "precious" });
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = std.mem.print(&tmp_buf, "{s}.tmp.{d}", .{ cal_path, std.c.getpid() }) catch unreachable;
+    defer Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+    {
+        var tgt_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var lnk_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (victim_path.len >= tgt_buf.len or tmp_path.len >= lnk_buf.len) return error.TestFailed;
+        @memcpy(tgt_buf[0..victim_path.len], victim_path);
+        tgt_buf[victim_path.len] = 0;
+        @memcpy(lnk_buf[0..tmp_path.len], tmp_path);
+        lnk_buf[tmp_path.len] = 0;
+        const tgt: [*:0]const u8 = @ptrCast(tgt_buf[0..victim_path.len :0].ptr);
+        const lnk: [*:0]const u8 = @ptrCast(lnk_buf[0..tmp_path.len :0].ptr);
+        if (std.c.symlink(tgt, lnk) != 0) return error.TestFailed;
+    }
+    try std.testing.expectError(error.PathAlreadyExists, writeCalFile(std.testing.io, &result, cal_path));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().readFileAlloc(std.testing.io, cal_path, std.testing.allocator, .limited(64)));
+    const victim = try Io.Dir.cwd().readFileAlloc(std.testing.io, victim_path, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(victim);
+    try std.testing.expectEqualStrings("precious", victim);
 }
 
 test "writeCalFile and readCalFile roundtrip" {
