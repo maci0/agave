@@ -1039,6 +1039,86 @@ def check_docs_workflow_paths() -> list[str]:
     ]
 
 
+# Trees the fmt-check readers in ci.yml rglob/grep for markdown install
+# pins: check-pins.sh greps research/docs/tools/tests/scripts markdown
+# for uv/brew/git-clone lines, and check-third-party-notices.py /
+# generate-sbom.py rglob the same five trees. ci.yml ignores all other
+# markdown, so each tree needs a re-inclusion after its ignore patterns,
+# on push and on pull_request, or a floating pin in a new setup doc
+# passes CI green while failing locally. Instances (not the trees)
+# because covered() above expands `**/` and a trailing `/**` only.
+CI_MANUAL_PIN_MD_INPUTS = (
+    "docs/DS4_BENCHMARK.md",
+    "docs/new-doc.md",
+    "research/kernels/README.md",
+    "research/kernels/tilelang/README.md",
+    "tools/README.md",
+    "tools/new-tool/README.md",
+    "tests/rocm_hsaco_repro.md",
+    "tests/new-note.md",
+    "scripts/new-note.md",
+)
+
+
+def check_ci_workflow_paths() -> list[str]:
+    """ci.yml must not paths-ignore markdown the fmt-check readers read.
+
+    ci.yml runs on paths-ignore, so a covered-by-ignore input never
+    creates a run at all. The negations must re-include each scanned
+    tree (last-match-wins), per trigger, the same way
+    check_docs_workflow_paths pins docs-check.yml's `paths:` list.
+    """
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not workflow.is_file():
+        return [".github/workflows/ci.yml: missing"]
+    text = workflow.read_text(encoding="utf-8", errors="replace")
+
+    def ignored(rel: str, patterns: list[str]) -> bool:
+        state = False
+        for pat in patterns:
+            neg = pat.startswith("!")
+            body = pat[1:] if neg else pat
+            matched = False
+            if body.startswith("**/"):
+                matched = fnmatch.fnmatch(rel.rpartition("/")[2], body[3:])
+            elif body.endswith("/**"):
+                matched = rel.startswith(body[:-2])
+            elif body.endswith("/*.md") or ("/" in body and "*" in body):
+                matched = fnmatch.fnmatch(rel, body)
+                # fnmatch `*` crosses `/`; a `**` segment does not need
+                # the special case here because the tree negations above
+                # are the forms ci.yml carries.
+                if "/**/" in body:
+                    head, tail = body.split("/**/", 1)
+                    matched = rel.startswith(head + "/") and fnmatch.fnmatch(
+                        rel.rpartition("/")[2], tail
+                    )
+            else:
+                matched = pat == rel or body == rel
+            if matched:
+                state = not neg
+        return state
+
+    errors: list[str] = []
+    for trigger in ("push", "pull_request"):
+        marker = re.search(rf"^  {trigger}:\n", text, re.M)
+        if marker is None:
+            continue
+        rest = text[marker.end() :]
+        nxt = re.search(r"^  \S", rest, re.M)
+        section = rest[: nxt.start()] if nxt else rest
+        pats = re.findall(r"^\s+- '([^']+)'$", section, re.M)
+        if not pats:
+            continue
+        errors.extend(
+            f".github/workflows/ci.yml: {trigger} paths-ignore covers {rel} "
+            "(fmt-check readers grep it for install pins, so its checks would not run)"
+            for rel in CI_MANUAL_PIN_MD_INPUTS
+            if ignored(rel, pats)
+        )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_links())
@@ -1054,6 +1134,7 @@ def main() -> int:
     errors.extend(check_docker_packaging())
     errors.extend(check_ci_runner_pins())
     errors.extend(check_docs_workflow_paths())
+    errors.extend(check_ci_workflow_paths())
     errors.extend(check_bun_pin())
     errors.extend(check_cuda_sm_default())
     if errors:

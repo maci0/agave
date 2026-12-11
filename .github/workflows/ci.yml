@@ -28,6 +28,19 @@ on:
       - '!docs/DS4_BENCHMARK.md'
       - '!research/kernels/tilelang/README.md'
       - '!docs/render-diagrams.mjs'
+      # The readers above do not stop at those three files: check-pins.sh
+      # greps every markdown file in research/docs/tools/tests/scripts for
+      # install lines, and the notices/SBOM readers rglob the same five
+      # trees. Negating only the files known today let a floating pin in
+      # any other markdown file in those trees pass here green while the
+      # same checks fail locally. Re-include the trees, not the files, so
+      # a new setup doc is covered by construction; check-docs.py pins
+      # this list against the reader trees. Same ordering rule as above.
+      - '!docs/**/*.md'
+      - '!research/**/*.md'
+      - '!tools/**/*.md'
+      - '!tests/**/*.md'
+      - '!scripts/**/*.md'
       - 'LICENSE'
       - '.planning/**'
   pull_request:
@@ -40,6 +53,15 @@ on:
       - '!docs/DS4_BENCHMARK.md'
       - '!research/kernels/tilelang/README.md'
       - '!docs/render-diagrams.mjs'
+      # Same tree re-inclusions as push (see the note there): the
+      # fmt-check readers rglob markdown in docs/research/tools/tests/
+      # scripts, so a floating pin in any of those trees must run CI here
+      # on a pull request too, not only on push to main/develop.
+      - '!docs/**/*.md'
+      - '!research/**/*.md'
+      - '!tools/**/*.md'
+      - '!tests/**/*.md'
+      - '!scripts/**/*.md'
       - 'LICENSE'
       - '.planning/**'
   workflow_dispatch:

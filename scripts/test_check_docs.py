@@ -362,6 +362,61 @@ class DocsWorkflowPathsTest(unittest.TestCase):
         self.assertTrue(any("docs-check.yml" in e for e in errors), errors)
 
 
+class CiWorkflowPathsTest(unittest.TestCase):
+    """ci.yml paths-ignore must not cover markdown the fmt-check readers read."""
+
+    def _errors(self, workflow: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".github" / "workflows" / "ci.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text(workflow, encoding="utf-8")
+            with patch.object(check_docs, "ROOT", root):
+                return check_docs.check_ci_workflow_paths()
+
+    @staticmethod
+    def _workflow(push_lines: str, pr_lines: str) -> str:
+        return (
+            "on:\n  push:\n    paths-ignore:\n"
+            + push_lines
+            + "  pull_request:\n    paths-ignore:\n"
+            + pr_lines
+            + "  workflow_dispatch:\n"
+        )
+
+    def test_tree_reinclusions_cover_every_scanned_tree(self) -> None:
+        lines = (
+            "      - '**/*.md'\n      - 'docs/**'\n"
+            "      - '!docs/**/*.md'\n      - '!research/**/*.md'\n"
+            "      - '!tools/**/*.md'\n      - '!tests/**/*.md'\n"
+            "      - '!scripts/**/*.md'\n"
+        )
+        self.assertEqual(self._errors(self._workflow(lines, lines)), [])
+
+    def test_file_only_reinclusions_report_new_docs_in_scanned_trees(self) -> None:
+        # The pre-fix shape: known files re-included, trees not. A new
+        # setup doc in tools/ then never creates a CI run, so its
+        # floating pin passes green there while failing locally.
+        lines = (
+            "      - '**/*.md'\n      - '!THIRD_PARTY_NOTICES.md'\n      - 'docs/**'\n"
+            "      - '!docs/KERNELS.md'\n      - '!docs/DS4_BENCHMARK.md'\n"
+            "      - '!research/kernels/tilelang/README.md'\n"
+            "      - '!docs/render-diagrams.mjs'\n"
+        )
+        errors = self._errors(self._workflow(lines, lines))
+        self.assertTrue(any("tools/README.md" in e for e in errors), errors)
+        self.assertTrue(any("research/kernels/README.md" in e for e in errors), errors)
+        self.assertTrue(any("tests/rocm_hsaco_repro.md" in e for e in errors), errors)
+        self.assertTrue(any("docs/new-doc.md" in e for e in errors), errors)
+        # The re-included DS4 doc itself stays covered.
+        self.assertFalse(any("docs/DS4_BENCHMARK.md" in e for e in errors), errors)
+
+    def test_push_only_reinclusion_is_reported_for_pull_request(self) -> None:
+        full = "      - '**/*.md'\n      - '!tools/**/*.md'\n"
+        errors = self._errors(self._workflow(full, "      - '**/*.md'\n"))
+        self.assertTrue(any("pull_request" in e and "tools/README.md" in e for e in errors), errors)
+
+
 class YamlStructureTest(unittest.TestCase):
     """check_ci_runner_pins also gates workflow YAML structure (no parser dep)."""
 
