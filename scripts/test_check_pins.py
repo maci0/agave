@@ -61,6 +61,11 @@ FIXTURE_FILES = (
     "scripts/check-reproducible.sh",
     "scripts/check-shader-artifacts.sh",
     "scripts/install-vulkan-sdk.sh",
+    "scripts/profile.sh",
+    "scripts/profile-server.sh",
+    "scripts/profile-analyze.sh",
+    "scripts/profile-gpu.sh",
+    "scripts/build-brand.ts",
     "scripts/check-docs.py",
     "scripts/check-third-party-notices.py",
     "scripts/perf-gate.py",
@@ -520,6 +525,28 @@ class CheckPinsActionPinTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("golden_tests.yml", result.stderr)
         self.assertIn("SOURCE_DATE_EPOCH", result.stderr)
+
+    def test_docker_cache_mount_shared_fails(self) -> None:
+        """Dropping sharing=locked reopens the cross-arch zig cache race."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(
+            text.replace(",sharing=locked", ""),
+            encoding="utf-8",
+        )
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sharing=locked", result.stderr)
+
+    def test_uv_run_without_no_project_fails(self) -> None:
+        """Dropping --no-project lets an ambient project decide the
+        PEP 723 script environment."""
+        profile = self.root / "scripts" / "profile.sh"
+        text = profile.read_text(encoding="utf-8")
+        profile.write_text(text.replace("uv run --no-project", "uv run"), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("uv run --no-project", result.stderr)
 
 
 class CheckPinsBunGlobalPinTest(unittest.TestCase):

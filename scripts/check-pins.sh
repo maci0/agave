@@ -1307,3 +1307,41 @@ if ! grep -q "releases/download/v${shellcheck_pin}/shellcheck-v${shellcheck_pin}
     exit 1
 fi
 echo "ShellCheck pin OK: ${shellcheck_pin} (scripts/lint-shell.sh, ci.yml lint-shell install)"
+
+# Docker cache mounts: two parallel builds (different TARGETARCH or flag
+# sets) sharing the default `sharing=shared` zig cache mount race each
+# other, and the GHA `type=gha,mode=max` export captures whichever build
+# wrote last, so a second architecture can inherit the first one's objects
+# through the cache alone. Require `sharing=locked` on both mounts so the
+# mount serializes instead of interleaving writes.
+for cache_target in "/src/.zig-cache" "/root/.cache/zig"; do
+    if ! grep -qF "target=${cache_target},sharing=locked" Dockerfile; then
+        echo "check-pins: Dockerfile zig cache mount for ${cache_target} must use sharing=locked; the shared default lets parallel builds race and the GHA cache export capture the winner's objects" >&2
+        exit 1
+    fi
+done
+echo "Docker cache mount OK: zig cache mounts use sharing=locked (no cross-arch cache race)"
+
+# `uv run` of a PEP 723 script must not discover an ambient project: without
+# --no-project a stray pyproject.toml above the checkout (or the caller's cwd
+# project) decides the environment the script runs in, outside every lockfile
+# this tree pins. The five `--script` call sites and the brand glyphs call in
+# build-brand.ts all resolve from the inline metadata alone; dropping the
+# flag reopens the ambient-environment hole with no red check.
+uv_run_fail=0
+for uv_file in scripts/profile.sh scripts/profile-server.sh scripts/profile-analyze.sh scripts/profile-gpu.sh scripts/build-brand.ts; do
+    while IFS= read -r uv_line; do
+        [[ -n "$uv_line" ]] || continue
+        case "$uv_line" in
+        *"uv run --no-project"* | *"uv run -q --no-project"*) ;;
+        *)
+            echo "check-pins: $uv_file ('$uv_line') must run 'uv run --no-project' so an ambient project cannot decide the script environment" >&2
+            uv_run_fail=1
+            ;;
+        esac
+    done <<<"$(grep -h 'uv run' "$uv_file" || true)"
+done
+if ((uv_run_fail)); then
+    exit 1
+fi
+echo "uv run pin OK: every PEP 723 script invocation uses --no-project (ambient project discovery disabled)"

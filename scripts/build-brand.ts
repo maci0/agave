@@ -144,7 +144,7 @@ type Outline = { d: string; width: number };
 const outline = async (font: string, label: string, size: number, tracking = 0): Promise<Outline> => {
   const script = path.join(ROOT, 'scripts/brand-glyphs.py');
   // Font outlining needs fontTools; there is no in-process TTF reader here.
-  const printed = await Bun.$`uv run -q ${script} ${font} ${label} ${size} ${tracking}`.text();
+  const printed = await Bun.$`uv run -q --no-project ${script} ${font} ${label} ${size} ${tracking}`.text();
   const [width = '', d = ''] = printed.trim().split('\n');
   const advance = Number(width);
   if (!Number.isFinite(advance) || d === '') {

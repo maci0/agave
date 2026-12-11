@@ -301,7 +301,7 @@ def _unreleased_body(changelog: str) -> str:
     m = re.search(r"^## \[Unreleased\]\n", changelog, re.M)
     if not m:
         return ""
-    rest = changelog[m.end():]
+    rest = changelog[m.end() :]
     dated = re.search(r"^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}$", rest, re.M)
     return rest[: dated.start()] if dated else rest
 

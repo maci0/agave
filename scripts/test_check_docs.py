@@ -158,9 +158,7 @@ class VersionConsistencyTest(unittest.TestCase):
         )
         with patch.object(check_docs, "_tags_at_head", return_value=[f"v{PRODUCT}"]):
             errors = self._errors({"CHANGELOG.md": changelog})
-        self.assertTrue(
-            any("still under [Unreleased]" in e and "9.10.0" in e for e in errors), errors
-        )
+        self.assertTrue(any("still under [Unreleased]" in e and "9.10.0" in e for e in errors), errors)
 
     def test_unreleased_breaking_entry_before_any_tag_is_accepted(self) -> None:
         changelog = FILES["CHANGELOG.md"].replace(
@@ -171,9 +169,7 @@ class VersionConsistencyTest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_unreleased_without_a_breaking_entry_is_accepted(self) -> None:
-        changelog = FILES["CHANGELOG.md"].replace(
-            "## [Unreleased]\n\n", "## [Unreleased]\n\n### Fixed\n- A crash.\n\n"
-        )
+        changelog = FILES["CHANGELOG.md"].replace("## [Unreleased]\n\n", "## [Unreleased]\n\n### Fixed\n- A crash.\n\n")
         self.assertEqual(self._errors({"CHANGELOG.md": changelog}), [])
 
     def test_patch_release_without_a_breaking_entry_is_accepted(self) -> None:

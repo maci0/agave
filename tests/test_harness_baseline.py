@@ -84,7 +84,9 @@ class FallbackRefusals(unittest.TestCase):
         # A tok/s scraped from human output carries no build_mode, so it
         # must not read as a shipped-mode measurement.
         r = harness.RunResult(model="m.gguf", arch="qwen", quant="q4", backend="cpu", status="error")
-        harness._parse_stats_fallback(
+        # The parsers are module-private by intent; this suite pins their
+        # refusal behavior directly, so name the rule instead of hiding it.
+        harness._parse_stats_fallback(  # noqa: SLF001
             "ready\nhello world\n8 tok \u00b7 26.8 tok/s \u00b7 prefill 9 tok in 391ms (23 tok/s)\n", r
         )
         self.assertEqual(r.tokens_per_sec, 26.8)
@@ -93,10 +95,10 @@ class FallbackRefusals(unittest.TestCase):
 
     def test_empty_bench_output_is_refused(self) -> None:
         # A clean exit with no parseable kernel line timed nothing.
-        self.assertEqual(harness._parse_bench_output('{"mode":"kernel","ns_min":123}\n'), {})
+        self.assertEqual(harness._parse_bench_output('{"mode":"kernel","ns_min":123}\n'), {})  # noqa: SLF001
 
     def test_bench_text_output_still_parses(self) -> None:
-        metrics = harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n")
+        metrics = harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n")  # noqa: SLF001
         self.assertTrue(metrics)
 
 

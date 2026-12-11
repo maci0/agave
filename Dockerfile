@@ -123,8 +123,14 @@ RUN PIN=$(tr -d '[:space:]' < .zigversion) && \
 # Cross-compile for the target platform.
 # Use glibc (-gnu) when any dlopen backend is enabled (CUDA/Vulkan/ROCm/WebGPU).
 # Use musl when only CPU/Metal backends are active (smaller static binary).
-RUN --mount=type=cache,target=/src/.zig-cache \
-    --mount=type=cache,target=/root/.cache/zig \
+# Cache mounts are `sharing=locked`: the zig cache is content-addressed, but
+# the default `sharing=shared` lets two parallel builds of different
+# TARGETARCH/flag sets write the same mount concurrently. Zig tolerates it,
+# yet the GHA `type=gha,mode=max` export then captures whichever build won
+# the race, so a second architecture can inherit the first one's objects
+# through the cache alone. `locked` serializes the mount instead.
+RUN --mount=type=cache,target=/src/.zig-cache,sharing=locked \
+    --mount=type=cache,target=/root/.cache/zig,sharing=locked \
     ZIG_TARGET=$(case "$TARGETARCH" in \
         amd64) echo "x86_64-linux" ;; \
         arm64) echo "aarch64-linux" ;; \
