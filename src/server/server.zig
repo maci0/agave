@@ -2049,6 +2049,17 @@ fn toolsWanted(tp: *const json.ToolParams) bool {
 fn buildToolSystemPrompt(allocator: Allocator, tmpl: ChatTemplate, tp: *const json.ToolParams, existing_system: ?[]const u8, registry: *const tools_mod.Registry) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    // Reserve once for the whole prompt (system + tool defs + boilerplate)
+    // instead of doubling through ~6+ appends; tool param JSON is the
+    // bulk, escapes expand name/desc at most modestly.
+    {
+        var est: usize = 512 + (if (existing_system) |sys| sys.len else 0);
+        for (tp.tools) |maybe| {
+            const t = maybe orelse continue;
+            est += t.name.len + t.description.len + t.parameters_json.len + 64;
+        }
+        try buf.ensureTotalCapacity(allocator, est);
+    }
     if (existing_system) |sys| {
         try buf.appendSlice(allocator, sys);
         try buf.appendSlice(allocator, "\n\n");

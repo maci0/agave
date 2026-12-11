@@ -1024,17 +1024,50 @@ fn joinTextElements(allocator: Allocator, arr: []const u8) ![]u8 {
         const type_val = extractField(part, "type") orelse continue;
         if (!jsonStringEquals(type_val, "text")) continue;
         const raw = extractField(part, "text") orelse "";
-        const decoded = try jsonUnescapeOwned(allocator, raw);
-        defer allocator.free(decoded);
+        // Decode straight into the reserved output: no per-part alloc+copy.
+        // Spare capacity always holds (out sized to arr.len; decoded text
+        // plus one separator per part stays within the raw array bytes).
+        const sep_at = out.items.len;
         if (!first) out.appendAssumeCapacity('\n');
+        if (!jsonUnescapeAppendBOMStripped(&out, raw)) {
+            // Reserve proved short (cannot happen per the bound above);
+            // rewind the separator and take the allocating path.
+            out.items.len = sep_at;
+            const decoded = try jsonUnescapeOwned(allocator, raw);
+            defer allocator.free(decoded);
+            if (!first) try out.append(allocator, '\n');
+            try out.appendSlice(allocator, decoded);
+        }
         first = false;
-        out.appendSliceAssumeCapacity(decoded);
     }
     return out.toOwnedSlice(allocator);
 }
 
+/// Append decoded text of `field` in `part` (JSON string or array of text
+/// elements) to `out`. Null when `field` is absent or is neither form;
+/// false when a nested string outgrew `out` spare capacity (caller falls
+/// back to the allocating path). `out` needs initial reserve by the caller.
+fn appendDecodedContent(allocator: Allocator, out: *std.ArrayList(u8), part: []const u8, field: []const u8) !?bool {
+    if (extractField(part, field)) |s| {
+        // Grow once for this part when the reserve does not cover it.
+        if (out.capacity - out.items.len < s.len) {
+            try out.ensureTotalCapacity(allocator, out.items.len + s.len);
+        }
+        return jsonUnescapeAppendBOMStripped(out, s);
+    }
+    const arr = extractObjectField(part, field) orelse return null;
+    if (arr.len == 0 or arr[0] != '[') return null;
+    // Nested array: join into a temp (bounded by part bytes, still one
+    // alloc for the whole nested array, as before) and append once.
+    const joined = try joinTextElements(allocator, arr);
+    defer allocator.free(joined);
+    try out.appendSlice(allocator, joined);
+    return true;
+}
+
 /// Decoded text of `field` in `part` when it is a JSON string or an array of
 /// text elements. Returns null when `field` is absent or is neither form.
+/// Allocating fallback for `appendDecodedContent`.
 fn decodeContentValue(allocator: Allocator, part: []const u8, field: []const u8) !?[]u8 {
     if (extractField(part, field)) |s| return try jsonUnescapeOwned(allocator, s);
     const arr = extractObjectField(part, field) orelse return null;
@@ -1074,11 +1107,23 @@ fn joinContentParts(allocator: Allocator, obj: []const u8) !?JoinedContent {
         if (is_tool_result and tool_use_id == null) {
             tool_use_id = extractField(part, "tool_use_id");
         }
-        const text = (try decodeContentValue(allocator, part, if (is_tool_result) "content" else "text")) orelse continue;
-        defer allocator.free(text);
+        const field = if (is_tool_result) "content" else "text";
+        const sep_at = out.items.len;
         if (!first) out.appendAssumeCapacity('\n');
+        const appended = (try appendDecodedContent(allocator, &out, part, field)) orelse {
+            // Field absent: drop the tentative separator, skip the part.
+            // (A part with no text contributed nothing before either.)
+            out.items.len = sep_at;
+            continue;
+        };
+        if (!appended) {
+            out.items.len = sep_at;
+            const text = (try decodeContentValue(allocator, part, field)) orelse continue;
+            defer allocator.free(text);
+            if (!first) try out.append(allocator, '\n');
+            try out.appendSlice(allocator, text);
+        }
         first = false;
-        out.appendSliceAssumeCapacity(text);
     }
     return .{ .text = try out.toOwnedSlice(allocator), .tool_use_id = tool_use_id };
 }
@@ -1464,6 +1509,7 @@ pub const promLabelEscapeInto = json_string.promLabelEscapeInto;
 pub const jsonUnescape = json_string.jsonUnescape;
 pub const jsonUnescapeInto = json_string.jsonUnescapeInto;
 pub const jsonUnescapeOwned = json_string.jsonUnescapeOwned;
+pub const jsonUnescapeAppendBOMStripped = json_string.jsonUnescapeAppendBOMStripped;
 pub const htmlEscape = json_string.htmlEscape;
 const utf8_replacement = json_string.utf8_replacement;
 

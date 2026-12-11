@@ -705,12 +705,9 @@ pub const BpeTokenizer = struct {
         // byte-per-token worst case with one extra realloc.
         try result.ensureTotalCapacity(self.allocator, text.len / 2);
 
-        // Split by special tokens first
-        var segments: std.ArrayList([]const u8) = .empty;
-        defer segments.deinit(self.allocator);
-        var is_special: std.ArrayList(bool) = .empty;
-        defer is_special.deinit(self.allocator);
-
+        // Split by special tokens, encoding each segment as found instead
+        // of collecting segments first: the common case (no specials) is
+        // one segment and paid two list allocations for nothing.
         var start: usize = 0;
         while (start < text.len) {
             var best_pos: usize = text.len;
@@ -733,103 +730,96 @@ pub const BpeTokenizer = struct {
                 }
             }
             if (best_tok != null and best_pos < text.len) {
-                if (best_pos > start) {
-                    try segments.append(self.allocator, text[start..best_pos]);
-                    try is_special.append(self.allocator, false);
-                }
-                try segments.append(self.allocator, text[best_pos..][0..best_len]);
-                try is_special.append(self.allocator, true);
+                if (best_pos > start) try self.encodeSegment(&result, text[start..best_pos]);
+                try self.encodeSegment(&result, text[best_pos..][0..best_len]);
                 start = best_pos + best_len;
             } else {
-                if (start < text.len) {
-                    try segments.append(self.allocator, text[start..]);
-                    try is_special.append(self.allocator, false);
-                }
+                if (start < text.len) try self.encodeSegment(&result, text[start..]);
                 break;
             }
         }
 
-        for (segments.items, 0..) |seg, si| {
-            if (is_special.items[si]) {
-                if (self.special_tokens.get(seg)) |id| {
-                    try result.append(self.allocator, id);
-                }
+        return result.toOwnedSlice(self.allocator);
+    }
+
+    /// Encode one segment appending IDs to `result`: a special-token match
+    /// appends its ID, anything else goes through the word cache / BPE.
+    fn encodeSegment(self: *BpeTokenizer, result: *std.ArrayList(u32), seg: []const u8) Allocator.Error!void {
+        if (self.special_tokens.get(seg)) |id| {
+            try result.append(self.allocator, id);
+            return;
+        }
+        // Byte-level BPE, check word cache first.
+        self.lockWordCache();
+        const cached_opt = self.word_cache.get(seg);
+        if (cached_opt) |cached_ids| {
+            // Copy data under lock so concurrent deinit cannot free the
+            // slice between unlock and read. Stack buffer handles the
+            // common case; oversized entries (>1024 tokens, extremely rare)
+            // are duplicated under lock to avoid use-after-free.
+            var tmp_ids: [1024]u32 = undefined;
+            const n_ids = cached_ids.len;
+            if (n_ids <= tmp_ids.len) {
+                @memcpy(tmp_ids[0..n_ids], cached_ids);
+                self.unlockWordCache();
+                try result.appendSlice(self.allocator, tmp_ids[0..n_ids]);
             } else {
-                // Byte-level BPE, check word cache first.
-                self.lockWordCache();
-                const cached_opt = self.word_cache.get(seg);
-                if (cached_opt) |cached_ids| {
-                    // Copy data under lock so concurrent deinit cannot free the
-                    // slice between unlock and read. Stack buffer handles the
-                    // common case; oversized entries (>1024 tokens, extremely rare)
-                    // are duplicated under lock to avoid use-after-free.
-                    var tmp_ids: [1024]u32 = undefined;
-                    const n_ids = cached_ids.len;
-                    if (n_ids <= tmp_ids.len) {
-                        @memcpy(tmp_ids[0..n_ids], cached_ids);
-                        self.unlockWordCache();
-                        try result.appendSlice(self.allocator, tmp_ids[0..n_ids]);
-                    } else {
-                        // Allocate and copy under lock, the slice must not be
-                        // read after unlock (concurrent deinit could free it).
-                        const owned = self.allocator.dupe(u32, cached_ids) catch {
-                            self.unlockWordCache();
-                            return error.OutOfMemory;
-                        };
-                        self.unlockWordCache();
-                        defer self.allocator.free(owned);
-                        try result.appendSlice(self.allocator, owned);
-                    }
-                } else {
+                // Allocate and copy under lock, the slice must not be
+                // read after unlock (concurrent deinit could free it).
+                const owned = self.allocator.dupe(u32, cached_ids) catch {
                     self.unlockWordCache();
-                    const unicode_text = try self.bytesToUnicode(seg);
-                    defer self.allocator.free(unicode_text);
-                    var chars = try self.splitUtfChars(unicode_text);
-                    defer chars.deinit(self.allocator);
-                    var bpe_tokens = try self.applyBpe(chars.items);
-                    defer {
-                        const lo = @intFromPtr(unicode_text.ptr);
-                        for (bpe_tokens.items) |s| {
-                            if (!pieceIsOrig(s, lo, lo + unicode_text.len)) self.allocator.free(s);
-                        }
-                        bpe_tokens.deinit(self.allocator);
+                    return error.OutOfMemory;
+                };
+                self.unlockWordCache();
+                defer self.allocator.free(owned);
+                try result.appendSlice(self.allocator, owned);
+            }
+        } else {
+            self.unlockWordCache();
+            const unicode_text = try self.bytesToUnicode(seg);
+            defer self.allocator.free(unicode_text);
+            var chars = try self.splitUtfChars(unicode_text);
+            defer chars.deinit(self.allocator);
+            var bpe_tokens = try self.applyBpe(chars.items);
+            defer {
+                const lo = @intFromPtr(unicode_text.ptr);
+                for (bpe_tokens.items) |s| {
+                    if (!pieceIsOrig(s, lo, lo + unicode_text.len)) self.allocator.free(s);
+                }
+                bpe_tokens.deinit(self.allocator);
+            }
+            // Collect IDs for this segment.
+            const seg_start = result.items.len;
+            for (bpe_tokens.items) |tok| {
+                if (self.token_to_id.get(tok)) |id| {
+                    try result.append(self.allocator, id);
+                } else {
+                    try result.append(self.allocator, 0); // unk
+                }
+            }
+            // Store in cache: key = owned copy of seg, value = owned copy of IDs.
+            const seg_ids = result.items[seg_start..];
+            if (seg_ids.len > 0 and seg.len <= max_word_cache_seg_bytes) {
+                self.lockWordCache();
+                defer self.unlockWordCache();
+                if (!self.word_cache.contains(seg)) {
+                    if (self.word_cache.count() >= max_word_cache_entries) {
+                        self.evictOneWordCacheEntry();
                     }
-                    // Collect IDs for this segment.
-                    const seg_start = result.items.len;
-                    for (bpe_tokens.items) |tok| {
-                        if (self.token_to_id.get(tok)) |id| {
-                            try result.append(self.allocator, id);
-                        } else {
-                            try result.append(self.allocator, 0); // unk
-                        }
-                    }
-                    // Store in cache: key = owned copy of seg, value = owned copy of IDs.
-                    const seg_ids = result.items[seg_start..];
-                    if (seg_ids.len > 0 and seg.len <= max_word_cache_seg_bytes) {
-                        self.lockWordCache();
-                        defer self.unlockWordCache();
-                        if (!self.word_cache.contains(seg)) {
-                            if (self.word_cache.count() >= max_word_cache_entries) {
-                                self.evictOneWordCacheEntry();
-                            }
-                            const owned_key = try self.allocator.dupe(u8, seg);
-                            errdefer self.allocator.free(owned_key);
-                            const owned_val = try self.allocator.dupe(u32, seg_ids);
-                            errdefer self.allocator.free(owned_val);
-                            if (self.evictWordCacheToFit(BpeTokenizer.wordCacheEntryBytes(owned_key, owned_val))) {
-                                try self.word_cache.put(self.allocator, owned_key, owned_val);
-                                self.word_cache_bytes += BpeTokenizer.wordCacheEntryBytes(owned_key, owned_val);
-                            } else {
-                                self.allocator.free(owned_key);
-                                self.allocator.free(owned_val);
-                            }
-                        }
+                    const owned_key = try self.allocator.dupe(u8, seg);
+                    errdefer self.allocator.free(owned_key);
+                    const owned_val = try self.allocator.dupe(u32, seg_ids);
+                    errdefer self.allocator.free(owned_val);
+                    if (self.evictWordCacheToFit(BpeTokenizer.wordCacheEntryBytes(owned_key, owned_val))) {
+                        try self.word_cache.put(self.allocator, owned_key, owned_val);
+                        self.word_cache_bytes += BpeTokenizer.wordCacheEntryBytes(owned_key, owned_val);
+                    } else {
+                        self.allocator.free(owned_key);
+                        self.allocator.free(owned_val);
                     }
                 }
             }
         }
-
-        return result.toOwnedSlice(self.allocator);
     }
 
     /// Decode token IDs back to text using byte-level BPE mappings.

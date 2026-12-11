@@ -396,6 +396,26 @@ pub fn jsonUnescapeOwned(allocator: Allocator, input: []const u8) ![]u8 {
     return kept;
 }
 
+/// Append JSON-unescaped `src` to `out`, dropping a leading U+FEFF exactly
+/// like `jsonUnescapeOwned`. `out` must have at least `src.len` spare
+/// capacity (decoded output is never longer than input); returns false
+/// without appending when that does not hold. Lets join loops decode each
+/// part straight into the result instead of alloc + copy + free per part.
+pub fn jsonUnescapeAppendBOMStripped(out: *std.ArrayList(u8), src: []const u8) bool {
+    var rest = src;
+    if (std.mem.startsWith(u8, rest, "\xef\xbb\xbf")) {
+        rest = rest["\xef\xbb\xbf".len..];
+    } else if (rest.len >= 6 and rest[0] == '\\' and rest[1] == 'u') {
+        // `\uFEFF` in any hex case decodes to the BOM bytes above.
+        if (std.fmt.parseInt(u21, rest[2..6], 16) catch 0xFFFF == 0xFEFF) rest = rest[6..];
+    }
+    if (out.capacity - out.items.len < rest.len) return false;
+    const dst = out.allocatedSlice()[out.items.len..out.capacity];
+    const decoded = jsonUnescapeInto(dst, rest) orelse return false;
+    out.items.len += decoded.len;
+    return true;
+}
+
 /// Escape a string for safe embedding in HTML (`<`, `>`, `&`, `"`).
 /// Returns the input pointer unchanged (no allocation) when no escaping is needed.
 /// Callers must compare `result.ptr != input.ptr` before freeing the result.
@@ -484,6 +504,40 @@ test "fuzz: json_string escape/unescape over hostile bytes" {
             try std.testing.expect(std.unicode.utf8ValidateSlice(esc_out));
         }
     }.f, .{});
+}
+
+test "jsonUnescapeAppendBOMStripped matches jsonUnescapeOwned" {
+    const allocator = std.testing.allocator;
+    const cases = [_][]const u8{ "hello", "\xef\xbb\xbfhello", "\\uFEFFhello", "\\ufeffa\\nb", "a\xef\xbb\xbfb", "\\uD83D\\uDE00x", "" };
+    for (cases) |input| {
+        const want = try jsonUnescapeOwned(allocator, input);
+        defer allocator.free(want);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, input.len);
+        try std.testing.expect(jsonUnescapeAppendBOMStripped(&out, input));
+        try std.testing.expectEqualSlices(u8, want, out.items);
+        // Too-small reserve: refuses and appends nothing. Exact capacity
+        // (ensureTotalCapacity may round up past the request).
+        if (input.len > 0) {
+            var small: std.ArrayList(u8) = .empty;
+            defer small.deinit(allocator);
+            const exact = try allocator.alloc(u8, input.len);
+            small.items = exact[0..0];
+            small.capacity = exact.len;
+            var grown = try allocator.alloc(u8, input.len + 1);
+            defer allocator.free(grown);
+            @memcpy(grown[0..input.len], input);
+            grown[input.len] = 'x';
+            // A leading BOM is stripped before the capacity check, so the
+            // oversized case only refuses when no BOM was dropped.
+            const bom_dropped = input.len - want.len > 0 and std.mem.startsWith(u8, input[0..@min(3, input.len)], "\xef\xbb\xbf");
+            if (!bom_dropped and !std.mem.startsWith(u8, input, "\\uFEFF") and !std.mem.startsWith(u8, input, "\\ufeff")) {
+                try std.testing.expect(!jsonUnescapeAppendBOMStripped(&small, grown));
+                try std.testing.expectEqual(@as(usize, 0), small.items.len);
+            }
+        }
+    }
 }
 
 test "promLabelEscapeInto escapes quote backslash newline, rejects overflow" {
