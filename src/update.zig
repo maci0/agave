@@ -213,8 +213,11 @@ pub fn decide(in: Inputs) Verdict {
 /// fsyncs against. No file at `target` (first install) is not an error:
 /// there is nothing to roll back to. Any other read failure propagates,
 /// since silently skipping the copy would leave a reported `replaced`
-/// with no way back.
-fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) !void {
+/// with no way back. A destination already holding `asset` is skipped:
+/// the install is already in place, and copying the live (new) bytes
+/// over `.bak` would destroy the previous-release rollback copy, making
+/// a rerun of the same update silently lose its rollback.
+fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8, asset: []const u8) !void {
     var bak_buf: [4096]u8 = undefined;
     const bak_name = std.mem.print(&bak_buf, "{s}.bak", .{target}) catch return error.NameTooLong;
 
@@ -224,6 +227,23 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) !void {
     };
     defer prev.close(io);
     const stat = try prev.stat(io);
+    if (stat.size == asset.len) {
+        // Positional reads leave the streaming cursor at 0, so a
+        // same-length mismatch still copies the whole previous binary.
+        var probe: [64 * 1024]u8 = undefined;
+        var off: u64 = 0;
+        var same = true;
+        while (off < asset.len) {
+            const want: usize = @min(asset.len - @as(usize, @intCast(off)), probe.len);
+            const n = try prev.readPositional(io, &.{probe[0..want]}, off);
+            if (n == 0 or !std.mem.eql(u8, probe[0..n], asset[@as(usize, @intCast(off)) .. @as(usize, @intCast(off)) + n])) {
+                same = false;
+                break;
+            }
+            off += n;
+        }
+        if (same) return;
+    }
 
     var out = try dir.createFile(io, bak_name, .{ .truncate = true, .read = true, .permissions = exec_mode });
     defer out.close(io);
@@ -257,7 +277,9 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) !void {
 /// blocks the install. Refreshing `.bak` fails the install only when the
 /// previous binary exists but cannot be read: skipping the copy then
 /// would report `replaced` with no rollback copy at all. A leftover
-/// `.bak` from a refused or earlier update is left untouched.
+/// `.bak` from a refused or earlier update is left untouched, and a
+/// rerun carrying the bytes already in place (see keepPreviousBinary)
+/// leaves it untouched too.
 pub fn replaceVerified(
     io: std.Io,
     dir: std.Io.Dir,
@@ -278,7 +300,7 @@ pub fn replaceVerified(
         else => return err,
     };
 
-    try keepPreviousBinary(io, dir, target);
+    try keepPreviousBinary(io, dir, target, asset);
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, asset);
@@ -987,6 +1009,23 @@ test "update: replaceVerified keeps the previous binary beside the destination" 
     const kept = try tmp.dir.readFileAlloc(io, "agave.bak", alloc, .limited(64));
     defer alloc.free(kept);
     try std.testing.expectEqualStrings("previous-binary", kept);
+
+    // Re-run: a second replaceVerified carrying the bytes already in
+    // place (lost answer retry, stale copy) must leave `.bak` holding
+    // the previous release, not overwrite it with the live bytes.
+    try replaceVerified(io, tmp.dir, "agave", .replaced, "abc");
+    const still = try tmp.dir.readFileAlloc(io, "agave.bak", alloc, .limited(64));
+    defer alloc.free(still);
+    try std.testing.expectEqualStrings("previous-binary", still);
+    const live = try tmp.dir.readFileAlloc(io, "agave", alloc, .limited(64));
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("abc", live);
+
+    // A genuinely newer install still refreshes `.bak` to what it replaces.
+    try replaceVerified(io, tmp.dir, "agave", .replaced, "xyz");
+    const refreshed = try tmp.dir.readFileAlloc(io, "agave.bak", alloc, .limited(64));
+    defer alloc.free(refreshed);
+    try std.testing.expectEqualStrings("abc", refreshed);
 }
 
 test "update: replaceVerified follows a symlinked destination" {
