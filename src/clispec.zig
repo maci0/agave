@@ -329,18 +329,18 @@ pub fn versionMain(args: std.process.Args) u8 {
         if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) continue;
         if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
             const got = iter.next() orelse {
-                writeStderr(bad_output_msg ++ "\n");
+                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
                 return 2;
             };
             if (parseMode(got) == null) {
-                writeStderr(bad_output_msg ++ "\n");
+                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
                 return 2;
             }
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--output=")) {
             if (parseMode(arg["--output=".len..]) == null) {
-                writeStderr(bad_output_msg ++ "\n");
+                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
                 return 2;
             }
             continue;
@@ -349,7 +349,7 @@ pub fn versionMain(args: std.process.Args) u8 {
             const rest = arg[2..];
             const got = if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
             if (parseMode(got) == null) {
-                writeStderr(bad_output_msg ++ "\n");
+                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
                 return 2;
             }
             continue;

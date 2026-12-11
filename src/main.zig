@@ -895,6 +895,7 @@ fn outputSelectsJson(res: *const cli_mod.ParseResult) bool {
         const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
         if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
             eprint("agave: --output requires auto, text, or json\n", .{});
+            eprint("Run 'agave --help' for more information.\n", .{});
             usageExit();
         }
         return std.mem.eql(u8, value, "json");
@@ -937,6 +938,7 @@ fn validatePrefixColor() void {
 fn checkSubcommand(allocator: std.mem.Allocator) bool {
     if (clispec.badOutput(init_args)) |msg| {
         eprint("{s}\n", .{msg});
+        eprint("Run 'agave --help' for more information.\n", .{});
         usageExit();
     }
     if (clispec.hasColorConflict(init_args)) {
@@ -976,11 +978,13 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             if (std.mem.eql(u8, extra, "--output") or std.mem.eql(u8, extra, "-o")) {
                 const val = ver_iter.next() orelse {
                     eprint("agave: --output requires auto, text, or json\n", .{});
+                    eprint("Run 'agave --help' for more information.\n", .{});
                     usageExit();
                 };
                 const v = if (val.len > 0 and val[0] == '=') val[1..] else val;
                 if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
                     eprint("agave: --output requires auto, text, or json\n", .{});
+                    eprint("Run 'agave --help' for more information.\n", .{});
                     usageExit();
                 }
                 continue;
@@ -989,6 +993,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 const v = extra["--output=".len..];
                 if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
                     eprint("agave: --output requires auto, text, or json\n", .{});
+                    eprint("Run 'agave --help' for more information.\n", .{});
                     usageExit();
                 }
                 continue;
@@ -998,6 +1003,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 if (v.len > 0 and v[0] == '=') v = v[1..];
                 if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
                     eprint("agave: --output requires auto, text, or json\n", .{});
+                    eprint("Run 'agave --help' for more information.\n", .{});
                     usageExit();
                 }
                 continue;
@@ -1142,11 +1148,13 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
             if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
                 eprint("agave: --output requires auto, text, or json\n", .{});
+                eprint("Run 'agave --help' for more information.\n", .{});
                 usageExit();
             }
         }
         if (res.missing_value != null and std.mem.eql(u8, res.missing_value.?, "output")) {
             eprint("agave: --output requires auto, text, or json\n", .{});
+            eprint("Run 'agave --help' for more information.\n", .{});
             usageExit();
         }
         rejectEqualsOnFlag(&res);
@@ -1160,6 +1168,13 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     }
 
     if (res.flag("version")) {
+        // Like `version extra` and `--list-devices extra`: a stray positional
+        // is a usage error, not silently dropped with exit 0 on stdout.
+        if (res.positionals.items.len > 0) {
+            eprint("Error: unexpected argument '{s}'\n", .{res.positionals.items[0]});
+            eprint("Run 'agave --help' for more information.\n", .{});
+            usageExit();
+        }
         if (outputSelectsJson(&res)) {
             clispec.printVersionCommand(init_args);
             return null;
@@ -1528,10 +1543,14 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         usageExit();
     }
 
-    // Warn about extra positional arguments (e.g. unquoted multi-word prompt)
+    // Extra positional arguments (e.g. unquoted multi-word prompt) are a
+    // usage error, matching every subcommand's trailing-argument rejection.
+    // Warning and continuing dropped prompt words with exit 0.
     if (n_positionals > 2) {
-        eprint("Warning: extra arguments after prompt ignored (did you forget to quote it?)\n", .{});
+        eprint("Error: unexpected argument '{s}' (did you forget to quote the prompt?)\n", .{res.positionals.items[2]});
         eprint("  Usage: agave model.gguf \"multi word prompt\"\n", .{});
+        eprint("Run 'agave --help' for more information.\n", .{});
+        usageExit();
     }
 
     // Warn about server-only flags/env that have no effect without --serve
