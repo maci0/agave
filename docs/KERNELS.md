@@ -169,7 +169,7 @@ ViT patch embedding, positional encoding, and layer norm run on CPU; ViT GEMM/GE
 
 **CUDA PTX build**: Zig + LLVM NVPTX rejects `callconv(.kernel)` aliases. Use `callconv(.nvptx_device)` (emits `.func`), then `src/backend/kernels/cuda/fix_kernel_alias.py` (in build graph) promotes `*_kernel` to `.entry`. Run `zig build ptx` (default `-Dcuda-sm=sm_120`), copy `zig-out/ptx/*.ptx` to `src/backend/kernels/cuda/` before `-Denable-cuda=true`, and verify with `scripts/check-shader-artifacts.sh --ptx-only`.
 
-**Vulkan SPIR-V build**: compile manually with `glslangValidator -V --target-env vulkan1.1 foo.comp -o foo.spv` (committed `.spv` binaries are `@embedFile`d). Verify locally with `scripts/check-shader-artifacts.sh` (byte-compare; pins glslangValidator (GLSLANG_PIN in the script, default 11) matching generator word 0x0008000b and fails closed on version mismatch; bump pin and regenerate `.spv` together). CI runs `--ptx-only` because runner glslang versions float.
+**Vulkan SPIR-V build**: compile manually with `glslangValidator -V --target-env vulkan1.1 foo.comp -o foo.spv` (committed `.spv` binaries are `@embedFile`d). Verify locally with `scripts/check-shader-artifacts.sh` (byte-compare; pins glslangValidator (GLSLANG_PIN in the script, default 11, matching generator word 0x0008000b) and fails closed on version mismatch; bump pin and regenerate `.spv` together). CI runs `--ptx-only` because runner glslang versions float.
 
 **Metal format gap**: GEMV nvfp4 (GGUF); GPU backends use SafeTensors `nvfp4_st` instead.
 
