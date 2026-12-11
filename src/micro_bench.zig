@@ -1273,11 +1273,11 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
 
 /// Copies `src` into `buf` escaped for a JSON string (no surrounding
 /// quotes added); input longer than the buffer is truncated at a whole
-/// escape. Delegates to the one escaper (`server/json.zig`
-/// `jsonEscapeBounded`) so controls and invalid UTF-8 are neutralized
-/// exactly as on the server path, not copied raw onto a JSON line.
+/// escape. Delegates to the one escaper (`format/json_string.zig`
+/// `jsonEscapeBounded`, via the format dispatcher) so controls and invalid
+/// UTF-8 are neutralized exactly as on the server path, not copied raw onto a JSON line.
 fn escapeJsonString(src: []const u8, buf: []u8) []const u8 {
-    return @import("server/json.zig").jsonEscapeBounded(src, buf);
+    return format_mod.jsonEscapeBounded(src, buf);
 }
 
 // ── Kernel dispatch ──────────────────────────────────────────────

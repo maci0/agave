@@ -1563,7 +1563,7 @@ test "fuzz: CompiledTree isAncestor no crash" {
 // ── Format Fuzzing ──────────────────────────────────────────────
 
 test "fuzz: GGUF fromBuffer no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             var buf: [512]u8 = undefined;
@@ -1595,12 +1595,12 @@ test "fuzz: GGUF fromBuffer no crash" {
 }
 
 test "fuzz: MetaValue asU32 no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             // Create various MetaValue variants with random data
             const variant = smith.indexWithHash(5, 0);
-            const val: gguf.MetaValue = switch (variant) {
+            const val: gguf.GgufMetaValue = switch (variant) {
                 0 => .{ .uint32 = smith.valueWithHash(u32, 1) },
                 1 => .{ .int32 = smith.valueWithHash(i32, 2) },
                 2 => .{ .uint64 = smith.valueWithHash(u64, 3) },
@@ -1615,11 +1615,11 @@ test "fuzz: MetaValue asU32 no crash" {
 }
 
 test "fuzz: MetaValue asF32 no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             const variant = smith.indexWithHash(2, 0);
-            const val: gguf.MetaValue = switch (variant) {
+            const val: gguf.GgufMetaValue = switch (variant) {
                 0 => .{ .float32 = @bitCast(smith.valueWithHash(u32, 1)) },
                 1 => .{ .float64 = @bitCast(smith.valueWithHash(u64, 2)) },
                 else => unreachable,
@@ -1630,11 +1630,11 @@ test "fuzz: MetaValue asF32 no crash" {
 }
 
 test "fuzz: GGMLType blockSize no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             const raw: u32 = smith.valueWithHash(u32, 0) % 40;
-            const t: gguf.GGMLType = @fromBackingInt(@intCast(raw));
+            const t: gguf.GgmlType = @fromBackingInt(@intCast(raw));
             _ = t.blockSize();
             _ = t.bytesPerBlock();
         }
@@ -1642,10 +1642,10 @@ test "fuzz: GGMLType blockSize no crash" {
 }
 
 test "fuzz: GGMLType tensorBytes no overflow" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
-            const types = [_]gguf.GGMLType{ .q4_0, .q8_0, .f16, .f32, .q4_k, .q6_k, .bf16 };
+            const types = [_]gguf.GgmlType{ .q4_0, .q8_0, .f16, .f32, .q4_k, .q6_k, .bf16 };
             const t = types[smith.indexWithHash(types.len, 0)];
             const n_elements: usize = smith.valueWithHash(u32, 1);
             const bytes = t.tensorBytes(n_elements);
@@ -2921,13 +2921,13 @@ test "fuzz: term Modifiers eql" {
 // ── GGUF Extended Fuzzing ──────────────────────────────────────
 
 test "fuzz: MetaValue asStr no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             var str_buf: [32]u8 = undefined;
             smith.bytesWithHash(&str_buf, 0);
             const len = smith.indexWithHash(str_buf.len + 1, 1);
-            const vals = [_]gguf.MetaValue{
+            const vals = [_]gguf.GgufMetaValue{
                 .{ .string = str_buf[0..len] },
                 .{ .uint32 = smith.valueWithHash(u32, 2) },
                 .{ .float32 = @bitCast(smith.valueWithHash(u32, 3)) },
@@ -2940,10 +2940,10 @@ test "fuzz: MetaValue asStr no crash" {
 }
 
 test "GGMLType blockSize + bytesPerBlock cover every named tag" {
-    const gguf = @import("format/gguf.zig");
-    const info = @typeInfo(gguf.GGMLType).@"enum";
+    const gguf = @import("format/format.zig");
+    const info = @typeInfo(gguf.GgmlType).@"enum";
     inline for (info.field_values) |v| {
-        const t: gguf.GGMLType = @fromBackingInt(v);
+        const t: gguf.GgmlType = @fromBackingInt(v);
         const bs = t.blockSize();
         const bpb = t.bytesPerBlock();
         try std.testing.expect(bs > 0);
@@ -2954,7 +2954,7 @@ test "GGMLType blockSize + bytesPerBlock cover every named tag" {
 }
 
 test "fuzz: GGUF dequantQ4_0 + dequantQ8_0 no crash" {
-    const gguf = @import("format/gguf.zig");
+    const gguf = @import("format/format.zig");
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
             var block_q4: [18]u8 align(2) = undefined;

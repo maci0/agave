@@ -8,6 +8,11 @@ const builtin = @import("builtin");
 /// re-exported here for loader-side consumers.
 pub const DType = @import("dtype.zig").DType;
 
+/// Bounded JSON string escaping, canonical definition in `json_string.zig`,
+/// re-exported here so CLI and benchmark output use the format dispatcher
+/// instead of importing the server layer for a leaf codec.
+pub const jsonEscapeBounded = @import("json_string.zig").jsonEscapeBounded;
+
 pub const arch_key_buf_size: usize = 256;
 const layer_name_buf_size: usize = 128;
 

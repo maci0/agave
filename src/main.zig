@@ -2385,13 +2385,13 @@ var bench_backend_name: []const u8 = "";
 
 /// Escapes `src` for embedding in a JSON string, writing into `buf`
 /// (truncating at a whole escape); returns the filled slice. Controls and
-/// invalid UTF-8 are neutralized exactly as in `server/json.zig`
+/// invalid UTF-8 are neutralized exactly as in `format/json_string.zig`
 /// (`jsonEscapeBounded`): a driver string with a raw newline must not
 /// split the JSON line, and a cut buffer must not end mid-character.
 /// Callers pass a distinct buffer per field: two calls sharing one buffer
 /// would leave both format arguments pointing at the second field's text.
 fn jsonEscaped(src: []const u8, buf: []u8) []const u8 {
-    return @import("server/json.zig").jsonEscapeBounded(src, buf);
+    return format_mod.jsonEscapeBounded(src, buf);
 }
 
 /// Built-in benchmark: prefill a short prompt, decode N tokens, report stats.
