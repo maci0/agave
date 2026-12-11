@@ -27,7 +27,7 @@ Review these concrete shapes (all items also apply to `src/server/`):
 
 Use `rg` and `ast-grep` (for calls or struct fields) when available; do not install tools, fall back to `rg` when absent.
 
-Run `zig build test` once before reporting when `zig` is on PATH; note pre-existing failures and continue. After each fix, run the narrowest check (`zig build test -Dtest-filter=<name>` or the file's tests) and revert on regression. Quote the `AGENTS.md` rule and violating `file:line`; never report from memory or ungrepped patterns.
+Run `zig build test` once before reporting when `zig` is on PATH; note pre-existing failures and continue. After each fix, run the narrowest check (`zig build test -Dtest-filter=<name substring>`, never a file path; or `zig build test-file -- src/<file>.zig` for every test in one file) and revert on regression. Quote the `AGENTS.md` rule and violating `file:line`; never report from memory or ungrepped patterns.
 
 Tight-budget fix order: (1) item 1, (2) items 2 and 3, (3) item 7, (4) items 4 and 6, (5) item 5, (6) item 8.
 

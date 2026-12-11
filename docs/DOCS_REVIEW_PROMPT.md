@@ -1,6 +1,6 @@
 # Agave Documentation Review Agent Prompt
 
-> Superseded by `docs/documentation-review.md` (dispatched by the review loader). Kept as standalone reference only; the loader dispatches only `*-review.md` files, so nothing runs this copy. Edit the dispatchable prompt, not this one.
+> Inert reference copy. The loader dispatches only `*-review.md` files, so nothing runs this file. The live prompt is `docs/documentation-review.md`; edit that file, not this one.
 
 Use this prompt to instantiate an agent that cross-references every claim in Agave docs and tutorials against source code.
 
