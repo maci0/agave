@@ -4909,7 +4909,7 @@ fn runRepl(
                 history.clearRetainingCapacity();
                 print("System prompt set. Conversation cleared.\n", .{});
                 continue;
-            } else if (std.mem.eql(u8, trimmed, "/system")) {
+            } else if (std.mem.startsWith(u8, trimmed, "/system") and std.mem.trim(u8, trimmed[7..], " \t").len == 0) {
                 if (cli.system_prompt) |sp| {
                     print("System prompt: {s}\n", .{sp});
                 } else {

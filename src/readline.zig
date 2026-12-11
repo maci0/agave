@@ -320,12 +320,41 @@ pub const LineEditor = struct {
     // ── Rendering ───────────────────────────────────────────────
 
     fn refreshLine(self: *LineEditor, prompt: []const u8, prompt_w: usize, input: *TextInput) void {
-        self.clearLine();
+        // Erase downward as well as to-end-of-line: a line that wrapped keeps
+        // its tail on the next row, and `\x1b[K` alone leaves that row behind
+        // to render as if it were typed text.
+        self.writeAll("\r\x1b[J");
         self.writeAll(prompt);
         self.writeAll(input.buf.firstHalf());
         self.writeAll(input.buf.secondHalf());
         const cursor_w = displayWidth(input.buf.firstHalf());
-        self.moveCursorTo(prompt_w + cursor_w);
+        // Position when the prompt plus text before the cursor wrapped: the
+        // caret sits `rows` below the prompt row and `col` past its start.
+        // Moving right by the flat width clamps at the right edge, so the
+        // caret landed inside the wrapped tail.
+        const cols = self.termCols();
+        const total = prompt_w + cursor_w;
+        if (cols == 0 or total < cols) {
+            self.moveCursorTo(total);
+            return;
+        }
+        const rows = total / cols;
+        const col = total % cols;
+        var rbuf: [cursor_buf_size]u8 = undefined;
+        if (std.mem.print(&rbuf, "\x1b[{d}A\r\x1b[{d}C", .{ rows, col })) |seq| {
+            self.writeAll(seq);
+        } else |_| {
+            self.moveCursorTo(total);
+        }
+    }
+
+    /// Terminal width in columns, or 0 when it cannot be told (no tty, or a
+    /// width the caller should treat as unbounded rather than guess).
+    fn termCols(self: *LineEditor) usize {
+        var ws: posix.winsize = undefined;
+        const rc = posix.system.ioctl(self.fd, posix.T.IOCGWINSZ, @intFromPtr(&ws));
+        if (rc != 0 or ws.col == 0) return 0;
+        return ws.col;
     }
 
     fn clearLine(self: *LineEditor) void {

@@ -36,6 +36,6 @@ body{background:var(--color-background);color:var(--color-foreground);font-famil
     <noscript><p class="px-gutter py-8 text-start text-muted-foreground">The agave browser build needs JavaScript. Enable it, then reload.</p></noscript>
     <div id="root"><div class="flex h-dvh flex-col overflow-hidden bg-background text-foreground"><main class="flex min-w-0 flex-1 flex-col"><div class="m-auto font-mono text-xs text-faint">Loading…</div></main></div></div>
     <script src="agave.js" defer onerror="document.querySelector('#root')?.replaceChildren(Object.assign(document.createElement('p'),{textContent:'The agave engine failed to load (agave.js). Reload the page to try again.',className:'px-gutter py-8 text-center text-muted-foreground',role:'alert'}))"></script>
-    <script src="shell.js" defer fetchpriority="high"></script>
+    <script src="shell.js" defer fetchpriority="high" onerror="document.querySelector('#root')?.replaceChildren(Object.assign(document.createElement('p'),{textContent:'The agave browser UI failed to load (shell.js). Reload the page to try again.',className:'px-gutter py-8 text-center text-muted-foreground',role:'alert'}))"></script>
 </body>
 </html>
