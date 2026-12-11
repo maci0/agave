@@ -4,3 +4,6 @@
 @import "./ui/theme.css";
 
 @source "./**/*.tsx";
+/* Test fixtures render components with classes production never uses; scanning
+   them ships dead utilities in the inline stylesheet on every page load. */
+@source not "./**/*.test.tsx";

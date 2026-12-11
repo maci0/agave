@@ -4,4 +4,12 @@
 @import "../src/web/ui/theme.css";
 
 @source "./**/*.tsx";
-@source "../src/web/ui/**/*.tsx";
+/* Only the ui components shell.tsx imports. Scanning all of ui/ also ships
+   the dialog/slider utilities (measured: about 3.6 KB raw) that only the
+   server chat UI renders, in this render-blocking stylesheet. */
+@source "../src/web/ui/button.tsx";
+@source "../src/web/ui/empty-state.tsx";
+@source "../src/web/ui/hint-chip.tsx";
+@source "../src/web/ui/icons.tsx";
+@source "../src/web/ui/input.tsx";
+@source "../src/web/ui/skip-link.tsx";
