@@ -8992,6 +8992,16 @@ test "acceptsEncoding honors gzip q-values" {
     try std.testing.expect(!http.acceptsEncoding("Accept-Encoding: deflate, br\r\n", "gzip"));
     try std.testing.expect(!http.acceptsEncoding("Host: localhost\r\n", "gzip"));
     try std.testing.expect(http.acceptsEncoding("Accept-Encoding: gzip;q=1.0, identity;q=0.5\r\n", "gzip"));
+    // The `*` wildcard covers unlisted codings; an explicit entry decides
+    // over it, so a wildcard-only client negotiates compression and a
+    // `br;q=0` refusal is not overridden by `*`.
+    try std.testing.expect(http.acceptsEncoding("Accept-Encoding: *\r\n", "br"));
+    try std.testing.expect(http.acceptsEncoding("Accept-Encoding: *;q=0.5\r\n", "gzip"));
+    try std.testing.expect(http.acceptsEncoding("Accept-Encoding: gzip;q=0, *;q=0.5\r\n", "br"));
+    try std.testing.expect(!http.acceptsEncoding("Accept-Encoding: gzip;q=0, *;q=0.5\r\n", "gzip"));
+    try std.testing.expect(!http.acceptsEncoding("Accept-Encoding: br;q=0, *;q=1\r\n", "br"));
+    try std.testing.expect(!http.acceptsEncoding("Accept-Encoding: *;q=0\r\n", "br"));
+    try std.testing.expect(!http.acceptsEncoding("Accept-Encoding: *;q=abc\r\n", "br"));
 }
 
 test "ifNoneMatch matches listed ETags" {

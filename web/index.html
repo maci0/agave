@@ -11,7 +11,13 @@ html{color-scheme:light dark}
 body{background:var(--color-background);color:var(--color-foreground);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-size:15px;height:100dvh;margin:0;line-height:1.6;overflow:hidden}
 .flex{display:flex}.h-dvh{height:100dvh}.min-w-0{min-width:0}.flex-1{flex:1}.flex-col{flex-direction:column}.overflow-hidden{overflow:hidden}.bg-background{background-color:var(--color-background)}.text-foreground{color:var(--color-foreground)}.m-auto{margin:auto}.font-mono{font-family:var(--font-mono)}.text-xs{font-size:var(--text-xs);line-height:var(--text-xs--line-height)}.text-faint{color:var(--color-faint)}
     </style>
-    <link rel="stylesheet" href="style.css" fetchpriority="high">
+    <!-- Full sheet loads at high priority beside the deferred scripts but
+         does not block first paint: the inline critical CSS above already
+         styles the placeholder, and the shell only replaces it once
+         shell.js runs, by which point this smaller download has landed.
+         The noscript copy keeps no-JS readers on the blocking sheet. -->
+    <link rel="preload" href="style.css" as="style" fetchpriority="high" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="style.css"></noscript>
     <link rel="preload" href="agave.js" as="script" fetchpriority="high">
     <link rel="preload" href="shell.js" as="script" fetchpriority="high">
     <link rel="preload" href="agave.wasm" as="fetch" type="application/wasm" crossorigin fetchpriority="low">

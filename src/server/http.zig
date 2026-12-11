@@ -103,10 +103,17 @@ pub fn presentedApiCredential(headers: []const u8) ?[]const u8 {
 }
 
 /// True when `Accept-Encoding` lists `name` with q > 0. A malformed q value
-/// (`q=abc`, `q=`) is treated as q=0 — the token is not acceptable — never as
-/// the default q=1.0, which would claim support the client never stated.
+/// (`q=abc`, `q=`) is treated as q=0: the token is not acceptable, never the
+/// default q=1.0, which would claim support the client never stated. The
+/// `*` wildcard covers codings the field does not list (RFC 9110 section
+/// 12.5.3), so a client sending only `*` still negotiates compression
+/// instead of receiving the identity body; an explicit entry for `name`
+/// decides over the wildcard, so `br;q=0, *;q=1` refuses br.
 pub fn acceptsEncoding(headers: []const u8, name: []const u8) bool {
     const ae = getHeaderValue(headers, "accept-encoding") orelse return false;
+    var explicit_seen = false;
+    var explicit_accept = false;
+    var wildcard_accept = false;
     var tokens = std.mem.splitScalar(u8, ae, ',');
     while (tokens.next()) |raw| {
         const item = std.mem.trim(u8, raw, " \t");
@@ -120,9 +127,14 @@ pub fn acceptsEncoding(headers: []const u8, name: []const u8) bool {
                 q = std.fmt.parseFloat(f32, std.mem.trim(u8, p[2..], " \t")) catch 0;
             }
         }
-        if (std.ascii.eqlIgnoreCase(coding, name) and q > 0) return true;
+        if (std.ascii.eqlIgnoreCase(coding, name)) {
+            explicit_seen = true;
+            if (q > 0) explicit_accept = true;
+        } else if (std.mem.eql(u8, coding, "*") and q > 0) {
+            wildcard_accept = true;
+        }
     }
-    return false;
+    return if (explicit_seen) explicit_accept else wildcard_accept;
 }
 
 /// True when `If-None-Match` is `*` or lists `etag` (strong or weak).
