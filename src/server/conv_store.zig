@@ -318,10 +318,18 @@ pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
 /// by now, is not an error.
 fn restrictToOwner(path: []const u8) void {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (path.len >= path_buf.len) return;
+    if (path.len >= path_buf.len) {
+        std.log.warn("conversation store: path {s} is too long to tighten to owner-only; contents may be readable by other users", .{path});
+        return;
+    }
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
-    _ = std.c.chmod(@ptrCast(path_buf[0..path.len :0]), @as(std.c.mode_t, durable.private_file_mode));
+    if (std.c.chmod(@ptrCast(path_buf[0..path.len :0]), @as(std.c.mode_t, durable.private_file_mode)) != 0) {
+        // ENOENT is the common fresh start: no store exists yet to tighten.
+        if (std.c._errno().* != @as(c_int, @backingInt(std.posix.E.NOENT))) {
+            std.log.warn("conversation store: could not tighten permissions on {s} to owner-only (errno={d}); contents may be readable by other users", .{ path, std.c._errno().* });
+        }
+    }
 }
 
 /// Write the full bytes of a store that `parse` capped to `{path}.overflow`.
@@ -701,8 +709,11 @@ fn purgeExpiredDeletedSnapshots(path: []const u8) void {
         const name = deletedSidecarName(&name_buf, path, n) orelse continue;
         const mtime = sidecarMtimeSec(name) orelse continue;
         if (!retentionExpired(now, mtime, deleted_snapshot_retention_sec)) continue;
-        deleteSidecarFile(name);
-        std.log.warn("conversation store: removed expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ name, deleted_snapshot_retention_sec });
+        if (unlinkPath(name)) {
+            std.log.warn("conversation store: removed expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ name, deleted_snapshot_retention_sec });
+        } else {
+            std.log.warn("conversation store: could not remove expired pre-deletion copy {s} (older than {d}s); erased content retained, purge retried on next load", .{ name, deleted_snapshot_retention_sec });
+        }
     }
 }
 
@@ -750,18 +761,28 @@ fn purgeOrphanedTmps(path: []const u8) void {
             break :blk std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and (st.mode & 0o170000) == 0o100000;
         };
         if (!is_reg) continue;
-        _ = std.c.unlink(@ptrCast(c_path));
-        std.log.warn("conversation store: removed orphaned tmp {s} left by a killed write; it was never published over the live store", .{full});
+        if (std.c.unlink(@ptrCast(c_path)) == 0) {
+            std.log.warn("conversation store: removed orphaned tmp {s} left by a killed write; it was never published over the live store", .{full});
+        } else {
+            std.log.warn("conversation store: could not remove orphaned tmp {s}; purge retried on next load", .{full});
+        }
     }
+}
+
+/// Unlink `path`, reporting whether the file is gone. False when the name
+/// could not be unlinked (too long, or unlink itself failed), so callers
+/// never log "removed" for a file still on disk.
+fn unlinkPath(path: []const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return std.c.unlink(@ptrCast(buf[0..path.len :0])) == 0;
 }
 
 /// Unlink `path`. Best-effort: the caller owns any retry.
 fn deleteSidecarFile(path: []const u8) void {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (path.len >= buf.len) return;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    _ = std.c.unlink(@ptrCast(buf[0..path.len :0]));
+    _ = unlinkPath(path);
 }
 
 /// True when `now - mtime` has reached `retention_sec`, computed in i128.
@@ -880,8 +901,11 @@ fn quarantine(allocator: Allocator, path: []const u8, data: []const u8) !void {
     // the bytes are already kept, so vacate the live path without burning
     // another bounded slot. Same guard as overflow/deleted sidecars.
     if (sidecarBytesAlreadyKept(allocator, path, ".corrupt", data)) {
-        deleteSidecarFile(path);
-        std.log.warn("conversation store: corrupt file at {s} already kept; vacated live path without a second copy", .{path});
+        if (unlinkPath(path)) {
+            std.log.warn("conversation store: corrupt file at {s} already kept; vacated live path without a second copy", .{path});
+        } else {
+            std.log.err("conversation store: corrupt file at {s} already kept but the live path could not be vacated; it will be re-quarantined on next load", .{path});
+        }
         return;
     }
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
