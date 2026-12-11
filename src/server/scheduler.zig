@@ -146,6 +146,11 @@ pub const Request = struct {
     /// (which would poison `/ready` error-rate degradation).
     is_timed_out: std.atomic.Value(bool) = .init(false),
     visible_len: std.atomic.Value(u32),
+    /// Tokens the HTTP handler has already streamed to the client. Written
+    /// only by the handler thread (never the scheduler), so chunked delivery
+    /// can resume from here without a handler-local counter duplicated per
+    /// streaming route. Guard means nothing; the handler owns it.
+    streamed_len: std.atomic.Value(u32) = .init(0),
     /// Set by the scheduler when the request is removed from its queues.
     /// The HTTP handler must wait on this before freeing the Request to
     /// prevent use-after-free when the scheduler is still iterating.

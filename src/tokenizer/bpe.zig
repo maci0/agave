@@ -26,6 +26,9 @@ const max_word_cache_bytes: usize = 32 * 1024 * 1024;
 const bpe_none: u32 = std.math.maxInt(u32);
 /// UTF-8 start bytes that registered special tokens may begin with.
 const special_scan_needles = [_]u8{ '<', '[' };
+/// Sentinel in `unicode_to_byte` for codepoints with no byte mapping.
+/// Wider than u8 so byte 0xFF, which legitimately maps, stays distinct.
+const bpe_no_byte: u16 = 0x1FF;
 
 /// One special token for longest-match scans (sorted longest-first after load).
 const SpecialTok = struct {
@@ -177,7 +180,10 @@ pub const BpeTokenizer = struct {
     spm_trie: SpmTrie = .{},
     merge_map: std.StringHashMap(u32),
     byte_to_unicode: [256][]const u8 = @splat(&.{}),
-    unicode_to_byte: std.StringHashMap(u8),
+    /// Reverse GPT-2 mapping by codepoint (0..=255 passthrough, 256..511 the
+    /// remapped range), `bpe_no_byte` when unmapped. Array lookup replaces a
+    /// string hash per decoded char on the batch-decode path.
+    unicode_to_byte: [512]u16 = @splat(bpe_no_byte),
     byte_mappings_init: bool = false,
     vocab_size: u32 = 0,
     /// SPM id for a byte with no token and no `<0xNN>` piece: the vocab's `<unk>`, else 0.
@@ -270,7 +276,6 @@ pub const BpeTokenizer = struct {
             .token_to_id = std.StringHashMap(u32).init(allocator),
             .special_tokens = std.StringHashMap(u32).init(allocator),
             .merge_map = std.StringHashMap(u32).init(allocator),
-            .unicode_to_byte = std.StringHashMap(u8).init(allocator),
             .allocator = allocator,
         };
     }
@@ -336,7 +341,6 @@ pub const BpeTokenizer = struct {
         self.special_ids_sorted.deinit(self.allocator);
         self.spm_trie.deinit(self.allocator);
         self.merge_map.deinit();
-        self.unicode_to_byte.deinit();
         for (self.owned_strings.items) |s| self.allocator.free(s);
         self.owned_strings.deinit(self.allocator);
         // Free word cache: keys and values are both owned.
@@ -404,6 +408,38 @@ pub const BpeTokenizer = struct {
         return self.merge_map.get(key_buf[0..kl]);
     }
 
+    /// One GPT-2 unicode char to byte. Mapped codepoints (0..512) read the
+    /// array; unmapped ASCII passes through; anything else is '?', matching
+    /// the former hash-lookup fallback byte for byte.
+    fn unicodeCharByte(self: *const BpeTokenizer, uc: []const u8) u8 {
+        var cp: u21 = 0;
+        var valid = true;
+        for (uc, 0..) |b, idx| {
+            if (idx == 0) {
+                if (b < 0x80) {
+                    cp = b;
+                } else if (b & 0xE0 == 0xC0) {
+                    cp = b & 0x1F;
+                } else if (b & 0xF0 == 0xE0) {
+                    cp = b & 0x0F;
+                } else if (b & 0xF8 == 0xF0) {
+                    cp = b & 0x07;
+                } else {
+                    valid = false;
+                }
+            } else if (b & 0xC0 == 0x80) {
+                cp = (cp << 6) | (b & 0x3F);
+            } else {
+                valid = false;
+            }
+        }
+        if (valid and cp < self.unicode_to_byte.len and self.unicode_to_byte[cp] != bpe_no_byte) {
+            return @intCast(self.unicode_to_byte[cp]);
+        }
+        if (uc.len == 1 and uc[0] < 128) return uc[0];
+        return '?';
+    }
+
     /// True when `s` points into the original `chars` buffer range.
     fn pieceIsOrig(s: []const u8, orig_lo: usize, orig_hi: usize) bool {
         const p = @intFromPtr(s.ptr);
@@ -417,8 +453,7 @@ pub const BpeTokenizer = struct {
         if (self.byte_mappings_init) return;
         self.byte_mappings_init = true;
         errdefer {
-            // The map keys are the strings freed below.
-            self.unicode_to_byte.clearRetainingCapacity();
+            self.unicode_to_byte = @splat(bpe_no_byte);
             for (&self.byte_to_unicode) |*s| {
                 if (s.len > 0) {
                     self.allocator.free(s.*);
@@ -430,18 +465,21 @@ pub const BpeTokenizer = struct {
         var unicode_start: u21 = 256;
         for (0..256) |b| {
             const byte: u8 = @intCast(b);
+            var cp: u21 = undefined;
             if ((byte >= gpt2_printable_min and byte <= gpt2_printable_max)) {
                 self.byte_to_unicode[b] = try self.allocator.dupe(u8, &[_]u8{byte});
+                cp = byte;
             } else if ((byte >= gpt2_latin1_min and byte <= gpt2_latin1_mid) or byte >= gpt2_latin1_resume) {
                 // 2-byte UTF-8 for codepoints 161-255
                 var buf: [2]u8 = undefined;
                 buf[0] = 0xC0 | (byte >> 6);
                 buf[1] = 0x80 | (byte & 0x3F);
                 self.byte_to_unicode[b] = try self.allocator.dupe(u8, &buf);
+                cp = byte;
             } else {
                 // Map to unicode_start++
                 var buf: [3]u8 = undefined;
-                const cp = unicode_start;
+                cp = unicode_start;
                 unicode_start += 1;
                 if (cp < 0x800) {
                     buf[0] = @intCast(0xC0 | (cp >> 6));
@@ -454,7 +492,7 @@ pub const BpeTokenizer = struct {
                     self.byte_to_unicode[b] = try self.allocator.dupe(u8, buf[0..3]);
                 }
             }
-            try self.unicode_to_byte.put(self.byte_to_unicode[b], byte);
+            self.unicode_to_byte[cp] = byte;
         }
     }
 
@@ -485,13 +523,7 @@ pub const BpeTokenizer = struct {
             var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (i + char_len > text.len) char_len = 1;
             const uc = text[i .. i + char_len];
-            if (self.unicode_to_byte.get(uc)) |byte| {
-                result.appendAssumeCapacity(byte);
-            } else if (uc.len == 1 and uc[0] < 128) {
-                result.appendAssumeCapacity(uc[0]);
-            } else {
-                result.appendAssumeCapacity('?');
-            }
+            result.appendAssumeCapacity(self.unicodeCharByte(uc));
             i += char_len;
         }
         return result.toOwnedSlice(self.allocator);
@@ -800,21 +832,32 @@ pub const BpeTokenizer = struct {
     }
 
     /// Decode token IDs back to text using byte-level BPE mappings.
+    /// Fused: each token's unicode chars map straight to output bytes, so
+    /// batch decode (the per-request final decode in server.zig and main.zig)
+    /// costs one allocation and no intermediate concatenation buffer. Each
+    /// mapped unit decodes to one byte, so the summed token lengths bound
+    /// the output. Char-walk and '?' fallback mirror `decodeOneBpe`.
     pub fn decode(self: *const BpeTokenizer, tokens: []const u32) Allocator.Error![]u8 {
-        var unicode_result: std.ArrayList(u8) = .empty;
         var total: usize = 0;
         for (tokens) |id| {
             if (id < self.id_to_token.items.len) total += self.id_to_token.items[id].len;
         }
-        try unicode_result.ensureTotalCapacity(self.allocator, total);
+        var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(self.allocator);
+        try result.ensureTotalCapacity(self.allocator, total);
         for (tokens) |id| {
             if (id >= self.id_to_token.items.len) continue;
-            const tok = self.id_to_token.items[id];
-            unicode_result.appendSliceAssumeCapacity(tok);
+            const text = self.id_to_token.items[id];
+            var i: usize = 0;
+            while (i < text.len) {
+                var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+                if (i + char_len > text.len) char_len = 1;
+                const uc = text[i .. i + char_len];
+                result.appendAssumeCapacity(self.unicodeCharByte(uc));
+                i += char_len;
+            }
         }
-        const unicode_str = try unicode_result.toOwnedSlice(self.allocator);
-        defer self.allocator.free(unicode_str);
-        return self.unicodeToBytes(unicode_str);
+        return result.toOwnedSlice(self.allocator);
     }
 
     /// Decode a single token ID into `buf` without allocating.
@@ -841,14 +884,8 @@ pub const BpeTokenizer = struct {
             var char_len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (i + char_len > text.len) char_len = 1;
             const uc = text[i .. i + char_len];
-            const byte: u8 = if (self.unicode_to_byte.get(uc)) |b|
-                b
-            else if (uc.len == 1 and uc[0] < 128)
-                uc[0]
-            else
-                '?';
             if (n >= out.len) return null;
-            out[n] = byte;
+            out[n] = self.unicodeCharByte(uc);
             n += 1;
             i += char_len;
         }
@@ -1804,13 +1841,17 @@ test "loadFromGGUFSpm builds the SPM trie before the first encode" {
     try std.testing.expect(tok.spm_trie.built);
 }
 
-test "initByteMappings leaves no freed key in unicode_to_byte on OOM" {
+test "initByteMappings rollback clears unicode_to_byte on OOM" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 20 });
     var tok = BpeTokenizer.init(failing.allocator());
     defer tok.deinit();
     try std.testing.expectError(error.OutOfMemory, tok.initByteMappings());
-    try std.testing.expectEqual(@as(u32, 0), tok.unicode_to_byte.count());
+    for (tok.unicode_to_byte) |v| try std.testing.expectEqual(bpe_no_byte, v);
     failing.fail_index = std.math.maxInt(usize);
     try tok.initByteMappings();
-    try std.testing.expectEqual(@as(u32, 256), tok.unicode_to_byte.count());
+    var mapped: usize = 0;
+    for (tok.unicode_to_byte) |v| {
+        if (v != bpe_no_byte) mapped += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 256), mapped);
 }

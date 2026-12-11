@@ -127,6 +127,10 @@ const sse_event_buf_size: usize = 1024;
 /// Stack budget for decoding a single streamed token without allocating.
 /// Tokens longer than this fall back to the allocating batch decode.
 const stream_decode_buf_size: usize = 512;
+/// Tokens decoded per pass by `streamChunkRaw`: one syscall and one escape
+/// pass per chunk, not per token. Sixteen tokens stay inside the
+/// `sse_event_buf_size` budgets at the emitters.
+const stream_chunk_tokens: usize = 16;
 const logprob_buf_size: usize = 4096;
 const clear_response_buf_size: usize = 128;
 /// Must not exceed http_buf_size, headers and body share the same read buffer.
@@ -377,6 +381,8 @@ fn appendStopWindow(buf: *[scheduler_stop_buf_size]u8, len: *usize, piece: []con
 
 /// Decode newly visible scheduler tokens into a rolling window; on stop match
 /// mark the request finished and return the token count to keep (inclusive).
+/// (Delivery of the checked tokens is `streamChunkRaw`, defined after the
+/// stream emitters below.)
 fn pollSchedulerStop(
     req: *scheduler.Request,
     tok: *Tokenizer,
@@ -5835,17 +5841,13 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
         }
         // Stream only tokens already stop-checked (checked_len == visible when no stop).
         const stream_limit = if (sampling.hasStop()) checked_len else req.visible_len.load(.acquire);
-        while (streamed_count < stream_limit) {
-            if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) {
-                client_connected = false;
-                req.is_cancelled.store(true, .release);
-                break;
-            }
-            streamed_count += 1;
-            if (streamed_count >= max_tokens) {
-                req.is_cancelled.store(true, .release);
-                break;
-            }
+        if (!streamChunkRaw(stream, req, tok, &chat_hb, @intCast(stream_limit), emitChatStreamEvent)) {
+            client_connected = false;
+            req.is_cancelled.store(true, .release);
+        }
+        streamed_count = req.streamed_len.load(.acquire);
+        if (streamed_count >= max_tokens) {
+            req.is_cancelled.store(true, .release);
         }
         if (!client_connected or streamed_count >= max_tokens) break;
         sleepNs(scheduler_poll_interval_ns);
@@ -5856,8 +5858,9 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
     // Drain remaining tokens up to stop / max_tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
     while (client_connected and streamed_count < final_len and streamed_count < max_tokens) {
-        if (!streamToken(stream, tok, req.tokens.items[streamed_count], &chat_hb)) break;
-        streamed_count += 1;
+        const drain_to = @min(@as(usize, @intCast(final_len)), max_tokens);
+        if (!streamChunkRaw(stream, req, tok, &chat_hb, @intCast(drain_to), emitChatStreamEvent)) break;
+        streamed_count = req.streamed_len.load(.acquire);
     }
     if (client_connected) _ = flushStreamHoldback(stream, &chat_hb, emitChatStreamEvent);
 
@@ -6045,6 +6048,48 @@ const Utf8Holdback = struct {
         return held;
     }
 };
+
+/// Decode a run of newly visible scheduler tokens into one stack chunk
+/// (allocation-free via `decodeOne`, allocating fallback per oversized token),
+/// emitting it once so a polling client pays one syscall and one escape pass
+/// per chunk, not per token. `streamed_len` advances past every token decoded
+/// here; stop matching stays in `pollSchedulerStop`, which runs first and
+/// caps delivery at the stop token when it matches. Delivery is capped at
+/// `limit` (stop-checked length, or visible when no stop); the caller passes
+/// it so this stays emitter-agnostic about which count governs.
+fn streamChunkRaw(stream: http.TcpStream, req: *scheduler.Request, tok: *Tokenizer, hb: *Utf8Holdback, limit: u32, comptime emitFn: fn (http.TcpStream, []const u8) bool) bool {
+    const from = req.streamed_len.load(.acquire);
+    if (limit <= from) return true;
+    const end = @min(limit, from + stream_chunk_tokens);
+    var chunk: [stream_decode_buf_size]u8 = undefined;
+    var n: usize = 0;
+    var i: usize = from;
+    while (i < end) : (i += 1) {
+        const id = req.tokens.items[i];
+        req.streamed_len.store(@intCast(i + 1), .release);
+        if (tok.decodeOne(id, chunk[n..])) |piece| {
+            n += piece.len;
+            continue;
+        }
+        // Oversized for the remaining chunk space: flush what is decoded,
+        // then emit this token through the allocating fallback alone.
+        if (n > 0) {
+            const pieces = hb.feed(chunk[0..n]);
+            if (!emitFn(stream, pieces.head)) return false;
+            if (!emitFn(stream, pieces.body)) return false;
+            n = 0;
+        }
+        const decoded = decodeTokenText(tok, id) orelse continue;
+        defer g_server.allocator.free(decoded);
+        const pieces = hb.feed(decoded);
+        if (!emitFn(stream, pieces.head)) return false;
+        if (!emitFn(stream, pieces.body)) return false;
+    }
+    if (n == 0) return true;
+    const pieces = hb.feed(chunk[0..n]);
+    if (!emitFn(stream, pieces.head)) return false;
+    return emitFn(stream, pieces.body);
+}
 
 /// Decode a single token ID to raw text. Returns null on decode failure or empty output.
 fn decodeTokenText(tok: *Tokenizer, token_id: u32) ?[]u8 {
@@ -6609,18 +6654,14 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
             break;
         }
         const stream_limit = if (sampling_a.hasStop()) checked_len else req.visible_len.load(.acquire);
-        while (streamed_count < stream_limit) {
-            if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) {
-                anth_client_connected = false;
-                req.is_cancelled.store(true, .release);
-                break;
-            }
-            streamed_count += 1;
-            token_count += 1;
-            if (token_count >= max_tokens) {
-                req.is_cancelled.store(true, .release);
-                break;
-            }
+        if (!streamChunkRaw(stream, req, tok, &anth_hb, @intCast(stream_limit), emitAnthropicDeltaPiece)) {
+            anth_client_connected = false;
+            req.is_cancelled.store(true, .release);
+        }
+        streamed_count = req.streamed_len.load(.acquire);
+        token_count += @intCast(streamed_count - @as(usize, @intCast(token_count)));
+        if (token_count >= max_tokens) {
+            req.is_cancelled.store(true, .release);
         }
         if (!anth_client_connected or token_count >= max_tokens) break;
         sleepNs(scheduler_poll_interval_ns);
@@ -6632,9 +6673,10 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
     // Drain remaining tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
     while (anth_client_connected and streamed_count < final_len and token_count < max_tokens) {
-        if (!streamAnthropicDelta(stream, tok, req.tokens.items[streamed_count], &anth_hb)) break;
-        streamed_count += 1;
-        token_count += 1;
+        const drain_to = @min(@as(usize, @intCast(final_len)), max_tokens);
+        if (!streamChunkRaw(stream, req, tok, &anth_hb, @intCast(drain_to), emitAnthropicDeltaPiece)) break;
+        streamed_count = req.streamed_len.load(.acquire);
+        token_count += @intCast(streamed_count - @as(usize, @intCast(token_count)));
     }
     if (hit_stop) token_count = @intCast(checked_len);
 
@@ -6976,18 +7018,14 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
             break;
         }
         const stream_limit = if (sampling_r.hasStop()) checked_len else req.visible_len.load(.acquire);
-        while (streamed_count < stream_limit) {
-            if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) {
-                resp_client_connected = false;
-                req.is_cancelled.store(true, .release);
-                break;
-            }
-            streamed_count += 1;
-            token_count += 1;
-            if (token_count >= max_tokens) {
-                req.is_cancelled.store(true, .release);
-                break;
-            }
+        if (!streamChunkRaw(stream, req, tok, &resp_hb, @intCast(stream_limit), emitResponsesDeltaPiece)) {
+            resp_client_connected = false;
+            req.is_cancelled.store(true, .release);
+        }
+        streamed_count = req.streamed_len.load(.acquire);
+        token_count += @intCast(streamed_count - @as(usize, @intCast(token_count)));
+        if (token_count >= max_tokens) {
+            req.is_cancelled.store(true, .release);
         }
         if (!resp_client_connected or token_count >= max_tokens) break;
         sleepNs(scheduler_poll_interval_ns);
@@ -6999,9 +7037,10 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
     // Drain remaining tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
     while (resp_client_connected and streamed_count < final_len and token_count < max_tokens) {
-        if (!streamResponsesDelta(stream, tok, req.tokens.items[streamed_count], &resp_hb)) break;
-        streamed_count += 1;
-        token_count += 1;
+        const drain_to = @min(@as(usize, @intCast(final_len)), max_tokens);
+        if (!streamChunkRaw(stream, req, tok, &resp_hb, @intCast(drain_to), emitResponsesDeltaPiece)) break;
+        streamed_count = req.streamed_len.load(.acquire);
+        token_count += @intCast(streamed_count - @as(usize, @intCast(token_count)));
     }
     if (hit_stop) token_count = @intCast(checked_len);
 
@@ -7554,8 +7593,11 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
                 break;
             }
             const stream_limit = if (sampling.hasStop()) checked_len else req.visible_len.load(.acquire);
+            // OpenAI chunks carry per-token ids/timestamps, so they stay
+            // per-token here; only the raw emitFn routes chunk delivery.
             while (streamed_count < stream_limit) {
                 const token_id = req.tokens.items[streamed_count];
+                req.streamed_len.store(@intCast(streamed_count + 1), .release);
                 if (!streamChunk(stream, &chunk_buf, tok, token_id, req_id, created, is_chat, &chunk_hb)) {
                     chunk_client_connected = false;
                     req.is_cancelled.store(true, .release);
