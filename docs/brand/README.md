@@ -58,9 +58,9 @@ Follows system color scheme via shared tokens in `@theme` (dark: desert night) a
 | `border`, `input` | `#77716d` | `#8a8179` | Control edges | 3:1 or better on every surface |
 | `foreground` | Sand `#ebe3db` | Ink `#2a2522` | Text | 11.5:1 on Ash / 13.2:1 on Linen |
 | `muted-foreground` | Dust `#aba39b` | Umber `#5f5750` | Secondary text | 5.9:1 / 6.2:1 |
-| `faint` | `#9a928b` | Stone `#6b625b` | Tertiary text, hints | 4.8:1 / 4.8:1 on the hover fill |
+| `faint` | `#a8a099` | `#645b54` | Tertiary text, hints | 5.7:1 / 5.4:1 on the hover fill (muted); 4.7:1 / 4.7:1 on the primary wash over popover/muted. Both lifted from the paper set (`#9a928b` / Stone `#6b625b`) where the 10% wash fell below 4.5:1; see theme.css |
 | `primary` | Amber `#d4a574` | Amber Deep `#8a531c` | Actions, focus ring, links | 6.9:1 / 5.3:1 on the amber wash |
-| `success` | Sage `#8faa7b` | Sage Deep `#4f6f3f` | The mark, success states | 7.0:1 / 4.6:1 on the muted fill (see theme.css; the mark itself keeps `#5a7a48`) |
+| `success` | Sage `#8faa7b` | Sage Deep `#4f6f3f` | The mark, success states | 5.7:1 / 4.6:1 on the muted fill (see theme.css; the static mark on light pages keeps the paper set's `#5a7a48`, which is not a text step) |
 | `destructive` | Signal `#e57373` | Signal Deep `#a8322a` | Errors, destructive keys | 6.0:1 / 6.3:1 on the page |
 | `scrim` | `rgb(26 23 20 / 0.6)` | `rgb(42 37 34 / 0.45)` | The wash behind a dialog or drawer | Each scheme's own near-black, never stock black |
 | `syntax-*` | kimbie-dark hues | darker steps of the same hues | Code in responses | 5.6:1 or better on the page |

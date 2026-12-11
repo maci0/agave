@@ -107,10 +107,12 @@ export const AppHeader = (props: AppHeaderProps) => {
         >
           <MenuIcon className="size-5" aria-hidden="true" />
         </Button>
-        {/* No `tracking-tight`: the lockup's wordmark is outlined Adwaita Mono
-            Bold, and the tracking is baked into those outlines, so squeezing
-            the live text under a mono face does not match the mark beside it.
-            The mono stack at this step is the whole identity. */}
+        {/* No tight tracking on the wordmark: the lockup's wordmark is
+            outlined Adwaita Mono Bold, and the tracking is baked into those
+            outlines, so squeezing the live text under a mono face does not
+            match the mark beside it. The mono stack at this step is the
+            whole identity. (Spelled out: Tailwind scans comments too, so
+            naming the utility here would ship it.) */}
         <h1 className="inline-flex items-center gap-2 font-mono text-lg font-semibold text-primary">
           <Mark />
           agave

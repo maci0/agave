@@ -3,7 +3,8 @@
  * for the action it stands for rather than its picture, so one action keeps one
  * glyph everywhere (oxlint `no-restricted-imports` keeps `lucide-react` out of
  * every other file). docs/brand/README.md lists the set with its rules: 24px
- * grid, 2px stroke, drawn at size-4 in text and size-5 on icon keys, always
+ * grid, 2px stroke, drawn at size-3.5 in message actions, size-4 beside text
+ * and size-5 on icon keys, always
  * `aria-hidden` beside a text or `aria-label`.
  */
 import { cva, type VariantProps } from 'class-variance-authority';

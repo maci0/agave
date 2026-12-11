@@ -411,9 +411,11 @@ const ShellHeader = ({ busy, hasMessages, confirming, onClear, onConfirmClear, o
   return (
   <header className="flex items-center justify-between gap-4 border-b border-divider bg-card px-gutter py-4 max-drawer:flex-wrap max-drawer:px-4 max-drawer:py-3">
     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-      {/* No `tracking-tight`: the lockup's wordmark is outlined Adwaita Mono
-          Bold with the tracking inside the outlines, so squeezing the live
-          text under the mono stack does not match the mark beside it. */}
+      {/* No tight tracking on the wordmark: outlined Adwaita Mono Bold has
+          the tracking inside the outlines, so squeezing the live text under
+          the mono stack does not match the mark beside it. (Spelled out:
+          Tailwind scans comments too, so naming the utility here would
+          ship it.) */}
       <h1 className="inline-flex items-center gap-2 font-mono text-lg font-semibold text-primary">
         <Mark />
         agave

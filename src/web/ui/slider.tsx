@@ -22,7 +22,9 @@ type SliderProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' 
  * value to the precision the setting actually has ("0.0", "1.00").
  *
  * The track and thumb take `rounded-pill`, the token on the radius ramp, not
- * Tailwind's `rounded-full`. The two are the same 999px today, but `--radius-pill`
+ * Tailwind's full-radius default (spelled around: Tailwind scans comments
+ * too, so naming that utility here would ship it). The two are the same
+ * 999px today, but `--radius-pill`
  * is the one the brand guide documents, so shrinking or squaring the ramp moves
  * the slider with it. That pill is the ramp's one exception, reserved here and
  * for the circular image remove: every other chrome control stays on the
