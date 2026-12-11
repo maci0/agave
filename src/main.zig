@@ -2613,6 +2613,15 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         const dec_us: i64 = elapsedUs(ts_dec_start, ts2);
         const pf_tps: f64 = if (pf_us > 0) @as(f64, @floatFromInt(slice.len)) / (@as(f64, @floatFromInt(pf_us)) / 1e6) else 0;
         const dec_tps: f64 = if (dec_us > 0 and gen > 0) @as(f64, @floatFromInt(gen)) / (@as(f64, @floatFromInt(dec_us)) / 1e6) else 0;
+        // A frontier whose probe generated nothing (first token already
+        // EOG, or the first forward failed) has no decode reading: storing
+        // decode_tps 0.0 beside a completed element lets a reader record a
+        // floor any later run passes. Refuse this frontier (the run already
+        // fails below on the missing element) instead of emitting zeros.
+        if (gen == 0 or dec_us <= 0) {
+            eprint("frontier-bench: probe at ctx={d} generated no tokens; refusing to report an empty decode reading\n", .{ctx_len});
+            break :frontier_failed;
+        }
 
         var buf: [1024]u8 = undefined;
         var dev_buf: [512]u8 = undefined;

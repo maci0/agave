@@ -1261,6 +1261,16 @@ fn computeGflops(total_flops: usize, ns: u64) f64 {
 /// independent sample; `ns_median` and `spread_pct` travel with them so a
 /// reader can see whether the machine was busy enough to distrust the run.
 fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: f64, gflop_s: f64, iters: usize) void {
+    // A zero fastest sample means the timed region measured no time (timer
+    // never advanced, no work ran): storing 0 ns with 0.0 rates reads as a
+    // completed reading a consumer can record. Refuse it here, the one
+    // place every kernel line passes through, and mark the run failed so
+    // `zig build validate` cannot read it as success either.
+    if (timing.min_ns == 0) {
+        validation_failed = true;
+        eprint("Error: {s} fastest sample is 0 ns; refusing to report an empty timing as a result\n", .{kernel_name});
+        return;
+    }
     // Device/driver are recorded, not used to compare: a reader keys a
     // result by them so numbers from one GPU are never read against
     // another's. Escaped so a model name with a quote cannot break the line.
@@ -2737,6 +2747,13 @@ test "Timing.spreadPct: zero minimum is not zero spread" {
     try std.testing.expectEqual(@as(f64, 50.0), ok.spreadPct());
     const flat = Timing{ .min_ns = 100, .median_ns = 100 };
     try std.testing.expectEqual(@as(f64, 0.0), flat.spreadPct());
+}
+
+test "computeGbps and computeGflops refuse a zero sample" {
+    try std.testing.expectEqual(@as(f64, 0.0), computeGbps(4096, 0));
+    try std.testing.expectEqual(@as(f64, 0.0), computeGflops(4096, 0));
+    try std.testing.expect(computeGbps(4096, 1000) > 0);
+    try std.testing.expect(computeGflops(4096, 1000) > 0);
 }
 
 test "fuzz: micro_bench pure functions" {

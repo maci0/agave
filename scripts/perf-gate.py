@@ -96,10 +96,10 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
     """Read the committed baseline entries, or an empty list if absent.
 
     A malformed entry (not an object, missing required fields, or a
-    wrongly typed `decode_tps`, `determinism` or `args`) is a GateError.
-    Refusing it here keeps a hand-edited or truncated baselines file from
-    passing the loader and then crashing the gate loop with a bare
-    TypeError (or, for `decode_tps: true`, gating against float(True)).
+    wrongly typed `decode_tps`, `determinism`, `args` or key field) is a
+    GateError. Refusing it here keeps a hand-edited or truncated baselines
+    file from passing the loader and then crashing the gate loop with a
+    bare TypeError (or, for `decode_tps: true`, gating against float(True)).
     """
     if not path.is_file():
         return []
@@ -137,6 +137,14 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
             # would otherwise gate against a 1 tok/s floor.
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise GateError(f"{path}: entry {entry['name']!r}: decode_tps {value!r} is not a number")
+            # JSON permits Infinity/NaN in Python's parser; a non-finite
+            # floor gates nothing (inf) or never fires (nan), so refuse it
+            # here rather than in the verdict path alone.
+            if not math.isfinite(float(value)):
+                raise GateError(f"{path}: entry {entry['name']!r}: decode_tps {value!r} is not finite")
+        for field in KEY_FIELDS:
+            if field in entry and entry[field] is not None and (not isinstance(entry[field], str) or not entry[field]):
+                raise GateError(f"{path}: entry {entry['name']!r}: {field} must be a non-empty string")
         if "determinism" in entry and not isinstance(entry["determinism"], bool):
             raise GateError(f"{path}: entry {entry['name']!r}: determinism must be a boolean")
         # Key fields name the device/driver/clock a baseline holds for.
@@ -345,6 +353,10 @@ def record_key_fields(entry: dict[str, Any], measured_json: dict[str, float]) ->
         value = measured_json.get(field)
         if isinstance(value, str) and value:
             entry[field] = value
+        elif field in entry and not (isinstance(entry[field], str) and entry[field]):
+            # Drop a stale wrongly-typed key a hand-edited file carried in:
+            # keeping it would write a non-string key beside the new number.
+            del entry[field]
     clock = measured_json.get("clock_level")
     entry["clock_level"] = clock if isinstance(clock, str) and clock else "unpinned"
 
