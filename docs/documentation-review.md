@@ -93,7 +93,7 @@ Fix the doc, not `src/`, and do not rewrite tutorials. Fixes are one-line replac
 
 ### Scope and Invocation Order
 
-Owned files: product docs and tutorials under `docs/` (excluding this file, `docs/agents-review.md`, `docs/src-standards-review.md`, `docs/server-review.md`, `docs/web-review.md`, and inert non-dispatchable `docs/DOCS_REVIEW_PROMPT.md`), plus root `README.md` (install, build, and CLI examples against `build.zig` and `src/main.zig` `cli_specs`) and root `SECURITY.md` (`path:line` prose claims). `CHANGELOG.md` entries are historical: verify only claims still stated as current behavior, and never rewrite past entries.
+Owned files: product docs and tutorials under `docs/` (excluding this file, `docs/agents-review.md`, `docs/src-standards-review.md`, `docs/server-review.md`, `docs/web-review.md`, and inert non-dispatchable `docs/DOCS_REVIEW_PROMPT.md`), plus root `README.md` (install, build, and CLI examples against `build.zig` and `src/main.zig` `cli_specs`) and root `SECURITY.md` (`path:line` prose claims). Generated `man/agave.1` is out of scope here (`docs/agents-review.md` item 5 owns its regeneration path; its drift test lives in `src/main.zig`). `CHANGELOG.md` entries are historical: verify only claims still stated as current behavior, and never rewrite past entries.
 
 If the invoker named a file, review only that file. Otherwise review `docs/tutorial/` first, then other `docs/*.md` product files, then root `README.md` and `SECURITY.md`; sort findings by severity, then file.
 

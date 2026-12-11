@@ -50,8 +50,8 @@ For each issue:
 ```
 
 **Severity levels:**
-- `[ERROR]`: live bypass or unbounded read (items 1, 2, 3, 4, 6, 8)
-- `[WARNING]`: misleading, oversimplified, or outdated but not strictly wrong
+- `[ERROR]`: live bypass or unbounded read (items 1, 2, 3, 4, 6, 8), or a finding in items 5, 7, or 9 that is itself a live bypass, unbounded growth, or missing claimed control (error text reaching a body/log, generation spending without `checkRateLimit`, a `THREAT_MODEL.md` §4 or `SECURITY.md` control no longer implemented)
+- `[WARNING]`: misleading, oversimplified, or outdated but not strictly wrong (items 5, 7, or 9 below that threshold)
 
 Report real issues only; stay silent on correct sections.
 

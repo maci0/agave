@@ -36,11 +36,10 @@ Ground truth is the Zig under `src/`. Numbers, tables, and routing notes here ar
 - Block sparse default window: **±1 block** (`window: u32 = 1` in `src/ops/sparse_attn.zig`)
 
 **MoE routing (hints; confirm in the model's MoE function and struct defaults):**
-- Qwen 3.5 MoE: **softmax** routing, **top-8** of 256 experts
-- GPT-OSS: **softmax** routing, **top-4** of 32 experts
-- Nemotron-Nano: **sigmoid** routing (per-expert independent)
-- GLM-4: **sigmoid** routing, top-4 of 64 experts
-- Gemma 4 26B: **softmax** routing, top-8
+- Qwen 3.5 MoE: **softmax** routing (`moeLayer` in `src/models/qwen35.zig`: softmax over all router logits, top-K selection, then renormalization of selected scores), **top-8** default (`default_moe_experts_active`; metadata-driven via `expert_count` or stacked `ffn_gate_exps.weight` shape and `expert_used_count`; 256 is a variant value, not a source default).
+- Gemma 4 MoE: **softmax** routing (`softmaxInPlace` in `src/models/gemma4.zig`), **top-8** default (`default_top_k_experts`; active count falls back `expert_used_count` -> `num_experts_per_tok`; total falls back `expert_count` -> `default_n_experts` = 128; confirm variant metadata).
+
+GPT-OSS, Nemotron-Nano, and GLM-4 have no `src/models/` file today. Check routing claims for them only against measurements or docs already in the tree; otherwise leave them alone instead of importing upstream numbers from memory.
 
 **Backend dispatch** (`src/backend/backend.zig`): 6-variant tagged union (`cpu`, `metal`, `vulkan`, `cuda`, `rocm`, `webgpu`) using `inline else` for zero-overhead dispatch.
 
@@ -99,7 +98,7 @@ Report only real issues; say nothing for correct sections. Fix docs only (never 
 
 ### Scope and Invocation Order
 
-- **In scope:** `docs/` product docs and tutorials (excluding this file and the four `docs/*-review.md` prompts), root `README.md` (check install, build, and CLI examples against `build.zig` and `src/main.zig` `cli_specs`), and root `SECURITY.md` as prose (item 8 checks cited lines; `scripts/check-docs.py` only verifies line existence). `CHANGELOG.md` entries are historical: verify only claims still stated as current behavior, never rewrite past entries.
+- **In scope:** `docs/` product docs and tutorials (excluding this file, `docs/agents-review.md`, `docs/src-standards-review.md`, `docs/server-review.md`, `docs/web-review.md`, and inert non-dispatchable `docs/DOCS_REVIEW_PROMPT.md`), root `README.md` (check install, build, and CLI examples against `build.zig` and `src/main.zig` `cli_specs`), and root `SECURITY.md` as prose (item 8 checks cited lines; `scripts/check-docs.py` only verifies line existence). `CHANGELOG.md` entries are historical: verify only claims still stated as current behavior, never rewrite past entries.
 - **Invocation order:** if the invoker named a file, review only that file. Otherwise review `docs/tutorial/`, then other `docs/*.md` product files, then `README.md` and `SECURITY.md`. Sort findings by severity, then file; the 12-finding cap applies to the whole pass.
 
 ### Important
