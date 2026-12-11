@@ -397,6 +397,47 @@ test "scorePositions computes L2 norms" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), scores[3], tolerance);
 }
 
+test "scorePositions lanes keep scalar bits at odd kv_dim" {
+    // scorePositions accumulates each row in 8 lanes via @mulAdd, reduces
+    // once, then folds the tail in order. Pin that exact association
+    // against a scalar reference built to match, bit for bit (any NaN
+    // equal to any NaN, signed zeros kept). Dims below, at, and above the
+    // lane width cover the tail; existing tests use tolerances at
+    // kv_dim=3, which never enters the vector body.
+    const dims = [_]usize{ 1, 3, 7, 8, 9, 16, 17, 40 };
+    for (dims) |kv_dim| {
+        const seq_len: usize = 3;
+        var prng = std.Random.DefaultPrng.init(557);
+        const rand = prng.random();
+        var k_cache: [3 * 40]f32 = undefined;
+        for (0..seq_len * kv_dim) |i| {
+            k_cache[i] = switch (rand.int(u8) % 6) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+        }
+        var got: [seq_len]f32 = @splat(777.0);
+        scorePositions(&k_cache, &got, seq_len, kv_dim);
+        const VecF = @Vector(simd_width, f32);
+        for (0..seq_len) |pos| {
+            const row = k_cache[pos * kv_dim ..][0..kv_dim];
+            var acc: VecF = @splat(0);
+            var i: usize = 0;
+            while (i + simd_width <= kv_dim) : (i += simd_width) {
+                const v: VecF = row[i..][0..simd_width].*;
+                acc = @mulAdd(VecF, v, v, acc);
+            }
+            var tail_sum: f32 = @reduce(.Add, acc);
+            while (i < kv_dim) : (i += 1) tail_sum = @mulAdd(f32, row[i], row[i], tail_sum);
+            const want = @sqrt(tail_sum);
+            const same = (std.math.isNan(want) and std.math.isNan(got[pos])) or
+                @as(u32, @bitCast(want)) == @as(u32, @bitCast(got[pos]));
+            try std.testing.expect(same);
+        }
+    }
+}
+
 test "selectVictims preserves sinks and recent window" {
     // 10 positions, budget 6, sink_size 2, recent_window 3
     // Sinks: 0, 1 (always kept)

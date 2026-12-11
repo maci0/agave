@@ -2571,3 +2571,281 @@ test "CpuBackend, deltaNet honors kqv_order" {
     for (0..head_v) |i| max_diff = @max(max_diff, @abs(qkv[1][i] - misread[1][i]));
     try std.testing.expect(max_diff > 1e-3);
 }
+
+test "CpuBackend sdpa pooled bands match inline bits at odd sizes" {
+    // Heads are computed one per band through the same per-head kernel, so
+    // pooling must not change a bit. nh above the parallel threshold with
+    // odd hd (scalar tail in the dot and weighted sums) exercises the band
+    // starts; noise pre-fill catches a head a band never wrote. The inline
+    // run goes through the null-pool kernel, the pooled run through
+    // parallelFor.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const nh: usize = 6; // above sdpa_parallel_min_heads
+    const nkv: usize = 2;
+    const hd: usize = 13; // odd, not a multiple of the SIMD width
+    const kvd = nkv * hd;
+    const max_seq: usize = 9; // seq_len 8 plus the appended token
+    var prng = std.Random.DefaultPrng.init(4247);
+    const rand = prng.random();
+    const q = try allocator.alloc(f32, nh * hd);
+    defer allocator.free(q);
+    for (q) |*v| v.* = rand.float(f32) * 2 - 1;
+    const k_new = try allocator.alloc(f32, kvd);
+    defer allocator.free(k_new);
+    const v_new = try allocator.alloc(f32, kvd);
+    defer allocator.free(v_new);
+    for (k_new) |*v| v.* = rand.float(f32) * 2 - 1;
+    for (v_new) |*v| v.* = rand.float(f32) * 2 - 1;
+    const scale: f32 = 0.25;
+
+    // f32 decode path (SdpaF32Ctx bands vs sdpaHeads inline).
+    {
+        var inline_be = CpuBackend{};
+        var pooled_be = CpuBackend{ .pool = &pool };
+        var keys_i: [max_seq * kvd * @sizeOf(f32)]u8 = @splat(0);
+        var vals_i: [max_seq * kvd * @sizeOf(f32)]u8 = @splat(0);
+        var keys_p: [max_seq * kvd * @sizeOf(f32)]u8 = @splat(0);
+        var vals_p: [max_seq * kvd * @sizeOf(f32)]u8 = @splat(0);
+        var out_i: [nh * hd]f32 = @splat(777.0);
+        var out_p: [nh * hd]f32 = @splat(777.0);
+        inline_be.sdpa(q.ptr, keys_i[0..], vals_i[0..], k_new.ptr, v_new.ptr, &out_i, nh, nkv, hd, 8, scale, .f32, .f32);
+        pooled_be.sdpa(q.ptr, keys_p[0..], vals_p[0..], k_new.ptr, v_new.ptr, &out_p, nh, nkv, hd, 8, scale, .f32, .f32);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&out_i), std.mem.sliceAsBytes(&out_p));
+        try std.testing.expectEqualSlices(u8, keys_i[0..], keys_p[0..]);
+        try std.testing.expectEqualSlices(u8, vals_i[0..], vals_p[0..]);
+    }
+
+    // Quantized decode path (SdpaQuantCtx bands vs sdpaQuantHeads inline).
+    {
+        var inline_be = CpuBackend{};
+        var pooled_be = CpuBackend{ .pool = &pool };
+        var keys_i: [max_seq * kvd * 2]u8 = @splat(0);
+        var vals_i: [max_seq * kvd * 2]u8 = @splat(0);
+        var keys_p: [max_seq * kvd * 2]u8 = @splat(0);
+        var vals_p: [max_seq * kvd * 2]u8 = @splat(0);
+        var out_i: [nh * hd]f32 = @splat(777.0);
+        var out_p: [nh * hd]f32 = @splat(777.0);
+        inline_be.sdpa(q.ptr, keys_i[0..], vals_i[0..], k_new.ptr, v_new.ptr, &out_i, nh, nkv, hd, 8, scale, .f16, .f16);
+        pooled_be.sdpa(q.ptr, keys_p[0..], vals_p[0..], k_new.ptr, v_new.ptr, &out_p, nh, nkv, hd, 8, scale, .f16, .f16);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&out_i), std.mem.sliceAsBytes(&out_p));
+        try std.testing.expectEqualSlices(u8, keys_i[0..], keys_p[0..]);
+        try std.testing.expectEqualSlices(u8, vals_i[0..], vals_p[0..]);
+    }
+
+    // Prefill path, f32 and quantized (per-token SdpaF32Ctx/SdpaQuantCtx
+    // bands vs the inline kernel). n_tok=2, prev_len=8.
+    {
+        const n_tok: usize = 2;
+        const qp = try allocator.alloc(f32, n_tok * nh * hd);
+        defer allocator.free(qp);
+        for (qp) |*v| v.* = rand.float(f32) * 2 - 1;
+        const kp = try allocator.alloc(f32, n_tok * kvd);
+        defer allocator.free(kp);
+        for (kp) |*v| v.* = rand.float(f32) * 2 - 1;
+        const vp = try allocator.alloc(f32, n_tok * kvd);
+        defer allocator.free(vp);
+        for (vp) |*v| v.* = rand.float(f32) * 2 - 1;
+        for ([_]kv_quant.KvQuantType{ .f32, .f16 }) |kt| {
+            const cap = max_seq * kvd * @sizeOf(f32) * 2;
+            const keys_i = try allocator.alloc(u8, cap);
+            defer allocator.free(keys_i);
+            const vals_i = try allocator.alloc(u8, cap);
+            defer allocator.free(vals_i);
+            const keys_p = try allocator.alloc(u8, cap);
+            defer allocator.free(keys_p);
+            const vals_p = try allocator.alloc(u8, cap);
+            defer allocator.free(vals_p);
+            @memset(keys_i, 0);
+            @memset(vals_i, 0);
+            @memset(keys_p, 0);
+            @memset(vals_p, 0);
+            var inline_be = CpuBackend{};
+            var pooled_be = CpuBackend{ .pool = &pool };
+            const out_i = try allocator.alloc(f32, n_tok * nh * hd);
+            defer allocator.free(out_i);
+            const out_p = try allocator.alloc(f32, n_tok * nh * hd);
+            defer allocator.free(out_p);
+            for (out_i) |*v| v.* = 777.0;
+            for (out_p) |*v| v.* = 777.0;
+            inline_be.sdpaPrefill(qp.ptr, kp.ptr, vp.ptr, keys_i, vals_i, out_i.ptr, nh, nkv, hd, 8, n_tok, scale, kt, kt);
+            pooled_be.sdpaPrefill(qp.ptr, kp.ptr, vp.ptr, keys_p, vals_p, out_p.ptr, nh, nkv, hd, 8, n_tok, scale, kt, kt);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_i), std.mem.sliceAsBytes(out_p));
+            try std.testing.expectEqualSlices(u8, keys_i, keys_p);
+            try std.testing.expectEqualSlices(u8, vals_i, vals_p);
+        }
+    }
+
+    // With-stats path (SdpaQuantWithStatsCtx bands vs inline kernel),
+    // including the per-head max/sum outputs.
+    {
+        var inline_be = CpuBackend{};
+        var pooled_be = CpuBackend{ .pool = &pool };
+        var keys_i: [max_seq * kvd * 2]u8 = @splat(0);
+        var vals_i: [max_seq * kvd * 2]u8 = @splat(0);
+        var keys_p: [max_seq * kvd * 2]u8 = @splat(0);
+        var vals_p: [max_seq * kvd * 2]u8 = @splat(0);
+        var out_i: [nh * hd]f32 = @splat(777.0);
+        var out_p: [nh * hd]f32 = @splat(777.0);
+        var max_i: [nh]f32 = @splat(777.0);
+        var sum_i: [nh]f32 = @splat(777.0);
+        var max_p: [nh]f32 = @splat(777.0);
+        var sum_p: [nh]f32 = @splat(777.0);
+        inline_be.sdpaWithStats(q.ptr, keys_i[0..], vals_i[0..], k_new.ptr, v_new.ptr, &out_i, &max_i, &sum_i, nh, nkv, hd, 8, scale, .f16, .f16);
+        pooled_be.sdpaWithStats(q.ptr, keys_p[0..], vals_p[0..], k_new.ptr, v_new.ptr, &out_p, &max_p, &sum_p, nh, nkv, hd, 8, scale, .f16, .f16);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&out_i), std.mem.sliceAsBytes(&out_p));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&max_i), std.mem.sliceAsBytes(&max_p));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&sum_i), std.mem.sliceAsBytes(&sum_p));
+    }
+}
+
+test "CpuBackend sdpaPaged pooled bands match inline bits at odd sizes" {
+    // Paged decode (SdpaPagedCtx bands vs sdpaPagedHeads inline). A
+    // reversed block table forces physical blocks out of logical order, so
+    // a band that walked the wrong block reads different keys; noise
+    // pre-fill catches a head a band never wrote.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const nh: usize = 6;
+    const nkv: usize = 2;
+    const hd: usize = 13;
+    const kvd = nkv * hd;
+    const block_size: u16 = 4;
+    const seq_len: usize = 8;
+    const n_blocks: usize = 3; // covers positions 0..11
+    var prng = std.Random.DefaultPrng.init(4248);
+    const rand = prng.random();
+    const q = try allocator.alloc(f32, nh * hd);
+    defer allocator.free(q);
+    for (q) |*v| v.* = rand.float(f32) * 2 - 1;
+    const k_new = try allocator.alloc(f32, kvd);
+    defer allocator.free(k_new);
+    const v_new = try allocator.alloc(f32, kvd);
+    defer allocator.free(v_new);
+    for (k_new) |*v| v.* = rand.float(f32) * 2 - 1;
+    for (v_new) |*v| v.* = rand.float(f32) * 2 - 1;
+    const table = [_]u32{ 2, 1, 0 };
+    const scale: f32 = 0.25;
+
+    var keys_i: [n_blocks][block_size * kvd]f32 = undefined;
+    var vals_i: [n_blocks][block_size * kvd]f32 = undefined;
+    var keys_p: [n_blocks][block_size * kvd]f32 = undefined;
+    var vals_p: [n_blocks][block_size * kvd]f32 = undefined;
+    for (0..n_blocks) |b| {
+        for (&keys_i[b]) |*v| v.* = rand.float(f32) * 2 - 1;
+        for (&vals_i[b]) |*v| v.* = rand.float(f32) * 2 - 1;
+    }
+    @memcpy(&keys_p, &keys_i);
+    @memcpy(&vals_p, &vals_i);
+    const blocks_i = [_]@import("../kvcache/view.zig").CacheBlock{
+        .{ .keys = &keys_i[0], .values = &vals_i[0] },
+        .{ .keys = &keys_i[1], .values = &vals_i[1] },
+        .{ .keys = &keys_i[2], .values = &vals_i[2] },
+    };
+    const blocks_p = [_]@import("../kvcache/view.zig").CacheBlock{
+        .{ .keys = &keys_p[0], .values = &vals_p[0] },
+        .{ .keys = &keys_p[1], .values = &vals_p[1] },
+        .{ .keys = &keys_p[2], .values = &vals_p[2] },
+    };
+    const view_i = backend_mod.PagedKvView.initView(&table, &blocks_i, block_size, kvd, seq_len);
+    const view_p = backend_mod.PagedKvView.initView(&table, &blocks_p, block_size, kvd, seq_len);
+    var inline_be = CpuBackend{};
+    var pooled_be = CpuBackend{ .pool = &pool };
+    var out_i: [nh * hd]f32 = @splat(777.0);
+    var out_p: [nh * hd]f32 = @splat(777.0);
+    inline_be.sdpaPaged(q.ptr, view_i, k_new.ptr, v_new.ptr, &out_i, nh, nkv, hd, scale, .f32, .f32);
+    pooled_be.sdpaPaged(q.ptr, view_p, k_new.ptr, v_new.ptr, &out_p, nh, nkv, hd, scale, .f32, .f32);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&out_i), std.mem.sliceAsBytes(&out_p));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&keys_i), std.mem.sliceAsBytes(&keys_p));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&vals_i), std.mem.sliceAsBytes(&vals_p));
+}
+
+test "CpuBackend deltaNet pooled bands match inline bits at odd sizes" {
+    // V-heads are computed one per band through the same per-head kernel,
+    // so pooling must not change a bit. num_v_heads above the parallel
+    // threshold with odd head dims (scalar tail in the recurrence sums)
+    // exercises the band starts; noise pre-fill catches a head a band
+    // never wrote. Two tokens run through the full pipeline so the SSM
+    // state carried between tokens is also compared.
+    const allocator = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var pool = ThreadPool.init(3);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const DeltaNetParams = backend_mod.DeltaNetParams;
+    const num_k_heads: usize = 1;
+    const num_v_heads: usize = 5; // above deltanet_parallel_min_heads
+    const head_k: usize = 13; // odd
+    const head_v: usize = 11; // odd
+    const d_conv: usize = 4;
+    const n_qk = num_k_heads * head_k;
+    const conv_ch = 2 * n_qk + num_v_heads * head_v;
+    const p = DeltaNetParams{
+        .conv_ch = @intCast(conv_ch),
+        .d_conv = @intCast(d_conv),
+        .d_inner = @intCast(num_v_heads * head_v),
+        .num_k_heads = @intCast(num_k_heads),
+        .head_k_dim = @intCast(head_k),
+        .num_v_heads = @intCast(num_v_heads),
+        .head_v_dim = @intCast(head_v),
+        .q_scale = 1.0,
+        .rms_eps = 1e-6,
+        .kqv_order = false,
+    };
+
+    const Run = struct {
+        fn run(pooled: ?*ThreadPool) [2][num_v_heads * head_v]f32 {
+            var be = CpuBackend{ .pool = pooled };
+            var prng = std.Random.DefaultPrng.init(4250);
+            const rand = prng.random();
+            var conv_out: [conv_ch]f32 = undefined;
+            var z_buf: [num_v_heads * head_v]f32 = undefined;
+            for (&z_buf) |*v| v.* = rand.float(f32) * 2 - 1;
+            var alpha_buf: [num_v_heads]f32 = undefined;
+            var beta_buf: [num_v_heads]f32 = undefined;
+            for (&alpha_buf) |*v| v.* = rand.float(f32) * 2 - 1;
+            for (&beta_buf) |*v| v.* = rand.float(f32) * 2 - 1;
+            var conv_state: [conv_ch * (d_conv - 1)]f32 = @splat(0.0);
+            var ssm_state: [num_v_heads * head_v * head_k]f32 = @splat(0.0);
+            var ssm_a: [num_v_heads]f32 = undefined;
+            for (&ssm_a) |*v| v.* = -(rand.float(f32) + 0.5);
+            var dt_bias: [num_v_heads]f32 = undefined;
+            for (&dt_bias) |*v| v.* = rand.float(f32) * 2 - 1;
+            var conv_w: [conv_ch * d_conv]f32 = undefined;
+            for (&conv_w) |*v| v.* = rand.float(f32) * 2 - 1;
+            var ssm_norm_w: [head_v]f32 = undefined;
+            for (&ssm_norm_w) |*v| v.* = rand.float(f32) + 0.5;
+            var inputs: [2][conv_ch]f32 = undefined;
+            for (0..2) |t| {
+                for (&inputs[t]) |*v| v.* = rand.float(f32) * 2 - 1;
+            }
+            var outs: [2][num_v_heads * head_v]f32 = undefined;
+            for (0..2) |t| {
+                var conv_in: [conv_ch]f32 = inputs[t];
+                @memset(&outs[t], 777.0);
+                be.deltaNet(&conv_in, &conv_out, &z_buf, &alpha_buf, &beta_buf, &outs[t], &conv_state, &ssm_state, &ssm_a, &dt_bias, &conv_w, &ssm_norm_w, p);
+            }
+            return outs;
+        }
+    };
+
+    // Both runs draw identical inputs from the same seed.
+    const inline_outs = Run.run(null);
+    const pooled_outs = Run.run(&pool);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&inline_outs), std.mem.sliceAsBytes(&pooled_outs));
+}
