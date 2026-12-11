@@ -10,11 +10,11 @@ Zig LLM inference engine. No C/C++ ML libraries. Kernels, quants, and models are
 zig build                          # agave (ReleaseFast, stripped) only; agave-debug/agave-bench opt-in (`zig build debug`/`bench`, or -Denable-debug=true/-Denable-bench=true)
 zig build doctor                   # can this machine run `zig build ci`? names what is missing
 zig build test                     # unit tests at ReleaseSafe so asserts fire
-zig build test-fast                # main src/ suite at ReleaseFast (asserts no-op there). Not in `check`; run before a release. -Dtest-filter applies.
+zig build test-fast                # main src/ suite at ReleaseFast (asserts no-op there). CI runs it as its own job, not in `check`; run before a release. -Dtest-filter applies.
 zig build test -Dsanitize-c=full   # ASan+UBSan (`trap` = UBSan only). Off by default.
 zig build ci                        # full local CI gate: check + lint-web (incl. check-web) + lint-shell + lint-python
-zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + SBOM check + test-collection check + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
-zig build check-pins               # Zig/Docker pins, uv.lock freshness, exact third-party pins (CI fmt-check job)
+zig build check                    # fmt-check + docs hygiene + pin consistency + third-party notices + SBOM check + test-collection + build-modes + unit tests + Python unit tests + conv-store backup self-test (local CI gate)
+zig build check-pins               # Zig/Debian/SOURCE_DATE_EPOCH pins, uv.lock freshness (CI fmt-check job)
 zig build check-reproducible       # build twice from different paths, byte-compare (CI reproducible-build job)
 zig build docs-check               # docs link and count hygiene (scripts/check-docs.py)
 zig build check-third-party        # THIRD_PARTY_NOTICES.md covers every package bundled into the committed web artifacts (CI fmt-check job)
@@ -50,7 +50,7 @@ zig build ptx [-Dcuda-sm=sm_120] # CUDA kernels to zig-out/ptx/*.ptx (see Build:
 zig build amdgcn -Drocm-arch=gfx1100  # ROCm kernels to zig-out/rocm/kernels.hsaco (see Build). The gfx1100 default matches the committed HSACO; no CI job checks ROCm freshness.
 ```
 
-Flags (including `--spec-mode`): `agave --help` or `cli_specs` in `src/main.zig`. `agave schema` prints CLI Spec 0.4 without loading a model. `-o` / `--output` (`auto`, `text`, `json`) precedes the command; `auto` stays text on a pipe. `--json` equals `--output json`. `agave calibrate --output` still sets the `.cal` path.
+Flags (including `--spec-mode`): `agave --help` or `cli_specs` in `src/main.zig` (spec subcommand in `src/clispec.zig`). `agave schema` prints CLI Spec 0.4 without loading a model. `-o` / `--output` (`auto`, `text`, `json`) precedes the command; `auto` stays text on a pipe. `--json` equals `--output json`. `agave calibrate --output` still sets the `.cal` path.
 
 After backend or model interface changes, run `zig build`, not only `zig build test`.
 
@@ -65,7 +65,7 @@ Every change must uphold these invariants.
 ### Hot path (token generation)
 - Zero allocations, syscalls, or locks. No exceptions.
 - `inline` small math helpers in tight loops (`silu`, `bf16ToF32`, `sigmoid`), never large or init-only functions.
-- Data-parallel CPU compute uses `ThreadPool.parallelFor()`, never `std.Thread.spawn` (allowed only for server and KV-prefetch workers).
+- Data-parallel CPU compute uses `ThreadPool.parallelFor()`, never `std.Thread.spawn` (allowed only for server and KV-prefetch workers; test-only spawns excepted).
 - Pool signaling uses atomics (`std.atomic.Value(T)`), not mutexes.
 
 ### Comptime
@@ -76,7 +76,7 @@ Every change must uphold these invariants.
 ### Memory
 - Allocating functions take `std.mem.Allocator`; no global allocators.
 - Pair acquire immediately with `defer obj.deinit()`; use `errdefer` for error-path cleanup; no manual cleanup in `catch`.
-- `std.heap.page_allocator` is restricted to one-time init and page-aligned weight buffers; forbidden on the hot path.
+- `std.heap.page_allocator` is restricted to one-time init, page-aligned weight buffers, and GPU zero-copy prefill buffers in model init; forbidden on the hot path.
 - Tests use `std.testing.allocator`.
 
 ### Dispatcher
