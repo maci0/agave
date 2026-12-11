@@ -10,7 +10,8 @@
 
 import { afterEach, expect, test } from 'bun:test';
 
-import { clearServerConversation, createConversation, deleteConversation, streamChat } from './api';
+import { clearServerConversation, createConversation, deleteConversation, httpErrorMessage, streamChat } from './api';
+import { fmtInt } from './format';
 
 const encoder = new TextEncoder();
 
@@ -179,4 +180,13 @@ test('the final stats frame is reported once, including without its newline', as
 test('the stream still stops at [DONE]', async () => {
   const body = encoder.encode('data: {"t":"a"}\ndata: [DONE]\ndata: {"t":"never"}\n');
   expect(await painted([body])).toBe('a');
+});
+
+test('an unmapped HTTP status reads as a formatted count, not raw digits', () => {
+  expect(httpErrorMessage(404)).toBe(`Could not complete the request (error ${fmtInt(404)}).`);
+});
+
+test('mapped statuses keep their actionable copy', () => {
+  expect(httpErrorMessage(400)).toContain('rejected');
+  expect(httpErrorMessage(503)).toContain('not ready');
 });

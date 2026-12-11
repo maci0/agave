@@ -70,7 +70,7 @@
     }
     const response = await fetchOrThrow(url, init, code, label);
     if (!response.ok) {
-      throw new AgaveError(code, `Failed to download ${label} (HTTP ${String(response.status)})`, response.status);
+      throw new AgaveError(code, `Failed to download ${label} (HTTP ${fmtInt(response.status)})`, response.status);
     }
     try {
       return await response.arrayBuffer();
@@ -85,7 +85,7 @@
     }
     const response = await fetchOrThrow(url, init, code, label);
     if (!response.ok) {
-      throw new AgaveError(code, `Failed to download ${label} (HTTP ${String(response.status)})`, response.status);
+      throw new AgaveError(code, `Failed to download ${label} (HTTP ${fmtInt(response.status)})`, response.status);
     }
     return response;
   };
@@ -197,7 +197,7 @@
           fd_close: () => 0,
           fd_seek: () => 0,
           proc_exit: (code) => {
-            throw new AgaveError("wasm_invalid", `Process exit: ${String(code)}`);
+            throw new AgaveError("wasm_invalid", `Process exit: ${fmtInt(code)}`);
           },
           environ_get: () => 0,
           environ_sizes_get: () => 0,
@@ -227,7 +227,7 @@
       const init = options.signal === undefined ? undefined : { signal: options.signal };
       const response = await fetchOrThrow(url, init, "download_failed", "model");
       if (!response.ok) {
-        throw new AgaveError("download_failed", `Failed to download model (HTTP ${String(response.status)})`, response.status);
+        throw new AgaveError("download_failed", `Failed to download model (HTTP ${fmtInt(response.status)})`, response.status);
       }
       if (!options.onProgress) {
         try {

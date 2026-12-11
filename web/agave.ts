@@ -190,7 +190,7 @@ const fetchBuffer = async (
   if (!response.ok) {
     throw new AgaveError(
       code,
-      `Failed to download ${label} (HTTP ${String(response.status)})`,
+      `Failed to download ${label} (HTTP ${fmtInt(response.status)})`,
       response.status,
     );
   }
@@ -216,7 +216,7 @@ const fetch_checked = async (
   if (!response.ok) {
     throw new AgaveError(
       code,
-      `Failed to download ${label} (HTTP ${String(response.status)})`,
+      `Failed to download ${label} (HTTP ${fmtInt(response.status)})`,
       response.status,
     );
   }
@@ -381,7 +381,7 @@ class AgaveEngine {
         fd_read: () => 0,
         fd_close: () => 0,
         fd_seek: () => 0,
-        proc_exit: (code: number) => { throw new AgaveError('wasm_invalid', `Process exit: ${String(code)}`); },
+        proc_exit: (code: number) => { throw new AgaveError('wasm_invalid', `Process exit: ${fmtInt(code)}`); },
         environ_get: () => 0,
         environ_sizes_get: () => 0,
         clock_time_get: () => 0,
@@ -425,7 +425,7 @@ class AgaveEngine {
     if (!response.ok) {
       throw new AgaveError(
         'download_failed',
-        `Failed to download model (HTTP ${String(response.status)})`,
+        `Failed to download model (HTTP ${fmtInt(response.status)})`,
         response.status,
       );
     }

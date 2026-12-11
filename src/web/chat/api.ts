@@ -3,6 +3,7 @@
  *  fetch cannot append a second user turn or a second conversation. */
 
 import type { ConvMessages, ConvRecord, ModelRecord, Sampling, StreamFrame, StreamStats } from './types';
+import { fmtInt } from './format';
 import { clampMaxTokens } from './storage';
 
 const FORM_HEADERS = { 'Content-Type': 'application/x-www-form-urlencoded' } as const;
@@ -43,7 +44,7 @@ export const httpErrorMessage = (status: number): string => {
      anything, so the copy names the thing that actually failed and the retry
      the reader can take. */
   if (status >= 500) {return 'The server failed to handle the request. Try again.';}
-  return `Could not complete the request (error ${status}).`;
+  return `Could not complete the request (error ${fmtInt(status)}).`;
 };
 
 /** Map fetch and network failures to short copy that says what to do next, not the engine's
