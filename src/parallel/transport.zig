@@ -1,7 +1,7 @@
 //! Network transport for distributed tensor/pipeline parallelism.
 //! Supports TCP (cross-node), POSIX shared memory (same-node, zero-copy),
 //! and NCCL (NVIDIA GPU collectives over RoCE RDMA / TCP sockets).
-//! RCCL (AMD ROCm) is declared in TransportKind but not yet implemented.
+//! RCCL (AMD ROCm) has no TransportKind variant; the CLI rejects it as unknown.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

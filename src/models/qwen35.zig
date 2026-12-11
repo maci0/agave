@@ -1304,6 +1304,14 @@ pub const Qwen35Model = struct {
         self.doGemv(self.attn_out.ptr, out_w, self.hidden2.ptr, e, d_inner);
         self.syncProfile();
         self.perf.end(.gemv_out, t);
+
+        // Directional steering: project out (or amplify) attention-output direction.
+        // Same hook as fullAttnLayer above; DeltaNet layers write the same
+        // hidden2 output buffer through their output projection.
+        if (self.steering) |steer| {
+            self.be.sync();
+            steer.applyAttn(self.hidden2.ptr, li);
+        }
     }
 
     /// FFN compute without norm: gate/up GEMV → SiLU → down GEMV → hidden2.
@@ -1584,6 +1592,14 @@ pub const Qwen35Model = struct {
             } else {
                 self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, 1.0, e);
             }
+        }
+
+        // Directional steering: project out (or amplify) FFN-output direction.
+        // Same hook as mlpLayer above; MoE accumulates expert output in
+        // moe_out before the residual add.
+        if (self.steering) |steer| {
+            self.be.sync();
+            steer.applyFfn(self.moe_out.ptr, li);
         }
 
         // 7. Residual: hidden += moe_out
@@ -2226,7 +2242,14 @@ pub const Qwen35Model = struct {
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
         self.doGemm(self.pf_attn_out.ptr, ow, self.pf_hidden2.ptr, n_tok, e, qd);
 
+        // Directional steering: same hook as decode fullAttnLayer, per token row.
+        if (self.steering) |steer| {
+            self.be.sync();
+            steer.applyAttnBatched(self.pf_hidden2.ptr, li, n_tok);
+        }
+
         // Residual add (no deferred residuals in batched mode)
+        if (self.steering != null) self.be.invalidateActivation(self.pf_hidden2.ptr);
         self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
     }
 
@@ -2253,7 +2276,14 @@ pub const Qwen35Model = struct {
         const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
         self.doGemm(self.pf_ff_gate.ptr, dw, self.pf_hidden2.ptr, n_tok, e, ff);
 
+        // Directional steering: same hook as decode mlpLayer, per token row.
+        if (self.steering) |steer| {
+            self.be.sync();
+            steer.applyFfnBatched(self.pf_hidden2.ptr, li, n_tok);
+        }
+
         // Residual add
+        if (self.steering != null) self.be.invalidateActivation(self.pf_hidden2.ptr);
         self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
     }
 

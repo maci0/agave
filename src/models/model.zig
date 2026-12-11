@@ -98,9 +98,10 @@ pub const ForwardError = error{
 /// then call `Model.from(MyModel, &my_instance)`.
 ///
 /// Required for every architecture: forward, prefill, reset_cache, cancel, dims
-/// getters, get_logits, KV seq accessors. Optional features (tree verify, MTP,
-/// EAGLE hidden state, SSM snapshot, image embeddings, KV export) get soft
-/// no-op / empty-slice stubs from `genVTable` when the concrete type omits them.
+/// getters, get_logits, KV seq accessors. Optional features (batched and
+/// tree verify, MTP, EAGLE hidden state, SSM snapshot, image embeddings,
+/// KV export, block-diffusion canvas) get soft no-op / empty-slice stubs
+/// from `genVTable` when the concrete type omits them.
 /// Prefer stubs over forcing every model to stub optional APIs by hand.
 pub const Model = struct {
     ptr: *anyopaque,
@@ -159,8 +160,9 @@ pub const Model = struct {
         /// Returns the number of bytes written, or 0 if export is unsupported.
         /// Used for cross-instance KV cache sharing (LMCache-style prefix offload).
         /// Soft stub returns 0 when the concrete model omits `exportKvPrefix`
-        /// (only Gemma4 implements today). Wire layout is unversioned f32; see
-        /// docs/ARCHITECTURE.md Design Decisions and docs/API.md.
+        /// (only Gemma4 implements today). Wire layout is a prefix_header
+        /// header (magic, version, shape hash) followed by per-layer f32
+        /// K then V rows; see src/kvcache/prefix_header.zig.
         export_kv_prefix: *const fn (self: *anyopaque, dst: []u8, n_tokens: usize) usize,
         /// Import KV cache from a buffer (previously exported by export_kv_prefix).
         /// Sets kv_seq_len to n_tokens on success. Returns false if unsupported.

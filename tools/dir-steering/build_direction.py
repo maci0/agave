@@ -41,12 +41,19 @@ import numpy as np
 
 
 def get_activations(agave_bin, model_path, prompt, n_layers, n_embd):
-    """Run agave with --profile to extract per-layer hidden states.
+    """Extract per-layer activations for one prompt via the agave binary.
 
-    Placeholder: returns zeros. A full implementation requires agave to
-    export per-layer activations (e.g. via --export-activations).
+    Not implemented: agave has no --export-activations flag (the DFlash2
+    feature capture in src/models/model.zig FeatureReader is internal and
+    captures post-layer residual streams, not ffn_out/attn_out). Fail
+    closed instead of returning placeholder zeros, which would silently
+    produce an all-zero direction file.
     """
-    return np.zeros((n_layers, n_embd), dtype=np.float32)
+    raise SystemExit(
+        "Error: activation capture is not implemented in agave "
+        "(no --export-activations); cannot build a direction vector. "
+        "Supply precomputed activations or add the export flag first."
+    )
 
 
 def build_direction(good_acts, bad_acts):

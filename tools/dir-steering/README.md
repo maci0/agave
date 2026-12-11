@@ -38,7 +38,7 @@ python3 tools/dir-steering/build_direction.py \
 
 One prompt per line; pairs match by line number.
 
-**Note:** Requires `--export-activations` in agave (not yet implemented); activations are currently placeholder zeros.
+**Note:** Requires `--export-activations` in agave, which does not exist yet. `build_direction.py` exits with an error rather than writing a placeholder-zero direction file; supply precomputed activations until the export flag lands.
 
 ## How It Works
 

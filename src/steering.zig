@@ -177,6 +177,18 @@ pub const DirectionalSteering = struct {
         self.apply(y, layer, self.ffn_scale);
     }
 
+    /// Apply attention steering to each row of a batched (prefill) buffer
+    /// (`n_tok` rows of `n_embd` floats, row-major).
+    pub inline fn applyAttnBatched(self: *const DirectionalSteering, v: [*]f32, layer: u32, n_tok: usize) void {
+        for (0..n_tok) |t| self.applyAttn(v + t * self.n_embd, layer);
+    }
+
+    /// Apply FFN steering to each row of a batched (prefill) buffer
+    /// (`n_tok` rows of `n_embd` floats, row-major).
+    pub inline fn applyFfnBatched(self: *const DirectionalSteering, v: [*]f32, layer: u32, n_tok: usize) void {
+        for (0..n_tok) |t| self.applyFfn(v + t * self.n_embd, layer);
+    }
+
     /// Returns true if any steering is active.
     pub inline fn isActive(self: *const DirectionalSteering) bool {
         return self.ffn_scale != 0 or self.attn_scale != 0;
@@ -204,6 +216,28 @@ test "DirectionalSteering.apply projects out direction" {
     try std.testing.expectApproxEqAbs(@as(f32, 4), y[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 5), y[2], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 6), y[3], 1e-6);
+}
+
+test "DirectionalSteering.applyBatched steers each row" {
+    // Two rows, direction [1,0,0,0]: row0 [3,4,5,6] -> [0,4,5,6];
+    // row1 [2,1,1,1] -> [0,1,1,1]. Prefill buffer is row-major n_tok x n_embd.
+    const dir = [_]f32{ 1, 0, 0, 0 };
+    var buf = [_]f32{ 3, 4, 5, 6, 2, 1, 1, 1 };
+    const steer = DirectionalSteering{
+        .directions = &dir,
+        .n_layers = 1,
+        .n_embd = 4,
+        .ffn_scale = 1.0,
+        .attn_scale = 1.0,
+    };
+    steer.applyFfnBatched(&buf, 0, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), buf[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4), buf[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), buf[4], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), buf[5], 1e-6);
+    // Attn row-helper shares the same math; zero-token call must not touch the buffer.
+    steer.applyAttnBatched(&buf, 0, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), buf[0], 1e-6);
 }
 
 test "DirectionalSteering.apply amplifies with negative scale" {
