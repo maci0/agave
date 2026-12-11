@@ -133,8 +133,12 @@ pub const Grammar = struct {
     pub const integer_grammar = "root ::= \"-\"? [0-9]+";
 
     /// Convert a JSON schema to GBNF grammar and parse it.
-    /// Supports: object (with properties), string, number, integer, boolean,
-    /// array (with items), enum, and nested schemas.
+    /// Supports: object (with properties and `required`), string, number,
+    /// integer, boolean, array (with items), enum, and nested schemas.
+    /// `required` properties are emitted first and mandatory; other declared
+    /// properties stay optional. A `required` name with no declared property
+    /// still gates, with an unconstrained `value`. `additionalProperties` is
+    /// not enforced here (no key closure), so extra keys can still appear.
     pub fn fromJsonSchema(allocator: std.mem.Allocator, schema_json: []const u8) Error!Grammar {
         if (schema_json.len > max_grammar_input_size) return error.GrammarTooLarge;
         var converter = SchemaConverter.init(allocator);
@@ -1037,30 +1041,98 @@ const SchemaConverter = struct {
             .object => |o| o,
             else => return error.InvalidSchema,
         } else return self.emitAlias(name, "object");
-        if (props.count() == 0) {
+        if (props.count() > max_json_properties) return error.GrammarTooLarge;
+
+        // Emission order: required properties first (mandatory, in listed
+        // order), then the rest optional. A required name with no declared
+        // property still gates, against an unconstrained `value`. Ignoring
+        // `required` let the model omit fields the caller declared
+        // mandatory while the response still claimed schema conformance.
+        var entry_keys: [max_json_properties][]const u8 = undefined;
+        var entry_schemas: [max_json_properties]?std.json.Value = undefined;
+        var n_req: usize = 0;
+        var n_total: usize = 0;
+        if (obj.get("required")) |req| switch (req) {
+            .array => |arr| for (arr.items) |item| {
+                if (item != .string) continue;
+                const key = item.string;
+                var dup = false;
+                for (entry_keys[0..n_total]) |seen_key| {
+                    if (std.mem.eql(u8, seen_key, key)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                if (n_total >= max_json_properties) return error.GrammarTooLarge;
+                entry_keys[n_total] = key;
+                entry_schemas[n_total] = props.get(key);
+                n_total += 1;
+                n_req += 1;
+            },
+            else => return error.InvalidSchema,
+        };
+        for (props.keys()) |key| {
+            var dup = false;
+            for (entry_keys[0..n_total]) |seen_key| {
+                if (std.mem.eql(u8, seen_key, key)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            // props.count() <= cap and required entries already counted, so
+            // a required name outside `properties` can push past it.
+            if (n_total >= max_json_properties) return error.GrammarTooLarge;
+            entry_keys[n_total] = key;
+            entry_schemas[n_total] = props.get(key);
+            n_total += 1;
+        }
+        if (n_total == 0) {
             try self.emit(name);
             try self.emit(" ::= \"{\" ws \"}\"\n");
             return;
         }
-        if (props.count() > max_json_properties) return error.GrammarTooLarge;
 
-        // Emit: root ::= "{" ws "\"key1\"" ws ":" ws root-0 ws "," ws ... ws "}",
+        // Emit: root ::= "{" ws "\"req1\"" ws ":" ws root-0 ws "," ws
+        // "\"req2\"" ... (ws "," ws "\"opt\"" ws ":" ws root-N)? ws "}",
         // then one sub-rule per property. The line is finished first: a
         // sub-rule written mid-line would land inside this rule's body.
         var sub_name_bufs: [max_json_properties][max_rule_name_len]u8 = undefined;
         var sub_names: [max_json_properties][]const u8 = undefined;
         try self.emit(name);
         try self.emit(" ::= \"{\" ws ");
-        for (props.keys(), 0..) |key, i| {
-            if (i > 0) try self.emit(" ws \",\" ws ");
-            try self.emitJsonLiteral(arena, .{ .string = key });
-            try self.emit(" ws \":\" ws ");
+        for (entry_keys[0..n_total], 0..) |key, i| {
             // Index, not property name: unique, and always a valid rule name.
             sub_names[i] = std.mem.print(&sub_name_bufs[i], "{s}-{d}", .{ name, i }) catch unreachable; // max_rule_name_len covers max_schema_depth
-            try self.emit(sub_names[i]);
+            if (i < n_req) {
+                if (i > 0) try self.emit(" ws \",\" ws ");
+                try self.emitJsonLiteral(arena, .{ .string = key });
+                try self.emit(" ws \":\" ws ");
+                try self.emit(sub_names[i]);
+            } else if (i == 0) {
+                // No required entry precedes it: bare key, still optional.
+                try self.emit("(");
+                try self.emitJsonLiteral(arena, .{ .string = key });
+                try self.emit(" ws \":\" ws ");
+                try self.emit(sub_names[i]);
+                try self.emit(")?");
+            } else {
+                try self.emit(" (ws \",\" ws ");
+                try self.emitJsonLiteral(arena, .{ .string = key });
+                try self.emit(" ws \":\" ws ");
+                try self.emit(sub_names[i]);
+                try self.emit(")?");
+            }
         }
         try self.emit(" ws \"}\"\n");
-        for (props.values(), 0..) |prop_schema, i| try self.emitRule(arena, sub_names[i], prop_schema, depth + 1);
+        for (entry_schemas[0..n_total], 0..) |maybe_schema, i| {
+            if (maybe_schema) |prop_schema| {
+                try self.emitRule(arena, sub_names[i], prop_schema, depth + 1);
+            } else {
+                try self.emitAlias(sub_names[i], "value");
+            }
+        }
     }
 
     fn emitArray(self: *SchemaConverter, arena: std.mem.Allocator, name: []const u8, obj: std.json.ObjectMap, depth: usize) ConvertError!void {
@@ -1696,6 +1768,28 @@ fn expectAccepts(g: *const Grammar, text: []const u8) !void {
     try std.testing.expect(state.isComplete());
 }
 
+test "Grammar.fromJsonSchema enforces required properties" {
+    var g = try Grammar.fromJsonSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name"]}
+    );
+    defer g.deinit();
+    try expectAccepts(&g, "{\"name\":\"x\"}");
+    try expectAccepts(&g, "{\"name\":\"x\",\"age\":3}");
+    try expectRejects(&g, "{}");
+    try expectRejects(&g, "{\"age\":3}");
+    try expectRejects(&g, "{\"name\":\"x\",\"age\":\"three\"}");
+}
+
+test "Grammar.fromJsonSchema required name without a property still gates" {
+    var g = try Grammar.fromJsonSchema(std.testing.allocator,
+        \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name","zip"]}
+    );
+    defer g.deinit();
+    try expectAccepts(&g, "{\"name\":\"x\",\"zip\":\"75001\"}");
+    try expectRejects(&g, "{\"name\":\"x\"}");
+    try expectRejects(&g, "{}");
+}
+
 /// Passes when some byte of `text` is rejected or the grammar is not complete after it.
 fn expectRejects(g: *const Grammar, text: []const u8) !void {
     var state = try g.initState();
@@ -1771,8 +1865,10 @@ test "schema property values may contain braces inside strings" {
     );
     defer allocator.free(gbnf);
     // A value cut short at the quoted "}" turns the rest into bogus keys.
+    // No `required` here, so both properties stay optional groups; the
+    // second carries its comma inside its group.
     const root_line =
-        \\root ::= "{" ws "\"a\"" ws ":" ws root-0 ws "," ws "\"b\"" ws ":" ws root-1 ws "}"
+        \\root ::= "{" ws ("\"a\"" ws ":" ws root-0)? (ws "," ws "\"b\"" ws ":" ws root-1)? ws "}"
     ;
     try std.testing.expect(std.mem.find(u8, gbnf, root_line) != null);
     try std.testing.expect(std.mem.find(u8, gbnf, "root-1 ::= integer") != null);

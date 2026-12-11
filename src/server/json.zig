@@ -192,8 +192,11 @@ pub const ExtractedMessages = struct {
 /// Bounds validation work on untrusted model output; a tool declaring more
 /// properties than this validates nothing (see `toolArgsConforming`).
 const max_tool_arg_properties: usize = 64;
-/// Cap on nesting depth walked for a nested `type: object` validation.
+/// Cap on nesting depth walked for a nested object validation.
 const max_tool_arg_depth: usize = 8;
+/// Cap on `enum` alternatives checked per property. Past this cap the
+/// property validates nothing (see `toolArgsConforming`).
+const max_tool_arg_enum_values: usize = 64;
 
 /// True when raw (still escaped) object key `raw` decodes to `name`.
 /// Keys without escapes compare directly; `jsonUnescapeInto` rejects keys
@@ -254,8 +257,39 @@ fn valueMatchesType(value: []const u8, type_name: []const u8) bool {
     return true;
 }
 
+/// True when raw JSON text `value` decodes to `decoded`, comparing raw
+/// (still escaped) texts when either side carries escapes. String values
+/// keep their quotes on both sides so `"1"` never equals `1`.
+fn rawJsonValueEqDecoded(value: []const u8, decoded: []const u8) bool {
+    if (std.mem.eql(u8, value, decoded)) return true;
+    const quoted = value.len >= 2 and value[0] == '"' and decoded.len >= 2 and decoded[0] == '"';
+    if (quoted) {
+        return jsonStringEquals(value[1 .. value.len - 1], decoded[1 .. decoded.len - 1]);
+    }
+    return false;
+}
+
+/// True when `value` (raw JSON text) appears in the schema's `enum` array,
+/// or when the enum cannot be read (not an array, empty, or over
+/// `max_tool_arg_enum_values`): unreadable constraints validate nothing,
+/// matching `toolArgsConforming`'s pass-through rule. String candidates
+/// decode through a fixed buffer first; a candidate too large to decode
+/// is compared on its raw text, misses included.
+fn valueInEnum(value: []const u8, schema_obj: []const u8) bool {
+    const enum_arr = memberOf(schema_obj, "enum") orelse return true;
+    if (enum_arr.len == 0 or enum_arr[0] != '[') return true;
+    var eit = ArrayIterator.init(enum_arr);
+    var n: usize = 0;
+    while (eit.next()) |cand| {
+        n += 1;
+        if (n > max_tool_arg_enum_values) return true;
+        if (rawJsonValueEqDecoded(value, cand)) return true;
+    }
+    return n == 0;
+}
+
 /// Validate one arguments object against one nested schema object.
-/// Returns false only on a positive mismatch (see `toolArgsConforming`).
+/// Returns false on a positive mismatch only (see `toolArgsConforming`).
 fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usize) bool {
     const props_obj = memberOf(schema_obj, "properties") orelse return true;
     if (depth >= max_tool_arg_depth) return true;
@@ -283,6 +317,7 @@ fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usi
             if (rawKeyEql(rname, pname) and found != null) required_seen[ri] = true;
         }
         if (found) |fvalue| {
+            if (!valueInEnum(fvalue, prop.value)) return false;
             if (ptype) |tname| {
                 if (!valueMatchesType(fvalue, tname)) return false;
                 if (std.mem.eql(u8, tname, "object") and fvalue.len > 0 and fvalue[0] == '{') {
@@ -312,8 +347,9 @@ fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usi
 /// to the tool's declared `parameters_json` schema, in the narrow sense
 /// this pass can settle without a full JSON Schema engine:
 ///
-/// - every property listed in `required` is present, with a value of the
-///   declared primitive `type`;
+/// - every `required` property is present; its value matches the declared
+///   primitive `type` and, when the schema declares `enum`, one of the
+///   listed `enum` values;
 /// - a nested `type: object` property is checked the same way, recursively
 ///   to `max_tool_arg_depth`;
 /// - a property the schema does not declare is allowed only when the
@@ -371,6 +407,7 @@ pub fn toolArgsConforming(args_obj: []const u8, parameters_json: []const u8) boo
             }
         }
         if (declared) |prop| {
+            if (!valueInEnum(member.value, prop.value)) return false;
             if (stringMemberOf(prop.value, "type")) |tname| {
                 if (!valueMatchesType(member.value, tname)) return false;
                 if (std.mem.eql(u8, tname, "object") and member.value.len > 0 and member.value[0] == '{') {
@@ -2968,4 +3005,33 @@ test "toolArgsConforming nested object rejects non-object" {
         \\{"type":"object","properties":{"range":{"type":"object","properties":{"lo":{"type":"number"}},"required":["lo"]}},"required":["range"]}
     ;
     try std.testing.expect(!toolArgsConforming("{\"range\":5}", nested));
+}
+
+test "toolArgsConforming enforces enum values" {
+    const schema =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["read","write"]},"count":{"enum":[1,2]}},"required":["action"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"action\":\"read\"}", schema));
+    try std.testing.expect(toolArgsConforming("{\"action\":\"write\",\"count\":2}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"action\":\"delete\"}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"action\":\"read\",\"count\":3}", schema));
+    // A quoted candidate never equals a bare number.
+    try std.testing.expect(!toolArgsConforming("{\"action\":\"read\",\"count\":\"1\"}", schema));
+}
+
+test "toolArgsConforming enum compares escaped spellings" {
+    const schema =
+        \\{"type":"object","properties":{"city":{"type":"string","enum":["Paris"]}},"required":["city"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Paris\"}", schema));
+    try std.testing.expect(toolArgsConforming("{\"city\":\"Par\\u0069s\"}", schema));
+    try std.testing.expect(!toolArgsConforming("{\"city\":\"Par\\\"is\"}", schema));
+}
+
+test "toolArgsConforming enforces nested enum values" {
+    const nested =
+        \\{"type":"object","properties":{"range":{"type":"object","properties":{"unit":{"type":"string","enum":["m","km"]}},"required":["unit"]}},"required":["range"]}
+    ;
+    try std.testing.expect(toolArgsConforming("{\"range\":{\"unit\":\"km\"}}", nested));
+    try std.testing.expect(!toolArgsConforming("{\"range\":{\"unit\":\"mi\"}}", nested));
 }
