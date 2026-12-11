@@ -1411,6 +1411,7 @@ const json_string = @import("../format/json_string.zig");
 pub const jsonEscape = json_string.jsonEscape;
 pub const jsonEscapeInto = json_string.jsonEscapeInto;
 pub const jsonEscapeBounded = json_string.jsonEscapeBounded;
+pub const promLabelEscapeInto = json_string.promLabelEscapeInto;
 pub const jsonUnescape = json_string.jsonUnescape;
 pub const jsonUnescapeInto = json_string.jsonUnescapeInto;
 pub const jsonUnescapeOwned = json_string.jsonUnescapeOwned;

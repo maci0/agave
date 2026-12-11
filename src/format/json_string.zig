@@ -186,6 +186,32 @@ pub fn jsonEscapeInto(dst: []u8, src: []const u8) ?[]const u8 {
     return dst[0..pos];
 }
 
+/// Escape `src` for a Prometheus label value into `dst` without allocating
+/// (quote -> backslash-quote, backslash -> doubled, newline -> backslash-n).
+/// Returns the escaped slice within `dst`, or null when it would not fit.
+/// Unlike `jsonEscapeBounded` the fit is all-or-nothing: callers fall back
+/// to a plain number instead of emitting a half-escaped label that an
+/// attacker can close early.
+pub fn promLabelEscapeInto(dst: []u8, src: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        const c = src[i];
+        const rep: []const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => " ",
+            else => if (c < 0x20 or c == 0x7F) " " else src[i .. i + 1],
+        };
+        if (pos + rep.len > dst.len) return null;
+        @memcpy(dst[pos..][0..rep.len], rep);
+        pos += rep.len;
+        i += 1;
+    }
+    return dst[0..pos];
+}
+
 /// Decode JSON escape sequences from `src` into `dst` without allocating.
 /// Returns the decoded slice within `dst`, or null when the decoded form does
 /// not fit. Output is never longer than input.
@@ -451,4 +477,12 @@ test "fuzz: json_string escape/unescape over hostile bytes" {
             try std.testing.expect(std.unicode.utf8ValidateSlice(esc_out));
         }
     }.f, .{});
+}
+
+test "promLabelEscapeInto escapes quote backslash newline, rejects overflow" {
+    var buf: [64]u8 = undefined;
+    // A crafted backend name must not close the label or forge a new line.
+    try std.testing.expectEqualStrings("cpu\\\"x\nforged", promLabelEscapeInto(&buf, "cpu\"x\nforged").?);
+    try std.testing.expectEqualStrings("a\\\\b", promLabelEscapeInto(&buf, "a\\b").?);
+    try std.testing.expect(promLabelEscapeInto(&buf[0..2], "a\"b") == null);
 }

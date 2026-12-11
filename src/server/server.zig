@@ -2926,9 +2926,18 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             return;
         }
         const kv_seq_len = kvSeqLenSnapshot();
+        // model/backend/version are model-file metadata or build strings:
+        // escape before embedding so a crafted `general.name` cannot break
+        // out of the JSON string (invalid JSON at best, forged fields at worst).
+        var ver_buf: [64]u8 = undefined;
+        var model_buf: [256]u8 = undefined;
+        var backend_buf: [128]u8 = undefined;
+        const esc_version = json.jsonEscapeBounded(engine_version, &ver_buf);
+        const esc_model = json.jsonEscapeBounded(g_server.model_name, &model_buf);
+        const esc_backend = json.jsonEscapeBounded(g_server.backend_name, &backend_buf);
         const json_body = std.mem.print(&buf,
             \\{{"status":"{s}","reason":"{s}","version":"{s}","model":"{s}","backend":"{s}","uptime_s":{d},"active_connections":{d},"requests_total":{d},"requests_completed":{d},"requests_failed":{d},"requests_cancelled":{d},"queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d},"kv_seq_len":{d},"ctx_size":{d},"scheduler_errors":{d},"kv_demotions":{d},"sleeping":{s}}}
-        , .{ status, reason, engine_version, g_server.model_name, g_server.backend_name, uptime, g_server.metrics.active_connections.load(.monotonic), g_server.metrics.requests_total.load(.monotonic), hv.completed, hv.failed, hv.cancelled, hv.queue, hv.kv_used, hv.kv_total, kv_seq_len, g_server.ctx_size, hv.sched_errs, hv.kv_demotions, if (hv.sleeping) "true" else "false" }) catch
+        , .{ status, reason, esc_version, esc_model, esc_backend, uptime, g_server.metrics.active_connections.load(.monotonic), g_server.metrics.requests_total.load(.monotonic), hv.completed, hv.failed, hv.cancelled, hv.queue, hv.kv_used, hv.kv_total, kv_seq_len, g_server.ctx_size, hv.sched_errs, hv.kv_demotions, if (hv.sleeping) "true" else "false" }) catch
             std.mem.print(&buf, "{{\"status\":\"{s}\"}}", .{status}) catch return;
         sendResponse(stream, http_status, "application/json", json_body);
         return;
@@ -2991,7 +3000,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             return;
         };
         // Build info metric, standard Prometheus pattern for version tracking
-        writer.print("# HELP agave_build_info Agave server version and configuration\n# TYPE agave_build_info gauge\nagave_build_info{{version=\"{s}\",backend=\"{s}\",language=\"zig\"}} 1\n", .{ engine_version, g_server.backend_name }) catch {
+        var prom_ver_buf: [128]u8 = undefined;
+        var prom_be_buf: [128]u8 = undefined;
+        const prom_version = json.promLabelEscapeInto(&prom_ver_buf, engine_version) orelse "";
+        const prom_backend = json.promLabelEscapeInto(&prom_be_buf, g_server.backend_name) orelse "unknown";
+        writer.print("# HELP agave_build_info Agave server version and configuration\n# TYPE agave_build_info gauge\nagave_build_info{{version=\"{s}\",backend=\"{s}\",language=\"zig\"}} 1\n", .{ prom_version, prom_backend }) catch {
             std.log.warn("req={d} metrics buffer overflow: build_info metric truncated ({d} bytes available)", .{ log_request_id, metrics_render_buf_size });
         };
         // Ready gauge: same conditions as GET /ready so Prometheus alerts do
@@ -3048,9 +3061,15 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const kv_pos = kvSeqLenSnapshot();
         const has_vision = g_server.vision_encoder != null;
         const mtp_depth = g_server.model.getMtpDepth();
+        // model/backend are model-file metadata: escape so a crafted
+        // `general.name` cannot inject JSON fields into the listing.
+        var models_name_buf: [512]u8 = undefined;
+        var models_backend_buf: [128]u8 = undefined;
+        const esc_model_name = json.jsonEscapeBounded(g_server.model_name, &models_name_buf);
+        const esc_models_backend = json.jsonEscapeBounded(g_server.backend_name, &models_backend_buf);
         const json_body = std.mem.print(&buf,
             \\{{"object":"list","data":[{{"id":"{s}","object":"model","created":{d},"owned_by":"agave","backend":"{s}","kv_seq_len":{d},"ctx_size":{d},"n_layers":{d},"n_embd":{d},"vocab_size":{d},"vision":{s},"mtp_depth":{d}}}]}}
-        , .{ g_server.model_name, g_server.start_time, g_server.backend_name, kv_pos, g_server.ctx_size, g_server.model.nLayers(), g_server.model.nEmbd(), g_server.model.vocabSize(), if (has_vision) "true" else "false", mtp_depth }) catch {
+        , .{ esc_model_name, g_server.start_time, esc_models_backend, kv_pos, g_server.ctx_size, g_server.model.nLayers(), g_server.model.nEmbd(), g_server.model.vocabSize(), if (has_vision) "true" else "false", mtp_depth }) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
@@ -8292,7 +8311,14 @@ pub fn run(config: ServerConfig) !void {
 
     const t = getTimeComponents();
     var buf: [hdr_buf_size]u8 = undefined;
-    const msg = std.mem.print(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, model_name, backend_name, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null or server.auth_limiter != null) "yes" else "no" }) catch "";
+    // model_name comes from the model file's `general.name` metadata: a
+    // crafted file could carry newlines or terminal escapes that forge
+    // log lines. Sanitize exactly like request paths before printing.
+    var banner_model_buf: [max_log_path_len]u8 = undefined;
+    var banner_backend_buf: [max_log_path_len]u8 = undefined;
+    const safe_model = sanitizeForLog(model_name, &banner_model_buf);
+    const safe_backend = sanitizeForLog(backend_name, &banner_backend_buf);
+    const msg = std.mem.print(&buf, "\n" ++ log_time_fmt ++ " agave server started on http://{d}.{d}.{d}.{d}:{d}\n  model={s} backend={s}\n  ctx_size={d} max_conn={d} batch={d} timeout={d}s auth={s} rate_limit={s}\nPress Ctrl+C to stop\n", .{ t.hours, t.minutes, t.seconds, host[0], host[1], host[2], host[3], port, safe_model, safe_backend, ctx_size, max_concurrent_connections, admission_limit, scheduler_timeout_sec, if (api_key != null) "yes" else "no", if (server.rate_limiter != null or server.auth_limiter != null) "yes" else "no" }) catch "";
     _ = std.posix.system.write(stdout_file.handle, msg.ptr, msg.len);
 
     // Install graceful shutdown handlers for SIGTERM and SIGINT.
