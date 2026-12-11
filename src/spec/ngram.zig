@@ -61,25 +61,13 @@ fn findLatestContinuation(hist: []const u32, pattern: []const u32) ?usize {
     const first = pattern[0];
     var pos: usize = hist.len - n;
     while (pos > 0) {
-        pos = prevOccurrence(hist[0..pos], first) orelse return null;
+        pos = std.mem.findScalarLast(u32, hist[0..pos], first) orelse return null;
         if (n == 1 or std.mem.eql(u32, hist[pos .. pos + n], pattern)) {
             const cont_pos = pos + n;
             std.debug.assert(cont_pos > 0);
             std.debug.assert(cont_pos < hist.len);
             return cont_pos;
         }
-    }
-    return null;
-}
-
-/// Index of the last `needle` in `buf`, or null. Scans backwards so the
-/// rightmost-first search above can jump straight to candidate starts
-/// instead of testing every position.
-fn prevOccurrence(buf: []const u32, needle: u32) ?usize {
-    var i: usize = buf.len;
-    while (i > 0) {
-        i -= 1;
-        if (buf[i] == needle) return i;
     }
     return null;
 }

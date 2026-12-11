@@ -6167,27 +6167,6 @@ fn flushStreamHoldback(stream: http.TcpStream, hb: *Utf8Holdback, comptime emitF
     return emitFn(stream, held);
 }
 
-/// Stream a single decoded token as an SSE event, holding back any trailing
-/// partial UTF-8 sequence until its continuation bytes arrive (byte-level
-/// tokenizers can split one character across several tokens). Callers must
-/// call flushStreamHoldback before the final [DONE].
-/// Returns false if the write failed (client disconnected).
-fn streamToken(stream: http.TcpStream, tok: *Tokenizer, token_id: u32, hb: *Utf8Holdback) bool {
-    // Fast path: allocation-free single-token decode into a stack buffer.
-    var buf: [stream_decode_buf_size]u8 = undefined;
-    if (tok.decodeOne(token_id, &buf)) |decoded| {
-        const pieces = hb.feed(decoded);
-        if (!emitChatStreamEvent(stream, pieces.head)) return false;
-        return emitChatStreamEvent(stream, pieces.body);
-    }
-    // Fallback for oversized tokens: allocating batch decode (same output).
-    const decoded = decodeTokenText(tok, token_id) orelse return true;
-    defer g_server.allocator.free(decoded);
-    const pieces = hb.feed(decoded);
-    if (!emitChatStreamEvent(stream, pieces.head)) return false;
-    return emitChatStreamEvent(stream, pieces.body);
-}
-
 // ── Anthropic Messages API helpers ──────────────────────────────
 
 const anthropic_error_fallback = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal error\"}}";
@@ -6790,24 +6769,6 @@ fn emitAnthropicDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
     return sseWriteEvent(stream, "content_block_delta", data);
 }
 
-/// Stream a single decoded token as an Anthropic content_block_delta SSE
-/// event, holding back trailing partial UTF-8 sequences across tokens.
-/// Callers must flushStreamHoldback before the final events.
-/// Returns false if the write failed (client disconnected).
-fn streamAnthropicDelta(stream: http.TcpStream, tok: *Tokenizer, token_id: u32, hb: *Utf8Holdback) bool {
-    var buf: [stream_decode_buf_size]u8 = undefined;
-    if (tok.decodeOne(token_id, &buf)) |decoded| {
-        const pieces = hb.feed(decoded);
-        if (!emitAnthropicDeltaPiece(stream, pieces.head)) return false;
-        return emitAnthropicDeltaPiece(stream, pieces.body);
-    }
-    const decoded = decodeTokenText(tok, token_id) orelse return true;
-    defer g_server.allocator.free(decoded);
-    const pieces = hb.feed(decoded);
-    if (!emitAnthropicDeltaPiece(stream, pieces.head)) return false;
-    return emitAnthropicDeltaPiece(stream, pieces.body);
-}
-
 // ── Responses API Streaming ─────────────────────────────────────
 
 /// Start a Responses API SSE streaming response for /v1/responses.
@@ -6932,24 +6893,6 @@ fn emitResponsesDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
         return true;
     };
     return sseWriteEvent(stream, "response.output_text.delta", data);
-}
-
-/// Stream a single decoded token as a Responses API output_text.delta event,
-/// holding back trailing partial UTF-8 sequences across tokens.
-/// Callers must flushStreamHoldback before the final events.
-/// Returns false if the write failed (client disconnected).
-fn streamResponsesDelta(stream: http.TcpStream, tok: *Tokenizer, token_id: u32, hb: *Utf8Holdback) bool {
-    var buf: [stream_decode_buf_size]u8 = undefined;
-    if (tok.decodeOne(token_id, &buf)) |decoded| {
-        const pieces = hb.feed(decoded);
-        if (!emitResponsesDeltaPiece(stream, pieces.head)) return false;
-        return emitResponsesDeltaPiece(stream, pieces.body);
-    }
-    const decoded = decodeTokenText(tok, token_id) orelse return true;
-    defer g_server.allocator.free(decoded);
-    const pieces = hb.feed(decoded);
-    if (!emitResponsesDeltaPiece(stream, pieces.head)) return false;
-    return emitResponsesDeltaPiece(stream, pieces.body);
 }
 
 /// Send the Responses API final events: output_text.done, content_part.done,
