@@ -1903,12 +1903,14 @@ fn sendHtmlResponse(stream: http.TcpStream, status: []const u8, body: []const u8
 /// Resolve a repeated mutating request against the replay ledger.
 /// Returns true when the response was sent and the caller must not run the
 /// operation again; false when this request owns the key and should proceed.
+/// A handled repeat records only `recordReplay`: ledgered routes claim
+/// before `recordRequest`, so a retry leaves every one-run counter intact.
 fn resolveIdempotency(stream: http.TcpStream, method: []const u8, path: []const u8, request_start: i64) bool {
     switch (g_server.claimIdempotencyKey(path)) {
         .fresh => return false,
         .duplicate => {
+            g_server.metrics.recordReplay();
             sendJsonErrorEx(stream, "409 Conflict", "invalid_request_error", "A request with this X-Request-Id is still in flight", null, "duplicate_request");
-            g_server.metrics.recordClientError();
             logRequestDone(method, path, 409, elapsedMs(request_start));
         },
         .replay => |r| {
@@ -1919,10 +1921,11 @@ fn resolveIdempotency(stream: http.TcpStream, method: []const u8, path: []const 
             // without a body: the operation stays suppressed, but there are
             // no original bytes to send back.
             if (r.body.len == 0) {
+                g_server.metrics.recordReplay();
                 sendJsonErrorEx(stream, "409 Conflict", "invalid_request_error", "This X-Request-Id already ran; its response is not replayable", null, "duplicate_request");
-                g_server.metrics.recordClientError();
                 logRequestDone(method, path, 409, elapsedMs(request_start));
             } else {
+                g_server.metrics.recordReplay();
                 sendIdempotentReplay(stream, r);
                 logRequestDone(method, path, statusCodeOf(r.status_line), elapsedMs(request_start));
             }
@@ -2618,6 +2621,7 @@ const HealthView = struct {
     window_completed: u64,
     window_failed: u64,
     cancelled: u64,
+    replayed: u64,
     sched_errs: u64,
     kv_demotions: u64,
     sleeping: bool,
@@ -2684,6 +2688,7 @@ fn loadHealthView() HealthView {
         .window_completed = completed -| baseline_completed,
         .window_failed = window_failed,
         .cancelled = m.requests_cancelled.load(.monotonic),
+        .replayed = m.requests_replayed.load(.monotonic),
         .sched_errs = m.scheduler_errors.load(.monotonic),
         .kv_demotions = m.kv_demotions_vram_to_ram.load(.monotonic) + m.kv_demotions_ram_to_ssd.load(.monotonic),
         .sleeping = g_server.sleeping.load(.acquire),
@@ -2948,8 +2953,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const esc_model = json.jsonEscapeBounded(g_server.model_name, &model_buf);
         const esc_backend = json.jsonEscapeBounded(g_server.backend_name, &backend_buf);
         const json_body = std.mem.print(&buf,
-            \\{{"status":"{s}","reason":"{s}","version":"{s}","model":"{s}","backend":"{s}","uptime_s":{d},"active_connections":{d},"requests_total":{d},"requests_completed":{d},"requests_failed":{d},"requests_cancelled":{d},"queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d},"kv_seq_len":{d},"ctx_size":{d},"scheduler_errors":{d},"kv_demotions":{d},"sleeping":{s}}}
-        , .{ status, reason, esc_version, esc_model, esc_backend, uptime, g_server.metrics.active_connections.load(.monotonic), g_server.metrics.requests_total.load(.monotonic), hv.completed, hv.failed, hv.cancelled, hv.queue, hv.kv_used, hv.kv_total, kv_seq_len, g_server.ctx_size, hv.sched_errs, hv.kv_demotions, if (hv.sleeping) "true" else "false" }) catch
+            \\{{"status":"{s}","reason":"{s}","version":"{s}","model":"{s}","backend":"{s}","uptime_s":{d},"active_connections":{d},"requests_total":{d},"requests_completed":{d},"requests_failed":{d},"requests_cancelled":{d},"requests_replayed":{d},"queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d},"kv_seq_len":{d},"ctx_size":{d},"scheduler_errors":{d},"kv_demotions":{d},"sleeping":{s}}}
+        , .{ status, reason, esc_version, esc_model, esc_backend, uptime, g_server.metrics.active_connections.load(.monotonic), g_server.metrics.requests_total.load(.monotonic), hv.completed, hv.failed, hv.cancelled, hv.replayed, hv.queue, hv.kv_used, hv.kv_total, kv_seq_len, g_server.ctx_size, hv.sched_errs, hv.kv_demotions, if (hv.sleeping) "true" else "false" }) catch
             std.mem.print(&buf, "{{\"status\":\"{s}\"}}", .{status}) catch return;
         sendResponse(stream, http_status, "application/json", json_body);
         return;
@@ -3097,16 +3102,15 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         logRequest(method, path);
         const req_start_time = milliTimestamp();
 
-        // 1. Validate authentication
-        g_server.metrics.recordRequest();
-
         // A keyed retry after a lost response replays the recorded answer
         // instead of generating (and rate-limit charging) a second time.
-        // The claim runs before the rate-limit charge; rejects before
+        // The claim runs before the rate-limit charge and before
+        // recordRequest, so a replay counts as no new work; rejects before
         // generation release it (deferred below), and once generation has
         // run the key completes under the status actually produced.
         if (resolveIdempotency(stream, method, path, request_start)) return;
         defer g_server.releaseIdempotencyKey();
+        g_server.metrics.recordRequest();
 
         const body = req.body;
 
@@ -3335,8 +3339,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         logRequest(method, path);
         const req_start_time = milliTimestamp();
 
-        g_server.metrics.recordRequest();
-
         // A keyed retry after a lost response replays the recorded answer
         // instead of generating (and rate-limit charging) a second time.
         // The claim runs before the rate-limit charge; rejects before
@@ -3344,6 +3346,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // run the key completes under the status actually produced.
         if (resolveIdempotency(stream, method, path, request_start)) return;
         defer g_server.releaseIdempotencyKey();
+        g_server.metrics.recordRequest();
 
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
@@ -3445,7 +3448,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // ── /v1/systemone: typed decision questions answered by a logit read ──────
     if (is_post and std.mem.eql(u8, path, "/v1/systemone")) {
         logRequest(method, path);
-        g_server.metrics.recordRequest();
         // Each question costs a prefill and resets the KV cache, so a retry
         // after a lost response redoes every read and reclobbers whatever
         // advanced KV state since. A keyed retry replays the recorded
@@ -3453,6 +3455,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // once a read has run the key completes under its actual status.
         if (resolveIdempotency(stream, method, path, request_start)) return;
         defer g_server.releaseIdempotencyKey();
+        g_server.metrics.recordRequest();
         var decision_req = systemone.parseRequest(g_server.allocator, req.body) catch |err| {
             const msg: []const u8 = switch (err) {
                 error.MalformedRequest => "Provide a state and a questions object",
@@ -3774,16 +3777,17 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // POST /v1/kv_cache?n_tokens=<N> , import N-token prefix from binary body
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/kv_cache")) {
         logRequest(method, path);
-        g_server.metrics.recordRequest();
         // Parse n_tokens from query string: ?n_tokens=<N>
         const n_tokens: usize = switch (parsePositiveQueryParam(req.query, "n_tokens")) {
             .missing => {
+                g_server.metrics.recordRequest();
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "n_tokens query parameter required (positive integer)", "n_tokens", "missing_required_parameter");
                 g_server.metrics.recordClientError();
                 logRequestDone(method, path, 400, elapsedMs(request_start));
                 return;
             },
             .invalid => {
+                g_server.metrics.recordRequest();
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "n_tokens must be a positive integer", "n_tokens", "invalid_value");
                 g_server.metrics.recordClientError();
                 logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -3792,6 +3796,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             .value => |n| n,
         };
         if (is_get) {
+            g_server.metrics.recordRequest();
             // Copy under lock, then send unlocked so a slow client does not stall inference.
             switch (g_server.exportKvState(n_tokens)) {
                 .oom => {
@@ -3826,6 +3831,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // `X-Request-Id`) is refused while in flight and replays the
             // recorded response after it.
             if (resolveIdempotency(stream, method, path, request_start)) return;
+            g_server.metrics.recordRequest();
             if (!g_server.importKvState(req.body, n_tokens)) {
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "KV import failed (size mismatch or unsupported)", "n_tokens", "kv_import_failed");
                 g_server.metrics.recordClientError();
@@ -3856,8 +3862,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         logRequest(method, path);
         const req_start_time = milliTimestamp();
 
-        g_server.metrics.recordRequest();
-
         // A keyed retry after a lost response replays the recorded answer
         // instead of generating (and rate-limit charging) a second time.
         // The claim runs before the rate-limit charge; rejects before
@@ -3865,6 +3869,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // run the key completes under the status actually produced.
         if (resolveIdempotency(stream, method, path, request_start)) return;
         defer g_server.releaseIdempotencyKey();
+        g_server.metrics.recordRequest();
 
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
@@ -4003,8 +4008,6 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         logRequest(method, path);
         const req_start_time = milliTimestamp();
 
-        g_server.metrics.recordRequest();
-
         // A keyed retry after a lost response replays the recorded answer
         // instead of generating (and rate-limit charging) a second time.
         // The claim runs before the rate-limit charge; rejects before
@@ -4012,6 +4015,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // run the key completes under the status actually produced.
         if (resolveIdempotency(stream, method, path, request_start)) return;
         defer g_server.releaseIdempotencyKey();
+        g_server.metrics.recordRequest();
 
         const body = req.body;
         if ((json.extractIntField(body, "n") orelse 1) > 1) {
@@ -4213,9 +4217,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if ((is_get or is_post) and std.mem.eql(u8, path, "/v1/conversations")) {
         logRequest(method, path);
 
-        g_server.metrics.recordRequest();
-
         if (is_get) {
+            g_server.metrics.recordRequest();
             // Return list of conversations as JSON.
             // Format under mutex (reads conversation data), then release before I/O
             // to avoid blocking inference while sending to a slow client.
@@ -4266,6 +4269,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // action. `select` and `delete` converge on the same state and stay
             // out of the ledger.
             if (resolveIdempotency(stream, method, path, request_start)) return;
+            g_server.metrics.recordRequest();
             const new_id: u32 = blk: {
                 g_server.mutex.lockUncancelable(g_server.io);
                 defer g_server.mutex.unlock(g_server.io);
@@ -4288,6 +4292,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             g_server.metrics.recordCompletion();
             logRequestDone(method, path, 200, elapsedMs(request_start));
         } else if (std.mem.eql(u8, action, "select")) {
+            g_server.metrics.recordRequest();
             const id = requireFormConversationId(stream, body, method, path, request_start) orelse return;
             var mbuf: [conv_msgs_buf_size]u8 = undefined;
             var mw: std.Io.Writer = .fixed(&mbuf);
@@ -4333,6 +4338,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // The replay ledger records the first outcome so a keyed retry
             // collapses onto it instead of re-running the mutation.
             if (resolveIdempotency(stream, method, path, request_start)) return;
+            g_server.metrics.recordRequest();
             // Conversation ids are allocated monotonically from `next_id`
             // and never reused, so an absent id below `next_id` existed and
             // is gone: it was deleted (by this action, earlier). A keyless
@@ -4384,6 +4390,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             g_server.metrics.recordCompletion();
             logRequestDone(method, path, 200, elapsedMs(request_start));
         } else {
+            g_server.metrics.recordRequest();
             sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Unknown conversation action", "action", "unknown_conversation_action");
             g_server.metrics.recordClientError();
             logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -4398,11 +4405,10 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if (is_post and std.mem.eql(u8, path, "/v1/chat/regenerate")) {
         logRequest(method, path);
 
-        g_server.metrics.recordRequest();
-
         // Each call pops one assistant message, so a retry after a lost
         // response would destroy a turn the first attempt already replaced.
         if (resolveIdempotency(stream, method, path, request_start)) return;
+        g_server.metrics.recordRequest();
 
         const regen_body = req.body;
         var regen_sampling = json.SamplingParams{};
@@ -4568,16 +4574,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     if (is_post and std.mem.eql(u8, path, "/v1/chat")) {
         logRequest(method, path);
 
-        g_server.metrics.recordRequest();
-
         const body = req.body;
         const msg = json.extractFormField(body, "message") orelse {
+            g_server.metrics.recordRequest();
             sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Missing required field: message", "message", "missing_required_parameter");
             g_server.metrics.recordClientError();
             logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
         if (msg.len > max_message_len) {
+            g_server.metrics.recordRequest();
             sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Message too long", "message", "message_too_long");
             g_server.metrics.recordClientError();
             logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -4586,6 +4592,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const decoded = json.urlDecode(g_server.allocator, msg) catch g_server.allocator.dupe(u8, msg) catch return;
         defer wipeFree(g_server.allocator, decoded);
         if (decoded.len > max_message_len) {
+            g_server.metrics.recordRequest();
             sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Message too long", "message", "message_too_long");
             g_server.metrics.recordClientError();
             logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -4600,7 +4607,10 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // Check for attached image data (base64-encoded data URI from web UI)
         // If a vision encoder is available, decode and encode the image into
         // visual token embeddings that the model injects during generation.
-        if (rejectBadImage(stream, body, true, false, request_start, method, path)) return;
+        if (rejectBadImage(stream, body, true, false, request_start, method, path)) {
+            g_server.metrics.recordRequest();
+            return;
+        }
         const chat_has_image = json.extractFormImage(body) != null and g_server.vision_encoder != null;
         if (chat_has_image) g_server.vision_mutex.lockUncancelable(g_server.io);
         defer if (chat_has_image) g_server.vision_mutex.unlock(g_server.io);
@@ -4611,6 +4621,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     image_embedded = true;
                 } else {
                     std.log.warn("req={d} image attached but decode/encode failed (400, client error)", .{log_request_id});
+                    g_server.metrics.recordRequest();
                     sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Failed to decode or encode attached image", "image", "image_decode_failed");
                     g_server.metrics.recordClientError();
                     logRequestDone(method, path, 400, elapsedMs(request_start));
@@ -4635,6 +4646,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const destructive = std.mem.eql(u8, trimmed, "/clear") or std.mem.eql(u8, trimmed, "/reset");
             if (destructive and resolveIdempotency(stream, method, path, request_start)) return;
             if (handleChatCommand(trimmed)) |html| {
+                g_server.metrics.recordRequest();
                 sendHtml(stream, html);
                 if (destructive) g_server.completeIdempotencyKey("200 OK", "text/html; charset=utf-8", html);
                 g_server.metrics.recordCompletion();
@@ -4664,6 +4676,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // The turn is appended and persisted, so a retry after a lost response
         // would leave a second user turn and a second assistant reply behind.
         if (resolveIdempotency(stream, method, path, request_start)) return;
+        g_server.metrics.recordRequest();
         const ChatPrepResult = struct { need_reset: bool, formatted: []const u8, prompt_ids: []u32 };
         const prep_result: ?ChatPrepResult = blk: {
             g_server.mutex.lockUncancelable(g_server.io);
@@ -9084,6 +9097,7 @@ test "HealthView maps degradation reasons" {
         .window_completed = 0,
         .window_failed = 0,
         .cancelled = 0,
+        .replayed = 0,
         .sched_errs = 0,
         .kv_demotions = 0,
         .sleeping = false,
@@ -9832,6 +9846,51 @@ test "prefix memo: a vision request publishes nothing for the next text request"
     server.request_manager = &rm;
     server.publishCachedPromptIds(&prompt, 0);
     try std.testing.expectEqual(@as(usize, 0), server.cached_prompt_ids.len);
+}
+
+test "re-run: a replayed request counts as no new work in metrics" {
+    // The ledger unit tests cover claim/complete in isolation; here the
+    // property is the counter sequence the handler performs: first run
+    // records one request, the keyed retry resolves through the ledger
+    // and records only a replay. Running the operation twice leaves
+    // requests_total and the outcome counters where one run left them.
+    var server = Server{
+        .model = undefined,
+        .tokenizer = undefined,
+        .chat_template = ChatTemplate.chatml,
+        .model_name = "test",
+        .backend_name = "cpu",
+        .allocator = std.testing.allocator,
+        .bos_token_id = 0,
+        .eog_ids = @splat(0),
+        .eog_len = 0,
+        .io = undefined,
+        .idem = Idempotency.Ledger.init(std.testing.allocator),
+    };
+    defer server.idem.deinit();
+    g_server = &server;
+    defer g_server = undefined;
+    log_client_rid_len = http.sanitizeClientRequestId("metrics-replay-1", &log_client_rid);
+    defer log_client_rid_len = 0;
+
+    // First run owns the key: claim, count once, complete.
+    try std.testing.expect(server.claimIdempotencyKey("/v1/conversations") == .fresh);
+    server.metrics.recordRequest();
+    server.completeIdempotencyKey("200 OK", "application/json", "{\"ok\":true}");
+    try std.testing.expectEqual(@as(u64, 1), server.metrics.requests_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.metrics.requests_replayed.load(.monotonic));
+
+    // Retry with the same X-Request-Id: the handler resolves it before any
+    // recordRequest, so it records only a replay and no outcome counter.
+    const retry = server.claimIdempotencyKey("/v1/conversations");
+    try std.testing.expect(retry == .replay);
+    defer retry.replay.deinit(std.testing.allocator);
+    server.metrics.recordReplay();
+    try std.testing.expectEqual(@as(u64, 1), server.metrics.requests_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.metrics.requests_completed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.metrics.requests_failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.metrics.requests_client_error.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.metrics.requests_replayed.load(.monotonic));
 }
 
 test "re-run: a replayed conversation create changes no stored state" {

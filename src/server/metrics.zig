@@ -98,6 +98,11 @@ pub const Metrics = extern struct {
     /// Client-caused rejects (4xx except auth/rate-limit). Kept separate from
     /// requests_failed so /ready error-rate degradation tracks server faults only.
     requests_client_error: std.atomic.Value(u64) = .init(0),
+    /// Keyed retries served from the replay ledger (replayed body or 409
+    /// duplicate). Excluded from requests_total and from the outcome
+    /// counters, so a retry counts the same work as one run: running an
+    /// operation twice leaves requests_total where one run left it.
+    requests_replayed: std.atomic.Value(u64) = .init(0),
     /// Conversation store writes that failed. Requests still return 200, so this
     /// counter is the only signal that user history is being dropped.
     conv_store_save_failures: std.atomic.Value(u64) = .init(0),
@@ -236,9 +241,17 @@ pub const Metrics = extern struct {
     itl_inf: std.atomic.Value(u64) = .init(0),
     itl_sum: std.atomic.Value(u64) = .init(0),
 
-    /// Increment total request counter.
+    /// Increment total request counter. A ledger replay must not call
+    /// this; use recordReplay instead so a retry is not counted as new work.
     pub fn recordRequest(self: *Metrics) void {
         _ = self.requests_total.fetchAdd(1, .monotonic);
+    }
+
+    /// Record a keyed retry served by the replay ledger. The retried
+    /// operation is not counted again: no requests_total bump and no
+    /// outcome counter, so replaying n times leaves the one-run totals.
+    pub fn recordReplay(self: *Metrics) void {
+        _ = self.requests_replayed.fetchAdd(1, .monotonic);
     }
 
     /// Increment completed request counter.
@@ -519,6 +532,10 @@ pub const Metrics = extern struct {
         try writer.writeAll("# HELP agave_requests_client_error_total Total requests rejected as client errors (4xx)\n");
         try writer.writeAll("# TYPE agave_requests_client_error_total counter\n");
         try writer.print("agave_requests_client_error_total {d}\n", .{self.requests_client_error.load(.monotonic)});
+
+        try writer.writeAll("# HELP agave_requests_replayed_total Keyed retries served from the replay ledger without re-running the operation\n");
+        try writer.writeAll("# TYPE agave_requests_replayed_total counter\n");
+        try writer.print("agave_requests_replayed_total {d}\n", .{self.requests_replayed.load(.monotonic)});
 
         try writer.writeAll("# HELP agave_tokens_generated_total Total tokens generated\n");
         try writer.writeAll("# TYPE agave_tokens_generated_total counter\n");
@@ -811,6 +828,7 @@ test "Metrics: renderPrometheus outputs valid format" {
         "agave_requests_completed_total 1",
         "agave_requests_failed_total 0",
         "agave_requests_client_error_total 0",
+        "agave_requests_replayed_total 0",
         "agave_tokens_generated_total 42",
         "agave_queue_depth 5",
         "agave_request_duration_seconds_bucket{le=\"0.5\"} 1",
@@ -920,6 +938,23 @@ test "Metrics: cache counters exposed in Prometheus output" {
 }
 
 // ── Additional recording function tests ──────────────────────────
+
+test "Metrics: recordReplay leaves one-run totals intact on rerun" {
+    // A keyed retry replays the recorded answer without re-running the
+    // operation, so recording it twice must leave requests_total and the
+    // outcome counters exactly where one run left them. Only the replay
+    // counter moves.
+    var metrics = Metrics{};
+    metrics.recordRequest();
+    metrics.recordCompletion();
+    metrics.recordReplay();
+    metrics.recordReplay();
+    try std.testing.expectEqual(@as(u64, 1), metrics.requests_total.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), metrics.requests_completed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), metrics.requests_failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), metrics.requests_client_error.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), metrics.requests_replayed.load(.monotonic));
+}
 
 test "Metrics: recordCompletion increments counter" {
     var metrics = Metrics{};

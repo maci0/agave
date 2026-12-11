@@ -382,7 +382,7 @@ Liveness probe (no auth). Returns `200` for `"ok"` and `"degraded"` (KV pressure
 ```json
 {"status":"ok","reason":"none","version":"0.18.0","model":"model-name","backend":"metal",
  "uptime_s":120,"active_connections":1,"requests_total":5,"requests_completed":5,
- "requests_failed":0,"requests_cancelled":0,"queue_depth":0,
+ "requests_failed":0,"requests_cancelled":0,"requests_replayed":0,"queue_depth":0,
  "kv_cache_used":100,"kv_cache_total":8192,"kv_seq_len":42,"ctx_size":4096,
  "scheduler_errors":0,"kv_demotions":0,"sleeping":false}
 ```
@@ -730,6 +730,8 @@ The ledger holds the 64 most recent keys with a 1-hour replay window. When `--ap
 A full ledger reclaims the oldest completed key, never an in-flight claim. If all 64 keys are in flight, the next request runs unclaimed, logs `replay ledger full`, and loses retry deduplication until a slot frees; keep concurrent mutating requests under 64.
 
 The bundled chat UI mints a key per send, regenerate, and new chat (`newRequestId` in `src/web/chat/api.ts`) and reuses it on Retry (`failedRequestId` in `src/web/chat/hooks.ts`) so persisted failures collapse onto the recorded failure.
+
+A replayed or duplicate-key retry counts work once: it increments `agave_requests_replayed_total`, not `agave_requests_total` or any outcome counter, so metrics after a retry match one run.
 
 Streamed generation attempts record an empty body so keyed retries return `409 duplicate_request`. Keys are released (allowing a retry as new) on failed KV import (`400 kv_import_failed`) and pre-generation validation failures (`400`/`429`/`500` before any token runs). Read-only chat commands (`/model`, `/help`) and naturally idempotent/stateless routes (e.g. `select`) stay outside the ledger.
 
