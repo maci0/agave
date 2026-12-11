@@ -180,12 +180,12 @@ PP=2 over NCCL RoCE RDMA reaches 40.2 tok/s vs 9.2 single-GPU on 0.8B from doubl
 
 ## UDP Peer Discovery
 
-LAN UDP broadcast discovery (`src/parallel/peer_discovery.zig`) removes manual `--peers` on the same subnet. Rank 0 binds UDP `port` and broadcasts to UDP `port + 1` (workers bind there), reusing the parallel TCP base port: TP uses UDP 49454/49455, PP uses UDP 49455/49456.
+LAN UDP broadcast discovery (`src/parallel/peer_discovery.zig`) removes manual `--peers` on the same subnet. Rank 0 binds UDP `port` and broadcasts to UDP `port + 1` (workers bind there), reusing the parallel TCP base port: TP uses UDP 49454/49455, PP uses UDP 49455/49456. Discovery and TCP links require the shared peer token (`--peer-token`/`AGAVE_PEER_TOKEN`, at least 16 chars, on every rank); beacons/joins carry HMAC tags and the TCP link runs a nonce challenge-response before payload (`src/parallel/peer_auth.zig`, `src/parallel/transport.zig` `authenticateTcpLink`). Payload stays cleartext f32 with no per-frame MAC, so keep peer ports on a trusted network.
 
 ```bash
-# Rank 0 broadcasts, rank 1 auto-discovers
-agave model.gguf --tp 2 --rank 0 "prompt"     # broadcasts beacon
-agave model.gguf --tp 2 --rank 1 "prompt"     # discovers rank 0
+# Rank 0 broadcasts, rank 1 auto-discovers (same AGAVE_PEER_TOKEN on both)
+AGAVE_PEER_TOKEN=... agave model.gguf --tp 2 --rank 0 "prompt"     # broadcasts beacon
+AGAVE_PEER_TOKEN=... agave model.gguf --tp 2 --rank 1 "prompt"     # discovers rank 0
 ```
 
 ---
@@ -198,6 +198,7 @@ agave model.gguf --tp 2 --rank 1 "prompt"     # discovers rank 0
 | `--pp N` | Pipeline parallelism degree (split layers across N stages) |
 | `--rank N` | This node's rank (0-indexed) |
 | `--peers HOST[:PORT]` | Peer address for distributed inference |
+| `--peer-token KEY` | Shared secret authenticating TP/PP/disagg peers over TCP (prefer `AGAVE_PEER_TOKEN`; at least 16 chars; same on every rank) |
 | `--transport TYPE` | Transport: `auto`, `tcp`, `shm`, `nccl` |
 | `--disagg` | Disaggregated prefill/decode mode |
 | `--list-devices` | Show available GPUs |

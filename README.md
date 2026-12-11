@@ -491,6 +491,7 @@ agave [OPTIONS] <model> [prompt]
       --tp <N>             Tensor parallelism degree [default: 1]
       --pp <N>             Pipeline parallelism stages [default: 1]
       --peers <ADDR>       Peer address for distributed inference
+      --peer-token <KEY>   Shared secret for TP/PP/disagg TCP peer auth (prefer AGAVE_PEER_TOKEN; at least 16 chars)
       --rank <N>           This node's rank [default: 0]
       --transport <TYPE>   IPC transport: auto, tcp, shm, nccl [default: auto]
       --disagg             Disaggregated prefill/decode
