@@ -1833,39 +1833,38 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
         const px = p % pps;
         const p_base = p * ed;
 
-        for (0..nh) |h| {
-            const h_base = p_base + h * hd;
+        // freq and cos/sin depend only on (i, px, py), not on the head:
+        // compute them once per patch, then apply to every head. The
+        // expressions are verbatim, so each element keeps its exact bits;
+        // every element is still written exactly once.
+        const px_f: f32 = @floatFromInt(px);
+        const py_f: f32 = @floatFromInt(py);
+        for (0..half_half) |i| {
+            const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+            const angle_x = px_f * freq;
+            const cos_x = @cos(angle_x);
+            const sin_x = @sin(angle_x);
+            const angle_y = py_f * freq;
+            const cos_y = @cos(angle_y);
+            const sin_y = @sin(angle_y);
+            for (0..nh) |h| {
+                const h_base = p_base + h * hd;
 
-            // First half of head: RoPE with position = px (column)
-            {
-                const pos: f32 = @floatFromInt(px);
-                var i: usize = 0;
-                while (i < half_half) : (i += 1) {
-                    const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
-                    const angle = pos * freq;
-                    const cos_a = @cos(angle);
-                    const sin_a = @sin(angle);
+                // First half of head: RoPE with position = px (column)
+                {
                     const r = buf[h_base + i];
                     const im = buf[h_base + i + half_half];
-                    buf[h_base + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
-                    buf[h_base + i + half_half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                    buf[h_base + i] = @mulAdd(f32, r, cos_x, -(im * sin_x));
+                    buf[h_base + i + half_half] = @mulAdd(f32, r, sin_x, im * cos_x);
                 }
-            }
 
-            // Second half of head: RoPE with position = py (row)
-            {
-                const pos: f32 = @floatFromInt(py);
-                const off = h_base + half;
-                var i: usize = 0;
-                while (i < half_half) : (i += 1) {
-                    const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
-                    const angle = pos * freq;
-                    const cos_a = @cos(angle);
-                    const sin_a = @sin(angle);
+                // Second half of head: RoPE with position = py (row)
+                {
+                    const off = h_base + half;
                     const r = buf[off + i];
                     const im = buf[off + i + half_half];
-                    buf[off + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
-                    buf[off + i + half_half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                    buf[off + i] = @mulAdd(f32, r, cos_y, -(im * sin_y));
+                    buf[off + i + half_half] = @mulAdd(f32, r, sin_y, im * cos_y);
                 }
             }
         }
@@ -1893,28 +1892,32 @@ fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, 
         const w_pos: f32 = @floatFromInt(hw.w);
         const p_base = p * ed;
 
-        for (0..nh) |h| {
-            const h_base = p_base + h * hd;
-            for (0..n_freq) |i| {
-                const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+        // freq and cos/sin depend only on (i, h_pos, w_pos), not on the
+        // head: compute them once per patch, then apply to every head.
+        // The expressions are verbatim, so each element keeps its exact
+        // bits; every element is still written exactly once.
+        for (0..n_freq) |i| {
+            const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+            const angle_h = h_pos * freq;
+            const cos_h = @cos(angle_h);
+            const sin_h = @sin(angle_h);
+            const angle_w = w_pos * freq;
+            const cos_w = @cos(angle_w);
+            const sin_w = @sin(angle_w);
+            for (0..nh) |h| {
+                const h_base = p_base + h * hd;
                 {
-                    const angle = h_pos * freq;
-                    const cos_a = @cos(angle);
-                    const sin_a = @sin(angle);
                     const r = buf[h_base + i];
                     const im = buf[h_base + i + half];
-                    buf[h_base + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
-                    buf[h_base + i + half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                    buf[h_base + i] = @mulAdd(f32, r, cos_h, -(im * sin_h));
+                    buf[h_base + i + half] = @mulAdd(f32, r, sin_h, im * cos_h);
                 }
                 {
-                    const angle = w_pos * freq;
-                    const cos_a = @cos(angle);
-                    const sin_a = @sin(angle);
                     const j = i + n_freq;
                     const r = buf[h_base + j];
                     const im = buf[h_base + j + half];
-                    buf[h_base + j] = @mulAdd(f32, r, cos_a, -(im * sin_a));
-                    buf[h_base + j + half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                    buf[h_base + j] = @mulAdd(f32, r, cos_w, -(im * sin_w));
+                    buf[h_base + j + half] = @mulAdd(f32, r, sin_w, im * cos_w);
                 }
             }
         }
@@ -2178,6 +2181,127 @@ test "applyQwenVisionRope height rotates pair (0, half)" {
     try std.testing.expectApproxEqAbs(@sin(@as(f32, 1.0)), buf[base + 2], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), buf[base + 1], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), buf[base + 3], 1e-5);
+}
+
+test "applyRope2d multi-head keeps per-head bits" {
+    // The head-hoisted loop computes freq/cos/sin once per patch instead of
+    // per head; the reference below is the original per-head loop. Every
+    // element must match bit for bit, including sign of zero.
+    const np: usize = 5;
+    const nh: usize = 3;
+    const hd: usize = 8;
+    const pps: usize = 3;
+    const theta: f32 = 100.0;
+    var buf: [np * nh * hd]f32 = undefined;
+    var want: [np * nh * hd]f32 = undefined;
+    for (0..buf.len) |i| {
+        buf[i] = switch (i % 5) {
+            0 => 0.0,
+            1 => -0.0,
+            else => @as(f32, @floatFromInt(i)) * 0.37 - 4.0,
+        };
+        want[i] = buf[i];
+    }
+    applyRope2d(&buf, np, nh, hd, pps, theta);
+    const half = hd / 2;
+    const half_half = half / 2;
+    const inv_rd: f32 = 1.0 / @as(f32, @floatFromInt(half));
+    const neg_log_theta: f32 = -@log(theta);
+    for (0..np) |p| {
+        const py = p / pps;
+        const px = p % pps;
+        for (0..nh) |h| {
+            const h_base = p * nh * hd + h * hd;
+            {
+                const pos: f32 = @floatFromInt(px);
+                for (0..half_half) |i| {
+                    const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+                    const angle = pos * freq;
+                    const cos_a = @cos(angle);
+                    const sin_a = @sin(angle);
+                    const r = want[h_base + i];
+                    const im = want[h_base + i + half_half];
+                    want[h_base + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
+                    want[h_base + i + half_half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                }
+            }
+            {
+                const pos: f32 = @floatFromInt(py);
+                const off = h_base + half;
+                for (0..half_half) |i| {
+                    const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+                    const angle = pos * freq;
+                    const cos_a = @cos(angle);
+                    const sin_a = @sin(angle);
+                    const r = want[off + i];
+                    const im = want[off + i + half_half];
+                    want[off + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
+                    want[off + i + half_half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                }
+            }
+        }
+    }
+    for (0..buf.len) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(want[i])), @as(u32, @bitCast(buf[i])));
+    }
+}
+
+test "applyQwenVisionRope multi-head keeps per-head bits" {
+    // Same pin as applyRope2d: reference is the original per-head loop.
+    const np: usize = 5;
+    const nh: usize = 3;
+    const hd: usize = 8;
+    const pps: usize = 4;
+    const merge: usize = 2;
+    const theta: f32 = 10000.0;
+    var buf: [np * nh * hd]f32 = undefined;
+    var want: [np * nh * hd]f32 = undefined;
+    for (0..buf.len) |i| {
+        buf[i] = switch (i % 5) {
+            0 => 0.0,
+            1 => -0.0,
+            else => @as(f32, @floatFromInt(i)) * 0.37 - 4.0,
+        };
+        want[i] = buf[i];
+    }
+    applyQwenVisionRope(&buf, np, nh, hd, pps, merge, theta);
+    const half = hd / 2;
+    const n_freq = half / 2;
+    const inv_rd: f32 = 1.0 / @as(f32, @floatFromInt(half));
+    const neg_log_theta: f32 = -@log(theta);
+    for (0..np) |p| {
+        const hw = qwenMergeCoords(p, pps, merge);
+        const h_pos: f32 = @floatFromInt(hw.h);
+        const w_pos: f32 = @floatFromInt(hw.w);
+        for (0..nh) |h| {
+            const h_base = p * nh * hd + h * hd;
+            for (0..n_freq) |i| {
+                const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+                {
+                    const angle = h_pos * freq;
+                    const cos_a = @cos(angle);
+                    const sin_a = @sin(angle);
+                    const r = want[h_base + i];
+                    const im = want[h_base + i + half];
+                    want[h_base + i] = @mulAdd(f32, r, cos_a, -(im * sin_a));
+                    want[h_base + i + half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                }
+                {
+                    const angle = w_pos * freq;
+                    const cos_a = @cos(angle);
+                    const sin_a = @sin(angle);
+                    const j = i + n_freq;
+                    const r = want[h_base + j];
+                    const im = want[h_base + j + half];
+                    want[h_base + j] = @mulAdd(f32, r, cos_a, -(im * sin_a));
+                    want[h_base + j + half] = @mulAdd(f32, r, sin_a, im * cos_a);
+                }
+            }
+        }
+    }
+    for (0..buf.len) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(want[i])), @as(u32, @bitCast(buf[i])));
+    }
 }
 
 test "patchFlatIndex PyTorch CTHW vs MLX THWC" {

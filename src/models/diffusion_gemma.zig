@@ -860,6 +860,7 @@ pub const DiffusionGemmaModel = struct {
         const kv_view = self.getLayerKvView(li);
         self.be.sync();
 
+        const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         for (0..cl) |i| {
             // Build combined K (prompt KV cache + canvas K) and V (prompt KV cache + canvas V).
             // The canvas token sees all prompt tokens causally + all canvas tokens bidirectionally.
@@ -880,7 +881,7 @@ pub const DiffusionGemmaModel = struct {
                 hd,
                 self.kv_seq_len,
                 cl,
-                1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+                attn_scale,
                 .f32,
                 .f32,
             );
