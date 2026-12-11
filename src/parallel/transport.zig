@@ -65,6 +65,7 @@ fn setTcpTransferTimeout(fd: c_int) void {
 const builtin = @import("builtin");
 const sim_clock = @import("../sim_clock.zig");
 const config = @import("../config.zig");
+const peer_auth = @import("peer_auth.zig");
 const shm_O_CREAT: c_int = if (builtin.target.os.tag == .macos) 0x200 else 0o100;
 const shm_O_EXCL: c_int = if (builtin.target.os.tag == .macos) 0x800 else 0o200;
 const shm_O_RDWR: c_int = 0o2;
@@ -205,14 +206,21 @@ pub const TransportError = error{
     /// cudaMalloc for the NCCL staging buffer failed.
     StagingAllocFailed,
     OutOfMemory,
+    /// Peer authentication failed or no usable peer token was configured.
+    PeerAuthFailed,
 };
 
 /// Network transport for distributed inference (TCP, POSIX shared memory, or NCCL).
+/// TCP links require `peer_token`; `connectPeer`/`acceptPeer` refuse a link
+/// without a usable token and run an HMAC challenge-response before any
+/// payload byte, so an unauthenticated LAN host cannot pose as a rank.
 pub const Transport = struct {
     kind: TransportKind,
     rank: u32,
     world_size: u32,
     allocator: Allocator,
+    /// Shared peer secret (borrowed; caller-owned). Empty disables TCP.
+    peer_token: []const u8 = "",
     tcp_fds: [max_peers]c_int = @splat(-1),
     tcp_connected: u32 = 0,
     recv_buf: ?[]f32 = null,
@@ -256,6 +264,58 @@ pub const Transport = struct {
     /// Create a transport instance for the given backend kind, rank, and world size.
     pub fn init(allocator: Allocator, kind: TransportKind, rank: u32, world_size: u32) !Transport {
         return .{ .kind = kind, .rank = rank, .world_size = world_size, .allocator = allocator };
+    }
+
+    /// Set the shared peer secret after construction (borrowed slice).
+    /// Required before any TCP `connectPeer`/`acceptPeer`; SHM ignores it.
+    pub fn setPeerToken(self: *Transport, token: []const u8) void {
+        self.peer_token = token;
+    }
+
+    /// Authenticated TCP handshake on a freshly connected socket.
+    /// Rank 0 issues a fresh nonce and expects HMAC(nonce, "rank0"); the
+    /// connector answers, then rank 0 must HMAC(nonce, "rank1") back so the
+    /// connector also authenticates the listener. Either mismatch closes
+    /// the link before any activation/KV byte moves.
+    fn authenticateTcpLink(self: *Transport, fd: c_int, is_listener: bool) !void {
+        if (!peer_auth.tokenUsable(self.peer_token)) return error.PeerAuthFailed;
+        const token = std.mem.trim(u8, self.peer_token, " \t\r\n");
+        if (is_listener) {
+            var nonce: [peer_auth.nonce_len]u8 = undefined;
+            if (!peer_auth.freshNonce(&nonce)) return error.PeerAuthFailed;
+            var hello: [peer_auth.hello_magic.len + peer_auth.nonce_len]u8 = undefined;
+            @memcpy(hello[0..peer_auth.hello_magic.len], peer_auth.hello_magic);
+            @memcpy(hello[peer_auth.hello_magic.len..], &nonce);
+            tcpSendAll(fd, &hello, hello.len) catch return error.PeerAuthFailed;
+            var presented: [peer_auth.tag_len]u8 = undefined;
+            tcpRecvAll(fd, &presented, presented.len) catch return error.PeerAuthFailed;
+            var expected: [peer_auth.tag_len]u8 = undefined;
+            peer_auth.handshakeResponse(token, &nonce, "rank0", &expected);
+            if (!peer_auth.tagEql(&presented, &expected)) {
+                std.log.warn("transport: peer authentication failed (bad response to challenge)", .{});
+                return error.PeerAuthFailed;
+            }
+            var back: [peer_auth.tag_len]u8 = undefined;
+            peer_auth.handshakeResponse(token, &nonce, "rank1", &back);
+            tcpSendAll(fd, &back, back.len) catch return error.PeerAuthFailed;
+        } else {
+            var hello: [peer_auth.hello_magic.len + peer_auth.nonce_len]u8 = undefined;
+            tcpRecvAll(fd, &hello, hello.len) catch return error.PeerAuthFailed;
+            if (!std.mem.eql(u8, hello[0..peer_auth.hello_magic.len], peer_auth.hello_magic)) return error.PeerAuthFailed;
+            var nonce: [peer_auth.nonce_len]u8 = undefined;
+            @memcpy(&nonce, hello[peer_auth.hello_magic.len..]);
+            var response: [peer_auth.tag_len]u8 = undefined;
+            peer_auth.handshakeResponse(token, &nonce, "rank0", &response);
+            tcpSendAll(fd, &response, response.len) catch return error.PeerAuthFailed;
+            var presented: [peer_auth.tag_len]u8 = undefined;
+            tcpRecvAll(fd, &presented, presented.len) catch return error.PeerAuthFailed;
+            var expected: [peer_auth.tag_len]u8 = undefined;
+            peer_auth.handshakeResponse(token, &nonce, "rank1", &expected);
+            if (!peer_auth.tagEql(&presented, &expected)) {
+                std.log.warn("transport: peer authentication failed (listener response mismatch)", .{});
+                return error.PeerAuthFailed;
+            }
+        }
     }
 
     /// Release all resources: NCCL communicator, device staging buffer, TCP sockets,
@@ -323,6 +383,7 @@ pub const Transport = struct {
         if (c.fcntl(fd, c.F.SETFL, old_fl) < 0) return error.ConnectFailed;
 
         setTcpTransferTimeout(fd);
+        try self.authenticateTcpLink(fd, false);
         self.tcp_fds[self.tcp_connected] = fd;
         self.tcp_connected += 1;
     }
@@ -341,7 +402,9 @@ pub const Transport = struct {
         var addr_len: c.socklen_t = @sizeOf(@TypeOf(addr));
         const fd = c.accept(listen_fd, @ptrCast(&addr), &addr_len);
         if (fd < 0) return error.AcceptFailed;
+        errdefer _ = c.close(fd);
         setTcpTransferTimeout(fd);
+        try self.authenticateTcpLink(fd, true);
         self.tcp_fds[self.tcp_connected] = fd;
         self.tcp_connected += 1;
     }

@@ -81,6 +81,7 @@ pub const ForwardError = error{
     NcclRecvFailed,
     NcclAllReduceFailed,
     BufferTooLarge,
+    PeerAuthFailed,
     InvalidFormat,
     /// A tiered KV block on SSD could not be restored to RAM: no SSD tier
     /// configured, the block was never spilled, the read failed or came back

@@ -626,6 +626,7 @@ const cli_specs = [_]cli_mod.ArgSpec{
     .{ .long = "tp", .kind = .option, .help = "Tensor parallelism degree [default: 1]." },
     .{ .long = "pp", .kind = .option, .help = "Pipeline parallelism stages [default: 1]." },
     .{ .long = "peers", .kind = .option, .help = "TP peer addresses for distributed inference (e.g. 192.168.0.212:9999)." },
+    .{ .long = "peer-token", .kind = .option, .help = "Shared secret authenticating TP/PP/disagg peers over TCP (prefer AGAVE_PEER_TOKEN; at least 16 chars)." },
     .{ .long = "rank", .kind = .option, .help = "This node's rank for TP/PP/disagg [default: 0]." },
     .{ .long = "transport", .kind = .option, .help = "IPC transport: auto, tcp, shm, nccl [default: auto]." },
     .{ .long = "ctx-size", .kind = .option, .help = "Context window size; 0 = full, auto = fit to memory [default: 4096 or model limit, whichever is smaller]." },
@@ -785,6 +786,8 @@ const CliArgs = struct {
     tp_degree: u32 = 1,
     tp_rank: u32 = 0,
     tp_peers: ?[]const u8 = null,
+    /// Shared secret for TCP peer authentication (env `AGAVE_PEER_TOKEN` wins).
+    peer_token: []const u8 = "",
     transport: TransportChoice = .auto,
     pp_degree: u32 = 1,
     disagg: bool = false,
@@ -1781,6 +1784,27 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         break :blk null;
     };
 
+    // TCP peer links (TP/PP/disagg, and SHM-to-TCP fallback) authenticate
+    // with a shared token; fail fast here with the remedy named. Pure SHM
+    // (`--transport shm`) is same-host IPC and stays exempt, as before.
+    {
+        const peer_auth = @import("parallel/peer_auth.zig");
+        const token = preferredSecret(g_environ.get("AGAVE_PEER_TOKEN"), res.option("peer-token"));
+        const dist = res.flag("disagg") or res.option("peers") != null or
+            (parseU32(res.option("tp"), "tp") orelse 1) > 1 or
+            (parseU32(res.option("pp"), "pp") orelse 1) > 1;
+        const shm_only = res.option("transport") != null and std.mem.eql(u8, res.option("transport").?, "shm");
+        if (dist and !shm_only and !peer_auth.tokenUsable(token)) {
+            eprint("Error: distributed TCP inference requires --peer-token / AGAVE_PEER_TOKEN (at least {d} chars)\n", .{peer_auth.min_token_len});
+            eprint("  Set the same token on every rank. Pure local shared memory (--transport shm) is exempt.\n", .{});
+            usageExit();
+        }
+        if (token != null and !peer_auth.tokenUsable(token) and dist) {
+            eprint("Error: --peer-token / AGAVE_PEER_TOKEN must be at least {d} characters\n", .{peer_auth.min_token_len});
+            usageExit();
+        }
+    }
+
     var parsed_cli: CliArgs = .{
         .model_path = res.positional(0).?,
         .prompt = res.positional(1),
@@ -1860,6 +1884,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         .tp_degree = parseU32(res.option("tp"), "tp") orelse 1,
         .tp_rank = parseU32(res.option("rank"), "rank") orelse 0,
         .tp_peers = res.option("peers"),
+        .peer_token = preferredSecret(g_environ.get("AGAVE_PEER_TOKEN"), res.option("peer-token")) orelse "",
         .transport = if (res.option("transport")) |t| blk: {
             const choice = std.meta.stringToEnum(TransportChoice, t) orelse {
                 eprint("Error: unknown transport '{s}'\n", .{t});
@@ -2050,9 +2075,9 @@ fn resolveTransportKind(choice: TransportChoice, peers_str: []const u8) Transpor
 /// Bring up this rank's peer link, mapping the CLI transport choice first.
 /// Returns null when the link cannot be established; the caller owns the
 /// returned transport.
-fn setupTransport(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, choice: TransportChoice, port_base: u16, be_union: anytype) ?*TransportMod.Transport {
+fn setupTransport(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, choice: TransportChoice, port_base: u16, be_union: anytype, peer_token: []const u8) ?*TransportMod.Transport {
     const kind = resolveTransportKind(choice, peers_str);
-    return peer_link.setup(allocator, peers_str, rank, world_size, kind, port_base, be_union);
+    return peer_link.setup(allocator, peers_str, rank, world_size, kind, port_base, be_union, peer_token);
 }
 
 fn parseUint(comptime T: type, s: ?[]const u8, comptime flag: []const u8) ?T {
@@ -2793,6 +2818,7 @@ const usage_text =
     \\      --tp <N>              Tensor parallelism degree [default: 1; 1 or 2 (2-rank pair)]
     \\      --pp <N>              Pipeline parallelism stages [default: 1; 1 or 2]
     \\      --peers <ADDR>        Peer address (e.g. 192.168.0.2 or localhost for same-node)
+    \\      --peer-token <KEY>    Shared secret authenticating TP/PP/disagg peers over TCP (prefer AGAVE_PEER_TOKEN; at least 16 chars; set on every rank)
     \\      --rank <N>            This node's rank for TP/PP/disagg [default: 0]
     \\      --transport <TYPE>    IPC transport: auto, tcp, shm, nccl [default: auto]
     \\      --disagg              Disaggregated prefill/decode (rank 0 prefills, rank 1 decodes)
@@ -2855,6 +2881,7 @@ const usage_text =
     \\  TERM                 Set to dumb to disable color and TTY decorations
     \\  AGAVE_API_KEY        API key for server auth (preferred over --api-key; wins if both set)
     \\                         Empty/whitespace is unset (does not override --api-key)
+    \\  AGAVE_PEER_TOKEN     Shared secret for TP/PP/disagg TCP peer auth (preferred over --peer-token; wins if both set; at least 16 chars)
     \\  AGAVE_PORT           Server port when --port is omitted [default: 49453]
     \\                         Empty/whitespace is unset; --port wins if both set
     \\  AGAVE_HOST           Server bind address when --host is omitted [default: 127.0.0.1]
@@ -3760,7 +3787,7 @@ fn initAndRun(
         // Auto-discover peers via UDP broadcast if --peers not specified.
         if (cli.tp_peers == null and cli.tp_degree > 1) {
             const peer_discovery = @import("parallel/peer_discovery.zig");
-            if (peer_discovery.discoverPeer(cli.tp_rank, cli.tp_degree, tp_discovery_port)) |ip| {
+            if (peer_discovery.discoverPeer(cli.tp_rank, cli.tp_degree, tp_discovery_port, cli.peer_token)) |ip| {
                 const ip_str = std.mem.print(&tp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
                 if (ip_str.len > 0) cli.tp_peers = ip_str;
             }
@@ -3769,7 +3796,7 @@ fn initAndRun(
         // Distributed TP: connect to peers. A failed transport (e.g. peer not
         // up yet) is fatal: running without it would allReduce over garbage.
         if (cli.pp_degree <= 1) if (cli.tp_peers) |peers_str| {
-            const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.tp_degree, cli.transport, tp_discovery_port, be) orelse {
+            const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.tp_degree, cli.transport, tp_discovery_port, be, cli.peer_token) orelse {
                 std.log.err("TP transport setup failed (rank {d}): peer unreachable, exiting", .{cli.tp_rank});
                 return false;
             };
@@ -3786,7 +3813,7 @@ fn initAndRun(
         // Auto-discover peers for PP if --peers not specified.
         if (cli.tp_peers == null) {
             const peer_discovery = @import("parallel/peer_discovery.zig");
-            if (peer_discovery.discoverPeer(cli.tp_rank, cli.pp_degree, pp_discovery_port)) |ip| {
+            if (peer_discovery.discoverPeer(cli.tp_rank, cli.pp_degree, pp_discovery_port, cli.peer_token)) |ip| {
                 const ip_str = std.mem.print(&pp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
                 if (ip_str.len > 0) cli.tp_peers = ip_str;
             }
@@ -3805,7 +3832,7 @@ fn initAndRun(
         // pp_degree=1 and runs every layer itself, so each rank duplicates the
         // whole model and the pipeline the user asked for never forms. Same
         // rule as the TP setup above.
-        const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.pp_degree, cli.transport, pp_discovery_port, be) orelse {
+        const tr = setupTransport(allocator, peers_str, cli.tp_rank, cli.pp_degree, cli.transport, pp_discovery_port, be, cli.peer_token) orelse {
             std.log.err("PP transport setup failed (rank {d}): peer unreachable, exiting", .{cli.tp_rank});
             return false;
         };
@@ -4609,6 +4636,7 @@ fn initAndRun(
                 eprint("Error: disaggregated transport init failed: {}\n", .{err});
                 break :disagg_blk;
             };
+            dtr.setPeerToken(cli.peer_token);
             defer dtr.deinit();
             const disagg_peer = peer_link.parsePeerAddr(peers_str, disagg_default_port) orelse {
                 eprint("Error: invalid peer address '{s}'\n", .{peers_str});

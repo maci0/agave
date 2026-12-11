@@ -8868,9 +8868,11 @@ test "isCrossSiteFetch rejects a cross-site browser request with no Origin" {
     try std.testing.expect(http.isCrossSiteFetch("host: 127.0.0.1\r\nSEC-FETCH-SITE: Cross-Site\r\n"));
 }
 
-test "isCrossSiteFetch allows same-origin, same-site, none, and non-browser clients" {
+test "isCrossSiteFetch allows same-origin, none, and non-browser clients" {
     try std.testing.expect(!http.isCrossSiteFetch("Host: 127.0.0.1:49453\r\nSec-Fetch-Site: same-origin\r\n"));
-    try std.testing.expect(!http.isCrossSiteFetch("Host: 127.0.0.1:49453\r\nSec-Fetch-Site: same-site\r\n"));
+    // `same-site` is a different origin on the same registrable domain
+    // (any *.localhost page against loopback), so it is rejected too.
+    try std.testing.expect(http.isCrossSiteFetch("Host: 127.0.0.1:49453\r\nSec-Fetch-Site: same-site\r\n"));
     try std.testing.expect(!http.isCrossSiteFetch("Host: 127.0.0.1:49453\r\nSec-Fetch-Site: none\r\n"));
     // No Sec-Fetch-Site at all: curl, SDKs, and health probes.
     try std.testing.expect(!http.isCrossSiteFetch("Host: 127.0.0.1:49453\r\nAuthorization: Bearer k\r\n"));

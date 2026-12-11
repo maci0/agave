@@ -166,18 +166,22 @@ pub fn originMatchesHost(origin: []const u8, host: []const u8) bool {
     return std.ascii.eqlIgnoreCase(rest, host);
 }
 
-/// True when the `Sec-Fetch-Site` header marks a browser cross-site request.
-/// Every current browser attaches it to every request, including ones that
-/// carry no `Origin` (a cross-site HTML form POST with `enctype=text/plain`
-/// sends `Origin` in some browsers and omits it in others, and a cross-site
-/// form GET never carries one), so `cross-site` is a cross-site drive-by even
-/// when `Origin` is absent (CWE-352). `same-site` is a different registrable
-/// domain, `none` is a user-typed navigation, and `same-origin` is the
-/// embedded UI. A missing header is a non-browser client (curl, SDKs, health
-/// probes) with no ambient credentials to abuse, so it stays allowed.
+/// True when the `Sec-Fetch-Site` header marks a browser request that did
+/// not originate from this server's own UI. Every current browser attaches
+/// it to every request, including ones that carry no `Origin` (a cross-site
+/// HTML form POST with `enctype=text/plain` sends `Origin` in some browsers
+/// and omits it in others, and a cross-site form GET never carries one), so
+/// a non-`same-origin`, non-`none` value is a drive-by even when `Origin`
+/// is absent (CWE-352). `same-site` is a different origin on the same
+/// registrable domain (for example any `*.localhost` page against a
+/// loopback listener), so it is rejected too: the embedded UI is always
+/// `same-origin`, `none` is a user-typed navigation, and a missing header
+/// is a non-browser client (curl, SDKs, health probes) with no ambient
+/// credentials to abuse, so it stays allowed.
 pub fn isCrossSiteFetch(headers: []const u8) bool {
     const site = getHeaderValue(headers, "sec-fetch-site") orelse return false;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, site, " \t\r\n"), "cross-site");
+    const value = std.mem.trim(u8, site, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(value, "cross-site") or std.ascii.eqlIgnoreCase(value, "same-site");
 }
 
 /// Hostname from a Host header: strip `:port` or `[ipv6]:port`.
@@ -540,7 +544,7 @@ pub const security_headers_base =
     "X-Frame-Options: DENY\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "Permissions-Policy: geolocation=(), microphone=(), camera=(), accelerometer=(), gyroscope=()\r\n" ++
-    "Content-Security-Policy: default-src 'none'; script-src 'sha256-oeFAgAIlyaXTC86QIVu5lAF9XFYJBdMSqxFuoh/nU9Q=' https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-NpRF7RXiyTsbxm362iDxYjFUN0QDCnLHuvBAJsjeGmY=' https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
 
 /// Common security headers appended to every API/SSE/error response.
 pub const security_headers = security_headers_base ++ "Cache-Control: no-store\r\n";

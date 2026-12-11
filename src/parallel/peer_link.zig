@@ -13,6 +13,7 @@ const build_options = @import("build_options");
 const backend_mod = @import("../backend/backend.zig");
 const sim_clock = @import("../sim_clock.zig");
 const TransportMod = @import("transport.zig");
+const peer_auth = @import("peer_auth.zig");
 
 /// Bound on the rank-0/rank-1 capability and RTT handshake. A peer that
 /// accepts the connection and then stalls must not hang the run forever.
@@ -64,9 +65,10 @@ pub fn parsePeerAddr(peers_str: []const u8, fallback_port: u16) ?PeerAddr {
 /// Initializes and connects the distributed-inference transport for the given
 /// rank and peer. `kind` is already resolved from the CLI choice. Shared memory
 /// short-circuits to `setupShm`; every other kind connects over TCP first
-/// (NCCL needs that connection for its unique-ID exchange). Returns null when
+/// (NCCL needs that connection for its unique-ID exchange) and requires a
+/// usable `peer_token` (HMAC handshake in `transport.zig`). Returns null when
 /// the link cannot be brought up; the caller owns the returned transport.
-pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, kind: TransportMod.TransportKind, port_base: u16, be_union: anytype) ?*TransportMod.Transport {
+pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, world_size: u32, kind: TransportMod.TransportKind, port_base: u16, be_union: anytype, peer_token: []const u8) ?*TransportMod.Transport {
     const t = allocator.create(TransportMod.Transport) catch return null;
     var transport_ok = false;
     defer if (!transport_ok) {
@@ -74,6 +76,7 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
         allocator.destroy(t);
     };
     t.* = TransportMod.Transport.init(allocator, kind, rank, world_size) catch return null;
+    t.setPeerToken(peer_token);
 
     var effective_kind = kind;
     if (effective_kind == .shm) {
@@ -87,6 +90,14 @@ pub fn setup(allocator: std.mem.Allocator, peers_str: []const u8, rank: u32, wor
     if (effective_kind == .shm) {
         transport_ok = true;
         return t;
+    }
+
+    // TCP (and NCCL-over-TCP) peers carry activations/KV with no TLS, so a
+    // usable shared token is required. SHM above is same-host IPC and is
+    // exempt; a SHM-to-TCP fallback lands here and must present the token.
+    if (!peer_auth.tokenUsable(peer_token)) {
+        std.log.err("TCP peer link requires --peer-token / AGAVE_PEER_TOKEN (at least {d} chars); refusing unauthenticated peer connection", .{peer_auth.min_token_len});
+        return null;
     }
 
     // NCCL: establish TCP first (for unique ID exchange), then init NCCL

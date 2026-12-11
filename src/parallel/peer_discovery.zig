@@ -10,28 +10,34 @@
 //!
 //! Protocol (all sockets on the caller's `port` base: rank 0 owns `port`,
 //! workers own `port + 1`):
-//!   Rank 0: broadcast "AGAVE-DISCOVER:<port>:<world_size>" every 500ms
-//!   Rank 1+: listen for beacon, respond with "AGAVE-JOIN:<rank>" via unicast
+//!   Rank 0: broadcast "AGAVE-DISCOVER:<port>:<world_size>:<tag>" every 500ms
+//!   Rank 1+: listen for beacon, respond with "AGAVE-JOIN:<rank>:<tag>" via unicast
 //!   Rank 0: collect responses until world_size peers joined
 //!
 //! A worker only answers a beacon whose port base and world size match its
 //! own, so concurrent groups on one host (TP and PP, or two TP runs) neither
-//! share a socket nor adopt each other's ranks.
+//! share a socket nor adopt each other's ranks. Every beacon and join also
+//! carries an HMAC tag under the shared peer token (`peer_auth.zig`): an
+//! unauthenticated LAN host can neither summon a worker nor impersonate one
+//! to rank 0. Discovery without a usable token fails closed.
 
 const std = @import("std");
 const c = std.c;
 const posix = std.posix;
 const sim_clock = @import("../sim_clock.zig");
+const peer_auth = @import("peer_auth.zig");
 
 const beacon_interval_ms: u32 = 500;
 const discovery_timeout_ms: u32 = 30000;
 const beacon_prefix = "AGAVE-DISCOVER:";
 const join_prefix = "AGAVE-JOIN:";
-const max_msg_len: usize = 64;
+/// Beacon/join wire length bound: prefix + fields + ':' + 32-byte tag.
+const max_msg_len: usize = 80;
 const usec_per_ms: u32 = 1000;
 /// Discovery port the bind-conflict test holds, kept off the 8080 the other
 /// tests use so the suite's sockets cannot collide.
 const discovery_test_port: u16 = 45177;
+const test_token = "test-peer-token-0123456789";
 
 /// Monotonic milliseconds for the discovery deadline. Counting assumed
 /// `beacon_interval_ms` after a 1s `SO_RCVTIMEO` made a 30s timeout take ~60s.
@@ -62,8 +68,12 @@ pub const DiscoveredPeer = struct {
 /// `port` is the base for the two discovery sockets: rank 0 binds `port` and
 /// workers bind `port + 1`. It is the same base `main.zig` gives the peer
 /// transport, so each parallel group gets its own pair of sockets.
-pub fn discoverPeer(rank: u32, world_size: u32, port: u16) ?[4]u8 {
+pub fn discoverPeer(rank: u32, world_size: u32, port: u16, token: []const u8) ?[4]u8 {
     if (world_size < 2) return null;
+    if (!peer_auth.tokenUsable(token)) {
+        std.log.warn("discovery: no usable peer token (AGAVE_PEER_TOKEN / --peer-token, at least {d} chars); refusing unauthenticated discovery", .{peer_auth.min_token_len});
+        return null;
+    }
     // The worker socket is `port + 1`; a base of 65535 has no successor port.
     if (port == std.math.maxInt(u16)) return null;
     // Under a clock override there is no network model: expire the deadline
@@ -87,19 +97,30 @@ pub fn discoverPeer(rank: u32, world_size: u32, port: u16) ?[4]u8 {
     _ = c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
 
     if (rank == 0) {
-        return discoverAsRank0(sock, world_size, port);
+        return discoverAsRank0(sock, world_size, port, token);
     } else {
-        return discoverAsWorker(sock, rank, world_size, port);
+        return discoverAsWorker(sock, rank, world_size, port, token);
     }
 }
 
-/// The beacon rank 0 broadcasts. Workers parse the payload in
+/// The beacon rank 0 broadcasts: prefix, group fields, ':' and the raw
+/// 32-byte discovery tag. Workers parse the payload in
 /// `beaconMatchesThisGroup`, so both ends of the wire format go through here.
-fn formatBeacon(buf: []u8, port: u16, world_size: u32) ?[]const u8 {
-    return std.mem.print(buf, "{s}{d}:{d}", .{ beacon_prefix, port, world_size }) catch null;
+fn formatBeacon(buf: []u8, port: u16, world_size: u32, token: []const u8) ?[]const u8 {
+    var tag: [peer_auth.tag_len]u8 = undefined;
+    peer_auth.discoveryTag(token, port, world_size, &tag);
+    return std.mem.print(buf, "{s}{d}:{d}:{s}", .{ beacon_prefix, port, world_size, &tag }) catch null;
 }
 
-fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
+/// The join a worker unicasts to rank 0: prefix, rank, ':' and the raw
+/// 32-byte join tag.
+fn formatJoin(buf: []u8, port: u16, world_size: u32, rank: u32, token: []const u8) ?[]const u8 {
+    var tag: [peer_auth.tag_len]u8 = undefined;
+    peer_auth.joinTag(token, port, world_size, rank, &tag);
+    return std.mem.print(buf, "{s}{d}:{s}", .{ join_prefix, rank, &tag }) catch null;
+}
+
+fn discoverAsRank0(sock: c_int, world_size: u32, port: u16, token: []const u8) ?[4]u8 {
     // Bind to the rank-0 discovery port to receive responses
     var bind_addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, port),
@@ -132,7 +153,7 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
 
     // Format beacon message
     var beacon: [max_msg_len]u8 = undefined;
-    const beacon_msg = formatBeacon(&beacon, port, world_size) orelse return null;
+    const beacon_msg = formatBeacon(&beacon, port, world_size, token) orelse return null;
 
     std.log.info("discovery: broadcasting on UDP port {d}...", .{port});
 
@@ -148,7 +169,7 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16) ?[4]u8 {
         const n = c.recvfrom(sock, &resp, max_msg_len, 0, @ptrCast(&from_addr), &from_len);
         if (n > 0) {
             const msg = resp[0..@intCast(n)];
-            if (std.mem.startsWith(u8, msg, join_prefix)) {
+            if (joinMatchesThisGroup(msg, port, world_size, token)) {
                 const peer_ip = std.mem.toBytes(from_addr.addr);
                 std.log.info("discovery: peer joined from {d}.{d}.{d}.{d}", .{ peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3] });
                 return peer_ip;
@@ -176,23 +197,35 @@ test "discovery, protocol constants" {
     try @import("std").testing.expectEqual(@as(u32, 30000), discovery_timeout_ms);
     try @import("std").testing.expectEqualStrings("AGAVE-DISCOVER:", beacon_prefix);
     try @import("std").testing.expectEqualStrings("AGAVE-JOIN:", join_prefix);
-    try @import("std").testing.expectEqual(@as(usize, 64), max_msg_len);
+    try @import("std").testing.expectEqual(@as(usize, 80), max_msg_len);
 }
 
 test "discovery, port base of 65535 has no worker socket" {
-    try @import("std").testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 2, std.math.maxInt(u16)));
-    try @import("std").testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 2, std.math.maxInt(u16)));
+    try @import("std").testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 2, std.math.maxInt(u16), test_token));
+    try @import("std").testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 2, std.math.maxInt(u16), test_token));
 }
 
 test "discovery, worker only answers a beacon for its own group" {
     // A TP group and a PP group on one host must not adopt each other's ranks.
-    try std.testing.expect(beaconMatchesThisGroup("49454:2", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("49455:2", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("49454:4", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("49454", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("49454:2:extra", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("not-a-port:2", 49454, 2));
-    try std.testing.expect(!beaconMatchesThisGroup("", 49454, 2));
+    var beacon: [max_msg_len]u8 = undefined;
+    const wire = formatBeacon(&beacon, 49454, 2, test_token) orelse return error.TestFailed;
+    const payload = wire[beacon_prefix.len..];
+    try std.testing.expect(beaconMatchesThisGroup(payload, 49454, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup(payload, 49455, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup(payload, 49454, 4, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup(payload, 49454, 2, "other-token-0123456789"));
+    try std.testing.expect(!beaconMatchesThisGroup("49454:2", 49454, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup("49454:2:extra", 49454, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup("49454", 49454, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup("not-a-port:2", 49454, 2, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup("", 49454, 2, test_token));
+    // Join tags bind rank and group; rank 0 and out-of-range ranks never join.
+    var join_buf: [max_msg_len]u8 = undefined;
+    const join_wire = formatJoin(&join_buf, 49454, 2, 1, test_token) orelse return error.TestFailed;
+    try std.testing.expect(joinMatchesThisGroup(join_wire, 49454, 2, test_token));
+    try std.testing.expect(!joinMatchesThisGroup(join_wire, 49454, 2, "other-token-0123456789"));
+    try std.testing.expect(!joinMatchesThisGroup("AGAVE-JOIN:1", 49454, 2, test_token));
+    try std.testing.expect(!joinMatchesThisGroup(payload, 49454, 2, test_token));
 }
 
 test "msToTimeval splits seconds and microseconds" {
@@ -206,7 +239,7 @@ test "msToTimeval splits seconds and microseconds" {
 
 test "discovery, world_size < 2 returns null" {
     // Single-node (world_size=1) should return null immediately.
-    const result = discoverPeer(0, 1, 8080);
+    const result = discoverPeer(0, 1, 8080, test_token);
     try @import("std").testing.expectEqual(@as(?[4]u8, null), result);
 }
 
@@ -214,10 +247,10 @@ test "discovery times out in virtual time under sim_clock override" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000);
     // world_size >= 2 would otherwise bind UDP and block on SO_RCVTIMEO.
-    const result = discoverPeer(0, 2, 8080);
+    const result = discoverPeer(0, 2, 8080, test_token);
     try std.testing.expectEqual(@as(?[4]u8, null), result);
     try std.testing.expectEqual(@as(i64, 1_000 + discovery_timeout_ms), sim_clock.milliNow());
-    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 2, 8080));
+    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 2, 8080, test_token));
 }
 
 test "discovery, an occupied port fails instead of scanning for peers" {
@@ -235,17 +268,20 @@ test "discovery, an occupied port fails instead of scanning for peers" {
     try std.testing.expect(c.bind(held, @ptrCast(&held_addr), @sizeOf(@TypeOf(held_addr))) == 0);
 
     const start_ms = monoMilli();
-    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 2, discovery_test_port));
+    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 2, discovery_test_port, test_token));
     // Without the bind check this call spins for the whole discovery window.
     try std.testing.expect(monoMilli() - start_ms < discovery_timeout_ms);
 }
 
 test "discovery, beacon message format" {
     // Built by formatBeacon, the same call rank 0 makes: a hand-written format
-    // string here would keep passing after the wire format changed.
+    // string here would keep passing after the wire format changed. The tag
+    // is raw bytes, so pin the prefix, field layout, and tag length instead
+    // of the tag value (covered by the group-match test above).
     var beacon: [max_msg_len]u8 = undefined;
-    const msg = formatBeacon(&beacon, 8080, 2) orelse return error.TestFailed;
-    try std.testing.expectEqualStrings("AGAVE-DISCOVER:8080:2", msg);
+    const msg = formatBeacon(&beacon, 8080, 2, test_token) orelse return error.TestFailed;
+    try std.testing.expect(std.mem.startsWith(u8, msg, "AGAVE-DISCOVER:8080:2:"));
+    try std.testing.expectEqual(beacon_prefix.len + "8080:2:".len + peer_auth.tag_len, msg.len);
 }
 
 test "discovery, a beacon rank 0 sends is one a worker accepts" {
@@ -254,14 +290,14 @@ test "discovery, a beacon rank 0 sends is one a worker accepts" {
     // separator or field-order change on either side makes every worker miss
     // every beacon and silently time out, and neither side is checked alone.
     var beacon: [max_msg_len]u8 = undefined;
-    const sent = formatBeacon(&beacon, 49454, 2) orelse return error.TestFailed;
+    const sent = formatBeacon(&beacon, 49454, 2, test_token) orelse return error.TestFailed;
     try std.testing.expect(std.mem.startsWith(u8, sent, beacon_prefix));
-    try std.testing.expect(beaconMatchesThisGroup(sent[beacon_prefix.len..], 49454, 2));
+    try std.testing.expect(beaconMatchesThisGroup(sent[beacon_prefix.len..], 49454, 2, test_token));
 
     // The pair is matched on both fields, so a worker in a different-sized
     // group on the same host must not adopt this rank 0.
-    try std.testing.expect(!beaconMatchesThisGroup(sent[beacon_prefix.len..], 49454, 3));
-    try std.testing.expect(!beaconMatchesThisGroup(sent[beacon_prefix.len..], 49455, 2));
+    try std.testing.expect(!beaconMatchesThisGroup(sent[beacon_prefix.len..], 49454, 3, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup(sent[beacon_prefix.len..], 49455, 2, test_token));
 }
 
 test "discovery, join message format" {
@@ -272,9 +308,9 @@ test "discovery, join message format" {
 
 test "discovery, function signatures exist" {
     // world_size < 2 must short-circuit without opening sockets.
-    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 0, 8080));
-    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 1, 8080));
-    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 1, 8080));
+    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 0, 8080, test_token));
+    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(0, 1, 8080, test_token));
+    try std.testing.expectEqual(@as(?[4]u8, null), discoverPeer(1, 1, 8080, test_token));
 }
 
 test "discovery, beacon the worker parses is the beacon rank 0 sends" {
@@ -283,23 +319,23 @@ test "discovery, beacon the worker parses is the beacon rank 0 sends" {
     // real formatter and the real parser against each other.
     var buf: [max_msg_len]u8 = undefined;
 
-    const msg = formatBeacon(&buf, 12345, 4).?;
+    const msg = formatBeacon(&buf, 12345, 4, test_token).?;
     try std.testing.expect(std.mem.startsWith(u8, msg, beacon_prefix));
     try std.testing.expect(!std.mem.startsWith(u8, msg, join_prefix));
-    try std.testing.expect(beaconMatchesThisGroup(msg[beacon_prefix.len..], 12345, 4));
+    try std.testing.expect(beaconMatchesThisGroup(msg[beacon_prefix.len..], 12345, 4, test_token));
     // A worker on another port base or world size ignores the same bytes.
-    try std.testing.expect(!beaconMatchesThisGroup(msg[beacon_prefix.len..], 12346, 4));
-    try std.testing.expect(!beaconMatchesThisGroup(msg[beacon_prefix.len..], 12345, 2));
+    try std.testing.expect(!beaconMatchesThisGroup(msg[beacon_prefix.len..], 12346, 4, test_token));
+    try std.testing.expect(!beaconMatchesThisGroup(msg[beacon_prefix.len..], 12345, 2, test_token));
 
     // The largest values a real run can put on the wire still fit the buffer.
-    const widest = formatBeacon(&buf, 65534, std.math.maxInt(u32)).?;
+    const widest = formatBeacon(&buf, 65534, std.math.maxInt(u32), test_token).?;
     try std.testing.expect(widest.len <= max_msg_len);
-    try std.testing.expect(beaconMatchesThisGroup(widest[beacon_prefix.len..], 65534, std.math.maxInt(u32)));
+    try std.testing.expect(beaconMatchesThisGroup(widest[beacon_prefix.len..], 65534, std.math.maxInt(u32), test_token));
 
     // A buffer too small for the message is a formatting failure, not a
     // truncated packet.
     var tiny: [4]u8 = undefined;
-    try std.testing.expect(formatBeacon(&tiny, 1, 1) == null);
+    try std.testing.expect(formatBeacon(&tiny, 1, 1, test_token) == null);
 }
 
 test "discovery, DiscoveredPeer edge addresses" {
@@ -358,25 +394,46 @@ test "fuzz: all discovery functions" {
             const fuzz_rank = smith.valueWithHash(u32, 5);
             const fuzz_world = smith.valueWithHash(u32, 6);
             const fuzz_port = smith.valueWithHash(u16, 7);
-            const result = discoverPeer(fuzz_rank, fuzz_world, fuzz_port);
+            const result = discoverPeer(fuzz_rank, fuzz_world, fuzz_port, test_token);
             try std.testing.expectEqual(@as(?[4]u8, null), result);
         }
     }.f, .{});
 }
 
-/// Parse a beacon payload ("<port>:<world_size>") and report whether it
-/// targets this worker's own discovery group.
-fn beaconMatchesThisGroup(payload: []const u8, port: u16, world_size: u32) bool {
-    var it = std.mem.splitScalar(u8, payload, ':');
-    const port_str = it.first();
-    const ws_str = it.next() orelse return false;
-    if (it.next() != null) return false;
-    const port_val = std.fmt.parseInt(u16, port_str, 10) catch return false;
-    const ws_val = std.fmt.parseInt(u32, ws_str, 10) catch return false;
-    return port_val == port and ws_val == world_size;
+/// Parse a beacon payload ("<port>:<world_size>:<raw tag>") and report
+/// whether it targets this worker's own authenticated discovery group.
+/// The tag is raw bytes (may contain ':'), so split on the first two
+/// separators only and compare the remainder as the tag.
+fn beaconMatchesThisGroup(payload: []const u8, port: u16, world_size: u32, token: []const u8) bool {
+    const first_colon = std.mem.findScalar(u8, payload, ':') orelse return false;
+    const rest = payload[first_colon + 1 ..];
+    const second_colon = std.mem.findScalar(u8, rest, ':') orelse return false;
+    const port_val = std.fmt.parseInt(u16, payload[0..first_colon], 10) catch return false;
+    const ws_val = std.fmt.parseInt(u32, rest[0..second_colon], 10) catch return false;
+    if (port_val != port or ws_val != world_size) return false;
+    const presented = rest[second_colon + 1 ..];
+    if (presented.len != peer_auth.tag_len) return false;
+    var expected: [peer_auth.tag_len]u8 = undefined;
+    peer_auth.discoveryTag(token, port, world_size, &expected);
+    return peer_auth.tagEql(presented, &expected);
 }
 
-fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16) ?[4]u8 {
+/// Parse a join ("AGAVE-JOIN:<rank>:<raw tag>") and report whether it
+/// carries a valid tag for this group. Rank must be a nonzero peer rank.
+fn joinMatchesThisGroup(msg: []const u8, port: u16, world_size: u32, token: []const u8) bool {
+    if (!std.mem.startsWith(u8, msg, join_prefix)) return false;
+    const payload = msg[join_prefix.len..];
+    const colon = std.mem.findScalar(u8, payload, ':') orelse return false;
+    const rank_val = std.fmt.parseInt(u32, payload[0..colon], 10) catch return false;
+    if (rank_val == 0 or rank_val >= world_size) return false;
+    const presented = payload[colon + 1 ..];
+    if (presented.len != peer_auth.tag_len) return false;
+    var expected: [peer_auth.tag_len]u8 = undefined;
+    peer_auth.joinTag(token, port, world_size, rank_val, &expected);
+    return peer_auth.tagEql(presented, &expected);
+}
+
+fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16, token: []const u8) ?[4]u8 {
     // Bind to the beacon listen port (rank 0's base + 1)
     var bind_addr: posix.sockaddr.in = .{
         .port = std.mem.nativeToBig(u16, port + 1),
@@ -409,14 +466,14 @@ fn discoverAsWorker(sock: c_int, rank: u32, world_size: u32, port: u16) ?[4]u8 {
         if (n <= 0) continue;
         const msg = beacon[0..@intCast(n)];
         if (!std.mem.startsWith(u8, msg, beacon_prefix)) continue;
-        if (!beaconMatchesThisGroup(msg[beacon_prefix.len..], port, world_size)) continue;
+        if (!beaconMatchesThisGroup(msg[beacon_prefix.len..], port, world_size, token)) continue;
 
         const peer_ip = std.mem.toBytes(from_addr.addr);
         std.log.info("discovery: found rank 0 at {d}.{d}.{d}.{d}", .{ peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3] });
 
         // Send join response back to rank 0
         var join_msg: [max_msg_len]u8 = undefined;
-        const join = std.mem.print(&join_msg, "{s}{d}", .{ join_prefix, rank }) catch return null;
+        const join = formatJoin(&join_msg, port, world_size, rank, token) orelse return null;
         var reply_addr: posix.sockaddr.in = .{
             .port = std.mem.nativeToBig(u16, port),
             .addr = from_addr.addr,
