@@ -1278,6 +1278,17 @@ fn emitJson(kernel_name: []const u8, be_name: []const u8, timing: Timing, gb_s: 
     var drv_buf: [256]u8 = undefined;
     const dev = escapeJsonString(bench_device_name, &dev_buf);
     const drv = escapeJsonString(bench_driver_version, &drv_buf);
+    // JSON has no NaN/Infinity literal: a broken sample (min_ns=0) makes
+    // spreadPct NaN by design, and formatting it bare makes the line
+    // unparseable by strict readers, which skip the empty-run witness.
+    // Emit null for non-finite rates, keeping the line valid.
+    if (!std.math.isFinite(timing.spreadPct()) or !std.math.isFinite(gb_s) or !std.math.isFinite(gflop_s)) {
+        print(
+            "{{\"mode\":\"kernel\",\"build_mode\":\"{s}\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":null,\"gb_s\":null,\"gflop_s\":null,\"iters\":{d}}}\n",
+            .{ display_mod.build_mode, kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, iters },
+        );
+        return;
+    }
     print(
         "{{\"mode\":\"kernel\",\"build_mode\":\"{s}\",\"kernel\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"ns_min\":{d},\"ns_median\":{d},\"spread_pct\":{d:.1},\"gb_s\":{d:.1},\"gflop_s\":{d:.1},\"iters\":{d}}}\n",
         .{ display_mod.build_mode, kernel_name, be_name, dev, drv, timing.min_ns, timing.median_ns, timing.spreadPct(), gb_s, gflop_s, iters },

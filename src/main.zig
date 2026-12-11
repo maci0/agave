@@ -2417,10 +2417,12 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     // Decode
     var last: u32 = math_ops.argmax(model.getLogits());
     var gen_count: u32 = 0;
+    var decode_failed = false;
     while (gen_count < n_gen) {
         if (isEogToken(last, eog)) break;
         last = model.forward(last) catch |err| {
             eprint("benchmark: decode forward failed: {}\n", .{err});
+            decode_failed = true;
             break;
         };
         last = math_ops.argmax(model.getLogits());
@@ -2434,6 +2436,15 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
     const decode_tps: f64 = if (decode_us > 0) @as(f64, @floatFromInt(gen_count)) / (@as(f64, @floatFromInt(decode_us)) / 1e6) else 0;
     const prefill_ms = @as(f64, @floatFromInt(prefill_us)) / 1000.0;
     const decode_ms = @as(f64, @floatFromInt(decode_us)) / 1000.0;
+
+    // A failed or empty decode must not print success stats first: a
+    // reader parsing the JSON line before checking the exit code would
+    // record a partial run (fewer tokens, same name) as the benchmark.
+    // perf-gate checks the exit code, but other consumers may not.
+    if (decode_failed or gen_count == 0) {
+        eprint("Benchmark: decode did not complete ({d} tokens); refusing to report stats for an incomplete run\n", .{gen_count});
+        return false;
+    }
 
     var buf: [1024]u8 = undefined;
     var dev_buf: [512]u8 = undefined;
@@ -2454,14 +2465,6 @@ fn runBenchmark(model: *Model, tok_state: anytype, allocator: std.mem.Allocator,
             \\
         , .{ n_prompt, prefill_ms, prefill_tps, gen_count, decode_ms, decode_tps, prefill_ms });
     if (msg) |m| _ = std.posix.system.write(stdout_file.handle, m.ptr, m.len) else |_| {}
-    // Zero decode tokens means the timed region did no decode work (first
-    // token already EOG, or the first forward failed). Reporting that as a
-    // successful 0.0 tok/s lets a consumer record or gate a floor any later
-    // run passes; the gate already refuses it, so exit non-zero here too.
-    if (gen_count == 0) {
-        eprint("Benchmark: generated no decode tokens; refusing to report a successful empty run\n", .{});
-        return false;
-    }
     return true;
 }
 

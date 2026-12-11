@@ -48,6 +48,8 @@ echo "DS4 Benchmark Suite, $(date)"
 echo "============================================"
 echo ""
 
+SKIPPED=0
+FAILED=0
 benchmark_model() {
     local name="$1"
     local model="$2"
@@ -59,6 +61,7 @@ benchmark_model() {
     if [[ ! -f "$model" ]]; then
         echo "  SKIP: model not found: $model"
         echo ""
+        SKIPPED=$((SKIPPED + 1))
         return
     fi
     
@@ -71,6 +74,9 @@ benchmark_model() {
     for run in 1 2 3; do
         result=$("${base[@]}" --max-tokens 128 --ctx-size 512 -t 0.0 "Hello" 2>&1 | grep "tok/s" || echo "FAIL")
         echo "    Run $run: $result"
+        if [[ "$result" == "FAIL" ]]; then
+            FAILED=$((FAILED + 1))
+        fi
     done
     
     # Coherence check (t=0.7 for more natural output)
@@ -91,4 +97,12 @@ benchmark_model "MXFP4" "$BLOB_DIR/DeepSeek-V4-Flash-0731-MXFP4-00001-of-00002.g
 
 echo "============================================"
 echo "Done, $(date)"
+if (( SKIPPED > 0 || FAILED > 0 )); then
+    echo "ds4-benchmark: INCOMPLETE: $SKIPPED model(s) skipped, $FAILED speed run(s) failed; figures above are partial and must not be read as the full suite." >&2
+fi
 echo "============================================"
+# A partial suite exits non-zero under set -e callers; a complete suite
+# (3 models, 9 speed runs) exits 0. Skipping every model is incomplete.
+if (( SKIPPED > 0 || FAILED > 0 )); then
+    exit 1
+fi

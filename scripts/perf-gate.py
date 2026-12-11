@@ -88,6 +88,31 @@ def find_root() -> Path:
     sys.exit("perf-gate: no build.zig.zon found above this script")
 
 
+# Flags the gate itself sets on every generated command. `args` are appended
+# after them and the CLI parser keeps the last value (`options.put` in
+# src/cli.zig), so an `args` entry naming one of these would silently
+# redefine the gated run: `--seed 7` in args replaces the determinism
+# seed, `--backend cpu` replaces the entry backend, `--benchmark` in a
+# greedy run replaces generation with the benchmark. Refuse them at load
+# instead of letting recorded args change what the verdict measures. Both
+# `--flag value` and `--flag=value` forms are refused, as are the short
+# forms where they name the same option (`-t`, `-n`).
+GATE_OWNED_FLAGS = frozenset(
+    {
+        "--benchmark",
+        "--json",
+        "--backend",
+        "--seed",
+        "--sim-clock-ms",
+        "--quiet",
+        "-t",
+        "-n",
+        "--temperature",
+        "--max-tokens",
+    }
+)
+
+
 class GateError(Exception):
     """The gate could not run, as opposed to running and finding a regression."""
 
@@ -159,6 +184,14 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
             args_value = entry["args"]
             if not isinstance(args_value, list) or not all(isinstance(a, str) for a in args_value):
                 raise GateError(f"{path}: entry {entry['name']!r}: args must be an array of strings")
+            for arg in args_value:
+                flag = arg.split("=", 1)[0]
+                if flag in GATE_OWNED_FLAGS:
+                    raise GateError(
+                        f"{path}: entry {entry['name']!r}: args {arg!r} redefines a gate-owned flag "
+                        f"({flag}); the gate sets it itself, so this entry would measure different "
+                        "work than its name and baseline claim"
+                    )
     return entries
 
 
@@ -529,9 +562,29 @@ def main() -> int:
         print(f"perf-gate: {name}: {decode_tps:.1f} tok/s{shown}")
 
     if args.update_baselines:
+        # Refuse to record a mixed set: writing measured entries beside
+        # stale baselines for skipped ones produces a file that reads as
+        # freshly recorded everywhere while half its numbers name another
+        # machine/day. Fail without writing, like a failed entry.
+        if skipped:
+            for note in skipped:
+                print(f"perf-gate: skipped {note}", file=sys.stderr)
+            print(
+                "perf-gate: --update-baselines refused: entries were skipped; "
+                "refusing to write a partially refreshed baselines file",
+                file=sys.stderr,
+            )
+            return 1
         for entry in entries:
             if entry["name"] in measured:
                 entry["decode_tps"] = round(measured[entry["name"]], 1)
+            elif entry["name"] not in measured:
+                # Unmeasured and unskipped can only mean it failed above;
+                # rewriting it unchanged beside fresh numbers would hide
+                # that. The failures list below already exits 1; do not
+                # write at all in that case.
+                print(f"perf-gate: {entry['name']}: no measurement; refusing to write baselines", file=sys.stderr)
+                return 1
         baselines_path.write_text(json.dumps({"entries": entries}, indent=2) + "\n", encoding="utf-8")
         print(f"perf-gate: wrote {len(measured)} measured baselines to {BASELINES}")
         for note in skipped:
@@ -544,6 +597,15 @@ def main() -> int:
 
     for note in skipped:
         print(f"perf-gate: skipped {note}")
+    if skipped and measured:
+        # Mixed run: measured entries held, but skipped entries verified
+        # nothing. Exit stays 0 (documented: machines without models must
+        # not fail builds), but the verdict must not read as a full pass.
+        print(
+            f"perf-gate: WARNING {len(skipped)} of {len(entries)} entries skipped (unverified); "
+            f"{len(measured)} measured entries held",
+            file=sys.stderr,
+        )
     if skipped and not measured:
         # Every entry skipped. Saying "passed" here would be a faked zero.
         print("perf-gate: no entry could run on this machine; nothing was verified")
