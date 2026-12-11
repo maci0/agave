@@ -1566,6 +1566,151 @@ test "optimalK returns configured k without sufficient data" {
     try std.testing.expectEqual(@as(u32, 3), optimal);
 }
 
+test "logSoftmax and sampleResidual lanes keep scalar bits" {
+    // logSoftmax reduces max/sum over 8 lanes then the tail and subtracts
+    // one offset per lane; sampleResidual builds max(0, p - exp(q)) per
+    // lane and sums lanes then the tail. Speculative decoding feeds both
+    // from target/draft probabilities at vocab size, so pin them to scalar
+    // references mirroring that association, every lane as integer bits.
+    // Sizes straddle 8 including a short batch; -0 and extreme logits in.
+    const allocator = std.testing.allocator;
+    const sameBits = struct {
+        fn f(want: f32, got: f32) bool {
+            return (std.math.isNan(want) and std.math.isNan(got)) or
+                @as(u32, @bitCast(want)) == @as(u32, @bitCast(got));
+        }
+    }.f;
+    const dims = [_]usize{ 1, 2, 7, 8, 9, 17, 100 };
+    for (dims) |n| {
+        var prng = std.Random.DefaultPrng.init(4417);
+        const rand = prng.random();
+        const base = try allocator.alloc(f32, n);
+        defer allocator.free(base);
+        for (base) |*x| {
+            x.* = switch (rand.int(u8) % 10) {
+                0 => -0.0,
+                1 => 0.0,
+                2 => -100.0,
+                3 => 100.0,
+                else => rand.float(f32) * 40.0 - 20.0,
+            };
+        }
+        // logSoftmax reference
+        {
+            const got = try allocator.alloc(f32, n);
+            defer allocator.free(got);
+            @memcpy(got, base);
+            logSoftmax(got);
+            const want = try allocator.alloc(f32, n);
+            defer allocator.free(want);
+            @memcpy(want, base);
+            const V8 = @Vector(8, f32);
+            var max_v: V8 = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) max_v = @max(max_v, @as(V8, want[i..][0..8].*));
+            var max_val = @reduce(.Max, max_v);
+            while (i < n) : (i += 1) max_val = @max(max_val, want[i]);
+            if (max_val == -std.math.inf(f32)) {
+                const uniform = -@log(@as(f32, @floatFromInt(n)));
+                @memset(want, uniform);
+            } else {
+                const mv: V8 = @splat(max_val);
+                var sum_v: V8 = @splat(@as(f32, 0.0));
+                i = 0;
+                while (i + 8 <= n) : (i += 8) sum_v += @exp(@as(V8, want[i..][0..8].*) - mv);
+                var sum_exp = @reduce(.Add, sum_v);
+                while (i < n) : (i += 1) sum_exp += @exp(want[i] - max_val);
+                const offset = max_val + @log(sum_exp + log_softmax_eps);
+                const ov: V8 = @splat(offset);
+                i = 0;
+                while (i + 8 <= n) : (i += 8) want[i..][0..8].* = @as(V8, want[i..][0..8].*) - ov;
+                while (i < n) : (i += 1) want[i] -= offset;
+            }
+            for (want, got) |w, g| try std.testing.expect(sameBits(w, g));
+        }
+        // sampleResidual reference: buf aliases target (caller contract)
+        {
+            const tp = try allocator.alloc(f32, n);
+            defer allocator.free(tp);
+            const dl = try allocator.alloc(f32, n);
+            defer allocator.free(dl);
+            var s: f32 = 0;
+            for (0..n) |j| {
+                tp[j] = rand.float(f32);
+                s += tp[j];
+            }
+            for (tp) |*x| x.* /= s;
+            for (dl) |*x| x.* = rand.float(f32) * 12.0 - 12.0;
+            const buf_got = try allocator.alloc(f32, n);
+            defer allocator.free(buf_got);
+            const buf_want = try allocator.alloc(f32, n);
+            defer allocator.free(buf_want);
+            var prng2 = std.Random.DefaultPrng.init(2024);
+            const tok_got = sampleResidual(tp, dl, @intCast(n), prng2.random(), buf_got);
+            // Reference with a fresh identically seeded rng: same draw.
+            const V8 = @Vector(8, f32);
+            var sum_v: V8 = @splat(@as(f32, 0.0));
+            var best: u32 = 0;
+            var best_p: f32 = -1.0;
+            var k: usize = 0;
+            const abuf = buf_want;
+            while (k + 8 <= n) : (k += 8) {
+                const p: V8 = tp[k..][0..8].*;
+                const chunk_max = @reduce(.Max, p);
+                if (chunk_max > best_p) {
+                    for (0..8) |j| {
+                        if (tp[k + j] > best_p) {
+                            best_p = tp[k + j];
+                            best = @intCast(k + j);
+                        }
+                    }
+                }
+                const qv = @exp(@as(V8, dl[k..][0..8].*));
+                const diff = @max(@as(V8, @splat(@as(f32, 0.0))), p - qv);
+                abuf[k..][0..8].* = diff;
+                sum_v += diff;
+            }
+            var sum = @reduce(.Add, sum_v);
+            while (k < n) : (k += 1) {
+                if (tp[k] > best_p) {
+                    best_p = tp[k];
+                    best = @intCast(k);
+                }
+                const diff = @max(@as(f32, 0.0), tp[k] - @exp(dl[k]));
+                abuf[k] = diff;
+                sum += diff;
+            }
+            var prng3 = std.Random.DefaultPrng.init(2024);
+            var tok_want: u32 = undefined;
+            if (sum <= 0) {
+                tok_want = best;
+            } else {
+                var r = prng3.random().float(f32) * sum;
+                tok_want = @intCast(n - 1);
+                for (0..n) |j| {
+                    r -= abuf[j];
+                    if (r <= 0) {
+                        tok_want = @intCast(j);
+                        break;
+                    }
+                }
+            }
+            try std.testing.expectEqual(tok_want, tok_got);
+            for (buf_want, buf_got) |w, g| try std.testing.expect(sameBits(w, g));
+        }
+    }
+    // All -inf logSoftmax: uniform fill.
+    {
+        const n: usize = 9;
+        const got = try allocator.alloc(f32, n);
+        defer allocator.free(got);
+        for (got) |*x| x.* = -std.math.inf(f32);
+        logSoftmax(got);
+        const uniform = -@log(@as(f32, 9.0));
+        for (got) |g| try std.testing.expect(sameBits(uniform, g));
+    }
+}
+
 test "logSoftmax produces valid log-probabilities" {
     var logits = [_]f32{ 1.0, 2.0, 3.0 };
     logSoftmax(&logits);

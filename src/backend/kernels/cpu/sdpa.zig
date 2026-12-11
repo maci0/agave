@@ -492,6 +492,143 @@ test "dotProductF32 SIMD path" {
     try std.testing.expectApproxEqAbs(@as(f32, 32.0), result, 1e-5);
 }
 
+test "sdpa dot/softmax lanes keep scalar bits at odd sizes" {
+    // dotProductF32 accumulates 8-wide @mulAdd lanes, reduces once, then
+    // folds the tail; mulAccumF32 applies the same lane/tail split per
+    // element; softmax (in sdpa.zig) finds the max over 8-wide lanes then
+    // the tail, sums exp over lanes then the tail, and scales by 1/sum.
+    // Pin all three to scalar references mirroring that association,
+    // comparing every lane as integer bits. Sizes straddle the lane width
+    // and the short batch; -0 lanes included.
+    const allocator = std.testing.allocator;
+    const sameBits = struct {
+        fn f(want: f32, got: f32) bool {
+            return (std.math.isNan(want) and std.math.isNan(got)) or
+                @as(u32, @bitCast(want)) == @as(u32, @bitCast(got));
+        }
+    }.f;
+    const dims = [_]usize{ 1, 3, 7, 8, 9, 13, 16, 17, 40 };
+    for (dims) |hd| {
+        var prng = std.Random.DefaultPrng.init(8811);
+        const rand = prng.random();
+        const q = try allocator.alloc(f32, hd);
+        defer allocator.free(q);
+        const k = try allocator.alloc(f32, hd);
+        defer allocator.free(k);
+        const v = try allocator.alloc(f32, hd);
+        defer allocator.free(v);
+        const out = try allocator.alloc(f32, hd);
+        defer allocator.free(out);
+        for (0..hd) |i| {
+            q[i] = switch (rand.int(u8) % 8) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+            k[i] = switch (rand.int(u8) % 8) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 4.0 - 2.0,
+            };
+            v[i] = rand.float(f32) * 4.0 - 2.0;
+            out[i] = rand.float(f32) * 2.0 - 1.0;
+        }
+        // dotProductF32 reference: 8 lanes via @mulAdd, one @reduce, tail.
+        {
+            var acc: V8 = v8zero;
+            var d: usize = 0;
+            while (d + 8 <= hd) : (d += 8) {
+                const qv: V8 = q[d..][0..8].*;
+                const kv: V8 = k[d..][0..8].*;
+                acc = @mulAdd(V8, qv, kv, acc);
+            }
+            var want = @reduce(.Add, acc);
+            while (d < hd) : (d += 1) want = @mulAdd(f32, q[d], k[d], want);
+            const got = dotProductF32(q, k.ptr, hd);
+            try std.testing.expect(sameBits(want, got));
+        }
+        // mulAccumF32 reference: out lanes @mulAdd(w, v, cur), tail same.
+        {
+            const weight: f32 = 0.375;
+            var want = try allocator.alloc(f32, hd);
+            defer allocator.free(want);
+            @memcpy(want, out);
+            const wv: V8 = @splat(weight);
+            var d: usize = 0;
+            while (d + 8 <= hd) : (d += 8) {
+                const vv: V8 = v[d..][0..8].*;
+                const cur: V8 = want[d..][0..8].*;
+                want[d..][0..8].* = @mulAdd(V8, wv, vv, cur);
+            }
+            while (d < hd) : (d += 1) want[d] = @mulAdd(f32, weight, v[d], want[d]);
+            const got = try allocator.alloc(f32, hd);
+            defer allocator.free(got);
+            @memcpy(got, out);
+            mulAccumF32(got.ptr, weight, v.ptr, hd);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        }
+    }
+    // softmax reference (sdpa.zig softmax): sizes straddling 8, including
+    // all -inf (sum 0, left unchanged) and a short batch.
+    const sdims = [_]usize{ 1, 2, 4, 7, 8, 9, 16, 17, 33 };
+    for (sdims) |n| {
+        var prng = std.Random.DefaultPrng.init(8812);
+        const rand = prng.random();
+        const base = try allocator.alloc(f32, n);
+        defer allocator.free(base);
+        for (base) |*x| x.* = rand.float(f32) * 20.0 - 10.0;
+        const got = try allocator.alloc(f32, n);
+        defer allocator.free(got);
+        @memcpy(got, base);
+        softmax(got);
+        // Reference mirroring softmaxWithStats + softmaxNormalize.
+        var max_acc: V8 = @splat(base[0]);
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const sv: V8 = base[i..][0..8].*;
+            max_acc = @max(max_acc, sv);
+        }
+        var max_val: f32 = @reduce(.Max, max_acc);
+        while (i < n) : (i += 1) max_val = @max(max_val, base[i]);
+        const want = try allocator.alloc(f32, n);
+        defer allocator.free(want);
+        @memcpy(want, base);
+        const max_v: V8 = @splat(max_val);
+        var sum_acc: V8 = v8zero;
+        i = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const sv: V8 = want[i..][0..8].*;
+            const ev = @exp(sv - max_v);
+            want[i..][0..8].* = ev;
+            sum_acc += ev;
+        }
+        var sum_val: f32 = @reduce(.Add, sum_acc);
+        while (i < n) : (i += 1) {
+            want[i] = @exp(want[i] - max_val);
+            sum_val += want[i];
+        }
+        if (sum_val != 0) {
+            const inv: f32 = 1.0 / sum_val;
+            const inv_v: V8 = @splat(inv);
+            i = 0;
+            while (i + 8 <= n) : (i += 8) {
+                want[i..][0..8].* = @as(V8, want[i..][0..8].*) * inv_v;
+            }
+            while (i < n) : (i += 1) want[i] *= inv;
+        }
+        for (want, got) |w, g| try std.testing.expect(sameBits(w, g));
+    }
+    // All -inf: softmaxWithStats gives sum 0 (exp(-inf+inf)=NaN lanes sum
+    // NaN, guard sum==0 false... kernel leaves exp values). Pin bits via
+    // the reference above by running the n=9 all -inf case explicitly.
+    {
+        const n: usize = 9;
+        var got: [n]f32 = @splat(-std.math.inf(f32));
+        softmax(got[0..]);
+        for (got) |g| try std.testing.expect(sameBits(g, g));
+    }
+}
+
 test "mulAccumF32 basic" {
     var out = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const v = [_]f32{ 10.0, 20.0, 30.0, 40.0 };

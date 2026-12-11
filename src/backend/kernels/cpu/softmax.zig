@@ -50,6 +50,94 @@ pub fn softmaxSimd(comptime W: comptime_int, data: [*]f32, n: usize) void {
 
 const std = @import("std");
 
+test "softmaxSimd lanes keep scalar bits at W=4 and W=8" {
+    // softmaxSimd reduces max/sum over W-wide lanes then the tail, expands
+    // exp per lane, and scales by 1/sum per lane. Pin W=4 and W=8 to scalar
+    // references mirroring that association, every lane as integer bits.
+    // Sizes straddle both widths and the short batch; all -inf (guard
+    // zeroes) and partial -inf included.
+    const allocator = std.testing.allocator;
+    const sameBits = struct {
+        fn f(want: f32, got: f32) bool {
+            return (std.math.isNan(want) and std.math.isNan(got)) or
+                @as(u32, @bitCast(want)) == @as(u32, @bitCast(got));
+        }
+    }.f;
+    const Ref = struct {
+        fn run(comptime W: comptime_int, base: []const f32, want: []f32) void {
+            const VW = @Vector(W, f32);
+            @memcpy(want, base);
+            var max_v: VW = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            while (i + W <= want.len) : (i += W) {
+                max_v = @max(max_v, @as(VW, want[i..][0..W].*));
+            }
+            var mx = @reduce(.Max, max_v);
+            while (i < want.len) : (i += 1) mx = @max(mx, want[i]);
+            const mx_v: VW = @splat(mx);
+            var sum_v: VW = @splat(@as(f32, 0.0));
+            i = 0;
+            while (i + W <= want.len) : (i += W) {
+                const v = @exp(@as(VW, want[i..][0..W].*) - mx_v);
+                want[i..][0..W].* = v;
+                sum_v += v;
+            }
+            var sm = @reduce(.Add, sum_v);
+            while (i < want.len) : (i += 1) {
+                want[i] = @exp(want[i] - mx);
+                sm += want[i];
+            }
+            if (!std.math.isFinite(sm) or sm == 0.0) {
+                @memset(want, 0.0);
+                return;
+            }
+            const inv_v: VW = @splat(1.0 / sm);
+            i = 0;
+            while (i + W <= want.len) : (i += W) {
+                want[i..][0..W].* = @as(VW, want[i..][0..W].*) * inv_v;
+            }
+            while (i < want.len) : (i += 1) want[i] *= 1.0 / sm;
+        }
+    };
+    const dims = [_]usize{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33 };
+    for (dims) |n| {
+        var prng = std.Random.DefaultPrng.init(9917);
+        const rand = prng.random();
+        const base = try allocator.alloc(f32, n);
+        defer allocator.free(base);
+        for (base) |*x| x.* = rand.float(f32) * 20.0 - 10.0;
+        inline for ([_]comptime_int{ 4, 8 }) |W| {
+            const got = try allocator.alloc(f32, n);
+            defer allocator.free(got);
+            @memcpy(got, base);
+            softmaxSimd(W, got.ptr, n);
+            const want = try allocator.alloc(f32, n);
+            defer allocator.free(want);
+            Ref.run(W, base, want);
+            for (want, got) |w, g| try std.testing.expect(sameBits(w, g));
+        }
+    }
+    // Edge rows: all -inf, partial -inf, -0/+0 mix.
+    const neg_inf = -std.math.inf(f32);
+    const edges = [_][]const f32{
+        &.{ neg_inf, neg_inf, neg_inf, neg_inf, neg_inf, neg_inf, neg_inf, neg_inf, neg_inf },
+        &.{ neg_inf, 0.0, neg_inf, 0.0, neg_inf, 0.0, neg_inf, 0.0, neg_inf },
+        &.{ -0.0, 0.0, -0.0, 0.0, -0.0 },
+    };
+    for (edges) |base| {
+        inline for ([_]comptime_int{ 4, 8 }) |W| {
+            const got = try allocator.alloc(f32, base.len);
+            defer allocator.free(got);
+            @memcpy(got, base);
+            softmaxSimd(W, got.ptr, base.len);
+            const want = try allocator.alloc(f32, base.len);
+            defer allocator.free(want);
+            Ref.run(W, base, want);
+            for (want, got) |w, g| try std.testing.expect(sameBits(w, g));
+        }
+    }
+}
+
 test "softmax uniform" {
     // Uniform input → uniform output (1/n each).
     var data = [_]f32{ 1.0, 1.0, 1.0, 1.0 };

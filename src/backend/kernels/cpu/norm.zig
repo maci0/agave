@@ -338,6 +338,137 @@ test "fuzz: all norm functions" {
     }.f, .{});
 }
 
+test "norm lanes keep scalar bits at every unroll and tail size" {
+    // Each norm kernel accumulates sum-of-squares in four 8-wide partial
+    // sums (one per 8 lane group, stepping 32), folds the leftover 8-wide
+    // chunks into acc0, reduces acc0+acc1+acc2+acc3 once, then folds the
+    // scalar tail. Pin the four functions to a scalar reference built with
+    // that association, comparing every lane as integer bits (NaN payload
+    // excluded: any NaN equals any NaN; -0 kept distinct). Sizes straddle
+    // the 32-wide unroll, the 8-wide remainder and the scalar tail.
+    const allocator = std.testing.allocator;
+    const dims = [_]usize{ 1, 3, 7, 8, 9, 16, 31, 32, 33, 40, 63, 64, 65, 96, 100 };
+    const eps: f32 = 1e-6;
+    for (dims) |n| {
+        var prng = std.Random.DefaultPrng.init(7717);
+        const rand = prng.random();
+        const input = try allocator.alloc(f32, n);
+        defer allocator.free(input);
+        const weight = try allocator.alloc(f32, n);
+        defer allocator.free(weight);
+        const b = try allocator.alloc(f32, n);
+        defer allocator.free(b);
+        for (0..n) |i| {
+            input[i] = switch (rand.int(u8) % 8) {
+                0 => 0.0,
+                1 => -0.0,
+                else => rand.float(f32) * 6.0 - 3.0,
+            };
+            weight[i] = rand.float(f32) * 2.0 + 0.25;
+            b[i] = rand.float(f32) * 4.0 - 2.0;
+        }
+        // Scalar sum-of-squares with the kernels' 4-accumulator association
+        // over @mulAdd terms, @reduce(.Add) over the lane sums of
+        // acc0+acc1+acc2+acc3, then the tail folded in order.
+        const sumSq = struct {
+            fn f(x: []const f32, nn: usize) f32 {
+                var acc: [4]V8 = @splat(v8zero);
+                var i: usize = 0;
+                while (i + 32 <= nn) : (i += 32) {
+                    for (0..4) |k| {
+                        const v: V8 = x[i + k * 8 ..][0..8].*;
+                        acc[k] = @mulAdd(V8, v, v, acc[k]);
+                    }
+                }
+                while (i + 8 <= nn) : (i += 8) {
+                    const v: V8 = x[i..][0..8].*;
+                    acc[0] = @mulAdd(V8, v, v, acc[0]);
+                }
+                var ss = @reduce(.Add, acc[0] + acc[1] + acc[2] + acc[3]);
+                while (i < nn) : (i += 1) ss = @mulAdd(f32, x[i], x[i], ss);
+                return ss;
+            }
+        }.f;
+        const sameBits = struct {
+            fn f(want: f32, got: f32) bool {
+                return (std.math.isNan(want) and std.math.isNan(got)) or
+                    @as(u32, @bitCast(want)) == @as(u32, @bitCast(got));
+            }
+        }.f;
+
+        // rmsNorm
+        {
+            const out = try allocator.alloc(f32, n);
+            defer allocator.free(out);
+            for (out) |*v| v.* = 777.0;
+            rmsNorm(input.ptr, weight.ptr, out.ptr, n, eps);
+            const inv: f32 = 1.0 / @sqrt(sumSq(input, n) / @as(f32, @floatFromInt(n)) + eps);
+            for (0..n) |i| try std.testing.expect(sameBits(input[i] * inv * weight[i], out[i]));
+        }
+        // addRmsNorm: a becomes a+b in place, then normalized.
+        {
+            const a_got = try allocator.alloc(f32, n);
+            defer allocator.free(a_got);
+            const a_want = try allocator.alloc(f32, n);
+            defer allocator.free(a_want);
+            const out = try allocator.alloc(f32, n);
+            defer allocator.free(out);
+            @memcpy(a_got, input);
+            for (out) |*v| v.* = 777.0;
+            addRmsNorm(a_got.ptr, b.ptr, weight.ptr, out.ptr, n, eps);
+            for (0..n) |i| a_want[i] = input[i] + b[i];
+            const inv: f32 = 1.0 / @sqrt(sumSq(a_want, n) / @as(f32, @floatFromInt(n)) + eps);
+            for (0..n) |i| {
+                try std.testing.expect(sameBits(a_want[i], a_got[i]));
+                try std.testing.expect(sameBits(a_want[i] * inv * weight[i], out[i]));
+            }
+        }
+        // rmsNormAdd: b += rmsNorm(a, weight)
+        {
+            const b_got = try allocator.alloc(f32, n);
+            defer allocator.free(b_got);
+            @memcpy(b_got, b);
+            rmsNormAdd(input.ptr, weight.ptr, b_got.ptr, n, eps);
+            const inv: f32 = 1.0 / @sqrt(sumSq(input, n) / @as(f32, @floatFromInt(n)) + eps);
+            var bi: usize = 0;
+            while (bi + 8 <= n) : (bi += 8) {
+                const av: V8 = input[bi..][0..8].*;
+                const wv: V8 = weight[bi..][0..8].*;
+                const bv: V8 = b[bi..][0..8].*;
+                const got_v: V8 = b_got[bi..][0..8].*;
+                const want_v: V8 = bv + av * wv * @as(V8, @splat(inv));
+                var want_arr: [8]f32 = want_v;
+                var got_arr: [8]f32 = got_v;
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_arr), std.mem.sliceAsBytes(&got_arr));
+            }
+            while (bi < n) : (bi += 1) {
+                var want_b = b[bi];
+                want_b += input[bi] * inv * weight[bi];
+                try std.testing.expect(sameBits(want_b, b_got[bi]));
+            }
+        }
+        // l2Norm: x /= sqrt(ss + eps), in place.
+        {
+            const x_got = try allocator.alloc(f32, n);
+            defer allocator.free(x_got);
+            @memcpy(x_got, input);
+            l2Norm(x_got.ptr, n, eps);
+            const inv: f32 = 1.0 / @sqrt(sumSq(input, n) + eps);
+            const want = try allocator.alloc(f32, n);
+            defer allocator.free(want);
+            @memcpy(want, input);
+            const inv_v: V8 = @splat(inv);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const xv: V8 = want[i..][0..8].*;
+                want[i..][0..8].* = xv * inv_v;
+            }
+            while (i < n) : (i += 1) want[i] *= inv;
+            for (want, x_got) |w, g| try std.testing.expect(sameBits(w, g));
+        }
+    }
+}
+
 test "rmsNorm large input exercises 4x unroll" {
     // n=64: exercises the 4x unrolled path (64 / 32 = 2 full iterations)
     var input: [64]f32 = undefined;
