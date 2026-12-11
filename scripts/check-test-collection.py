@@ -145,7 +145,7 @@ def main() -> int:
         count = test_count(path)
         if not count or rel in seen:
             continue
-        if rel.startswith("tests/test_") or rel.startswith("tests/models/test_"):
+        if rel.startswith(("tests/test_", "tests/models/test_")):
             continue
         orphans.append(f"{rel} ({count} test{'s' if count != 1 else ''})")
     if exempt:

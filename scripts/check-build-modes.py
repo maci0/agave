@@ -137,7 +137,6 @@ def _python_violations(text: str, rel: str) -> list[str] | None:
         snippet = " ".join(snippet.split())[:120]
         if len(parts) >= 2 and parts[0] == "zig" and parts[1] == "test" and not has_mode(" ".join(parts)):
             errors.append(f"{rel}:{lineno}: bare zig test argv defaults to Debug; name -OReleaseSafe: {snippet}")
-        joined = " ".join(parts)
         if any(flag in p for p in parts for flag in TIMING_FLAGS) and DEBUG_BINARY in parts[0]:
             errors.append(
                 f"{rel}:{lineno}: timing flag with {DEBUG_BINARY} (ReleaseSafe), "

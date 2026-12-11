@@ -26,7 +26,7 @@ zig build --help     # all steps
 `zig build doctor` checks those pins (`.zigversion`, `package.json`, `ruff.toml`) and JS dependencies, printing one line per tool plus optional CI-only tools. It is a probe, not a gate (exits 0).
 
 Before a PR, run `zig build ci` (local half of blocking `ci-pass`):
-- `check`: fmt-check, docs hygiene, pin consistency, Zig unit tests, and Python unit tests (`zig build test-python`); needs Python 3.11+ and uv.
+- `check`: fmt-check, docs hygiene, pin consistency, third-party notices, SBOM check, test-collection, build-modes, Zig unit tests, Python unit tests (`zig build test-python`), and conversation store backup self-test; needs Python 3.11+ and uv.
 - `lint-web`: oxlint, tsc, web artifact freshness, and the oxlint `ignorePatterns` ratchet (blocking TypeScript job; needs bun 1.4.2, Java 11+, Node 22+).
 - `lint-shell`: shellcheck (blocking shell job).
 - `lint-python`: `ruff check` and `ruff format --check` (blocking Python job).
@@ -399,8 +399,9 @@ Notes:
 zig build ci
 
 # Local CI gate (format + docs hygiene + pin consistency + third-party notices +
-# unit tests + Python unit tests + conversation store backup self-test). Needs
-# Python 3.11+ and uv (check-pins lock freshness); run this before pushing.
+# SBOM check + test-collection + build-modes + unit tests + Python unit tests +
+# conversation store backup self-test). Needs Python 3.11+ and uv
+# (check-pins lock freshness); run this before pushing.
 zig build check
 
 # Web TypeScript (blocking CI job lint-web). Needs bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (vnu) + Node 22+ (oxlint plugin tests).

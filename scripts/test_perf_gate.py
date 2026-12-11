@@ -176,7 +176,6 @@ class LoadBaselines(unittest.TestCase):
             self.assertIn("decode_tps", str(caught.exception))
             self.assertIn("not finite", str(caught.exception))
 
-
     def test_gate_owned_flag_in_args_is_a_gate_error(self) -> None:
         # args are appended after the gate's own flags and the CLI keeps
         # the last value, so `--seed 7` in args silently replaces the
@@ -196,6 +195,7 @@ class LoadBaselines(unittest.TestCase):
             entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": ["--kv-type", "turbo4"]}]
             path.write_text(json.dumps({"entries": entries}))
             self.assertEqual(len(perf_gate.load_baselines(path)), 1)
+
 
 class CheckEntry(unittest.TestCase):
     ENTRY: ClassVar[dict[str, Any]] = {
@@ -559,7 +559,6 @@ class MainUpdateBaselines(unittest.TestCase):
             # as if it were one recording.
             self.assertEqual(path.read_text(), before)
 
-
     def test_update_baselines_refuses_mixed_skip_set_without_writing(self) -> None:
         # Writing fresh numbers beside stale baselines for skipped entries
         # produces a file that reads as recorded everywhere. Refuse the
@@ -569,17 +568,23 @@ class MainUpdateBaselines(unittest.TestCase):
             (root / "build.zig.zon").write_text("")
             (root / "benchmarks").mkdir()
             path = root / "benchmarks" / "baselines.json"
-            original = json.dumps({"entries": [
-                {"name": "ran", "model": "m.gguf", "backend": "cpu", "decode_tps": 42.0},
-                {"name": "gone", "model": "absent.gguf", "backend": "cpu", "decode_tps": 99.0},
-            ]})
+            original = json.dumps(
+                {
+                    "entries": [
+                        {"name": "ran", "model": "m.gguf", "backend": "cpu", "decode_tps": 42.0},
+                        {"name": "gone", "model": "absent.gguf", "backend": "cpu", "decode_tps": 99.0},
+                    ]
+                }
+            )
             path.write_text(original)
             (root / "m.gguf").write_text("")
             binary = root / perf_gate.BINARY
             binary.parent.mkdir(parents=True)
             binary.write_text("")
+
             def fake(binary_, entry, root_, tol):
                 return entry["name"], 100.0, []
+
             with (
                 patch.object(perf_gate, "find_root", return_value=root),
                 patch.object(perf_gate, "check_entry", side_effect=fake),
@@ -587,6 +592,7 @@ class MainUpdateBaselines(unittest.TestCase):
             ):
                 self.assertEqual(perf_gate.main(), 1)
             self.assertEqual(path.read_text(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

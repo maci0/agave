@@ -658,10 +658,17 @@ def run_inference(
                 # as fastest. Store no reading instead, status error below
                 # via the same refusal path as a wrong build mode.
                 tps_value = result.tokens_per_sec
-                if isinstance(tps_value, bool) or not isinstance(tps_value, (int, float)) or not math.isfinite(tps_value):
+                if (
+                    isinstance(tps_value, bool)
+                    or not isinstance(tps_value, (int, float))
+                    or not math.isfinite(tps_value)
+                ):
                     result.tokens_per_sec = 0.0
                     result.status = "error"
-                    result.error_message = f"refusing non-finite tok_per_sec {data.get('tok_per_sec')!r} ({AGAVE_BIN}); no reading recorded"
+                    result.error_message = (
+                        f"refusing non-finite tok_per_sec {data.get('tok_per_sec')!r} "
+                        f"({AGAVE_BIN}); no reading recorded"
+                    )
                 # A tok/s figure is only comparable from the shipped mode.
                 # perf-gate.py already refuses other modes for --benchmark;
                 # the generic --json path must refuse too, or a debug build
@@ -766,17 +773,16 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
         result.status = "pass" if proc.returncode == 0 else "fail"
         if proc.returncode != 0:
             result.error_message = _truncate(result.raw_output, 500)
+        # agave-bench timestamps its own build mode on every JSON line
+        # and warns on stderr outside ReleaseFast; a non-shipped mode
+        # must not read as a passing shipped-mode figure here either.
+        # The text parser below finds no build_mode token, so refuse
+        # on the warning instead of recording the numbers.
+        elif "not ReleaseFast" in result.raw_output:
+            result.status = "error"
+            result.error_message = _truncate(result.raw_output, 500)
         else:
-            # agave-bench timestamps its own build mode on every JSON line
-            # and warns on stderr outside ReleaseFast; a non-shipped mode
-            # must not read as a passing shipped-mode figure here either.
-            # The text parser below finds no build_mode token, so refuse
-            # on the warning instead of recording the numbers.
-            if "not ReleaseFast" in result.raw_output:
-                result.status = "error"
-                result.error_message = _truncate(result.raw_output, 500)
-            else:
-                result.metrics = _parse_bench_output(result.raw_output)
+            result.metrics = _parse_bench_output(result.raw_output)
     except subprocess.TimeoutExpired:
         result.status = "timeout"
         result.error_message = f"Timed out after {timeout}s"

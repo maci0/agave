@@ -380,7 +380,7 @@ All quant formats supported on all backends: Q8_0 (GPU), Q4_0/Q4_K/Q5_K/Q6_K (GP
 - **Zig 0.17.1** (pin in `.zigversion`; must match `build.zig.zon` `.minimum_zig_version`). Download: https://ziglang.org/download/
 - macOS (Metal backend) / Linux (Vulkan, CUDA, ROCm) / CPU and WebGPU backends on the CI-tested Linux and macOS targets below (no Windows support is claimed or tested)
 - GPU backends load drivers at runtime via dlopen, no SDK needed at build time
-- Contributors: run `zig build doctor` first to check missing tools. Full local CI (`zig build ci`) needs Python 3.11+ (`check`), bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (`lint-web`: oxlint, tsc, vnu), shellcheck 0.9+ (`lint-shell`), and ruff (`uv tool install ruff==0.16.4` if `uvx` is absent; pin in `ruff.toml` `required-version`, `lint-python`). Run sub-gates separately if only part of the toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
+- Contributors: run `zig build doctor` first to check missing tools. Full local CI (`zig build ci`) needs Python 3.11+ and uv 0.12.20 (`check`), bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ + Node 22+ (`lint-web`: oxlint, tsc, vnu), shellcheck 0.10.0 (`lint-shell`), and ruff (`uv tool install ruff==0.16.4` if `uvx` is absent; pin in `ruff.toml` `required-version`, `lint-python`). Run sub-gates separately if only part of the toolchain is installed. See [Contributing](docs/CONTRIBUTING.md).
 
 Contributor test loop (after `zig build` once, so `build_options` exists):
 
