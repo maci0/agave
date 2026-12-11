@@ -67,7 +67,7 @@ class ParseToolchainsTest(unittest.TestCase):
                 "scripts/check-pins.sh": 'uv_pin="0.12.20"\npython_ci_pin="3.12.16"\n',
                 "ruff.toml": 'required-version = "==0.16.4"\n',
                 "scripts/lint-shell.sh": "readonly shellcheck_pin=0.10.0\n",
-                "scripts/check-shader-artifacts.sh": 'GLSLANG_PIN="${GLSLANG_VERSION:-11}"\n',
+                "scripts/check-shader-artifacts.sh": 'GLSLANG_PIN="11"\n',
                 "scripts/install-vulkan-sdk.sh": 'VULKAN_SDK_VERSION="1.4.313.0"\n',
             }
         )

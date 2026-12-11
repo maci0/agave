@@ -341,7 +341,7 @@ def parse_toolchains(root: Path) -> list[dict]:
             _pinned(
                 root,
                 "scripts/check-shader-artifacts.sh",
-                r'GLSLANG_PIN="\$\{GLSLANG_VERSION:-([^}]+)\}"',
+                r'GLSLANG_PIN="([0-9][0-9]*)"',
                 "the glslangValidator pin",
             ),
         ),

@@ -36,7 +36,25 @@
 set -euo pipefail
 export LC_ALL=C TZ=UTC
 
+# Build B copies only tracked, committed files (`git ls-files` below),
+# so an uncommitted edit or untracked file is never in B: comparing a
+# dirty tree against that copy measures the edit, not nondeterminism.
+# Refuse a dirty tree up front (AGAVE_REPRO_ALLOW_DIRTY=1 overrides for
+# a scratch diagnosis only), naming the offending paths, rather than
+# reporting the edit as path/epoch leak drift.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Fail fast on a dirty tree: build A reads the working tree, build B
+# reads only committed files, so any diff would be the edit itself.
+if [[ "${AGAVE_REPRO_ALLOW_DIRTY:-}" != "1" ]]; then
+    dirty_files="$(git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null || true)"
+    if [[ -n "$dirty_files" ]]; then
+        echo "error: working tree is dirty; the reproducibility gate compares committed sources only (build B copies git ls-files)" >&2
+        printf '%s\n' "$dirty_files" >&2
+        echo "error: commit or stash the changes, or rerun with AGAVE_REPRO_ALLOW_DIRTY=1 for a scratch diagnosis" >&2
+        exit 1
+    fi
+fi
 
 if ! command -v zig >/dev/null 2>&1; then
     echo "check-reproducible: zig not on PATH. Install $(tr -d '[:space:]' < "$ROOT/.zigversion") from https://ziglang.org/download/." >&2

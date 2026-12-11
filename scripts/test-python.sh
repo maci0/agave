@@ -4,7 +4,8 @@
 # Every suite here is network-free and dependency-free; a suite that needs
 # weights or an API key does not belong in this list.
 set -euo pipefail
-export LC_ALL=C TZ=UTC
+export LC_ALL=C TZ=UTC PYTHONHASHSEED=0 PYTHONIOENCODING=utf-8
+# PYTHONHASHSEED=0 matches build.zig pinEnv, so direct script runs order hash-seeded dict/set iteration the same way `zig build` does.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

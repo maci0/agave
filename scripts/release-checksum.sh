@@ -15,7 +15,7 @@
 # Exit 0: every sidecar written, or every sidecar in DIR matches and every
 # `agave-*` binary in DIR has one. Exit 1 otherwise, naming what failed.
 set -euo pipefail
-export LC_ALL=C TZ=UTC
+export LC_ALL=C TZ=UTC PYTHONHASHSEED=0 PYTHONIOENCODING=utf-8
 
 usage() {
     echo "usage: $0 create FILE... | $0 sbom DIR | $0 verify DIR" >&2

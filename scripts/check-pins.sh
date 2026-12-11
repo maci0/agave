@@ -163,6 +163,23 @@ for workflow in ci.yml golden_tests.yml; do
 done
 echo "CI SOURCE_DATE_EPOCH OK: $epoch (.github/workflows/ci.yml and golden_tests.yml env match Dockerfile)"
 
+# Direct `python3 scripts/...` steps in CI bypass build.zig pinEnv, so
+# the workflow env must pin the same hash seed (and IO encoding) or a
+# runner's random PYTHONHASHSEED reorders any unsorted dict/set output
+# relative to a local `zig build` run. ci.yml and docs-check.yml both
+# run such steps; golden_tests.yml runs none.
+for workflow in ci.yml docs-check.yml; do
+    if ! grep -q '^  PYTHONHASHSEED: "0"$' ".github/workflows/$workflow"; then
+        echo "check-pins: .github/workflows/$workflow env must pin PYTHONHASHSEED: \"0\" (matches build.zig pinEnv); an unpinned hash seed makes direct python3 steps nondeterministic across runners" >&2
+        exit 1
+    fi
+    if ! grep -q '^  PYTHONIOENCODING: utf-8$' ".github/workflows/$workflow"; then
+        echo "check-pins: .github/workflows/$workflow env must pin PYTHONIOENCODING: utf-8 (matches build.zig pinEnv)" >&2
+        exit 1
+    fi
+done
+echo "Workflow PYTHONHASHSEED OK: 0 (ci.yml and docs-check.yml env match build.zig pinEnv)"
+
 # Apt sources must be HTTPS in both stages. The snapshot day pins which
 # packages apt resolves, but an http:// source has no TLS: a network attacker
 # (or a hostile mirror redirect) between builder and snapshot.debian.org can
@@ -769,14 +786,20 @@ echo "Python pin OK: $python_ci_pin (every workflow job running python3 scripts/
 # GLSLANG_PIN; docs/KERNELS.md restates it. Reconcile both here so a pin
 # bump cannot leave the checker refusing the tool that regenerated the
 # artifacts (or the docs naming a different release).
-# shellcheck disable=SC2016  # the sed pattern below is literal, not a shell expansion
-glslang_pin="$(sed -n 's/^GLSLANG_PIN="\${GLSLANG_VERSION:-\([^}]*\)}".*/\1/p' scripts/check-shader-artifacts.sh | head -n1)"
+glslang_pin="$(sed -n 's/^GLSLANG_PIN="\([0-9][0-9]*\)".*/\1/p' scripts/check-shader-artifacts.sh | head -n1)"
 if [[ -z "$glslang_pin" ]]; then
     echo "check-pins: could not parse GLSLANG_PIN default from scripts/check-shader-artifacts.sh" >&2
     exit 1
 fi
 if ! grep -q "glslangValidator (GLSLANG_PIN in the script, default ${glslang_pin}" docs/KERNELS.md; then
     echo "check-pins: docs/KERNELS.md glslangValidator pin != scripts/check-shader-artifacts.sh GLSLANG_PIN (${glslang_pin}); bump both in the same change" >&2
+    exit 1
+fi
+# An env override that differs from the pin reopens the =skip hole: the
+# SPIR-V leg compared against the wrong generator (or none) while
+# exiting 0. The script must reject it outright, not honour it.
+if ! grep -q 'GLSLANG_VERSION.*overrides the pinned major' scripts/check-shader-artifacts.sh; then
+    echo "check-pins: scripts/check-shader-artifacts.sh must reject a GLSLANG_VERSION override of the pin; an ambient env var must not weaken the byte-compare" >&2
     exit 1
 fi
 echo "Glslang pin OK: $glslang_pin (scripts/check-shader-artifacts.sh, docs/KERNELS.md)"

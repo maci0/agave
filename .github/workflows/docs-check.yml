@@ -148,6 +148,10 @@ concurrency:
 env:
   LC_ALL: C
   TZ: UTC
+  # Match build.zig pinEnv: direct `python3 scripts/...` steps must
+  # not order output by the runner's random hash seed.
+  PYTHONHASHSEED: "0"
+  PYTHONIOENCODING: utf-8
 
 jobs:
   check-docs:

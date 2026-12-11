@@ -26,6 +26,14 @@ VK_DIR="$REPO_ROOT/src/backend/kernels/vulkan"
 PTX_ONLY=false
 [[ "${1:-}" == "--ptx-only" ]] && PTX_ONLY=true
 
+# Fail fast on a pin override (full runs only): checked here, before the
+# PTX/ROCm legs spend minutes rebuilding, so a bad env fails in seconds
+# with the override named. --ptx-only never reaches the SPIR-V leg.
+if [[ "$PTX_ONLY" != "true" && -n "${GLSLANG_VERSION:-}" && "${GLSLANG_VERSION}" != "11" ]]; then
+    echo "error: GLSLANG_VERSION=${GLSLANG_VERSION} overrides the pinned major 11; unset it (the pin lives in this script, bump it with the regenerated .spv set)" >&2
+    exit 1
+fi
+
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 
@@ -118,9 +126,11 @@ echo "== Vulkan SPIR-V (glslangValidator -V --target-env vulkan1.1)"
 # 11). Bump the pin and regenerate together (docs/KERNELS.md). Checked
 # against the --version banner because it names the release the words
 # came from (major matching the generator word; exact patch still shows
-# as byte drift); set GLSLANG_VERSION=skip only to diagnose a known
-# mismatch locally. CI must not set it.
-GLSLANG_PIN="${GLSLANG_VERSION:-11}"
+# as byte drift). A non-default GLSLANG_VERSION is rejected outright:
+# the old =skip escape let an ambient env var turn the whole SPIR-V
+# leg into a byte-compare against the wrong generator while still
+# exiting 0. Diagnose a mismatch by editing the pin in a scratch copy.
+GLSLANG_PIN="11"
 if ! command -v glslangValidator >/dev/null 2>&1; then
     # Fail closed, like the PTX leg above fails when zig is missing. A SKIP
     # here left drift at 0, so a full (non --ptx-only) run exited 0 having
@@ -129,8 +139,8 @@ if ! command -v glslangValidator >/dev/null 2>&1; then
     # leg; a local full run must install the tool or fail loudly.
     echo "error: glslangValidator not found in PATH (pinned ${GLSLANG_PIN}; see docs/KERNELS.md for the install form)" >&2
     exit 1
-elif [[ "$GLSLANG_PIN" != "skip" ]] && ! glslangValidator --version 2>&1 | grep -Eq "^Glslang Version: ${GLSLANG_PIN}(\.| |$)"; then
-    echo "error: glslangValidator $(glslangValidator --version 2>&1 | head -n1) != pinned major ${GLSLANG_PIN}; SPIR-V byte-compare is only exact for the release that produced the committed set (set GLSLANG_VERSION=skip to diagnose locally)" >&2
+elif ! glslangValidator --version 2>&1 | grep -Eq "^Glslang Version: ${GLSLANG_PIN}(\.| |$)"; then
+    echo "error: glslangValidator $(glslangValidator --version 2>&1 | head -n1) != pinned major ${GLSLANG_PIN}; SPIR-V byte-compare is only exact for the release that produced the committed set" >&2
     exit 1
 elif compgen -G "$VK_DIR/*.comp" >/dev/null; then
     for comp in "$VK_DIR"/*.comp; do

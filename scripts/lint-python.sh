@@ -4,7 +4,8 @@
 # accumulating. Canonical: zig build lint-python  (or this script from the repo
 # root). Rules live in ruff.toml at the repo root.
 set -euo pipefail
-export LC_ALL=C TZ=UTC
+export LC_ALL=C TZ=UTC PYTHONHASHSEED=0 PYTHONIOENCODING=utf-8
+# PYTHONHASHSEED=0 matches build.zig pinEnv, so direct script runs order hash-seeded dict/set iteration the same way `zig build` does.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
