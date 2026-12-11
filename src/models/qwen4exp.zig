@@ -2158,6 +2158,127 @@ pub const Qwen4ExpModel = struct {
     }
 };
 
+test "fuzz: pleRowIndices bounds and ssm snapshot round-trip" {
+    try std.testing.fuzz({}, struct {
+        fn f(_: void, smith: *std.testing.Smith) !void {
+            // pleRowIndices: only metadata init would accept (asserts in
+            // ReleaseSafe, row range checked by checkPleRows) is fuzzed.
+            {
+                const n_gram: u32 = 2 + smith.valueWithHash(u8, 0) % @as(u8, @intCast(max_ple_ngram - 1));
+                const hpn: u32 = 1 + smith.valueWithHash(u8, 1) % 4;
+                const n_heads: usize = @intCast((n_gram - 1) * hpn);
+                const eos: u32 = smith.valueWithHash(u32, 2) % 16;
+
+                var multipliers: [max_ple_ngram]u64 = undefined;
+                for (&multipliers) |*mm| mm.* = smith.valueWithHash(u64, 3);
+                var offsets: [28]u64 = undefined;
+                var vocabs: [28]u64 = undefined;
+                for (0..n_heads) |h| {
+                    // Bounded so offset+vocab fits u32, as checkPleRows requires.
+                    offsets[h] = smith.valueWithHash(u8, @intCast(4 + h)) % 64;
+                    vocabs[h] = smith.valueWithHash(u8, @intCast(40 + h)) % 64;
+                }
+
+                var prev: [max_ple_ngram - 1]i32 = undefined;
+                for (&prev) |*p| {
+                    // Mix valid tokens, missing (-1) and EOS cut points.
+                    p.* = switch (smith.valueWithHash(u8, 80) % 4) {
+                        0 => ple_null_tok,
+                        1 => @intCast(eos),
+                        2 => -7,
+                        else => @intCast(smith.valueWithHash(u8, 81) % 16),
+                    };
+                }
+
+                var out: [28]u32 = undefined;
+                pleRowIndices(
+                    smith.valueWithHash(u32, 90),
+                    prev[0 .. n_gram - 1],
+                    n_gram,
+                    hpn,
+                    multipliers[0..n_gram],
+                    offsets[0..n_heads],
+                    vocabs[0..n_heads],
+                    eos,
+                    out[0..n_heads],
+                );
+                for (0..n_heads) |h| {
+                    const row: u64 = out[h];
+                    if (vocabs[h] == 0) {
+                        try std.testing.expectEqual(offsets[h], row);
+                    } else {
+                        try std.testing.expect(row >= offsets[h] and row < offsets[h] + vocabs[h]);
+                    }
+                }
+            }
+
+            // save/restoreSsmState: snapshot bytes cross the spec-decode
+            // boundary, so assert state before write and after read.
+            {
+                const allocator = std.testing.allocator;
+                var m: Qwen4ExpModel = undefined;
+                m.bt = .{};
+                m.conv_states = try allocator.alloc([]f32, 2);
+                defer allocator.free(m.conv_states);
+                m.ssm_states = try allocator.alloc([]f32, 2);
+                defer allocator.free(m.ssm_states);
+                var conv0 = [_]f32{ 1, 2, 3 };
+                var conv1 = [_]f32{ 4, 5 };
+                var ssm0 = [_]f32{ 6, 7 };
+                var ssm1 = [_]f32{ 8, 9, 10, 11 };
+                m.conv_states[0] = &conv0;
+                m.conv_states[1] = &conv1;
+                m.ssm_states[0] = &ssm0;
+                m.ssm_states[1] = &ssm1;
+                var ple_conv = [_]f32{ 12, 13 };
+                var ple_tok = [_]i32{ 14, -1 };
+                m.ple_conv_hist = &ple_conv;
+                m.ple_tok_hist = &ple_tok;
+
+                const total = m.ssmStateBytes();
+                const snapshot = try allocator.alloc(u8, total);
+                defer allocator.free(snapshot);
+                try std.testing.expectEqual(total, m.saveSsmState(snapshot));
+
+                // Short buffer writes nothing.
+                conv0 = .{ 0, 0, 0 };
+                try std.testing.expectEqual(@as(usize, 0), m.saveSsmState(snapshot[0 .. total - 1]));
+                try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0 }, &conv0);
+
+                // Fuzzed snapshot of the right length lands verbatim.
+                var hostile: [64]u8 = undefined;
+                smith.bytesWithHash(&hostile, 100);
+                const hostile_len = smith.indexWithHash(total + 1, 101);
+                m.bt.ckpt_n = 7;
+                m.restoreSsmState(hostile[0..hostile_len]);
+                try std.testing.expectEqual(@as(usize, 0), m.bt.ckpt_n);
+                if (hostile_len == total) {
+                    try std.testing.expectEqualSlices(u8, hostile[0 .. conv0.len * @sizeOf(f32)], std.mem.sliceAsBytes(&conv0));
+                    try std.testing.expectEqualSlices(u8, hostile[total - ple_tok.len * @sizeOf(i32) .. total], std.mem.sliceAsBytes(&ple_tok));
+                } else {
+                    // Wrong length is ignored apart from the checkpoint reset.
+                    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0 }, &conv0);
+                }
+
+                // Round-trip restores the pre-save state exactly.
+                conv0 = .{ 0, 0, 0 };
+                conv1 = .{ 0, 0 };
+                ssm0 = .{ 0, 0 };
+                ssm1 = .{ 0, 0, 0, 0 };
+                ple_conv = .{ 0, 0 };
+                ple_tok = .{ 0, 0 };
+                m.restoreSsmState(snapshot);
+                try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, &conv0);
+                try std.testing.expectEqualSlices(f32, &.{ 4, 5 }, &conv1);
+                try std.testing.expectEqualSlices(f32, &.{ 6, 7 }, &ssm0);
+                try std.testing.expectEqualSlices(f32, &.{ 8, 9, 10, 11 }, &ssm1);
+                try std.testing.expectEqualSlices(f32, &.{ 12, 13 }, &ple_conv);
+                try std.testing.expectEqualSlices(i32, &.{ 14, -1 }, &ple_tok);
+            }
+        }
+    }.f, .{});
+}
+
 test "pleRowIndices empty window hashes current against EOS" {
     const n_gram: u32 = 3;
     const hpn: u32 = 2;

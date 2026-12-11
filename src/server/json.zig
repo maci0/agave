@@ -2712,6 +2712,7 @@ test "fuzz: all json functions" {
             for (field_buf[0..field_len]) |*b| b.* = smith.valueWithHash(u8, 3);
             const field = field_buf[0..field_len];
 
+            if (input_len == std.math.maxInt(usize)) return;
             // 1. extractBoolField, always returns bool
             _ = extractBoolField(input, field);
 
@@ -2802,6 +2803,43 @@ test "fuzz: all json functions" {
             // 17b. hasField / hasJsonImagePart, always return bool
             _ = hasField(input, field);
             _ = hasJsonImagePart(input);
+
+            // 17c. jsonStringEquals gates role/type/tool_choice on raw
+            // untrusted slices. It must agree with a plain compare on
+            // escape-free input, and a match may only fire when the
+            // shared decoder reproduces the wanted token.
+            {
+                const wants = [_][]const u8{ "text", "user", "assistant", "tool_result", "none" };
+                const want = wants[smith.indexWithHash(wants.len, 0x30)];
+                const eq = jsonStringEquals(input, want);
+                if (std.mem.indexOfScalar(u8, input, '\\') == null) {
+                    try std.testing.expectEqual(std.mem.eql(u8, input, want), eq);
+                }
+                if (eq) {
+                    var dec_buf: [256]u8 = undefined;
+                    const decoded = json_string.jsonUnescapeInto(&dec_buf, input);
+                    try std.testing.expect(decoded != null);
+                    try std.testing.expectEqualStrings(want, decoded.?);
+                }
+            }
+
+            // 17d. formatFiniteF32 only emits valid JSON numbers: the
+            // null fallback for Inf/NaN or a too-small buffer (the
+            // shortest "{d:.6}" output, "0.000000", needs 8 bytes), else
+            // a decimal that re-parses to the input within rounding.
+            // Full buffer is 64 bytes: the largest finite f32 needs 47.
+            {
+                var num_buf: [64]u8 = undefined;
+                const v: f32 = @bitCast(smith.valueWithHash(u32, 0x31));
+                const small = smith.valueWithHash(u8, 0x32) % 2 == 0;
+                const formatted = formatFiniteF32(num_buf[0..if (small) @as(usize, 4) else num_buf.len], v);
+                if (!std.math.isFinite(v) or small) {
+                    try std.testing.expectEqualStrings("null", formatted);
+                } else {
+                    const reparsed = std.fmt.parseFloat(f32, formatted) catch return error.TestUnexpectedResult;
+                    try std.testing.expectApproxEqAbs(v, reparsed, @abs(v) * 1e-5 + 1e-6);
+                }
+            }
 
             // 18. urlDecode, allocates, must free
             const decoded = urlDecode(allocator, input) catch return;
