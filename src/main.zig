@@ -4061,7 +4061,7 @@ fn initAndRun(
                     std.mem.endsWith(u8, name, ".gguf"))
                 {
                     if (best == null or std.mem.lessThan(u8, name, Io.Dir.path.basename(best.?))) {
-                        const full = std.mem.print(&auto_mmproj_buf, "{s}/{s}", .{ model_dir, name }) catch continue;
+                        const full = config.joinPath(&auto_mmproj_buf, model_dir, name) orelse continue;
                         best = full;
                     }
                 }

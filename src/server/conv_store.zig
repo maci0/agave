@@ -720,7 +720,7 @@ fn purgeOrphanedTmps(path: []const u8) void {
         const name = std.mem.sliceTo(&entry.name, 0);
         if (!std.mem.startsWith(u8, name, prefix)) continue;
         var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const full = std.mem.print(&full_buf, "{s}/{s}", .{ parent, name }) catch continue;
+        const full = config.joinPath(&full_buf, parent, name) orelse continue;
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (full.len >= path_buf.len) continue;
         @memcpy(path_buf[0..full.len], full);

@@ -1057,7 +1057,9 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
         // is a common shell assignment, and concatenating "/hub/..." onto
         // it untrimmed names a doubled-separator path no other tool
         // (hf_hub_cache, ds4-benchmark.sh) produces for the same base.
-        return allocator.print("{s}/hub/models--{s}", .{ config.trimTrailingSep(hf_home), repo_escaped }) catch
+        const leaf = try std.fmt.allocPrint(allocator, "models--{s}", .{repo_escaped});
+        defer allocator.free(leaf);
+        return std.Io.Dir.path.join(allocator, &.{ config.trimTrailingSep(hf_home), "hub", leaf }) catch
             return error.OutOfMemory;
     }
 
@@ -1068,7 +1070,9 @@ pub fn hfCacheDir(allocator: Allocator, repo: []const u8) (PullError || Allocato
         return PullError.HomeNotSet;
     };
 
-    return allocator.print("{s}/huggingface/hub/models--{s}", .{ base, repo_escaped }) catch
+    const leaf = try std.fmt.allocPrint(allocator, "models--{s}", .{repo_escaped});
+    defer allocator.free(leaf);
+    return std.Io.Dir.path.join(allocator, &.{ base, "huggingface", "hub", leaf }) catch
         return error.OutOfMemory;
 }
 
@@ -1095,9 +1099,9 @@ const CachePaths = struct {
 fn cachePaths(pa: Allocator, repo: []const u8, commit_sha: []const u8) (PullError || Allocator.Error)!CachePaths {
     const cache_dir = try hfCacheDir(pa, repo);
     const paths = CachePaths{
-        .blobs = try pa.print("{s}/blobs", .{cache_dir}),
-        .snapshots = try pa.print("{s}/snapshots/{s}", .{ cache_dir, commit_sha }),
-        .refs = try pa.print("{s}/refs", .{cache_dir}),
+        .blobs = try std.Io.Dir.path.join(pa, &.{ cache_dir, "blobs" }),
+        .snapshots = try std.Io.Dir.path.join(pa, &.{ cache_dir, "snapshots", commit_sha }),
+        .refs = try std.Io.Dir.path.join(pa, &.{ cache_dir, "refs" }),
     };
     try ensureDir(paths.blobs);
     try ensureDir(paths.snapshots);
@@ -1140,7 +1144,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     };
 
     // Create <cacheDir>/agave/models/{org}/
-    const agave_dir = allocator.print("{s}/agave/models/{s}", .{ cache_base, org }) catch {
+    const agave_dir = std.Io.Dir.path.join(allocator, &.{ cache_base, "agave", "models", org }) catch {
         eprint("Warning: OOM creating agave cache path for {s}/{s}\n", .{ org, name });
         return;
     };
@@ -1152,7 +1156,7 @@ fn createAgaveSymlink(allocator: Allocator, repo: []const u8, snapshot_dir: []co
     };
 
     // Create symlink: <cacheDir>/agave/models/{org}/{repo_name} -> snapshot_dir
-    const link_path = allocator.print("{s}/{s}", .{ agave_dir, name }) catch {
+    const link_path = std.Io.Dir.path.join(allocator, &.{ agave_dir, name }) catch {
         eprint("Warning: OOM creating agave symlink path for {s}/{s}\n", .{ org, name });
         return;
     };
@@ -1798,7 +1802,7 @@ fn pullGgufModel(
     const refs_dir = cache.refs;
 
     // Check if already downloaded.
-    const blob_path = pa.print("{s}/{s}", .{ blobs_dir, selected.filename }) catch return error.OutOfMemory;
+    const blob_path = std.Io.Dir.path.join(pa, &.{ blobs_dir, selected.filename }) catch return error.OutOfMemory;
 
     const already_complete = isLocalBlobComplete(blob_path, selected.size);
     if (already_complete) {
@@ -1836,8 +1840,8 @@ fn pullGgufModel(
                 }
             }
             const shard_gib = @as(f64, @floatFromInt(shard_size)) / bytes_per_gib;
-            const shard_blob = pa.print("{s}/{s}", .{ blobs_dir, shard_name }) catch return error.OutOfMemory;
-            const shard_link = pa.print("{s}/{s}", .{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
+            const shard_blob = std.Io.Dir.path.join(pa, &.{ blobs_dir, shard_name }) catch return error.OutOfMemory;
+            const shard_link = std.Io.Dir.path.join(pa, &.{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
 
             const shard_done = isLocalBlobComplete(shard_blob, shard_size);
             if (shard_done) {
@@ -1859,7 +1863,7 @@ fn pullGgufModel(
     }
 
     // Create snapshot symlink (relative path).
-    const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, selected.filename }) catch
+    const snapshot_link = std.Io.Dir.path.join(pa, &.{ snapshots_dir, selected.filename }) catch
         return error.OutOfMemory;
 
     const relative_blob = pa.print("../../blobs/{s}", .{selected.filename}) catch
@@ -1898,7 +1902,7 @@ fn pullSafeTensorsModel(
     const refs_dir = cache.refs;
 
     for (st.shards, st.shard_sizes, 0..) |shard, expected_size, i| {
-        const blob_path = pa.print("{s}/{s}", .{ blobs_dir, shard }) catch return error.OutOfMemory;
+        const blob_path = std.Io.Dir.path.join(pa, &.{ blobs_dir, shard }) catch return error.OutOfMemory;
 
         const already_complete = isLocalBlobComplete(blob_path, expected_size);
         if (already_complete) {
@@ -1913,7 +1917,7 @@ fn pullSafeTensorsModel(
         // Create snapshot symlink for this shard.
         // Propagate: a skipped link leaves the snapshot missing a shard after
         // "Download complete.".
-        const snapshot_link = try pa.print("{s}/{s}", .{ snapshots_dir, shard });
+        const snapshot_link = try std.Io.Dir.path.join(pa, &.{ snapshots_dir, shard });
         const relative_blob = try pa.print("../../blobs/{s}", .{shard});
         try atomicSymlink(pa, relative_blob, snapshot_link);
     }
@@ -1954,7 +1958,7 @@ fn pullSidecarFile(
     filename: []const u8,
     expected_size: u64,
 ) (PullError || Allocator.Error)!void {
-    const blob_path = pa.print("{s}/{s}", .{ blobs_dir, filename }) catch
+    const blob_path = std.Io.Dir.path.join(pa, &.{ blobs_dir, filename }) catch
         return error.OutOfMemory;
     if (isLocalBlobComplete(blob_path, expected_size)) {
         eprint("Already downloaded: {s}\n", .{filename});
@@ -1964,7 +1968,7 @@ fn pullSidecarFile(
         // complete is accepted by every later run's size check.
         try downloadFile(allocator, args.repo, filename, blob_path, args.token, expected_size);
     }
-    const snapshot_link = pa.print("{s}/{s}", .{ snapshots_dir, filename }) catch
+    const snapshot_link = std.Io.Dir.path.join(pa, &.{ snapshots_dir, filename }) catch
         return error.OutOfMemory;
     const relative_blob = pa.print("../../blobs/{s}", .{filename}) catch
         return error.OutOfMemory;
@@ -2003,7 +2007,7 @@ fn atomicSymlink(pa: Allocator, target: []const u8, link_path: []const u8) !void
 
 /// Write the commit SHA to refs/main.
 fn writeRefsMain(pa: Allocator, refs_dir: []const u8, commit_sha: []const u8) void {
-    const refs_main = pa.print("{s}/main", .{refs_dir}) catch |err| {
+    const refs_main = std.Io.Dir.path.join(pa, &.{ refs_dir, "main" }) catch |err| {
         eprint("Warning: could not allocate refs/main path: {}\n", .{err});
         return;
     };

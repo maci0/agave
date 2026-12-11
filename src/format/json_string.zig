@@ -489,7 +489,7 @@ test "fuzz: json_string escape/unescape over hostile bytes" {
 test "promLabelEscapeInto escapes quote backslash newline, rejects overflow" {
     var buf: [64]u8 = undefined;
     // A crafted backend name must not close the label or forge a new line.
-    try std.testing.expectEqualStrings("cpu\\\"x\nforged", promLabelEscapeInto(&buf, "cpu\"x\nforged").?);
+    try std.testing.expectEqualStrings("cpu\\\"x\\nforged", promLabelEscapeInto(&buf, "cpu\"x\nforged").?);
     try std.testing.expectEqualStrings("a\\\\b", promLabelEscapeInto(&buf, "a\\b").?);
-    try std.testing.expect(promLabelEscapeInto(&buf[0..2], "a\"b") == null);
+    try std.testing.expect(promLabelEscapeInto(buf[0..2], "a\"b") == null);
 }
