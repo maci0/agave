@@ -12,6 +12,8 @@ struct Params {
     head_dim: u32,
     rope_dim: u32,
     theta: f32,
+    elem_offset: u32,
+    _pad: vec2<u32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> data: array<f32>;
@@ -21,7 +23,7 @@ struct Params {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_rope = params.rope_dim / 2u;
     let total = params.n_heads * half_rope;
-    let tid = gid.x;
+    let tid = gid.x + params.elem_offset;
     if (tid >= total) {
         return;
     }

@@ -3,7 +3,7 @@ struct Params {
     conv_ch: u32,
     d_conv: u32,
     has_bias: u32,
-    _pad: u32,
+    elem_offset: u32,
 }
 
 @group(0) @binding(0) var<storage, read> input_buf: array<f32>;
@@ -15,7 +15,7 @@ struct Params {
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let ch = gid.x;
+    let ch = gid.x + params.elem_offset;
     if (ch >= params.conv_ch) { return; }
 
     var sum: f32 = 0.0;

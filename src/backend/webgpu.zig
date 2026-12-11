@@ -288,6 +288,9 @@ const workgroup_size: u32 = 256;
 /// WebGPU minimum `maxComputeWorkgroupsPerDimension` (spec). One-workgroup-per-row
 /// GEMV for Qwen3.8-27B vocab (248320) exceeds this; callers must chunk.
 const max_workgroups_per_dim: u32 = 65535;
+/// Elements covered by one max-size 1-D dispatch. Prefill elementwise ops
+/// run over n_tok*ff, routinely past this; chunk with elem_offset.
+const max_elems_per_dispatch: u32 = max_workgroups_per_dim * 256;
 const act_pool_capacity: u32 = 32;
 /// Max storage buffers retired per sync cycle (recycled once the GPU is done with them).
 const max_retired_bufs: u32 = 256;
@@ -1053,7 +1056,7 @@ pub const WebGpuBackend = struct {
         self.fn_compute_pass_set_pipeline(pass, pipe.pipeline);
         self.fn_compute_pass_set_bind_group(pass, 0, bind_group, 0, null);
         if (workgroups_x > max_workgroups_per_dim)
-            @panic("WebGPU: workgroup count exceeds max_workgroups_per_dim, chunk GEMV rows");
+            @panic("WebGPU: workgroup count exceeds max_workgroups_per_dim, chunk GEMV rows or elementwise elems");
         self.fn_compute_pass_dispatch(pass, workgroups_x, 1, 1);
         self.fn_compute_pass_end(pass);
         // Release our reference now: the command encoder retains the bind group
@@ -1094,15 +1097,19 @@ pub const WebGpuBackend = struct {
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
 
-        const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
-        const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, in_buf, size),
-            storageEntry(1, out_buf, size),
-            uniformEntry(2, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_silu, &entries, @intCast(@divCeil(n, workgroup_size)));
+        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, in_buf, size),
+                storageEntry(1, out_buf, size),
+                uniformEntry(2, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_silu, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(output, out_buf, size);
     }
 
@@ -1113,15 +1120,19 @@ pub const WebGpuBackend = struct {
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
 
-        const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
-        const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, in_buf, size),
-            storageEntry(1, out_buf, size),
-            uniformEntry(2, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_gelu, &entries, @intCast(@divCeil(n, workgroup_size)));
+        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, in_buf, size),
+                storageEntry(1, out_buf, size),
+                uniformEntry(2, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_gelu, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(output, out_buf, size);
     }
 
@@ -1134,16 +1145,20 @@ pub const WebGpuBackend = struct {
         const buf_b = self.getOrUpload(@ptrCast(b), size);
         const out_buf = self.createOutputBuf(size);
 
-        const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
-        const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, buf_a, size),
-            storageEntry(1, buf_b, size),
-            storageEntry(2, out_buf, size),
-            uniformEntry(3, params_buf, Params),
-        };
-        self.dispatchCompute(pipe, &entries, @intCast(@divCeil(n, workgroup_size)));
+        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, buf_a, size),
+                storageEntry(1, buf_b, size),
+                storageEntry(2, out_buf, size),
+                uniformEntry(3, params_buf, Params),
+            };
+            self.dispatchCompute(pipe, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(out, out_buf, size);
     }
 
@@ -1232,23 +1247,29 @@ pub const WebGpuBackend = struct {
             head_dim: u32,
             rope_dim: u32,
             theta: f32,
-            _pad: [12]u8 = @splat(0),
+            elem_offset: u32,
+            _pad: [8]u8 = @splat(0),
         };
-        const params = Params{
-            .pos = @intCast(pos),
-            .n_heads = @intCast(n_heads),
-            .head_dim = @intCast(head_dim),
-            .rope_dim = @intCast(rope_dim),
-            .theta = theta,
-        };
-        const params_buf = self.createUniformBuf(Params, params);
-
         const half_rope = n_heads * rope_dim / 2;
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, data_buf, size),
-            uniformEntry(1, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_rope, &entries, @intCast(@divCeil(half_rope, workgroup_size)));
+        var elem_offset: u32 = 0;
+        while (elem_offset < half_rope) {
+            const chunk = @min(@as(u32, @intCast(half_rope)) - elem_offset, max_elems_per_dispatch);
+            const params = Params{
+                .pos = @intCast(pos),
+                .n_heads = @intCast(n_heads),
+                .head_dim = @intCast(head_dim),
+                .rope_dim = @intCast(rope_dim),
+                .theta = theta,
+                .elem_offset = elem_offset,
+            };
+            const params_buf = self.createUniformBuf(Params, params);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, data_buf, size),
+                uniformEntry(1, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_rope, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(data, data_buf, size);
     }
 
@@ -1428,15 +1449,20 @@ pub const WebGpuBackend = struct {
         const size = n * @sizeOf(f32);
         const src_buf = self.getOrUpload(@ptrCast(src), size);
         const dst_buf = self.getOrUpload(@ptrCast(dst), size);
-        const Params = extern struct { n: u32, scale: f32 };
-        const params = Params{ .n = @intCast(n), .scale = scale };
-        const params_buf = self.createUniformBuf(Params, params);
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, src_buf, size),
-            storageEntry(1, dst_buf, size),
-            uniformEntry(2, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_add_scaled, &entries, @intCast(@divCeil(n, workgroup_size)));
+        const Params = extern struct { n: u32, scale: f32, elem_offset: u32, _pad: u32 = 0 };
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params = Params{ .n = @intCast(n), .scale = scale, .elem_offset = elem_offset };
+            const params_buf = self.createUniformBuf(Params, params);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, src_buf, size),
+                storageEntry(1, dst_buf, size),
+                uniformEntry(2, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_add_scaled, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(dst, dst_buf, size);
     }
 
@@ -1448,16 +1474,20 @@ pub const WebGpuBackend = struct {
         const data_buf = self.getOrUpload(@ptrCast(data), size);
         const gate_buf = self.getOrUpload(@ptrCast(gate), size);
 
-        const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
-        const params = Params{ .n = @intCast(n) };
-        const params_buf = self.createUniformBuf(Params, params);
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, data_buf, size),
-            storageEntry(1, gate_buf, size),
-            uniformEntry(2, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_sigmoid_mul, &entries, @intCast(@divCeil(n, workgroup_size)));
+        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params = Params{ .n = @intCast(n), .elem_offset = elem_offset };
+            const params_buf = self.createUniformBuf(Params, params);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, data_buf, size),
+                storageEntry(1, gate_buf, size),
+                uniformEntry(2, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_sigmoid_mul, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(data, data_buf, size);
     }
 
@@ -1469,18 +1499,22 @@ pub const WebGpuBackend = struct {
         const out_a_buf = self.createOutputBuf(out_size);
         const out_b_buf = self.createOutputBuf(out_size);
 
-        const Params = extern struct { stride: u32, n_pairs: u32, _pad: [8]u8 = @splat(0) };
-        const params = Params{ .stride = @intCast(stride), .n_pairs = @intCast(n_pairs) };
-        const params_buf = self.createUniformBuf(Params, params);
-
+        const Params = extern struct { stride: u32, n_pairs: u32, elem_offset: u32, _pad: u32 = 0 };
         const total_elems = n_pairs * stride;
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, in_buf, in_size),
-            storageEntry(1, out_a_buf, out_size),
-            storageEntry(2, out_b_buf, out_size),
-            uniformEntry(3, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_deinterleave, &entries, @intCast(@divCeil(total_elems, workgroup_size)));
+        var elem_offset: u32 = 0;
+        while (elem_offset < total_elems) {
+            const chunk = @min(@as(u32, @intCast(total_elems)) - elem_offset, max_elems_per_dispatch);
+            const params = Params{ .stride = @intCast(stride), .n_pairs = @intCast(n_pairs), .elem_offset = elem_offset };
+            const params_buf = self.createUniformBuf(Params, params);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, in_buf, in_size),
+                storageEntry(1, out_a_buf, out_size),
+                storageEntry(2, out_b_buf, out_size),
+                uniformEntry(3, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_deinterleave, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(out_a, out_a_buf, out_size);
         self.cacheGpuResult(out_b, out_b_buf, out_size);
     }
@@ -1494,17 +1528,21 @@ pub const WebGpuBackend = struct {
         const q_buf = self.createOutputBuf(out_size);
         const g_buf = self.createOutputBuf(out_size);
 
-        const Params = extern struct { hd: u32, nh: u32, _pad: [8]u8 = @splat(0) };
-        const params = Params{ .hd = @intCast(head_dim), .nh = @intCast(n_heads) };
-        const params_buf = self.createUniformBuf(Params, params);
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, in_buf, in_size),
-            storageEntry(1, q_buf, out_size),
-            storageEntry(2, g_buf, out_size),
-            uniformEntry(3, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_split_qgate, &entries, @intCast(@divCeil(total_elems, workgroup_size)));
+        const Params = extern struct { hd: u32, nh: u32, elem_offset: u32, _pad: u32 = 0 };
+        var elem_offset: u32 = 0;
+        while (elem_offset < total_elems) {
+            const chunk = @min(@as(u32, @intCast(total_elems)) - elem_offset, max_elems_per_dispatch);
+            const params = Params{ .hd = @intCast(head_dim), .nh = @intCast(n_heads), .elem_offset = elem_offset };
+            const params_buf = self.createUniformBuf(Params, params);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, in_buf, in_size),
+                storageEntry(1, q_buf, out_size),
+                storageEntry(2, g_buf, out_size),
+                uniformEntry(3, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_split_qgate, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(q_out, q_buf, out_size);
         self.cacheGpuResult(g_out, g_buf, out_size);
     }
@@ -2081,24 +2119,28 @@ pub const WebGpuBackend = struct {
 
         const b_buf = if (conv_bias) |b| self.getOrUpload(@ptrCast(b), ch_sz) else self.getOrUpload(@ptrCast(&conv_missing_bias_zero), @sizeOf(f32));
 
-        const Params = extern struct { conv_ch_v: u32, d_conv_v: u32, has_bias: u32, _pad: u32 };
-        const p = Params{
-            .conv_ch_v = @intCast(conv_ch),
-            .d_conv_v = @intCast(d_conv),
-            .has_bias = if (conv_bias != null) 1 else 0,
-            ._pad = 0,
-        };
-        const params_buf = self.createUniformBuf(Params, p);
-
-        const entries = [_]WGPUBindGroupEntry{
-            storageEntry(0, x_buf, ch_sz),
-            storageEntry(1, s_buf, state_sz),
-            storageEntry(2, w_buf, w_sz),
-            storageEntry(3, o_buf, ch_sz),
-            storageEntry(4, b_buf, if (conv_bias != null) ch_sz else @sizeOf(f32)),
-            uniformEntry(5, params_buf, Params),
-        };
-        self.dispatchCompute(self.pipe_conv1d, &entries, @intCast(@divCeil(conv_ch, workgroup_size)));
+        const Params = extern struct { conv_ch_v: u32, d_conv_v: u32, has_bias: u32, elem_offset: u32 };
+        var elem_offset: u32 = 0;
+        while (elem_offset < conv_ch) {
+            const chunk = @min(@as(u32, @intCast(conv_ch)) - elem_offset, max_elems_per_dispatch);
+            const p = Params{
+                .conv_ch_v = @intCast(conv_ch),
+                .d_conv_v = @intCast(d_conv),
+                .has_bias = if (conv_bias != null) 1 else 0,
+                .elem_offset = elem_offset,
+            };
+            const params_buf = self.createUniformBuf(Params, p);
+            const entries = [_]WGPUBindGroupEntry{
+                storageEntry(0, x_buf, ch_sz),
+                storageEntry(1, s_buf, state_sz),
+                storageEntry(2, w_buf, w_sz),
+                storageEntry(3, o_buf, ch_sz),
+                storageEntry(4, b_buf, if (conv_bias != null) ch_sz else @sizeOf(f32)),
+                uniformEntry(5, params_buf, Params),
+            };
+            self.dispatchCompute(self.pipe_conv1d, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
         self.cacheGpuResult(output, o_buf, ch_sz);
 
         // Update conv state ring buffer (shift left, append new input)
@@ -2342,6 +2384,8 @@ test "WebGPU tuning constants are valid" {
     try testing.expect(max_map_poll_iterations > 0);
 
     try testing.expectEqual(@as(u32, 65535), max_workgroups_per_dim);
+    try testing.expectEqual(max_workgroups_per_dim * workgroup_size, max_elems_per_dispatch);
+    try testing.expect(max_elems_per_dispatch / workgroup_size <= max_workgroups_per_dim);
 
     try testing.expectEqual(@as(u32, 8), mxfp4_min_group_size);
     try testing.expectEqual(@as(u32, 0), mxfp4_scale_e4m3);
