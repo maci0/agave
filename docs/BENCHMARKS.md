@@ -325,9 +325,9 @@ agave-bench gemv_q6_k --n 1024 --k 896 --backend rocm --validate   # one kernel
 zig build validate -Dvalidate-backend=rocm                          # the whole sweep
 ```
 
-`zig build validate` sweeps all 44 kernels at k=896 and k=900 (neither a multiple of 32 nor 256) and fails on any mismatch; excluded from `zig build test` so GPU-less CI/cross-compile hosts pass. Regression check verified: re-introducing the Q3_K scale transposition exits 1.
+`zig build validate` sweeps the 44-kernel base list at k=896 and k=900 (neither a multiple of 32 nor 256), 7 codebook GEMVs at k=1024, and 4 single-token SDPA kernels (f32/turbo2/3/4, `--n 32 --k 128`) and fails on any mismatch; `sdpa_f16` stays out because the f16 layout routes to CPU SDPA on discrete GPUs (validates on Metal only); excluded from `zig build test` so GPU-less CI/cross-compile hosts pass. Regression check verified: re-introducing the Q3_K scale transposition exits 1.
 
-44 kernels x {ROCm, Vulkan}: **88 of 88 pass**, covering all 18 dispatched GEMV dtypes, batched prefill (`gemm_q8_0`, `rms_norm_batched`, `rope_batched`, `sdpa_prefill`, `rms_norm_multi`), elementwise/norm ops, aliased-output prefill forms, and `deinterleave` / `split_q_gate` / `add_rms_norm` / `rms_norm_add` / `sigmoid_mul` / `gelu_mul` / `clamped_silu_mul` / `add_scaled`. Quantized fixture bytes are capped at 63 (any two adjacent bytes as f16 are finite, <= ~1.81, never NaN) to test raw byte agreement harder than structured block layouts.
+44 kernels x {ROCm, Vulkan}: **88 of 88 pass**, covering all 18 dispatched GEMV dtypes, batched prefill (`gemm_q8_0`, `gemm_q4_0`, `gemm_q4_k`, `gemm_q5_k`, `gemm_q6_k`, `rms_norm_batched`, `rope_batched`, `sdpa_prefill`, `sdpa`, `sdpa_turbo4`, `sdpa_turbo3`, `sdpa_turbo2`, `rms_norm_multi`), elementwise/norm ops, aliased-output prefill forms, and `deinterleave` / `split_q_gate` / `add_rms_norm` / `rms_norm_add` / `sigmoid_mul` / `gelu_mul` / `clamped_silu_mul` / `add_scaled`. Quantized fixture bytes are capped at 63 (any two adjacent bytes as f16 are finite, <= ~1.81, never NaN) to test raw byte agreement harder than structured block layouts.
 
 **Kernel bugs found and fixed:**
 

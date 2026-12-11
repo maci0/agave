@@ -110,18 +110,23 @@ def find_root() -> Path:
 # src/cli.zig), so an `args` entry naming one of these would silently
 # redefine the gated run: `--seed 7` in args replaces the determinism
 # seed, `--backend cpu` replaces the entry backend, `--benchmark` in a
-# greedy run replaces generation with the benchmark. Refuse them at load
+# greedy run replaces generation with the benchmark. `--profile` halves
+# throughput, `--mmap` folds page faults into the timed region, and
+# `--frontier-bench` replaces the benchmark mode itself. Refuse them at load
 # instead of letting recorded args change what the verdict measures. Both
 # `--flag value` and `--flag=value` forms are refused, as are the short
 # forms where they name the same option (`-t`, `-n`).
 GATE_OWNED_FLAGS = frozenset(
     {
         "--benchmark",
+        "--frontier-bench",
         "--json",
         "--backend",
         "--seed",
         "--sim-clock-ms",
         "--quiet",
+        "--profile",
+        "--mmap",
         "-t",
         "-n",
         "--temperature",
@@ -513,7 +518,7 @@ def check_entry(binary: Path, entry: dict[str, Any], root: Path, tolerance: floa
         # check proves nothing: a generation that did no work (immediate
         # EOG, empty prompt) would pass as deterministic. Refuse it
         # instead, the same way `best_decode_tps` refuses a zero-token run.
-        if not first.strip():
+        if not first.strip() or not second.strip():
             raise GateError(
                 f"{entry['name']}: greedy generation produced no output; refusing to judge determinism on an empty run"
             )

@@ -181,7 +181,7 @@ class LoadBaselines(unittest.TestCase):
         # the last value, so `--seed 7` in args silently replaces the
         # determinism seed and `--backend cpu` the entry backend. Refuse
         # at load instead of measuring different work than claimed.
-        for bad in (["--seed", "7"], ["--seed=7"], ["--backend=cuda"], ["-t", "0.7"], ["--benchmark"]):
+        for bad in (["--seed", "7"], ["--seed=7"], ["--backend=cuda"], ["-t", "0.7"], ["--benchmark"], ["--profile"], ["--mmap"], ["--frontier-bench"]):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "b.json"
                 entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": bad}]
@@ -479,6 +479,19 @@ class CheckEntry(unittest.TestCase):
         with (
             patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
             patch.object(perf_gate, "run_greedy", return_value=""),
+            self.assertRaises(perf_gate.GateError) as caught,
+        ):
+            perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)
+        self.assertIn("no output", str(caught.exception))
+
+    def test_second_empty_greedy_generation_is_refused(self) -> None:
+        # An empty second run differs from a real first run, so it would
+        # read as nondeterminism rather than what it is: a run that did
+        # no work. Refuse it symmetrically with an empty first run.
+        entry = dict(self.ENTRY, determinism=True)
+        with (
+            patch.object(perf_gate, "run_benchmark", return_value=self.helper(100.0)),
+            patch.object(perf_gate, "run_greedy", side_effect=["real output", ""]),
             self.assertRaises(perf_gate.GateError) as caught,
         ):
             perf_gate.check_entry(Path("agave"), entry, Path("."), 5.0)

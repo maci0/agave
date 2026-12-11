@@ -620,18 +620,18 @@ pub fn build(b: *std.Build) void {
     const validate_step = b.step("validate", "Validate every GPU kernel against the CPU backend");
     {
         const kernels = [_][]const u8{
-            "gemv_f32",         "gemv_f16",         "gemv_bf16",    "gemv_q8_0",
-            "gemv_q4_0",        "gemv_q4_1",        "gemv_q5_0",    "gemv_q2_k",
-            "gemv_q3_k",        "gemv_q4_k",        "gemv_q5_k",    "gemv_q6_k",
-            "gemv_iq4_nl",      "gemv_iq4_xs",      "gemv_tq1_0",   "gemv_tq2_0",
-            "gemv_fp8_e4m3",    "gemv_fp8_e5m2",    "gemm_q8_0",    "gemm_q4_0",
-            "rms_norm_batched", "rope_batched",     "sdpa_prefill", "rms_norm_multi",
-            "rms_norm",         "silu",             "gelu",         "softmax",
-            "l2_norm",          "add",              "mul",          "rope",
-            "add_aliased",      "silu_mul_aliased", "deinterleave", "split_q_gate",
-            "add_rms_norm",     "rms_norm_add",     "sigmoid_mul",  "gelu_mul",
-            "clamped_silu_mul", "add_scaled",       "gemv_multi",   "gemv_t",
-            "emb_lookup",
+            "gemv_f32",         "gemv_f16",      "gemv_bf16",      "gemv_q8_0",
+            "gemv_q4_0",        "gemv_q4_1",     "gemv_q5_0",      "gemv_q2_k",
+            "gemv_q3_k",        "gemv_q4_k",     "gemv_q5_k",      "gemv_q6_k",
+            "gemv_iq4_nl",      "gemv_iq4_xs",   "gemv_tq1_0",     "gemv_tq2_0",
+            "gemv_fp8_e4m3",    "gemv_fp8_e5m2", "gemm_q8_0",      "gemm_q4_0",
+            "gemm_q4_k",        "gemm_q5_k",     "gemm_q6_k",      "rms_norm_batched",
+            "rope_batched",     "sdpa_prefill",  "rms_norm_multi", "rms_norm",
+            "silu",             "gelu",          "softmax",        "l2_norm",
+            "add",              "mul",           "rope",           "add_aliased",
+            "silu_mul_aliased", "deinterleave",  "split_q_gate",   "add_rms_norm",
+            "rms_norm_add",     "sigmoid_mul",   "gelu_mul",       "clamped_silu_mul",
+            "add_scaled",       "gemv_multi",    "gemv_t",         "emb_lookup",
         };
         // Deliberately absent:
         //   rope_mrope     - CPU and Metal only; it panics on ROCm and Vulkan by
@@ -660,6 +660,19 @@ pub fn build(b: *std.Build) void {
         for (codebook_kernels) |kern| {
             const run = b.addRunArtifact(exe_bench);
             run.addArgs(&.{ kern, "--backend", validate_backend, "--n", "1024", "--k", "1024", "--iters", "3", "--warmup-ms", "0", "--validate" });
+            run.expectExitCode(0);
+            validate_step.dependOn(&run.step);
+        }
+        // Single-token SDPA is the decode attention path; sdpa_prefill above
+        // covers only the batched form. Its `--n`/`--k` are heads/head_dim,
+        // not GEMV dimensions, so it cannot share the sweep's 1024x896.
+        // sdpa_f16 stays out: f16 layout routes to CPU SDPA on discrete
+        // GPUs (KvQuantType.discreteGpuUsesCpuSdpa), so a discrete-backend
+        // sweep would compare CPU with itself; validate it on Metal.
+        const sdpa_kernels = [_][]const u8{ "sdpa", "sdpa_turbo4", "sdpa_turbo3", "sdpa_turbo2" };
+        for (sdpa_kernels) |kern| {
+            const run = b.addRunArtifact(exe_bench);
+            run.addArgs(&.{ kern, "--backend", validate_backend, "--n", "32", "--k", "128", "--iters", "3", "--warmup-ms", "0", "--validate" });
             run.expectExitCode(0);
             validate_step.dependOn(&run.step);
         }

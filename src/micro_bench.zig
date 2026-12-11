@@ -2390,7 +2390,23 @@ fn benchKernel(kernel: Kernel, be: Backend, be_name: []const u8, n: usize, k: us
                 .kv_type_v = kv_type,
             };
             const timing = collectTiming(runSdpa, &ctx, iters);
-            if (validate) validateVsCpu(runSdpa, refillNone, &ctx, ctx.sdpa_out.?, allocator, io, @tagName(kernel), be_name);
+            if (validate) {
+                // Layouts with no discrete-GPU SDPA kernel (f16 here) route
+                // to CPU SDPA inside the dispatcher, so comparing against
+                // the CPU backend would compare CPU with itself and pass
+                // without exercising a GPU kernel. Fail the run instead,
+                // like validateVsCpu does for a CPU-answered backend.
+                const routed_to_cpu = kv_type.discreteGpuUsesCpuSdpa() and switch (be) {
+                    .cuda, .rocm, .vulkan, .webgpu => true,
+                    else => false,
+                };
+                if (routed_to_cpu) {
+                    validation_failed = true;
+                    eprint("{{\"validate\":\"{s}\",\"error\":\"sdpa layout routes to CPU on this backend; no GPU kernel exercised\",\"backend\":\"{s}\"}}\n", .{ @tagName(kernel), be_name });
+                } else {
+                    validateVsCpu(runSdpa, refillNone, &ctx, ctx.sdpa_out.?, allocator, io, @tagName(kernel), be_name);
+                }
+            }
 
             // Bandwidth: turbo reads fewer bytes from KV cache
             const kv_bytes_total = if (is_turbo)
