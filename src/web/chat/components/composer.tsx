@@ -388,15 +388,21 @@ const useDraftText = (draftKey: string) => {
 
 /** Registers the failed-turn prompt restore with the turn hook. Restores
  *  only into an empty field: the reader may have typed ahead mid-turn, and
- *  replacing that newer draft would trade one lost message for another. */
+ *  replacing that newer draft would trade one lost message for another.
+ *  When the field already holds a typed-ahead draft, the failed words are
+ *  appended below it instead, so the failure cannot silently drop them:
+ *  the reader can trim the seam and resend, or delete the restored tail. */
 const useFailedPromptRestore = (
   register: ((restore: ((text: string) => void) | null) => void) | undefined,
   text: string,
   onText: (next: string) => void,
 ) => {
   const restore = useCallback((failedText: string) => {
-    if (text.trim() !== '') {return;}
-    onText(failedText);
+    if (text.trim() === '') {
+      onText(failedText);
+      return;
+    }
+    onText(`${text.trimEnd()}\n${failedText}`);
   }, [onText, text]);
   useEffect(() => {
     register?.(restore);

@@ -60,6 +60,9 @@ class StubEngine {
   /** True holds `init()` open until the test calls `releaseInit`, so the
    *  model's download can be observed against an unfinished WASM handshake. */
   public gated = false;
+  /** True makes `generate()` reject after recording the prompt, so a test
+   *  drives the engine-failure restore path. */
+  public failGenerate = false;
 
   public constructor() { engines.push(this); }
 
@@ -89,6 +92,7 @@ class StubEngine {
     await Promise.resolve();
     if (!this.hasModel) { throw new Error('Engine not initialized'); }
     this.prompted.push(prompt);
+    if (this.failGenerate) { throw new Error('engine exploded'); }
     return '[stub-model] Tokenized 1 tokens from prompt.';
   }
 }
@@ -116,11 +120,14 @@ const waitFor = async (condition: () => boolean): Promise<boolean> => {
 };
 
 /* The framework installs its own value setter on the node, so the native
-   descriptor is the only way to write a value the controlled input observes. */
-const typeInto = (input: HTMLInputElement, text: string): void => {
+   descriptor is the only way to write a value the controlled field observes.
+   The prompt field is a textarea now, so the setter follows the element:
+   each prototype's own `value` setter, never the other's. */
+const typeInto = (input: HTMLInputElement | HTMLTextAreaElement, text: string): void => {
+  const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   // oxlint-disable-next-line typescript-eslint/unbound-method -- `.call` below binds the node, which is the point
-  const nativeSetter = present(Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set, 'input value setter');
-  // SAFETY: the descriptor is the DOM value setter of an input.
+  const nativeSetter = present(Object.getOwnPropertyDescriptor(proto, 'value')?.set, 'field value setter');
+  // SAFETY: the descriptor is the DOM value setter of this field type.
   nativeSetter.call(input, text);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 };
@@ -128,6 +135,17 @@ const typeInto = (input: HTMLInputElement, text: string): void => {
 const clickButtonLabelled = (text: string): void => {
   const button = [...document.querySelectorAll('button')].find((node) => node.textContent.includes(text));
   present(button, `button reading "${text}"`).click();
+};
+
+/* `failGenerate` arms the engine the shell builds on mount: the shell
+   keeps the instance it constructs, so the test reads the flag back off
+   `engines[0]` and flips it there instead of subclassing. */
+const failNextGenerate = (): void => {
+  /* `engines` only ever holds StubEngine instances the shell built, so
+     the flag the array type does not carry is the one the test flips. */
+  // SAFETY: every entry in `engines` is a StubEngine the shell constructed.
+  const engine = present(engines[0] as (typeof engines[number] & { failGenerate: boolean }) | undefined, 'stub engine');
+  engine.failGenerate = true;
 };
 
 const stubEngineHost = (): void => {
@@ -203,7 +221,7 @@ test('a loaded model survives the re-render a prompt triggers', async () => {
      the Engine label too. */
 
   /* Typing is the re-render: every keystroke runs the Shell body again. */
-  typeInto(present(document.querySelector<HTMLInputElement>('#prompt'), 'prompt field'), 'hi');
+  typeInto(present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field'), 'hi');
   await settle();
   present(document.querySelector('form'), 'composer form')
     .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -243,21 +261,63 @@ test('a file dropped outside the drop zone is swallowed and says where GGUF file
   expect(await transcriptHolds('Drop the GGUF file on the model picker at the top of the screen.')).toBe(true);
 }, 30_000);
 
-test('the composer hint does not promise a new line the single-line field cannot take', async () => {
-  /* The hint read "Shift+Enter new line" over a one-line input, where
-     Shift+Enter does nothing: the reader following it got no second line
-     and no feedback. The serve composer is a textarea and can promise it;
-     this field cannot. */
+test('the prompt field is a textarea: long prompts stay visible, Enter sends, Shift+Enter breaks the line', async () => {
+  /* The field was a one-line input, so a prompt longer than the screen
+     scrolled out of view: the reader could neither proofread nor trim it
+     before sending, and Shift+Enter (which the serve composer promises)
+     did nothing. A textarea grows with its content to the same ceiling
+     as the serve composer, and the hint now promises only what the
+     field does: Enter sends, Shift+Enter inserts the line break. */
   stubEngineHost();
   await mountShell();
   typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
   await settle();
   clickButtonLabelled('Load model');
   expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+  const field = present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field');
+  expect(field.tagName).toBe('TEXTAREA');
   const hint = present(document.querySelector('#input-hint'), 'input hint');
-  expect(hint.textContent).toContain('Enter to send');
-  expect(hint.textContent).not.toContain('Shift+Enter');
-  expect(hint.textContent).not.toContain('new line');
+  expect(hint.textContent).toContain('Enter send');
+  expect(hint.textContent).toContain('Shift+Enter new line');
+  typeInto(field, 'first line\nsecond line');
+  await settle();
+  expect(field.value).toBe('first line\nsecond line');
+  /* Shift+Enter must not send: it is the line break the hint promises. */
+  field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true }));
+  await settle();
+  expect(engines[0]?.prompted).toEqual([]);
+  /* A plain Enter re-enters the form, which is the send. */
+  field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  expect(await transcriptHolds('[stub-model] Tokenized')).toBe(true);
+  expect(engines[0]?.prompted).toEqual(['first line\nsecond line']);
+}, 30_000);
+
+test('a failed prompt typed over mid-turn joins the new draft instead of vanishing', async () => {
+  /* The turn clears the field at send, so a reader who starts the next
+     prompt while the engine works has words in the field when the turn
+     fails. The restore used to write the failed words back only into an
+     empty field, silently dropping them in exactly that case; now they
+     land below the newer draft, where the reader can trim the seam and
+     resend both. */
+  stubEngineHost();
+  await mountShell();
+  typeInto(present(document.querySelector<HTMLInputElement>('#model-url'), 'model url field'), MODEL_URL);
+  await settle();
+  clickButtonLabelled('Load model');
+  expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
+  failNextGenerate();
+  typeInto(present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field'), 'the failed prompt');
+  await settle();
+  clickButtonLabelled('Send');
+  /* The send clears the field, so the typed-ahead draft starts from
+     empty; poll until the reader's next words land in it, then type over
+     them. The failure lands after the submit already cleared the field,
+     so the restore sees the newer draft and joins below it. Poll for the
+     joined value rather than a fixed tick: the engine stub rejects on a
+     microtask, and a fixed sleep races it. */
+  expect(await waitFor(() => document.querySelector<HTMLTextAreaElement>('#prompt')?.value !== '')).toBe(true);
+  typeInto(present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field'), 'the next draft');
+  expect(await waitFor(() => document.querySelector<HTMLTextAreaElement>('#prompt')?.value === 'the next draft\nthe failed prompt')).toBe(true);
 }, 30_000);
 
 test('the file picker is reachable by keyboard and carries a name', async () => {
@@ -461,13 +521,13 @@ test('a prompt past the engine cap is refused before it reads as sent', async ()
   clickButtonLabelled('Load model');
   expect(await transcriptHolds('Loaded: stub-model')).toBe(true);
 
-  typeInto(present(document.querySelector<HTMLInputElement>('#prompt'), 'prompt field'), 'x'.repeat(256 * 1024 + 1));
+  typeInto(present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field'), 'x'.repeat(256 * 1024 + 1));
   await settle();
   present(document.querySelector('form'), 'composer form')
     .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 
   expect(await transcriptHolds('Prompt too long')).toBe(true);
-  const promptInput = present(document.querySelector<HTMLInputElement>('#prompt'), 'prompt field');
+  const promptInput = present(document.querySelector<HTMLTextAreaElement>('#prompt'), 'prompt field');
   expect(promptInput.value).toBe('x'.repeat(256 * 1024 + 1));
   expect(engines[0]?.prompted).toEqual([]);
   expect(transcriptText()).not.toContain('x'.repeat(256 * 1024 + 1));

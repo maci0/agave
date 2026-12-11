@@ -673,6 +673,52 @@ test('Enter in the system prompt starts a new line instead of leaving the field'
   host.remove();
 });
 
+test('a failed prompt restore appends below a draft typed ahead mid-turn', async () => {
+  /* The field stays editable while a turn streams, so a reader who starts
+     the next prompt mid-turn has words in it when the turn fails. The
+     restore used to write only into an empty field, silently dropping the
+     failed words in exactly that case; now they land below the newer
+     draft on their own line, where the reader can trim the seam and
+     resend, and an empty field still takes them as-is. */
+  const { createRoot } = await import('react-dom/client');
+  const { Composer } = await import('./chat/components/composer');
+  const host = mountHost();
+  const root = createRoot(host);
+  // SAFETY: the composer registers its restore on mount, before any call below.
+  const restore = { current: null as ((text: string) => void) | null };
+  root.render(
+    <Composer
+      {...COMPOSER_PROPS}
+      onRegisterPromptRestore={function (next) { restore.current = next; }}
+    />,
+  );
+  expect(await waitFor(() => host.querySelector('textarea') !== null)).toBe(true);
+  const field = present(host.querySelector<HTMLTextAreaElement>('textarea'), 'prompt field');
+  /* The framework installs its own value setter on the node, so the native
+     descriptor is the only way to write a value the controlled field
+     observes. */
+  const type = (value: string): void => {
+    // oxlint-disable-next-line typescript-eslint/unbound-method -- `.call` below binds the node, which is the point
+    const setter = present(Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set, 'textarea value setter');
+    // SAFETY: the descriptor is this element's own value setter.
+    setter.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const invokeRestore = (text: string): void => {
+    present(restore.current, 'registered prompt restore')(text);
+  };
+  type('the next draft');
+  await tick(4);
+  invokeRestore('the failed prompt');
+  expect(await waitFor(() => field.value === 'the next draft\nthe failed prompt')).toBe(true);
+  type('');
+  await tick(4);
+  invokeRestore('the failed prompt');
+  expect(await waitFor(() => field.value === 'the failed prompt')).toBe(true);
+  root.unmount();
+  host.remove();
+});
+
 test('a focus token during a turn lands in the message field, not on the body', async () => {
   /* Regenerate unmounts the key that was pressed, so the hook moves focus to
      the composer (WCAG 2.4.3). The field stays editable mid-turn, so the

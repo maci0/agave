@@ -9,7 +9,7 @@
  * the server UI, so both chat surfaces read as one product.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button } from '../src/web/ui/button';
 import { EmptyState } from '../src/web/ui/empty-state';
@@ -29,6 +29,10 @@ const ANNOUNCE_DELAY_MS = 100;
  *  it: a prompt past the cap is refused before it is sent, so the refusal
  *  carries the number instead of a raw SDK message. */
 const MAX_PROMPT_BYTES = 256 * 1024;
+/** Autosize ceiling for the prompt field, matching the serve composer's
+ *  `COMPOSER_MAX_HEIGHT_PX`: past it the field scrolls instead of
+ *  pushing the transcript off the screen. */
+const PROMPT_MAX_HEIGHT_PX = 200;
 /** The one control the collapsed model bar keeps, and where focus lands when
  *  the panel that had focus collapses. */
 const CHANGE_MODEL_ID = 'change-model';
@@ -456,10 +460,38 @@ type ComposerProps = {
   focus: () => void;
 };
 
+/* A raw textarea, not the shared Textarea primitive and not the one-line
+   Input this shell opened with: a prompt is prose, and a one-line field
+   hid everything past the scroll position, so a long prompt could not
+   be proofread or trimmed before it was sent (and Shift+Enter, which
+   both surfaces now promise in their hints, had no line to insert).
+   Enter sends and Shift+Enter breaks the line, exactly as the serve
+   composer does, and the field grows with its content to the same
+   ceiling. Raw, because the serve composer wears this shape on a raw
+   element for the same reason: the primitive owns the settings-field
+   shape, and a variant for one prompt field would restyle the other. */
+
+/* The prompt field grows with its content to `PROMPT_MAX_HEIGHT_PX`,
+   re-measured on every edit including the restore after a failed turn:
+   without it a restored multi-line prompt would sit in a one-line field.
+   Border read before the reset so both reads share one style flush, as
+   the serve composer does. */
+const usePromptAutosize = (prompt: string): RefObject<HTMLTextAreaElement | null> => {
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const element = inputRef.current;
+    if (!element) {return;}
+    const border = element.offsetHeight - element.clientHeight;
+    element.style.height = 'auto';
+    element.style.height = `${Math.min(element.scrollHeight + border, PROMPT_MAX_HEIGHT_PX)}px`;
+  }, [prompt]);
+  return inputRef;
+};
+
 const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: ComposerProps) => {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = usePromptAutosize(prompt);
   useEffect(() => { focus(); }, [focus]);
-  let hint = 'Enter to send';
+  let hint = 'Enter send · Shift+Enter new line';
   let promptTitle: string | undefined = undefined;
   if (!ready) { hint = 'Load a model first'; promptTitle = 'Load a model first'; }
   else if (busy && !sending) { hint = 'Busy: wait for the current turn'; promptTitle = 'Busy: wait for the current turn'; }
@@ -471,17 +503,18 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
         onSubmit={function (event) { event.preventDefault(); onSend(); }}
         className="border-t border-divider bg-card px-gutter py-4 max-drawer:px-4"
       >
-        <div className="mx-auto flex w-full agave-measure gap-2">
-          <Input
+        <div className="mx-auto flex w-full agave-measure items-end gap-2">
+          <textarea
             ref={inputRef}
             id="prompt"
+            name="message"
+            rows={1}
             placeholder={ready ? 'Prompt' : 'Load a model first'}
             aria-label="Message input"
             enterKeyHint="send"
             autoComplete="off"
             dir="auto"
-            size="lg"
-            className="flex-1"
+            className="max-h-50 min-h-12 min-w-0 flex-1 resize-none rounded-md border border-input bg-background px-4 py-3 leading-normal text-base text-foreground transition-border duration-instant focus-visible:border-primary focus-visible:shadow-focus disabled:opacity-60 max-drawer:text-touch"
             value={prompt}
             /* Read-only, not disabled, while no model is loaded: a disabled
                field leaves the tab order, so a keyboard or screen-reader user
@@ -496,9 +529,9 @@ const Composer = ({ prompt, onPrompt, onSend, ready, sending, busy, focus }: Com
             onKeyDown={function (event) {
               // Ignore Enter during IME composition (CJK input).
               // There, Enter confirms the conversion; it must not send.
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                onSend();
+                event.currentTarget.form?.requestSubmit();
               }
             }}
           />
@@ -580,10 +613,10 @@ const useShellChat = (engine: AgaveEngine) => {
         addMessage('error', friendlyGenerateError(error));
         /* The prompt was cleared at send, so a failed turn left the reader
            retyping from the bubble above (this shell saves no draft to
-           reload into). Put the words back when the field is still empty,
-           so the next action is edit-and-resend, not retype. A newer draft
-           typed mid-turn is never overwritten. */
-        setPrompt((previous) => (previous === '' ? text : previous));
+           reload into). Put the words back so the next action is
+           edit-and-resend, not retype: into the empty field as-is, or
+           below a draft typed mid-turn, never over it. */
+        setPrompt((previous) => (previous === '' ? text : `${previous.trimEnd()}\n${text}`));
       } finally {
         setSending(false);
         /* Only a landed report may be announced ready: a failed turn
