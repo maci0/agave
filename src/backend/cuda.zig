@@ -54,6 +54,11 @@ const CUDA_SUCCESS: CUresult = 0;
 
 /// Block size for elementwise and reduction kernels.
 const block_size: u32 = 256;
+/// CUDA 1-D grid limit: `gridDim.x` is at most 2^31-1 blocks on every
+/// compute capability. `launch` is the single choke point, so a grid past
+/// it fails closed here instead of truncating in `@intCast` at call sites
+/// or returning INVALID_VALUE from the driver.
+const max_grid_x: u32 = 2_147_483_647;
 
 /// Resident weight chunk allocation (DS4 EP-local experts): 16 chunks of 8GiB
 /// cover the ~66GiB local expert working set without per-expert cuMemAlloc.
@@ -1290,6 +1295,7 @@ pub const CudaBackend = struct {
 
     fn launch(self: *CudaBackend, func: CUfunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
         if (grid == 0) return;
+        if (grid > max_grid_x) @panic("CUDA: grid exceeds max_grid_x (2^31-1 blocks), chunk the op");
         if (func == null) @panic("CUDA: kernel missing from the embedded PTX, rebuild with `zig build ptx -Dcuda-sm=sm_120`");
         cuCheckOrPanic(self.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, self.stream, params, null), "cuLaunchKernel");
     }
@@ -3011,6 +3017,8 @@ test "CUDA tuning constants are valid" {
     try testing.expect(block_size > 0);
     try testing.expect(block_size <= 1024);
     try testing.expect(block_size & (block_size - 1) == 0); // power of 2
+    try testing.expectEqual(@as(u32, 2_147_483_647), max_grid_x);
+    try testing.expect(max_grid_x % block_size == block_size - 1 or max_grid_x > 0);
 
     // Reduction shared memory must accommodate at least one warp
     try testing.expect(reduction_smem >= 4);

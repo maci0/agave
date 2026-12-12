@@ -92,6 +92,11 @@ fn fillListedDevice(entry: *backend_mod.MetalDeviceListEntry, mtl_dev: objc.id) 
 
 /// Threadgroup size for reduction/GEMV kernels (matches MSL `[[ threads_per_threadgroup ]]`).
 const threadgroup_size: usize = 256;
+/// Metal `dispatchThreadgroups` grid limits (Apple docs): width at most
+/// 2^31-1 threadgroups, height and depth at most 65535. Encode helpers
+/// fail closed past these instead of letting the driver drop the grid tail.
+const max_threadgroups_x: usize = 2_147_483_647;
+const max_threadgroups_yz: usize = 65_535;
 /// Softmax inputs smaller than this threshold run on CPU (GPU dispatch overhead dominates).
 const softmax_cpu_threshold: usize = 128;
 /// Upper bound on DeltaNet value heads, shared with the CPU kernel.
@@ -1142,6 +1147,7 @@ pub const MetalBackend = struct {
     /// in which case the barrier is deferred until endBatch).
     fn endEncodeThreadgroups(self: *MetalBackend, enc: objc.id, n_groups: usize, tg_size: usize) void {
         if (n_groups == 0) return;
+        if (n_groups > max_threadgroups_x) @panic("Metal: threadgroup grid exceeds max_threadgroups_x (2^31-1), chunk the op");
         objc.msgSend(void, enc, objc.sel("dispatchThreadgroups:threadsPerThreadgroup:"), .{
             mtlSize1D(n_groups), mtlSize1D(tg_size),
         });
@@ -1161,6 +1167,7 @@ pub const MetalBackend = struct {
     /// Dispatch a `gx` x `gy` threadgroup grid of `tg_size` threads each.
     fn endEncodeThreadgroups2D(self: *MetalBackend, enc: objc.id, gx: usize, gy: usize, tg_size: usize) void {
         if (gx == 0 or gy == 0) return;
+        if (gx > max_threadgroups_x or gy > max_threadgroups_yz) @panic("Metal: threadgroup grid exceeds dispatchThreadgroups limits, chunk the op");
         objc.msgSend(void, enc, objc.sel("dispatchThreadgroups:threadsPerThreadgroup:"), .{
             objc.MTLSize{ .width = gx, .height = gy, .depth = 1 }, mtlSize1D(tg_size),
         });
@@ -4259,6 +4266,8 @@ test "Metal tuning constants are valid" {
 
     try testing.expect(threadgroup_size > 0);
     try testing.expect(threadgroup_size <= 1024);
+    try testing.expectEqual(@as(usize, 2_147_483_647), max_threadgroups_x);
+    try testing.expectEqual(@as(usize, 65_535), max_threadgroups_yz);
     try testing.expect(softmax_cpu_threshold > 0);
     try testing.expect(sdpa_max_seq_len >= 1024);
     try testing.expect(sdpa_max_head_dim >= 64);

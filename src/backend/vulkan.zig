@@ -663,6 +663,16 @@ const workgroup_size: u32 = 256;
 /// Vulkan spec minimum maxComputeWorkGroupCount[0]. One-workgroup-per-row GEMV
 /// for Qwen3.8-27B vocab (248320) exceeds this; dispatch() uses a 2D grid.
 const max_workgroups_per_dim: u32 = 65535;
+/// Elements one elementwise dispatch covers at `max_workgroups_per_dim`
+/// groups of `workgroup_size` threads. Elementwise shaders index only
+/// `gl_GlobalInvocationID.x`, so one dispatch past this bound drops the
+/// tail; host code chunks at this size (see `chunkCount`).
+const max_elems_per_dispatch: usize = max_workgroups_per_dim * workgroup_size;
+
+/// Number of elementwise dispatches needed for `n` elements.
+fn chunkCount(n: usize) usize {
+    return @divCeil(n, max_elems_per_dispatch);
+}
 /// KosmicKrisp SIGSEGVs in vkCreateComputePipelines when a disk pipeline
 /// cache from a prior run is replayed (seen after MXFP4 push-constant change).
 const persist_pipeline_cache = builtin.target.os.tag != .macos;
@@ -1904,12 +1914,23 @@ pub const VulkanBackend = struct {
 
     /// Split large 1D grids across X/Y so vocab-sized GEMV stays within
     /// `max_workgroups_per_dim`. Shaders that index by workgroup must use
-    /// `gl_WorkGroupID.y * 65535 + gl_WorkGroupID.x`.
+    /// `gl_WorkGroupID.y * 65535 + gl_WorkGroupID.x`. The last Y row is
+    /// partial: X stays at `max_workgroups_per_dim` and the shader's
+    /// `row < n` guard drops the overhang. Elementwise shaders index only
+    /// `gl_GlobalInvocationID.x`, so callers chunk them (see `chunkCount`)
+    /// and never pass a grid past one X row here.
     fn dispatchWorkgroups(self: *VulkanBackend, n_groups: u32) void {
         if (n_groups == 0) return;
         const gy = @divCeil(n_groups, max_workgroups_per_dim);
         const gx = @min(n_groups, max_workgroups_per_dim);
         self.vkCmdDispatch(self.cmd_buf, gx, gy, 1);
+    }
+
+    /// Dispatch a one-workgroup-per-row grid (GEMV, SDPA heads), splitting
+    /// across Y once X saturates. Identical to `dispatchWorkgroups` today;
+    /// kept separate so elementwise chunking never inherits Y semantics.
+    fn dispatchRows(self: *VulkanBackend, n_rows: u32) void {
+        self.dispatchWorkgroups(n_rows);
     }
 
     fn dispatch(self: *VulkanBackend, pipe: PipelineInfo, bufs: []const VkBuf, buf_sizes: []const usize, push_data: [*]const u8, push_size: u32, n_groups: u32) void {
@@ -2112,10 +2133,16 @@ pub const VulkanBackend = struct {
         const a_buf = self.getInputBuf(input, sz);
         const o_buf = self.getOutputBuf(output, sz);
 
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, o_buf };
-        const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_silu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + off * @sizeOf(f32) }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + off * @sizeOf(f32) } };
+            const sizes = [_]usize{ csz, csz };
+            self.dispatch(self.pipe_silu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// GELU activation: output[i] = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
@@ -2125,10 +2152,16 @@ pub const VulkanBackend = struct {
         const a_buf = self.getInputBuf(input, sz);
         const o_buf = self.getOutputBuf(output, sz);
 
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, o_buf };
-        const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_gelu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + off * @sizeOf(f32) }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + off * @sizeOf(f32) } };
+            const sizes = [_]usize{ csz, csz };
+            self.dispatch(self.pipe_gelu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// out[i] = a[i] + b[i]
@@ -2139,10 +2172,17 @@ pub const VulkanBackend = struct {
         const b_buf = self.getInputBuf(b, sz);
         const o_buf = self.getOutputBuf(out, sz);
 
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
-        const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_add, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz, csz };
+            self.dispatch(self.pipe_add, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// Transposed GEMV for Q8_0 3D weights: y[out_dim] = W^T @ x[in_dim].
@@ -2180,10 +2220,18 @@ pub const VulkanBackend = struct {
         const s_buf = self.getInputBuf(src, sz);
         const d_buf = self.getInPlaceBuf(dst, sz);
         const Params = extern struct { n: u32, scale: f32 };
-        const params = Params{ .n = @intCast(n), .scale = scale };
-        const bufs = [_]VkBuf{ s_buf, d_buf };
-        const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_add_scaled, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(@divCeil(n, workgroup_size)));
+
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = Params{ .n = @intCast(chunk), .scale = scale };
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = s_buf.buf, .mem = s_buf.mem, .offset = s_buf.offset + eoff }, .{ .buf = d_buf.buf, .mem = d_buf.mem, .offset = d_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz };
+            self.dispatch(self.pipe_add_scaled, &bufs, &sizes, @ptrCast(&params), @sizeOf(Params), @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// Fused rmsNorm + accumulate: b[i] += rmsNorm(a, weight, eps)[i].
@@ -2223,10 +2271,17 @@ pub const VulkanBackend = struct {
         const b_buf = self.getInputBuf(b, sz);
         const o_buf = self.getOutputBuf(out, sz);
 
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
-        const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz, csz };
+            self.dispatch(self.pipe_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// In-place softmax. Single-dispatch fused kernel with subgroup reduction.
@@ -2244,6 +2299,16 @@ pub const VulkanBackend = struct {
     /// Rotary Position Embedding (in-place).
     pub fn rope(self: *VulkanBackend, x: [*]f32, pos: usize, n_heads: usize, head_dim: usize, rope_dim: usize, theta: f32) void {
         if (n_heads == 0 or rope_dim == 0) return;
+        const half_total = n_heads * (rope_dim / 2);
+        // rope.comp indexes by gl_GlobalInvocationID.x only. Past one
+        // dispatch the tail would never run; the shader has no element
+        // offset, so oversized inputs take the CPU kernel (sync first).
+        if (half_total > max_elems_per_dispatch) {
+            self.sync();
+            var cpu = CpuBackend{};
+            cpu.rope(x, pos, n_heads, head_dim, rope_dim, theta);
+            return;
+        }
         const total = n_heads * head_dim;
         const sz = total * @sizeOf(f32);
         const x_buf = self.getInPlaceBuf(x, sz);
@@ -2255,7 +2320,7 @@ pub const VulkanBackend = struct {
             .rope_dim = @intCast(rope_dim),
             .theta = theta,
         };
-        const grid = @divCeil(n_heads * rope_dim / 2, workgroup_size);
+        const grid = @divCeil(half_total, workgroup_size);
         const bufs = [_]VkBuf{x_buf};
         const sizes = [_]usize{sz};
         self.dispatch(self.pipe_rope, &bufs, &sizes, @ptrCast(&params), 20, @intCast(grid));
@@ -2276,6 +2341,13 @@ pub const VulkanBackend = struct {
     /// Embedding lookup via GPU shader (eliminates CPU fallback).
     pub fn embLookup(self: *VulkanBackend, table: TensorData, token_id: u32, output: [*]f32, dim: usize) void {
         if (dim == 0) return;
+        // embedding.comp indexes by gl_GlobalInvocationID.x only; a dim
+        // past one dispatch would leave the row tail unwritten.
+        if (dim > max_elems_per_dispatch) {
+            self.sync();
+            @import("kernels/cpu/embedding.zig").embLookup(table.data, table.dtype, token_id, output, dim);
+            return;
+        }
         const output_sz = dim * @sizeOf(f32);
         self.syncHostRanges(&.{}, &.{HostRange.of(output, output_sz)});
         const dtype_id: u32 = switch (table.dtype) {
@@ -2334,6 +2406,13 @@ pub const VulkanBackend = struct {
         d_conv: usize,
     ) void {
         if (conv_ch == 0 or d_conv == 0) return;
+        // conv1d.comp indexes by gl_GlobalInvocationID.x only and takes no
+        // element offset; oversized channel counts take the CPU kernel.
+        if (conv_ch > max_elems_per_dispatch) {
+            self.sync();
+            @import("../ops/ssm.zig").causalConv1dSilu(conv_out, conv_state, conv_in, conv_w, conv_b, conv_ch, d_conv);
+            return;
+        }
         const conv_ch_sz = conv_ch * @sizeOf(f32);
         const state_sz = (d_conv - 1) * conv_ch * @sizeOf(f32);
         const conv_w_sz = d_conv * conv_ch * @sizeOf(f32);
@@ -2570,10 +2649,18 @@ pub const VulkanBackend = struct {
         const sz = n * @sizeOf(f32);
         const d_buf = self.getInPlaceBuf(data, sz);
         const g_buf = self.getInputBuf(gate, sz);
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ d_buf, g_buf };
-        const sizes = [_]usize{ sz, sz };
-        self.dispatch(self.pipe_sigmoid_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = d_buf.buf, .mem = d_buf.mem, .offset = d_buf.offset + eoff }, .{ .buf = g_buf.buf, .mem = g_buf.mem, .offset = g_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz };
+            self.dispatch(self.pipe_sigmoid_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// Fused SiLU + multiply.
@@ -2583,10 +2670,18 @@ pub const VulkanBackend = struct {
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
         const o_buf = self.getOutputBuf(out, sz);
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
-        const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_silu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz, csz };
+            self.dispatch(self.pipe_silu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// SwiGLU with clamped gate/up values to [-10, 10] (prevents exp overflow in SiLU).
@@ -2604,10 +2699,18 @@ pub const VulkanBackend = struct {
         const a_buf = self.getInputBuf(a, sz);
         const b_buf = self.getInputBuf(b, sz);
         const o_buf = self.getOutputBuf(out, sz);
-        const params = [1]u32{@intCast(n)};
-        const bufs = [_]VkBuf{ a_buf, b_buf, o_buf };
-        const sizes = [_]usize{ sz, sz, sz };
-        self.dispatch(self.pipe_gelu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(n, workgroup_size)));
+
+        var off: usize = 0;
+        while (off < n) {
+            const chunk = @min(n - off, max_elems_per_dispatch);
+            const params = [1]u32{@intCast(chunk)};
+            const csz = chunk * @sizeOf(f32);
+            const eoff = off * @sizeOf(f32);
+            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
+            const sizes = [_]usize{ csz, csz, csz };
+            self.dispatch(self.pipe_gelu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            off += chunk;
+        }
     }
 
     /// In-place per-head rmsNorm.
@@ -2638,6 +2741,14 @@ pub const VulkanBackend = struct {
     pub fn deinterleave(self: *VulkanBackend, input: [*]const f32, out_a: [*]f32, out_b: [*]f32, stride: usize, n_pairs: usize) void {
         if (n_pairs == 0 or stride == 0) return;
         const total = n_pairs * stride;
+        // deinterleave.comp indexes by gl_GlobalInvocationID.x only and
+        // takes no element offset; oversized inputs take the CPU kernel.
+        if (total > max_elems_per_dispatch) {
+            self.sync();
+            var cpu = CpuBackend{};
+            cpu.deinterleave(input, out_a, out_b, stride, n_pairs);
+            return;
+        }
         const sz = total * @sizeOf(f32);
         const in_buf = self.getInputBuf(input, sz * 2);
         const a_buf = self.getOutputBuf(out_a, sz);
@@ -2652,6 +2763,14 @@ pub const VulkanBackend = struct {
     pub fn splitQGate(self: *VulkanBackend, qg: [*]const f32, q_out: [*]f32, g_out: [*]f32, head_dim: usize, n_heads: usize) void {
         if (head_dim == 0 or n_heads == 0) return;
         const total = n_heads * head_dim;
+        // split_qgate.comp indexes by gl_GlobalInvocationID.x only and
+        // takes no element offset; oversized inputs take the CPU kernel.
+        if (total > max_elems_per_dispatch) {
+            self.sync();
+            var cpu = CpuBackend{};
+            cpu.splitQGate(qg, q_out, g_out, head_dim, n_heads);
+            return;
+        }
         const sz = total * @sizeOf(f32);
         const qg_buf = self.getInputBuf(qg, sz * 2);
         const q_buf = self.getOutputBuf(q_out, sz);
@@ -3268,6 +3387,10 @@ test "Vulkan tuning constants are valid" {
     try testing.expect(sdpa_max_seq_len >= 1024);
     try testing.expect(sdpa_max_head_dim >= 64);
     try testing.expectEqual(@as(u32, 65535), max_workgroups_per_dim);
+    try testing.expectEqual(@as(usize, 65535 * 256), max_elems_per_dispatch);
+    try testing.expectEqual(@as(usize, 0), chunkCount(0));
+    try testing.expectEqual(@as(usize, 1), chunkCount(max_elems_per_dispatch));
+    try testing.expectEqual(@as(usize, 2), chunkCount(max_elems_per_dispatch + 1));
     try testing.expectEqual(@as(u32, 16), mxfp4_push_bytes);
     try testing.expectEqual(@as(u32, 8), mxfp4_min_group_size);
     try testing.expectEqual(builtin.target.os.tag != .macos, persist_pipeline_cache);

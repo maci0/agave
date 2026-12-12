@@ -57,7 +57,10 @@ const hipMemcpyDeviceToDevice: c_int = 3;
 
 /// Workgroup size, must match common.zig block_dim.
 const block_size: u32 = 256;
-
+const max_grid_x: u32 = 2_147_483_647;
+/// HIP 1-D grid limit: `gridDim.x` is at most 2^31-1 blocks. `launch` is
+/// the single choke point, so a grid past it fails closed here instead
+/// of truncating in `@intCast` at call sites.
 /// LDS bytes for block reductions (8 waves x 4 bytes).
 const reduction_smem: u32 = 32;
 
@@ -771,6 +774,7 @@ pub const RocmBackend = struct {
     /// fails closed instead of logging a launch error and leaving garbage.
     fn launch(self: *RocmBackend, func: HipFunction, grid: u32, block: u32, smem: u32, params: [*]?*anyopaque) void {
         if (grid == 0) return;
+        if (grid > max_grid_x) @panic("ROCm: grid exceeds max_grid_x (2^31-1 blocks), chunk the op");
         if (func == null) @panic("ROCm: kernel missing from the embedded HSACO, rebuild with `zig build amdgcn`");
         hipCheckOrPanic(self.hipLaunchKernel(func, grid, 1, 1, block, 1, 1, smem, null, params, null), "hipLaunchKernel");
     }
@@ -1964,6 +1968,7 @@ test "ROCm tuning constants are valid" {
     try testing.expect(block_size > 0);
     try testing.expect(block_size <= 1024);
     try testing.expect(block_size & (block_size - 1) == 0);
+    try testing.expectEqual(@as(u32, 2_147_483_647), max_grid_x);
 
     // Reduction LDS must fit
     try testing.expect(reduction_smem >= 4);
