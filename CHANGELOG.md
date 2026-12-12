@@ -1,7 +1,7 @@
 # Changelog
 
 All notable user-facing changes to Agave are recorded here.
-Product version is **0.18.0** (`agave --version`, `/health`, `system_fingerprint`).
+Product version is **0.19.0** (`agave --version`, `/health`, `system_fingerprint`).
 While on **0.x**, SemVer allows breaking changes without a major bump; such changes
 must still appear under **Changed** or **Breaking** below. See
 [Versioning & Releases](docs/CONTRIBUTING.md#versioning--releases).
@@ -10,6 +10,8 @@ must still appear under **Changed** or **Breaking** below. See
 > SemVer. Do not treat it as release `1.0.0`.
 
 ## [Unreleased]
+
+## [0.19.0] - 2026-12-12
 
 ### Breaking
 - Distributed TCP inference now requires a shared secret. `agave` started with `--disagg`, `--peers`, `--tp` above 1, or `--pp` above 1 over TCP (any transport except pure `--transport shm`) exits 2 unless `--peer-token` or `AGAVE_PEER_TOKEN` supplies at least 16 characters; set the same token on every rank. Before, unauthenticated ranks joined over TCP and UDP discovery. Same-host shared memory (`--transport shm`) is unchanged.
@@ -2069,7 +2071,8 @@ Hardware-verified on dual NVIDIA GB10 over ConnectX RoCE RDMA:
 - 11 fuzz tests for parsers (JSON, GBNF, JSON schema) and samplers
 - Test compile fixes for device_id parameter + MockModel
 
-[unreleased]: https://github.com/maci0/agave/compare/v0.18.0...HEAD
+[unreleased]: https://github.com/maci0/agave/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/maci0/agave/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/maci0/agave/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/maci0/agave/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/maci0/agave/compare/v0.16.0...v0.16.1

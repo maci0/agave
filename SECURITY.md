@@ -8,7 +8,7 @@ Claims here are checked against source by the threat-model pass; if any disagree
 
 Before **1.0.0**, there is no multi-version support matrix or LTS. Security and bug fixes land on `main` / the latest product tag matching `build.zig.zon` `.version`; older tags are unmaintained and backports are not default. See [Support and lifecycle (0.x)](docs/CONTRIBUTING.md#support-and-lifecycle-0x).
 
-Product version is **0.18.0** (0.x SemVer: breaking HTTP/CLI changes may land without a major bump and must be listed in [CHANGELOG.md](CHANGELOG.md)).
+Product version is **0.19.0** (0.x SemVer: breaking HTTP/CLI changes may land without a major bump and must be listed in [CHANGELOG.md](CHANGELOG.md)).
 
 ## Reporting a vulnerability
 

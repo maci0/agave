@@ -601,10 +601,10 @@ Agave is a CLI + HTTP server; the consumer contract is binary behavior, CLI flag
 
 ### SemVer (0.x)
 
-- Product version: **0.18.0** (reported by `agave --version`, `/health` `version`, Prometheus `agave_build_info`, and OpenAI `system_fingerprint` `agave-v0.18.0`).
+- Product version: **0.19.0** (reported by `agave --version`, `/health` `version`, Prometheus `agave_build_info`, and OpenAI `system_fingerprint` `agave-v0.19.0`).
 - On **0.x**, breaking changes do not require a major bump, but must be documented in `CHANGELOG.md` under **Breaking** (or **Changed** with an explicit compatibility note) before merge.
 - At **1.0.0**, removed/renamed CLI flags, HTTP fields, result-altering defaults, and on-disk format changes are major bumps; new features are minor; fixes are patch.
-- Git tag `v1.0` (2026-03-22) is a **milestone name only**, not product SemVer `1.0.0`. Use tags matching the product version (e.g., `v0.18.0`) for releases.
+- Git tag `v1.0` (2026-03-22) is a **milestone name only**, not product SemVer `1.0.0`. Use tags matching the product version (e.g., `v0.19.0`) for releases.
 
 ### Single sources of truth
 
