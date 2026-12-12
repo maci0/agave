@@ -885,14 +885,6 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
         result.status = "pass" if proc.returncode == 0 else "fail"
         if proc.returncode != 0:
             result.error_message = _truncate(result.raw_output, 500)
-        # agave-bench timestamps its own build mode on every JSON line
-        # and warns on stderr outside ReleaseFast; a non-shipped mode
-        # must not read as a passing shipped-mode figure here either.
-        # The text parser below finds no build_mode token, so refuse
-        # on the warning instead of recording the numbers.
-        elif "not ReleaseFast" in result.raw_output:
-            result.status = "error"
-            result.error_message = _truncate(result.raw_output, 500)
         else:
             parsed = _parse_bench_output(result.raw_output)
             result.metrics = parsed
@@ -902,6 +894,20 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
                 # Passing it would report a bench run that measured no work.
                 result.status = "error"
                 result.error_message = "agave-bench exited 0 with no parseable kernel metrics"
+            else:
+                # The JSON line names its own build_mode; a non-shipped mode
+                # must not read as a passing shipped-mode figure. Refuse
+                # the numbers instead of recording them.
+                bad_mode = next(
+                    (m.get("build_mode") for m in parsed.values() if m.get("build_mode") != "ReleaseFast"),
+                    None,
+                )
+                if bad_mode is not None:
+                    result.status = "error"
+                    result.error_message = (
+                        f"refusing timing from non-shipped build_mode {bad_mode!r} "
+                        f"({AGAVE_BENCH_BIN}); rebuild ReleaseFast (zig build) before measuring"
+                    )
     except subprocess.TimeoutExpired:
         result.status = "timeout"
         result.error_message = f"Timed out after {timeout}s"
@@ -912,27 +918,47 @@ def run_bench(backend: str, timeout: int) -> BenchResult:
     return result
 
 
+def _finite_or_none(value: object) -> float | None:
+    """A finite float for a JSON number, else None (bool/NaN/inf/text)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def _parse_bench_output(output: str) -> dict:
+    """Parse agave-bench kernel lines into metrics.
+
+    agave-bench emits one JSON object per kernel (`emitJson` in
+    src/micro_bench.zig: ns_min/ns_median/gb_s/gflop_s, build_mode beside
+    them). Parse that; a line that is not a kernel JSON object (a banner,
+    a warning) carries no timing and is skipped. The text form this used
+    to parse (`name: 12.5 ms`) is no longer emitted by any path, so a
+    clean exit used to pass with zero metrics and an empty table.
+    """
     metrics = {}
-    current_section = "general"
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line.startswith("{"):
             continue
-
-        m = re.match(r"---\s*(.+?)\s*---", line)
-        if m:
-            current_section = m.group(1).lower().replace(" ", "_")
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
             continue
-
-        m = re.match(r"(.+?):\s+([\d.]+)\s*(ms|μs|us|tok/s|GB/s|MB)", line)
-        if m:
-            key = f"{current_section}/{m.group(1).strip()}"
-            metrics[key] = {"value": float(m.group(2)), "unit": m.group(3)}
-            bw = re.search(r"\(([\d.]+)\s*GB/s\)", line)
-            if bw:
-                metrics[f"{key}/bandwidth"] = {"value": float(bw.group(1)), "unit": "GB/s"}
+        if not isinstance(data, dict) or data.get("mode") != "kernel":
+            continue
+        kernel = data.get("kernel")
+        if not isinstance(kernel, str) or not kernel:
+            continue
+        section = f"general/{kernel}"
+        entry = {"build_mode": data.get("build_mode") if isinstance(data.get("build_mode"), str) else ""}
+        for field, unit in (("ns_min", "ns"), ("ns_median", "ns"), ("gb_s", "GB/s"), ("gflop_s", "GFLOP/s")):
+            number = _finite_or_none(data.get(field))
+            if number is not None:
+                entry[field] = {"value": number, "unit": unit}
+        if len(entry) > 1:
+            metrics[section] = entry
 
     return metrics
 
@@ -1212,11 +1238,37 @@ def _baseline_error(message: str) -> dict:
     }
 
 
+def _baseline_kv(entry: dict) -> tuple[str, str]:
+    """KV types a baseline entry gated, normalized to what a result carries.
+
+    Older baselines predate the kv_type_k/kv_type_v fields; an entry without
+    them gated the default (f16) KV only, which is what "" names on a result.
+    """
+    kv_k = entry.get("kv_type_k")
+    kv_v = entry.get("kv_type_v")
+    return (kv_k if isinstance(kv_k, str) else "", kv_v if isinstance(kv_v, str) else "")
+
+
 def compare_to_baseline(
     results: list[RunResult],
     baseline_path: Path,
     regression_threshold: float = 0.05,
 ) -> list[dict]:
+    # A threshold at or past 1.0 (or non-finite, or negative) disables the
+    # gate: every delta passes it, so a --regression-threshold 1 run reads
+    # green having gated nothing. Refuse it like perf-gate refuses a
+    # tolerance outside [0, 100).
+    if (
+        isinstance(regression_threshold, bool)
+        or not isinstance(regression_threshold, (int, float))
+        or not math.isfinite(float(regression_threshold))
+        or not 0.0 <= float(regression_threshold) < 1.0
+    ):
+        return [
+            _baseline_error(
+                f"regression threshold {regression_threshold!r} is not in [0, 1); refusing to gate with it"
+            )
+        ]
     # A missing or malformed baseline is a failed verdict, not an empty one:
     # returning [] here made `harness.py --baseline <typo>` exit 0 having
     # compared nothing, and a baseline written in the wrong shape (no
@@ -1237,6 +1289,13 @@ def compare_to_baseline(
             )
         ]
 
+    # Key on KV config as well as arch/quant/backend: a baseline recorded
+    # with `--kv-type turbo4` and one at the default KV are different work
+    # (different bytes read per token), and keying without it collapsed both
+    # into one map slot. The later entry silently overwrote the earlier, so
+    # one config gated against the other's number and a regression in the
+    # overwritten config passed. A duplicate key is likewise ambiguous:
+    # refuse the file rather than keep whichever entry came last.
     baseline_map = {}
     for entry in baseline_entries:
         if not isinstance(entry, dict) or not all(
@@ -1247,15 +1306,22 @@ def compare_to_baseline(
                     f"{baseline_path}: baseline entry {entry!r} lacks arch/quant/backend; refusing to gate on it"
                 )
             ]
-        key = (entry["arch"], entry["quant"], entry["backend"])
+        kv_k, kv_v = _baseline_kv(entry)
+        key = (entry["arch"], entry["quant"], entry["backend"], kv_k, kv_v)
+        if key in baseline_map:
+            return [
+                _baseline_error(
+                    f"{baseline_path}: duplicate baseline entry for {key!r}; refusing to gate on an ambiguous key"
+                )
+            ]
         baseline_map[key] = entry
 
     regressions = []
-    current_keys: set[tuple[str, str, str]] = set()
+    current_keys: set[tuple[str, str, str, str, str]] = set()
     for r in results:
         if r.status != "pass":
             continue
-        key = (r.arch, r.quant, r.backend)
+        key = (r.arch, r.quant, r.backend, r.kv_type_k, r.kv_type_v)
         current_keys.add(key)
         base = baseline_map.get(key)
         if not base:
@@ -1267,6 +1333,8 @@ def compare_to_baseline(
                     "arch": r.arch,
                     "quant": r.quant,
                     "backend": r.backend,
+                    "kv_type_k": r.kv_type_k,
+                    "kv_type_v": r.kv_type_v,
                     "baseline_tps": 0.0,
                     "current_tps": r.tokens_per_sec,
                     "delta_pct": 0.0,
@@ -1286,6 +1354,8 @@ def compare_to_baseline(
                     "arch": r.arch,
                     "quant": r.quant,
                     "backend": r.backend,
+                    "kv_type_k": r.kv_type_k,
+                    "kv_type_v": r.kv_type_v,
                     "baseline_tps": base_tps,
                     "current_tps": r.tokens_per_sec,
                     "delta_pct": delta * 100,
@@ -1300,6 +1370,8 @@ def compare_to_baseline(
                 "arch": key[0],
                 "quant": key[1],
                 "backend": key[2],
+                "kv_type_k": key[3],
+                "kv_type_v": key[4],
                 "baseline_tps": baseline_map[key].get("tokens_per_sec", 0) or 0,
                 "current_tps": 0.0,
                 "delta_pct": 0.0,
@@ -1524,7 +1596,8 @@ def print_repeat_table(repeat_results: dict[tuple, RepeatStats]) -> None:
     table.add_column("Stddev", justify="right", width=8)
     table.add_column("CV%", justify="right", width=6)
 
-    for (arch, quant, backend, kv_label), stats in sorted(repeat_results.items()):
+    for (arch, quant, backend, kv_k, kv_v), stats in sorted(repeat_results.items()):
+        kv_label = kv_k if kv_k == kv_v else f"{kv_k}-K/{kv_v}-V"
         n_pass = len(stats.passing)
         avg = stats.tps_avg
         cv = (stats.tps_stddev / avg * 100) if avg > 0 else 0
@@ -1571,11 +1644,9 @@ def print_bench_table(results: list[BenchResult]) -> None:
 
         if br.metrics:
             for key, m in sorted(br.metrics.items()):
-                if "/bandwidth" in key:
-                    continue
-                bw_key = f"{key}/bandwidth"
-                bw_str = f"{br.metrics[bw_key]['value']:.1f} GB/s" if bw_key in br.metrics else ""
-                table.add_row(key, f"{m['value']:.2f}", m["unit"], bw_str)
+                for field in ("ns_min", "ns_median", "gb_s", "gflop_s"):
+                    if field in m:
+                        table.add_row(f"{key}/{field}", f"{m[field]['value']:.2f}", m[field]["unit"], "")
             console.print(table)
         else:
             for raw_line in br.raw_output.splitlines():
@@ -1724,7 +1795,7 @@ def results_to_json(
         ]
     if repeat_results:
         data["repeat_stats"] = {
-            f"{k[0]}_{k[1]}_{k[2]}_{k[3]}": {
+            f"{k[0]}_{k[1]}_{k[2]}_{k[3]}_{k[4]}": {
                 "n": v.n,
                 "pass": len(v.passing),
                 "tps_avg": v.tps_avg,
@@ -2190,7 +2261,11 @@ def main() -> int:
 
             for model, backend, kv in test_matrix:
                 kv_label = f" [{kv.label}]" if not kv.is_default else ""
-                key = (model.arch, model.quant, backend, kv.label)
+                # kv.types, not kv.label: label reads "f16" for both the
+                # default config ("", "") and an explicit --kv-type f16
+                # (f16, f16), which run different commands and must not
+                # share one RepeatStats bucket (best-of would mix workloads).
+                key = (model.arch, model.quant, backend, kv.type_k, kv.type_v)
                 if key not in repeat_stats:
                     repeat_stats[key] = RepeatStats()
 

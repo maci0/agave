@@ -2661,18 +2661,18 @@ fn runE2eInference(
     // Zero generated tokens means the timed region did no generation work
     // (immediate EOG, empty prompt): a 0.0 tok/s line reads as a success
     // a consumer records as a floor, so refuse it like the decode gate.
-    if (token_count == 0) {
-        eprint("Error: e2e generated no tokens; refusing to report an empty run as success\n", .{});
+    // A zero generation span is the same empty run by the clock: tokens
+    // were counted without the timer advancing, and reporting
+    // tok_per_sec 0.0 beside them reads as measured speed. Refuse both.
+    if (token_count == 0 or gen_ns == 0) {
+        eprint("Error: e2e generated no tokens in timed generation; refusing to report an empty run as success\n", .{});
         return false;
     }
 
     // ── Emit JSON result ─────────────────────────────────────────
     const prefill_ms_f = @as(f64, @floatFromInt(prefill_ns)) / 1e6;
     const gen_ms_f = @as(f64, @floatFromInt(gen_ns)) / 1e6;
-    const tok_per_sec: f64 = if (gen_ns > 0)
-        @as(f64, @floatFromInt(token_count)) / (@as(f64, @floatFromInt(gen_ns)) / 1e9)
-    else
-        0.0;
+    const tok_per_sec: f64 = @as(f64, @floatFromInt(token_count)) / (@as(f64, @floatFromInt(gen_ns)) / 1e9);
 
     // Escaped like the kernel lines: model names come from GGUF metadata
     // and must not break the JSON line. Device/driver/clock keys match
@@ -2680,11 +2680,15 @@ fn runE2eInference(
     // apart from one taken on another GPU or driver.
     var dev_buf: [512]u8 = undefined;
     var drv_buf: [256]u8 = undefined;
+    var model_buf: [512]u8 = undefined;
+    var quant_buf: [64]u8 = undefined;
     const dev = escapeJsonString(bench_device_name, &dev_buf);
     const drv = escapeJsonString(bench_driver_version, &drv_buf);
+    const model_esc = escapeJsonString(model_name, &model_buf);
+    const quant_esc = escapeJsonString(quant, &quant_buf);
     print(
         "{{\"mode\":\"e2e\",\"build_mode\":\"{s}\",\"model\":\"{s}\",\"quant\":\"{s}\",\"backend\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"clock_level\":\"unpinned\",\"tok_per_sec\":{d:.1},\"prefill_ms\":{d:.0},\"gen_ms\":{d:.0},\"tokens\":{d},\"prefill_tokens\":{d}}}\n",
-        .{ display_mod.build_mode, model_name, quant, be_name, dev, drv, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
+        .{ display_mod.build_mode, model_esc, quant_esc, be_name, dev, drv, tok_per_sec, prefill_ms_f, gen_ms_f, token_count, token_ids.len },
     );
     return true;
 }

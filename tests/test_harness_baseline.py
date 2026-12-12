@@ -19,8 +19,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness
 
 
-def result(tps: float = 100.0, arch: str = "qwen", quant: str = "q4", backend: str = "cpu") -> harness.RunResult:
-    return harness.RunResult(model="m.gguf", arch=arch, quant=quant, backend=backend, status="pass", tokens_per_sec=tps)
+def result(
+    tps: float = 100.0,
+    arch: str = "qwen",
+    quant: str = "q4",
+    backend: str = "cpu",
+    kv_k: str = "",
+    kv_v: str = "",
+) -> harness.RunResult:
+    return harness.RunResult(
+        model="m.gguf", arch=arch, quant=quant, backend=backend, status="pass",
+        tokens_per_sec=tps, kv_type_k=kv_k, kv_type_v=kv_v,
+    )
 
 
 def baseline_file(tmp: str, entries: object) -> Path:
@@ -78,6 +88,35 @@ class CompareToBaseline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(harness.compare_to_baseline([result()], baseline_file(tmp, [GOOD])), [])
 
+    def test_kv_config_gates_against_its_own_baseline(self) -> None:
+        # Default-KV and turbo4 baselines differ by 10x; keying without KV
+        # collapsed them into one slot, so the default run gated against
+        # the turbo4 number and a 90% regression passed.
+        turbo = dict(GOOD, tokens_per_sec=10.0, kv_type_k="turbo4", kv_type_v="turbo4")
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline(
+                [result(tps=90.0), result(tps=10.0, kv_k="turbo4", kv_v="turbo4")],
+                baseline_file(tmp, [GOOD, turbo]),
+            )
+        self.assertEqual(len(regs), 1)
+        self.assertEqual(regs[0]["kv_type_k"], "")
+        self.assertAlmostEqual(regs[0]["delta_pct"], -10.0)
+
+    def test_duplicate_baseline_key_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            regs = harness.compare_to_baseline([result()], baseline_file(tmp, [GOOD, dict(GOOD, tokens_per_sec=50.0)]))
+        self.assertEqual(len(regs), 1)
+        self.assertIn("duplicate baseline entry", regs[0]["error"])
+
+    def test_disabling_threshold_is_refused(self) -> None:
+        # A threshold at/past 1.0 (or NaN/negative) passes every slowdown;
+        # refusing it keeps --regression-threshold 1 from reading green.
+        for bad in (1.0, 2.0, float("nan"), float("inf"), -0.5):
+            with tempfile.TemporaryDirectory() as tmp:
+                regs = harness.compare_to_baseline([result(tps=10.0)], baseline_file(tmp, [GOOD]), bad)
+            self.assertEqual(len(regs), 1, bad)
+            self.assertIn("not in [0, 1)", regs[0]["error"])
+
 
 class FallbackRefusals(unittest.TestCase):
     def test_text_fallback_keeps_no_timing(self) -> None:
@@ -96,10 +135,21 @@ class FallbackRefusals(unittest.TestCase):
     def test_empty_bench_output_is_refused(self) -> None:
         # A clean exit with no parseable kernel line timed nothing.
         self.assertEqual(harness._parse_bench_output('{"mode":"kernel","ns_min":123}\n'), {})  # noqa: SLF001
+        # The text form agave-bench no longer emits must not parse either:
+        # it used to let a clean exit pass with zero metrics.
+        self.assertEqual(harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n"), {})  # noqa: SLF001
 
-    def test_bench_text_output_still_parses(self) -> None:
-        metrics = harness._parse_bench_output("gemv_f32: 12.5 ms (10.0 GB/s)\n")  # noqa: SLF001
-        self.assertTrue(metrics)
+    def test_bench_json_output_parses(self) -> None:
+        # Shape of one agave-bench line (emitJson, src/micro_bench.zig).
+        line = (
+            '{"mode":"kernel","build_mode":"ReleaseFast","kernel":"gemv_f32","backend":"cpu",'
+            '"device_name":"x","driver_version":"y","clock_level":"unpinned",'
+            '"ns_min":12345,"ns_median":13000,"spread_pct":5.3,"gb_s":61.2,"gflop_s":31.0,"iters":100}\n'
+        )
+        metrics = harness._parse_bench_output(line)  # noqa: SLF001
+        self.assertEqual(metrics["general/gemv_f32"]["ns_min"], {"value": 12345.0, "unit": "ns"})
+        self.assertEqual(metrics["general/gemv_f32"]["gb_s"], {"value": 61.2, "unit": "GB/s"})
+        self.assertEqual(metrics["general/gemv_f32"]["build_mode"], "ReleaseFast")
 
 
 class DryRunWithoutRich(unittest.TestCase):
