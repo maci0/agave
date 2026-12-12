@@ -3080,7 +3080,7 @@ pub fn main(init: std.process.Init) !void {
                 if (std.mem.findScalar(u8, cli.model_path, '/') == null and
                     std.mem.findScalar(u8, cli.model_path, '.') == null)
                 {
-                    const subs = [_][]const u8{ "pull", "calibrate", "update", "help" };
+                    const subs = [_][]const u8{ "pull", "calibrate", "update", "schema", "version", "help" };
                     for (subs) |sub| {
                         if (std.mem.eql(u8, cli.model_path, sub) or closeMatch(cli.model_path, sub)) {
                             eprint("  Did you mean 'agave {s}'?\n", .{sub});

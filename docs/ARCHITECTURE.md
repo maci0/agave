@@ -7,7 +7,7 @@ Project structure, module reference, and inference pipeline for Agave.
 ## Quick Start
 
 ```bash
-zig build                                          # Build (ReleaseFast + Debug)
+zig build                                          # Build `agave` only (ReleaseFast, stripped)
 ./zig-out/bin/agave model.gguf                     # Interactive REPL
 ./zig-out/bin/agave model.gguf "What is 2+2?"      # Single prompt
 ./zig-out/bin/agave model.gguf --serve              # HTTP server (OpenAI + Anthropic API)
@@ -16,10 +16,12 @@ zig build                                          # Build (ReleaseFast + Debug)
 ./zig-out/bin/agave model.gguf --megakernel "Hi"    # Fused FFN megakernel (Metal/CUDA)
 ```
 
-`zig build` produces three binaries:
-- `zig-out/bin/agave`: ReleaseFast (size varies with enabled models/backends)
-- `zig-out/bin/agave-debug`: ReleaseSafe (safety checks, leak detection)
-- `zig-out/bin/agave-bench`: ReleaseFast micro-benchmark tool (`src/micro_bench.zig`)
+`zig build` produces one binary by default:
+- `zig-out/bin/agave`: ReleaseFast, stripped (size varies with enabled models/backends)
+
+Opt-in builds install the other binaries on demand:
+- `zig build debug` (or `-Denable-debug=true`): `zig-out/bin/agave-debug`, ReleaseSafe (safety checks, leak detection)
+- `zig build bench` (or `-Denable-bench=true`): `zig-out/bin/agave-bench`, ReleaseFast micro-benchmark tool (`src/micro_bench.zig`)
 
 ## Project Structure
 
@@ -74,7 +76,8 @@ agave/
 │   │   ├── dtype.zig      # Element-type enum (DType), leaf module for ops/backend
 │   │   ├── format.zig     # Format interface (getTensor, getMetaStr, ...)
 │   │   ├── gguf.zig       # GGUF v2/v3 parser with mmap
-│   │   └── safetensors.zig# Multi-shard SafeTensors loader with config.json
+│   │   ├── safetensors.zig# Multi-shard SafeTensors loader with config.json
+│   │   └── json_string.zig# JSON/HTML escape and unescape codec (shared by server, SafeTensors header parser, CLI output)
 │   ├── lora.zig           # LoRA adapter merge; Handle.dispose unmerges
 │   ├── models/
 │   │   ├── model.zig      # Model interface (forward, prefill, resetCache, cancel)
@@ -126,7 +129,8 @@ agave/
 │   ├── parallel/
 │   │   ├── transport.zig  # Distributed transport: TCP, POSIX shm, NCCL (RoCE RDMA)
 │   │   ├── peer_link.zig  # --peers address syntax, TCP handshake, RTT probe, NCCL interop
-│   │   └── peer_discovery.zig # UDP peer discovery (LAN broadcast, auto-connect; not devices/discovery)
+│   │   ├── peer_discovery.zig # UDP peer discovery (LAN broadcast, auto-connect; not devices/discovery)
+│   │   └── peer_auth.zig  # Shared-secret HMAC/nonce auth for TCP peer links (--peer-token)
 │   ├── spec/
 │   │   ├── spec_decode.zig # Speculative decoding orchestrator (draft, verify, accept)
 │   │   ├── caps.zig       # Spec-mode provider table (named wait if unsatisfied)
@@ -411,7 +415,7 @@ Modes via `--spec-mode` (including `auto`, `none`, and `medusa` alias for `mtp`)
 | `eagle` | Hidden-state conditioned draft (chained) | Yes (`waiting for draft`) |
 | `eagle3` | Pre-output-norm hidden-state conditioned draft | Yes (`waiting for draft`) |
 | `mlp` | Hidden-state conditioned draft (frozen) | Yes (`waiting for draft`) |
-| `pflash` | Block-scored speculative prefill | Yes (`waiting for draft`) |
+| `pflash` | Block-scored speculative prefill | Yes: `--draft-model` or `--pflash-scorer` (`waiting for draft` if neither is set) |
 | `dspark` | Confidence-scheduled verification (any drafter) | Optional |
 | `dflash2` | Block-diffusion parallel drafter (`dflash` alias) | Yes (`waiting for draft`) |
 

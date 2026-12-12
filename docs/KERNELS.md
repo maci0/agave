@@ -1,6 +1,6 @@
 # Kernel Implementation Status
 
-**Last Updated**: 2026-08-22
+**Last Updated**: 2026-12-11
 
 Compute kernel status across backends:
 - **Native**: implemented on target hardware (GPU shader or CPU SIMD)
@@ -37,7 +37,7 @@ Compute kernel status across backends:
 | SDPA Tree (DDTree verify) | Native (SIMD) | Native (f32 + turbo) | Native (f32) | Native (f32) | Native (f32) | Native (f32) |
 | Paged SDPA | Native | Native | Native | Native | Native | Native |
 | Causal Conv1d | Native | Native (DeltaNet) | Native | In DeltaNet | In DeltaNet | Native |
-| DeltaNet (4 kernels) | Native | Native | Native | Hybrid (GPU recur)⁴ | Hybrid (GPU norm+recur)⁶ | Native |
+| DeltaNet (gate_beta, conv1d, l2_norm, recurrence; Metal also has batched conv1d/recurrence) | Native | Native | Native | Hybrid (GPU recur)⁴ | Hybrid (GPU norm+recur)⁶ | Native |
 | Argmax / Final Logits | Native | CPU perf | CPU perf | CPU perf | CPU perf | CPU perf |
 | **Batched Prefill Ops** | | | | | | |
 | GEMM (batched matmul) | Native (SIMD) | Native (f32/Q8_0/Q4_0/BF16) | Loop-of-GEMV | Native (Q8_0) | Loop-of-GEMV | Loop-of-GEMV |
@@ -46,8 +46,8 @@ Compute kernel status across backends:
 | SDPA Prefill (causal FA2) | Native (SIMD) | Native (dual-source FA2) | Loop-of-SDPA | Native | Loop-of-SDPA | Loop-of-SDPA |
 | **Fused FFN (Megakernel Tier 1)** | | | | | | |
 | Fused Gate+Up+SiLU (Q8_0) | N/A | Native | N/A | Native | N/A | N/A |
-| Fused Gate+Up+SiLU (Q4_K/Q5_K/Q6_K/Q4_0/MLX_Q4) | N/A | Native | N/A | Native⁵ | N/A | N/A |
-| Fused Gate+Up+GELU (Q8_0/Q4_K/Q5_K/Q6_K/Q4_0) | N/A | Native | N/A | Native (Q8_0) | N/A | N/A |
+| Fused Gate+Up+SiLU (Q4_K/Q5_K/Q6_K/Q4_0/MLX_Q4) | N/A | Native | N/A | Native for Q4_K/Q5_K/Q6_K⁵; no Q4_0 or MLX_Q4 kernel | N/A | N/A |
+| Fused Gate+Up+GELU (Q8_0/Q4_K/Q5_K/Q6_K/Q4_0) | N/A | Native | N/A | Native for Q8_0 only | N/A | N/A |
 
 ¹ Single-row table read; CPU memcpy beats GPU dispatch + sync overhead.
 ² Metal FlashAttention-2 (block_size=16, fits 32KB threadgroup memory), online softmax, no blit encoders. **Sparse V threshold** (1e-6) in Metal, CUDA, and ROCm SDPA skips V dequantization when softmax weight < 1e-6 (+22.8% decode speed at 32K context, zero measured PPL impact); CPU windowed-attention fallback (`src/ops/attention.zig`) also uses sparse V dequantization.

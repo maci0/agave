@@ -383,7 +383,7 @@ flowchart TD
 
 ## Backend-Specific Notes
 
-**Metal** (`metal.zig`): MSL shaders with **threadgroup** (threads sharing fast on-chip memory) `simd_sum` reduction; buffer caching eliminates ~800 ObjC alloc/release calls/token. [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) with block_size=16 (fits 32KB threadgroup memory). Prefill: native GEMM (f32/Q8_0/Q4_0), batched RoPE, dual-source FA2, zero per-layer flush. **Megakernel**: 94 pipelines (13 fused FFN, 1 DS4, 4 true megakernels with atomic grid sync). Sparse V threshold in SDPA.
+**Metal** (`metal.zig`): MSL shaders with **threadgroup** (threads sharing fast on-chip memory) `simd_sum` reduction; buffer caching eliminates ~800 ObjC alloc/release calls/token. [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) with block_size=16 (fits 32KB threadgroup memory). Prefill: native GEMM (f32/Q8_0/Q4_0), batched RoPE, dual-source FA2, zero per-layer flush. **Megakernel**: 120 pipelines (13 fused FFN, 1 DS4, 4 true megakernels with atomic grid sync). Sparse V threshold in SDPA.
 
 **CUDA** (`cuda.zig`): Zig-to-PTX kernels via `nvptx64-cuda` (no CUDA C++); Driver API loaded via `dlopen`. Deferred execution with activation caching for zero-sync SDPA. Prefill: native GEMM (Q8_0), batched RMSNorm/RoPE. **Megakernel**: 63 kernels (5 fused FFN: SiLU × Q8_0/Q4_K/Q5_K/Q6_K and GELU × Q8_0; 3 true megakernels). Sparse V threshold in SDPA.
 

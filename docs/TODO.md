@@ -42,7 +42,7 @@ All quantized GEMV formats are native on all 6 backends (see [KERNELS.md](KERNEL
 
 | Backend | Status | Notes |
 |---------|:------:|-------|
-| Metal | Complete | 94 pipelines, GPTQ, paged SDPA, 1 DS4 kernel |
+| Metal | Complete | 120 pipelines (`n_pipelines` in `metal.zig`), GPTQ, paged SDPA, 1 DS4 kernel |
 | CUDA | Complete | 63 kernels, fused FFN, 3 megakernels |
 | Vulkan | Complete | 49 shaders, deferred dispatch |
 | WebGPU | Complete | 47 shaders, lazy readback |
@@ -189,7 +189,7 @@ Items 26, 27, 28, 29, 30 and 32 shipped and moved to Done above.
 | Tensor/Pipeline parallelism (2-rank TP or PP, TCP/shm/NCCL; RCCL declared) | Working |
 | Grammar-constrained decoding (GBNF + JSON schema) | Working |
 | TriAttention KV eviction (norm + frequency) | Phase 1+2 |
-| Speculative decoding (15 modes: standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, auto) | Working |
+| Speculative decoding (CLI values: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash) | Working |
 | CUDA fused FFN megakernels | Done |
 | GPTQ SafeTensors support | Working |
 | Native FP4 on Blackwell SM121 | Working |

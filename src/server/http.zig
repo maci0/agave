@@ -342,6 +342,10 @@ fn hexDigitValue(c: u8) ?u8 {
     return null;
 }
 
+/// Percent-decode `raw` into a newly allocated slice owned by the caller.
+/// Returns `null` when `raw` is not percent-encoded ASCII (see
+/// `isPercentEncodedAscii`), when a `%` escape is malformed, or on allocation
+/// failure. The caller frees the result with `allocator.free`.
 pub fn percentDecodeAsciiValue(allocator: Allocator, raw: []const u8) ?[]u8 {
     if (!isPercentEncodedAscii(raw)) return null;
     // Decoded length is raw.len minus 2 per render escape; count first so the

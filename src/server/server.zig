@@ -1,6 +1,7 @@
 //! HTTP server with OpenAI-compatible and Anthropic-compatible API endpoints.
 //! Provides /v1/chat/completions, /v1/completions, /v1/models, /v1/responses,
-//! /v1/messages (Anthropic Messages API), /v1/embeddings, /v1/conversations,
+//! /v1/messages (Anthropic Messages API), /v1/embeddings (501 stub),
+//! /v1/conversations, /v1/systemone, /v1/kv_cache and /v1/kv_cache/info,
 //! /v1/chat (built-in web UI), /v1/chat/regenerate, /v1/tokenize, /v1/detokenize,
 //! /health, /ready, and /metrics.
 //! Supports both synchronous JSON responses and SSE streaming.
