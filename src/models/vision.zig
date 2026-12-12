@@ -880,10 +880,16 @@ pub const VisionEncoder = struct {
                 const side: usize = std.math.sqrt(n_pos);
                 if (side * side == n_pos and side > 0) {
                     const merge: usize = qwen_spatial_merge;
+                    // Axis taps depend only on the row/column index, which
+                    // repeats across every patch row/column: build the
+                    // table once, then read it per patch. Entries are
+                    // bilinearAxis(index, pps, side) verbatim.
+                    const axis_table = try bilinearAxisTable(self.allocator, pps, side);
+                    defer self.allocator.free(axis_table);
                     for (0..np) |p| {
                         const hw = qwenMergeCoords(p, pps, merge);
-                        const ht = bilinearAxis(hw.h, pps, side);
-                        const wt = bilinearAxis(hw.w, pps, side);
+                        const ht = axis_table[hw.h];
+                        const wt = axis_table[hw.w];
                         const base = p * ed;
                         const idx00 = ht.tap0 * side + wt.tap0;
                         const idx01 = ht.tap0 * side + wt.tap1;
@@ -1799,7 +1805,13 @@ fn qwenMergeCoords(p: usize, pps: usize, merge: usize) struct { h: usize, w: usi
 }
 
 /// One-axis bilinear taps with `align_corners=True` (HF Qwen3.5 pos embed).
-fn bilinearAxis(index: usize, size: usize, side: usize) struct { tap0: usize, tap1: usize, w0: f32, w1: f32 } {
+const BilinearAxis = struct { tap0: usize, tap1: usize, w0: f32, w1: f32 };
+
+/// Cap on vision RoPE frequencies held in a stack buffer: head_dim/4 pairs
+/// are needed, and no shipped ViT head exceeds 512 dims (hd/4 <= 128).
+const max_freq_buf: usize = 128;
+
+fn bilinearAxis(index: usize, size: usize, side: usize) BilinearAxis {
     if (size <= 1 or side <= 1) return .{ .tap0 = 0, .tap1 = 0, .w0 = 1.0, .w1 = 0.0 };
     const src = @as(f32, @floatFromInt(index)) * @as(f32, @floatFromInt(side - 1)) /
         @as(f32, @floatFromInt(size - 1));
@@ -1810,6 +1822,16 @@ fn bilinearAxis(index: usize, size: usize, side: usize) struct { tap0: usize, ta
     const frac = src - floor_s;
     if (frac <= 0 or tap0 == tap1) return .{ .tap0 = tap0, .tap1 = tap0, .w0 = 1.0, .w1 = 0.0 };
     return .{ .tap0 = tap0, .tap1 = tap1, .w0 = 1.0 - frac, .w1 = frac };
+}
+
+/// Per-index `bilinearAxis` table for one (size, side) pair. The Qwen
+/// resample asks for the same axis on every row and column patch, so the
+/// caller builds this once and reads it per patch; `bilinearAxis` stays
+/// the reference each entry must match bit for bit (see tests).
+fn bilinearAxisTable(allocator: std.mem.Allocator, size: usize, side: usize) ![]BilinearAxis {
+    const table = try allocator.alloc(BilinearAxis, size);
+    for (0..size) |index| table[index] = bilinearAxis(index, size, side);
+    return table;
 }
 
 /// Apply 2D neox-style RoPE to Q or K buffer for all patches.
@@ -1826,6 +1848,15 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
     const neg_log_theta: f32 = -@log(theta);
     const ed = nh * hd;
 
+    // freq[i] depends only on i, theta, and rope_dim: compute it once for
+    // every patch instead of per patch. Expression is verbatim, so the
+    // angles (and every rotated element) keep their exact bits.
+    var freq_buf: [max_freq_buf]f32 = undefined;
+    std.debug.assert(half_half <= freq_buf.len); // validateDims caps head_dim
+    for (0..half_half) |i| {
+        freq_buf[i] = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+    }
+
     for (0..np) |p| {
         const py = p / pps;
         const px = p % pps;
@@ -1838,7 +1869,7 @@ fn applyRope2d(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, theta: f
         const px_f: f32 = @floatFromInt(px);
         const py_f: f32 = @floatFromInt(py);
         for (0..half_half) |i| {
-            const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+            const freq = freq_buf[i];
             const angle_x = px_f * freq;
             const cos_x = @cos(angle_x);
             const sin_x = @sin(angle_x);
@@ -1884,6 +1915,15 @@ fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, 
     const neg_log_theta: f32 = -@log(theta);
     const ed = nh * hd;
 
+    // freq[i] depends only on i, theta, and rot_dim: compute it once for
+    // every patch instead of per patch. Expression is verbatim, so the
+    // angles (and every rotated element) keep their exact bits.
+    var freq_buf: [max_freq_buf]f32 = undefined;
+    std.debug.assert(n_freq <= freq_buf.len); // validateDims caps head_dim
+    for (0..n_freq) |i| {
+        freq_buf[i] = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+    }
+
     for (0..np) |p| {
         const hw = qwenMergeCoords(p, pps, merge);
         const h_pos: f32 = @floatFromInt(hw.h);
@@ -1895,7 +1935,7 @@ fn applyQwenVisionRope(buf: []f32, np: usize, nh: usize, hd: usize, pps: usize, 
         // The expressions are verbatim, so each element keeps its exact
         // bits; every element is still written exactly once.
         for (0..n_freq) |i| {
-            const freq = @exp(neg_log_theta * @as(f32, @floatFromInt(2 * i)) * inv_rd);
+            const freq = freq_buf[i];
             const angle_h = h_pos * freq;
             const cos_h = @cos(angle_h);
             const sin_h = @sin(angle_h);
@@ -2152,6 +2192,28 @@ test "bilinearAxis identity on matching grid" {
     try std.testing.expectEqual(@as(usize, 5), t.tap1);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), t.w0, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), t.w1, 1e-6);
+}
+
+test "bilinearAxis table matches per-call reference bit for bit" {
+    // Pins the axis-table hoist used by the Qwen position resample: the
+    // table is bilinearAxis(index, size, side) for every index, and the
+    // resample loop must keep the same taps and weights.
+    const sizes = [_]usize{ 1, 2, 4, 48 };
+    const sides = [_]usize{ 1, 4, 48, 49 };
+    for (sizes) |size| {
+        for (sides) |side| {
+            const table = try bilinearAxisTable(std.testing.allocator, size, side);
+            defer std.testing.allocator.free(table);
+            for (0..size) |index| {
+                const want = bilinearAxis(index, size, side);
+                const got = table[index];
+                try std.testing.expectEqual(want.tap0, got.tap0);
+                try std.testing.expectEqual(want.tap1, got.tap1);
+                try std.testing.expectEqual(@as(u32, @bitCast(want.w0)), @as(u32, @bitCast(got.w0)));
+                try std.testing.expectEqual(@as(u32, @bitCast(want.w1)), @as(u32, @bitCast(got.w1)));
+            }
+        }
+    }
 }
 
 test "bilinearAxis align_corners downsamples 48→4" {
