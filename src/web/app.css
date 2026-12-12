@@ -2,6 +2,7 @@
  * Source of truth is this file plus the `@source` roots below; the build emits
  * the compiled stylesheet to src/web/style.css (scripts/build-web.sh). */
 @import "./ui/theme.css";
+@import "./ui/prose.css";
 
 @source "./**/*.tsx";
 /* Test fixtures render components with classes production never uses; scanning

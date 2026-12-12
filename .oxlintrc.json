@@ -22,7 +22,10 @@
 	// @shadcn/lint reads the Tailwind theme from src/web/ui/theme.css (the one
 	// stylesheet that imports tailwindcss) and treats every import from a
 	// `ui/` directory as a design-system component. docs/brand/README.md is the
-	// design system these rules enforce.
+	// design system these rules enforce. `agave-prose` is allowed by name below
+	// because its rules live in src/web/ui/prose.css, imported only by the
+	// server stylesheet: the plugin discovers web/shell.css as its theme entry,
+	// so it cannot see a class the WASM shell correctly never ships.
 	"settings": {
 		"shadcn": {
 			"componentImports": ["(^|/)ui/"],
@@ -35,7 +38,7 @@
 		"shadcn/no-raw-colors": "error",
 		"shadcn/no-arbitrary-values": "error",
 		"shadcn/no-inline-styles": "error",
-		"shadcn/no-unknown-classes": "error",
+		"shadcn/no-unknown-classes": ["error", { "allow": ["agave-prose"] }],
 		"shadcn/require-static-classes": "error",
 		// One icon set, named by action: src/web/ui/icons.tsx is the only importer.
 		"no-restricted-imports": [
