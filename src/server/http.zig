@@ -560,7 +560,7 @@ pub const security_headers_base =
     "X-Frame-Options: DENY\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "Permissions-Policy: geolocation=(), microphone=(), camera=(), accelerometer=(), gyroscope=()\r\n" ++
-    "Content-Security-Policy: default-src 'none'; script-src 'sha256-6SS3MiJ/h1842kGeRcnREUn8NSKdfKG66Ei7Wn2AZsc=' https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-d4JsSpvYYNK7cVrDKhi5NqqQSVvOzB2V4OEN7iqKskY=' https://cdn.jsdelivr.net/npm/marked@11.1.1/marked.min.js https://cdn.jsdelivr.net/npm/dompurify@3.4.14/dist/purify.min.js https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n";
 
 /// Common security headers appended to every API/SSE/error response.
 pub const security_headers = security_headers_base ++ "Cache-Control: no-store\r\n";
