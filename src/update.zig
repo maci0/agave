@@ -210,13 +210,17 @@ pub fn decide(in: Inputs) Verdict {
 /// Copy the binary at `target` (relative to `dir`) to `<target>.bak`,
 /// overwriting any earlier rollback copy, and fsync the copy and its
 /// parent directory so the rollback survives the same crash the install
-/// fsyncs against. No file at `target` (first install) is not an error:
-/// there is nothing to roll back to. Any other read failure propagates,
-/// since silently skipping the copy would leave a reported `replaced`
-/// with no way back. A destination already holding `asset` is skipped:
-/// the install is already in place, and copying the live (new) bytes
-/// over `.bak` would destroy the previous-release rollback copy, making
-/// a rerun of the same update silently lose its rollback.
+/// fsyncs against. The copy publishes through `dir`'s atomic-create
+/// (tmp + rename), never an in-place truncate: a crash or I/O failure
+/// mid-copy leaves the earlier `.bak` byte-complete instead of a torn
+/// half-copy that a later rollback would exec. No file at `target`
+/// (first install) is not an error: there is nothing to roll back to.
+/// Any other read failure propagates, since silently skipping the copy
+/// would leave a reported `replaced` with no way back. A destination
+/// already holding `asset` is skipped: the install is already in place,
+/// and copying the live (new) bytes over `.bak` would destroy the
+/// previous-release rollback copy, making a rerun of the same update
+/// silently lose its rollback.
 fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8, asset: []const u8) !void {
     var bak_buf: [4096]u8 = undefined;
     const bak_name = std.mem.print(&bak_buf, "{s}.bak", .{target}) catch return error.NameTooLong;
@@ -245,8 +249,9 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8, asset: []
         if (same) return;
     }
 
-    var out = try dir.createFile(io, bak_name, .{ .truncate = true, .read = true, .permissions = exec_mode });
-    defer out.close(io);
+    var af = try dir.createFileAtomic(io, bak_name, .{ .replace = true, .make_path = true, .permissions = exec_mode });
+    defer af.deinit(io);
+    const out = af.file;
     var remaining: u64 = stat.size;
     var buf: [64 * 1024]u8 = undefined;
     while (remaining > 0) {
@@ -255,7 +260,13 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8, asset: []
         try out.writeStreamingAll(io, buf[0..n]);
         remaining -= n;
     }
+    // fsync the tmp, then rename it over any earlier `.bak`, matching the
+    // install publish below: std's Atomic.replace does the rename without
+    // fsyncing either side, so both syncs bracket it here. A failure
+    // before the rename drops the tmp via `af.deinit`, so the previous
+    // rollback copy survives byte-complete.
     try durable.syncFd(out.handle);
+    try af.replace(io);
     // Parent dir sync, same openat pattern replaceVerified uses below:
     // `dir.handle` is Io-managed and fsync on it returns EBADF.
     if (comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding) {

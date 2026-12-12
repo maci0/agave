@@ -9,9 +9,9 @@ Durable state lives under `config.cacheDir`: absolute `$XDG_CACHE_HOME/agave/`, 
 | State | Path | Regenerable | Consequence of loss |
 |---|---|---|---|
 | Conversation store | `<cache>/agave/conversations.json` | no | Web-UI conversations lost permanently |
-| Quarantined store | `<cache>/agave/conversations.json.corrupt` | no | Only copy of an unparseable store |
-| Overflow store | `<cache>/agave/conversations.json.overflow` | no | Records past load caps (overwritten on next save) |
-| Pre-deletion store | `<cache>/agave/conversations.json.deleted` | no | Store immediately before a delete/clear |
+| Quarantined store | `<cache>/agave/conversations.json.corrupt[.N]` | no | Only copy of an unparseable store |
+| Overflow store | `<cache>/agave/conversations.json.overflow[.N]` | no | Records past load caps (overwritten on next save) |
+| Pre-deletion store | `<cache>/agave/conversations.json.deleted[.N]` | no | Store immediately before a delete/clear |
 | Hub model blobs | `<cache>/huggingface/` | yes (`agave pull`) | Bandwidth and time only |
 | Hub model symlinks | `<cache>/agave/models/{org}/{repo}` | yes (`agave pull`) | Convenience path only |
 | Vulkan pipeline cache | `<cache>/agave/vk_pipeline_cache.bin` | yes (rebuilt on run) | One slower startup |
@@ -19,8 +19,9 @@ Durable state lives under `config.cacheDir`: absolute `$XDG_CACHE_HOME/agave/`, 
 | Expert profile | caller-supplied path | yes | Re-record profile |
 | TriAttention calibration | `<model>.cal` next to model | yes (`agave calibrate <model.gguf>`) | Re-measured at full cost; outside cache dir and backup tier |
 | Previous binary after `agave update` | `<exe>.bak` beside the executable | no (re-download previous release) | Bad-deploy rollback copy; one generation only, refreshed on each successful-verdict install |
-| Sampling settings and stats toggle | browser `localStorage` (`agave_*`) | yes (re-set in UI) | Resets to defaults; client-side, outside backup tier |
+| Sampling settings and stats toggle | browser `localStorage` (`agave_temperature`, `agave_top_p`, `agave_max_tokens`, `agave_show_stats`) | yes (re-set in UI) | Resets to defaults; client-side, outside backup tier |
 | System prompt | browser `sessionStorage` (`agave_system_prompt`) | only by retyping | Cleared when tab closes (intentional); do not rely on it |
+| Per-conversation drafts | browser `sessionStorage` (`agave_draft:<conversation id>`) | only by retyping | Unsent text, cleared on send/delete/clear; tab-scoped by design |
 
 Only the first four cannot be rebuilt; everything else is cache. Calibration files (named after the model) and browser state (client-side) sit outside the cache directory and backup tier.
 
@@ -30,12 +31,12 @@ Verified properties:
 
 - **Hub downloads** (`src/pull.zig`): `fsync` blob before marking complete, verify byte count, and delete blobs failing the GGUF magic check; killed downloads resume rather than publishing truncated models. Snapshot and convenience symlink publishes `fsync` the parent directory after the rename (`durable.syncParent`), so a crash cannot drop the link or resurrect its previous target while the fsynced blob survives.
 - **Quarantine** (`src/server/conv_store.zig`): an unparseable conversation store is renamed (or copied if rename fails) to `{path}.corrupt` with a parent-directory `fsync` before reusing the live path. Additional quarantines take `{path}.corrupt.1` up to 8 slots per kind; if full, persistence disables and reports instead of overwriting a slot.
-- **Pre-deletion snapshot** (`snapshotBeforeDelete`, `src/server/conv_store.zig`): deleting a conversation (`POST /v1/conversations`, `action=delete`) or clearing the active one (`/clear`, `/reset`) persists without those messages, so each path first copies the store to `{path}.deleted` (collected by `backup`). Best-effort and non-blocking: failure logs that recovery relies on the backup tier alone and deletion proceeds. Restoring it brings back the pre-delete store including any changes made since; inspect before restoring when that matters. Live-path `.deleted` slots expire after 24 hours (`deleted_snapshot_retention_sec` in `src/server/conv_store.zig`), after which deletions reuse the oldest expired slot; backup-tier copies follow `AGAVE_KEEP_SNAPSHOT`.
+- **Pre-deletion snapshot** (`snapshotBeforeDelete`, `src/server/conv_store.zig`): deleting a conversation (`POST /v1/conversations`, `action=delete`) or clearing the active one (`/clear`, `/reset`) first persists a snapshot of the store as it is at that moment to `{path}.deleted[.N]` beside the live path, then persists the deletion. The snapshot covers the mutation the delete itself makes (messages leaving the live store on disk, in-process copies wiped by the save): if the deletion save then fails (500, ledger-recorded, in-memory store rolled back in-process), the pre-delete bytes already survive beside the live path, and `backup` copies them to the tier, where `restore` can install one. Best-effort and non-blocking: a snapshot failure logs that recovery relies on the backup tier alone and the deletion proceeds. Restoring it brings back the pre-delete store including any changes made since; inspect before restoring when that matters. Live-path `.deleted` slots expire after 24 hours (`deleted_snapshot_retention_sec` in `src/server/conv_store.zig`), after which deletions reuse the oldest expired slot; backup-tier copies follow `AGAVE_KEEP_SNAPSHOT`.
 - **Non-corrupt load failures** (`loadConversationsLocked`, `src/server/server.zig`): disable persistence for that run instead of overwriting with an empty list. An unreadable envelope version stays untouched at the live path (not quarantined) with persistence disabled, protecting newer stores on downgrade.
 - **Cap overflow and duplicate IDs** (`preserveOverflow`, `src/server/conv_store.zig`): stores over load caps (100 conversations, 1000 messages each) are capped rather than rejected, so load first copies the full original to `{path}.overflow` (same 8-slot rule: `{path}.overflow.1`, etc.) before the next save writes only the capped subset. Duplicate conversation IDs keep the first record, drop later ones, and trigger the same `{path}.overflow` copy.
 - **Relocated or disabled store**: `--conv-store PATH` moves the store; `--no-conv-store` keeps conversations in memory only. Pass `--store PATH` to the backup script for relocated stores.
 - **Atomic backups** (`copy_atomic` in `scripts/conv-store-backup.sh`): sibling tmp, file `sync`, rename, destination-dir `sync`. Missing `sync` fails the backup.
-- **Self-update rollback** (`src/update.zig` `keepPreviousBinary`): before `replaceVerified` installs a new binary, the replaced binary is copied to `<exe>.bak` beside it (fsynced, parent-dir synced), so a bad deploy rolls back by restoring that copy. One generation only; a refused verdict never touches it, and an unreadable previous binary fails the install rather than reporting `replaced` with no rollback copy.
+- **Self-update rollback** (`src/update.zig` `keepPreviousBinary`): before `replaceVerified` installs a new binary, the replaced binary is copied to `<exe>.bak` beside it through the same atomic-create (tmp + rename) plus file-and-parent fsync as the install itself, so a bad deploy rolls back by restoring that copy and a crashed or failed copy leaves the earlier `.bak` byte-complete. One generation only; a refused verdict never touches it, and an unreadable previous binary fails the install rather than reporting `replaced` with no rollback copy.
 
 ## Permissions
 
