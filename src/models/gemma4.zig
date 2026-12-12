@@ -988,7 +988,6 @@ pub const Gemma4Model = struct {
                 maybe.* = null;
             }
         }
-        // Free per-layer KV cache
         for (0..self.n_layers) |i| {
             if (self.kv_source[i] == i) {
                 if (self.layer_keys[i].len > 0) self.allocator.free(self.layer_keys[i]);
@@ -997,25 +996,19 @@ pub const Gemma4Model = struct {
         }
         if (self.layer_keys.len > 0) self.allocator.free(self.layer_keys);
         if (self.layer_values.len > 0) self.allocator.free(self.layer_values);
-        // Free PagedKvCache (still used by vtable)
         if (self.tiered_block_allocator) |*ta| {
             ta.freeSeqTable(&self.seq_table);
         } else {
             self.block_allocator.freeSeqTable(&self.seq_table);
             self.paged_cache.deinit();
         }
-        // Free cached norm weight conversions
         for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
-        // Free PLE buffers
         if (self.ple_gate_buf.len > 0) self.allocator.free(self.ple_gate_buf);
         if (self.ple_combined.len > 0) self.allocator.free(self.ple_combined);
-        // Free image batch buffer
         if (self.image_hidden.len > 0) self.allocator.free(self.image_hidden);
-        // Free eviction scratch buffers
         if (self.eviction_scores.len > 0) self.allocator.free(self.eviction_scores);
         if (self.eviction_keep.len > 0) self.allocator.free(self.eviction_keep);
         if (self.tri_scratch.len > 0) self.allocator.free(self.tri_scratch);
-        // Free prefill buffers (page allocator)
         const pa = std.heap.page_allocator;
         const pf_bufs = .{
             &self.pf_hidden, &self.pf_hidden2,  &self.pf_q,       &self.pf_k,
@@ -1023,7 +1016,6 @@ pub const Gemma4Model = struct {
         };
         inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
         if (self.pf_positions.len > 0) pa.free(self.pf_positions);
-        // Free working buffers
         const bufs = .{
             &self.hidden,       &self.hidden_pre_norm, &self.hidden2,
             &self.q_buf,        &self.k_buf,           &self.v_buf,

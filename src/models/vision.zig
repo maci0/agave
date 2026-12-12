@@ -596,9 +596,7 @@ pub const VisionEncoder = struct {
     /// Release all heap allocations owned by this encoder.
     pub fn deinit(self: *VisionEncoder) void {
         self.be.sync();
-        // Free cached norm weight conversions
         for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
-        // Free working buffers
         const bufs = .{
             &self.patch_buf, &self.hidden,   &self.norm_buf,
             &self.q_buf,     &self.k_buf,    &self.v_buf,

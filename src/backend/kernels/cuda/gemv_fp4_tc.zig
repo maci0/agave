@@ -1,44 +1,13 @@
-//! Native FP4 tensor core GEMV kernel for Blackwell SM120/SM121.
+//! NVFP4 GEMV (SM120+ dispatch): packed nibble pairs, FP8 E4M3 scales per
+//! 16-element group. Grid: n blocks of 256 threads (one row per block).
 //!
-//! Uses mma.sync.aligned.m16n8k64 with FP4 E2M1 operands and
-//! block scaling (UE4M3 for NVFP4, UE8M0 for MXFP4).
-//!
-//! The MMA instruction processes a 16×8×64 tile:
-//!   A[16,64] = FP4 weights (4 u32 registers per thread)
-//!   B[64,8]  = FP4 input (2 u32 registers per thread)
-//!   C/D[16,8] = FP32 accumulators (4 f32 registers per thread)
-//!   Scale factors: 1 byte per 32-element block (scale_vec::2X)
-//!
-//! Each warp (32 threads) executes one MMA instruction.
-//! For GEMV (n_tok=1), we tile: 16 output rows × 64 K-elements per MMA.
-//! Grid: ceil(n/16) blocks, each block processes 16 output rows.
-//!
-//! PTX instruction (SM120/SM121):
-//!   mma.sync.aligned.m16n8k64.row.col.kind::mxf8f6f4
-//!     .block_scale.scale_vec::2X.f32.e2m1.e2m1.f32
-//!     {d0,d1,d2,d3}, {a0,a1,a2,a3}, {b0,b1}, {c0,c1,c2,c3},
-//!     {sfa}, {sfb};
-//!
-//! Note: This kernel requires SM120+ (Blackwell consumer/DGX Spark).
-//! It will NOT work on Hopper (SM90) or Ampere (SM80).
-//! The CUDA backend detects SM capability at init and routes to this
-//! kernel only when SM >= 120.
-//!
-//! Fragment layout for SM120 FP4 E2M1 is not fully documented by NVIDIA.
-//! This implementation follows CUTLASS mma_sm120.hpp patterns.
-//! Register mapping may need adjustment based on hardware testing.
+//! No tensor-core MMA path ships here; `cuda.zig` routes SM120+ to this
+//! software kernel and older SMs to `gemv_nvfp4_st_kernel`.
 
 const cu = @import("common.zig");
 
 const e2m1_lut = cu.e2m1_lut;
 
-/// Software FP4 GEMV fallback, used when tensor cores are not available
-/// or for validation against the tensor core path.
-///
-/// This is a standard GEMV with inline FP4 E2M1 dequant using the
-/// FP8 E4M3 per-16-element block scales (NVFP4 format).
-///
-/// Grid: n blocks of 256 threads (1 block per output row).
 export fn gemv_fp4_tc_fallback_kernel(
     x: [*]const f32,
     weight: [*]const u8,
@@ -71,25 +40,6 @@ export fn gemv_fp4_tc_fallback_kernel(
     sum = cu.blockReduceAdd(sum);
     if (tid == 0) y[row] = sum;
 }
-
-// Note: The actual tensor core MMA path requires inline PTX assembly
-// which Zig's nvptx64 backend may not support directly. The fallback
-// kernel above provides correct NVFP4 GEMV for all SM versions.
-//
-// When SM121 tensor core support is verified on hardware, the MMA
-// path can be added using Zig's `asm volatile` with PTX syntax:
-//
-// asm volatile (
-//     "mma.sync.aligned.m16n8k64.row.col.kind::mxf8f6f4"
-//     ".block_scale.scale_vec::2X.f32.e2m1.e2m1.f32"
-//     " {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13},"
-//     " {%14}, {%15};"
-//     : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-//     : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-//       "r"(b0), "r"(b1),
-//       "f"(c0), "f"(c1), "f"(c2), "f"(c3),
-//       "r"(sfa), "r"(sfb)
-// );
 
 const std = @import("std");
 

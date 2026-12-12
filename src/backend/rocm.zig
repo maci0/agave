@@ -404,17 +404,14 @@ pub const RocmBackend = struct {
 
     /// Release all HIP resources: device buffers, caches, module, and library.
     pub fn deinit(self: *RocmBackend) void {
-        // Free all cached activation buffers
         var act_it = self.act_cache.valueIterator();
         while (act_it.next()) |act| _ = self.hipFree(@ptrFromInt(act.dptr));
         self.act_cache.deinit();
 
-        // Free all KV device cache buffers
         var kv_it = self.kv_dev_cache.valueIterator();
         while (kv_it.next()) |kv| _ = self.hipFree(@ptrFromInt(kv.dptr));
         self.kv_dev_cache.deinit();
 
-        // Free all cached weight buffers
         var wt_it = self.buf_cache.valueIterator();
         while (wt_it.next()) |cached| _ = self.hipFree(@ptrFromInt(cached.dptr));
         self.buf_cache.deinit();

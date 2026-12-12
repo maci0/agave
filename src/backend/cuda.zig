@@ -689,17 +689,14 @@ pub const CudaBackend = struct {
 
     /// Release all CUDA resources: device buffers, caches, module, context, and library.
     pub fn deinit(self: *CudaBackend) void {
-        // Free all cached activation buffers
         var act_it = self.act_cache.valueIterator();
         while (act_it.next()) |act| _ = self.cuMemFree(act.dptr);
         self.act_cache.deinit();
 
-        // Free all KV device cache buffers
         var kv_it = self.kv_dev_cache.valueIterator();
         while (kv_it.next()) |kv| _ = self.cuMemFree(kv.dptr);
         self.kv_dev_cache.deinit();
 
-        // Free all cached weight buffers
         var wt_it = self.buf_cache.valueIterator();
         while (wt_it.next()) |cached| {
             if (!cached.is_registered) _ = self.cuMemFree(cached.dptr);
@@ -2025,7 +2022,6 @@ pub const CudaBackend = struct {
             @ptrCast(&d_x), @ptrCast(&d_w),   @ptrCast(&d_s),
             @ptrCast(&d_y), @ptrCast(&n_u32), @ptrCast(&k_u32),
         };
-        // Use tensor core path on SM120+ (Blackwell), fallback on older
         const kernel = if (self.sm_major >= 12) self.fn_gemv_fp4_tc else self.fn_gemv_nvfp4_st;
         self.launch(kernel, @intCast(n), block_size, reduction_smem, &params);
         self.syncGemvOutput(y, n);
