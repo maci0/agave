@@ -14,6 +14,9 @@ must still appear under **Changed** or **Breaking** below. See
 ### Changed
 - Contributor tooling pins uv 0.13.15 (`scripts/check-pins.sh` and every setup-uv job) and ruff 0.17.7 (`ruff.toml` `required-version`).
 
+### Fixed
+- `tests/harness.py --dry-run` lists the planned runs before `zig build` instead of exiting 1 on the missing binary.
+
 ## [0.19.0] - 2026-12-12
 
 ### Breaking

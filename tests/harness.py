@@ -1986,7 +1986,7 @@ def main() -> int:
         )
     )
 
-    if not AGAVE_BIN.exists():
+    if not args.dry_run and not AGAVE_BIN.exists():
         console.print(f"\n[bold red]Binary not found:[/] {AGAVE_BIN}")
         console.print("[dim]Run 'zig build' first.[/]")
         return 1
