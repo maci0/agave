@@ -1,4 +1,10 @@
 # syntax=docker/dockerfile:1.28.0
+# CA bundle for apt's first https fetch: the slim base has no ca-certificates,
+# so apt could not reach the https snapshot to install it. Both stages copy this
+# file to apt's default CA path, then install the snapshot's ca-certificates,
+# which regenerates it. Digest-pinned: official Debian bookworm plus ca-certificates.
+FROM buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755 AS ca-bundle
+
 # Pin to a dated Debian tag for reproducible builds (bump with dependabot/docker).
 FROM --platform=$BUILDPLATFORM debian:bookworm-20261123-slim AS build
 
@@ -40,6 +46,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
+COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN set -eux; \
     # Debian images ship a deb822 /etc/apt/sources.list.d/debian.sources pointing at
     # deb.debian.org. apt reads it alongside /etc/apt/sources.list, so leaving it in
@@ -197,6 +204,7 @@ ENV LC_ALL=C \
 # does not ship in every user's image.
 # Pin UID/GID so compose tmpfs mounts (read_only root) can match ownership.
 # Apt packages come from snapshot.debian.org (not live bookworm) for hermeticity.
+COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN set -eux; \
     # Prefixed, not `VAR=x set -eux`: the assignment must reach apt, which runs
     # in a later command of the same RUN.

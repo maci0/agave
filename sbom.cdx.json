@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:330faba1-c7c9-03d5-610f-bfda6de95233",
+  "serialNumber": "urn:uuid:0619a5fa-d0c4-592d-7a75-dcef00369305",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -35,6 +35,14 @@
       "name": "docker/dockerfile",
       "version": "1.28.0",
       "purl": "pkg:docker/docker/dockerfile@1.28.0",
+      "scope": "optional"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:docker/library/buildpack-deps@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
+      "name": "library/buildpack-deps",
+      "version": "sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
+      "purl": "pkg:docker/library/buildpack-deps@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
       "scope": "optional"
     },
     {

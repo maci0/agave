@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -657,6 +658,30 @@ class CheckPinsAptHttpsTest(unittest.TestCase):
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("apt sources must use https://", result.stderr)
+
+    def test_ca_bundle_stage_passes(self) -> None:
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Apt CA bundle OK", result.stdout)
+
+    def test_ca_bundle_by_tag_fails(self) -> None:
+        """A floating tag swaps the trust roots apt checks the snapshot against."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        dockerfile.write_text(re.sub(r"@sha256:[0-9a-f]{64} AS ca-bundle", " AS ca-bundle", text), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ca-bundle stage must be FROM <image>@sha256", result.stderr)
+
+    def test_ca_bundle_copied_into_one_stage_fails(self) -> None:
+        """Without the bundle, apt in that stage cannot fetch over https."""
+        dockerfile = self.root / "Dockerfile"
+        text = dockerfile.read_text(encoding="utf-8")
+        copy = "COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt\n"
+        dockerfile.write_text(text.replace(copy, "", 1), encoding="utf-8")
+        result = self.fixture.run()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("found 1 of 2", result.stderr)
 
 
 class CheckPinsWorkflowTokenScopeTest(unittest.TestCase):

@@ -197,6 +197,21 @@ if [[ "$https_sources" != "4" ]]; then
 fi
 echo "Apt HTTPS OK: 4 snapshot sources in both stages use https://"
 
+# The slim base has no CA bundle, so apt's first https fetch needs one copied
+# in from the ca-bundle stage. That stage must be digest-pinned (a floating tag
+# swaps the trust roots apt checks the snapshot against) and both apt stages
+# must copy from it.
+if ! grep -q '^FROM [^[:space:]]*@sha256:[0-9a-f]\{64\} AS ca-bundle$' Dockerfile; then
+    echo "check-pins: Dockerfile ca-bundle stage must be FROM <image>@sha256:<64 hex> AS ca-bundle" >&2
+    exit 1
+fi
+ca_copies="$(grep -c '^COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt$' Dockerfile || true)"
+if [[ "$ca_copies" != "2" ]]; then
+    echo "check-pins: Dockerfile must copy the ca-bundle CA file into both apt stages (found $ca_copies of 2)" >&2
+    exit 1
+fi
+echo "Apt CA bundle OK: digest-pinned ca-bundle stage copied into both stages"
+
 # Both stages must drop the base image's deb822 debian.sources, or apt
 # keeps resolving against live deb.debian.org and the pin does nothing.
 dropped="$(grep -c 'rm -f /etc/apt/sources.list.d/\*\.list /etc/apt/sources.list.d/\*\.sources' Dockerfile || true)"

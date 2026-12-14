@@ -17,6 +17,7 @@ must still appear under **Changed** or **Breaking** below. See
 
 ### Fixed
 - `tests/harness.py --dry-run` lists the planned runs before `zig build` instead of exiting 1 on the missing binary.
+- The Docker image builds again. The https snapshot sources failed at `apt-get update` because `debian:bookworm-slim` ships no CA bundle. Both stages now copy `/etc/ssl/certs/ca-certificates.crt` from a digest-pinned `buildpack-deps:bookworm-curl` stage before apt runs, then install the snapshot's `ca-certificates`. `scripts/check-pins.sh` requires the digest pin and both copies; the image is listed in `sbom.cdx.json`.
 
 ## [0.19.0] - 2026-12-12
 

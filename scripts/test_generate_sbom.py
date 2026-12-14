@@ -62,7 +62,11 @@ class ParseToolchainsTest(unittest.TestCase):
         purls = self._toolchains(
             {
                 ".zigversion": "0.17.1\n",
-                "Dockerfile": "# syntax=docker/dockerfile:1.28.0\nFROM debian:bookworm-20261123-slim\n",
+                "Dockerfile": (
+                    "# syntax=docker/dockerfile:1.28.0\n"
+                    f"FROM buildpack-deps:bookworm-curl@sha256:{'a' * 64} AS ca-bundle\n"
+                    "FROM debian:bookworm-20261123-slim\n"
+                ),
                 "package.json": '{"packageManager": "bun@1.4.2"}\n',
                 "scripts/check-pins.sh": 'uv_pin="0.12.20"\npython_ci_pin="3.12.14"\n',
                 "ruff.toml": 'required-version = "==0.16.4"\n',
@@ -73,6 +77,7 @@ class ParseToolchainsTest(unittest.TestCase):
         )
         self.assertEqual(purls["zig"], "pkg:generic/zig@0.17.1")
         self.assertEqual(purls["debian"], "pkg:deb/debian@bookworm-20261123-slim")
+        self.assertEqual(purls["library/buildpack-deps"], f"pkg:docker/library/buildpack-deps@sha256:{'a' * 64}")
         self.assertEqual(purls["bun"], "pkg:generic/bun@1.4.2")
         self.assertEqual(purls["uv"], "pkg:pypi/uv@0.12.20")
         self.assertEqual(purls["python"], "pkg:generic/python@3.12.14")

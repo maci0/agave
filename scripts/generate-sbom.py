@@ -314,6 +314,16 @@ def parse_toolchains(root: Path) -> list[dict]:
             _pinned(root, "Dockerfile", r"^FROM .*debian:([^\s]+)", "the Debian base tag"),
         ),
         (
+            "library/buildpack-deps",
+            "docker",
+            _pinned(
+                root,
+                "Dockerfile",
+                r"^FROM buildpack-deps:[^@\s]+@(sha256:[0-9a-f]{64}) AS ca-bundle$",
+                "the ca-bundle image digest",
+            ),
+        ),
+        (
             "docker/dockerfile",
             "docker",
             _pinned(root, "Dockerfile", r"^# syntax=docker/dockerfile:([^\s]+)", "the Dockerfile frontend pin"),
