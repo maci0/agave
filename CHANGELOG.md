@@ -11,6 +11,9 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+### Changed
+- Contributor tooling pins uv 0.13.15 (`scripts/check-pins.sh` and every setup-uv job) and ruff 0.17.7 (`ruff.toml` `required-version`).
+
 ## [0.19.0] - 2026-12-12
 
 ### Breaking

@@ -108,7 +108,7 @@ jobs:
       # any setup-uv version drift across jobs.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.20"
+          version: "0.13.15"
 
       # The python3 steps below (test collection, third-party notices, SBOM)
       # must run on the exact pinned interpreter, not the runner image's
@@ -627,7 +627,7 @@ jobs:
       # ruff version stays pinned in ruff.toml alone.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.20"
+          version: "0.13.15"
 
       # scripts/lint-python.sh is the single entry point, so this job and
       # `zig build lint-python` run the same rules, the same ruff version and
@@ -694,7 +694,7 @@ jobs:
       # Bump this pin and python_ci_pin in check-pins.sh together.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.12.20"
+          version: "0.13.15"
 
       - name: Install pinned Python
         run: uv python install 3.12.14

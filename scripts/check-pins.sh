@@ -671,7 +671,7 @@ fi
 # longer allows, and `uv sync --frozen` then installs what the lock says rather
 # than what the manifest pins. `uv lock --check` re-resolves from the lock, so
 # it needs no network.
-uv_pin="0.12.20"
+uv_pin="0.13.15"
 if ! command -v uv >/dev/null 2>&1; then
     # Fail closed. Skipping here made `zig build check` green without ever
     # checking a lockfile on any machine without uv, and the fmt-check job

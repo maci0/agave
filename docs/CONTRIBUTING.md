@@ -7,7 +7,7 @@ Templates and guides for extending the inference engine.
 Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](../.zigversion), `build.zig.zon` `.minimum_zig_version`); `zig build` exits on mismatch. GPU backends `dlopen` drivers at runtime, so compiling needs no GPU SDK.
 
 Additional toolchains for local gates:
-- `zig build check`: **Python 3.11+** (`scripts/check-docs.py`) and **uv 0.12.20** (`check-pins` runs `uv lock --check` and fails closed if missing or mismatched; matches CI `setup-uv`).
+- `zig build check`: **Python 3.11+** (`scripts/check-docs.py`) and **uv 0.13.15** (`check-pins` runs `uv lock --check` and fails closed if missing or mismatched; matches CI `setup-uv`).
 - `zig build lint-web`: **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (vnu via `scripts/check-w3c.sh`; shipped on CI runners, may be missing locally), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; RuleTester refuses bun; floor in `package.json` `engines.node` and `.nvmrc`, reconciled against `scripts/lint-web.sh` by `zig build check-pins`).
 - `zig build lint-shell`: **shellcheck 0.10.0** (pin in `scripts/lint-shell.sh`, enforced exactly).
 - `zig build lint-python`: **ruff** (`scripts/lint-python.sh` uses `ruff` on PATH if it matches `ruff.toml`, else runs the pinned version via `uvx` like CI; fails naming both install options if neither is available).

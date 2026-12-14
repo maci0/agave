@@ -12,7 +12,7 @@
 # without the pin a new release can move the findings under an unchanged tree.
 # Pinned the way .zigversion and package.json's packageManager pin are; a
 # mismatched ruff fails before reading the tree.
-required-version = "==0.16.4"
+required-version = "==0.17.7"
 
 line-length = 120
 target-version = "py311"

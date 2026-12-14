@@ -1644,9 +1644,9 @@ def print_bench_table(results: list[BenchResult]) -> None:
 
         if br.metrics:
             for key, m in sorted(br.metrics.items()):
-                for field in ("ns_min", "ns_median", "gb_s", "gflop_s"):
-                    if field in m:
-                        table.add_row(f"{key}/{field}", f"{m[field]['value']:.2f}", m[field]["unit"], "")
+                for metric in ("ns_min", "ns_median", "gb_s", "gflop_s"):
+                    if metric in m:
+                        table.add_row(f"{key}/{metric}", f"{m[metric]['value']:.2f}", m[metric]["unit"], "")
             console.print(table)
         else:
             for raw_line in br.raw_output.splitlines():
