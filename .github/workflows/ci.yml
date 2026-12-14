@@ -266,14 +266,19 @@ jobs:
           push: false
           load: true
           tags: agave:ci
+          # Attestations turn the result into a manifest list, which the
+          # docker exporter behind `load: true` refuses. Nothing is pushed.
+          provenance: false
+          sbom: false
+          # LABEL cannot read files, so an image built without AGAVE_VERSION
+          # ships org.opencontainers.image.version="dev" and a consumer cannot
+          # tell which release it came from. The value is read from
+          # build.zig.zon by the fmt-check job (scripts/product-version.sh),
+          # never spelled out here: the build stage refuses a literal that has
+          # drifted from the manifest, which would turn the next product bump
+          # into a docker-build failure about an unrelated change. Comments
+          # stay outside the block: every line inside it is passed as an arg.
           build-args: |
-            # LABEL cannot read files, so an image built without this arg ships
-            # org.opencontainers.image.version="dev" and a consumer cannot tell
-            # which release it came from. The value is read from build.zig.zon
-            # by the fmt-check job (scripts/product-version.sh), never spelled
-            # out here: the build stage refuses a literal that has drifted from
-            # the manifest, which would turn the next product bump into a
-            # docker-build failure about an unrelated change.
             AGAVE_VERSION=${{ needs.fmt-check.outputs.agave-version }}
             ENABLE_CUDA=false
             ENABLE_VULKAN=false
