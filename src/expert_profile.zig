@@ -320,7 +320,7 @@ test "ExpertProfile.loadJson refuses a file over the size bound before reading i
     // Padding past the bound: the stat size alone must refuse it, without a
     // whole-file allocation sized by that stat.
     try file.writePositionalAll(io, "{\"n_layers\": 1, \"pad\": \"", 0);
-    if (std.c.ftruncate64(file.handle, @intCast(max_profile_file_size + 1)) != 0) return error.TruncateFailed;
+    try file.setLength(io, max_profile_file_size + 1);
     file.close(io);
     try std.testing.expectError(error.ProfileTooLarge, ExpertProfile.loadJson(std.testing.allocator, path));
 }
