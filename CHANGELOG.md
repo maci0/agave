@@ -13,6 +13,7 @@ must still appear under **Changed** or **Breaking** below. See
 
 ### Changed
 - Contributor tooling pins uv 0.13.15 (`scripts/check-pins.sh` and every setup-uv job) and ruff 0.17.7 (`ruff.toml` `required-version`).
+- The auxiliary Python under `scripts/` and `tests/` passes `zig build lint-python` again: the three ruff 0.17.7 findings are fixed and five files are reformatted.
 
 ### Fixed
 - `tests/harness.py --dry-run` lists the planned runs before `zig build` instead of exiting 1 on the missing binary.

@@ -28,8 +28,14 @@ def result(
     kv_v: str = "",
 ) -> harness.RunResult:
     return harness.RunResult(
-        model="m.gguf", arch=arch, quant=quant, backend=backend, status="pass",
-        tokens_per_sec=tps, kv_type_k=kv_k, kv_type_v=kv_v,
+        model="m.gguf",
+        arch=arch,
+        quant=quant,
+        backend=backend,
+        status="pass",
+        tokens_per_sec=tps,
+        kv_type_k=kv_k,
+        kv_type_v=kv_v,
     )
 
 

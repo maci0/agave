@@ -181,7 +181,16 @@ class LoadBaselines(unittest.TestCase):
         # the last value, so `--seed 7` in args silently replaces the
         # determinism seed and `--backend cpu` the entry backend. Refuse
         # at load instead of measuring different work than claimed.
-        for bad in (["--seed", "7"], ["--seed=7"], ["--backend=cuda"], ["-t", "0.7"], ["--benchmark"], ["--profile"], ["--mmap"], ["--frontier-bench"]):
+        for bad in (
+            ["--seed", "7"],
+            ["--seed=7"],
+            ["--backend=cuda"],
+            ["-t", "0.7"],
+            ["--benchmark"],
+            ["--profile"],
+            ["--mmap"],
+            ["--frontier-bench"],
+        ):
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "b.json"
                 entries = [{"name": "e", "model": "m.gguf", "backend": "cpu", "args": bad}]

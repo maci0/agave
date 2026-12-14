@@ -238,7 +238,7 @@ class PackagingInstallTest(unittest.TestCase):
                 'b.installFile("LICENSE", "share/doc/agave/copyright");\n'
                 'b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/agave/third-party-notices.md");\n'
                 'b.installFile("man/agave.1", "share/man/man1/agave.1");\n'
-                'b.getInstallStep().dependOn(&b.addInstallFile(\n'
+                "b.getInstallStep().dependOn(&b.addInstallFile(\n"
                 '    version_file.add("version", package_version ++ "\\n"),\n'
                 '    "share/agave/version",\n'
                 'b.installFile("scripts/systemd/agave.service", "lib/systemd/system/agave.service");\n'

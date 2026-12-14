@@ -953,10 +953,10 @@ def _parse_bench_output(output: str) -> dict:
             continue
         section = f"general/{kernel}"
         entry = {"build_mode": data.get("build_mode") if isinstance(data.get("build_mode"), str) else ""}
-        for field, unit in (("ns_min", "ns"), ("ns_median", "ns"), ("gb_s", "GB/s"), ("gflop_s", "GFLOP/s")):
-            number = _finite_or_none(data.get(field))
+        for key, unit in (("ns_min", "ns"), ("ns_median", "ns"), ("gb_s", "GB/s"), ("gflop_s", "GFLOP/s")):
+            number = _finite_or_none(data.get(key))
             if number is not None:
-                entry[field] = {"value": number, "unit": unit}
+                entry[key] = {"value": number, "unit": unit}
         if len(entry) > 1:
             metrics[section] = entry
 
@@ -1265,9 +1265,7 @@ def compare_to_baseline(
         or not 0.0 <= float(regression_threshold) < 1.0
     ):
         return [
-            _baseline_error(
-                f"regression threshold {regression_threshold!r} is not in [0, 1); refusing to gate with it"
-            )
+            _baseline_error(f"regression threshold {regression_threshold!r} is not in [0, 1); refusing to gate with it")
         ]
     # A missing or malformed baseline is a failed verdict, not an empty one:
     # returning [] here made `harness.py --baseline <typo>` exit 0 having

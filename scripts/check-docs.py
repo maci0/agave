@@ -1097,11 +1097,9 @@ def check_ci_workflow_paths() -> list[str]:
                 # are the forms ci.yml carries.
                 if "/**/" in body:
                     head, tail = body.split("/**/", 1)
-                    matched = rel.startswith(head + "/") and fnmatch.fnmatch(
-                        rel.rpartition("/")[2], tail
-                    )
+                    matched = rel.startswith(head + "/") and fnmatch.fnmatch(rel.rpartition("/")[2], tail)
             else:
-                matched = pat == rel or body == rel
+                matched = rel in (pat, body)
             if matched:
                 state = not neg
         return state
