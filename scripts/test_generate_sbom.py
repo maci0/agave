@@ -67,7 +67,7 @@ class ParseToolchainsTest(unittest.TestCase):
                     f"FROM buildpack-deps:bookworm-curl@sha256:{'a' * 64} AS ca-bundle\n"
                     "FROM debian:bookworm-20261123-slim\n"
                 ),
-                "package.json": '{"packageManager": "bun@1.4.2"}\n',
+                "package.json": '{"packageManager": "bun@1.5.0"}\n',
                 "scripts/check-pins.sh": 'uv_pin="0.12.20"\npython_ci_pin="3.12.14"\n',
                 "ruff.toml": 'required-version = "==0.16.4"\n',
                 "scripts/lint-shell.sh": "readonly shellcheck_pin=0.10.0\n",
@@ -78,7 +78,7 @@ class ParseToolchainsTest(unittest.TestCase):
         self.assertEqual(purls["zig"], "pkg:generic/zig@0.17.1")
         self.assertEqual(purls["debian"], "pkg:deb/debian@bookworm-20261123-slim")
         self.assertEqual(purls["library/buildpack-deps"], f"pkg:docker/library/buildpack-deps@sha256:{'a' * 64}")
-        self.assertEqual(purls["bun"], "pkg:generic/bun@1.4.2")
+        self.assertEqual(purls["bun"], "pkg:generic/bun@1.5.0")
         self.assertEqual(purls["uv"], "pkg:pypi/uv@0.12.20")
         self.assertEqual(purls["python"], "pkg:generic/python@3.12.14")
         self.assertEqual(purls["ruff"], "pkg:pypi/ruff@0.16.4")

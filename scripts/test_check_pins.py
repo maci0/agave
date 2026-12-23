@@ -14,7 +14,7 @@ nothing else in the tree can see:
 - a `patchedDependencies` entry can name a patch that is not in the tree, or
   one outside vendor/patches, and the install still succeeds;
 - `@types/bun` and the bun pin are one version by construction, so a bump that
-  edits only packageManager's sibling leaves `tsc` typing the UI against an API
+  edits only packageManager's sibling leaves `bun check` typing the UI against an API
   the pinned runner no longer has.
 
 The tests drive the real script end to end against a staged fixture tree, which
@@ -205,7 +205,7 @@ class CheckPinsFixture:
     def drop_types_bun(self) -> None:
         pkg = self.root / "package.json"
         pkg.write_text(
-            pkg.read_text(encoding="utf-8").replace('"@types/bun": "1.4.2",', ""),
+            pkg.read_text(encoding="utf-8").replace('"@types/bun": "1.5.0",', ""),
             encoding="utf-8",
         )
 

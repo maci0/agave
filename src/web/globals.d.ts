@@ -1,6 +1,6 @@
 /** The committed stylesheet, read as text by a test that asserts on a rule the
  *  server serves. A Bun text import (`with { type: 'text' }`) resolves at
- *  runtime; tsc needs the module shape declared. `src/web/style.css` is the
+ *  runtime; bun check needs the module shape declared. `src/web/style.css` is the
  *  artifact scripts/build-web.sh writes, not a source stylesheet. */
 declare module '*.css' {
   const stylesheet: string;

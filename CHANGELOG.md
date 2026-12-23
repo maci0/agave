@@ -12,6 +12,7 @@ must still appear under **Changed** or **Breaking** below. See
 ## [Unreleased]
 
 ### Changed
+- The web tools run on Bun 1.5.0, and the type check is `bun check` in place of `tsc`. The committed chat UI bundles are rebuilt with it.
 - Contributor tooling pins uv 0.13.15 (`scripts/check-pins.sh` and every setup-uv job) and ruff 0.17.7 (`ruff.toml` `required-version`).
 - The auxiliary Python under `scripts/` and `tests/` passes `zig build lint-python` again: the three ruff 0.17.7 findings are fixed and five files are reformatted.
 

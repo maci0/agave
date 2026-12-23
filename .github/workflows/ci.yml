@@ -531,7 +531,7 @@ jobs:
           -Dtest-filter=quarantin
           -Dtest-filter=store
 
-  # oxlint + tsc are configured in-tree but never ran on GitHub: the chat UI
+  # oxlint + bun check are configured in-tree but never ran on GitHub: the chat UI
   # and WASM shell could regress without a red check. Blocking. Every .tsx
   # source is linted; .oxlintrc.json ignorePatterns holds build outputs only,
   # and scripts/check-web-lint-scope.sh keeps that list from growing. The job
@@ -548,10 +548,10 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.2"
+          bun-version: "1.5.0"
 
       # node_modules is not in the Zig cache, so without this every run
-      # refetches the oxlint/tsc tree. Keyed on the lockfile so a dependency
+      # refetches the oxlint tree. Keyed on the lockfile so a dependency
       # bump still re-installs; the restore prefix covers branch checkouts that
       # did not touch it.
       - name: Cache JS dependencies
@@ -569,12 +569,12 @@ jobs:
       # the same lint-scope ratchet. Raw `bun run lint` / `bun run typecheck`
       # here would let a check added to the script pass locally and never run
       # remotely.
-      - name: oxlint, tsc, UI smoke test and lint-scope ratchet
+      - name: oxlint, bun check, UI smoke test and lint-scope ratchet
         run: bash scripts/lint-web.sh
 
       # src/web/{app.js,style.css} and web/{shell.js,style.css,agave.js} are
       # committed bun + Tailwind outputs (embedded by the server, shipped as the
-      # browser shell). tsc --noEmit passes on stale committed output, so
+      # browser shell). bun check passes on stale committed output, so
       # compare a fresh build byte for byte.
       - name: Committed web artifacts are fresh
         run: bash scripts/check-web-artifacts.sh

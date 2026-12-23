@@ -58,7 +58,7 @@ if command -v bun >/dev/null 2>&1; then
         gap bun "could not parse packageManager bun@X.Y.Z from package.json"
     elif [[ "$bun_got" != "$bun_pin" ]]; then
         gap bun "found $bun_got, need $bun_pin (package.json packageManager)"
-    elif [[ -x node_modules/.bin/oxlint && -x node_modules/.bin/tsc ]]; then
+    elif [[ -x node_modules/.bin/oxlint ]]; then
         ok bun "$bun_got (node_modules installed)"
     else
         gap bun "$bun_got installed but node_modules is missing: bun install --frozen-lockfile"

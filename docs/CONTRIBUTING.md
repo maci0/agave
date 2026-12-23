@@ -8,7 +8,7 @@ Install **Zig 0.17.1** from https://ziglang.org/download/ (pin: [`.zigversion`](
 
 Additional toolchains for local gates:
 - `zig build check`: **Python 3.11+** (`scripts/check-docs.py`) and **uv 0.13.15** (`check-pins` runs `uv lock --check` and fails closed if missing or mismatched; matches CI `setup-uv`).
-- `zig build lint-web`: **bun 1.4.2** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (vnu via `scripts/check-w3c.sh`; shipped on CI runners, may be missing locally), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; RuleTester refuses bun; floor in `package.json` `engines.node` and `.nvmrc`, reconciled against `scripts/lint-web.sh` by `zig build check-pins`).
+- `zig build lint-web`: **bun 1.5.0** (`package.json` `packageManager`, enforced exactly by `scripts/lint-web.sh`), `bun install --frozen-lockfile`, **Java 11+** (vnu via `scripts/check-w3c.sh`; shipped on CI runners, may be missing locally), and **Node 22+** (vendored oxlint plugin tests in `tools/oxlint/anti-slop/`; RuleTester refuses bun; floor in `package.json` `engines.node` and `.nvmrc`, reconciled against `scripts/lint-web.sh` by `zig build check-pins`).
 - `zig build lint-shell`: **shellcheck 0.10.0** (pin in `scripts/lint-shell.sh`, enforced exactly).
 - `zig build lint-python`: **ruff** (`scripts/lint-python.sh` uses `ruff` on PATH if it matches `ruff.toml`, else runs the pinned version via `uvx` like CI; fails naming both install options if neither is available).
 
@@ -27,7 +27,7 @@ zig build --help     # all steps
 
 Before a PR, run `zig build ci` (local half of blocking `ci-pass`):
 - `check`: fmt-check, docs hygiene, pin consistency, third-party notices, SBOM check, test-collection, build-modes, Zig unit tests, Python unit tests (`zig build test-python`), and conversation store backup self-test; needs Python 3.11+ and uv.
-- `lint-web`: oxlint, tsc, web artifact freshness, and the oxlint `ignorePatterns` ratchet (blocking TypeScript job; needs bun 1.4.2, Java 11+, Node 22+).
+- `lint-web`: oxlint, bun check, web artifact freshness, and the oxlint `ignorePatterns` ratchet (blocking TypeScript job; needs bun 1.5.0, Java 11+, Node 22+).
 - `lint-shell`: shellcheck (blocking shell job).
 - `lint-python`: `ruff check` and `ruff format --check` (blocking Python job).
 
@@ -40,7 +40,7 @@ Run sub-gates separately if only part of the toolchain is installed. CI-only job
 | Docs, changelog, version pins | `python3 scripts/check-docs.py` (in `zig build check`) |
 | `Dockerfile`, `.zigversion`, `ruff.toml`, or `package.json` (pin bumps) | `zig build check-pins` (in `zig build check`; verifies Zig version, Dockerfile Zig checksums, Debian snapshot day, `SOURCE_DATE_EPOCH`, apt source isolation, listen port, ruff/bun versions, committed `uv.lock` files, vendored anti-slop source vs `tools/oxlint/anti-slop/VENDORED.sha256`, and exact third-party versions in `package.json`, `pyproject.toml` files, and `bun add -g` headers) |
 | `tools/oxlint/anti-slop/**` (re-vendoring) | Regenerate `tools/oxlint/anti-slop/VENDORED.sha256`, record upstream commit in its `README.md`, copy upstream LICENSE there, then run `zig build check-pins` |
-| Built-in chat UI and browser shell (Preact + Tailwind 4) | `zig build build-web` (needs bun 1.4.2 and `bun install --frozen-lockfile`) |
+| Built-in chat UI and browser shell (Preact + Tailwind 4) | `zig build build-web` (needs bun 1.5.0 and `bun install --frozen-lockfile`) |
 | JavaScript dependency in `dependencies` (bundled in web artifacts) | `zig build check-third-party`: add `name@version`, upstream license, and URL to `THIRD_PARTY_NOTICES.md` |
 | `src/web/` / `web/` TypeScript | `zig build lint-web` and `scripts/check-web-artifacts.sh` (both in blocking CI job `lint-web`) |
 | Weight of committed web bundles | `scripts/check-web-artifacts.sh` enforces `gzip -9` ceilings (`src/web/app.js` is inlined into the server's single HTML document, directly affecting first paint) |
@@ -395,7 +395,7 @@ Notes:
 
 ```bash
 # Everything CI runs on a workstation, in one command. Needs Python 3.11+ and
-# bun 1.4.2 with `bun install --frozen-lockfile`.
+# bun 1.5.0 with `bun install --frozen-lockfile`.
 zig build ci
 
 # Local CI gate (format + docs hygiene + pin consistency + third-party notices +
@@ -404,9 +404,9 @@ zig build ci
 # (check-pins lock freshness); run this before pushing.
 zig build check
 
-# Web TypeScript (blocking CI job lint-web). Needs bun 1.4.2 + `bun install --frozen-lockfile` + Java 11+ (vnu) + Node 22+ (oxlint plugin tests).
+# Web TypeScript (blocking CI job lint-web). Needs bun 1.5.0 + `bun install --frozen-lockfile` + Java 11+ (vnu) + Node 22+ (oxlint plugin tests).
 zig build lint-web
-# equivalent: bash scripts/lint-web.sh (bun pin check, oxlint ignorePatterns ratchet, oxlint, tsc)
+# equivalent: bash scripts/lint-web.sh (bun pin check, oxlint ignorePatterns ratchet, oxlint, bun check)
 
 # Shell scripts (blocking CI job lint-shell). Needs shellcheck.
 zig build lint-shell

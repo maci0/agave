@@ -14,7 +14,7 @@
 # server sends it verbatim to clients that accept `br`, so a stale copy
 # would serve the previous bundle under the new ETag hash.
 #
-# Needs bun and `bun install --frozen-lockfile`; bun, tsc and the Tailwind CLI
+# Needs bun and `bun install --frozen-lockfile`; bun and the Tailwind CLI
 # come from node_modules.
 #
 # Exit 0 when everything matches, 1 on drift or a missing copy.

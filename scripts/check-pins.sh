@@ -523,7 +523,7 @@ fi
 # @types/bun is the type surface of one bun release, and tsconfig types every
 # file against it: the two are the same version by construction, so they are one
 # pin spelled twice. They agree today because one bump edited both. Bump
-# packageManager alone and `bun install` still succeeds, `tsc` typechecks the UI
+# packageManager alone and `bun install` still succeeds, `bun check` types the UI
 # against a bun API that the pinned runner no longer has, and nothing in the
 # tree reports it. Same rule as the Zig pin (three files) and the ruff pin
 # (ruff.toml and the uvx line): every spelling carries the number.
@@ -1294,11 +1294,11 @@ echo "Hardening OK: PIE + stack-protector + FORTIFY_SOURCE in linkPlatform, Rele
 # HSACO link step once ran unpinned: a host locale or FORCE_COLOR moved the
 # committed artifact with no source change. FORCE_COLOR must be cleared,
 # not merely NO_COLOR set: FORCE_COLOR overrides NO_COLOR in
-# ruff/oxlint/tsc, so a host exporting it would still diverge from CI bytes.
+# ruff/oxlint, so a host exporting it would still diverge from CI bytes.
 run_create_count="$(grep -c 'Step\.Run\.create' build.zig || true)"
 pin_sites="$(grep -c 'pinEnv(' build.zig || true)"
 if ! grep -q 'removeEnvironmentVariable("FORCE_COLOR")' build.zig; then
-    echo "check-pins: build.zig pinEnv must removeEnvironmentVariable FORCE_COLOR; NO_COLOR alone loses to FORCE_COLOR in ruff/oxlint/tsc and a host exporting it diverges from CI" >&2
+    echo "check-pins: build.zig pinEnv must removeEnvironmentVariable FORCE_COLOR; NO_COLOR alone loses to FORCE_COLOR in ruff/oxlint and a host exporting it diverges from CI" >&2
     exit 1
 fi
 if ! grep -q 'pinEnv(link)' build.zig; then

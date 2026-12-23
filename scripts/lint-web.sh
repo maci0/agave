@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI lint-web job: oxlint + tsc for src/web and web, the chat UI smoke test,
+# CI lint-web job: oxlint + bun check for src/web and web, the chat UI smoke test,
 # the vendored oxlint plugin tests, and W3C conformance
 # (scripts/check-w3c.sh). The UI is a Preact tree that only exists once
 # mounted, so a broken import or a dead render passes every static check;
@@ -37,7 +37,7 @@ if [[ "$got" != "$PIN" ]]; then
     exit 1
 fi
 
-if [[ ! -x "$ROOT/node_modules/.bin/oxlint" || ! -x "$ROOT/node_modules/.bin/tsc" ]]; then
+if [[ ! -x "$ROOT/node_modules/.bin/oxlint" ]]; then
     echo "lint-web: JS deps missing. From the repo root:" >&2
     echo "  bun install --frozen-lockfile" >&2
     exit 1

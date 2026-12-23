@@ -626,6 +626,11 @@ test('opening settings moves focus in, and closing returns it to the gear key', 
      the gear made the next Tab skip the panel; closing from the panel's own
      key unmounted the focused control and dropped focus to the body
      (WCAG 2.4.3). Both ends now land on a real stop. */
+  /* The app from the first test stays mounted and carries the same ids. The
+     focus hook looks its gear up by id, so this composer has to be the only
+     one in the document. */
+  const app = present(document.querySelector<HTMLElement>('#root'), 'mounted app');
+  app.remove();
   const { createRoot } = await import('react-dom/client');
   const { Composer } = await import('./chat/components/composer');
   const host = mountHost();
@@ -644,6 +649,7 @@ test('opening settings moves focus in, and closing returns it to the gear key', 
   expect(document.activeElement).toBe(gear);
   root.unmount();
   host.remove();
+  document.body.prepend(app);
 });
 
 test('Enter in the system prompt starts a new line instead of leaving the field', async () => {

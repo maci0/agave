@@ -92,7 +92,7 @@ pub fn build(b: *std.Build) void {
             // A build step's stdout is piped, not a terminal, so it must never
             // carry ANSI escapes from an ambient FORCE_COLOR/TTY. NO_COLOR alone
             // does not pin that: FORCE_COLOR overrides NO_COLOR in most tools
-            // (ruff, oxlint, tsc), so clear it too, or a host exporting
+            // (ruff, oxlint), so clear it too, or a host exporting
             // FORCE_COLOR=1 diverges byte-wise from CI. Local and CI output
             // stay byte-identical.
             cmd.setEnvironmentVariable("NO_COLOR", "1");
@@ -832,7 +832,7 @@ pub fn build(b: *std.Build) void {
         pinEnv(lint_web_cmd);
         lint_web_cmd.setCwd(repo_cwd);
         lint_web_cmd.has_side_effects = true;
-        const lint_web_step = b.step("lint-web", "oxlint + tsc (CI lint-web job)");
+        const lint_web_step = b.step("lint-web", "oxlint + bun check (CI lint-web job)");
         lint_web_step.dependOn(&lint_web_cmd.step);
 
         const lint_shell_cmd = b.addSystemCommand(&.{ "bash", "scripts/lint-shell.sh" });

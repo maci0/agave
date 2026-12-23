@@ -25,7 +25,6 @@ cd "$ROOT"
 OUT_ROOT="${1:-$ROOT}"
 [[ "$OUT_ROOT" = /* ]] || OUT_ROOT="$ROOT/$OUT_ROOT"
 
-TSC="$ROOT/node_modules/.bin/tsc"
 TAILWIND="$ROOT/node_modules/.bin/tailwindcss"
 
 BUN_PIN="$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' "$ROOT/package.json" | head -n1)"
@@ -33,12 +32,10 @@ if [[ -z "$BUN_PIN" ]]; then
     echo "build-web: could not parse packageManager bun@X.Y.Z from package.json" >&2
     exit 1
 fi
-for tool in "$TSC" "$TAILWIND"; do
-    if [[ ! -x "$tool" ]]; then
-        echo "need bun install --frozen-lockfile ($tool missing from node_modules)" >&2
-        exit 1
-    fi
-done
+if [[ ! -x "$TAILWIND" ]]; then
+    echo "need bun install --frozen-lockfile ($TAILWIND missing from node_modules)" >&2
+    exit 1
+fi
 if ! command -v bun >/dev/null 2>&1; then
     echo "need bun ${BUN_PIN} on PATH (package.json packageManager) to bundle the UI" >&2
     exit 1
@@ -69,14 +66,14 @@ mkdir -p "$STAGE/server" "$STAGE/wasm"
 # These are Preact bundles: the shadcn/ui components and Radix primitives under
 # src/web/ui/ import from `react` and `react-dom` because that is their published
 # API, and `vendor/react` / `vendor/react-dom` are file: dependencies that
-# re-export preact/compat under those names. bun 1.4.2 has no module aliasing, so
+# re-export preact/compat under those names. bun 1.5.0 has no module aliasing, so
 # the shim packages are how the substitution happens, for the bundler, the test
-# run and tsc alike.
+# run and bun check alike.
 #
 # The bundles are fully minified, identifiers included. app.js is inlined into
 # the one HTML document server.zig serves, so every cold visit downloads the
 # whole bundle. `scripts/check-web-artifacts.sh` byte-compares the committed
-# output, so the bundler is pinned to bun 1.4.2 above; if a bun release makes the
+# output, so the bundler is pinned to bun 1.5.0 above; if a bun release makes the
 # mangler unstable, that gate is what catches it, and the artifact goes back to
 # `--minify-whitespace --minify-syntax`.
 #
@@ -122,7 +119,7 @@ bun scripts/css-conform.ts "$STAGE/wasm/style.css"
 # (head + style.css + body + app.js + the closing tags), in the staged
 # (post-escape, post-conform) copies, so a stale .br cannot ship a
 # previous bundle under the new page hash. Node zlib through bun is the
-# encoder: bun 1.4.2 exposes no Brotli API of its own.
+# encoder: bun 1.5.0 exposes no Brotli API of its own.
 cat src/web/head.html "$STAGE/server/style.css" src/web/body.html "$STAGE/server/app.js" > "$STAGE/server/app.html"
 printf '\n</script></body></html>\n' >> "$STAGE/server/app.html"
 bun -e 'const fs=require("fs"),zlib=require("zlib");const p=process.argv[1];const d=fs.readFileSync(p);fs.writeFileSync(p+".br",zlib.brotliCompressSync(d,{quality:11}));' "$STAGE/server/app.html"
