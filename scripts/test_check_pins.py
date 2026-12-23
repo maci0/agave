@@ -136,7 +136,7 @@ class CheckPinsFixture:
         # reachable. Cases that need a wrong version rewrite it via set_uv_version.
         self._stub_uv()
 
-    def _stub_uv(self, version: str = "0.13.15") -> None:
+    def _stub_uv(self, version: str = "0.14.0") -> None:
         stub_dir = self.root / "stub-bin"
         stub_dir.mkdir(exist_ok=True)
         uv = stub_dir / "uv"
@@ -361,8 +361,8 @@ class CheckPinsUvPinTest(unittest.TestCase):
     def _set_ci_uv_version(self, version: str) -> None:
         ci = self.root / ".github/workflows/ci.yml"
         text = ci.read_text(encoding="utf-8")
-        self.assertIn('version: "0.13.15"', text)
-        ci.write_text(text.replace('version: "0.13.15"', f'version: "{version}"'), encoding="utf-8")
+        self.assertIn('version: "0.14.0"', text)
+        ci.write_text(text.replace('version: "0.14.0"', f'version: "{version}"'), encoding="utf-8")
 
     def test_matching_pin_passes(self) -> None:
         result = self.fixture.run()
@@ -380,10 +380,10 @@ class CheckPinsUvPinTest(unittest.TestCase):
     def test_wrong_local_uv_fails(self) -> None:
         """A host uv newer than the pin resolved locks CI would not write,
         and `uv lock --check` passed locally while CI differed."""
-        self.fixture.set_uv_version("0.14.0")
+        self.fixture.set_uv_version("0.15.0")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("uv 0.14.0 != the uv pin (0.13.15)", result.stderr)
+        self.assertIn("uv 0.15.0 != the uv pin (0.14.0)", result.stderr)
 
 
 class CheckPinsShellcheckPinTest(unittest.TestCase):
