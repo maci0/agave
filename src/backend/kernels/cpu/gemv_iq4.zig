@@ -7,9 +7,10 @@ const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
 const prefetch = @import("prefetch.zig");
 
-const V8 = @Vector(8, f32);
-const v8zero: V8 = @splat(0.0);
-const V8u = @Vector(8, u8);
+const common = @import("gemv_common.zig");
+const V8 = common.V8;
+const v8zero = common.v8zero;
+const V8u = common.V8u;
 
 /// Precomputed f32 table for IQ4_NL avoids int-to-float conversions on every element.
 const iq4nl_f32: [16]f32 = blk: {
@@ -32,123 +33,75 @@ const iq4_xs_scale_bias: i32 = -32;
 /// IQ4_XS high-scale 2-bit mask.
 const iq4_xs_scale_hi_mask: u16 = 0x03;
 
+inline fn dotIq4Sub32(
+    comptime R: usize,
+    x: [*]const f32,
+    k: usize,
+    sub_bk: usize,
+    qs: [R][*]const u8,
+    scale: [R]f32,
+    acc: *[R]V8,
+) void {
+    const qk = quant.quant_block_elems;
+    const half_qk = qk / 2;
+    if (sub_bk + qk - 1 < k) {
+        const x0: V8 = x[sub_bk..][0..8].*;
+        const x1: V8 = x[sub_bk + 8 ..][0..8].*;
+        const x2: V8 = x[sub_bk + 16 ..][0..8].*;
+        const x3: V8 = x[sub_bk + 24 ..][0..8].*;
+        inline for (0..R) |r| {
+            const raw0: V8u = qs[r][0..8].*;
+            const raw1: V8u = qs[r][8..16].*;
+            const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
+            acc[r] = @mulAdd(V8, block_v, @as(V8, @splat(scale[r])), acc[r]);
+        }
+    } else {
+        var bs: [R]f32 = @splat(0.0);
+        for (0..half_qk) |j| {
+            const gi0 = sub_bk + j;
+            const gi1 = sub_bk + j + half_qk;
+            if (gi0 < k) {
+                const xv = x[gi0];
+                inline for (0..R) |r| bs[r] = @mulAdd(f32, xv, iq4nl_f32[qs[r][j] & 0x0F], bs[r]);
+            }
+            if (gi1 < k) {
+                const xv = x[gi1];
+                inline for (0..R) |r| bs[r] = @mulAdd(f32, xv, iq4nl_f32[qs[r][j] >> 4], bs[r]);
+            }
+        }
+        inline for (0..R) |r| acc[r][0] = @mulAdd(f32, bs[r], scale[r], acc[r][0]);
+    }
+}
+
 /// IQ4_NL: 32 values per block, 18 bytes (f16 scale + 16 nibble-packed bytes).
 /// Uses a caller-computed BlockMask, 4-row batching, V8 SIMD, and deferred @reduce.
 pub fn gemvIQ4_NLMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq4_nl_block_bytes;
-    const qk = quant.quant_block_elems;
-    const nb = (k + qk - 1) / qk;
-    const row_bytes = nb * bpb;
-
-    var row: usize = 0;
-    while (row + 4 <= n) : (row += 4) {
-        var acc0: V8 = v8zero;
-        var acc1: V8 = v8zero;
-        var acc2: V8 = v8zero;
-        var acc3: V8 = v8zero;
-        const rp0 = w + row * row_bytes;
-        const rp1 = w + (row + 1) * row_bytes;
-        const rp2 = w + (row + 2) * row_bytes;
-        const rp3 = w + (row + 3) * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp0, b, bpb);
-            prefetch.weightBlock(rp1, b, bpb);
-            prefetch.weightBlock(rp2, b, bpb);
-            prefetch.weightBlock(rp3, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-
-            const bp0 = rp0 + b * bpb;
-            const bp1 = rp1 + b * bpb;
-            const bp2 = rp2 + b * bpb;
-            const bp3 = rp3 + b * bpb;
-            const d0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp0[0..2], .little))));
-            const d1: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp1[0..2], .little))));
-            const d2: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp2[0..2], .little))));
-            const d3: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp3[0..2], .little))));
-            const bk = b * qk;
-            if (bk + qk - 1 < k) {
-                const x0: V8 = x[bk..][0..8].*;
-                const x1: V8 = x[bk + 8 ..][0..8].*;
-                const x2: V8 = x[bk + 16 ..][0..8].*;
-                const x3: V8 = x[bk + 24 ..][0..8].*;
-                inline for (.{ .{ bp0, &acc0, d0 }, .{ bp1, &acc1, d1 }, .{ bp2, &acc2, d2 }, .{ bp3, &acc3, d3 } }) |item| {
-                    const bp = item[0];
-                    const acc = item[1];
-                    const raw0: V8u = bp[2..10].*;
-                    const raw1: V8u = bp[10..18].*;
-                    const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
-                    acc.* = @mulAdd(V8, block_v, @as(V8, @splat(item[2])), acc.*);
+    const Ctx = struct { x: [*]const f32, w: [*]const u8, y: [*]f32, k: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .x = x, .w = w, .y = y, .k = k, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.iq4_nl_block_bytes;
+            const qk = quant.quant_block_elems;
+            const nb = (c.k + qk - 1) / qk;
+            const row_bytes = nb * bpb;
+            var acc: [R]V8 = @splat(v8zero);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                prefetch.activation(c.x, (b + 1) * qk);
+                if (c.mask.isSparse(b)) continue;
+                var qs: [R][*]const u8 = undefined;
+                var d: [R]f32 = undefined;
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp, 0);
+                    qs[r] = bp + 2;
                 }
-            } else {
-                var bs0: f32 = 0.0;
-                var bs1: f32 = 0.0;
-                var bs2: f32 = 0.0;
-                var bs3: f32 = 0.0;
-                for (0..qk / 2) |j| {
-                    const gi0 = bk + j;
-                    const gi1 = bk + j + qk / 2;
-                    if (gi0 < k) {
-                        const xv = x[gi0];
-                        bs0 = @mulAdd(f32, xv, iq4nl_f32[bp0[2 + j] & 0x0F], bs0);
-                        bs1 = @mulAdd(f32, xv, iq4nl_f32[bp1[2 + j] & 0x0F], bs1);
-                        bs2 = @mulAdd(f32, xv, iq4nl_f32[bp2[2 + j] & 0x0F], bs2);
-                        bs3 = @mulAdd(f32, xv, iq4nl_f32[bp3[2 + j] & 0x0F], bs3);
-                    }
-                    if (gi1 < k) {
-                        const xv = x[gi1];
-                        bs0 = @mulAdd(f32, xv, iq4nl_f32[bp0[2 + j] >> 4], bs0);
-                        bs1 = @mulAdd(f32, xv, iq4nl_f32[bp1[2 + j] >> 4], bs1);
-                        bs2 = @mulAdd(f32, xv, iq4nl_f32[bp2[2 + j] >> 4], bs2);
-                        bs3 = @mulAdd(f32, xv, iq4nl_f32[bp3[2 + j] >> 4], bs3);
-                    }
-                }
-                acc0[0] = @mulAdd(f32, bs0, d0, acc0[0]);
-                acc1[0] = @mulAdd(f32, bs1, d1, acc1[0]);
-                acc2[0] = @mulAdd(f32, bs2, d2, acc2[0]);
-                acc3[0] = @mulAdd(f32, bs3, d3, acc3[0]);
+                dotIq4Sub32(R, c.x, c.k, b * qk, qs, d, &acc);
             }
+            inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
         }
-        y[row] = @reduce(.Add, acc0);
-        y[row + 1] = @reduce(.Add, acc1);
-        y[row + 2] = @reduce(.Add, acc2);
-        y[row + 3] = @reduce(.Add, acc3);
-    }
-
-    while (row < n) : (row += 1) {
-        var acc: V8 = v8zero;
-        const rp = w + row * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-
-            const bp = rp + b * bpb;
-            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
-            const bk = b * qk;
-            if (bk + qk - 1 < k) {
-                const x0: V8 = x[bk..][0..8].*;
-                const x1: V8 = x[bk + 8 ..][0..8].*;
-                const x2: V8 = x[bk + 16 ..][0..8].*;
-                const x3: V8 = x[bk + 24 ..][0..8].*;
-                const raw0: V8u = bp[2..10].*;
-                const raw1: V8u = bp[10..18].*;
-                const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
-                acc = @mulAdd(V8, block_v, @as(V8, @splat(d)), acc);
-            } else {
-                var block_sum: f32 = 0.0;
-                for (0..qk / 2) |j| {
-                    const byte = bp[2 + j];
-                    const gi0 = bk + j;
-                    const gi1 = bk + j + qk / 2;
-                    if (gi0 < k) block_sum = @mulAdd(f32, x[gi0], iq4nl_f32[byte & 0x0F], block_sum);
-                    if (gi1 < k) block_sum = @mulAdd(f32, x[gi1], iq4nl_f32[byte >> 4], block_sum);
-                }
-                acc[0] = @mulAdd(f32, block_sum, d, acc[0]);
-            }
-        }
-        y[row] = @reduce(.Add, acc);
-    }
+    }.run);
 }
 
 /// IQ4_NL GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvIQ4_NLMasked`.
@@ -167,141 +120,45 @@ inline fn iq4xsSubScale(d: f32, scales_h: u16, scales_l: *const [4]u8, sb: usize
 }
 
 /// IQ4_XS: 256 values per super-block, 136 bytes.
-/// Uses a caller-computed BlockMask, 4-row batching, V8 SIMD, and deferred @reduce.
+/// Uses a caller-computed BlockMask, 4-row batching, V8 SIMD, hoisted sub-scales, and deferred @reduce.
 pub fn gemvIQ4_XSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq4_xs_block_bytes;
-    const super_block_size = quant.quant_super_block_elems;
-    const nb = (k + super_block_size - 1) / super_block_size;
-    const row_bytes = nb * bpb;
-    const sub_block_elems = quant.quant_block_elems;
-    const half_sub = sub_block_elems / 2;
-
-    var row: usize = 0;
-    while (row + 4 <= n) : (row += 4) {
-        var acc0: V8 = v8zero;
-        var acc1: V8 = v8zero;
-        var acc2: V8 = v8zero;
-        var acc3: V8 = v8zero;
-        const rp0 = w + row * row_bytes;
-        const rp1 = w + (row + 1) * row_bytes;
-        const rp2 = w + (row + 2) * row_bytes;
-        const rp3 = w + (row + 3) * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp0, b, bpb);
-            prefetch.weightBlock(rp1, b, bpb);
-            prefetch.weightBlock(rp2, b, bpb);
-            prefetch.weightBlock(rp3, b, bpb);
-            prefetch.activation(x, (b + 1) * super_block_size);
-            if (mask.isSparse(b)) continue;
-
-            const bp0 = rp0 + b * bpb;
-            const bp1 = rp1 + b * bpb;
-            const bp2 = rp2 + b * bpb;
-            const bp3 = rp3 + b * bpb;
-            const d0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp0[0..2], .little))));
-            const d1: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp1[0..2], .little))));
-            const d2: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp2[0..2], .little))));
-            const d3: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp3[0..2], .little))));
-            const sh0 = std.mem.readInt(u16, bp0[2..4], .little);
-            const sh1 = std.mem.readInt(u16, bp1[2..4], .little);
-            const sh2 = std.mem.readInt(u16, bp2[2..4], .little);
-            const sh3 = std.mem.readInt(u16, bp3[2..4], .little);
-            const bk = b * super_block_size;
-
-            for (0..8) |sb| {
-                const sub_bk = bk + sb * 32;
-                const qs_off = 8 + sb * 16;
-                if (sub_bk + sub_block_elems - 1 < k) {
-                    const x0: V8 = x[sub_bk..][0..8].*;
-                    const x1: V8 = x[sub_bk + 8 ..][0..8].*;
-                    const x2: V8 = x[sub_bk + 16 ..][0..8].*;
-                    const x3: V8 = x[sub_bk + 24 ..][0..8].*;
-                    inline for (.{ .{ bp0, &acc0, d0, sh0 }, .{ bp1, &acc1, d1, sh1 }, .{ bp2, &acc2, d2, sh2 }, .{ bp3, &acc3, d3, sh3 } }) |item| {
-                        const bp = item[0];
-                        const acc = item[1];
-                        const raw0: V8u = bp[qs_off..][0..8].*;
-                        const raw1: V8u = bp[qs_off + 8 ..][0..8].*;
-                        const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
-                        const sc = iq4xsSubScale(item[2], item[3], bp[4..8], sb);
-                        acc.* = @mulAdd(V8, block_v, @as(V8, @splat(sc)), acc.*);
+    const Ctx = struct { x: [*]const f32, w: [*]const u8, y: [*]f32, k: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .x = x, .w = w, .y = y, .k = k, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.iq4_xs_block_bytes;
+            const super_block_size = quant.quant_super_block_elems;
+            const nb = (c.k + super_block_size - 1) / super_block_size;
+            const row_bytes = nb * bpb;
+            var acc: [R]V8 = @splat(v8zero);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                prefetch.activation(c.x, (b + 1) * super_block_size);
+                if (c.mask.isSparse(b)) continue;
+                var bp: [R][*]const u8 = undefined;
+                var d: [R]f32 = undefined;
+                var sh: [R]u16 = undefined;
+                inline for (0..R) |r| {
+                    bp[r] = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp[r], 0);
+                    sh[r] = std.mem.readInt(u16, bp[r][2..4], .little);
+                }
+                const bk = b * super_block_size;
+                for (0..8) |sb| {
+                    const qs_off = 8 + sb * 16;
+                    var qs: [R][*]const u8 = undefined;
+                    var sc: [R]f32 = undefined;
+                    inline for (0..R) |r| {
+                        qs[r] = bp[r] + qs_off;
+                        sc[r] = iq4xsSubScale(d[r], sh[r], bp[r][4..8], sb);
                     }
-                } else {
-                    var bs0: f32 = 0.0;
-                    var bs1: f32 = 0.0;
-                    var bs2: f32 = 0.0;
-                    var bs3: f32 = 0.0;
-                    for (0..half_sub) |j| {
-                        const gi0 = sub_bk + j;
-                        const gi1 = sub_bk + j + half_sub;
-                        if (gi0 < k) {
-                            const xv = x[gi0];
-                            bs0 = @mulAdd(f32, xv, iq4nl_f32[bp0[qs_off + j] & 0x0F], bs0);
-                            bs1 = @mulAdd(f32, xv, iq4nl_f32[bp1[qs_off + j] & 0x0F], bs1);
-                            bs2 = @mulAdd(f32, xv, iq4nl_f32[bp2[qs_off + j] & 0x0F], bs2);
-                            bs3 = @mulAdd(f32, xv, iq4nl_f32[bp3[qs_off + j] & 0x0F], bs3);
-                        }
-                        if (gi1 < k) {
-                            const xv = x[gi1];
-                            bs0 = @mulAdd(f32, xv, iq4nl_f32[bp0[qs_off + j] >> 4], bs0);
-                            bs1 = @mulAdd(f32, xv, iq4nl_f32[bp1[qs_off + j] >> 4], bs1);
-                            bs2 = @mulAdd(f32, xv, iq4nl_f32[bp2[qs_off + j] >> 4], bs2);
-                            bs3 = @mulAdd(f32, xv, iq4nl_f32[bp3[qs_off + j] >> 4], bs3);
-                        }
-                    }
-                    acc0[0] = @mulAdd(f32, bs0, iq4xsSubScale(d0, sh0, bp0[4..8], sb), acc0[0]);
-                    acc1[0] = @mulAdd(f32, bs1, iq4xsSubScale(d1, sh1, bp1[4..8], sb), acc1[0]);
-                    acc2[0] = @mulAdd(f32, bs2, iq4xsSubScale(d2, sh2, bp2[4..8], sb), acc2[0]);
-                    acc3[0] = @mulAdd(f32, bs3, iq4xsSubScale(d3, sh3, bp3[4..8], sb), acc3[0]);
+                    dotIq4Sub32(R, c.x, c.k, bk + sb * 32, qs, sc, &acc);
                 }
             }
+            inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
         }
-        y[row] = @reduce(.Add, acc0);
-        y[row + 1] = @reduce(.Add, acc1);
-        y[row + 2] = @reduce(.Add, acc2);
-        y[row + 3] = @reduce(.Add, acc3);
-    }
-
-    while (row < n) : (row += 1) {
-        var acc: V8 = v8zero;
-        const rp = w + row * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * super_block_size);
-            if (mask.isSparse(b)) continue;
-
-            const bp = rp + b * bpb;
-            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
-            const scales_h = std.mem.readInt(u16, bp[2..4], .little);
-            const bk = b * super_block_size;
-
-            for (0..8) |sb| {
-                const sub_scale = iq4xsSubScale(d, scales_h, bp[4..8], sb);
-                const sub_bk = bk + sb * 32;
-                const qs_off = 8 + sb * 16;
-                if (sub_bk + sub_block_elems - 1 < k) {
-                    const x0: V8 = x[sub_bk..][0..8].*;
-                    const x1: V8 = x[sub_bk + 8 ..][0..8].*;
-                    const x2: V8 = x[sub_bk + 16 ..][0..8].*;
-                    const x3: V8 = x[sub_bk + 24 ..][0..8].*;
-                    const raw0: V8u = bp[qs_off..][0..8].*;
-                    const raw1: V8u = bp[qs_off + 8 ..][0..8].*;
-                    const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
-                    acc = @mulAdd(V8, block_v, @as(V8, @splat(sub_scale)), acc);
-                } else {
-                    var block_sum: f32 = 0.0;
-                    for (0..half_sub) |j| {
-                        const byte = bp[qs_off + j];
-                        const gi0 = sub_bk + j;
-                        const gi1 = sub_bk + j + half_sub;
-                        if (gi0 < k) block_sum = @mulAdd(f32, x[gi0], iq4nl_f32[byte & 0x0F], block_sum);
-                        if (gi1 < k) block_sum = @mulAdd(f32, x[gi1], iq4nl_f32[byte >> 4], block_sum);
-                    }
-                    acc[0] = @mulAdd(f32, block_sum, sub_scale, acc[0]);
-                }
-            }
-        }
-        y[row] = @reduce(.Add, acc);
-    }
+    }.run);
 }
 
 /// IQ4_XS GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvIQ4_XSMasked`.

@@ -4,127 +4,45 @@
 
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
-const prefetch = @import("prefetch.zig");
-const V8 = @Vector(8, f32);
-const v8zero: V8 = @splat(0.0);
-/// Sparse block-skip chunk size for element-level formats.
-const sparse_chunk = 32;
+const common = @import("gemv_common.zig");
+const V8 = common.V8;
+const V8u = common.V8u;
+const V8u16 = common.V8u16;
+const V8u32 = common.V8u32;
+const V8f16 = common.V8f16;
+const sparse_chunk = common.elem_sparse_chunk;
 
-/// FP8 GEMV implementation: 4-row batched with V8 SIMD and caller-computed BlockMask.
-inline fn gemvFP8Impl(
-    comptime to_f32: *const fn (u8) callconv(.@"inline") f32,
-    x: [*]const f32,
-    w: [*]const u8,
-    y: [*]f32,
-    n: usize,
-    k: usize,
-    mask: *const sparsity.BlockMask,
-) void {
-    const nb = (k + sparse_chunk - 1) / sparse_chunk;
-    var row: usize = 0;
-    while (row + 4 <= n) : (row += 4) {
-        var acc0: V8 = v8zero;
-        var acc1: V8 = v8zero;
-        var acc2: V8 = v8zero;
-        var acc3: V8 = v8zero;
-        const r0 = row * k;
-        const r1 = r0 + k;
-        const r2 = r1 + k;
-        const r3 = r2 + k;
-        var t0: f32 = 0.0;
-        var t1: f32 = 0.0;
-        var t2: f32 = 0.0;
-        var t3: f32 = 0.0;
-        for (0..nb) |b| {
-            prefetch.weightBlock(w + r0, b, sparse_chunk);
-            prefetch.weightBlock(w + r1, b, sparse_chunk);
-            prefetch.weightBlock(w + r2, b, sparse_chunk);
-            prefetch.weightBlock(w + r3, b, sparse_chunk);
-            prefetch.activation(x, (b + 1) * sparse_chunk);
-            if (mask.isSparse(b)) continue;
-            const bk = b * sparse_chunk;
-            if (bk + sparse_chunk <= k) {
-                inline for (0..4) |chunk| {
-                    const i = bk + chunk * 8;
-                    const xv: V8 = x[i..][0..8].*;
-                    var w0: V8 = undefined;
-                    var w1: V8 = undefined;
-                    var w2: V8 = undefined;
-                    var w3: V8 = undefined;
-                    inline for (0..8) |idx| {
-                        w0[idx] = to_f32(w[r0 + i + idx]);
-                        w1[idx] = to_f32(w[r1 + i + idx]);
-                        w2[idx] = to_f32(w[r2 + i + idx]);
-                        w3[idx] = to_f32(w[r3 + i + idx]);
-                    }
-                    acc0 = @mulAdd(V8, xv, w0, acc0);
-                    acc1 = @mulAdd(V8, xv, w1, acc1);
-                    acc2 = @mulAdd(V8, xv, w2, acc2);
-                    acc3 = @mulAdd(V8, xv, w3, acc3);
-                }
-            } else {
-                var i: usize = bk;
-                while (i + 8 <= k) : (i += 8) {
-                    const xv: V8 = x[i..][0..8].*;
-                    var w0: V8 = undefined;
-                    var w1: V8 = undefined;
-                    var w2: V8 = undefined;
-                    var w3: V8 = undefined;
-                    inline for (0..8) |idx| {
-                        w0[idx] = to_f32(w[r0 + i + idx]);
-                        w1[idx] = to_f32(w[r1 + i + idx]);
-                        w2[idx] = to_f32(w[r2 + i + idx]);
-                        w3[idx] = to_f32(w[r3 + i + idx]);
-                    }
-                    acc0 = @mulAdd(V8, xv, w0, acc0);
-                    acc1 = @mulAdd(V8, xv, w1, acc1);
-                    acc2 = @mulAdd(V8, xv, w2, acc2);
-                    acc3 = @mulAdd(V8, xv, w3, acc3);
-                }
-                while (i < k) : (i += 1) {
-                    const xv = x[i];
-                    t0 = @mulAdd(f32, xv, to_f32(w[r0 + i]), t0);
-                    t1 = @mulAdd(f32, xv, to_f32(w[r1 + i]), t1);
-                    t2 = @mulAdd(f32, xv, to_f32(w[r2 + i]), t2);
-                    t3 = @mulAdd(f32, xv, to_f32(w[r3 + i]), t3);
-                }
-            }
-        }
-        y[row] = @reduce(.Add, acc0) + t0;
-        y[row + 1] = @reduce(.Add, acc1) + t1;
-        y[row + 2] = @reduce(.Add, acc2) + t2;
-        y[row + 3] = @reduce(.Add, acc3) + t3;
+/// Zero-LUT bit-exact FP8 E5M2 -> V8 f32: shift 8 bits left into binary16 and widen.
+inline fn fp8e5m2ToV8(w: [*]const u8) V8 {
+    const b: V8u = w[0..8].*;
+    const h: V8u16 = @as(V8u16, b) << @splat(8);
+    return @floatCast(@as(V8f16, @bitCast(h)));
+}
+
+inline fn fp8e5m2Scalar(w: [*]const u8) f32 {
+    const h: u16 = @as(u16, w[0]) << 8;
+    return @floatCast(@as(f16, @bitCast(h)));
+}
+
+/// Zero-LUT bit-exact FP8 E4M3FN -> V8 f32 via binary16 bias shift * 256 and NaN select.
+inline fn fp8e4m3ToV8(w: [*]const u8) V8 {
+    const b: V8u = w[0..8].*;
+    const b16: V8u16 = b;
+    const h: V8u16 = ((b16 & @as(V8u16, @splat(0x80))) << @splat(8)) |
+        ((b16 & @as(V8u16, @splat(0x7F))) << @splat(7));
+    const val: V8 = @as(V8, @floatCast(@as(V8f16, @bitCast(h)))) * @as(V8, @splat(256.0));
+    const is_nan = (b & @as(V8u, @splat(0x7F))) == @as(V8u, @splat(0x7F));
+    const nan_bits: V8u32 = (@as(V8u32, b & @as(V8u, @splat(0x80))) << @splat(24)) | @as(V8u32, @splat(0x7FC00000));
+    return @select(f32, is_nan, @as(V8, @bitCast(nan_bits)), val);
+}
+
+inline fn fp8e4m3Scalar(w: [*]const u8) f32 {
+    const b = w[0];
+    if ((b & 0x7F) == 0x7F) {
+        return @bitCast((@as(u32, b & 0x80) << 24) | 0x7FC00000);
     }
-    while (row < n) : (row += 1) {
-        var acc: V8 = v8zero;
-        var tail: f32 = 0.0;
-        const roff = row * k;
-        for (0..nb) |b| {
-            prefetch.weightBlock(w + roff, b, sparse_chunk);
-            prefetch.activation(x, (b + 1) * sparse_chunk);
-            if (mask.isSparse(b)) continue;
-            const bk = b * sparse_chunk;
-            if (bk + sparse_chunk <= k) {
-                inline for (0..4) |chunk| {
-                    const i = bk + chunk * 8;
-                    const xv: V8 = x[i..][0..8].*;
-                    var wv: V8 = undefined;
-                    inline for (0..8) |idx| wv[idx] = to_f32(w[roff + i + idx]);
-                    acc = @mulAdd(V8, xv, wv, acc);
-                }
-            } else {
-                var i: usize = bk;
-                while (i + 8 <= k) : (i += 8) {
-                    const xv: V8 = x[i..][0..8].*;
-                    var wv: V8 = undefined;
-                    inline for (0..8) |idx| wv[idx] = to_f32(w[roff + i + idx]);
-                    acc = @mulAdd(V8, xv, wv, acc);
-                }
-                while (i < k) : (i += 1) tail = @mulAdd(f32, x[i], to_f32(w[roff + i]), tail);
-            }
-        }
-        y[row] = @reduce(.Add, acc) + tail;
-    }
+    const h: u16 = ((@as(u16, b) & 0x80) << 8) | ((@as(u16, b) & 0x7F) << 7);
+    return @as(f32, @floatCast(@as(f16, @bitCast(h)))) * 256.0;
 }
 
 /// FP8 E4M3 encoding for 1.0: sign=0, exp=0111=7, mant=000 -> 2^(7-7) * 1.0 = 1.0.
@@ -142,12 +60,12 @@ const fp8_e5m2_half: u8 = 0x38;
 
 /// FP8_E4M3 GEMV using a caller-computed BlockMask.
 pub fn gemvFP8_E4M3Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    gemvFP8Impl(quant.fp8e4m3ToF32, x, w, y, n, k, mask);
+    common.gemvElem32Masked(u8, 4, fp8e4m3ToV8, fp8e4m3Scalar, x, w, y, n, k, mask);
 }
 
 /// FP8_E5M2 GEMV using a caller-computed BlockMask.
 pub fn gemvFP8_E5M2Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    gemvFP8Impl(quant.fp8e5m2ToF32, x, w, y, n, k, mask);
+    common.gemvElem32Masked(u8, 4, fp8e5m2ToV8, fp8e5m2Scalar, x, w, y, n, k, mask);
 }
 
 /// FP8_E4M3: 1 byte per element (4 exponent, 3 mantissa, bias=7).
@@ -298,11 +216,17 @@ pub fn gemvMXFP8(
             const s = quant.e8m0ToF32(scale[row_group * n_col_groups + cg]);
             if (s == 0.0) continue;
 
-            var block_sum: f32 = 0.0;
-            for (col_start..col_end) |c| {
-                block_sum += x[c] * quant.fp8e4m3ToF32(w_row[c]);
+            var acc: V8 = common.v8zero;
+            var c = col_start;
+            while (c + 8 <= col_end) : (c += 8) {
+                const xv: V8 = x[c..][0..8].*;
+                acc = @mulAdd(V8, xv, fp8e4m3ToV8(w_row + c), acc);
             }
-            sum += block_sum * s;
+            var block_sum: f32 = @reduce(.Add, acc);
+            while (c < col_end) : (c += 1) {
+                block_sum = @mulAdd(f32, x[c], fp8e4m3Scalar(w_row + c), block_sum);
+            }
+            sum = @mulAdd(f32, block_sum, s, sum);
         }
         y[row] = sum;
     }

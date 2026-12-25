@@ -3,115 +3,17 @@
 
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
-const prefetch = @import("prefetch.zig");
-const V8 = @Vector(8, f32);
-const V8u16 = @Vector(8, u16);
-const V8u32 = @Vector(8, u32);
-const bf16_shift: @Vector(8, u5) = @splat(16);
-const v8zero: V8 = @splat(0.0);
-/// Sparse block-skip chunk size for element-level formats.
-const sparse_chunk = 32;
+const common = @import("gemv_common.zig");
+const sparse_chunk = common.elem_sparse_chunk;
+
+inline fn bf16PtrToF32(p: [*]const u16) f32 {
+    return quant.bf16ToF32(p[0]);
+}
 
 /// BF16 GEMV: y = W @ x. 4-row batched with bf16->f32 conversion and caller-computed BlockMask.
 pub fn gemvBF16Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
     const w16: [*]const u16 = @ptrCast(@alignCast(w));
-    const nb = (k + sparse_chunk - 1) / sparse_chunk;
-    const block_bytes = sparse_chunk * @sizeOf(u16);
-    var row: usize = 0;
-    while (row + 4 <= n) : (row += 4) {
-        var acc0: V8 = v8zero;
-        var acc1: V8 = v8zero;
-        var acc2: V8 = v8zero;
-        var acc3: V8 = v8zero;
-        const r0 = row * k;
-        const r1 = r0 + k;
-        const r2 = r1 + k;
-        const r3 = r2 + k;
-        const wb0 = w + r0 * @sizeOf(u16);
-        const wb1 = w + r1 * @sizeOf(u16);
-        const wb2 = w + r2 * @sizeOf(u16);
-        const wb3 = w + r3 * @sizeOf(u16);
-        var t0: f32 = 0.0;
-        var t1: f32 = 0.0;
-        var t2: f32 = 0.0;
-        var t3: f32 = 0.0;
-        for (0..nb) |b| {
-            prefetch.weight(wb0, (b + prefetch.weight_blocks_ahead) * block_bytes);
-            prefetch.weight(wb1, (b + prefetch.weight_blocks_ahead) * block_bytes);
-            prefetch.weight(wb2, (b + prefetch.weight_blocks_ahead) * block_bytes);
-            prefetch.weight(wb3, (b + prefetch.weight_blocks_ahead) * block_bytes);
-            prefetch.activation(x, (b + 1) * sparse_chunk);
-            if (mask.isSparse(b)) continue;
-            const bk = b * sparse_chunk;
-            if (bk + sparse_chunk <= k) {
-                inline for (0..4) |chunk| {
-                    const i = bk + chunk * 8;
-                    const xv: V8 = x[i..][0..8].*;
-                    const w0: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r0 + i ..][0..8].*))) << bf16_shift);
-                    const w1: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r1 + i ..][0..8].*))) << bf16_shift);
-                    const w2: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r2 + i ..][0..8].*))) << bf16_shift);
-                    const w3: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r3 + i ..][0..8].*))) << bf16_shift);
-                    acc0 = @mulAdd(V8, xv, w0, acc0);
-                    acc1 = @mulAdd(V8, xv, w1, acc1);
-                    acc2 = @mulAdd(V8, xv, w2, acc2);
-                    acc3 = @mulAdd(V8, xv, w3, acc3);
-                }
-            } else {
-                var i: usize = bk;
-                while (i + 8 <= k) : (i += 8) {
-                    const xv: V8 = x[i..][0..8].*;
-                    const w0: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r0 + i ..][0..8].*))) << bf16_shift);
-                    const w1: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r1 + i ..][0..8].*))) << bf16_shift);
-                    const w2: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r2 + i ..][0..8].*))) << bf16_shift);
-                    const w3: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[r3 + i ..][0..8].*))) << bf16_shift);
-                    acc0 = @mulAdd(V8, xv, w0, acc0);
-                    acc1 = @mulAdd(V8, xv, w1, acc1);
-                    acc2 = @mulAdd(V8, xv, w2, acc2);
-                    acc3 = @mulAdd(V8, xv, w3, acc3);
-                }
-                while (i < k) : (i += 1) {
-                    const xv = x[i];
-                    t0 = @mulAdd(f32, xv, quant.bf16ToF32(w16[r0 + i]), t0);
-                    t1 = @mulAdd(f32, xv, quant.bf16ToF32(w16[r1 + i]), t1);
-                    t2 = @mulAdd(f32, xv, quant.bf16ToF32(w16[r2 + i]), t2);
-                    t3 = @mulAdd(f32, xv, quant.bf16ToF32(w16[r3 + i]), t3);
-                }
-            }
-        }
-        y[row] = @reduce(.Add, acc0) + t0;
-        y[row + 1] = @reduce(.Add, acc1) + t1;
-        y[row + 2] = @reduce(.Add, acc2) + t2;
-        y[row + 3] = @reduce(.Add, acc3) + t3;
-    }
-    while (row < n) : (row += 1) {
-        var acc: V8 = v8zero;
-        var tail: f32 = 0.0;
-        const roff = row * k;
-        const wb = w + roff * @sizeOf(u16);
-        for (0..nb) |b| {
-            prefetch.weight(wb, (b + prefetch.weight_blocks_ahead) * block_bytes);
-            prefetch.activation(x, (b + 1) * sparse_chunk);
-            if (mask.isSparse(b)) continue;
-            const bk = b * sparse_chunk;
-            if (bk + sparse_chunk <= k) {
-                inline for (0..4) |chunk| {
-                    const i = bk + chunk * 8;
-                    const xv: V8 = x[i..][0..8].*;
-                    const wv: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[roff + i ..][0..8].*))) << bf16_shift);
-                    acc = @mulAdd(V8, xv, wv, acc);
-                }
-            } else {
-                var i: usize = bk;
-                while (i + 8 <= k) : (i += 8) {
-                    const xv: V8 = x[i..][0..8].*;
-                    const wv: V8 = @bitCast(@as(V8u32, @intCast(@as(V8u16, w16[roff + i ..][0..8].*))) << bf16_shift);
-                    acc = @mulAdd(V8, xv, wv, acc);
-                }
-                while (i < k) : (i += 1) tail = @mulAdd(f32, x[i], quant.bf16ToF32(w16[roff + i]), tail);
-            }
-        }
-        y[row] = @reduce(.Add, acc) + tail;
-    }
+    common.gemvElem32Masked(u16, 4, common.bf16ToV8, bf16PtrToF32, x, w16, y, n, k, mask);
 }
 
 /// BF16 GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvBF16Masked`.

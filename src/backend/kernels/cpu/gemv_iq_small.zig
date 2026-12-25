@@ -6,11 +6,8 @@ const std = @import("std");
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
 const prefetch = @import("prefetch.zig");
-
-inline fn readF16LE(data: [*]const u8, off: usize) f32 {
-    const bits = std.mem.readInt(u16, data[off..][0..2], .little);
-    return @floatCast(@as(f16, @bitCast(bits)));
-}
+const common = @import("gemv_common.zig");
+const readF16LE = common.readF16LE;
 
 // ── IQ2_XXS codebook ─────────────────────────────────────────────────────────
 // 256 uint64_t entries. Each entry packs 8 int8_t weight values.
@@ -134,39 +131,62 @@ inline fn signs8(sb: u8) @Vector(8, bool) {
     return ((@as(V8u8, @splat(sb)) >> shifts) & @as(V8u8, @splat(@as(u8, 1)))) != @as(V8u8, @splat(@as(u8, 0)));
 }
 
-const V8f32 = @Vector(8, f32);
-const V8f64 = @Vector(8, f64);
+const V8f32 = common.V8;
+const V8f64 = common.V8f64;
+const iq_qk: usize = 256;
 
-/// 8-element signed grid product vector (no horizontal reduction inside inner loops).
-/// sb: 8-bit sign mask from ksigns_iq2xs or signs[] (bit j -> -1 if set).
-inline fn simdGroup8Vec(x_ptr: [*]const f32, g: u64, sb: u8, dl: f32) V8f32 {
-    const w_f32: V8f32 = @floatFromInt(@as(@Vector(8, i8), @bitCast(@as(@Vector(8, u8), @bitCast(g)))));
-    const signs: V8f32 = @select(f32, signs8(sb), @as(V8f32, @splat(@as(f32, -1.0))), @as(V8f32, @splat(@as(f32, 1.0))));
-    const x_v: V8f32 = x_ptr[0..8].*;
-    return @as(V8f32, @splat(dl)) * x_v * w_f32 * signs;
+/// Accumulate `dl * x * g * sign` over one group of 8 into `acc_v` (or `sum_tail` on partial blocks).
+inline fn iqGroup8Accum(x: [*]const f32, eb: usize, k: usize, g: u64, sb: u8, dl: f32, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+    if (full) {
+        const w_f32: V8f32 = @floatFromInt(@as(common.V8i8, @bitCast(@as(common.V8u, @bitCast(g)))));
+        const signs: V8f32 = @select(f32, signs8(sb), @as(V8f32, @splat(-1.0)), @as(V8f32, @splat(1.0)));
+        const x_v: V8f32 = x[eb..][0..8].*;
+        acc_v.* += @as(V8f64, @floatCast(@as(V8f32, @splat(dl)) * x_v * w_f32 * signs));
+        return;
+    }
+    for (0..8) |j| {
+        if (eb + j < k) {
+            const v: i8 = @bitCast(@as(u8, @truncate(g >> @as(u6, @intCast(j * 8)))));
+            const s: f32 = if (sb & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
+            sum_tail.* += @as(f64, x[eb + j]) * dl * @as(f32, @floatFromInt(v)) * s;
+        }
+    }
 }
 
-/// CPU GEMV for IQ2_XXS quantization (2.06 bits/weight) with caller-computed BlockMask.
-pub fn gemvIQ2_XXSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq2_xxs_block_bytes;
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
+/// Shared row/super-block driver for single-row IQ1/IQ2/IQ3 kernels.
+inline fn iqRowLoop(
+    comptime bpb: usize,
+    x: [*]const f32,
+    w: [*]const u8,
+    y: [*]f32,
+    n: usize,
+    k: usize,
+    mask: *const sparsity.BlockMask,
+    comptime blockFn: anytype,
+) void {
+    const nsb = (k + iq_qk - 1) / iq_qk;
     const row_bytes = nsb * bpb;
-
     for (0..n) |row| {
         var acc_v: V8f64 = @splat(0.0);
         var sum_tail: f64 = 0.0;
         const rp = w + row * row_bytes;
         for (0..nsb) |b| {
             prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
+            prefetch.activation(x, (b + 1) * iq_qk);
             if (mask.isSparse(b)) continue;
-            const base0 = b * qk;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
-            const qs = bp + 2;
-            const full = base0 + qk <= k;
+            const base0 = b * iq_qk;
+            blockFn(x, rp + b * bpb, base0, k, base0 + iq_qk <= k, &acc_v, &sum_tail);
+        }
+        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
+    }
+}
 
+/// CPU GEMV for IQ2_XXS quantization (2.06 bits/weight) with caller-computed BlockMask.
+pub fn gemvIQ2_XXSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    iqRowLoop(quant.iq2_xxs_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
+            const qs = bp + 2;
             var gi: usize = 0;
             var yi: usize = 0;
             while (yi < 256) : ({
@@ -175,47 +195,19 @@ pub fn gemvIQ2_XXSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k
             }) {
                 const aux = std.mem.readInt(u32, qs[gi + 4 ..][0..4], .little);
                 const dl = d * (0.5 + @as(f32, @floatFromInt(aux >> 28))) * 0.25;
-                const sb0 = ksigns_iq2xs[(aux >> 0) & 0x7F];
-                const sb1 = ksigns_iq2xs[(aux >> 7) & 0x7F];
-                const sb2 = ksigns_iq2xs[(aux >> 14) & 0x7F];
-                const sb3 = ksigns_iq2xs[(aux >> 21) & 0x7F];
-                const g0 = iq2xxs_grid[qs[gi + 0]];
-                const g1 = iq2xxs_grid[qs[gi + 1]];
-                const g2 = iq2xxs_grid[qs[gi + 2]];
-                const g3 = iq2xxs_grid[qs[gi + 3]];
-                const base = base0 + yi;
-                if (full) {
-                    acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + base, g0, sb0, dl)));
-                    acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + base + 8, g1, sb1, dl)));
-                    acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + base + 16, g2, sb2, dl)));
-                    acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + base + 24, g3, sb3, dl)));
-                } else {
-                    for (0..8) |j| {
-                        const v0: i8 = @bitCast(@as(u8, @truncate(g0 >> @as(u6, @intCast(j * 8)))));
-                        const v1: i8 = @bitCast(@as(u8, @truncate(g1 >> @as(u6, @intCast(j * 8)))));
-                        const v2: i8 = @bitCast(@as(u8, @truncate(g2 >> @as(u6, @intCast(j * 8)))));
-                        const v3: i8 = @bitCast(@as(u8, @truncate(g3 >> @as(u6, @intCast(j * 8)))));
-                        const s0: f32 = if (sb0 & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                        const s1: f32 = if (sb1 & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                        const s2: f32 = if (sb2 & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                        const s3: f32 = if (sb3 & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                        if (base + j < k) sum_tail += @as(f64, x[base + j]) * dl * @as(f32, @floatFromInt(v0)) * s0;
-                        if (base + j + 8 < k) sum_tail += @as(f64, x[base + j + 8]) * dl * @as(f32, @floatFromInt(v1)) * s1;
-                        if (base + j + 16 < k) sum_tail += @as(f64, x[base + j + 16]) * dl * @as(f32, @floatFromInt(v2)) * s2;
-                        if (base + j + 24 < k) sum_tail += @as(f64, x[base + j + 24]) * dl * @as(f32, @floatFromInt(v3)) * s3;
-                    }
+                inline for (0..4) |l| {
+                    const sb = ksigns_iq2xs[(aux >> @intCast(7 * l)) & 0x7F];
+                    iqGroup8Accum(xp, base0 + yi + l * 8, kk, iq2xxs_grid[qs[gi + l]], sb, dl, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ2_XXS quantization (2.06 bits/weight).
 pub fn gemvIQ2_XXS(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ2_XXSMasked(x, w, y, n, k, &mask);
 }
 
@@ -226,26 +218,11 @@ pub fn gemvIQ2_XXS(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usiz
 //   gas[0..3] = uint32 aux: bits 28-31=sub-scale(0-15), bits 0-27=4x7-bit ksigns indices
 /// CPU GEMV for IQ3_XXS quantization (3.06 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ3_XXSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq3_xxs_block_bytes;
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const base0 = b * qk;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
-            const qs = bp + 2; // uint8[64]
-            const gas = bp + 66; // uint8[32] (starts after qs[64])
-            const full = base0 + qk <= k;
-
+    iqRowLoop(quant.iq3_xxs_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
+            const qs = bp + 2;
+            const gas = bp + 66;
             var qi: usize = 0;
             var gi: usize = 0;
             var yi: usize = 0;
@@ -256,37 +233,20 @@ pub fn gemvIQ3_XXSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k
             }) {
                 const aux = std.mem.readInt(u32, gas[gi..][0..4], .little);
                 const dl = d * (0.5 + @as(f32, @floatFromInt(aux >> 28))) * 0.5;
-                const base = base0 + yi;
                 for (0..4) |l| {
                     const sign_byte = ksigns_iq2xs[(aux >> @intCast(7 * l)) & 0x7F];
-                    const grid1 = iq3xxs_grid[qs[qi + 2 * l + 0]];
-                    const grid2 = iq3xxs_grid[qs[qi + 2 * l + 1]];
-                    const eb = l * 8;
-                    if (full) {
-                        const g64: u64 = @as(u64, grid1) | (@as(u64, grid2) << 32);
-                        acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + base + eb, g64, sign_byte, dl)));
-                    } else {
-                        for (0..4) |j| {
-                            const v1: i8 = @bitCast(@as(u8, @truncate(grid1 >> @as(u5, @intCast(j * 8)))));
-                            const v2: i8 = @bitCast(@as(u8, @truncate(grid2 >> @as(u5, @intCast(j * 8)))));
-                            const s1: f32 = if (sign_byte & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                            const s2: f32 = if (sign_byte & (@as(u8, 1) << @intCast(j + 4)) != 0) -1.0 else 1.0;
-                            if (base + eb + j < k) sum_tail += @as(f64, x[base + eb + j]) * dl * @as(f32, @floatFromInt(v1)) * s1;
-                            if (base + eb + j + 4 < k) sum_tail += @as(f64, x[base + eb + j + 4]) * dl * @as(f32, @floatFromInt(v2)) * s2;
-                        }
-                    }
+                    const g64: u64 = @as(u64, iq3xxs_grid[qs[qi + 2 * l + 0]]) | (@as(u64, iq3xxs_grid[qs[qi + 2 * l + 1]]) << 32);
+                    iqGroup8Accum(xp, base0 + yi + l * 8, kk, g64, sign_byte, dl, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ3_XXS quantization (3.06 bits/weight).
 pub fn gemvIQ3_XXS(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ3_XXSMasked(x, w, y, n, k, &mask);
 }
 
@@ -444,58 +404,28 @@ const ksigns_iq2xs = [128]u8{
 
 /// CPU GEMV for IQ2_XS quantization (2.31 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ2_XSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq2_xs_block_bytes; // 74
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const base0 = b * qk;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
-            const qs16_ptr: [*]const u16 = @ptrCast(@alignCast(bp + 2)); // uint16_t[32]
-            const scales = bp + 66; // uint8_t[8]
-            const full = base0 + qk <= k;
-
-            for (0..8) |ib32| { // 8 sub-blocks of 32 elements
+    iqRowLoop(quant.iq2_xs_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
+            const qs16_ptr: [*]const u16 = @ptrCast(@alignCast(bp + 2));
+            const scales = bp + 66;
+            for (0..8) |ib32| {
                 const db0 = d * (0.5 + @as(f32, @floatFromInt(scales[ib32] & 0xF))) * 0.25;
                 const db1 = d * (0.5 + @as(f32, @floatFromInt(scales[ib32] >> 4))) * 0.25;
                 const base = base0 + ib32 * 32;
-
                 for (0..4) |l| {
                     const qs_val = qs16_ptr[4 * ib32 + l];
-                    const grid = iq2xs_grid[@as(u9, @truncate(qs_val & 0x1FF))];
-                    const signs_byte = ksigns_iq2xs[@as(u7, @truncate(qs_val >> 9))];
-                    const db = if (l < 2) db0 else db1;
-                    const elem_off = base + l * 8;
-                    if (full) {
-                        acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + elem_off, grid, signs_byte, db)));
-                    } else {
-                        for (0..8) |j| {
-                            const v: i8 = @bitCast(@as(u8, @truncate(grid >> @as(u6, @intCast(j * 8)))));
-                            const s: f32 = if (signs_byte & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                            if (elem_off + j < k) sum_tail += @as(f64, x[elem_off + j]) * db * @as(f32, @floatFromInt(v)) * s;
-                        }
-                    }
+                    iqGroup8Accum(xp, base + l * 8, kk, iq2xs_grid[@as(u9, @truncate(qs_val & 0x1FF))], ksigns_iq2xs[@as(u7, @truncate(qs_val >> 9))], if (l < 2) db0 else db1, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ2_XS quantization (2.31 bits/weight).
 pub fn gemvIQ2_XS(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ2_XSMasked(x, w, y, n, k, &mask);
 }
 
@@ -578,27 +508,13 @@ const iq3s_grid = [512]u32{
 //   Sign: signs[4*ib32+l] bit j/j+4 for grid1[j]/grid2[j]
 /// CPU GEMV for IQ3_S quantization (3.44 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ3_SMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq3_s_block_bytes; // 110
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
-            const qs = bp + 2; // uint8[64]
-            const qh = bp + 66; // uint8[8]
-            const signs = bp + 74; // uint8[32]
-            const scales = bp + 106; // uint8[4]
-            const full = b * qk + qk <= k;
-
+    iqRowLoop(quant.iq3_s_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
+            const qs = bp + 2;
+            const qh = bp + 66;
+            const signs = bp + 74;
+            const scales = bp + 106;
             for (0..8) |ib32| {
                 const scale_nibble: u4 = if (ib32 % 2 == 0)
                     @truncate(scales[ib32 / 2] & 0xF)
@@ -606,44 +522,24 @@ pub fn gemvIQ3_SMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: 
                     @truncate(scales[ib32 / 2] >> 4);
                 const db: f32 = d * (1.0 + 2.0 * @as(f32, @floatFromInt(scale_nibble)));
                 const qh_byte = qh[ib32];
-                const base = b * qk + ib32 * 32;
-
+                const base = base0 + ib32 * 32;
                 for (0..4) |l| {
-                    const shift1: u4 = @intCast(8 - 2 * l);
-                    const shift2: u4 = @intCast(7 - 2 * l);
-                    const hi1: u9 = @truncate((@as(u16, qh_byte) << shift1) & 0x100);
-                    const hi2: u9 = @truncate((@as(u16, qh_byte) << shift2) & 0x100);
-                    const idx1: u9 = @as(u9, qs[8 * ib32 + 2 * l]) | hi1;
-                    const idx2: u9 = @as(u9, qs[8 * ib32 + 2 * l + 1]) | hi2;
-                    const g1 = iq3s_grid[idx1];
-                    const g2 = iq3s_grid[idx2];
-                    const sign_byte = signs[4 * ib32 + l];
-                    const eb = base + l * 8;
-                    if (full) {
-                        const g64: u64 = @as(u64, g1) | (@as(u64, g2) << 32);
-                        acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + eb, g64, sign_byte, db)));
-                    } else {
-                        for (0..4) |j| {
-                            const v1: i8 = @bitCast(@as(u8, @truncate(g1 >> @as(u5, @intCast(j * 8)))));
-                            const v2: i8 = @bitCast(@as(u8, @truncate(g2 >> @as(u5, @intCast(j * 8)))));
-                            const s1: f32 = if (sign_byte & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                            const s2: f32 = if (sign_byte & (@as(u8, 1) << @intCast(j + 4)) != 0) -1.0 else 1.0;
-                            if (eb + j < k) sum_tail += @as(f64, x[eb + j]) * db * @as(f32, @floatFromInt(v1)) * s1;
-                            if (eb + j + 4 < k) sum_tail += @as(f64, x[eb + j + 4]) * db * @as(f32, @floatFromInt(v2)) * s2;
-                        }
-                    }
+                    const hi1: u9 = @truncate((@as(u16, qh_byte) << @as(u4, @intCast(8 - 2 * l))) & 0x100);
+                    const hi2: u9 = @truncate((@as(u16, qh_byte) << @as(u4, @intCast(7 - 2 * l))) & 0x100);
+                    const g1 = iq3s_grid[@as(u9, qs[8 * ib32 + 2 * l]) | hi1];
+                    const g2 = iq3s_grid[@as(u9, qs[8 * ib32 + 2 * l + 1]) | hi2];
+                    const g64: u64 = @as(u64, g1) | (@as(u64, g2) << 32);
+                    iqGroup8Accum(xp, base + l * 8, kk, g64, signs[4 * ib32 + l], db, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ3_S quantization (3.44 bits/weight).
 pub fn gemvIQ3_S(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ3_SMasked(x, w, y, n, k, &mask);
 }
 
@@ -918,62 +814,33 @@ const iq2s_grid = [1024]u64{
 //   signs = qs[32+4*ib32+l], bit j → sign for element j in group
 /// CPU GEMV for IQ2_S quantization (2.5 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ2_SMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq2_s_block_bytes; // 82
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
-            const qs = bp + 2; // uint8[32] grid low + uint8[32] signs
-            const qh = bp + 66; // uint8[8]
-            const scales = bp + 74; // uint8[8]
-            const full = b * qk + qk <= k;
-
+    iqRowLoop(quant.iq2_s_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
+            const qs = bp + 2;
+            const qh = bp + 66;
+            const scales = bp + 74;
             for (0..8) |ib32| {
                 const sc = scales[ib32];
                 const db0 = d * (0.5 + @as(f32, @floatFromInt(sc & 0xF))) * 0.25;
                 const db1 = d * (0.5 + @as(f32, @floatFromInt(sc >> 4))) * 0.25;
                 const qh_byte = qh[ib32];
-                const base = b * qk + ib32 * 32;
-
+                const base = base0 + ib32 * 32;
                 for (0..4) |l| {
                     const shift: u4 = @intCast(8 - 2 * l);
                     const hi: u16 = (@as(u16, qh_byte) << shift) & 0x300;
                     const idx: u10 = @truncate(@as(u16, qs[4 * ib32 + l]) | hi);
-                    const grid = iq2s_grid[idx];
-                    const sign_byte = qs[32 + 4 * ib32 + l];
-                    const db = if (l < 2) db0 else db1;
-                    const eb = base + l * 8;
-                    if (full) {
-                        acc_v += @as(V8f64, @floatCast(simdGroup8Vec(x + eb, grid, sign_byte, db)));
-                    } else {
-                        for (0..8) |j| {
-                            const v: i8 = @bitCast(@as(u8, @truncate(grid >> @as(u6, @intCast(j * 8)))));
-                            const s: f32 = if (sign_byte & (@as(u8, 1) << @intCast(j)) != 0) -1.0 else 1.0;
-                            if (eb + j < k) sum_tail += @as(f64, x[eb + j]) * db * @as(f32, @floatFromInt(v)) * s;
-                        }
-                    }
+                    iqGroup8Accum(xp, base + l * 8, kk, iq2s_grid[idx], qs[32 + 4 * ib32 + l], if (l < 2) db0 else db1, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ2_S quantization (2.5 bits/weight).
 pub fn gemvIQ2_S(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ2_SMasked(x, w, y, n, k, &mask);
 }
 
@@ -1517,70 +1384,40 @@ inline fn iq1Group8Accum(x: [*]const f32, eb: usize, k: usize, g: u64, delta: f3
 
 /// CPU GEMV for IQ1_S quantization (1.5625 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ1_SMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq1_s_block_bytes; // 50
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const base0 = b * qk;
-            const bp = rp + b * bpb;
-            const d: f32 = readF16LE(bp, 0);
+    iqRowLoop(quant.iq1_s_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
+            const d = readF16LE(bp, 0);
             const qs = bp + 2;
-            const full = base0 + qk <= k;
             for (0..8) |ib| {
                 const qh = std.mem.readInt(u16, bp[34 + 2 * ib ..][0..2], .little);
                 const dl = d * @as(f32, @floatFromInt(2 * ((qh >> 12) & 7) + 1));
                 const delta: f32 = if (qh & 0x8000 != 0) -iq1_delta else iq1_delta;
                 for (0..4) |l| {
                     const idx: u11 = @truncate(@as(u16, qs[4 * ib + l]) | (((qh >> @as(u4, @intCast(3 * l))) & 7) << 8));
-                    iq1Group8Accum(x, base0 + ib * 32 + l * 8, k, iq1s_grid[idx], delta, dl, full, &acc_v, &sum_tail);
+                    iq1Group8Accum(xp, base0 + ib * 32 + l * 8, kk, iq1s_grid[idx], delta, dl, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ1_S quantization (1.5625 bits/weight).
 pub fn gemvIQ1_S(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ1_SMasked(x, w, y, n, k, &mask);
 }
 
 /// CPU GEMV for IQ1_M quantization (1.75 bits/weight) with caller-computed BlockMask.
 pub fn gemvIQ1_MMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bpb = quant.iq1_m_block_bytes; // 56
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const row_bytes = nsb * bpb;
-
-    for (0..n) |row| {
-        var acc_v: V8f64 = @splat(0.0);
-        var sum_tail: f64 = 0.0;
-        const rp = w + row * row_bytes;
-        for (0..nsb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * qk);
-            if (mask.isSparse(b)) continue;
-            const base0 = b * qk;
-            const bp = rp + b * bpb;
+    iqRowLoop(quant.iq1_m_block_bytes, x, w, y, n, k, mask, struct {
+        inline fn block(xp: [*]const f32, bp: [*]const u8, base0: usize, kk: usize, full: bool, acc_v: *V8f64, sum_tail: *f64) void {
             const qs = bp;
             const qh = bp + 32;
             var sc: [4]u16 = undefined;
             for (&sc, 0..) |*s, i| s.* = std.mem.readInt(u16, bp[48 + 2 * i ..][0..2], .little);
             const d_bits: u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
             const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
-            const full = base0 + qk <= k;
             for (0..8) |ib| {
                 const shift: u4 = @intCast(6 * (ib % 2));
                 const dl1 = d * @as(f32, @floatFromInt(2 * ((sc[ib / 2] >> shift) & 7) + 1));
@@ -1597,19 +1434,17 @@ pub fn gemvIQ1_MMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: 
                 for (0..4) |l| {
                     const delta: f32 = if (neg[l]) -iq1_delta else iq1_delta;
                     const dl = if (l < 2) dl1 else dl2;
-                    iq1Group8Accum(x, base0 + ib * 32 + l * 8, k, iq1s_grid[@as(u11, @truncate(idx[l]))], delta, dl, full, &acc_v, &sum_tail);
+                    iq1Group8Accum(xp, base0 + ib * 32 + l * 8, kk, iq1s_grid[@as(u11, @truncate(idx[l]))], delta, dl, full, acc_v, sum_tail);
                 }
             }
         }
-        y[row] = @floatCast(@reduce(.Add, acc_v) + sum_tail);
-    }
+    }.block);
 }
 
 /// CPU GEMV for IQ1_M quantization (1.75 bits/weight).
 pub fn gemvIQ1_M(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    const qk: usize = 256;
-    const nsb = (k + qk - 1) / qk;
-    const mask = sparsity.blockMask(x, nsb, qk, k);
+    const nsb = (k + iq_qk - 1) / iq_qk;
+    const mask = sparsity.blockMask(x, nsb, iq_qk, k);
     gemvIQ1_MMasked(x, w, y, n, k, &mask);
 }
 

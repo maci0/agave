@@ -1,56 +1,30 @@
 //! CPU GEMV kernel for F32 weights.
 //! 4-row batching with V8 SIMD.
 
-const V8 = @Vector(8, f32);
-const v8zero: V8 = @splat(0.0);
+const common = @import("gemv_common.zig");
+const V8 = common.V8;
 
 /// F32 GEMV: y = W @ x. 4-row batched with V8 SIMD.
 pub fn gemvF32(x: [*]const f32, w: [*]const f32, y: [*]f32, n: usize, k: usize) void {
-    var row: usize = 0;
-    while (row + 4 <= n) : (row += 4) {
-        var acc0: V8 = v8zero;
-        var acc1: V8 = v8zero;
-        var acc2: V8 = v8zero;
-        var acc3: V8 = v8zero;
-        const r0 = row * k;
-        const r1 = r0 + k;
-        const r2 = r1 + k;
-        const r3 = r2 + k;
-        var i: usize = 0;
-        while (i + 8 <= k) : (i += 8) {
-            const xv: V8 = x[i..][0..8].*;
-            acc0 = @mulAdd(V8, xv, @as(V8, w[r0 + i ..][0..8].*), acc0);
-            acc1 = @mulAdd(V8, xv, @as(V8, w[r1 + i ..][0..8].*), acc1);
-            acc2 = @mulAdd(V8, xv, @as(V8, w[r2 + i ..][0..8].*), acc2);
-            acc3 = @mulAdd(V8, xv, @as(V8, w[r3 + i ..][0..8].*), acc3);
+    const Ctx = struct { x: [*]const f32, w: [*]const f32, y: [*]f32, k: usize };
+    common.gemvRowLoop(4, n, Ctx{ .x = x, .w = w, .y = y, .k = k }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            var acc: [R]V8 = @splat(common.v8zero);
+            var tail: [R]f32 = @splat(0.0);
+            var roff: [R]usize = undefined;
+            inline for (0..R) |r| roff[r] = (row + r) * c.k;
+            var i: usize = 0;
+            while (i + 8 <= c.k) : (i += 8) {
+                const xv: V8 = c.x[i..][0..8].*;
+                inline for (0..R) |r| acc[r] = @mulAdd(V8, xv, @as(V8, c.w[roff[r] + i ..][0..8].*), acc[r]);
+            }
+            while (i < c.k) : (i += 1) {
+                const xv = c.x[i];
+                inline for (0..R) |r| tail[r] = @mulAdd(f32, xv, c.w[roff[r] + i], tail[r]);
+            }
+            inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]) + tail[r];
         }
-        var t0: f32 = 0.0;
-        var t1: f32 = 0.0;
-        var t2: f32 = 0.0;
-        var t3: f32 = 0.0;
-        while (i < k) : (i += 1) {
-            const xv = x[i];
-            t0 = @mulAdd(f32, xv, w[r0 + i], t0);
-            t1 = @mulAdd(f32, xv, w[r1 + i], t1);
-            t2 = @mulAdd(f32, xv, w[r2 + i], t2);
-            t3 = @mulAdd(f32, xv, w[r3 + i], t3);
-        }
-        y[row] = @reduce(.Add, acc0) + t0;
-        y[row + 1] = @reduce(.Add, acc1) + t1;
-        y[row + 2] = @reduce(.Add, acc2) + t2;
-        y[row + 3] = @reduce(.Add, acc3) + t3;
-    }
-    while (row < n) : (row += 1) {
-        var acc: V8 = v8zero;
-        var tail: f32 = 0.0;
-        const roff = row * k;
-        var i: usize = 0;
-        while (i + 8 <= k) : (i += 8) {
-            acc = @mulAdd(V8, @as(V8, x[i..][0..8].*), @as(V8, w[roff + i ..][0..8].*), acc);
-        }
-        while (i < k) : (i += 1) tail = @mulAdd(f32, x[i], w[roff + i], tail);
-        y[row] = @reduce(.Add, acc) + tail;
-    }
+    }.run);
 }
 
 const std = @import("std");

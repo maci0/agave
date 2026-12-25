@@ -91,11 +91,64 @@ pub fn gelu(input: [*]const f32, output: [*]f32, n: usize) void {
     math_ops.applyGelu(output[0..n]);
 }
 
+const exp_log2e: f32 = 1.4426950408889634;
+const exp_ln2_hi: f32 = 0.693145751953125;
+const exp_ln2_lo: f32 = 1.428606765330187e-6;
+const exp_clamp_lo: f32 = -87.336544;
+const exp_clamp_hi: f32 = 88.722839;
+const exp_c6: f32 = 1.0 / 720.0;
+const exp_c5: f32 = 1.0 / 120.0;
+const exp_c4: f32 = 1.0 / 24.0;
+const exp_c3: f32 = 1.0 / 6.0;
+const exp_c2: f32 = 0.5;
+const V8i32 = @Vector(8, i32);
+const V8u32 = @Vector(8, u32);
+
+/// Fast SIMD exp(x) via Cody-Waite range reduction, deg-6 Horner, and ldexp bitcast.
+/// Clamps underflow to 0, overflow to +inf, and passes NaN through.
+inline fn fastExpV8(x_in: V8) V8 {
+    const lo_v: V8 = @splat(-87.0);
+    const hi_v: V8 = @splat(88.0);
+    const x = @min(hi_v, @max(lo_v, x_in));
+    const k = @round(x * @as(V8, @splat(exp_log2e)));
+    const r = @mulAdd(V8, -k, @as(V8, @splat(exp_ln2_lo)), @mulAdd(V8, -k, @as(V8, @splat(exp_ln2_hi)), x));
+    var p: V8 = @mulAdd(V8, @as(V8, @splat(exp_c6)), r, @as(V8, @splat(exp_c5)));
+    p = @mulAdd(V8, p, r, @as(V8, @splat(exp_c4)));
+    p = @mulAdd(V8, p, r, @as(V8, @splat(exp_c3)));
+    p = @mulAdd(V8, p, r, @as(V8, @splat(exp_c2)));
+    p = @mulAdd(V8, p, r, @as(V8, @splat(1.0)));
+    p = @mulAdd(V8, p, r, @as(V8, @splat(1.0)));
+    const ki: V8i32 = @intFromFloat(k);
+    const exp_bits: V8u32 = @as(V8u32, @intCast(ki + @as(V8i32, @splat(127)))) << @splat(23);
+    const res = p * @as(V8, @bitCast(exp_bits));
+    const under = @select(f32, x_in < @as(V8, @splat(exp_clamp_lo)), @as(V8, @splat(0.0)), res);
+    const over = @select(f32, x_in > @as(V8, @splat(exp_clamp_hi)), @as(V8, @splat(std.math.inf(f32))), under);
+    return @select(f32, x_in != x_in, x_in, over);
+}
+
+/// Scalar counterpart to `fastExpV8` for non-aligned tails.
+inline fn fastExp(x_in: f32) f32 {
+    if (x_in != x_in) return x_in;
+    if (x_in < exp_clamp_lo) return 0.0;
+    if (x_in > exp_clamp_hi) return std.math.inf(f32);
+    const x = @min(@as(f32, 88.0), @max(@as(f32, -87.0), x_in));
+    const k = @round(x * exp_log2e);
+    const r = @mulAdd(f32, -k, exp_ln2_lo, @mulAdd(f32, -k, exp_ln2_hi, x));
+    var p = @mulAdd(f32, exp_c6, r, exp_c5);
+    p = @mulAdd(f32, p, r, exp_c4);
+    p = @mulAdd(f32, p, r, exp_c3);
+    p = @mulAdd(f32, p, r, exp_c2);
+    p = @mulAdd(f32, p, r, 1.0);
+    p = @mulAdd(f32, p, r, 1.0);
+    const ki: i32 = @intFromFloat(k);
+    const exp_bits: u32 = @as(u32, @intCast(ki + 127)) << 23;
+    return p * @as(f32, @bitCast(exp_bits));
+}
+
 /// Fused GELU + multiply: out[i] = gelu(a[i]) * b[i].
 /// Single-pass SIMD avoids a second cache traversal compared to gelu() + mul().
-/// Dual-vector processing hides exp() latency by overlapping two independent chains.
+/// Uses fastExpV8 and the simplified `x - x / (e2t + 1)` tanh form matching math.zig.
 pub fn geluMul(a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-    const half: V8 = @splat(0.5);
     const one: V8 = @splat(1.0);
     const two: V8 = @splat(2.0);
     const coeff_v: V8 = @splat(gelu_coeff);
@@ -113,30 +166,26 @@ pub fn geluMul(a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
         const inner1 = @mulAdd(V8, coeff_v, x1 * x1 * x1, x1);
         const t0 = @min(clamp_hi, @max(clamp_lo, sqrt_v * inner0));
         const t1 = @min(clamp_hi, @max(clamp_lo, sqrt_v * inner1));
-        const e2t0 = @exp(two * t0);
-        const e2t1 = @exp(two * t1);
-        const tanh0 = (e2t0 - one) / (e2t0 + one);
-        const tanh1 = (e2t1 - one) / (e2t1 + one);
-        out[i..][0..8].* = half * x0 * (one + tanh0) * y0;
-        out[i + 8 ..][0..8].* = half * x1 * (one + tanh1) * y1;
+        const e2t0 = fastExpV8(two * t0);
+        const e2t1 = fastExpV8(two * t1);
+        out[i..][0..8].* = (x0 - x0 / (e2t0 + one)) * y0;
+        out[i + 8 ..][0..8].* = (x1 - x1 / (e2t1 + one)) * y1;
     }
     while (i + 8 <= n) : (i += 8) {
         const x: V8 = a[i..][0..8].*;
         const y: V8 = b[i..][0..8].*;
         const inner = @mulAdd(V8, coeff_v, x * x * x, x);
         const t = @min(clamp_hi, @max(clamp_lo, sqrt_v * inner));
-        const e2t = @exp(two * t);
-        const tanh_v = (e2t - one) / (e2t + one);
-        out[i..][0..8].* = half * x * (one + tanh_v) * y;
+        const e2t = fastExpV8(two * t);
+        out[i..][0..8].* = (x - x / (e2t + one)) * y;
     }
     // Scalar tail
     while (i < n) : (i += 1) {
         const x = a[i];
         const inner = @mulAdd(f32, gelu_coeff, x * x * x, x);
         const t = @min(gelu_clamp_hi, @max(gelu_clamp_lo, sqrt_2_over_pi * inner));
-        const e2t = @exp(2.0 * t);
-        const tanh_v = (e2t - 1.0) / (e2t + 1.0);
-        out[i] = 0.5 * x * (1.0 + tanh_v) * b[i];
+        const e2t = fastExp(2.0 * t);
+        out[i] = (x - x / (e2t + 1.0)) * b[i];
     }
 }
 

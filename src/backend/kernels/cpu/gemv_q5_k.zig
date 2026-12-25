@@ -6,250 +6,198 @@ const std = @import("std");
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
 const prefetch = @import("prefetch.zig");
-const V8 = @Vector(8, f32);
-const v8zero: V8 = @splat(0.0);
-const V8u = @Vector(8, u8);
-const V8u16 = @Vector(8, u16);
-/// Nibble extraction mask: low 4 bits of each byte.
-const nib_mask: V8u = @splat(0x0F);
-/// Shift amount for high nibble extraction.
-const shift4: @Vector(8, u3) = @splat(4);
+const common = @import("gemv_common.zig");
+const V8 = common.V8;
+const v8zero = common.v8zero;
+const V8u = common.V8u;
+const V8u16 = common.V8u16;
+const nib_mask = common.nib_mask;
+const shift4 = common.shift4;
+const v8u_16: V8u = @splat(16);
 
 /// Elements per Q5_K group (super-block / 4 groups).
 const group_elems = quant.quant_super_block_elems / 4;
 /// Quantized bytes per group (nibble-packed: 2 elements per byte).
 const group_qs_bytes = group_elems / 2;
 /// Q5_K high-bit contribution: the 5th bit adds 2^4 = 16 to the value.
-const q5_k_high_bit_value: f32 = 16.0;
 const q5_k_high_bit_int: u8 = 16;
 
-/// Q5_K GEMV: y = W @ x. 2-row batched with V8 SIMD using a caller-computed BlockMask.
-/// Loads `qs` and `qh` once per chunk, factors `d*sc*dot(x,q) - dm*m*sum(x)` per
-/// 32-element sub-block, and defers @reduce to once per row.
-pub fn gemvQ5_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+inline fn dotQ5_KTile(
+    comptime R: usize,
+    comptime T: usize,
+    x: [*]const f32,
+    w: [*]const u8,
+    y: [*]f32,
+    y_stride: usize,
+    row_start: usize,
+    k: usize,
+    mask: ?*const sparsity.BlockMask,
+) void {
     const bpb = quant.q5_k_block_bytes;
     const bs = quant.quant_super_block_elems;
     const nb = (k + bs - 1) / bs;
     const row_bytes = nb * bpb;
-    const one_u8: V8u = @splat(1);
-    const high_v: V8 = @splat(q5_k_high_bit_value);
 
-    // Process 2 rows at a time for x-vector cache reuse.
-    var row: usize = 0;
-    while (row + 2 <= n) : (row += 2) {
-        var sum0: V8 = v8zero;
-        var sum1: V8 = v8zero;
-        const rp0 = w + row * row_bytes;
-        const rp1 = w + (row + 1) * row_bytes;
+    var sum: [R][T]V8 = @splat(@splat(v8zero));
+    var rp: [R][*]const u8 = undefined;
+    inline for (0..R) |r| rp[r] = w + (row_start + r) * row_bytes;
 
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp0, b, bpb);
-            prefetch.weightBlock(rp1, b, bpb);
+    for (0..nb) |b| {
+        inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+        if (comptime T == 1) {
             prefetch.activation(x, (b + 1) * bs);
-            if (mask.isSparse(b)) continue;
+            if (mask) |m| if (m.isSparse(b)) continue;
+        }
 
-            const bp0 = rp0 + b * bpb;
-            const bp1 = rp1 + b * bpb;
-            const d_0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp0[0..2], .little))));
-            const d_1: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp1[0..2], .little))));
-            const dmin_0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp0[2..4], .little))));
-            const dmin_1: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp1[2..4], .little))));
-            const scales0 = bp0[4..16];
-            const scales1 = bp1[4..16];
-            const qh0: [*]const u8 = bp0 + 16;
-            const qh1: [*]const u8 = bp1 + 16;
-            const qs0 = bp0 + 48;
-            const qs1 = bp1 + 48;
-            const bk = b * bs;
+        var d: [R]f32 = undefined;
+        var dmin: [R]f32 = undefined;
+        var scales: [R][]const u8 = undefined;
+        var qh: [R][*]const u8 = undefined;
+        var qh_v: [R][4]V8u = undefined;
+        var qs: [R][*]const u8 = undefined;
+        inline for (0..R) |r| {
+            const bp = rp[r] + b * bpb;
+            d[r] = common.readF16LE(bp, 0);
+            dmin[r] = common.readF16LE(bp, 2);
+            scales[r] = bp[4..16];
+            qh[r] = bp + 16;
+            // Hoist qh[0..32] once per row per super-block instead of reloading 4x across groups.
+            inline for (0..4) |c| qh_v[r][c] = qh[r][c * 8 ..][0..8].*;
+            qs[r] = bp + 48;
+        }
+        const bk = b * bs;
 
-            // 4 groups of 64 elements each (j=0,64,128,192)
-            inline for (0..4) |group| {
-                const j = group * group_elems;
-                const is = group * 2;
-                const umask1: u8 = @as(u8, 1) << (group * 2);
-                const umask2: u8 = @as(u8, 2) << (group * 2);
-                const ql_off = group * group_qs_bytes;
+        inline for (0..4) |group| {
+            const j = group * group_elems;
+            const is = group * 2;
+            const umask1: u8 = @as(u8, 1) << (group * 2);
+            const umask2: u8 = @as(u8, 2) << (group * 2);
+            const mask_lo_v: V8u = @splat(umask1);
+            const mask_hi_v: V8u = @splat(umask2);
+            const ql_off = group * group_qs_bytes;
 
-                var sc_a0: u8 = undefined;
-                var m_a0: u8 = undefined;
-                var sc_b0: u8 = undefined;
-                var m_b0: u8 = undefined;
-                var sc_a1: u8 = undefined;
-                var m_a1: u8 = undefined;
-                var sc_b1: u8 = undefined;
-                var m_b1: u8 = undefined;
-                quant.getScaleMinK4(is + 0, scales0, &sc_a0, &m_a0);
-                quant.getScaleMinK4(is + 1, scales0, &sc_b0, &m_b0);
-                quant.getScaleMinK4(is + 0, scales1, &sc_a1, &m_a1);
-                quant.getScaleMinK4(is + 1, scales1, &sc_b1, &m_b1);
+            var sc1: [R]u8 = undefined;
+            var m1: [R]u8 = undefined;
+            var sc2: [R]u8 = undefined;
+            var m2: [R]u8 = undefined;
+            inline for (0..R) |r| {
+                quant.getScaleMinK4(is + 0, scales[r], &sc1[r], &m1[r]);
+                quant.getScaleMinK4(is + 1, scales[r], &sc2[r], &m2[r]);
+            }
 
-                const gi_base = bk + j;
-                if (gi_base + group_elems - 1 < k) {
-                    const hi_shr_lo: @Vector(8, u3) = @splat(group * 2);
-                    const hi_shr_hi: @Vector(8, u3) = @splat(group * 2 + 1);
-                    var q_lo0: V8 = v8zero;
-                    var q_lo1: V8 = v8zero;
-                    var q_hi0: V8 = v8zero;
-                    var q_hi1: V8 = v8zero;
-                    var x_lo_acc: V8 = v8zero;
-                    var x_hi_acc: V8 = v8zero;
+            const gi_base = bk + j;
+            if (gi_base + group_elems - 1 < k) {
+                var q_lo: [R][T]V8 = @splat(@splat(v8zero));
+                var q_hi: [R][T]V8 = @splat(@splat(v8zero));
+                var x_lo_acc: [T]V8 = @splat(v8zero);
+                var x_hi_acc: [T]V8 = @splat(v8zero);
 
-                    // Load qs and qh once per chunk for both low and high halves.
+                if (comptime T == 1) {
                     inline for (0..4) |chunk| {
                         const off = chunk * 8;
                         const x_lo: V8 = x[gi_base + off ..][0..8].*;
                         const x_hi: V8 = x[gi_base + 32 + off ..][0..8].*;
-                        x_lo_acc += x_lo;
-                        x_hi_acc += x_hi;
-
-                        const raw0: V8u = qs0[ql_off + off ..][0..8].*;
-                        const raw1: V8u = qs1[ql_off + off ..][0..8].*;
-                        const qh_c0: V8u = qh0[off..][0..8].*;
-                        const qh_c1: V8u = qh1[off..][0..8].*;
-
-                        const lo_v0: V8 = @floatFromInt(@as(V8u16, @intCast(raw0 & nib_mask)));
-                        const lo_v1: V8 = @floatFromInt(@as(V8u16, @intCast(raw1 & nib_mask)));
-                        const hb_lo0: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c0 >> hi_shr_lo) & one_u8)));
-                        const hb_lo1: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c1 >> hi_shr_lo) & one_u8)));
-                        q_lo0 = @mulAdd(V8, x_lo, @mulAdd(V8, high_v, hb_lo0, lo_v0), q_lo0);
-                        q_lo1 = @mulAdd(V8, x_lo, @mulAdd(V8, high_v, hb_lo1, lo_v1), q_lo1);
-
-                        const hi_v0: V8 = @floatFromInt(@as(V8u16, @intCast(raw0 >> shift4)));
-                        const hi_v1: V8 = @floatFromInt(@as(V8u16, @intCast(raw1 >> shift4)));
-                        const hb_hi0: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c0 >> hi_shr_hi) & one_u8)));
-                        const hb_hi1: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c1 >> hi_shr_hi) & one_u8)));
-                        q_hi0 = @mulAdd(V8, x_hi, @mulAdd(V8, high_v, hb_hi0, hi_v0), q_hi0);
-                        q_hi1 = @mulAdd(V8, x_hi, @mulAdd(V8, high_v, hb_hi1, hi_v1), q_hi1);
+                        x_lo_acc[0] += x_lo;
+                        x_hi_acc[0] += x_hi;
+                        inline for (0..R) |r| {
+                            const raw: V8u = qs[r][ql_off + off ..][0..8].*;
+                            const qh_c = qh_v[r][chunk];
+                            const hb_lo: V8u = @select(u8, (qh_c & mask_lo_v) != common.v8u_zero, v8u_16, common.v8u_zero);
+                            const hb_hi: V8u = @select(u8, (qh_c & mask_hi_v) != common.v8u_zero, v8u_16, common.v8u_zero);
+                            const qv_lo: V8 = @floatFromInt(@as(V8u16, @intCast((raw & nib_mask) | hb_lo)));
+                            const qv_hi: V8 = @floatFromInt(@as(V8u16, @intCast((raw >> shift4) | hb_hi)));
+                            q_lo[r][0] = @mulAdd(V8, x_lo, qv_lo, q_lo[r][0]);
+                            q_hi[r][0] = @mulAdd(V8, x_hi, qv_hi, q_hi[r][0]);
+                        }
                     }
-
-                    sum0 = @mulAdd(V8, q_lo0, @as(V8, @splat(d_0 * @as(f32, @floatFromInt(sc_a0)))), sum0);
-                    sum0 = @mulAdd(V8, x_lo_acc, @as(V8, @splat(-(dmin_0 * @as(f32, @floatFromInt(m_a0))))), sum0);
-                    sum0 = @mulAdd(V8, q_hi0, @as(V8, @splat(d_0 * @as(f32, @floatFromInt(sc_b0)))), sum0);
-                    sum0 = @mulAdd(V8, x_hi_acc, @as(V8, @splat(-(dmin_0 * @as(f32, @floatFromInt(m_b0))))), sum0);
-
-                    sum1 = @mulAdd(V8, q_lo1, @as(V8, @splat(d_1 * @as(f32, @floatFromInt(sc_a1)))), sum1);
-                    sum1 = @mulAdd(V8, x_lo_acc, @as(V8, @splat(-(dmin_1 * @as(f32, @floatFromInt(m_a1))))), sum1);
-                    sum1 = @mulAdd(V8, q_hi1, @as(V8, @splat(d_1 * @as(f32, @floatFromInt(sc_b1)))), sum1);
-                    sum1 = @mulAdd(V8, x_hi_acc, @as(V8, @splat(-(dmin_1 * @as(f32, @floatFromInt(m_b1))))), sum1);
                 } else {
-                    // Partial sub-block, scalar fallback
-                    var s0: f32 = 0.0;
-                    var s1: f32 = 0.0;
-                    const d1_0 = d_0 * @as(f32, @floatFromInt(sc_a0));
-                    const dm1_0 = dmin_0 * @as(f32, @floatFromInt(m_a0));
-                    const d2_0 = d_0 * @as(f32, @floatFromInt(sc_b0));
-                    const dm2_0 = dmin_0 * @as(f32, @floatFromInt(m_b0));
-                    const d1_1 = d_1 * @as(f32, @floatFromInt(sc_a1));
-                    const dm1_1 = dmin_1 * @as(f32, @floatFromInt(m_a1));
-                    const d2_1 = d_1 * @as(f32, @floatFromInt(sc_b1));
-                    const dm2_1 = dmin_1 * @as(f32, @floatFromInt(m_b1));
-                    for (0..32) |l| {
-                        const gi = gi_base + l;
-                        if (gi >= k) break;
-                        const q0: f32 = @floatFromInt((qs0[ql_off + l] & 0x0F) + (if ((qh0[l] & umask1) != 0) q5_k_high_bit_int else 0));
-                        const q1: f32 = @floatFromInt((qs1[ql_off + l] & 0x0F) + (if ((qh1[l] & umask1) != 0) q5_k_high_bit_int else 0));
-                        s0 += x[gi] * (q0 * d1_0 - dm1_0);
-                        s1 += x[gi] * (q1 * d1_1 - dm1_1);
-                    }
-                    for (0..32) |l| {
-                        const gi = gi_base + 32 + l;
-                        if (gi >= k) break;
-                        const q0: f32 = @floatFromInt((qs0[ql_off + l] >> 4) + (if ((qh0[l] & umask2) != 0) q5_k_high_bit_int else 0));
-                        const q1: f32 = @floatFromInt((qs1[ql_off + l] >> 4) + (if ((qh1[l] & umask2) != 0) q5_k_high_bit_int else 0));
-                        s0 += x[gi] * (q0 * d2_0 - dm2_0);
-                        s1 += x[gi] * (q1 * d2_1 - dm2_1);
-                    }
-                    sum0[0] += s0;
-                    sum1[0] += s1;
-                }
-            }
-        }
-        y[row] = @reduce(.Add, sum0);
-        y[row + 1] = @reduce(.Add, sum1);
-    }
-
-    // Remainder: single row with SIMD
-    while (row < n) : (row += 1) {
-        var sum: V8 = v8zero;
-        const rp = w + row * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            prefetch.activation(x, (b + 1) * bs);
-            if (mask.isSparse(b)) continue;
-
-            const bp = rp + b * bpb;
-            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
-            const dmin: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[2..4], .little))));
-            const scales = bp[4..16];
-            const qh: [*]const u8 = bp + 16;
-            const qs = bp + 48;
-            const bk = b * bs;
-
-            inline for (0..4) |group| {
-                const j = group * group_elems;
-                const is = group * 2;
-                const umask1: u8 = @as(u8, 1) << (group * 2);
-                const umask2: u8 = @as(u8, 2) << (group * 2);
-                const ql_off = group * group_qs_bytes;
-
-                var sc1: u8 = undefined;
-                var m1: u8 = undefined;
-                var sc2: u8 = undefined;
-                var m2: u8 = undefined;
-                quant.getScaleMinK4(is + 0, scales, &sc1, &m1);
-                quant.getScaleMinK4(is + 1, scales, &sc2, &m2);
-
-                const gi_base = bk + j;
-                if (gi_base + group_elems - 1 < k) {
-                    const hi_shr_lo: @Vector(8, u3) = @splat(group * 2);
-                    const hi_shr_hi: @Vector(8, u3) = @splat(group * 2 + 1);
-                    var q_lo: V8 = v8zero;
-                    var q_hi: V8 = v8zero;
-                    var x_lo_acc: V8 = v8zero;
-                    var x_hi_acc: V8 = v8zero;
                     inline for (0..4) |chunk| {
                         const off = chunk * 8;
-                        const x_lo: V8 = x[gi_base + off ..][0..8].*;
-                        const x_hi: V8 = x[gi_base + 32 + off ..][0..8].*;
-                        x_lo_acc += x_lo;
-                        x_hi_acc += x_hi;
+                        inline for (0..R) |r| {
+                            const raw: V8u = qs[r][ql_off + off ..][0..8].*;
+                            const qh_c = qh_v[r][chunk];
+                            const hb_lo: V8u = @select(u8, (qh_c & mask_lo_v) != common.v8u_zero, v8u_16, common.v8u_zero);
+                            const hb_hi: V8u = @select(u8, (qh_c & mask_hi_v) != common.v8u_zero, v8u_16, common.v8u_zero);
+                            const qv_lo: V8 = @floatFromInt(@as(V8u16, @intCast((raw & nib_mask) | hb_lo)));
+                            const qv_hi: V8 = @floatFromInt(@as(V8u16, @intCast((raw >> shift4) | hb_hi)));
+                            inline for (0..T) |t| {
+                                const xb = t * k + gi_base + off;
+                                const xl: V8 = x[xb..][0..8].*;
+                                const xh: V8 = x[xb + 32 ..][0..8].*;
+                                if (r == 0) {
+                                    x_lo_acc[t] += xl;
+                                    x_hi_acc[t] += xh;
+                                }
+                                q_lo[r][t] = @mulAdd(V8, xl, qv_lo, q_lo[r][t]);
+                                q_hi[r][t] = @mulAdd(V8, xh, qv_hi, q_hi[r][t]);
+                            }
+                        }
+                    }
+                }
 
-                        const raw: V8u = qs[ql_off + off ..][0..8].*;
-                        const qh_c: V8u = qh[off..][0..8].*;
-                        const lo_v: V8 = @floatFromInt(@as(V8u16, @intCast(raw & nib_mask)));
-                        const hb_lo: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c >> hi_shr_lo) & one_u8)));
-                        q_lo = @mulAdd(V8, x_lo, @mulAdd(V8, high_v, hb_lo, lo_v), q_lo);
-
-                        const hi_v: V8 = @floatFromInt(@as(V8u16, @intCast(raw >> shift4)));
-                        const hb_hi: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c >> hi_shr_hi) & one_u8)));
-                        q_hi = @mulAdd(V8, x_hi, @mulAdd(V8, high_v, hb_hi, hi_v), q_hi);
+                inline for (0..R) |r| {
+                    const d_sc1: V8 = @splat(d[r] * @as(f32, @floatFromInt(sc1[r])));
+                    const dm_m1: V8 = @splat(-(dmin[r] * @as(f32, @floatFromInt(m1[r]))));
+                    const d_sc2: V8 = @splat(d[r] * @as(f32, @floatFromInt(sc2[r])));
+                    const dm_m2: V8 = @splat(-(dmin[r] * @as(f32, @floatFromInt(m2[r]))));
+                    inline for (0..T) |t| {
+                        sum[r][t] = @mulAdd(V8, q_lo[r][t], d_sc1, sum[r][t]);
+                        sum[r][t] = @mulAdd(V8, x_lo_acc[t], dm_m1, sum[r][t]);
+                        sum[r][t] = @mulAdd(V8, q_hi[r][t], d_sc2, sum[r][t]);
+                        sum[r][t] = @mulAdd(V8, x_hi_acc[t], dm_m2, sum[r][t]);
                     }
-                    sum = @mulAdd(V8, q_lo, @as(V8, @splat(d * @as(f32, @floatFromInt(sc1)))), sum);
-                    sum = @mulAdd(V8, x_lo_acc, @as(V8, @splat(-(dmin * @as(f32, @floatFromInt(m1))))), sum);
-                    sum = @mulAdd(V8, q_hi, @as(V8, @splat(d * @as(f32, @floatFromInt(sc2)))), sum);
-                    sum = @mulAdd(V8, x_hi_acc, @as(V8, @splat(-(dmin * @as(f32, @floatFromInt(m2))))), sum);
-                } else {
-                    var s: f32 = 0.0;
-                    const d1 = d * @as(f32, @floatFromInt(sc1));
-                    const dm1 = dmin * @as(f32, @floatFromInt(m1));
-                    const d2 = d * @as(f32, @floatFromInt(sc2));
-                    const dm2 = dmin * @as(f32, @floatFromInt(m2));
-                    for (0..32) |l| {
-                        const gi = gi_base + l;
-                        if (gi >= k) break;
-                        s += x[gi] * (@as(f32, @floatFromInt((qs[ql_off + l] & 0x0F) + (if ((qh[l] & umask1) != 0) q5_k_high_bit_int else 0))) * d1 - dm1);
+                }
+            } else {
+                var s: [R][T]f32 = @splat(@splat(0.0));
+                var d1: [R]f32 = undefined;
+                var dm1: [R]f32 = undefined;
+                var d2: [R]f32 = undefined;
+                var dm2: [R]f32 = undefined;
+                inline for (0..R) |r| {
+                    d1[r] = d[r] * @as(f32, @floatFromInt(sc1[r]));
+                    dm1[r] = dmin[r] * @as(f32, @floatFromInt(m1[r]));
+                    d2[r] = d[r] * @as(f32, @floatFromInt(sc2[r]));
+                    dm2[r] = dmin[r] * @as(f32, @floatFromInt(m2[r]));
+                }
+                for (0..32) |l| {
+                    const gi = gi_base + l;
+                    if (gi >= k) break;
+                    inline for (0..R) |r| {
+                        const qv: f32 = @floatFromInt((qs[r][ql_off + l] & 0x0F) + (if ((qh[r][l] & umask1) != 0) q5_k_high_bit_int else 0));
+                        const wv = qv * d1[r] - dm1[r];
+                        inline for (0..T) |t| s[r][t] = @mulAdd(f32, x[t * k + gi], wv, s[r][t]);
                     }
-                    for (0..32) |l| {
-                        const gi = gi_base + 32 + l;
-                        if (gi >= k) break;
-                        s += x[gi] * (@as(f32, @floatFromInt((qs[ql_off + l] >> 4) + (if ((qh[l] & umask2) != 0) q5_k_high_bit_int else 0))) * d2 - dm2);
+                }
+                for (0..32) |l| {
+                    const gi = gi_base + 32 + l;
+                    if (gi >= k) break;
+                    inline for (0..R) |r| {
+                        const qv: f32 = @floatFromInt((qs[r][ql_off + l] >> 4) + (if ((qh[r][l] & umask2) != 0) q5_k_high_bit_int else 0));
+                        const wv = qv * d2[r] - dm2[r];
+                        inline for (0..T) |t| s[r][t] = @mulAdd(f32, x[t * k + gi], wv, s[r][t]);
                     }
-                    sum[0] += s;
+                }
+                inline for (0..R) |r| {
+                    inline for (0..T) |t| sum[r][t][0] += s[r][t];
                 }
             }
         }
-        y[row] = @reduce(.Add, sum);
     }
+    inline for (0..R) |r| {
+        inline for (0..T) |t| y[t * y_stride + row_start + r] = @reduce(.Add, sum[r][t]);
+    }
+}
+
+/// Q5_K GEMV: y = W @ x. 2-row batched with V8 SIMD using a caller-computed BlockMask.
+/// Hoists `qh[0..32]` once per super-block, merges the 5th bit in integer space before
+/// widening, factors `d*sc*dot(x,q) - dm*m*sum(x)`, and defers @reduce to once per row.
+pub fn gemvQ5_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const Ctx = struct { x: [*]const f32, w: [*]const u8, y: [*]f32, k: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(2, n, Ctx{ .x = x, .w = w, .y = y, .k = k, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            dotQ5_KTile(R, 1, c.x, c.w, c.y, 0, row, c.k, c.mask);
+        }
+    }.run);
 }
 
 /// Q5_K GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ5_KMasked`.
@@ -271,98 +219,8 @@ pub fn gemmQ5_KRows(
     n_rows: usize,
     n_in: usize,
 ) void {
-    const bpb = quant.q5_k_block_bytes;
-    const bs = quant.quant_super_block_elems;
-    const nb = (n_in + bs - 1) / bs;
-    const row_bytes = nb * bpb;
-    const one_u8: V8u = @splat(1);
-    const high_v: V8 = @splat(q5_k_high_bit_value);
-
     for (0..n_rows) |row| {
-        var sum: [T]V8 = @splat(v8zero);
-        const rp = w + row * row_bytes;
-        for (0..nb) |b| {
-            prefetch.weightBlock(rp, b, bpb);
-            const bp = rp + b * bpb;
-            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
-            const dmin: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[2..4], .little))));
-            const scales = bp[4..16];
-            const qh: [*]const u8 = bp + 16;
-            const qs = bp + 48;
-            const bk = b * bs;
-            inline for (0..4) |group| {
-                const j = group * group_elems;
-                const is = group * 2;
-                const umask1: u8 = @as(u8, 1) << (group * 2);
-                const umask2: u8 = @as(u8, 2) << (group * 2);
-                const ql_off = group * group_qs_bytes;
-                var sc1: u8 = undefined;
-                var m1: u8 = undefined;
-                var sc2: u8 = undefined;
-                var m2: u8 = undefined;
-                quant.getScaleMinK4(is + 0, scales, &sc1, &m1);
-                quant.getScaleMinK4(is + 1, scales, &sc2, &m2);
-                const gi_base = bk + j;
-                if (gi_base + group_elems - 1 < n_in) {
-                    const hi_shr_lo: @Vector(8, u3) = @splat(group * 2);
-                    const hi_shr_hi: @Vector(8, u3) = @splat(group * 2 + 1);
-                    var q_lo: [T]V8 = @splat(v8zero);
-                    var q_hi: [T]V8 = @splat(v8zero);
-                    var x_lo_acc: [T]V8 = @splat(v8zero);
-                    var x_hi_acc: [T]V8 = @splat(v8zero);
-                    inline for (0..4) |chunk| {
-                        const off = chunk * 8;
-                        const raw: V8u = qs[ql_off + off ..][0..8].*;
-                        const qh_c: V8u = qh[off..][0..8].*;
-                        const lo_v: V8 = @floatFromInt(@as(V8u16, @intCast(raw & nib_mask)));
-                        const hb_lo: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c >> hi_shr_lo) & one_u8)));
-                        const qv_lo = @mulAdd(V8, high_v, hb_lo, lo_v);
-                        const hi_v: V8 = @floatFromInt(@as(V8u16, @intCast(raw >> shift4)));
-                        const hb_hi: V8 = @floatFromInt(@as(V8u16, @intCast((qh_c >> hi_shr_hi) & one_u8)));
-                        const qv_hi = @mulAdd(V8, high_v, hb_hi, hi_v);
-                        inline for (0..T) |t| {
-                            const xb = t * n_in + gi_base + off;
-                            const xl: V8 = x[xb..][0..8].*;
-                            const xh: V8 = x[xb + 32 ..][0..8].*;
-                            x_lo_acc[t] += xl;
-                            x_hi_acc[t] += xh;
-                            q_lo[t] = @mulAdd(V8, xl, qv_lo, q_lo[t]);
-                            q_hi[t] = @mulAdd(V8, xh, qv_hi, q_hi[t]);
-                        }
-                    }
-                    const d_sc1: V8 = @splat(d * @as(f32, @floatFromInt(sc1)));
-                    const dm_m1: V8 = @splat(-(dmin * @as(f32, @floatFromInt(m1))));
-                    const d_sc2: V8 = @splat(d * @as(f32, @floatFromInt(sc2)));
-                    const dm_m2: V8 = @splat(-(dmin * @as(f32, @floatFromInt(m2))));
-                    inline for (0..T) |t| {
-                        sum[t] = @mulAdd(V8, q_lo[t], d_sc1, sum[t]);
-                        sum[t] = @mulAdd(V8, x_lo_acc[t], dm_m1, sum[t]);
-                        sum[t] = @mulAdd(V8, q_hi[t], d_sc2, sum[t]);
-                        sum[t] = @mulAdd(V8, x_hi_acc[t], dm_m2, sum[t]);
-                    }
-                } else {
-                    var s: [T]f32 = @splat(0.0);
-                    const d1 = d * @as(f32, @floatFromInt(sc1));
-                    const dm1 = dmin * @as(f32, @floatFromInt(m1));
-                    const d2 = d * @as(f32, @floatFromInt(sc2));
-                    const dm2 = dmin * @as(f32, @floatFromInt(m2));
-                    for (0..32) |l| {
-                        const gi = gi_base + l;
-                        if (gi >= n_in) break;
-                        const wv: f32 = @as(f32, @floatFromInt((qs[ql_off + l] & 0x0F) + (if ((qh[l] & umask1) != 0) q5_k_high_bit_int else 0))) * d1 - dm1;
-                        inline for (0..T) |t| s[t] = @mulAdd(f32, x[t * n_in + gi], wv, s[t]);
-                    }
-                    for (0..32) |l| {
-                        const gi = gi_base + 32 + l;
-                        if (gi >= n_in) break;
-                        const wv: f32 = @as(f32, @floatFromInt((qs[ql_off + l] >> 4) + (if ((qh[l] & umask2) != 0) q5_k_high_bit_int else 0))) * d2 - dm2;
-                        inline for (0..T) |t| s[t] = @mulAdd(f32, x[t * n_in + gi], wv, s[t]);
-                    }
-                    inline for (0..T) |t| sum[t][0] += s[t];
-                }
-            }
-        }
-        inline for (0..T) |t| y[t * y_stride + row] = @reduce(.Add, sum[t]);
+        dotQ5_KTile(1, T, x, w, y, y_stride, row, n_in, null);
     }
 }
 
