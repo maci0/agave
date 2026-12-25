@@ -222,6 +222,10 @@ pub const Request = struct {
     /// `notify_seq` when the next `step()` drains the request.
     /// Scheduler-thread only.
     terminal_notified: bool = false,
+    /// True only while `finishAndNotifyTerminal` is executing `futexWake` on
+    /// `notify_seq` after publishing `scheduler_done = true`. `waitDone` spins
+    /// until clear so the handler cannot free `req` mid-`futexWake`.
+    terminal_waking: std.atomic.Value(bool) = .init(false),
 
     /// Fill `sampler` from current sampling fields. Call after configuring
     /// temperature/bias/penalties, not on the token loop.
@@ -254,12 +258,26 @@ pub const Request = struct {
         }
     }
 
-    /// Wake handlers waiting on `notify_seq` for a terminal state transition
-    /// at most once. Scheduler-thread only.
-    fn notifyTerminal(self: *Request, io: Io) void {
-        if (self.terminal_notified) return;
+    /// Publish `scheduler_done = true` and wake handlers waiting on
+    /// `notify_seq` at most once. Publishing `scheduler_done` before
+    /// `futexWake` avoids waking handlers onto `done_gen`, while
+    /// `terminal_waking` keeps `self` alive until `futexWake` returns.
+    /// Scheduler-thread only.
+    fn finishAndNotifyTerminal(self: *Request, io: Io) void {
+        if (self.terminal_notified) {
+            self.scheduler_done.store(true, .seq_cst);
+            return;
+        }
         self.terminal_notified = true;
-        self.notify(io);
+        _ = self.notify_seq.fetchAdd(1, .seq_cst);
+        if (self.notify_waiters.load(.seq_cst) > 0) {
+            self.terminal_waking.store(true, .seq_cst);
+            self.scheduler_done.store(true, .seq_cst);
+            io.futexWake(u32, &self.notify_seq.raw, std.math.maxInt(u32));
+            self.terminal_waking.store(false, .release);
+        } else {
+            self.scheduler_done.store(true, .seq_cst);
+        }
     }
 
     /// Block until `notify_seq` advances past `seen_seq.*`, updating `seen_seq.*`.
@@ -345,15 +363,17 @@ fn requestTimedOut(enqueued_at: i64, now: i64, timeout_sec: u32) bool {
 }
 
 /// Mark `req` cancelled when it has exceeded `timeout_sec` since enqueue.
-fn timeoutRequest(req: *Request, now: i64, timeout_sec: u32, metrics: *Metrics, io: Io) void {
-    if (req.is_cancelled.load(.acquire)) return;
-    if (!requestTimedOut(req.enqueued_at, now, timeout_sec)) return;
+/// Returns true if the request was newly timed out so the caller drains it and
+/// publishes `scheduler_done` before waking the handler.
+fn timeoutRequest(req: *Request, now: i64, timeout_sec: u32, metrics: *Metrics) bool {
+    if (req.is_cancelled.load(.acquire)) return false;
+    if (!requestTimedOut(req.enqueued_at, now, timeout_sec)) return false;
     const elapsed = req.elapsedSeconds(now);
     std.log.warn("req={d} timed out after {d}s (limit {d}s), cancelling", .{ req.id, elapsed, timeout_sec });
     req.is_timed_out.store(true, .release);
     req.is_cancelled.store(true, .release);
-    req.notifyTerminal(io);
     metrics.recordTimeout();
+    return true;
 }
 
 /// Prompt tokens still to prefill across the running set. Published as
@@ -598,6 +618,7 @@ pub const RequestManager = struct {
                 self.io.futexWaitUncancelable(u32, &self.done_gen.raw, gen);
             }
         }
+        while (req.terminal_waking.load(.acquire)) std.atomic.spinLoopHint();
     }
 
     /// Park while both queues are empty and shutdown has not been requested.
@@ -776,12 +797,57 @@ pub const RequestManager = struct {
     /// Point the model at this request's KV sequence before running it.
     /// A model with one sequence accepts slot 0 and nothing else, so this
     /// is a no-op there.
-    fn useKvSlot(model: *Model, req: *Request, io: Io) bool {
+    fn useKvSlot(model: *Model, req: *Request) bool {
         if (model.selectKvSlot(req.kv_slot)) return true;
         std.log.err("req={d} could not select KV slot {d}; cancelling rather than sharing another request's cache", .{ req.id, req.kv_slot });
         req.is_cancelled.store(true, .release);
-        req.notifyTerminal(io);
         return false;
+    }
+
+    /// Drain finished/cancelled entries from `running`. Caller holds `mutex`
+    /// and must call `wakeSlots`/`wakeDone` after unlocking when flags are set.
+    fn drainTerminalRunningLocked(self: *RequestManager, released_slot: *bool, released_done: *bool) void {
+        var i: usize = 0;
+        while (i < self.running.items.len) {
+            const req = self.running.items[i];
+            if (req.is_finished.load(.acquire)) {
+                self.releaseKvSlot(req);
+                released_slot.* = true;
+                _ = self.running.swapRemove(i);
+                self.running_dirty = true;
+                self.completed_total += 1;
+                req.finishAndNotifyTerminal(self.io);
+                released_done.* = true;
+            } else if (req.is_cancelled.load(.acquire)) {
+                self.releaseKvSlot(req);
+                released_slot.* = true;
+                _ = self.running.swapRemove(i);
+                self.running_dirty = true;
+                self.cancelled_total += 1;
+                req.finishAndNotifyTerminal(self.io);
+                released_done.* = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Drain cancelled entries from `waiting`. Caller holds `mutex` and must
+    /// call `wakeDone` after unlocking when `released_done.*` is set.
+    fn drainCancelledWaitingLocked(self: *RequestManager, released_done: *bool) void {
+        var j: usize = 0;
+        while (j < self.waiting.items.len) {
+            const req_w = self.waiting.items[j];
+            if (req_w.is_cancelled.load(.acquire)) {
+                _ = self.waiting.swapRemove(j);
+                self.cancelled_total += 1;
+                self.queue_dirty = true;
+                req_w.finishAndNotifyTerminal(self.io);
+                released_done.* = true;
+            } else {
+                j += 1;
+            }
+        }
     }
 
     /// Execute one scheduler iteration.
@@ -813,64 +879,28 @@ pub const RequestManager = struct {
                 return;
             }
 
-            // 1. Remove finished/cancelled from running list.
+            // 1. Remove finished/cancelled from running and waiting lists.
             // Do NOT free the request here, the HTTP handler thread holds a
             // pointer to it (via rm.enqueue()) and frees it in its defer block.
             // Freeing here would cause a double-free race with the handler.
-            var i: usize = 0;
-            while (i < self.running.items.len) {
-                const req = self.running.items[i];
-                if (req.is_finished.load(.acquire)) {
-                    self.releaseKvSlot(req);
-                    released_slot = true;
-                    _ = self.running.swapRemove(i);
-                    self.running_dirty = true;
-                    self.completed_total += 1;
-                    // Notify before publishing scheduler_done so req stays alive across futexWake.
-                    req.notifyTerminal(self.io);
-                    req.scheduler_done.store(true, .seq_cst);
-                    released_done = true;
-                } else if (req.is_cancelled.load(.acquire)) {
-                    self.releaseKvSlot(req);
-                    released_slot = true;
-                    _ = self.running.swapRemove(i);
-                    self.running_dirty = true;
-                    self.cancelled_total += 1;
-                    req.notifyTerminal(self.io);
-                    req.scheduler_done.store(true, .seq_cst);
-                    released_done = true;
-                } else {
-                    i += 1;
-                }
-            }
-
-            // Remove cancelled requests from waiting queue. Without this,
-            // a handler blocking on scheduler_done deadlocks when the
-            // cancelled request is never admitted to running.
-            var j: usize = 0;
-            while (j < self.waiting.items.len) {
-                const req_w = self.waiting.items[j];
-                if (req_w.is_cancelled.load(.acquire)) {
-                    _ = self.waiting.swapRemove(j);
-                    self.cancelled_total += 1;
-                    self.queue_dirty = true;
-                    req_w.notifyTerminal(self.io);
-                    req_w.scheduler_done.store(true, .seq_cst);
-                    released_done = true;
-                } else {
-                    j += 1;
-                }
-            }
+            self.drainTerminalRunningLocked(&released_slot, &released_done);
+            // Without draining waiting cancellations, a handler blocking on
+            // scheduler_done deadlocks when the request is never admitted.
+            self.drainCancelledWaitingLocked(&released_done);
 
             // 2. Check timeout on running and waiting requests. Waiting
             // requests used to sit past timeout_sec until admitted, so a
             // long queue blocked handlers far past the advertised limit.
+            var running_timed_out = false;
             for (self.running.items) |req| {
-                timeoutRequest(req, now, self.timeout_sec, self.metrics, self.io);
+                if (timeoutRequest(req, now, self.timeout_sec, self.metrics)) running_timed_out = true;
             }
+            var waiting_timed_out = false;
             for (self.waiting.items) |req| {
-                timeoutRequest(req, now, self.timeout_sec, self.metrics, self.io);
+                if (timeoutRequest(req, now, self.timeout_sec, self.metrics)) waiting_timed_out = true;
             }
+            if (running_timed_out) self.drainTerminalRunningLocked(&released_slot, &released_done);
+            if (waiting_timed_out) self.drainCancelledWaitingLocked(&released_done);
 
             // 3. Sort waiting queue by cache-aware priority before filling batch.
             // Skip sort when no new requests arrived, relative ordering is stable
@@ -913,8 +943,7 @@ pub const RequestManager = struct {
                         self.waiting.append(self.allocator, candidate) catch {
                             std.log.err("req={d} OOM re-queuing after batch-fill failure, cancelling", .{candidate.id});
                             candidate.is_cancelled.store(true, .release);
-                            candidate.notifyTerminal(self.io);
-                            candidate.scheduler_done.store(true, .seq_cst);
+                            candidate.finishAndNotifyTerminal(self.io);
                             released_done = true;
                         };
                         return err;
@@ -997,6 +1026,12 @@ pub const RequestManager = struct {
         // passes; the RadixTree insert below re-takes it for that one call
         // (model_mutex → manager mutex, the documented order), so enqueue
         // stalls behind a single insert, not behind inference.
+        var post_released_slot = false;
+        var post_released_done = false;
+        defer {
+            if (post_released_slot) self.wakeSlots();
+            if (post_released_done) self.wakeDone();
+        }
         {
             self.model_mutex.lockUncancelable(self.io);
             defer self.model_mutex.unlock(self.io);
@@ -1059,6 +1094,8 @@ pub const RequestManager = struct {
                 model.setImageEmbeddings(null, 0, 0);
             }
 
+            var needs_drain = false;
+
             // Phase A: decode all requests that finished prefill (one token each)
             for (self.running.items) |req| {
                 if (req.is_cancelled.load(.acquire)) continue;
@@ -1067,14 +1104,17 @@ pub const RequestManager = struct {
 
                 // Point the model at this request's own KV sequence, then
                 // restore its position within it.
-                if (!useKvSlot(model, req, self.io)) continue;
+                if (!useKvSlot(model, req)) {
+                    needs_drain = true;
+                    continue;
+                }
                 model.setKvSeqLen(req.kv_position);
 
                 self.ran_forward = true;
                 const greedy = model.forward(req.last_token_id) catch |err| {
                     std.log.err("req={d} forward failed: {}", .{ req.id, err });
                     req.is_cancelled.store(true, .release);
-                    req.notifyTerminal(self.io);
+                    needs_drain = true;
                     continue;
                 };
                 const next_token = sampleNextToken(req, model, greedy);
@@ -1084,13 +1124,18 @@ pub const RequestManager = struct {
                 // Re-check after forward(): handler thread may have set is_cancelled
                 // while forward() was running. Appending to a cancelled request races
                 // with the handler reading req.tokens.items.
-                if (req.is_cancelled.load(.acquire)) continue;
+                if (req.is_cancelled.load(.acquire)) {
+                    needs_drain = true;
+                    continue;
+                }
 
                 req.appendToken(next_token, eog_ids);
-                if (req.is_finished.load(.acquire) or req.is_cancelled.load(.acquire)) {
-                    req.terminal_notified = true;
+                const is_terminal = req.is_finished.load(.acquire) or req.is_cancelled.load(.acquire);
+                if (is_terminal) {
+                    needs_drain = true;
+                } else {
+                    req.notify(self.io);
                 }
-                req.notify(self.io);
 
                 // On completion: RadixTree insert (prefix bookkeeping for
                 // cache-hit metrics and queue priority; block sharing itself
@@ -1105,10 +1150,23 @@ pub const RequestManager = struct {
                 }
             }
 
+            // Drain completed/cancelled decode requests immediately when no
+            // prefill runs in this step so scheduler_done is published before
+            // waking handlers (avoids sleeping on done_gen).
+            if (needs_drain and prefiller == null) {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.drainTerminalRunningLocked(&post_released_slot, &post_released_done);
+                needs_drain = false;
+            }
+
             // Phase B: advance ONE prefilling request by chunk_size tokens
             // Only one prefill chunk per step to minimize decode latency impact
             if (prefiller) |req| prefill: {
-                if (req.is_cancelled.load(.acquire)) break :prefill;
+                if (req.is_cancelled.load(.acquire)) {
+                    needs_drain = true;
+                    break :prefill;
+                }
 
                 // NOTE: no SSM state restore here. Prefill recomputes from
                 // position 0 (cached_prefix_len only influences queue
@@ -1118,7 +1176,10 @@ pub const RequestManager = struct {
                 // RequestManager above.
 
                 // This request's own KV sequence, then its position in it.
-                if (!useKvSlot(model, req, self.io)) break :prefill;
+                if (!useKvSlot(model, req)) {
+                    needs_drain = true;
+                    break :prefill;
+                }
                 model.setKvSeqLen(req.kv_position);
                 // setKvSeqLen rewinds attention KV only. Recurrent state (DeltaNet
                 // conv/SSM, PLE history) still holds the previous request's end.
@@ -1128,7 +1189,7 @@ pub const RequestManager = struct {
                     _ = model.forward(self.bos_token_id) catch |err| {
                         std.log.err("req={d} BOS forward failed: {}", .{ req.id, err });
                         req.is_cancelled.store(true, .release);
-                        req.notifyTerminal(self.io);
+                        needs_drain = true;
                         break :prefill;
                     };
                 }
@@ -1142,7 +1203,7 @@ pub const RequestManager = struct {
                     last_token = model.forward(req.prompt_tokens_slice[req.prefill_pos]) catch |err| {
                         std.log.err("req={d} prefill failed: {}", .{ req.id, err });
                         req.is_cancelled.store(true, .release);
-                        req.notifyTerminal(self.io);
+                        needs_drain = true;
                         break;
                     };
                     req.prefill_pos += 1;
@@ -1160,10 +1221,17 @@ pub const RequestManager = struct {
                     req.last_token_id = first;
                     req.appendToken(first, eog_ids);
                     if (req.is_finished.load(.acquire) or req.is_cancelled.load(.acquire)) {
-                        req.terminal_notified = true;
+                        needs_drain = true;
+                    } else {
+                        req.notify(self.io);
                     }
-                    req.notify(self.io);
                 }
+            }
+
+            if (needs_drain) {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.drainTerminalRunningLocked(&post_released_slot, &post_released_done);
             }
         }
     }
@@ -1240,14 +1308,11 @@ fn drainForShutdown(manager: *RequestManager) void {
 
         for (manager.running.items) |req| {
             req.is_cancelled.store(true, .release);
-            // Notify before publishing scheduler_done so req stays alive across futexWake.
-            req.notifyTerminal(manager.io);
-            req.scheduler_done.store(true, .seq_cst);
+            req.finishAndNotifyTerminal(manager.io);
         }
         for (manager.waiting.items) |req| {
             req.is_cancelled.store(true, .release);
-            req.notifyTerminal(manager.io);
-            req.scheduler_done.store(true, .seq_cst);
+            req.finishAndNotifyTerminal(manager.io);
         }
         // Drop the pointers without dereferencing: handlers that already saw both
         // flags may destroy their request concurrently with this drain.
@@ -1642,8 +1707,10 @@ test "step cancels timed-out requests" {
     try std.testing.expect(req.is_cancelled.load(.acquire));
     try std.testing.expect(req.is_timed_out.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), metrics.requests_timeout.load(.monotonic));
-    // Cancelled requests stay in running until the next step removes them.
-    try std.testing.expectEqual(@as(u32, 1), manager.getStats().running_count);
+    // Timed-out requests drain immediately so scheduler_done is published before wake.
+    try std.testing.expectEqual(@as(u32, 0), manager.getStats().running_count);
+    try std.testing.expectEqual(@as(u32, 1), manager.getStats().cancelled_total);
+    try std.testing.expect(req.scheduler_done.load(.acquire));
 
     try manager.step(&model, &[_]u32{});
     try std.testing.expectEqual(@as(u32, 0), manager.getStats().running_count);
@@ -1686,10 +1753,12 @@ test "step cancels timed-out waiting requests without admitting them" {
     try std.testing.expect(waiting_req.is_cancelled.load(.acquire));
     try std.testing.expect(waiting_req.is_timed_out.load(.acquire));
     try std.testing.expect(running_req.is_cancelled.load(.acquire));
-    // Fill must not promote the timed-out waiter into running.
-    try std.testing.expectEqual(@as(u32, 1), manager.getStats().running_count);
-    try std.testing.expectEqual(@as(u32, 1), manager.getStats().waiting_count);
+    // Both timed-out requests drain immediately without promoting the waiter.
+    try std.testing.expectEqual(@as(u32, 0), manager.getStats().running_count);
+    try std.testing.expectEqual(@as(u32, 0), manager.getStats().waiting_count);
     try std.testing.expectEqual(@as(u64, 2), metrics.requests_timeout.load(.monotonic));
+    try std.testing.expect(waiting_req.scheduler_done.load(.acquire));
+    try std.testing.expect(running_req.scheduler_done.load(.acquire));
 
     try manager.step(&model, &[_]u32{});
     try std.testing.expectEqual(@as(u32, 0), manager.getStats().running_count);

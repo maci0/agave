@@ -1465,6 +1465,13 @@ threadlocal var log_request_id: u64 = 0;
 /// Sanitized inbound `X-Request-Id` (empty when the client omitted one).
 threadlocal var log_client_rid: [max_client_request_id_len]u8 = undefined;
 threadlocal var log_client_rid_len: usize = 0;
+const PendingGenLog = struct {
+    tokens: u32,
+    time_ms: u64,
+    tps: f32,
+};
+/// Deferred generation stats emitted with `logRequestDone` in one stderr write.
+threadlocal var pending_gen_log: ?PendingGenLog = null;
 /// Replay-ledger claim token for this handler thread, or 0 when it does not
 /// own a claim. Scopes `completeIdempotencyKey` and `releaseIdempotencyKey`
 /// to the claim this request actually took, so a request that outlives the
@@ -1719,7 +1726,8 @@ fn logRequest(method: []const u8, path: []const u8) void {
     }
 }
 
-/// Log completion of a request with status code and duration.
+/// Log completion of a request with status code, duration, and any deferred
+/// generation stats in a single stderr write.
 fn logRequestDone(method: []const u8, path: []const u8, status: u16, duration_ms: u64) void {
     const t = getTimeComponents();
     var method_buf: [16]u8 = undefined;
@@ -1727,7 +1735,18 @@ fn logRequestDone(method: []const u8, path: []const u8, status: u16, duration_ms
     const safe_method = sanitizeForLog(method, &method_buf);
     const safe_path = sanitizeForLog(path, &path_buf);
     const rid = log_request_id;
-    if (log_client_rid_len > 0) {
+    const gen = pending_gen_log;
+    pending_gen_log = null;
+    if (gen) |g| {
+        const tty = g_stderr_is_tty.load(.monotonic);
+        const prefix = if (tty) "\x1b[32m" else "";
+        const suffix = if (tty) "\x1b[0m" else "";
+        if (log_client_rid_len > 0) {
+            slog(log_time_fmt ++ " req={d} xid={s} {s} {s} -> {d} ({d}ms) {s}Generated {d} tokens in {d}ms ({d:.2} tok/s){s}\n", .{ t.hours, t.minutes, t.seconds, rid, log_client_rid[0..log_client_rid_len], safe_method, safe_path, status, duration_ms, prefix, g.tokens, g.time_ms, g.tps, suffix });
+        } else {
+            slog(log_time_fmt ++ " req={d} {s} {s} -> {d} ({d}ms) {s}Generated {d} tokens in {d}ms ({d:.2} tok/s){s}\n", .{ t.hours, t.minutes, t.seconds, rid, safe_method, safe_path, status, duration_ms, prefix, g.tokens, g.time_ms, g.tps, suffix });
+        }
+    } else if (log_client_rid_len > 0) {
         slog(log_time_fmt ++ " req={d} xid={s} {s} {s} -> {d} ({d}ms)\n", .{ t.hours, t.minutes, t.seconds, rid, log_client_rid[0..log_client_rid_len], safe_method, safe_path, status, duration_ms });
     } else {
         slog(log_time_fmt ++ " req={d} {s} {s} -> {d} ({d}ms)\n", .{ t.hours, t.minutes, t.seconds, rid, safe_method, safe_path, status, duration_ms });
@@ -1737,13 +1756,7 @@ fn logRequestDone(method: []const u8, path: []const u8, status: u16, duration_ms
 var g_stderr_is_tty: std.atomic.Value(bool) = .init(false);
 
 fn logGeneration(tokens: u32, time_ms: u64, tps: f32) void {
-    const t = getTimeComponents();
-    const rid = log_request_id;
-    if (g_stderr_is_tty.load(.monotonic)) {
-        slog(log_time_fmt ++ " req={d} \x1b[32mGenerated {d} tokens in {d}ms ({d:.2} tok/s)\x1b[0m\n", .{ t.hours, t.minutes, t.seconds, rid, tokens, time_ms, tps });
-    } else {
-        slog(log_time_fmt ++ " req={d} Generated {d} tokens in {d}ms ({d:.2} tok/s)\n", .{ t.hours, t.minutes, t.seconds, rid, tokens, time_ms, tps });
-    }
+    pending_gen_log = .{ .tokens = tokens, .time_ms = time_ms, .tps = tps };
 }
 
 /// Web UI HTML page, assembled at comptime from src/web/ files.
@@ -2707,6 +2720,127 @@ const VisionGuard = struct {
     }
 };
 
+const PreparedChatPrompt = struct {
+    formatted: []u8,
+    ids: ?[]u32,
+    prompt_tokens: u32,
+    vision: VisionGuard,
+
+    fn deinit(self: PreparedChatPrompt) void {
+        self.vision.deinit();
+        if (self.ids) |ids| wipeFreeTokens(g_server.allocator, ids);
+        wipeFree(g_server.allocator, self.formatted);
+    }
+};
+
+/// Shared prompt-preparation pipeline for `/v1/chat/completions` and `/v1/messages`.
+/// On failure (including 429), writes the route-appropriate error response, logs
+/// completion, and returns null. When `extracted == null`, OpenAI passes `null`
+/// as the system prompt to `chat_template.format`, whereas Anthropic passes
+/// `effective_system`.
+fn prepareChatPrompt(
+    stream: http.TcpStream,
+    body: []const u8,
+    tool_params: *const json.ToolParams,
+    want_tools: bool,
+    anthropic_system: ?[]const u8,
+    max_tokens: usize,
+    is_anthropic: bool,
+    method: []const u8,
+    path: []const u8,
+    request_start: i64,
+) ?PreparedChatPrompt {
+    const label: []const u8 = if (is_anthropic) "anthropic" else "chat";
+    const extracted = json.extractMessages(body, g_server.allocator);
+    defer if (extracted) |ex| ex.deinit(g_server.allocator);
+    const fallback_raw = json.extractLastMessage(body);
+    if (extracted == null and fallback_raw == null) {
+        if (is_anthropic) {
+            failAnthropic(stream, "400", 400, "invalid_request_error", "Missing or empty messages array", method, path, request_start);
+        } else {
+            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Missing or empty messages array", "messages", "missing_required_parameter", method, path, request_start);
+        }
+        return null;
+    }
+    if (rejectBadImage(stream, body, false, is_anthropic, request_start, method, path)) return null;
+    const fallback_str = fallback_raw orelse "";
+    const fallback_content = json.jsonUnescapeOwned(g_server.allocator, fallback_str) catch |err| {
+        std.log.err("req={d} {s} fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, label, fallback_str.len, extracted == null, err });
+        if (is_anthropic) {
+            failAnthropic(stream, "500", 500, "api_error", "Failed to decode message content", method, path, request_start);
+        } else {
+            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode message content", method, path, request_start);
+        }
+        return null;
+    };
+    defer wipeFree(g_server.allocator, fallback_content);
+
+    // For Anthropic, `anthropic_system` is the top-level `system` field; for
+    // OpenAI it is null and the system prompt comes from `extracted.system`.
+    const base_system: ?[]const u8 = if (is_anthropic) anthropic_system else if (extracted) |ex| ex.system else null;
+    var tool_system: ?[]u8 = null;
+    defer if (tool_system) |ts| wipeFree(g_server.allocator, ts);
+    if (want_tools) {
+        tool_system = buildToolSystemPrompt(g_server.allocator, g_server.chat_template, tool_params, base_system, &g_server.tool_registry) catch |err| {
+            std.log.err("req={d} {s} tool system prompt build failed: {}", .{ log_request_id, label, err });
+            if (is_anthropic) {
+                failAnthropic(stream, "500", 500, "api_error", "Failed to build tool definitions", method, path, request_start);
+            } else {
+                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to build tool definitions", method, path, request_start);
+            }
+            return null;
+        };
+    }
+    const effective_system: ?[]const u8 = tool_system orelse base_system;
+
+    // Format with full conversation context when available. Fail closed on
+    // formatting failure: the raw last message would skip role framing and
+    // control-token stripping.
+    const formatted = if (extracted) |ex|
+        g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages) catch |err| {
+            std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+            if (is_anthropic) {
+                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
+            } else {
+                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
+            }
+            return null;
+        }
+    else
+        g_server.chat_template.format(g_server.allocator, if (is_anthropic) effective_system else null, fallback_content) catch |err| {
+            std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+            if (is_anthropic) {
+                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
+            } else {
+                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
+            }
+            return null;
+        };
+
+    const rl = encodeAndCheckRateLimit(stream, formatted, max_tokens, is_anthropic, method, path, request_start);
+    if (rl.limited) {
+        wipeFree(g_server.allocator, formatted);
+        return null;
+    }
+    const vision = VisionGuard.acquire(body, false) catch {
+        if (rl.ids) |ids| wipeFreeTokens(g_server.allocator, ids);
+        wipeFree(g_server.allocator, formatted);
+        std.log.warn("req={d} {s} image attached but decode/encode failed (400, client error)", .{ log_request_id, label });
+        if (is_anthropic) {
+            failAnthropic(stream, "400", 400, "invalid_request_error", "Failed to decode or encode attached image", method, path, request_start);
+        } else {
+            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Failed to decode or encode attached image", "image", "image_decode_failed", method, path, request_start);
+        }
+        return null;
+    };
+    return .{
+        .formatted = formatted,
+        .ids = rl.ids,
+        .prompt_tokens = rl.tokens,
+        .vision = vision,
+    };
+}
+
 /// Send a JSON error response in OpenAI format. Escapes message and type to prevent injection (CWE-116).
 fn sendJsonError(stream: http.TcpStream, status: []const u8, err_type: []const u8, message: []const u8) void {
     sendJsonErrorEx(stream, status, err_type, message, null, null);
@@ -3366,64 +3500,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         // Do not log sampling.user, OpenAI "user" field often holds email/username (PII).
 
-        // 2. Parse tools and extract messages
+        // 2. Parse tools and prepare prompt
         const tool_params = json.parseTools(body);
-        const extracted = json.extractMessages(body, g_server.allocator);
-        defer if (extracted) |ex| ex.deinit(g_server.allocator);
-        const fallback_raw = json.extractLastMessage(body);
-        if (extracted == null and fallback_raw == null) {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Missing or empty messages array", "messages", "missing_required_parameter", method, path, request_start);
-            return;
-        }
-        if (rejectBadImage(stream, body, false, false, request_start, method, path)) return;
-        const fallback_str = fallback_raw orelse "";
-        const fallback_content = json.jsonUnescapeOwned(g_server.allocator, fallback_str) catch |err| {
-            std.log.err("req={d} chat fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str.len, extracted == null, err });
-            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode message content", method, path, request_start);
-            return;
-        };
-        defer wipeFree(g_server.allocator, fallback_content);
-
-        // Inject tool definitions into system prompt
-        var tool_system: ?[]u8 = null;
-        defer if (tool_system) |ts| wipeFree(g_server.allocator, ts);
-        if (toolsWanted(&tool_params)) {
-            tool_system = buildToolSystemPrompt(g_server.allocator, g_server.chat_template, &tool_params, if (extracted) |ex| ex.system else null, &g_server.tool_registry) catch |err| {
-                std.log.err("req={d} tool system prompt build failed: {}", .{ log_request_id, err });
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to build tool definitions", method, path, request_start);
-                return;
-            };
-        }
-        const effective_system = if (tool_system) |ts| @as(?[]const u8, ts) else if (extracted) |ex| ex.system else null;
-
-        // Format with full conversation context when available. A formatting
-        // failure is allocation failure; sending the raw last message would
-        // skip role framing and control-token stripping, so fail closed
-        // instead of generating from an untemplated prompt.
-        const formatted = if (extracted) |ex|
-            g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages) catch |err| {
-                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
-                return;
-            }
-        else
-            g_server.chat_template.format(g_server.allocator, null, fallback_content) catch |err| {
-                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
-                return;
-            };
-        defer if (formatted.ptr != fallback_content.ptr) wipeFree(g_server.allocator, @constCast(formatted));
-        const rl = encodeAndCheckRateLimit(stream, formatted, max_tokens, false, method, path, request_start);
-        if (rl.limited) return;
-        defer if (rl.ids) |ids| wipeFreeTokens(g_server.allocator, ids);
-
-        // 4. Check for base64 image in OpenAI content array format
-        const vision_c = VisionGuard.acquire(body, false) catch {
-            std.log.warn("req={d} image attached but decode/encode failed (400, client error)", .{log_request_id});
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Failed to decode or encode attached image", "image", "image_decode_failed", method, path, request_start);
-            return;
-        };
-        defer vision_c.deinit();
+        const prep = prepareChatPrompt(stream, body, &tool_params, toolsWanted(&tool_params), null, max_tokens, false, method, path, request_start) orelse return;
+        defer prep.deinit();
+        const formatted = prep.formatted;
 
         if (json.extractBoolField(body, "stream")) {
             const stream_status = if (toolsWanted(&tool_params))
@@ -3439,7 +3520,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         // Formatted already computed above for token counting
-        const gen = generateEscapedNPre(formatted, true, max_tokens, sampling, rl.ids);
+        const gen = generateEscapedNPre(formatted, true, max_tokens, sampling, prep.ids);
         defer gen.deinit();
 
         // Generation error → 500 (don't return 200 with error content)
@@ -4127,65 +4208,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         };
         defer if (system_msg) |s| wipeFree(g_server.allocator, s);
 
-        // Inject tool definitions into the system prompt ahead of the request's
-        // own system message (same contract as /v1/chat/completions).
-        var tool_system_m: ?[]u8 = null;
-        defer if (tool_system_m) |ts| wipeFree(g_server.allocator, ts);
-        if (want_tools_m) {
-            tool_system_m = buildToolSystemPrompt(g_server.allocator, g_server.chat_template, &tool_params_m, system_msg, &g_server.tool_registry) catch |err| {
-                std.log.err("req={d} anthropic tool system prompt build failed: {}", .{ log_request_id, err });
-                failAnthropic(stream, "500", 500, "api_error", "Failed to build tool definitions", method, path, request_start);
-                return;
-            };
-        }
-        const effective_system_m: ?[]const u8 = tool_system_m orelse system_msg;
-
-        // Extract full messages array for multi-turn conversations
-        const extracted_m = json.extractMessages(body, g_server.allocator);
-        defer if (extracted_m) |ex| ex.deinit(g_server.allocator);
-        const fallback_raw_m = json.extractLastMessage(body);
-        if (extracted_m == null and fallback_raw_m == null) {
-            failAnthropic(stream, "400", 400, "invalid_request_error", "Missing or empty messages array", method, path, request_start);
-            return;
-        }
-        if (rejectBadImage(stream, body, false, true, request_start, method, path)) return;
-        const fallback_str_m = fallback_raw_m orelse "";
-        const fallback_content_m = json.jsonUnescapeOwned(g_server.allocator, fallback_str_m) catch |err| {
-            std.log.err("req={d} anthropic fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, fallback_str_m.len, extracted_m == null, err });
-            failAnthropic(stream, "500", 500, "api_error", "Failed to decode message content", method, path, request_start);
-            return;
-        };
-        defer wipeFree(g_server.allocator, fallback_content_m);
-
-        // Format with full conversation context when available. Fail closed
-        // on formatting failure (see /v1/chat/completions): the raw fallback
-        // would skip role framing and control-token stripping.
-        const formatted_m = if (extracted_m) |ex|
-            g_server.chat_template.formatConversation(g_server.allocator, effective_system_m, ex.messages) catch |err| {
-                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
-                return;
-            }
-        else
-            g_server.chat_template.format(g_server.allocator, effective_system_m, fallback_content_m) catch |err| {
-                std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
-                return;
-            };
-        defer if (formatted_m.ptr != fallback_content_m.ptr) wipeFree(g_server.allocator, @constCast(formatted_m));
-        const rl_m = encodeAndCheckRateLimit(stream, formatted_m, max_tokens_m, true, method, path, request_start);
-        if (rl_m.limited) return;
-        defer if (rl_m.ids) |ids| wipeFreeTokens(g_server.allocator, ids);
+        const prep_m = prepareChatPrompt(stream, body, &tool_params_m, want_tools_m, system_msg, max_tokens_m, true, method, path, request_start) orelse return;
+        defer prep_m.deinit();
+        const formatted_m = prep_m.formatted;
         // When tokenization fails, use conservative byte-count estimate (1 byte = 1 token)
-        const prompt_tokens_m = rl_m.tokens;
-
-        // Vision: extract base64 image from content array (Anthropic format)
-        const vision_m = VisionGuard.acquire(body, false) catch {
-            std.log.warn("req={d} anthropic image attached but decode/encode failed (400, client error)", .{log_request_id});
-            failAnthropic(stream, "400", 400, "invalid_request_error", "Failed to decode or encode attached image", method, path, request_start);
-            return;
-        };
-        defer vision_m.deinit();
+        const prompt_tokens_m = prep_m.prompt_tokens;
 
         if (json.extractBoolField(body, "stream")) {
             const stream_status = if (want_tools_m)
@@ -4199,7 +4226,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         // Non-streaming: generate and return Anthropic format
-        const gen = generateEscapedNPre(formatted_m, true, max_tokens_m, sampling_m, rl_m.ids);
+        const gen = generateEscapedNPre(formatted_m, true, max_tokens_m, sampling_m, prep_m.ids);
         defer gen.deinit();
 
         // Generation error → 500 (don't return 200 with error content)
@@ -7805,6 +7832,7 @@ const ConnPool = struct {
     tail: usize = 0,
     count: usize = 0,
     idle_workers: usize = 0,
+    busy_workers: std.atomic.Value(usize) = .init(0),
     shutdown: std.atomic.Value(bool) = .init(false),
     queue_gen: std.atomic.Value(u32) = .init(0),
     waiters: std.atomic.Value(u32) = .init(0),
@@ -7818,7 +7846,7 @@ const ConnPool = struct {
     fn workerLoop(self: *ConnPool) void {
         while (true) {
             const stream = self.pop() orelse return;
-            handleConnection(stream);
+            handleConnection(stream, self);
         }
     }
 
@@ -7832,6 +7860,7 @@ const ConnPool = struct {
                     const stream = self.queue[self.head];
                     self.head = (self.head + 1) % conn_pool_cap;
                     self.count -= 1;
+                    _ = self.busy_workers.fetchAdd(1, .acq_rel);
                     return stream;
                 }
                 if (self.shutdown.load(.acquire)) return null;
@@ -7868,7 +7897,13 @@ const ConnPool = struct {
                 should_wake = true;
                 _ = self.queue_gen.fetchAdd(1, .seq_cst);
             }
-            if (self.idle_workers < self.count and self.thread_count < conn_pool_cap) {
+            // Only spawn when queued work exceeds idle/finishing workers across
+            // already-spawned threads. Decrementing `busy_workers` before
+            // `stream.close()` keeps sequential requests on 1 worker while
+            // concurrent bursts still scale up to `conn_pool_cap`.
+            const busy = self.busy_workers.load(.acquire);
+            const available = self.thread_count -| busy;
+            if (self.count > available and self.thread_count < conn_pool_cap) {
                 need_spawn = true;
             }
         }
@@ -7920,7 +7955,7 @@ const ConnPool = struct {
     }
 };
 
-fn handleConnection(stream: http.TcpStream) void {
+fn handleConnection(stream: http.TcpStream, pool: *ConnPool) void {
     // On Linux, accepted sockets inherit SO_RCVTIMEO/SO_SNDTIMEO from listen_fd
     // via sk_clone_lock; set them per connection on other platforms.
     if (builtin.target.os.tag != .linux) {
@@ -7943,10 +7978,15 @@ fn handleConnection(stream: http.TcpStream) void {
         if (heap_body_written > 0) @memset(b[0..heap_body_written], 0);
         g_server.allocator.free(b);
     };
+    // Release worker availability immediately after the request finishes
+    // (before buffer wipe and `stream.close()`), so sequential follow-up
+    // connections reuse this worker instead of spawning a spare thread.
+    defer _ = pool.busy_workers.fetchSub(1, .release);
     // Assign the correlation ID and reset per-request threadlocals so reused
     // worker threads never carry state across connections.
     log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
     log_client_rid_len = 0;
+    pending_gen_log = null;
     log_idem_token = 0;
     log_idem_owner = Idempotency.anonymous_owner;
     log_idem_presented_owner = Idempotency.anonymous_owner;

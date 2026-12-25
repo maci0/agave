@@ -385,32 +385,7 @@ pub const Llama4Model = struct {
             return last;
         }
 
-        var offset: usize = 0;
-        while (offset < token_ids.len) {
-            const chunk_len = @min(cs, token_ids.len - offset);
-            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
-            offset += chunk_len;
-        }
-
-        // Final: rmsNorm + logits on the LAST token only
-        const last_in_chunk = (token_ids.len - 1) % cs;
-        const e: usize = self.n_embd;
-        @memcpy(self.hidden, self.pf.hidden[last_in_chunk * e ..][0..e]);
-        self.be.sync();
-        @memcpy(self.hidden_pre_norm, self.hidden);
-
-        const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(norm_w), self.hidden.ptr, e, self.rms_eps);
-
-        const out_w = self.fmt.getTensor("output.weight") orelse
-            self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
-        self.doGemv(self.hidden.ptr, out_w, self.logits_buf.ptr, self.vocab_size, e);
-
-        self.be.sync();
-
-        // prefillChunk already advanced kv_seq_len.
-        self.perf.addToken();
-        return math_ops.argmax(self.logits_buf);
+        return model_mod.runChunkedPrefill(self, token_ids, cs, Llama4Model.prefillChunk, Llama4Model.normAsF32, Llama4Model.doGemv);
     }
 
     /// Process one chunk of tokens through all layers during prefill.
@@ -781,44 +756,27 @@ pub const Llama4Model = struct {
         // (checked at init), so the window aligns to whole blocks.
         const chunked = !is_nope and self.attn_chunk_size > 0;
         const win_start: usize = if (chunked) (self.kv_seq_len / self.attn_chunk_size) * self.attn_chunk_size else 0;
-        if (model_mod.spansKvBlocks(self)) {
-            self.be.sdpaPaged(
-                self.q_buf.ptr,
-                try self.getPagedKvView(li, win_start, self.kv_seq_len),
-                self.k_buf.ptr,
-                self.v_buf.ptr,
-                self.attn_out.ptr,
-                nh,
-                nkv,
-                hd,
-                attn_scale,
-                .f32,
-                .f32,
-            );
-        } else {
-            const window: ?attn_ops.Window = if (chunked) .{
-                .start = win_start,
-                .len = self.kv_seq_len + 1 - win_start,
-            } else null;
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf,
-                self.v_buf,
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                self.kv_seq_len,
-                attn_scale,
-                self.be,
-                window,
-                .f32,
-                .f32,
-            );
-        }
+        const window: ?attn_ops.Window = if (chunked) .{
+            .start = win_start,
+            .len = self.kv_seq_len + 1 - win_start,
+        } else null;
+        model_mod.sdpaPagedOrFlat(
+            self.be,
+            self.q_buf.ptr,
+            if (model_mod.spansKvBlocks(self)) try self.getPagedKvView(li, win_start, self.kv_seq_len) else null,
+            kv_keys_bytes,
+            kv_values_bytes,
+            self.k_buf,
+            self.v_buf,
+            self.attn_out.ptr,
+            self.scores.ptr,
+            nh,
+            nkv,
+            hd,
+            self.kv_seq_len,
+            attn_scale,
+            window,
+        );
         self.perf.end(.sdpa, t);
 
         // Output projection + residual

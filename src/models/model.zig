@@ -14,6 +14,7 @@ const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const mlx_ops = @import("../ops/mlx.zig");
 const quant_ops = @import("../ops/quant.zig");
 const math_ops = @import("../ops/math.zig");
+const attn_ops = @import("../ops/attention.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kv_evict_ops = @import("../ops/kv_evict.zig");
 const TriCalibration = kv_evict_ops.TriCalibration;
@@ -972,6 +973,93 @@ pub fn warnKvTypesIgnored(comptime model_name: []const u8, kv_type_k: KvQuantTyp
 /// The model struct must have fields: tiered_cache, paged_cache, kv_seq_len.
 pub fn spansKvBlocks(self: anytype) bool {
     return self.kv_seq_len >= kvBlockSize(self);
+}
+
+/// Dispatch F32 KV attention through `sdpaPaged` when `paged_view` is non-null,
+/// otherwise through flat `scaledDotProductAttentionWindowed`. Callers pass
+/// `paged_view` explicitly (via `getPagedKvView` on the paged branch) so
+/// per-model view contracts (`nkv * hd` vs `kv_seq_len` vs
+/// `(li, win_start, kv_seq_len)`) stay at the call site.
+pub inline fn sdpaPagedOrFlat(
+    be: backend_mod.Backend,
+    q: [*]const f32,
+    paged_view: ?PagedKvView,
+    kv_keys: []u8,
+    kv_values: []u8,
+    k_buf: []const f32,
+    v_buf: []const f32,
+    attn_out: [*]f32,
+    scores: [*]f32,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    seq_len: usize,
+    scale: f32,
+    window: ?attn_ops.Window,
+) void {
+    if (paged_view) |pv| {
+        be.sdpaPaged(q, pv, k_buf.ptr, v_buf.ptr, attn_out, nh, nkv, hd, scale, .f32, .f32);
+    } else {
+        attn_ops.scaledDotProductAttentionWindowed(
+            q,
+            kv_keys,
+            kv_values,
+            k_buf,
+            v_buf,
+            attn_out,
+            scores,
+            nh,
+            nkv,
+            hd,
+            seq_len,
+            scale,
+            be,
+            window,
+            .f32,
+            .f32,
+        );
+    }
+}
+
+/// Run `prefill_chunk_fn` across `token_ids` in `chunk_size` slices, then
+/// run final RMSNorm, output projection, and argmax on the last token only.
+pub fn runChunkedPrefill(
+    self: anytype,
+    token_ids: []const u32,
+    chunk_size: usize,
+    comptime prefill_chunk_fn: anytype,
+    comptime norm_fn: anytype,
+    comptime gemv_fn: anytype,
+) ForwardError!u32 {
+    var offset: usize = 0;
+    while (offset < token_ids.len) {
+        const chunk_len = @min(chunk_size, token_ids.len - offset);
+        try prefill_chunk_fn(self, token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
+        offset += chunk_len;
+    }
+
+    // Final: rmsNorm + logits on the last token only.
+    const last_in_chunk = (token_ids.len - 1) % chunk_size;
+    const e: usize = self.n_embd;
+    @memcpy(self.hidden, self.pf.hidden[last_in_chunk * e ..][0..e]);
+    self.be.sync();
+    @memcpy(self.hidden_pre_norm, self.hidden[0..e]);
+
+    const norm_w = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
+    const norm_ptr = if (comptime @typeInfo(@TypeOf(norm_fn)).@"fn".param_types.len == 3)
+        norm_fn(self, norm_w, e)
+    else
+        norm_fn(self, norm_w);
+    self.be.rmsNorm(self.hidden.ptr, norm_ptr, self.hidden.ptr, e, self.rms_eps);
+
+    const out_w = self.fmt.getTensor("output.weight") orelse
+        self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
+    gemv_fn(self, self.hidden.ptr, out_w, self.logits_buf.ptr, self.vocab_size, e);
+
+    self.be.sync();
+    // prefillChunk already advanced kv_seq_len.
+    self.perf.addToken();
+    return math_ops.argmax(self.logits_buf);
 }
 
 /// Append paged KV blocks until `seq_table` covers `max_seq_len` positions.

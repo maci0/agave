@@ -1014,40 +1014,23 @@ pub const Qwen35Model = struct {
         // SDPA
         t = self.perf.start();
         const kv_view = self.getLayerKvView(li);
-        if (model_mod.spansKvBlocks(self)) {
-            self.be.sdpaPaged(
-                q_ptr,
-                try self.getPagedKvView(li, self.kv_seq_len),
-                self.k_buf.ptr,
-                self.v_buf.ptr,
-                self.attn_out.ptr,
-                nh,
-                nkv,
-                hd,
-                1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                .f32,
-                .f32,
-            );
-        } else {
-            attn_ops.scaledDotProductAttentionWindowed(
-                q_ptr,
-                kv_view.keys,
-                kv_view.values,
-                self.k_buf,
-                self.v_buf,
-                self.attn_out.ptr,
-                self.scores_buf.ptr,
-                nh,
-                nkv,
-                hd,
-                self.kv_seq_len,
-                1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                self.be,
-                null,
-                .f32, // PagedKvCache uses f32 blocks
-                .f32,
-            );
-        }
+        model_mod.sdpaPagedOrFlat(
+            self.be,
+            q_ptr,
+            if (model_mod.spansKvBlocks(self)) try self.getPagedKvView(li, self.kv_seq_len) else null,
+            kv_view.keys,
+            kv_view.values,
+            self.k_buf,
+            self.v_buf,
+            self.attn_out.ptr,
+            self.scores_buf.ptr,
+            nh,
+            nkv,
+            hd,
+            self.kv_seq_len,
+            1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+            null,
+        );
         self.syncProfile();
         self.perf.end(.sdpa, t);
 
@@ -1893,33 +1876,9 @@ pub const Qwen35Model = struct {
             return last;
         }
 
-        var offset: usize = 0;
-        while (offset < token_ids.len) {
-            const chunk_len = @min(cs, token_ids.len - offset);
-            try self.prefillChunk(token_ids[offset..][0..chunk_len], @intCast(self.kv_seq_len));
-            offset += chunk_len;
-        }
-
-        // Final: rmsNorm + logits on the LAST token only.
         // In batched mode, residuals are never deferred, pf_hidden has the
         // complete residual stream, so plain rmsNorm suffices (no addRmsNorm).
-        const last_in_chunk = (token_ids.len - 1) % cs;
-        const e: usize = self.n_embd;
-        @memcpy(self.hidden, self.pf.hidden[last_in_chunk * e ..][0..e]);
-        self.be.sync();
-        @memcpy(self.hidden_pre_norm, self.hidden[0..e]);
-
-        const nw = self.fmt.getTensor("output_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden.ptr, e, self.rms_eps);
-
-        const ow = self.fmt.getTensor("output.weight") orelse
-            self.fmt.getTensor("token_embd.weight") orelse return error.MissingTensor;
-        self.doGemv(self.hidden.ptr, ow, self.logits_buf.ptr, self.vocab_size, e);
-
-        self.be.sync();
-        // prefillChunk already advanced kv_seq_len.
-        self.perf.addToken();
-        return math_ops.argmax(self.logits_buf);
+        return model_mod.runChunkedPrefill(self, token_ids, cs, Qwen35Model.prefillChunk, Qwen35Model.normAsF32, Qwen35Model.doGemv);
     }
 
     /// Process one chunk of tokens through all layers using batched GEMM.

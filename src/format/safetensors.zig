@@ -2397,6 +2397,19 @@ fn parseShardHeader(
 
 // ── Index JSON parser ─────────────────────────────────────────────────────────
 
+/// Advance `pos` past whitespace, parse `"key":` and trailing whitespace, and
+/// return the key slice. Returns null on closing `}` or end of input (leaving
+/// `pos` at the `}` or end).
+fn nextObjectField(json: []const u8, pos: *usize) !?[]const u8 {
+    const i = skipWs(json, pos.*);
+    pos.* = i;
+    if (i >= json.len or json[i] == '}') return null;
+    const key_res = try parseString(json, i);
+    const after_colon = try expect(json, key_res.next, ':');
+    pos.* = skipWs(json, after_colon);
+    return key_res.val;
+}
+
 /// Parse `model.safetensors.index.json`.
 /// We only need the `weight_map` object (tensor_name → shard_filename) to
 /// collect the ordered list of unique shard files.
@@ -2409,26 +2422,10 @@ fn parseIndexJson(
 ) !void {
     var i: usize = try expect(json, 0, '{');
 
-    while (true) {
-        i = skipWs(json, i);
-        if (i >= json.len or json[i] == '}') break;
-
-        const key_res = try parseString(json, i);
-        i = key_res.next;
-        i = try expect(json, i, ':');
-        i = skipWs(json, i);
-
-        if (std.mem.eql(u8, key_res.val, "weight_map")) {
+    while (try nextObjectField(json, &i)) |key| {
+        if (std.mem.eql(u8, key, "weight_map")) {
             i = try expect(json, i, '{');
-            while (true) {
-                i = skipWs(json, i);
-                if (i >= json.len or json[i] == '}') break;
-
-                // Tensor name, consumed but not stored.
-                const _tname = try parseString(json, i);
-                i = _tname.next;
-                i = try expect(json, i, ':');
-
+            while (try nextObjectField(json, &i)) |_| {
                 const shard_res = try parseString(json, i);
                 i = shard_res.next;
 
@@ -2538,40 +2535,34 @@ fn parseConfigObject(
     var i: usize = try expect(json, start, '{');
 
     while (true) {
-        i = skipWs(json, i);
-        if (i >= json.len or json[i] == '}') break;
         const field_start = i;
-
-        const key_res = try parseString(json, i);
-        i = key_res.next;
-        i = try expect(json, i, ':');
-        i = skipWs(json, i);
+        const key = (try nextObjectField(json, &i)) orelse break;
 
         if (i >= json.len) break;
 
         // Recurse into nested config objects to flatten important values.
         // Always recurse into rope_parameters/rope_scaling even when already
         // inside text_config (they're doubly nested in some HF configs).
-        const should_recurse = (std.mem.eql(u8, key_res.val, "rope_parameters") or
-            std.mem.eql(u8, key_res.val, "rope_scaling")) or
-            (!is_override and (std.mem.eql(u8, key_res.val, "text_config") or
-                std.mem.eql(u8, key_res.val, "quantization") or
-                std.mem.eql(u8, key_res.val, "quantization_config")));
+        const should_recurse = (std.mem.eql(u8, key, "rope_parameters") or
+            std.mem.eql(u8, key, "rope_scaling")) or
+            (!is_override and (std.mem.eql(u8, key, "text_config") or
+                std.mem.eql(u8, key, "quantization") or
+                std.mem.eql(u8, key, "quantization_config")));
         if (should_recurse and json[i] == '{') {
             i = try parseConfigObject(allocator, json, i, meta, owned, true, depth + 1);
-        } else if (!is_override and std.mem.eql(u8, key_res.val, "vision_config") and json[i] == '{') {
+        } else if (!is_override and std.mem.eql(u8, key, "vision_config") and json[i] == '{') {
             // Keep vision keys under clip.vision.* so they never clobber text_config
             // (Qwen3.8-27B: text hidden_size=5120, vision hidden_size=1152).
             i = try parseVisionConfigObject(allocator, json, i, meta, owned);
-        } else if (!is_override and std.mem.eql(u8, key_res.val, "dflash_config") and json[i] == '{') {
+        } else if (!is_override and std.mem.eql(u8, key, "dflash_config") and json[i] == '{') {
             // DFlash2 drafter configs land under dflash.* so model init can
             // read them without colliding with top-level text keys.
             i = try parseDflashConfigObject(allocator, json, i, meta, owned);
         } else {
-            const owned_key = try dupeString(allocator, owned, key_res.val);
+            const owned_key = try dupeString(allocator, owned, key);
             // text_config.eos_token_id is often pad/EOT (248044). Top-level
             // eos_token_id is [im_end, eot]; keep the chat stop id.
-            const preserve_top_level = is_override and std.mem.eql(u8, key_res.val, "eos_token_id");
+            const preserve_top_level = is_override and std.mem.eql(u8, key, "eos_token_id");
             const should_put = !preserve_top_level and (is_override or !meta.contains(owned_key));
 
             if (json[i] == '[') {
@@ -2615,16 +2606,10 @@ fn parseDflashConfigObject(
     owned: *std.ArrayList([]u8),
 ) !usize {
     var i: usize = try expect(json, start, '{');
-    while (true) {
-        i = skipWs(json, i);
-        if (i >= json.len or json[i] == '}') break;
-        const key_res = try parseString(json, i);
-        i = key_res.next;
-        i = try expect(json, i, ':');
-        i = skipWs(json, i);
+    while (try nextObjectField(json, &i)) |key| {
         if (i >= json.len) break;
 
-        const owned_key = try allocator.print("dflash.{s}", .{key_res.val});
+        const owned_key = try allocator.print("dflash.{s}", .{key});
         {
             errdefer allocator.free(owned_key);
             try owned.append(allocator, owned_key);
@@ -2661,7 +2646,7 @@ fn parseDflashConfigObject(
             }
             const owned_val = try dupeString(allocator, owned, joined.items);
             try meta.put(owned_key, .{ .string = owned_val });
-            const owned_len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
+            const owned_len_key = try allocator.print("dflash.{s}_len", .{key});
             {
                 errdefer allocator.free(owned_len_key);
                 try owned.append(allocator, owned_len_key);
@@ -2719,17 +2704,10 @@ fn parseVisionConfigObject(
 ) !usize {
     var i: usize = try expect(json, start, '{');
 
-    while (true) {
-        i = skipWs(json, i);
-        if (i >= json.len or json[i] == '}') break;
-
-        const key_res = try parseString(json, i);
-        i = key_res.next;
-        i = try expect(json, i, ':');
-        i = skipWs(json, i);
+    while (try nextObjectField(json, &i)) |key| {
         if (i >= json.len) break;
 
-        const mapped = mapVisionConfigKey(key_res.val);
+        const mapped = mapVisionConfigKey(key);
         if (mapped == null or json[i] == '{' or json[i] == '[') {
             i = try skipValue(json, i);
         } else {
@@ -2773,30 +2751,14 @@ fn parseTokenizerJson(
 ) !void {
     var i: usize = try expect(json, 0, '{');
 
-    while (true) {
-        i = skipWs(json, i);
-        if (i >= json.len or json[i] == '}') break;
-
-        const key_res = try parseString(json, i);
-        i = key_res.next;
-        i = try expect(json, i, ':');
-        i = skipWs(json, i);
-
-        if (std.mem.eql(u8, key_res.val, "model")) {
+    while (try nextObjectField(json, &i)) |key| {
+        if (std.mem.eql(u8, key, "model")) {
             i = try expect(json, i, '{');
 
-            while (true) {
-                i = skipWs(json, i);
-                if (i >= json.len or json[i] == '}') break;
-
-                const mkey_res = try parseString(json, i);
-                i = mkey_res.next;
-                i = try expect(json, i, ':');
-                i = skipWs(json, i);
-
-                if (std.mem.eql(u8, mkey_res.val, "vocab")) {
+            while (try nextObjectField(json, &i)) |mkey| {
+                if (std.mem.eql(u8, mkey, "vocab")) {
                     i = try parseVocab(allocator, json, i, out_vocab, owned);
-                } else if (std.mem.eql(u8, mkey_res.val, "merges")) {
+                } else if (std.mem.eql(u8, mkey, "merges")) {
                     i = try parseMerges(allocator, json, i, out_merges, owned);
                 } else {
                     i = try skipValue(json, i);
@@ -2806,7 +2768,7 @@ fn parseTokenizerJson(
                 if (i < json.len and json[i] == ',') i += 1;
             }
             if (i < json.len and json[i] == '}') i += 1;
-        } else if (std.mem.eql(u8, key_res.val, "added_tokens")) {
+        } else if (std.mem.eql(u8, key, "added_tokens")) {
             i = try parseAddedTokens(allocator, json, i, out_vocab, owned);
         } else {
             i = try skipValue(json, i);

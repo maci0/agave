@@ -587,42 +587,25 @@ pub const DiffusionGemmaModel = struct {
 
         // 4. KV cache + attention.
         const kv_view = self.getLayerKvView(li);
-        if (model_mod.spansKvBlocks(self)) {
-            self.be.sdpaPaged(
-                self.q_buf.ptr,
-                try self.getPagedKvView(li, nkv * hd),
-                self.k_buf.ptr,
-                self.v_buf.ptr,
-                self.attn_out.ptr,
-                nh,
-                nkv,
-                hd,
-                1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                .f32,
-                .f32,
-            );
-        } else {
-            // No window: forward stops at sliding_window positions, so full
-            // attention over the prefix equals the sliding-window result.
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_view.keys,
-                kv_view.values,
-                self.k_buf,
-                self.v_buf,
-                self.attn_out.ptr,
-                self.scores_buf.ptr,
-                nh,
-                nkv,
-                hd,
-                self.kv_seq_len,
-                1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
-                self.be,
-                null,
-                .f32,
-                .f32,
-            );
-        }
+        // No window: forward stops at sliding_window positions, so full
+        // attention over the prefix equals the sliding-window result.
+        model_mod.sdpaPagedOrFlat(
+            self.be,
+            self.q_buf.ptr,
+            if (model_mod.spansKvBlocks(self)) try self.getPagedKvView(li, nkv * hd) else null,
+            kv_view.keys,
+            kv_view.values,
+            self.k_buf,
+            self.v_buf,
+            self.attn_out.ptr,
+            self.scores_buf.ptr,
+            nh,
+            nkv,
+            hd,
+            self.kv_seq_len,
+            1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+            null,
+        );
 
         // 5. Optional layer scalar on attention output.
         self.applyLayerScalar(li, self.attn_out[0..qd]);
