@@ -478,51 +478,130 @@ const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
 /// Minimum v-heads to parallelize DeltaNet recurrence across the thread pool.
 const deltanet_parallel_min_heads: usize = 4;
 
+const Q8GemvFn = *const fn (
+    *const gemv_common.XQuant,
+    [*]const u8,
+    [*]f32,
+    usize,
+    usize,
+    *const gemv_kernel.BlockMask,
+) void;
+
+const Q8GemvSpec = struct {
+    dtype: DType,
+    block_k: usize,
+    stride4: bool = false,
+    func: Q8GemvFn,
+};
+
+const q8_gemv_table = [_]Q8GemvSpec{
+    .{ .dtype = .q8_0, .block_k = 32, .func = gemv_q8_0_k.gemvQ8_0_Q8 },
+    .{ .dtype = .q4_0, .block_k = 32, .func = gemv_q4_0_k.gemvQ4_0_Q8 },
+    .{ .dtype = .q4_1, .block_k = 32, .func = gemv_q_small_k.gemvQ4_1_Q8 },
+    .{ .dtype = .q5_0, .block_k = 32, .func = gemv_q_small_k.gemvQ5_0_Q8 },
+    .{ .dtype = .iq4_nl, .block_k = 32, .func = gemv_iq4_k.gemvIQ4_NL_Q8 },
+    .{ .dtype = .q4_k, .block_k = 256, .func = gemv_q4_k_k.gemvQ4_K_Q8 },
+    .{ .dtype = .q5_k, .block_k = 256, .func = gemv_q5_k_k.gemvQ5_K_Q8 },
+    .{ .dtype = .q6_k, .block_k = 256, .func = gemv_q6_k_k.gemvQ6_K_Q8 },
+    .{ .dtype = .q2_k, .block_k = 256, .stride4 = true, .func = gemv_q_small_k.gemvQ2_K_Q8 },
+    .{ .dtype = .q3_k, .block_k = 256, .stride4 = true, .func = gemv_q_small_k.gemvQ3_K_Q8 },
+    .{ .dtype = .iq4_xs, .block_k = 256, .func = gemv_iq4_k.gemvIQ4_XS_Q8 },
+    .{ .dtype = .tq2_0, .block_k = 256, .stride4 = true, .func = gemv_tq2_0_k.gemvTQ2_0_Q8 },
+    .{ .dtype = .tq1_0, .block_k = 256, .func = gemv_tq1_0_k.gemvTQ1_0_Q8 },
+};
+
 fn canUseQ8Gemv(dtype: DType, n: usize, k: usize) bool {
     if (n < gemv_common.q8_min_n or k < gemv_common.q8_min_k or
         k > gemv_common.max_q8_blocks * gemv_common.q8_input_block_elems)
     {
         return false;
     }
-    return switch (dtype) {
-        .q8_0, .q4_0, .q4_1, .q5_0, .iq4_nl => (k & 31) == 0,
-        .q4_k, .q5_k, .q6_k, .q2_k, .q3_k, .iq4_xs, .tq2_0, .tq1_0 => (k & 255) == 0,
-        else => false,
-    };
+    inline for (q8_gemv_table) |e| {
+        if (dtype == e.dtype) return (k & (e.block_k - 1)) == 0;
+    }
+    return false;
 }
 
-fn needsStride4X(dtype: DType) bool {
-    return switch (dtype) {
-        .q2_k, .q3_k, .tq2_0 => true,
-        else => false,
-    };
-}
-
-fn gemvQ8SeqMasked(
+fn callGemvQ8(
+    dtype: DType,
     xq: *const gemv_common.XQuant,
     w_data: [*]const u8,
-    dtype: DType,
     y: [*]f32,
     n: usize,
     k: usize,
     mask: *const gemv_kernel.BlockMask,
 ) void {
-    switch (dtype) {
-        .q8_0 => gemv_q8_0_k.gemvQ8_0_Q8(xq, w_data, y, n, k, mask),
-        .q4_0 => gemv_q4_0_k.gemvQ4_0_Q8(xq, w_data, y, n, k, mask),
-        .q4_1 => gemv_q_small_k.gemvQ4_1_Q8(xq, w_data, y, n, k, mask),
-        .q5_0 => gemv_q_small_k.gemvQ5_0_Q8(xq, w_data, y, n, k, mask),
-        .q4_k => gemv_q4_k_k.gemvQ4_K_Q8(xq, w_data, y, n, k, mask),
-        .q5_k => gemv_q5_k_k.gemvQ5_K_Q8(xq, w_data, y, n, k, mask),
-        .q6_k => gemv_q6_k_k.gemvQ6_K_Q8(xq, w_data, y, n, k, mask),
-        .q2_k => gemv_q_small_k.gemvQ2_K_Q8(xq, w_data, y, n, k, mask),
-        .q3_k => gemv_q_small_k.gemvQ3_K_Q8(xq, w_data, y, n, k, mask),
-        .iq4_nl => gemv_iq4_k.gemvIQ4_NL_Q8(xq, w_data, y, n, k, mask),
-        .iq4_xs => gemv_iq4_k.gemvIQ4_XS_Q8(xq, w_data, y, n, k, mask),
-        .tq2_0 => gemv_tq2_0_k.gemvTQ2_0_Q8(xq, w_data, y, n, k, mask),
-        .tq1_0 => gemv_tq1_0_k.gemvTQ1_0_Q8(xq, w_data, y, n, k, mask),
-        else => unreachable,
+    inline for (q8_gemv_table) |e| {
+        if (dtype == e.dtype) {
+            e.func(xq, w_data, y, n, k, mask);
+            return;
+        }
     }
+    unreachable;
+}
+
+fn prepareGemvQ8(x: [*]const f32, k: usize, dtype: DType, xq: *gemv_common.XQuant) ?gemv_kernel.BlockMask {
+    if (!gemv_common.quantizeXToQ8(x, k, xq)) return null;
+    inline for (q8_gemv_table) |e| {
+        if (comptime e.stride4) {
+            if (dtype == e.dtype) {
+                gemv_common.permuteXQuantStride4(xq);
+                break;
+            }
+        }
+    }
+    const mask_bs = gemv_kernel.maskBlockElems(dtype);
+    return if (mask_bs > 0)
+        gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
+    else
+        gemv_kernel.empty_block_mask;
+}
+
+const Q8GemmEntry = struct {
+    dtype: DType,
+    block_k: usize,
+    block_bytes: usize,
+    mod: type,
+    fn_name: []const u8,
+};
+
+const q8_gemm_table = [_]Q8GemmEntry{
+    .{ .dtype = .q8_0, .block_k = 32, .block_bytes = quant.q8_0_block_bytes, .mod = gemv_q8_0_k, .fn_name = "gemmQ8_0_Q8Chunk" },
+    .{ .dtype = .q4_0, .block_k = 32, .block_bytes = quant.q4_0_block_bytes, .mod = gemv_q4_0_k, .fn_name = "gemmQ4_0_Q8Chunk" },
+    .{ .dtype = .q4_k, .block_k = 256, .block_bytes = quant.q4_k_block_bytes, .mod = gemv_q4_k_k, .fn_name = "gemmQ4_K_Q8Chunk" },
+    .{ .dtype = .q5_k, .block_k = 256, .block_bytes = quant.q5_k_block_bytes, .mod = gemv_q5_k_k, .fn_name = "gemmQ5_K_Q8Chunk" },
+    .{ .dtype = .q6_k, .block_k = 256, .block_bytes = quant.q6_k_block_bytes, .mod = gemv_q6_k_k, .fn_name = "gemmQ6_K_Q8Chunk" },
+};
+
+fn canUseQ8Gemm(dtype: DType, n_out: usize, n_in: usize) bool {
+    if (n_out < gemv_common.q8_min_n or n_in < gemv_common.q8_min_k) return false;
+    inline for (q8_gemm_table) |e| {
+        if (dtype == e.dtype) return (n_in & (e.block_k - 1)) == 0;
+    }
+    return false;
+}
+
+fn callGemmQ8Chunk(
+    comptime T: usize,
+    dtype: DType,
+    xq: *const [T]gemv_common.XQuantChunk,
+    w_row_start: [*]const u8,
+    w_row_bytes: usize,
+    k_off: usize,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    chunk_k: usize,
+    first_chunk: bool,
+) void {
+    inline for (q8_gemm_table) |e| {
+        if (dtype == e.dtype) {
+            const w_off = w_row_start + (k_off / e.block_k) * e.block_bytes;
+            @field(e.mod, e.fn_name)(T, xq, w_off, w_row_bytes, y, y_stride, n_rows, chunk_k, first_chunk);
+            return;
+        }
+    }
+    unreachable;
 }
 
 /// Scale row granularity dynamically to reduce atomic work-stealing overhead
@@ -563,13 +642,7 @@ pub const CpuBackend = struct {
 
     noinline fn tryGemvQ8(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) bool {
         var xq: gemv_common.XQuant = undefined;
-        if (!gemv_common.quantizeXToQ8(x, k, &xq)) return false;
-        if (needsStride4X(w.dtype)) gemv_common.permuteXQuantStride4(&xq);
-        const mask_bs = gemv_kernel.maskBlockElems(w.dtype);
-        const mask = if (mask_bs > 0)
-            gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
-        else
-            gemv_kernel.empty_block_mask;
+        const mask = prepareGemvQ8(x, k, w.dtype, &xq) orelse return false;
         const rb = gemvRowBytes(w.dtype, k);
         if (self.pool) |pool| {
             if (n >= parallel_min_rows and rb > 0 and (n *| rb >= parallel_min_weight_bytes or n *| k >= parallel_min_gemv_elems)) {
@@ -586,7 +659,7 @@ pub const CpuBackend = struct {
                 return true;
             }
         }
-        gemvQ8SeqMasked(&xq, w.data, w.dtype, y, n, k, &mask);
+        callGemvQ8(w.dtype, &xq, w.data, y, n, k, &mask);
         return true;
     }
 
@@ -639,7 +712,7 @@ pub const CpuBackend = struct {
             const ctx: *const GemvQ8Ctx = @ptrCast(@alignCast(ctx_ptr));
             const n_rows = end - start;
             const w_off = ctx.w_data + start * ctx.row_bytes;
-            gemvQ8SeqMasked(ctx.xq, w_off, ctx.dtype, ctx.y + start, n_rows, ctx.k, ctx.mask);
+            callGemvQ8(ctx.dtype, ctx.xq, w_off, ctx.y + start, n_rows, ctx.k, ctx.mask);
         }
     };
 
@@ -1080,13 +1153,7 @@ pub const CpuBackend = struct {
         dtype: DType,
     ) bool {
         var xq: gemv_common.XQuant = undefined;
-        if (!gemv_common.quantizeXToQ8(x, k, &xq)) return false;
-        if (needsStride4X(dtype)) gemv_common.permuteXQuantStride4(&xq);
-        const mask_bs = gemv_kernel.maskBlockElems(dtype);
-        const mask = if (mask_bs > 0)
-            gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
-        else
-            gemv_kernel.empty_block_mask;
+        const mask = prepareGemvQ8(x, k, dtype, &xq) orelse return false;
         var ctx = GemvMultiQ8Ctx{
             .xq = &xq,
             .k = k,
@@ -1175,7 +1242,7 @@ pub const CpuBackend = struct {
                     const local_end = if (end < op_end) end - pos else op.n;
                     const n_rows = local_end - local_start;
                     const w_off = op.w.data + local_start * ctx.row_bytes;
-                    gemvQ8SeqMasked(ctx.xq, w_off, ctx.dtype, op.y + local_start, n_rows, ctx.k, ctx.mask);
+                    callGemvQ8(ctx.dtype, ctx.xq, w_off, op.y + local_start, n_rows, ctx.k, ctx.mask);
                 }
                 pos = op_end;
                 if (pos >= end) break;
@@ -1209,6 +1276,73 @@ pub const CpuBackend = struct {
                 pos = op_end;
                 if (pos >= end) break;
             }
+        }
+    };
+
+    /// Context for single-barrier chunked AVX2 Q8 tiled quantized GEMM.
+    /// Quantizes up to 8 tokens per 1024-elem chunk into an L1d-resident stack buffer
+    /// (12 KiB max, zero heap allocs) and falls back per token-tile to exact f32 on
+    /// non-finite or extreme (`> 1e30`) inputs.
+    const GemmQ8Ctx = struct {
+        x: [*]const f32,
+        w_data: [*]const u8,
+        y: [*]f32,
+        n_tok: usize,
+        n_out: usize,
+        n_in: usize,
+        row_bytes: usize,
+        dtype: DType,
+
+        fn runTile(ctx: *const GemmQ8Ctx, comptime T: usize, start: usize, end: usize, t: usize) void {
+            const n_rows = end - start;
+            const w_row_start = ctx.w_data + start * ctx.row_bytes;
+            const y_base = ctx.y + t * ctx.n_out + start;
+            const max_chunk_k = gemv_common.max_q8_chunk_blocks * gemv_common.q8_input_block_elems;
+            var xq: [T]gemv_common.XQuantChunk = undefined;
+            var k_off: usize = 0;
+            while (k_off < ctx.n_in) {
+                const chunk_k = @min(max_chunk_k, ctx.n_in - k_off);
+                var ok = true;
+                inline for (0..T) |ti| {
+                    if (!gemv_common.quantizeXToQ8Chunk(ctx.x + (t + ti) * ctx.n_in + k_off, chunk_k, &xq[ti])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    if (comptime T == 8) {
+                        gemv_kernel.gemmTiledRows(4, ctx.x + t * ctx.n_in, w_row_start, ctx.dtype, y_base, ctx.n_out, n_rows, ctx.n_in);
+                        gemv_kernel.gemmTiledRows(4, ctx.x + (t + 4) * ctx.n_in, w_row_start, ctx.dtype, y_base + 4 * ctx.n_out, ctx.n_out, n_rows, ctx.n_in);
+                    } else {
+                        gemv_kernel.gemmTiledRows(T, ctx.x + t * ctx.n_in, w_row_start, ctx.dtype, y_base, ctx.n_out, n_rows, ctx.n_in);
+                    }
+                    return;
+                }
+                callGemmQ8Chunk(T, ctx.dtype, &xq, w_row_start, ctx.row_bytes, k_off, y_base, ctx.n_out, n_rows, chunk_k, k_off == 0);
+                k_off += chunk_k;
+            }
+        }
+
+        fn runSlice(ctx: *const GemmQ8Ctx, start: usize, end: usize) void {
+            var t: usize = 0;
+            while (t + gemv_common.max_gemm_q8_tokens <= ctx.n_tok) : (t += gemv_common.max_gemm_q8_tokens) {
+                ctx.runTile(gemv_common.max_gemm_q8_tokens, start, end, t);
+            }
+            while (t + 4 <= ctx.n_tok) : (t += 4) {
+                ctx.runTile(4, start, end, t);
+            }
+            switch (ctx.n_tok - t) {
+                0 => {},
+                1 => ctx.runTile(1, start, end, t),
+                2 => ctx.runTile(2, start, end, t),
+                3 => ctx.runTile(3, start, end, t),
+                else => unreachable,
+            }
+        }
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const GemmQ8Ctx = @ptrCast(@alignCast(ctx_ptr));
+            ctx.runSlice(start, end);
         }
     };
 
@@ -1247,8 +1381,9 @@ pub const CpuBackend = struct {
     };
 
     /// GEMM: Y[n_tok x n_out] = X[n_tok x n_in] @ W[n_out x n_in]^T.
-    /// Uses Accelerate SGEMM for F32 on macOS, tiled multi-token micro-kernels
-    /// (single parallelFor barrier) for q4_0/q8_0/q4_k/q5_k/q6_k, and gemv otherwise.
+    /// Uses Accelerate SGEMM for F32 on macOS, chunked AVX2 Q8 tiled micro-kernels
+    /// (with exact f32 fallback) or f32 tiled micro-kernels for q4_0/q8_0/q4_k/q5_k/q6_k,
+    /// and gemv otherwise.
     pub fn gemm(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
         if (n_tok == 0 or n_out == 0 or n_in == 0) return;
         // Accelerate.framework: full SGEMM for F32 weights (AMX-accelerated, ~4x faster)
@@ -1263,6 +1398,31 @@ pub const CpuBackend = struct {
         if (n_tok == 1) {
             self.gemv(x, w, y, n_out, n_in);
             return;
+        }
+        if (comptime gemv_common.has_avx2) {
+            if (canUseQ8Gemm(w.dtype, n_out, n_in)) {
+                const rb = gemvRowBytes(w.dtype, n_in);
+                if (rb > 0) {
+                    var ctx = GemmQ8Ctx{
+                        .x = x,
+                        .w_data = w.data,
+                        .y = y,
+                        .n_tok = n_tok,
+                        .n_out = n_out,
+                        .n_in = n_in,
+                        .row_bytes = rb,
+                        .dtype = w.dtype,
+                    };
+                    if (self.pool) |pool| {
+                        if (n_out >= parallel_min_rows and (n_tok *| (n_out *| rb) >= parallel_min_weight_bytes or n_tok *| (n_out *| n_in) >= parallel_min_gemv_elems)) {
+                            pool.parallelFor(n_out, dynamicParallelGrain(n_out, pool.n_workers), @ptrCast(&ctx), GemmQ8Ctx.work);
+                            return;
+                        }
+                    }
+                    ctx.runSlice(0, n_out);
+                    return;
+                }
+            }
         }
         if (gemv_kernel.hasTiledGemm(w.dtype)) {
             const rb = gemvRowBytes(w.dtype, n_in);

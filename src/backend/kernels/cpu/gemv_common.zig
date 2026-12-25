@@ -74,6 +74,10 @@ pub const elem_sparse_chunk: usize = 32;
 pub const q8_input_block_elems: usize = 32;
 /// Maximum number of 32-element blocks supported by stack-allocated `XQuant` (`k <= 32768`).
 pub const max_q8_blocks: usize = 1024;
+/// Maximum number of 32-element blocks in a chunked L1d-resident `XQuantChunk` (1024 elems).
+pub const max_q8_chunk_blocks: usize = 32;
+/// Maximum number of tokens tiled together in `gemmQ*_Q8` (stack buffer: `8 * 1.5 KiB = 12 KiB`).
+pub const max_gemm_q8_tokens: usize = 8;
 /// Minimum input width `k` required to amortize on-the-fly Q8 activation quantization.
 pub const q8_min_k: usize = 256;
 /// Minimum output row count `n` required to amortize on-the-fly Q8 activation quantization.
@@ -83,25 +87,33 @@ const q8_max_abs_limit: f32 = 1.0e30;
 /// Lower bound below which a block is treated as exact zero (prevents `127.0 / max_abs` overflow).
 const q8_min_abs_limit: f32 = 1.0e-35;
 
-/// Stack-allocated quantized activation buffer for AVX2 integer dot-product GEMV.
-/// Compact SoA layout (48 KiB for `max_q8_blocks = 1024`, zero heap allocations).
-pub const XQuant = struct {
-    q: [max_q8_blocks][32]i8 align(32),
-    d: [max_q8_blocks]f32,
-    sum_i32: [max_q8_blocks]i32,
-    sum_lo: [max_q8_blocks]i32,
-    sum_hi: [max_q8_blocks]i32,
-    n_blocks: usize,
-};
+/// Stack-allocated quantized activation buffer parameterized by block capacity.
+/// Compact SoA layout (48 KiB for `max_q8_blocks = 1024`, 1.5 KiB for `max_q8_chunk_blocks = 32`).
+pub fn XQuantBuf(comptime cap: usize) type {
+    return struct {
+        q: [cap][32]i8 align(32),
+        d: [cap]f32,
+        sum_i32: [cap]i32,
+        sum_lo: [cap]i32,
+        sum_hi: [cap]i32,
+        n_blocks: usize,
+    };
+}
 
-/// Quantize `x[0..k]` into 32-element symmetric `i8` blocks clamped to `[-127, 127]`.
-/// Returns `false` when `k` is out of range, unaligned to 32, or any element is
-/// non-finite or exceeds `1e30` in magnitude (caller falls back to exact-f32).
-pub fn quantizeXToQ8(x: [*]const f32, k: usize, out: *XQuant) bool {
-    if (k < q8_min_k or k > max_q8_blocks * q8_input_block_elems or (k & (q8_input_block_elems - 1)) != 0) {
-        return false;
-    }
-    const nb = k / q8_input_block_elems;
+/// Full-width stack-allocated quantized activation buffer (`k <= 32768`, zero heap allocations).
+pub const XQuant = XQuantBuf(max_q8_blocks);
+/// L1d-resident chunked quantized activation buffer (`k_chunk <= 1024`, 1.5 KiB on stack).
+pub const XQuantChunk = XQuantBuf(max_q8_chunk_blocks);
+
+fn quantizeXBlocks(
+    x: [*]const f32,
+    nb: usize,
+    out_q: [][32]i8,
+    out_d: []f32,
+    out_sum_i32: []i32,
+    out_sum_lo: []i32,
+    out_sum_hi: []i32,
+) bool {
     const v_neg127: V8 = @splat(-127.0);
     const v_pos127: V8 = @splat(127.0);
     for (0..nb) |b| {
@@ -118,15 +130,15 @@ pub fn quantizeXToQ8(x: [*]const f32, k: usize, out: *XQuant) bool {
             return false;
         }
         if (max_abs < q8_min_abs_limit) {
-            out.q[b] = @splat(0);
-            out.d[b] = 0.0;
-            out.sum_i32[b] = 0;
-            out.sum_lo[b] = 0;
-            out.sum_hi[b] = 0;
+            out_q[b] = @splat(0);
+            out_d[b] = 0.0;
+            out_sum_i32[b] = 0;
+            out_sum_lo[b] = 0;
+            out_sum_hi[b] = 0;
             continue;
         }
         const inv_d: V8 = @splat(127.0 / max_abs);
-        out.d[b] = max_abs / 127.0;
+        out_d[b] = max_abs / 127.0;
         // Clamp to [-127, 127] so negating in `vpsignb` can never overflow i8.
         const q0: V8i32 = @intFromFloat(@max(@min(@round(x0 * inv_d), v_pos127), v_neg127));
         const q1: V8i32 = @intFromFloat(@max(@min(@round(x1 * inv_d), v_pos127), v_neg127));
@@ -134,14 +146,38 @@ pub fn quantizeXToQ8(x: [*]const f32, k: usize, out: *XQuant) bool {
         const q3: V8i32 = @intFromFloat(@max(@min(@round(x3 * inv_d), v_pos127), v_neg127));
         const s_lo = @reduce(.Add, q0 + q1);
         const s_hi = @reduce(.Add, q2 + q3);
-        out.sum_lo[b] = s_lo;
-        out.sum_hi[b] = s_hi;
-        out.sum_i32[b] = s_lo + s_hi;
-        out.q[b][0..8].* = @as(V8i8, @intCast(q0));
-        out.q[b][8..16].* = @as(V8i8, @intCast(q1));
-        out.q[b][16..24].* = @as(V8i8, @intCast(q2));
-        out.q[b][24..32].* = @as(V8i8, @intCast(q3));
+        out_sum_lo[b] = s_lo;
+        out_sum_hi[b] = s_hi;
+        out_sum_i32[b] = s_lo + s_hi;
+        out_q[b][0..8].* = @as(V8i8, @intCast(q0));
+        out_q[b][8..16].* = @as(V8i8, @intCast(q1));
+        out_q[b][16..24].* = @as(V8i8, @intCast(q2));
+        out_q[b][24..32].* = @as(V8i8, @intCast(q3));
     }
+    return true;
+}
+
+/// Quantize `x[0..k]` into 32-element symmetric `i8` blocks clamped to `[-127, 127]`.
+/// Returns `false` when `k` is out of range, unaligned to 32, or any element is
+/// non-finite or exceeds `1e30` in magnitude (caller falls back to exact-f32).
+pub fn quantizeXToQ8(x: [*]const f32, k: usize, out: *XQuant) bool {
+    if (k < q8_min_k or k > max_q8_blocks * q8_input_block_elems or (k & (q8_input_block_elems - 1)) != 0) {
+        return false;
+    }
+    const nb = k / q8_input_block_elems;
+    if (!quantizeXBlocks(x, nb, &out.q, &out.d, &out.sum_i32, &out.sum_lo, &out.sum_hi)) return false;
+    out.n_blocks = nb;
+    return true;
+}
+
+/// Quantize a chunk `x[0..k]` (`32 <= k <= 1024`, multiple of 32) into `XQuantChunk`.
+/// Returns `false` on out-of-range/unaligned `k` or any non-finite / extreme (`> 1e30`) element.
+pub fn quantizeXToQ8Chunk(x: [*]const f32, k: usize, out: *XQuantChunk) bool {
+    if (k < q8_input_block_elems or k > max_q8_chunk_blocks * q8_input_block_elems or (k & (q8_input_block_elems - 1)) != 0) {
+        return false;
+    }
+    const nb = k / q8_input_block_elems;
+    if (!quantizeXBlocks(x, nb, &out.q, &out.d, &out.sum_i32, &out.sum_lo, &out.sum_hi)) return false;
     out.n_blocks = nb;
     return true;
 }
@@ -396,6 +432,92 @@ pub inline fn gemvElem32Masked(
     }.run);
 }
 
+/// Compute a pre-quantized Q8 GEMV using `batch`-row batching, cache-line-cadence
+/// prefetch, block-sparsity skipping, and a comptime `dotBlock(R, wb, b, xq) -> [R]f32`
+/// callback. Caller guarantees `k` is a multiple of `qk_elems` matching `xq.n_blocks * 32`.
+pub inline fn gemvQ8RowLoop(
+    comptime batch: usize,
+    comptime block_bytes: usize,
+    comptime qk_elems: usize,
+    xq: *const XQuant,
+    w: [*]const u8,
+    y: [*]f32,
+    n: usize,
+    k: usize,
+    mask: *const sparsity.BlockMask,
+    comptime dotBlock: anytype,
+) void {
+    comptime {
+        std.debug.assert(qk_elems % q8_input_block_elems == 0);
+    }
+    const nb = k / qk_elems;
+    std.debug.assert(nb * (qk_elems / q8_input_block_elems) == xq.n_blocks);
+    const Ctx = struct {
+        xq: *const XQuant,
+        w: [*]const u8,
+        y: [*]f32,
+        nb: usize,
+        mask: *const sparsity.BlockMask,
+    };
+    gemvRowLoop(batch, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const row_bytes = c.nb * block_bytes;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, block_bytes);
+                if (c.mask.isSparse(b)) continue;
+                if (comptime qk_elems == q8_input_block_elems) {
+                    if (c.xq.d[b] == 0.0) continue;
+                }
+                var bp: [R][*]const u8 = undefined;
+                inline for (0..R) |r| bp[r] = rp[r] + b * block_bytes;
+                const d = dotBlock(R, bp, b, c.xq);
+                inline for (0..R) |r| acc[r] += d[r];
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
+        }
+    }.run);
+}
+
+/// Compute one chunked Q8 tiled GEMM pass for `T` tokens over `n_rows` output rows.
+/// `w` points at block `0` of row `0` in this chunk; `w_row_bytes` is the full row stride.
+/// When `first_chunk` is true, output cells are overwritten; otherwise accumulated with `+=`.
+pub inline fn gemmQ8RowLoop(
+    comptime T: usize,
+    comptime block_bytes: usize,
+    comptime qk_elems: usize,
+    xq: *const [T]XQuantChunk,
+    w: [*]const u8,
+    w_row_bytes: usize,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    chunk_k: usize,
+    first_chunk: bool,
+    comptime dotBlock: anytype,
+) void {
+    comptime {
+        std.debug.assert(qk_elems % q8_input_block_elems == 0);
+    }
+    const nb = chunk_k / qk_elems;
+    std.debug.assert(nb * (qk_elems / q8_input_block_elems) == xq[0].n_blocks);
+    for (0..n_rows) |row| {
+        const rp = w + row * w_row_bytes;
+        var acc: [T]f32 = @splat(0.0);
+        for (0..nb) |b| {
+            prefetch.weightBlockLine(rp, b, block_bytes);
+            dotBlock(T, rp + b * block_bytes, b, xq, &acc);
+        }
+        if (first_chunk) {
+            inline for (0..T) |t| y[t * y_stride + row] = acc[t];
+        } else {
+            inline for (0..T) |t| y[t * y_stride + row] += acc[t];
+        }
+    }
+}
+
 test "dotU8I8_32 and dotI8I8_32 handle full signed -128 range without saturation" {
     const w_neg128: V32i8 = @splat(-128);
     const x_neg127: V32i8 = @splat(-127);
@@ -434,6 +556,20 @@ test "quantizeXToQ8 handles zeros, bounds, and non-finite inputs" {
     try std.testing.expect(!quantizeXToQ8(&x, x.len, &xq));
     x[10] = 1.0e35;
     try std.testing.expect(!quantizeXToQ8(&x, x.len, &xq));
+}
+
+test "quantizeXToQ8Chunk accepts tail sizes and rejects invalid inputs" {
+    var xc: XQuantChunk = undefined;
+    var x: [1056]f32 = @splat(0.5);
+    try std.testing.expect(quantizeXToQ8Chunk(&x, 32, &xc));
+    try std.testing.expectEqual(@as(usize, 1), xc.n_blocks);
+    try std.testing.expect(quantizeXToQ8Chunk(&x, 1024, &xc));
+    try std.testing.expectEqual(@as(usize, 32), xc.n_blocks);
+    try std.testing.expect(!quantizeXToQ8Chunk(&x, 0, &xc));
+    try std.testing.expect(!quantizeXToQ8Chunk(&x, 48, &xc));
+    try std.testing.expect(!quantizeXToQ8Chunk(&x, 1056, &xc));
+    x[5] = std.math.nan(f32);
+    try std.testing.expect(!quantizeXToQ8Chunk(&x, 64, &xc));
 }
 
 test "unpackQ2Stride4 matches permuteXQuantStride4 layout" {

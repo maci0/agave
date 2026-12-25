@@ -128,38 +128,28 @@ pub fn gemvQ4_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
     }.run);
 }
 
+inline fn unpackQ4_0U8(bp: [*]const u8) common.V32u {
+    const raw16: common.V16u = bp[2..18].*;
+    return common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
+}
+
 /// Q4_0 GEMV using pre-quantized `XQuant` and AVX2 unsigned `vpmaddubsw` + `vpmaddwd`.
 /// Caller guarantees `k == xq.n_blocks * 32`.
 pub fn gemvQ4_0_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const nb = k / quant.quant_block_elems;
-    std.debug.assert(nb == xq.n_blocks);
-    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
-    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
-        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
-            const bpb = quant.q4_0_block_bytes;
-            const row_bytes = c.nb * bpb;
-            var acc: [R]f32 = @splat(0.0);
-            var rp: [R][*]const u8 = undefined;
-            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
-            for (0..c.nb) |b| {
-                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
-                if (c.mask.isSparse(b)) continue;
-                const xd = c.xq.d[b];
-                if (xd == 0.0) continue;
-                const xv: common.V32i8 = c.xq.q[b];
-                const bias_sum = 8 * c.xq.sum_i32[b];
-                inline for (0..R) |r| {
-                    const bp = rp[r] + b * bpb;
-                    const d = common.readF16LE(bp, 0);
-                    const raw16: common.V16u = bp[2..18].*;
-                    const w_u8 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
-                    const dot = common.dotU8I8_32(w_u8, xv);
-                    acc[r] = @mulAdd(f32, @floatFromInt(dot - bias_sum), d * xd, acc[r]);
-                }
+    common.gemvQ8RowLoop(4, quant.q4_0_block_bytes, quant.quant_block_elems, xq, w, y, n, k, mask, struct {
+        inline fn dot(comptime R: usize, bp: [R][*]const u8, b: usize, c_xq: *const common.XQuant) [R]f32 {
+            const xd = c_xq.d[b];
+            const xv: common.V32i8 = c_xq.q[b];
+            const bias_sum = 8 * c_xq.sum_i32[b];
+            var out: [R]f32 = undefined;
+            inline for (0..R) |r| {
+                const d = common.readF16LE(bp[r], 0);
+                const d_i = common.dotU8I8_32(unpackQ4_0U8(bp[r]), xv);
+                out[r] = @as(f32, @floatFromInt(d_i - bias_sum)) * (d * xd);
             }
-            inline for (0..R) |r| c.y[row + r] = acc[r];
+            return out;
         }
-    }.run);
+    }.dot);
 }
 
 /// Q4_0 GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ4_0Masked`.
@@ -185,6 +175,33 @@ pub fn gemmQ4_0Rows(
     for (0..n_rows) |row| {
         dotQ4_0Tile(1, T, x, w, y, y_stride, row, n_in, null);
     }
+}
+
+/// Chunked AVX2 Q8 tiled Q4_0 GEMM: unpacks each weight block once and reuses it across `T` tokens.
+pub fn gemmQ4_0_Q8Chunk(
+    comptime T: usize,
+    xq: *const [T]common.XQuantChunk,
+    w: [*]const u8,
+    w_row_bytes: usize,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    chunk_k: usize,
+    first_chunk: bool,
+) void {
+    common.gemmQ8RowLoop(T, quant.q4_0_block_bytes, quant.quant_block_elems, xq, w, w_row_bytes, y, y_stride, n_rows, chunk_k, first_chunk, struct {
+        inline fn dot(comptime TT: usize, bp: [*]const u8, b: usize, c_xq: *const [TT]common.XQuantChunk, acc: *[TT]f32) void {
+            const d = common.readF16LE(bp, 0);
+            const w_u8 = unpackQ4_0U8(bp);
+            inline for (0..TT) |t| {
+                const xd = c_xq[t].d[b];
+                if (xd != 0.0) {
+                    const d_i = common.dotU8I8_32(w_u8, c_xq[t].q[b]);
+                    acc[t] = @mulAdd(f32, @floatFromInt(d_i - 8 * c_xq[t].sum_i32[b]), d * xd, acc[t]);
+                }
+            }
+        }
+    }.dot);
 }
 
 test "gemvQ4_0 all zeros (nibble 8 bias cancels)" {
@@ -295,4 +312,49 @@ test "fuzz: gemvQ4_0" {
             for (y) |v| try std.testing.expect(std.math.isFinite(v));
         }
     }.f, .{});
+}
+
+test "gemmQ4_0_Q8Chunk matches gemmQ4_0Rows within 1% across chunks" {
+    const bpb = quant.q4_0_block_bytes;
+    const T = 8;
+    const n_rows = 5;
+    const n_in = 1152; // 1024 full chunk + 128 tail chunk
+    const nb = n_in / quant.quant_block_elems;
+    const rb = nb * bpb;
+    var prng = std.Random.DefaultPrng.init(0x40400001);
+    const rng = prng.random();
+
+    var w: [n_rows * rb]u8 = undefined;
+    for (0..n_rows * nb) |bi| {
+        const bp = w[bi * bpb ..][0..bpb];
+        const sc: f16 = @floatCast(0.1 + rng.float(f32) * 0.8);
+        std.mem.writeInt(u16, bp[0..2], @bitCast(sc), .little);
+        for (bp[2..]) |*b| b.* = rng.int(u8);
+    }
+    var x: [T * n_in]f32 = undefined;
+    for (&x) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.0;
+
+    var y_ref: [T * n_rows]f32 = undefined;
+    var y_q8: [T * n_rows]f32 = @splat(0.0);
+    gemmQ4_0Rows(T, &x, &w, &y_ref, n_rows, n_rows, n_in);
+
+    var k_off: usize = 0;
+    while (k_off < n_in) {
+        const chunk_k = @min(common.max_q8_chunk_blocks * common.q8_input_block_elems, n_in - k_off);
+        var xq: [T]common.XQuantChunk = undefined;
+        for (0..T) |t| try std.testing.expect(common.quantizeXToQ8Chunk(x[t * n_in + k_off ..].ptr, chunk_k, &xq[t]));
+        const b_off = k_off / quant.quant_block_elems;
+        gemmQ4_0_Q8Chunk(T, &xq, w[b_off * bpb ..].ptr, rb, &y_q8, n_rows, n_rows, chunk_k, k_off == 0);
+        k_off += chunk_k;
+    }
+
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..T * n_rows) |i| {
+        const diff: f64 = @as(f64, y_q8[i]) - @as(f64, y_ref[i]);
+        err_sq += diff * diff;
+        ref_sq += @as(f64, y_ref[i]) * @as(f64, y_ref[i]);
+    }
+    try std.testing.expect(ref_sq > 0.0);
+    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.01);
 }

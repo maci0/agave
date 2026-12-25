@@ -204,68 +204,52 @@ pub fn gemvQ6_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
 /// Unbiased unsigned `[0..63]` avoids `vpabsb`/`vpsignb` with zero saturation (`63 * 127 * 2 = 16002`).
 /// Caller guarantees `k` is a multiple of 256 matching `xq.n_blocks * 32`.
 pub fn gemvQ6_K_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
-    const bs = quant.quant_super_block_elems;
-    const nb = k / bs;
-    std.debug.assert(nb * 8 == xq.n_blocks);
-    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
-    common.gemvRowLoop(2, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
-        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
-            const bpb = quant.q6_k_block_bytes;
-            const row_bytes = c.nb * bpb;
-            const q2_mask_32: common.V32u = @splat(qh_2bit_mask);
-            const sh2_32: @Vector(32, u3) = @splat(2);
-            const sh4_32: @Vector(32, u3) = @splat(4);
-            const sh6_32: @Vector(32, u3) = @splat(6);
-            var acc: [R]f32 = @splat(0.0);
-            var rp: [R][*]const u8 = undefined;
-            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
-            for (0..c.nb) |b| {
-                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
-                if (c.mask.isSparse(b)) continue;
-                var bp: [R][*]const u8 = undefined;
-                var d: [R]f32 = undefined;
-                var d_acc: [R]f32 = @splat(0.0);
+    const q2_mask_32: common.V32u = @splat(qh_2bit_mask);
+    const sh2_32: @Vector(32, u3) = @splat(2);
+    const sh4_32: @Vector(32, u3) = @splat(4);
+    const sh6_32: @Vector(32, u3) = @splat(6);
+    common.gemvQ8RowLoop(2, quant.q6_k_block_bytes, quant.quant_super_block_elems, xq, w, y, n, k, mask, struct {
+        inline fn dot(comptime R: usize, bp: [R][*]const u8, b: usize, c_xq: *const common.XQuant) [R]f32 {
+            var d: [R]f32 = undefined;
+            var d_acc: [R]f32 = @splat(0.0);
+            inline for (0..R) |r| d[r] = common.readF16LE(bp[r], q6_k_d_offset);
+            const q8_base = b * 8;
+            inline for (0..2) |chunk| {
+                const cb = q8_base + chunk * 4;
+                const x0: common.V32i8 = c_xq.q[cb + 0];
+                const x1: common.V32i8 = c_xq.q[cb + 1];
+                const x2: common.V32i8 = c_xq.q[cb + 2];
+                const x3: common.V32i8 = c_xq.q[cb + 3];
                 inline for (0..R) |r| {
-                    bp[r] = rp[r] + b * bpb;
-                    d[r] = common.readF16LE(bp[r], q6_k_d_offset);
+                    const ql = bp[r] + chunk * q6_k_ql_chunk_bytes;
+                    const qh = bp[r] + q6_k_qh_offset + chunk * q6_k_qh_chunk_bytes;
+                    const sc: [*]const i8 = @ptrCast(bp[r] + q6_k_sc_offset + chunk * q6_k_sc_chunk_bytes);
+                    const ql0: common.V32u = ql[0..32].*;
+                    const ql1: common.V32u = ql[32..64].*;
+                    const qh32: common.V32u = qh[0..32].*;
+                    const w0: common.V32u = (ql0 & common.nib_mask_32) | ((qh32 & q2_mask_32) << sh4_32);
+                    const w1: common.V32u = (ql1 & common.nib_mask_32) | (((qh32 >> sh2_32) & q2_mask_32) << sh4_32);
+                    const w2: common.V32u = (ql0 >> sh4_32) | (((qh32 >> sh4_32) & q2_mask_32) << sh4_32);
+                    const w3: common.V32u = (ql1 >> sh4_32) | ((qh32 >> sh6_32) << sh4_32);
+                    const h0 = common.reduceHalf16(common.dotU8I8_32Vec(w0, x0));
+                    const h1 = common.reduceHalf16(common.dotU8I8_32Vec(w1, x1));
+                    const h2 = common.reduceHalf16(common.dotU8I8_32Vec(w2, x2));
+                    const h3 = common.reduceHalf16(common.dotU8I8_32Vec(w3, x3));
+                    const c0 = @as(i32, sc[0]) * (h0[0] - 32 * c_xq.sum_lo[cb + 0]) + @as(i32, sc[1]) * (h0[1] - 32 * c_xq.sum_hi[cb + 0]);
+                    const c1 = @as(i32, sc[2]) * (h1[0] - 32 * c_xq.sum_lo[cb + 1]) + @as(i32, sc[3]) * (h1[1] - 32 * c_xq.sum_hi[cb + 1]);
+                    const c2 = @as(i32, sc[4]) * (h2[0] - 32 * c_xq.sum_lo[cb + 2]) + @as(i32, sc[5]) * (h2[1] - 32 * c_xq.sum_hi[cb + 2]);
+                    const c3 = @as(i32, sc[6]) * (h3[0] - 32 * c_xq.sum_lo[cb + 3]) + @as(i32, sc[7]) * (h3[1] - 32 * c_xq.sum_hi[cb + 3]);
+                    d_acc[r] = @mulAdd(f32, @floatFromInt(c0), c_xq.d[cb + 0], d_acc[r]);
+                    d_acc[r] = @mulAdd(f32, @floatFromInt(c1), c_xq.d[cb + 1], d_acc[r]);
+                    d_acc[r] = @mulAdd(f32, @floatFromInt(c2), c_xq.d[cb + 2], d_acc[r]);
+                    d_acc[r] = @mulAdd(f32, @floatFromInt(c3), c_xq.d[cb + 3], d_acc[r]);
                 }
-                const q8_base = b * 8;
-                inline for (0..2) |chunk| {
-                    const cb = q8_base + chunk * 4;
-                    const x0: common.V32i8 = c.xq.q[cb + 0];
-                    const x1: common.V32i8 = c.xq.q[cb + 1];
-                    const x2: common.V32i8 = c.xq.q[cb + 2];
-                    const x3: common.V32i8 = c.xq.q[cb + 3];
-                    inline for (0..R) |r| {
-                        const ql = bp[r] + chunk * q6_k_ql_chunk_bytes;
-                        const qh = bp[r] + q6_k_qh_offset + chunk * q6_k_qh_chunk_bytes;
-                        const sc: [*]const i8 = @ptrCast(bp[r] + q6_k_sc_offset + chunk * q6_k_sc_chunk_bytes);
-                        const ql0: common.V32u = ql[0..32].*;
-                        const ql1: common.V32u = ql[32..64].*;
-                        const qh32: common.V32u = qh[0..32].*;
-                        const w0: common.V32u = (ql0 & common.nib_mask_32) | ((qh32 & q2_mask_32) << sh4_32);
-                        const w1: common.V32u = (ql1 & common.nib_mask_32) | (((qh32 >> sh2_32) & q2_mask_32) << sh4_32);
-                        const w2: common.V32u = (ql0 >> sh4_32) | (((qh32 >> sh4_32) & q2_mask_32) << sh4_32);
-                        const w3: common.V32u = (ql1 >> sh4_32) | ((qh32 >> sh6_32) << sh4_32);
-                        const h0 = common.reduceHalf16(common.dotU8I8_32Vec(w0, x0));
-                        const h1 = common.reduceHalf16(common.dotU8I8_32Vec(w1, x1));
-                        const h2 = common.reduceHalf16(common.dotU8I8_32Vec(w2, x2));
-                        const h3 = common.reduceHalf16(common.dotU8I8_32Vec(w3, x3));
-                        const c0 = @as(i32, sc[0]) * (h0[0] - 32 * c.xq.sum_lo[cb + 0]) + @as(i32, sc[1]) * (h0[1] - 32 * c.xq.sum_hi[cb + 0]);
-                        const c1 = @as(i32, sc[2]) * (h1[0] - 32 * c.xq.sum_lo[cb + 1]) + @as(i32, sc[3]) * (h1[1] - 32 * c.xq.sum_hi[cb + 1]);
-                        const c2 = @as(i32, sc[4]) * (h2[0] - 32 * c.xq.sum_lo[cb + 2]) + @as(i32, sc[5]) * (h2[1] - 32 * c.xq.sum_hi[cb + 2]);
-                        const c3 = @as(i32, sc[6]) * (h3[0] - 32 * c.xq.sum_lo[cb + 3]) + @as(i32, sc[7]) * (h3[1] - 32 * c.xq.sum_hi[cb + 3]);
-                        d_acc[r] = @mulAdd(f32, @floatFromInt(c0), c.xq.d[cb + 0], d_acc[r]);
-                        d_acc[r] = @mulAdd(f32, @floatFromInt(c1), c.xq.d[cb + 1], d_acc[r]);
-                        d_acc[r] = @mulAdd(f32, @floatFromInt(c2), c.xq.d[cb + 2], d_acc[r]);
-                        d_acc[r] = @mulAdd(f32, @floatFromInt(c3), c.xq.d[cb + 3], d_acc[r]);
-                    }
-                }
-                inline for (0..R) |r| acc[r] = @mulAdd(f32, d_acc[r], d[r], acc[r]);
             }
-            inline for (0..R) |r| c.y[row + r] = acc[r];
+            var out: [R]f32 = undefined;
+            inline for (0..R) |r| out[r] = d_acc[r] * d[r];
+            return out;
         }
-    }.run);
+    }.dot);
 }
 
 /// Q6_K GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ6_KMasked`.
@@ -290,6 +274,56 @@ pub fn gemmQ6_KRows(
     for (0..n_rows) |row| {
         dotQ6_KTile(1, T, x, w, y, y_stride, row, n_in, null);
     }
+}
+
+/// Chunked AVX2 Q8 tiled Q6_K GEMM: unpacks each super-block once and reuses it across `T` tokens.
+pub fn gemmQ6_K_Q8Chunk(
+    comptime T: usize,
+    xq: *const [T]common.XQuantChunk,
+    w: [*]const u8,
+    w_row_bytes: usize,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    chunk_k: usize,
+    first_chunk: bool,
+) void {
+    const q2_mask_32: common.V32u = @splat(qh_2bit_mask);
+    const sh2_32: @Vector(32, u3) = @splat(2);
+    const sh4_32: @Vector(32, u3) = @splat(4);
+    const sh6_32: @Vector(32, u3) = @splat(6);
+    common.gemmQ8RowLoop(T, quant.q6_k_block_bytes, quant.quant_super_block_elems, xq, w, w_row_bytes, y, y_stride, n_rows, chunk_k, first_chunk, struct {
+        inline fn dot(comptime TT: usize, bp: [*]const u8, b: usize, c_xq: *const [TT]common.XQuantChunk, acc: *[TT]f32) void {
+            const d = common.readF16LE(bp, q6_k_d_offset);
+            const q8_base = b * 8;
+            inline for (0..2) |chunk| {
+                const cb = q8_base + chunk * 4;
+                const ql = bp + chunk * q6_k_ql_chunk_bytes;
+                const qh = bp + q6_k_qh_offset + chunk * q6_k_qh_chunk_bytes;
+                const sc: [*]const i8 = @ptrCast(bp + q6_k_sc_offset + chunk * q6_k_sc_chunk_bytes);
+                const ql0: common.V32u = ql[0..32].*;
+                const ql1: common.V32u = ql[32..64].*;
+                const qh32: common.V32u = qh[0..32].*;
+                const ws = [4]common.V32u{
+                    (ql0 & common.nib_mask_32) | ((qh32 & q2_mask_32) << sh4_32),
+                    (ql1 & common.nib_mask_32) | (((qh32 >> sh2_32) & q2_mask_32) << sh4_32),
+                    (ql0 >> sh4_32) | (((qh32 >> sh4_32) & q2_mask_32) << sh4_32),
+                    (ql1 >> sh4_32) | ((qh32 >> sh6_32) << sh4_32),
+                };
+                inline for (0..TT) |t| {
+                    inline for (0..4) |j| {
+                        const xd = c_xq[t].d[cb + j];
+                        if (xd != 0.0) {
+                            const h = common.reduceHalf16(common.dotU8I8_32Vec(ws[j], c_xq[t].q[cb + j]));
+                            const c_j = @as(i32, sc[j * 2]) * (h[0] - 32 * c_xq[t].sum_lo[cb + j]) +
+                                @as(i32, sc[j * 2 + 1]) * (h[1] - 32 * c_xq[t].sum_hi[cb + j]);
+                            acc[t] = @mulAdd(f32, @floatFromInt(c_j), xd * d, acc[t]);
+                        }
+                    }
+                }
+            }
+        }
+    }.dot);
 }
 
 test "gemvQ6_K all zeros" {
@@ -383,4 +417,50 @@ test "fuzz: gemvQ6_K" {
             for (y) |v| try std.testing.expect(std.math.isFinite(v));
         }
     }.f, .{});
+}
+
+test "gemmQ6_K_Q8Chunk matches gemmQ6_KRows within 1% across chunks" {
+    const bpb = quant.q6_k_block_bytes;
+    const bs = quant.quant_super_block_elems;
+    const T = 4;
+    const n_rows = 4;
+    const n_in = 1280; // 1024 full chunk + 256 tail chunk
+    const nb = n_in / bs;
+    const rb = nb * bpb;
+    var prng = std.Random.DefaultPrng.init(0x666B0001);
+    const rng = prng.random();
+
+    var w: [n_rows * rb]u8 = undefined;
+    for (0..n_rows * nb) |bi| {
+        const bp = w[bi * bpb ..][0..bpb];
+        for (bp[0..q6_k_d_offset]) |*b| b.* = rng.int(u8);
+        const d: f16 = @floatCast(0.05 + rng.float(f32) * 0.4);
+        std.mem.writeInt(u16, bp[q6_k_d_offset..][0..2], @bitCast(d), .little);
+    }
+    var x: [T * n_in]f32 = undefined;
+    for (&x) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.0;
+
+    var y_ref: [T * n_rows]f32 = undefined;
+    var y_q8: [T * n_rows]f32 = @splat(0.0);
+    gemmQ6_KRows(T, &x, &w, &y_ref, n_rows, n_rows, n_in);
+
+    var k_off: usize = 0;
+    while (k_off < n_in) {
+        const chunk_k = @min(common.max_q8_chunk_blocks * common.q8_input_block_elems, n_in - k_off);
+        var xq: [T]common.XQuantChunk = undefined;
+        for (0..T) |t| try std.testing.expect(common.quantizeXToQ8Chunk(x[t * n_in + k_off ..].ptr, chunk_k, &xq[t]));
+        const b_off = k_off / bs;
+        gemmQ6_K_Q8Chunk(T, &xq, w[b_off * bpb ..].ptr, rb, &y_q8, n_rows, n_rows, chunk_k, k_off == 0);
+        k_off += chunk_k;
+    }
+
+    var err_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..T * n_rows) |i| {
+        const diff: f64 = @as(f64, y_q8[i]) - @as(f64, y_ref[i]);
+        err_sq += diff * diff;
+        ref_sq += @as(f64, y_ref[i]) * @as(f64, y_ref[i]);
+    }
+    try std.testing.expect(ref_sq > 0.0);
+    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.01);
 }
