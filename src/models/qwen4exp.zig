@@ -164,8 +164,6 @@ pub fn pleRowIndices(
 
 /// Qwen3.8-Flash-Next hybrid MoE with hyper-connections, GDN, QSA, and PLE.
 pub const Qwen4ExpModel = struct {
-    const NormCacheEntry = model_mod.NormCacheEntry;
-
     /// Errors `init` returns.
     pub const InitError = Allocator.Error || error{ MissingTensor, InvalidModelConfig };
 
@@ -285,8 +283,7 @@ pub const Qwen4ExpModel = struct {
     /// Empty unless `batchSupported`; then `forwardBatch` and `prefill` batch.
     bt: Batch = .{},
 
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
 
     cancelled: std.atomic.Value(bool) = .init(false),
     kv_type_k: kv_quant.KvQuantType = .f32,
@@ -296,12 +293,7 @@ pub const Qwen4ExpModel = struct {
     // DFlash2 feature capture (`setCaptureLayers`). Empty ids = off.
     /// Target layer ids; the tap for id `l` is layer `l + 1`'s hc_attn mix
     /// output (the 2048-wide attention input built from the streams after `l`).
-    capture_ids: []u32 = &.{},
-    /// [n_capture][capture_cap][n_embd] f16, slot = position % capture_cap.
-    capture_ring: []f16 = &.{},
-    capture_cap: usize = 0,
-    /// Complete captures cover positions [kv_seq_len - capture_count, kv_seq_len).
-    capture_count: usize = 0,
+    capture: model_mod.CaptureRing = .{},
     /// Backend-visible [n_capture][batch_cap][n_embd] f32 the taps copy into
     /// on the GPU; drained into the ring after the step's final sync.
     capture_stage: []u8 = &.{},
@@ -473,25 +465,14 @@ pub const Qwen4ExpModel = struct {
     /// f32 view of a norm weight: the tensor itself when it is f32, else the
     /// copy `warmNormCache` converted at init. Never allocates.
     fn normAsF32(self: *const Qwen4ExpModel, t: TensorInfo) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-        @panic("qwen4exp: norm weight missing from the init-time cache");
+        return self.norm_cache.get(t, null, "qwen4exp: norm weight missing from the init-time cache");
     }
 
     fn cacheNorm(self: *Qwen4ExpModel, t: TensorInfo, n: usize) InitError!void {
-        if (t.dtype == .f32) return;
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return;
-        }
-        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
-        const buf = try self.allocator.alloc(f32, n);
-        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
+        self.norm_cache.cache(self.allocator, t, n, false) catch |err| switch (err) {
+            error.NormCacheFull => return error.InvalidModelConfig,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     /// Convert every non-f32 norm weight `step` reads, so token generation
@@ -896,7 +877,7 @@ pub const Qwen4ExpModel = struct {
         if (self.qsa_k.len > 0) a.free(self.qsa_k);
         if (self.qsa_v.len > 0) a.free(self.qsa_v);
         if (self.qsa_idx_k.len > 0) a.free(self.qsa_idx_k);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| a.free(entry.data);
+        self.norm_cache.deinit(a);
         self.freeBatch();
         self.clearCapture();
     }
@@ -918,7 +899,7 @@ pub const Qwen4ExpModel = struct {
     pub fn resetCache(self: *Qwen4ExpModel) void {
         self.bt.ckpt_n = 0;
         self.kv_seq_len = 0;
-        self.capture_count = 0;
+        self.capture.count = 0;
         @memset(self.ple_tok_hist, ple_null_tok);
         @memset(self.ple_conv_hist, 0);
         for (self.conv_states) |s| if (s.len > 0) @memset(s, 0);
@@ -1439,22 +1420,9 @@ pub const Qwen4ExpModel = struct {
         const rw = try self.layerT(li, "ffn_gate_inp.weight");
         self.gemvW(self.hidden2.ptr, rw, self.router_logits.ptr, n_exp, e);
         self.be.sync();
-        const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
-        var sum_e: f32 = 0.0;
-        for (0..n_exp) |i| {
-            self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
-            sum_e += self.router_logits[i];
-        }
-        const inv = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-        for (0..n_exp) |i| self.router_logits[i] *= inv;
-
         var top_experts: [max_active_experts]usize = undefined;
         var top_scores: [max_active_experts]f32 = undefined;
-        math_ops.topKExperts(self.router_logits[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
-        var sel_sum: f32 = 0.0;
-        for (0..n_active) |i| sel_sum += top_scores[i];
-        const inv_sel = if (sel_sum > 0.0) 1.0 / sel_sum else 0.0;
-        for (0..n_active) |i| top_scores[i] *= inv_sel;
+        model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
 
         const gate_exps = try self.layerT(li, "ffn_gate_exps.weight");
         const up_exps = try self.layerT(li, "ffn_up_exps.weight");
@@ -2057,43 +2025,31 @@ pub const Qwen4ExpModel = struct {
     /// configuration; empty `ids` or zero `capacity` turns capture off.
     /// Errors: `InvalidModelConfig` on bad ids, `OutOfMemory`.
     pub fn setCaptureLayers(self: *Qwen4ExpModel, ids: []const u32, capacity: usize) !void {
+        const a = self.allocator;
         self.clearCapture();
-        if (ids.len == 0 or capacity == 0) return;
-        for (ids, 0..) |id, i| {
-            if (id + 1 >= self.n_layers or (i > 0 and id <= ids[i - 1])) {
+        const active = self.capture.configure(a, ids, capacity, self.n_embd, self.n_layers -| 1) catch |err| switch (err) {
+            error.InvalidCaptureIds => {
                 std.log.err("qwen4exp: capture layer ids must be sorted, unique, < n_layers - 1 (got {any})", .{ids});
                 return error.InvalidModelConfig;
-            }
-        }
-        const a = self.allocator;
-        const e: usize = self.n_embd;
-        const owned = try a.dupe(u32, ids);
-        errdefer a.free(owned);
-        const ring = try a.alloc(f16, ids.len * capacity * e);
-        errdefer a.free(ring);
-        const stage = try self.be.allocKvSlice(a, ids.len * batch_cap * e * @sizeOf(f32));
-        self.capture_ids = owned;
-        self.capture_ring = ring;
-        self.capture_cap = capacity;
-        self.capture_stage = stage;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (!active) return;
+        errdefer self.capture.clear(a);
+        self.capture_stage = try self.be.allocKvSlice(a, ids.len * batch_cap * self.n_embd * @sizeOf(f32));
         std.log.info("qwen4exp: capturing DFlash2 features at layers {any} (window {d})", .{ ids, capacity });
     }
 
     fn clearCapture(self: *Qwen4ExpModel) void {
         const a = self.allocator;
-        if (self.capture_ids.len > 0) a.free(self.capture_ids);
-        if (self.capture_ring.len > 0) a.free(self.capture_ring);
+        self.capture.clear(a);
         if (self.capture_stage.len > 0) self.be.freeKvSlice(a, self.capture_stage);
-        self.capture_ids = &.{};
-        self.capture_ring = &.{};
         self.capture_stage = &.{};
-        self.capture_cap = 0;
-        self.capture_count = 0;
     }
 
     /// First position with a complete capture.
     pub fn captureBegin(self: *const Qwen4ExpModel) usize {
-        return self.kv_seq_len -| self.capture_count;
+        return self.capture.begin(self.kv_seq_len);
     }
 
     /// One past the newest captured position.
@@ -2104,19 +2060,13 @@ pub const Qwen4ExpModel = struct {
     /// Write the features for `pos` in [captureBegin, captureEnd) to `dst`
     /// ([n_capture * n_embd] f32, ordered like the capture ids).
     pub fn readFeatures(self: *const Qwen4ExpModel, pos: usize, dst: []f32) void {
-        std.debug.assert(pos >= self.captureBegin() and pos < self.captureEnd());
-        const e: usize = self.n_embd;
-        const slot = pos % self.capture_cap;
-        for (0..self.capture_ids.len) |ci| {
-            const src = self.capture_ring[(ci * self.capture_cap + slot) * e ..][0..e];
-            for (dst[ci * e ..][0..e], src) |*d, s| d.* = s;
-        }
+        self.capture.read(self.captureBegin(), self.captureEnd(), pos, self.n_embd, dst);
     }
 
     /// Capture index whose tap is layer `li`, or null.
     fn captureSlot(self: *const Qwen4ExpModel, li: u32) ?usize {
-        if (li == 0 or self.capture_ids.len == 0) return null;
-        return std.mem.findScalar(u32, self.capture_ids, li - 1);
+        if (li == 0) return null;
+        return self.capture.findSlot(li - 1);
     }
 
     fn captureStage(self: *Qwen4ExpModel, ci: usize, t: usize) [*]f32 {
@@ -2144,18 +2094,17 @@ pub const Qwen4ExpModel = struct {
     /// Move `n` staged tokens at positions `base..` into the ring. Call
     /// after the sync that finishes the step.
     fn commitCapture(self: *Qwen4ExpModel, base: usize, n: usize) void {
-        if (self.capture_ids.len == 0) return;
+        if (self.capture.ids.len == 0) return;
         const e: usize = self.n_embd;
         for (0..n) |t| {
-            const slot = (base + t) % self.capture_cap;
-            for (0..self.capture_ids.len) |ci| {
-                const dst = self.capture_ring[(ci * self.capture_cap + slot) * e ..][0..e];
+            for (0..self.capture.ids.len) |ci| {
+                const dst = self.capture.slotSlice(ci, base + t, e);
                 for (dst, self.captureStage(ci, t)[0..e]) |*d, s| d.* = @floatCast(s);
             }
         }
         // Every position below kv_seq_len was captured when it ran; a rewind
         // keeps them and the re-run overwrites the same slots.
-        self.capture_count = @min(self.capture_count + n, self.capture_cap);
+        self.capture.count = @min(self.capture.count + n, self.capture.cap);
     }
 };
 

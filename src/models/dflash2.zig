@@ -1109,10 +1109,6 @@ pub const DFlash2Model = struct {
         quant.dequantToF32(out, row_ptr, t.dtype, rank);
     }
 
-    fn makeOp(self: *const DFlash2Model, t: TensorInfo, y: [*]f32, n: usize) backend_mod.GemvOp {
-        return model_mod.makeGemvOp(self.fmt, t, y, n, 0);
-    }
-
     /// y[r] = W . x[r] for `rows` contiguous rows (x rows `k` apart, y rows
     /// `n` apart) in one weight pass through `be.gemm`. MLX and NVFP4 weights
     /// need `dispatchGemv`'s companion tensors, so they loop it per row.

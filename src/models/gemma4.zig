@@ -128,8 +128,6 @@ const default_ple_dim: u32 = 0;
 /// PLE combination scale: 1/sqrt(2).
 const ple_combination_scale: f32 = 1.0 / @sqrt(2.0);
 
-const NormCacheEntry = model_mod.NormCacheEntry;
-
 /// MLX companion tensor pointers (scales + biases).
 const MlxCompanion = struct { scales: [*]const u8, biases: [*]const u8, group_size: u32 = 64 };
 
@@ -218,8 +216,7 @@ pub const Gemma4Model = struct {
     // ── Norm weight + MLX companion caches ───────────────────────
     norm_add_one: bool,
     mlx_bits: u32 = 4,
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
     mlx_cc_keys: [mlx_companion_cache_size]usize = @splat(0),
     mlx_cc_vals: [mlx_companion_cache_size]MlxCompanion = undefined,
 
@@ -861,32 +858,8 @@ pub const Gemma4Model = struct {
 
         // PagedKvCache still needed for Model vtable (ensureKvBlock, resetKvCache)
         // but actual KV data goes through layer_keys/layer_values.
-        if (tiered_cache) |tc| {
-            var ta = TieredBlockAllocator.init(tc, allocator);
-            self.seq_table = try ta.allocateSeqTable(nl);
-            errdefer ta.freeSeqTable(&self.seq_table);
-            try ta.appendBlock(&self.seq_table);
-            self.tiered_block_allocator = ta;
-        } else {
-            const paged_block_size: u16 = 256;
-            const blocks_per_layer = @divCeil(max_sl, paged_block_size);
-            const num_blocks = nl * blocks_per_layer;
-            const block_size = paged_block_size;
-            self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim_for_cache, num_blocks, block_size);
-            errdefer self.paged_cache.deinit();
-            self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
-            self.seq_table = try self.block_allocator.allocateSeqTable(nl);
-            errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
-        }
-        errdefer {
-            if (self.tiered_block_allocator) |*ta| {
-                ta.freeSeqTable(&self.seq_table);
-            } else {
-                self.block_allocator.freeSeqTable(&self.seq_table);
-                self.paged_cache.deinit();
-            }
-        }
+        try model_mod.initKvCache(&self, allocator, nl, kv_dim_for_cache, max_sl, tiered_cache);
+        errdefer model_mod.deinitKvCache(&self);
 
         // ── Working buffer allocation ────────────────────────────
         self.hidden = try allocator.alloc(f32, n_embd);
@@ -996,13 +969,8 @@ pub const Gemma4Model = struct {
         }
         if (self.layer_keys.len > 0) self.allocator.free(self.layer_keys);
         if (self.layer_values.len > 0) self.allocator.free(self.layer_values);
-        if (self.tiered_block_allocator) |*ta| {
-            ta.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        }
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
+        model_mod.deinitKvCache(self);
+        self.norm_cache.deinit(self.allocator);
         if (self.ple_gate_buf.len > 0) self.allocator.free(self.ple_gate_buf);
         if (self.ple_combined.len > 0) self.allocator.free(self.ple_combined);
         if (self.image_hidden.len > 0) self.allocator.free(self.image_hidden);
@@ -1442,66 +1410,31 @@ pub const Gemma4Model = struct {
             // the backend's fused kernel, so there is no longer a reason to
             // skip the window for small heads and attend to the whole
             // sequence instead.
-            if (!is_global and self.sliding_window > 0) {
-                const win: usize = @min(sl, self.sliding_window);
-                const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-                attn_ops.scaledDotProductAttentionWindowed(
-                    self.q_buf.ptr,
-                    kv_keys_bytes,
-                    kv_values_bytes,
-                    self.k_buf[0..kv_dim],
-                    self.v_buf[0..kv_dim],
-                    self.attn_out.ptr,
-                    self.scores.ptr,
-                    nh,
-                    nkv,
-                    hd,
-                    pos,
-                    scale,
-                    self.be,
-                    .{ .start = start, .len = win },
-                    .f32,
-                    .f32,
-                );
-            } else if (hd > gpu_sdpa_max_head_dim) {
-                attn_ops.scaledDotProductAttentionWindowed(
-                    self.q_buf.ptr,
-                    kv_keys_bytes,
-                    kv_values_bytes,
-                    self.k_buf[0..kv_dim],
-                    self.v_buf[0..kv_dim],
-                    self.attn_out.ptr,
-                    self.scores.ptr,
-                    nh,
-                    nkv,
-                    hd,
-                    pos,
-                    scale,
-                    self.be,
-                    .{ .start = 0, .len = sl },
-                    .f32,
-                    .f32,
-                );
-            } else {
-                attn_ops.scaledDotProductAttentionWindowed(
-                    self.q_buf.ptr,
-                    kv_keys_bytes,
-                    kv_values_bytes,
-                    self.k_buf[0..kv_dim],
-                    self.v_buf[0..kv_dim],
-                    self.attn_out.ptr,
-                    self.scores.ptr,
-                    nh,
-                    nkv,
-                    hd,
-                    pos,
-                    scale,
-                    self.be,
-                    null,
-                    .f32,
-                    .f32,
-                );
-            }
+            const window: ?attn_ops.Window = if (!is_global and self.sliding_window > 0) .{
+                .start = if (sl > self.sliding_window) sl - self.sliding_window else 0,
+                .len = @min(sl, self.sliding_window),
+            } else if (hd > gpu_sdpa_max_head_dim) .{
+                .start = 0,
+                .len = sl,
+            } else null;
+            attn_ops.scaledDotProductAttentionWindowed(
+                self.q_buf.ptr,
+                kv_keys_bytes,
+                kv_values_bytes,
+                self.k_buf[0..kv_dim],
+                self.v_buf[0..kv_dim],
+                self.attn_out.ptr,
+                self.scores.ptr,
+                nh,
+                nkv,
+                hd,
+                pos,
+                scale,
+                self.be,
+                window,
+                .f32,
+                .f32,
+            );
 
             // Copy attention output to pf_attn_out
             self.be.sync();
@@ -2225,95 +2158,40 @@ pub const Gemma4Model = struct {
         // layer that has compacted, the part of the image older than the
         // window is gone, which is what a sliding layer can see anyway.
         const image_local_end = self.image_batch_end -| self.kvBase(li);
-        if (self.non_causal_attn and image_local_end > 0) {
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf[0..kv_dim],
-                self.v_buf[0..kv_dim],
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                kv_pos,
-                scale,
-                self.be,
-                .{ .start = 0, .len = image_local_end },
-                .f32,
-                .f32,
-            );
-        } else if (!is_global and self.sliding_window > 0) {
+        const window: ?attn_ops.Window = if (self.non_causal_attn and image_local_end > 0) .{
+            .start = 0,
+            .len = image_local_end,
+        } else if (!is_global and self.sliding_window > 0) .{
             // Every sliding-window layer takes the window now, whatever the
-            // head dim. Small heads used to fall through to an unwindowed
-            // backend SDPA, so the layer attended to the whole sequence once
-            // it grew past the window; the CPU windowed loop was avoided
-            // because it is wrong for 12B GQA (nkv=8).
-            // `scaledDotProductAttention` now serves a window that ends at
-            // the current position from the backend's fused kernel on a
-            // shifted cache base, so neither workaround is needed.
-            const win: usize = @min(sl, self.sliding_window);
-            const start: usize = if (sl > self.sliding_window) sl - self.sliding_window else 0;
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf[0..kv_dim],
-                self.v_buf[0..kv_dim],
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                kv_pos,
-                scale,
-                self.be,
-                .{ .start = start, .len = win },
-                .f32,
-                .f32,
-            );
-        } else if (hd > gpu_sdpa_max_head_dim) {
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf[0..kv_dim],
-                self.v_buf[0..kv_dim],
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                kv_pos,
-                scale,
-                self.be,
-                .{ .start = 0, .len = sl },
-                .f32,
-                .f32,
-            );
-        } else {
-            // KV lives in layer_keys/layer_values, never in the paged blocks
-            // (those only back the vtable's block bookkeeping).
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf[0..kv_dim],
-                self.v_buf[0..kv_dim],
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                kv_pos,
-                scale,
-                self.be,
-                null,
-                .f32,
-                .f32,
-            );
-        }
+            // head dim. `scaledDotProductAttention` serves a window ending at
+            // the current position from the backend's fused kernel on a shifted
+            // cache base.
+            .start = if (sl > self.sliding_window) sl - self.sliding_window else 0,
+            .len = @min(sl, self.sliding_window),
+        } else if (hd > gpu_sdpa_max_head_dim) .{
+            .start = 0,
+            .len = sl,
+        } else null;
+        // KV lives in layer_keys/layer_values, never in the paged blocks
+        // (those only back the vtable's block bookkeeping).
+        attn_ops.scaledDotProductAttentionWindowed(
+            self.q_buf.ptr,
+            kv_keys_bytes,
+            kv_values_bytes,
+            self.k_buf[0..kv_dim],
+            self.v_buf[0..kv_dim],
+            self.attn_out.ptr,
+            self.scores.ptr,
+            nh,
+            nkv,
+            hd,
+            kv_pos,
+            scale,
+            self.be,
+            window,
+            .f32,
+            .f32,
+        );
         self.perf.end(.sdpa, t);
 
         // 6. Output projection + post-attention norm + residual
@@ -2604,99 +2482,58 @@ pub const Gemma4Model = struct {
 
             // Expert input is hidden2 (pre-normed with pre_ffw_norm_2)
             var used_fused_kernel = false;
-            if (has_fused) {
+            const slice: struct { gate: [*]const u8, up: [*]const u8, dtype: format_mod.DType } = if (has_fused) blk: {
                 const fused_t = fused_gate_up.?;
                 const data = fused_t.data_ptr + ei * fused_stride;
                 const row_bytes = expertRowBytes(fused_t, 2 * ff, self.n_embd);
-                const gate_data = data;
-                const up_data = data + ff * row_bytes;
+                break :blk .{ .gate = data, .up = data + ff * row_bytes, .dtype = fused_t.dtype };
+            } else .{
+                .gate = gate_exps.?.data_ptr + ei * gate_stride,
+                .up = up_exps.?.data_ptr + ei * up_stride,
+                .dtype = gate_exps.?.dtype,
+            };
+            const gate_data = slice.gate;
+            const up_data = slice.up;
+            const dtype = slice.dtype;
 
-                if (self.megakernel_enabled and (fused_t.dtype == .q4_k or fused_t.dtype == .q5_k or fused_t.dtype == .q6_k or fused_t.dtype == .q4_0 or fused_t.dtype == .q8_0)) {
-                    switch (self.be) {
-                        inline else => |be| {
-                            if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
-                                switch (fused_t.dtype) {
-                                    .q8_0 => {
-                                        be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K")) {
-                                        be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K")) {
-                                        be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K")) {
-                                        be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40")) {
-                                        be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    else => {},
-                                }
+            if (self.megakernel_enabled and (dtype == .q4_k or dtype == .q5_k or dtype == .q6_k or dtype == .q4_0 or dtype == .q8_0)) {
+                switch (self.be) {
+                    inline else => |be| {
+                        if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
+                            switch (dtype) {
+                                .q8_0 => {
+                                    be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
+                                    used_fused_kernel = true;
+                                },
+                                .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K")) {
+                                    be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
+                                    used_fused_kernel = true;
+                                },
+                                .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K")) {
+                                    be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
+                                    used_fused_kernel = true;
+                                },
+                                .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K")) {
+                                    be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
+                                    used_fused_kernel = true;
+                                },
+                                .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40")) {
+                                    be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
+                                    used_fused_kernel = true;
+                                },
+                                else => {},
                             }
-                        },
-                    }
+                        }
+                    },
                 }
-                if (!used_fused_kernel) {
-                    // Batch gate+up into single thread pool dispatch
-                    const ops = [_]backend_mod.GemvOp{
-                        .{ .w = .{ .data = gate_data, .dtype = fused_t.dtype }, .y = self.ff_buf.ptr, .n = ff },
-                        .{ .w = .{ .data = up_data, .dtype = fused_t.dtype }, .y = self.ff_buf2.ptr, .n = ff },
-                    };
-                    self.be.gemvMulti(self.hidden2.ptr, &ops, e);
-                }
-            } else {
-                // Separate gate/up expert tensors (GGUF path)
-                const gate_data = gate_exps.?.data_ptr + ei * gate_stride;
-                const up_data = up_exps.?.data_ptr + ei * up_stride;
-                const dtype = gate_exps.?.dtype;
-
-                if (self.megakernel_enabled and (dtype == .q4_k or dtype == .q5_k or dtype == .q6_k or dtype == .q4_0 or dtype == .q8_0)) {
-                    switch (self.be) {
-                        inline else => |be| {
-                            if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ8")) {
-                                switch (dtype) {
-                                    .q8_0 => {
-                                        be.fusedFfnGateUpGeluQ8(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q4_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ4K")) {
-                                        be.fusedFfnGateUpGeluQ4K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q5_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ5K")) {
-                                        be.fusedFfnGateUpGeluQ5K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q6_k => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ6K")) {
-                                        be.fusedFfnGateUpGeluQ6K(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    .q4_0 => if (comptime @hasDecl(@TypeOf(be.*), "fusedFfnGateUpGeluQ40")) {
-                                        be.fusedFfnGateUpGeluQ40(self.hidden2.ptr, gate_data, up_data, self.ff_buf.ptr, ff, e);
-                                        used_fused_kernel = true;
-                                    },
-                                    else => {},
-                                }
-                            }
-                        },
-                    }
-                }
-                if (!used_fused_kernel) {
-                    // Batch gate+up into single thread pool dispatch
-                    const gate_d = gate_exps.?.data_ptr + ei * gate_stride;
-                    const up_d = up_exps.?.data_ptr + ei * up_stride;
-                    const ops = [_]backend_mod.GemvOp{
-                        .{ .w = .{ .data = gate_d, .dtype = dtype }, .y = self.ff_buf.ptr, .n = ff },
-                        .{ .w = .{ .data = up_d, .dtype = dtype }, .y = self.ff_buf2.ptr, .n = ff },
-                    };
-                    self.be.gemvMulti(self.hidden2.ptr, &ops, e);
-                }
+            }
+            if (!used_fused_kernel) {
+                // Batch gate+up into single thread pool dispatch
+                const ops = [_]backend_mod.GemvOp{
+                    .{ .w = .{ .data = gate_data, .dtype = dtype }, .y = self.ff_buf.ptr, .n = ff },
+                    .{ .w = .{ .data = up_data, .dtype = dtype }, .y = self.ff_buf2.ptr, .n = ff },
+                };
+                self.be.gemvMulti(self.hidden2.ptr, &ops, e);
             }
             // GELU activation on gate, then element-wise multiply with up
             // (skip when fused kernel already includes geluMul)
@@ -2832,30 +2669,8 @@ pub const Gemma4Model = struct {
     /// Get norm weights as f32 pointer. Caches converted weights on first access
     /// so subsequent tokens return a stable pointer with zero work and no GPU syncs.
     fn normAsF32(self: *Gemma4Model, t: TensorInfo, n: usize) [*]const f32 {
-        const needs_convert = t.dtype == .bf16 or self.norm_add_one;
-        if (!needs_convert) return @ptrCast(@alignCast(t.data_ptr));
-
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-
-        // Cache miss: allocate, convert, and store permanently.
-        // Guard capacity before allocating to avoid leaking uncached buffers.
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
-        const offset: f32 = if (self.norm_add_one) 1.0 else 0.0;
-        if (t.dtype == .bf16) {
-            const src: [*]const u16 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |i| buf[i] = quant.bf16ToF32(src[i]) + offset;
-        } else {
-            const src: [*]const f32 = @ptrCast(@alignCast(t.data_ptr));
-            for (0..n) |i| buf[i] = src[i] + offset;
-        }
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        if (t.dtype != .bf16 and !self.norm_add_one) return @ptrCast(@alignCast(t.data_ptr));
+        return self.norm_cache.getOrInsertPanic(self.allocator, t, n, self.norm_add_one);
     }
 
     fn embLookup(self: *Gemma4Model, tok: u32) void {

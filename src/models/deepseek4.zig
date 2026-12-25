@@ -82,8 +82,6 @@ const mtp_sparse_v_threshold: f32 = 1e-7;
 /// Added to the MTP softmax denominator so an all-underflow row stays finite.
 const mtp_softmax_eps: f32 = 1e-10;
 
-const NormCacheEntry = struct { key: usize, data: []f32 };
-
 /// Sparse V threshold: skip V dequant+accumulation for positions where softmax
 /// weight is below this value. At 1e-6, skipped positions contribute < 0.0001%
 /// to the output, zero measured PPL impact. Matches attention.zig threshold.
@@ -445,8 +443,7 @@ pub const Ds4Model = struct {
     pf_positions: []u32 = &.{},
 
     // Norm weight cache (dequantized to f32)
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
     name_buf: [name_buf_size]u8 = undefined,
 
     /// Initialize the model from GGUF format metadata and allocate all working buffers.
@@ -714,7 +711,7 @@ pub const Ds4Model = struct {
         self.pf_positions = try pa.alloc(u32, cs);
         errdefer pa.free(self.pf_positions);
 
-        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        errdefer self.norm_cache.deinit(allocator);
         try self.warmNormCache();
         try self.copyWeightsToHeap();
         return self;
@@ -917,7 +914,7 @@ pub const Ds4Model = struct {
     /// working buffers, KV cache, compressor state, and LID indexer buffers.
     pub fn deinit(self: *Ds4Model) void {
         self.be.sync();
-        for (self.norm_cache[0..self.norm_cache_len]) |e| self.allocator.free(e.data);
+        self.norm_cache.deinit(self.allocator);
         const a = self.allocator;
         inline for (.{
             &self.hc_state,          &self.new_hc,         &self.hc_mixes,         &self.hc_pre_w,       &self.hc_post_w,
@@ -994,31 +991,17 @@ pub const Ds4Model = struct {
     /// cache, once. Init only.
     fn warmNorm(self: *Ds4Model, t_opt: ?TensorInfo, n: usize) error{OutOfMemory}!void {
         const t = t_opt orelse return;
-        if (t.dtype == .f32) return;
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return;
-        }
         // validateDims bounds n_layers, so warmNormCache fits.
-        std.debug.assert(self.norm_cache_len < max_norm_entries);
-        const buf = try self.allocator.alloc(f32, n);
-        quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
+        self.norm_cache.cache(self.allocator, t, n, false) catch |err| switch (err) {
+            error.NormCacheFull => @panic("ds4: norm cache overflow, increase max_norm_entries"),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     /// f32 view of a norm or HC weight of `n` elements. Non-f32 weights come
     /// from the cache `warmNormCache` filled at init; this never allocates.
     fn normAsF32(self: *Ds4Model, t: TensorInfo, n: usize) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) {
-                std.debug.assert(entry.data.len >= n);
-                return entry.data.ptr;
-            }
-        }
-        @panic("ds4: norm weight was not converted at init");
+        return self.norm_cache.get(t, n, "ds4: norm weight was not converted at init");
     }
 
     // ── KV cache helpers ──────────────────────────────────────────
@@ -1495,45 +1478,28 @@ pub const Ds4Model = struct {
                 for (0..nh) |h| ctx.processHead(h);
             }
         } else {
-            if (pos + 1 > ds4_raw_attn_window) {
-                attn_ops.scaledDotProductAttentionWindowed(
-                    self.q_full.ptr,
-                    kv_k_layer,
-                    kv_k_layer,
-                    self.kv_proj,
-                    self.kv_proj,
-                    self.attn_out.ptr,
-                    self.scores_buf.ptr,
-                    nh,
-                    1,
-                    kd,
-                    pos,
-                    scale,
-                    self.computeBackend(),
-                    .{ .start = pos + 1 - ds4_raw_attn_window, .len = ds4_raw_attn_window },
-                    self.kv_type,
-                    self.kv_type,
-                );
-            } else {
-                attn_ops.scaledDotProductAttentionWindowed(
-                    self.q_full.ptr,
-                    kv_k_layer,
-                    kv_k_layer,
-                    self.kv_proj,
-                    self.kv_proj,
-                    self.attn_out.ptr,
-                    self.scores_buf.ptr,
-                    nh,
-                    1,
-                    kd,
-                    pos,
-                    scale,
-                    self.computeBackend(),
-                    null,
-                    self.kv_type,
-                    self.kv_type,
-                );
-            }
+            const window: ?attn_ops.Window = if (pos + 1 > ds4_raw_attn_window) .{
+                .start = pos + 1 - ds4_raw_attn_window,
+                .len = ds4_raw_attn_window,
+            } else null;
+            attn_ops.scaledDotProductAttentionWindowed(
+                self.q_full.ptr,
+                kv_k_layer,
+                kv_k_layer,
+                self.kv_proj,
+                self.kv_proj,
+                self.attn_out.ptr,
+                self.scores_buf.ptr,
+                nh,
+                1,
+                kd,
+                pos,
+                scale,
+                self.computeBackend(),
+                window,
+                self.kv_type,
+                self.kv_type,
+            );
         }
 
         self.be.sync();
@@ -2492,16 +2458,14 @@ pub const Ds4Model = struct {
         const nd = rd / 2; // 32
         const mtp_pos = self.mtp_kv_len;
         const nope: usize = kd - rd; // 448
-        {
-            var rope_cos: [max_rope_pairs]f32 = undefined;
-            var rope_sin: [max_rope_pairs]f32 = undefined;
-            for (0..nd) |ri| {
-                const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
-                rope_cos[ri] = @cos(theta);
-                rope_sin[ri] = @sin(theta);
-            }
-            applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+        var rope_cos: [max_rope_pairs]f32 = undefined;
+        var rope_sin: [max_rope_pairs]f32 = undefined;
+        for (0..nd) |ri| {
+            const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
+            rope_cos[ri] = @cos(theta);
+            rope_sin[ri] = @sin(theta);
         }
+        applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
 
         // Append to MTP KV cache (only on layer 0, shared cache)
         if (layer == 0 and self.mtp_kv_len < self.max_seq_len) {
@@ -2528,19 +2492,10 @@ pub const Ds4Model = struct {
         gemv_mxfp8_fn(self.q_compressed.ptr, qb_w.data_ptr, qb_s.data_ptr, self.q_full.ptr, nh * kd, ql, @intCast(qb_s.shape[1]));
 
         // Per-head Q RMS norm + RoPE
-        {
-            var rope_cos: [max_rope_pairs]f32 = undefined;
-            var rope_sin: [max_rope_pairs]f32 = undefined;
-            for (0..nd) |ri| {
-                const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
-                rope_cos[ri] = @cos(theta);
-                rope_sin[ri] = @sin(theta);
-            }
-            for (0..nh) |h| {
-                const q_head = self.q_full[h * kd ..][0..kd];
-                plainRmsNorm(q_head, self.rms_eps);
-                applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
-            }
+        for (0..nh) |h| {
+            const q_head = self.q_full[h * kd ..][0..kd];
+            plainRmsNorm(q_head, self.rms_eps);
+            applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
         }
 
         // Per-head attention against MTP KV cache
@@ -2584,17 +2539,8 @@ pub const Ds4Model = struct {
         }
 
         // Inverse RoPE on attention output
-        {
-            var rope_cos: [max_rope_pairs]f32 = undefined;
-            var rope_sin: [max_rope_pairs]f32 = undefined;
-            for (0..nd) |ri| {
-                const theta = @as(f32, @floatFromInt(mtp_pos)) * self.rope_freqs[ri];
-                rope_cos[ri] = @cos(theta);
-                rope_sin[ri] = @sin(theta);
-            }
-            for (0..nh) |h| {
-                applyRopeInverseTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
-            }
+        for (0..nh) |h| {
+            applyRopeInverseTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
         }
 
         // wo_a → wo_b → residual add

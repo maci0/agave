@@ -12,14 +12,20 @@ const format_mod = @import("../format/format.zig");
 const Arch = @import("../arch.zig").Arch;
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const mlx_ops = @import("../ops/mlx.zig");
+const quant_ops = @import("../ops/quant.zig");
+const math_ops = @import("../ops/math.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kv_evict_ops = @import("../ops/kv_evict.zig");
 const TriCalibration = kv_evict_ops.TriCalibration;
 const KvQuantType = kv_quant.KvQuantType;
 const TieredKvCache = @import("../kvcache/tiered.zig").TieredKvCache;
+const TieredRestoreError = @import("../kvcache/tiered.zig").RestoreError;
 const Transport = @import("../parallel/transport.zig").Transport;
 const PagedKvCache = @import("../kvcache/manager.zig").PagedKvCache;
 const SeqBlockTable = @import("../kvcache/view.zig").SeqBlockTable;
+const CacheBlock = @import("../kvcache/view.zig").CacheBlock;
+const PagedKvView = @import("../kvcache/view.zig").PagedKvView;
+const KvF32View = @import("../kvcache/view.zig").KvF32View;
 const BlockAllocator = @import("../kvcache/block_allocator.zig").BlockAllocator;
 const TieredBlockAllocator = @import("../kvcache/block_allocator.zig").TieredBlockAllocator;
 const TieredAppendError = @import("../kvcache/block_allocator.zig").TieredAppendError;
@@ -1047,6 +1053,310 @@ pub fn resetKvCache(self: anytype) void {
     }
     resetInferenceState(&self.kv_seq_len, &self.cancelled);
 }
+
+/// Fixed-capacity pointer-keyed cache of f32-converted norm weights.
+/// Populated at model init so hot-path lookups never allocate.
+pub fn NormCache(comptime max_entries: usize) type {
+    return struct {
+        const Self = @This();
+        entries: [max_entries]NormCacheEntry = undefined,
+        len: usize = 0,
+
+        /// Free all cached f32 buffers and reset `len` to 0.
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            for (self.entries[0..self.len]) |entry| allocator.free(entry.data);
+            self.len = 0;
+        }
+
+        /// Return cached f32 slice for `key`, or null on miss.
+        pub fn find(self: *const Self, key: usize) ?[]const f32 {
+            for (self.entries[0..self.len]) |entry| {
+                if (entry.key == key) return entry.data;
+            }
+            return null;
+        }
+
+        /// Convert and insert `t` (`n` elements) if absent and non-f32 (or `bake_one` is true).
+        /// Init only; returns `NormCacheFull` when capacity is exhausted.
+        pub fn cache(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            t: format_mod.TensorInfo,
+            n: usize,
+            bake_one: bool,
+        ) error{ OutOfMemory, NormCacheFull }!void {
+            if (t.dtype == .f32 and !bake_one) return;
+            const key = @intFromPtr(t.data_ptr);
+            if (self.find(key) != null) return;
+            if (self.len >= max_entries) return error.NormCacheFull;
+            const buf = try allocator.alloc(f32, n);
+            quant_ops.dequantToF32(buf, t.data_ptr, t.dtype, n);
+            if (bake_one) {
+                for (buf) |*v| v.* += 1.0;
+            }
+            self.entries[self.len] = .{ .key = key, .data = buf };
+            self.len += 1;
+        }
+
+        /// Return f32 pointer for `t`: raw pointer when `t.dtype == .f32`, else the
+        /// cached conversion. Asserts `data.len >= expected` when `n` is non-null.
+        /// Panics with `miss_msg` on cache miss.
+        pub fn get(
+            self: *const Self,
+            t: format_mod.TensorInfo,
+            n: ?usize,
+            comptime miss_msg: []const u8,
+        ) [*]const f32 {
+            if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
+            if (self.find(@intFromPtr(t.data_ptr))) |data| {
+                if (n) |expected| std.debug.assert(data.len >= expected);
+                return data.ptr;
+            }
+            @panic(miss_msg);
+        }
+
+        /// Return f32 pointer for `t`, converting and caching on miss when non-f32
+        /// or `bake_one` is true. Checks cache before the zero-copy f32 fast path.
+        pub fn getOrInsert(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            t: format_mod.TensorInfo,
+            n: usize,
+            bake_one: bool,
+        ) error{ OutOfMemory, NormCacheFull }![*]const f32 {
+            const key = @intFromPtr(t.data_ptr);
+            if (self.find(key)) |data| return data.ptr;
+            if (t.dtype == .f32 and !bake_one) return @ptrCast(@alignCast(t.data_ptr));
+            try self.cache(allocator, t, n, bake_one);
+            return self.entries[self.len - 1].data.ptr;
+        }
+
+        /// Infallible `getOrInsert` that panics on overflow or OOM.
+        pub fn getOrInsertPanic(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            t: format_mod.TensorInfo,
+            n: usize,
+            bake_one: bool,
+        ) [*]const f32 {
+            return self.getOrInsert(allocator, t, n, bake_one) catch |err| switch (err) {
+                error.NormCacheFull => @panic("normAsF32: norm cache overflow, increase max_norm_entries"),
+                error.OutOfMemory => @panic("normAsF32: out of memory converting norm weights"),
+            };
+        }
+    };
+}
+
+/// Default block size (positions per block) for paged KV caches.
+pub const paged_kv_block_size: u16 = 256;
+
+/// Flat byte-slice view of one KV cache block's keys and values.
+pub const KvBytesView = struct {
+    keys: []u8,
+    values: []u8,
+};
+
+/// Initialize a model's tiered or paged KV cache in place.
+/// `self` must have fields: `tiered_cache`, `tiered_block_allocator`,
+/// `paged_cache`, `block_allocator`, `seq_table`.
+/// Because `BlockAllocator` stores `&self.paged_cache`, any caller that later
+/// moves `self` by value must call `self.block_allocator.setCachePtr(&self.paged_cache)`.
+pub fn initKvCache(
+    self: anytype,
+    allocator: std.mem.Allocator,
+    n_layers: usize,
+    kv_dim: usize,
+    max_seq_len: usize,
+    tiered_cache: ?*TieredKvCache,
+) !void {
+    if (tiered_cache) |tc| {
+        self.tiered_cache = tc;
+        var ta = TieredBlockAllocator.init(tc, allocator);
+        self.seq_table = try ta.allocateSeqTable(n_layers);
+        errdefer ta.freeSeqTable(&self.seq_table);
+        try ta.appendBlock(&self.seq_table);
+        self.tiered_block_allocator = ta;
+    } else {
+        const blocks_per_layer = @divCeil(max_seq_len, paged_kv_block_size);
+        const num_blocks = n_layers * blocks_per_layer;
+        self.paged_cache = try PagedKvCache.init(allocator, n_layers, kv_dim, num_blocks, paged_kv_block_size);
+        errdefer self.paged_cache.deinit();
+        self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
+        self.seq_table = try self.block_allocator.allocateSeqTable(n_layers);
+        errdefer self.block_allocator.freeSeqTable(&self.seq_table);
+        try reservePagedKvBlocks(&self.block_allocator, &self.seq_table, max_seq_len);
+    }
+}
+
+/// Free a model's tiered or paged sequence table and paged cache.
+pub fn deinitKvCache(self: anytype) void {
+    if (self.tiered_block_allocator) |*ta| {
+        ta.freeSeqTable(&self.seq_table);
+    } else {
+        self.block_allocator.freeSeqTable(&self.seq_table);
+        self.paged_cache.deinit();
+    }
+}
+
+/// First KV block for `layer` as f32 key/value slices (empty if unallocated).
+pub fn layerKvF32View(self: anytype, layer: usize) KvF32View {
+    if (self.seq_table.block_table[layer].len == 0) return .{ .keys = &[_]f32{}, .values = &[_]f32{} };
+    const block_id = self.seq_table.block_table[layer][0];
+    if (self.tiered_cache) |tc| {
+        const kv = tc.keysValues(block_id);
+        return .{ .keys = kv.keys, .values = kv.values };
+    }
+    return .{
+        .keys = self.paged_cache.blocks[block_id].keys,
+        .values = self.paged_cache.blocks[block_id].values,
+    };
+}
+
+/// First KV block for `layer` as byte slices (empty if unallocated).
+pub fn layerKvBytesView(self: anytype, layer: usize) KvBytesView {
+    const kv = layerKvF32View(self, layer);
+    return .{
+        .keys = std.mem.sliceAsBytes(kv.keys),
+        .values = std.mem.sliceAsBytes(kv.values),
+    };
+}
+
+/// Paged view of `layer`'s KV from `first_pos` (a multiple of block size) to
+/// `seq_len`, with position stride `layer_kvd` (or the cache's `kv_dim` when null).
+/// Errors: a tiered block could not be restored from SSD.
+pub fn pagedKvView(
+    self: anytype,
+    layer: usize,
+    first_pos: usize,
+    seq_len: usize,
+    layer_kvd: ?usize,
+) TieredRestoreError!PagedKvView {
+    const bs = kvBlockSize(self);
+    std.debug.assert(first_pos % bs == 0 and first_pos <= seq_len);
+    const table = self.seq_table.block_table[layer][first_pos / bs ..];
+    const blocks: []const CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
+        .{ try tc.residentBlocks(table), tc.kv_dim }
+    else
+        .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
+    const stride = layer_kvd orelse kv_dim;
+    std.debug.assert(stride <= kv_dim);
+    return PagedKvView.initView(table, blocks, @intCast(bs), stride, seq_len - first_pos);
+}
+
+/// Softmax over all `logits`, pick top-`k` experts, and renormalize selected
+/// weights to sum to 1.0 (llama4, qwen35, qwen4exp).
+pub fn routeSoftmaxTopKRenorm(
+    logits: []f32,
+    k: usize,
+    out_ids: []usize,
+    out_scores: []f32,
+) void {
+    const max_logit = std.mem.max(f32, logits);
+    var sum_e: f32 = 0.0;
+    for (logits) |*v| {
+        v.* = @exp(v.* - max_logit);
+        sum_e += v.*;
+    }
+    const inv = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
+    for (logits) |*v| v.* *= inv;
+
+    math_ops.topKExperts(logits, k, out_ids[0..k], out_scores[0..k]);
+
+    var sel_sum: f32 = 0.0;
+    for (out_scores[0..k]) |w| sel_sum += w;
+    const inv_sel = if (sel_sum > 0.0) 1.0 / sel_sum else 0.0;
+    for (out_scores[0..k]) |*w| w.* *= inv_sel;
+}
+
+/// Pick top-`k` experts from `logits`, then softmax over the selected `k`
+/// weights only (diffusion_gemma).
+pub fn routeTopKSoftmax(
+    logits: []const f32,
+    k: usize,
+    out_ids: []usize,
+    out_scores: []f32,
+) void {
+    math_ops.topKExperts(logits, k, out_ids[0..k], out_scores[0..k]);
+    var max_w: f32 = -std.math.inf(f32);
+    for (out_scores[0..k]) |w| max_w = @max(max_w, w);
+    var w_sum: f32 = 0.0;
+    for (out_scores[0..k]) |*w| {
+        w.* = @exp(w.* - max_w);
+        w_sum += w.*;
+    }
+    const inv_w = if (w_sum > 0.0) 1.0 / w_sum else 0.0;
+    for (out_scores[0..k]) |*w| w.* *= inv_w;
+}
+
+/// Ring buffer of captured hidden states for the DFlash2 drafter.
+/// Layout: `[capture_slot][position % cap][n_embd]` stored as f16.
+pub const CaptureRing = struct {
+    ids: []u32 = &.{},
+    ring: []f16 = &.{},
+    cap: usize = 0,
+    count: usize = 0,
+
+    /// Replace capture configuration. `ids` must be sorted ascending, unique,
+    /// and strictly less than `max_id_exclusive`. Returns true if capture is active,
+    /// false if disabled (`ids.len == 0` or `capacity == 0`).
+    pub fn configure(
+        self: *CaptureRing,
+        allocator: std.mem.Allocator,
+        ids: []const u32,
+        capacity: usize,
+        n_embd: usize,
+        max_id_exclusive: u32,
+    ) error{ OutOfMemory, InvalidCaptureIds }!bool {
+        self.clear(allocator);
+        if (ids.len == 0 or capacity == 0) return false;
+        for (ids, 0..) |id, i| {
+            if (id >= max_id_exclusive or (i > 0 and id <= ids[i - 1])) return error.InvalidCaptureIds;
+        }
+        const owned = try allocator.dupe(u32, ids);
+        errdefer allocator.free(owned);
+        const ring = try allocator.alloc(f16, ids.len * capacity * n_embd);
+        errdefer allocator.free(ring);
+        @memset(ring, 0);
+        self.ids = owned;
+        self.ring = ring;
+        self.cap = capacity;
+        self.count = 0;
+        return true;
+    }
+
+    /// Free owned buffers and reset all fields to empty.
+    pub fn clear(self: *CaptureRing, allocator: std.mem.Allocator) void {
+        if (self.ids.len > 0) allocator.free(self.ids);
+        if (self.ring.len > 0) allocator.free(self.ring);
+        self.* = .{};
+    }
+
+    /// Ring slot index for capture layer id `id`, or null when not captured.
+    pub fn findSlot(self: *const CaptureRing, id: u32) ?usize {
+        if (self.ids.len == 0) return null;
+        return std.mem.findScalar(u32, self.ids, id);
+    }
+
+    /// Absolute position of the oldest retained capture.
+    pub fn begin(self: *const CaptureRing, kv_seq_len: usize) usize {
+        return kv_seq_len -| self.count;
+    }
+
+    /// Slice for capture slot `ci` and absolute position `pos`.
+    pub fn slotSlice(self: *const CaptureRing, ci: usize, pos: usize, n_embd: usize) []f16 {
+        const slot = pos % self.cap;
+        return self.ring[(ci * self.cap + slot) * n_embd ..][0..n_embd];
+    }
+
+    /// Copy concatenated captured features for `pos` into `dst` ([n_capture * n_embd] f32).
+    pub fn read(self: *const CaptureRing, begin_pos: usize, end_pos: usize, pos: usize, n_embd: usize, dst: []f32) void {
+        std.debug.assert(pos >= begin_pos and pos < end_pos);
+        for (0..self.ids.len) |ci| {
+            const src = self.slotSlice(ci, pos, n_embd);
+            for (dst[ci * n_embd ..][0..n_embd], src) |*d, s| d.* = @floatCast(s);
+        }
+    }
+};
 
 // ── Model container ─────────────────────────────────────────────
 

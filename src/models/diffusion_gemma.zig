@@ -175,8 +175,7 @@ pub const DiffusionGemmaModel = struct {
     megakernel_enabled: bool = false,
 
     /// Permanently dequantized BF16 norm weights (GPU-safe stable pointers).
-    norm_cache: [max_norm_entries]model_mod.NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
 
     // ── Lifecycle ─────────────────────────────────────────────────
 
@@ -270,35 +269,8 @@ pub const DiffusionGemmaModel = struct {
         const sl_kv_dim = @as(usize, self.sl_n_kv_head) * @as(usize, self.sl_head_dim);
         const gl_kv_dim = @as(usize, self.gl_n_kv_head) * @as(usize, self.gl_head_dim);
         const kv_dim = @max(sl_kv_dim, gl_kv_dim);
-        const paged_block_size: u16 = 256;
-
-        if (tiered_cache) |tc| {
-            self.tiered_cache = tc;
-            var ta = TieredBlockAllocator.init(tc, allocator);
-            self.seq_table = try ta.allocateSeqTable(nl);
-            errdefer ta.freeSeqTable(&self.seq_table);
-            try ta.appendBlock(&self.seq_table);
-            self.tiered_block_allocator = ta;
-        } else {
-            const blocks_per_layer = @divCeil(max_seq, paged_block_size);
-            const num_blocks = nl * blocks_per_layer;
-            self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim, num_blocks, paged_block_size);
-            errdefer self.paged_cache.deinit();
-            self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
-            self.seq_table = try self.block_allocator.allocateSeqTable(nl);
-            errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
-        }
-        // Function-scoped errdefer: covers try calls below the if/else block
-        // (block-scoped errdefers above only guard within their branch).
-        errdefer {
-            if (self.tiered_block_allocator) |*ta| {
-                ta.freeSeqTable(&self.seq_table);
-            } else {
-                self.block_allocator.freeSeqTable(&self.seq_table);
-                self.paged_cache.deinit();
-            }
-        }
+        try model_mod.initKvCache(&self, allocator, nl, kv_dim, max_seq, tiered_cache);
+        errdefer model_mod.deinitKvCache(&self);
 
         const e: usize = self.n_embd;
         const qd_sl: usize = self.sl_n_head * self.sl_head_dim;
@@ -348,7 +320,7 @@ pub const DiffusionGemmaModel = struct {
         self.canvas_v_buf = try allocator.alloc(f32, cl * max_kv_dim);
         errdefer allocator.free(self.canvas_v_buf);
 
-        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        errdefer self.norm_cache.deinit(allocator);
         try self.warmNormCache();
         return self;
     }
@@ -357,7 +329,7 @@ pub const DiffusionGemmaModel = struct {
     pub fn deinit(self: *DiffusionGemmaModel) void {
         self.be.sync();
         const allocator = self.allocator;
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        self.norm_cache.deinit(allocator);
         allocator.free(self.hidden);
         allocator.free(self.hidden2);
         allocator.free(self.hidden_pre_norm);
@@ -375,12 +347,7 @@ pub const DiffusionGemmaModel = struct {
         allocator.free(self.pf_scratch);
         allocator.free(self.canvas_k_buf);
         allocator.free(self.canvas_v_buf);
-        if (self.tiered_block_allocator) |*tba| {
-            tba.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        }
+        model_mod.deinitKvCache(self);
     }
 
     // ── Public API ────────────────────────────────────────────────
@@ -530,26 +497,15 @@ pub const DiffusionGemmaModel = struct {
     /// its conversion from `warmNormCache`, so GPU backends never bind a
     /// reused scratch buffer and the forward pass never allocates.
     fn normAsF32(self: *DiffusionGemmaModel, t: TensorInfo) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-        @panic("diffusion_gemma: norm weight was not converted at init (warmNormCache)");
+        return self.norm_cache.get(t, null, "diffusion_gemma: norm weight was not converted at init (warmNormCache)");
     }
 
     /// Convert one non-f32 norm weight into the cache. Init only.
     fn cacheNorm(self: *DiffusionGemmaModel, t: TensorInfo, n: usize) error{ OutOfMemory, InvalidModelConfig }!void {
-        if (t.dtype == .f32) return;
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return;
-        }
-        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
-        const buf = try self.allocator.alloc(f32, n);
-        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
+        self.norm_cache.cache(self.allocator, t, n, false) catch |err| switch (err) {
+            error.NormCacheFull => return error.InvalidModelConfig,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     /// Convert every non-f32 norm weight the forward pass reads.
@@ -572,20 +528,8 @@ pub const DiffusionGemmaModel = struct {
 
     // ── KV cache view helpers ─────────────────────────────────────
 
-    fn getLayerKvView(self: *DiffusionGemmaModel, layer: usize) struct { keys: []u8, values: []u8 } {
-        if (self.seq_table.block_table[layer].len == 0) return .{ .keys = &[_]u8{}, .values = &[_]u8{} };
-        const block_id = self.seq_table.block_table[layer][0];
-        if (self.tiered_cache) |tc| {
-            const kv = tc.keysValues(block_id);
-            return .{
-                .keys = std.mem.sliceAsBytes(kv.keys),
-                .values = std.mem.sliceAsBytes(kv.values),
-            };
-        }
-        return .{
-            .keys = std.mem.sliceAsBytes(self.paged_cache.blocks[block_id].keys),
-            .values = std.mem.sliceAsBytes(self.paged_cache.blocks[block_id].values),
-        };
+    fn getLayerKvView(self: *DiffusionGemmaModel, layer: usize) model_mod.KvBytesView {
+        return model_mod.layerKvBytesView(self, layer);
     }
 
     const PagedKvView = kvcache.PagedKvView;
@@ -596,13 +540,7 @@ pub const DiffusionGemmaModel = struct {
     /// Reads the paged or the tiered cache. Errors: a tiered block could not
     /// be restored from SSD.
     fn getPagedKvView(self: *DiffusionGemmaModel, layer: usize, layer_kvd: usize) TieredRestoreError!PagedKvView {
-        const table = self.seq_table.block_table[layer];
-        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
-            .{ try tc.residentBlocks(table), tc.kv_dim }
-        else
-            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
-        std.debug.assert(layer_kvd <= kv_dim);
-        return PagedKvView.initView(table, blocks, @intCast(model_mod.kvBlockSize(self)), layer_kvd, self.kv_seq_len);
+        return model_mod.pagedKvView(self, layer, 0, self.kv_seq_len, layer_kvd);
     }
 
     // ── Layer implementations (encoder / autoregressive) ──────────
@@ -706,9 +644,9 @@ pub const DiffusionGemmaModel = struct {
 
         // 9. MoE forward (if this is an expert layer).
         if (self.n_experts > 0 and self.lt(li, "router.proj.weight") != null) {
-            try self.encoderMoeLayer(li);
+            try self.moeToken(li, self.hidden2.ptr, self.hidden2.ptr, false);
         } else {
-            try self.encoderDenseFfn(li);
+            try self.denseFfnToken(li, self.hidden2.ptr, self.hidden2.ptr, false);
         }
 
         // 10. Post-FFN norm + residual.
@@ -718,37 +656,23 @@ pub const DiffusionGemmaModel = struct {
         self.be.add(self.hidden.ptr, self.hidden2.ptr, self.hidden.ptr, e);
     }
 
-    /// MoE forward for encoder (single token).
-    fn encoderMoeLayer(self: *DiffusionGemmaModel, li: u32) !void {
+    /// MoE forward for a single token. When `add_residual` is true, accumulates
+    /// into `out`; otherwise overwrites `out`.
+    fn moeToken(self: *DiffusionGemmaModel, li: u32, inp: [*]const f32, out: [*]f32, add_residual: bool) !void {
         const e: usize = self.n_embd;
         const ff: usize = self.moe_ff;
         const k: usize = self.top_k_experts;
         const n_exp: usize = self.n_experts;
 
-        // Router: compute logits and select top-k experts.
+        // Router: compute logits and select top-k experts, then softmax over selected.
         const rw = self.lt(li, "router.proj.weight") orelse return error.MissingTensor;
-        self.be.gemv(self.hidden2.ptr, .{ .data = rw.data_ptr, .dtype = rw.dtype }, self.router_logits.ptr, n_exp, e);
+        self.be.gemv(inp, .{ .data = rw.data_ptr, .dtype = rw.dtype }, self.router_logits.ptr, n_exp, e);
         self.be.sync();
 
         var top_ids: [max_top_k_experts]usize = undefined;
         var top_weights: [max_top_k_experts]f32 = undefined;
-        math_ops.topKExperts(self.router_logits[0..n_exp], k, top_ids[0..k], top_weights[0..k]);
-        const n_sel = k;
+        model_mod.routeTopKSoftmax(self.router_logits[0..n_exp], k, &top_ids, &top_weights);
 
-        // Softmax over selected weights (with max subtraction for numerical stability).
-        var max_w: f32 = -std.math.inf(f32);
-        for (top_weights[0..n_sel]) |w| {
-            max_w = @max(max_w, w);
-        }
-        var w_sum: f32 = 0;
-        for (top_weights[0..n_sel]) |*w| {
-            w.* = @exp(w.* - max_w);
-            w_sum += w.*;
-        }
-        const inv_w = if (w_sum > 0) 1.0 / w_sum else 0.0;
-        for (top_weights[0..n_sel]) |*w| w.* *= inv_w;
-
-        // Accumulate expert outputs.
         @memset(self.expert_out, 0);
 
         // Fused gate_up_proj: shape [n_experts * 2 * ff, e] laid out row-major.
@@ -756,32 +680,34 @@ pub const DiffusionGemmaModel = struct {
         const gu = self.lt(li, "experts.gate_up_proj") orelse return error.MissingTensor;
         const dw = self.lt(li, "experts.down_proj") orelse return error.MissingTensor;
 
-        for (top_ids[0..n_sel], top_weights[0..n_sel]) |ei, weight| {
-            // Gate rows: [ei*2*ff + 0, ei*2*ff + ff) × hidden.
+        for (top_ids[0..k], top_weights[0..k]) |ei, weight| {
             const gate_ptr: [*]const u8 = weightRow(gu, ei * 2 * ff, e);
             const up_ptr: [*]const u8 = weightRow(gu, ei * 2 * ff + ff, e);
 
-            self.be.gemv(self.hidden2.ptr, .{ .data = gate_ptr, .dtype = gu.dtype }, self.gate_buf.ptr, ff, e);
-            self.be.gemv(self.hidden2.ptr, .{ .data = up_ptr, .dtype = gu.dtype }, self.up_buf.ptr, ff, e);
+            self.be.gemv(inp, .{ .data = gate_ptr, .dtype = gu.dtype }, self.gate_buf.ptr, ff, e);
+            self.be.gemv(inp, .{ .data = up_ptr, .dtype = gu.dtype }, self.up_buf.ptr, ff, e);
             self.be.sync();
 
             self.be.siluMul(self.gate_buf.ptr, self.up_buf.ptr, self.gate_buf.ptr, ff);
             self.be.sync();
 
-            // Down projection.
             const down_ptr: [*]const u8 = weightRow(dw, ei * e, ff);
             self.be.gemv(self.gate_buf.ptr, .{ .data = down_ptr, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
             self.be.sync();
 
-            // Weighted accumulate.
             for (self.expert_out, self.hidden2) |*o, v| o.* += weight * v;
         }
 
-        @memcpy(self.hidden2, self.expert_out);
+        if (add_residual) {
+            self.be.add(out, self.expert_out.ptr, out, e);
+        } else {
+            @memcpy(out[0..e], self.expert_out);
+        }
     }
 
-    /// Dense FFN forward for encoder (single token). Used for layers without MoE.
-    fn encoderDenseFfn(self: *DiffusionGemmaModel, li: u32) !void {
+    /// Dense FFN forward for a single token. When `add_residual` is true,
+    /// syncs and accumulates into `out`; otherwise writes to `self.hidden2`.
+    fn denseFfnToken(self: *DiffusionGemmaModel, li: u32, inp: [*]const f32, out: [*]f32, add_residual: bool) !void {
         const e: usize = self.n_embd;
         const ff: usize = self.moe_ff * 2; // dense uses larger intermediate
 
@@ -790,11 +716,15 @@ pub const DiffusionGemmaModel = struct {
         const dw = self.lt(li, "mlp.down_proj.weight") orelse return error.MissingTensor;
 
         self.be.beginBatch();
-        self.be.gemv(self.hidden2.ptr, .{ .data = gw.data_ptr, .dtype = gw.dtype }, self.gate_buf.ptr, ff, e);
-        self.be.gemv(self.hidden2.ptr, .{ .data = uw.data_ptr, .dtype = uw.dtype }, self.up_buf.ptr, ff, e);
+        self.be.gemv(inp, .{ .data = gw.data_ptr, .dtype = gw.dtype }, self.gate_buf.ptr, ff, e);
+        self.be.gemv(inp, .{ .data = uw.data_ptr, .dtype = uw.dtype }, self.up_buf.ptr, ff, e);
         self.be.endBatch();
         self.be.siluMul(self.gate_buf.ptr, self.up_buf.ptr, self.gate_buf.ptr, ff);
         self.be.gemv(self.gate_buf.ptr, .{ .data = dw.data_ptr, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
+        if (add_residual) {
+            self.be.sync();
+            self.be.add(out, self.hidden2.ptr, out, e);
+        }
     }
 
     // ── Canvas denoising layer (bidirectional attention) ──────────
@@ -910,9 +840,9 @@ pub const DiffusionGemmaModel = struct {
         // MoE / dense FFN for each canvas token.
         for (0..cl) |i| {
             if (self.n_experts > 0 and self.lt(li, "router.proj.weight") != null) {
-                try self.canvasMoeToken(li, self.pf_scratch[i * e ..].ptr, self.pf_hidden[i * e ..].ptr);
+                try self.moeToken(li, self.pf_scratch[i * e ..].ptr, self.pf_hidden[i * e ..].ptr, true);
             } else {
-                try self.canvasDenseFfnToken(li, self.pf_scratch[i * e ..].ptr, self.pf_hidden[i * e ..].ptr);
+                try self.denseFfnToken(li, self.pf_scratch[i * e ..].ptr, self.pf_hidden[i * e ..].ptr, true);
             }
         }
 
@@ -923,79 +853,6 @@ pub const DiffusionGemmaModel = struct {
             self.be.sync();
             for (0..cl * e) |i| self.pf_hidden[i] += self.pf_scratch[i];
         }
-    }
-
-    /// MoE for a single canvas token. inp = normed input, out = residual accumulation.
-    fn canvasMoeToken(self: *DiffusionGemmaModel, li: u32, inp: [*]const f32, out: [*]f32) !void {
-        const e: usize = self.n_embd;
-        const ff: usize = self.moe_ff;
-        const k: usize = self.top_k_experts;
-        const n_exp: usize = self.n_experts;
-
-        const rw = self.lt(li, "router.proj.weight") orelse return error.MissingTensor;
-        self.be.gemv(inp, .{ .data = rw.data_ptr, .dtype = rw.dtype }, self.router_logits.ptr, n_exp, e);
-        self.be.sync();
-
-        var top_ids: [max_top_k_experts]usize = undefined;
-        var top_weights: [max_top_k_experts]f32 = undefined;
-        math_ops.topKExperts(self.router_logits[0..n_exp], k, top_ids[0..k], top_weights[0..k]);
-        const n_sel = k;
-
-        // Softmax over selected weights (with max subtraction for numerical stability).
-        var max_w: f32 = -std.math.inf(f32);
-        for (top_weights[0..n_sel]) |w| {
-            max_w = @max(max_w, w);
-        }
-        var w_sum: f32 = 0;
-        for (top_weights[0..n_sel]) |*w| {
-            w.* = @exp(w.* - max_w);
-            w_sum += w.*;
-        }
-        const inv_w = if (w_sum > 0) 1.0 / w_sum else 0.0;
-        for (top_weights[0..n_sel]) |*w| w.* *= inv_w;
-
-        @memset(self.expert_out, 0);
-
-        const gu = self.lt(li, "experts.gate_up_proj") orelse return error.MissingTensor;
-        const dw = self.lt(li, "experts.down_proj") orelse return error.MissingTensor;
-
-        for (top_ids[0..n_sel], top_weights[0..n_sel]) |ei, weight| {
-            const gate_ptr2: [*]const u8 = weightRow(gu, ei * 2 * ff, e);
-            const up_ptr2: [*]const u8 = weightRow(gu, ei * 2 * ff + ff, e);
-
-            self.be.gemv(inp, .{ .data = gate_ptr2, .dtype = gu.dtype }, self.gate_buf.ptr, ff, e);
-            self.be.gemv(inp, .{ .data = up_ptr2, .dtype = gu.dtype }, self.up_buf.ptr, ff, e);
-            self.be.sync();
-            self.be.siluMul(self.gate_buf.ptr, self.up_buf.ptr, self.gate_buf.ptr, ff);
-            self.be.sync();
-
-            const down_ptr2: [*]const u8 = weightRow(dw, ei * e, ff);
-            self.be.gemv(self.gate_buf.ptr, .{ .data = down_ptr2, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
-            self.be.sync();
-
-            for (self.expert_out, self.hidden2) |*o, v| o.* += weight * v;
-        }
-
-        self.be.add(out, self.expert_out.ptr, out, e);
-    }
-
-    /// Dense FFN for a single canvas token.
-    fn canvasDenseFfnToken(self: *DiffusionGemmaModel, li: u32, inp: [*]const f32, out: [*]f32) !void {
-        const e: usize = self.n_embd;
-        const ff: usize = self.moe_ff * 2;
-
-        const gw = self.lt(li, "mlp.gate_proj.weight") orelse return error.MissingTensor;
-        const uw = self.lt(li, "mlp.up_proj.weight") orelse return error.MissingTensor;
-        const dw = self.lt(li, "mlp.down_proj.weight") orelse return error.MissingTensor;
-
-        self.be.beginBatch();
-        self.be.gemv(inp, .{ .data = gw.data_ptr, .dtype = gw.dtype }, self.gate_buf.ptr, ff, e);
-        self.be.gemv(inp, .{ .data = uw.data_ptr, .dtype = uw.dtype }, self.up_buf.ptr, ff, e);
-        self.be.endBatch();
-        self.be.siluMul(self.gate_buf.ptr, self.up_buf.ptr, self.gate_buf.ptr, ff);
-        self.be.gemv(self.gate_buf.ptr, .{ .data = dw.data_ptr, .dtype = dw.dtype }, self.hidden2.ptr, e, ff);
-        self.be.sync();
-        self.be.add(out, self.hidden2.ptr, out, e);
     }
 };
 

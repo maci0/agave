@@ -42,10 +42,6 @@ const mlx_companion_panic = "qwen35: MLX expert weight has no .scales/.biases co
 
 /// Default top-k experts for Qwen3.5 MoE (35B-A3B variant).
 const default_moe_experts_active: u32 = 8;
-/// Qwen3.8-27B geometry (dense hybrid). Used to size tests and tensor-shape checks.
-const qwen38_27b_n_embd: u32 = 5120;
-const qwen38_27b_head_dim: u32 = 256;
-const qwen38_27b_n_layers: u32 = 64;
 
 /// Default per-expert FFN dimension for Qwen3.5 MoE.
 const default_moe_expert_ff_dim: u32 = 512;
@@ -58,7 +54,6 @@ pub const Qwen35Model = struct {
     /// A shared dequant scratch would be recycled by Metal's buf_cache and serve stale data.
     // Deepest configs: 64 layers × 5 norms + output + Q/K/V biases ≈ 321+ entries.
     const max_norm_entries: usize = 512;
-    const NormCacheEntry = model_mod.NormCacheEntry;
 
     fmt: Format,
     be: Backend,
@@ -131,8 +126,7 @@ pub const Qwen35Model = struct {
     ssm_conv_out: []f32 = &.{},
     ssm_alpha_buf: []f32 = &.{},
     ssm_beta_buf: []f32 = &.{},
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
 
     // Prefill buffers (allocated via page_allocator for GPU zero-copy)
     chunk_size: usize = 256,
@@ -211,13 +205,7 @@ pub const Qwen35Model = struct {
     // ── DFlash2 feature capture ──────────────────────────────────
     /// Layer indices whose post-layer residual streams feed the DFlash2
     /// drafter's context injection. Empty = capture disabled (zero overhead).
-    capture_layer_ids: []u32 = &.{},
-    /// Ring buffer [n_capture][capture_cap][n_embd] f16 of captured hiddens.
-    capture_ring: []f16 = &.{},
-    capture_cap: usize = 0,
-    /// Number of trailing positions with COMPLETE captures. Captures cover
-    /// absolute positions [kv_seq_len - capture_count, kv_seq_len).
-    capture_count: usize = 0,
+    capture: model_mod.CaptureRing = .{},
     capture_scratch: []f32 = &.{},
 
     /// Returns the generic Model interface for this Qwen3.5 instance.
@@ -564,35 +552,8 @@ pub const Qwen35Model = struct {
         const nkv_dim: usize = @as(usize, self.n_head_kv) * @as(usize, self.head_dim);
 
         // KV cache: use TieredKvCache if provided, otherwise flat PagedKvCache.
-        if (tiered_cache) |tc| {
-            var ta = TieredBlockAllocator.init(tc, allocator);
-            self.seq_table = try ta.allocateSeqTable(nl);
-            errdefer ta.freeSeqTable(&self.seq_table);
-            try ta.appendBlock(&self.seq_table);
-            self.tiered_cache = tc;
-            self.tiered_block_allocator = ta;
-        } else {
-            // Paged KV cache: small fixed-size blocks allocated on demand.
-            // Memory scales with actual sequence length, not max context.
-            const paged_block_size: u16 = 256;
-            const blocks_per_layer = @divCeil(self.max_seq_len, paged_block_size);
-            const num_blocks = nl * blocks_per_layer;
-            const block_size = paged_block_size;
-            self.paged_cache = try PagedKvCache.init(allocator, nl, nkv_dim, num_blocks, block_size);
-            errdefer self.paged_cache.deinit();
-            // BlockAllocator stores a pointer, must point to self.paged_cache (not a local copy).
-            self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
-            self.seq_table = try self.block_allocator.allocateSeqTable(nl);
-            errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
-        }
-        // The errdefers inside the branches above end with their blocks.
-        errdefer if (self.tiered_block_allocator) |*ta| {
-            ta.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        };
+        try model_mod.initKvCache(&self, allocator, nl, nkv_dim, self.max_seq_len, tiered_cache);
+        errdefer model_mod.deinitKvCache(&self);
 
         self.conv_states = try allocator.alloc([]f32, nl);
         errdefer allocator.free(self.conv_states);
@@ -726,7 +687,7 @@ pub const Qwen35Model = struct {
     /// Free all allocated buffers and KV cache.
     pub fn deinit(self: *Qwen35Model) void {
         self.be.sync();
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
+        self.norm_cache.deinit(self.allocator);
         self.allocator.free(self.hidden);
         self.allocator.free(self.hidden_pre_norm);
         self.allocator.free(self.hidden2);
@@ -779,16 +740,8 @@ pub const Qwen35Model = struct {
         self.allocator.free(self.dn_conv_w);
         self.allocator.free(self.dn_ssm_norm_w);
         if (self.tp_row_shard_buf.len > 0) self.allocator.free(self.tp_row_shard_buf);
-        if (self.capture_layer_ids.len > 0) self.allocator.free(self.capture_layer_ids);
-        if (self.capture_ring.len > 0) self.allocator.free(self.capture_ring);
-        if (self.capture_scratch.len > 0) self.allocator.free(self.capture_scratch);
-
-        if (self.tiered_block_allocator) |*ta| {
-            ta.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        }
+        self.clearCapture();
+        model_mod.deinitKvCache(self);
     }
 
     /// Pre-populate the norm weight cache during init so no allocations occur
@@ -831,25 +784,9 @@ pub const Qwen35Model = struct {
     /// with zero-init `w`, so unbaked checkpoints get +1 here. MLX sanitize()
     /// already bakes +1 (`rms_plus_one_baked`). Bias tensors skip the offset.
     fn normAsF32(self: *Qwen35Model, t: TensorInfo, n: usize) [*]const f32 {
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-
         const bake_one = self.is_safetensors and !self.rms_plus_one_baked and
             !std.mem.endsWith(u8, t.name, ".bias");
-        if (t.dtype == .f32 and !bake_one) return @ptrCast(@alignCast(t.data_ptr));
-
-        if (self.norm_cache_len >= max_norm_entries)
-            @panic("normAsF32: norm cache overflow, increase max_norm_entries");
-        const buf = self.allocator.alloc(f32, n) catch @panic("normAsF32: out of memory converting norm weights");
-        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        if (bake_one) {
-            for (buf) |*v| v.* += 1.0;
-        }
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        return self.norm_cache.getOrInsertPanic(self.allocator, t, n, bake_one);
     }
 
     fn embLookup(self: *Qwen35Model, tok: u32) !void {
@@ -874,24 +811,8 @@ pub const Qwen35Model = struct {
     }
 
     /// Helper: get KV cache byte slices for a layer from the first paged/tiered block.
-    fn getLayerKvView(self: *Qwen35Model, layer: usize) struct { keys: []u8, values: []u8 } {
-        const num_blocks = self.seq_table.block_table[layer].len;
-        if (num_blocks == 0) return .{ .keys = &[_]u8{}, .values = &[_]u8{} };
-
-        const block_id = self.seq_table.block_table[layer][0];
-        if (self.tiered_cache) |tc| {
-            const kv = tc.keysValues(block_id);
-            return .{
-                .keys = std.mem.sliceAsBytes(kv.keys),
-                .values = std.mem.sliceAsBytes(kv.values),
-            };
-        }
-        const keys_f32 = self.paged_cache.blocks[block_id].keys;
-        const values_f32 = self.paged_cache.blocks[block_id].values;
-        return .{
-            .keys = std.mem.sliceAsBytes(keys_f32),
-            .values = std.mem.sliceAsBytes(values_f32),
-        };
+    fn getLayerKvView(self: *Qwen35Model, layer: usize) model_mod.KvBytesView {
+        return model_mod.layerKvBytesView(self, layer);
     }
 
     const PagedKvView = kvcache.PagedKvView;
@@ -899,12 +820,7 @@ pub const Qwen35Model = struct {
     /// Paged view of `layer`'s KV over `seq_len` positions, from the paged or
     /// the tiered cache. Errors: a tiered block could not be restored from SSD.
     fn getPagedKvView(self: *Qwen35Model, layer: usize, seq_len: usize) TieredRestoreError!PagedKvView {
-        const table = self.seq_table.block_table[layer];
-        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
-            .{ try tc.residentBlocks(table), tc.kv_dim }
-        else
-            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
-        return PagedKvView.initView(table, blocks, @intCast(model_mod.kvBlockSize(self)), kv_dim, seq_len);
+        return model_mod.pagedKvView(self, layer, 0, seq_len, null);
     }
 
     // ---- MLX-aware GEMV dispatch ----
@@ -1471,29 +1387,10 @@ pub const Qwen35Model = struct {
         self.be.sync();
         self.perf.end(.gemv_ffn, t);
 
-        // 2. Softmax over all router logits, then top-K selection.
-        {
-            const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
-            var sum_e: f32 = 0.0;
-            for (0..n_exp) |i| {
-                self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
-                sum_e += self.router_logits[i];
-            }
-            const inv = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-            for (0..n_exp) |i| self.router_logits[i] *= inv;
-        }
-
+        // 2. Softmax over all router logits, top-K selection, and renorm.
         var top_experts: [max_active_experts]usize = undefined;
         var top_scores: [max_active_experts]f32 = undefined;
-        math_ops.topKExperts(self.router_logits[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
-
-        // Renormalize selected weights to sum to 1.0.
-        {
-            var sel_sum: f32 = 0.0;
-            for (0..n_active) |i| sel_sum += top_scores[i];
-            const inv = if (sel_sum > 0.0) 1.0 / sel_sum else 0.0;
-            for (0..n_active) |i| top_scores[i] *= inv;
-        }
+        model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
 
         // 4. Fetch packed expert tensor metadata.
         const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
@@ -1933,7 +1830,7 @@ pub const Qwen35Model = struct {
             // With deferred residuals the FFN delta sits in hidden2 until the
             // NEXT layer fuses it, so sum both buffers into scratch without
             // mutating pipeline state.
-            if (self.capture_layer_ids.len > 0) {
+            if (self.capture.ids.len > 0) {
                 if (self.captureSlot(l)) |ci| {
                     const ce: usize = self.n_embd;
                     if (self.is_moe) {
@@ -1942,12 +1839,11 @@ pub const Qwen35Model = struct {
                         self.be.add(self.hidden.ptr, self.hidden2.ptr, self.capture_scratch.ptr, ce);
                         self.be.sync();
                     }
-                    const cslot = self.kv_seq_len % self.capture_cap;
-                    const coff = (ci * self.capture_cap + cslot) * ce;
-                    for (0..ce) |i| self.capture_ring[coff + i] = @floatCast(self.capture_scratch[i]);
+                    const dst = self.capture.slotSlice(ci, self.kv_seq_len, ce);
+                    for (dst, self.capture_scratch[0..ce]) |*d, s| d.* = @floatCast(s);
                     // ids are sorted ascending; the largest id completes a token.
-                    if (l == self.capture_layer_ids[self.capture_layer_ids.len - 1]) {
-                        self.capture_count += 1;
+                    if (l == self.capture.ids[self.capture.ids.len - 1]) {
+                        self.capture.count += 1;
                     }
                 }
             }
@@ -2040,7 +1936,7 @@ pub const Qwen35Model = struct {
         const has_deltanet = std.mem.findScalar(bool, self.layer_is_deltanet[0..self.n_layers], true) != null;
         // chunk_size is set after init (ModelStorage.setChunkSize); the pf_*
         // buffers hold pf_positions.len tokens.
-        const cs: usize = if (self.pf_hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture_layer_ids.len == 0)
+        const cs: usize = if (self.pf_hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture.ids.len == 0)
             @min(self.chunk_size, self.pf_positions.len)
         else
             1;
@@ -2408,7 +2304,7 @@ pub const Qwen35Model = struct {
             if (self.ssm_states[i].len > 0) @memset(self.ssm_states[i], 0);
         }
         model_mod.resetKvCache(self);
-        self.capture_count = 0;
+        self.capture.count = 0;
     }
 
     // ── DFlash2 feature capture ──────────────────────────────────
@@ -2421,70 +2317,45 @@ pub const Qwen35Model = struct {
     pub fn setCaptureLayers(self: *Qwen35Model, ids: []const u32, capacity: usize) !void {
         const a = self.allocator;
         self.clearCapture();
-        if (ids.len == 0 or capacity == 0) return;
-        var prev: i64 = -1;
-        for (ids) |id| {
-            if (@as(i64, id) <= prev or id >= self.n_layers) {
+        const active = self.capture.configure(a, ids, capacity, self.n_embd, self.n_layers) catch |err| switch (err) {
+            error.InvalidCaptureIds => {
                 std.log.err("qwen35: capture layer ids must be sorted, unique, < n_layers (got {any})", .{ids});
                 return error.MissingTensor;
-            }
-            prev = id;
-        }
-        const owned = try a.dupe(u32, ids);
-        errdefer a.free(owned);
-        const e: usize = self.n_embd;
-        // Ring layout: [capture_slot][position % capacity][n_embd]
-        const ring = try a.alloc(f16, ids.len * capacity * e);
-        errdefer a.free(ring);
-        @memset(ring, 0);
-        const scratch = try a.alloc(f32, e);
-        errdefer a.free(scratch);
-        self.capture_layer_ids = owned;
-        self.capture_ring = ring;
-        self.capture_cap = capacity;
-        self.capture_scratch = scratch;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (!active) return;
+        errdefer self.capture.clear(a);
+        self.capture_scratch = try a.alloc(f32, self.n_embd);
         std.log.info("qwen35: capturing hidden states at layers {any} (window {d}) for DFlash2", .{ ids, capacity });
     }
 
     fn clearCapture(self: *Qwen35Model) void {
         const a = self.allocator;
-        if (self.capture_layer_ids.len > 0) a.free(self.capture_layer_ids);
-        if (self.capture_ring.len > 0) a.free(self.capture_ring);
+        self.capture.clear(a);
         if (self.capture_scratch.len > 0) a.free(self.capture_scratch);
-        self.capture_layer_ids = &.{};
-        self.capture_ring = &.{};
         self.capture_scratch = &.{};
-        self.capture_cap = 0;
-        self.capture_count = 0;
     }
 
     /// Absolute position of the oldest retained capture.
     pub fn captureBegin(self: *const Qwen35Model) usize {
-        return self.kv_seq_len -| self.capture_count;
+        return self.capture.begin(self.kv_seq_len);
     }
 
     /// One past the newest capture position.
     pub fn captureEnd(self: *const Qwen35Model) usize {
-        return self.captureBegin() + self.capture_count;
+        return self.captureBegin() + self.capture.count;
     }
 
     /// Read the concatenated captured features for absolute position `pos`
-    /// into `dst` ([n_capture * n_embd] f32, ordered by capture_layer_ids).
+    /// into `dst` ([n_capture * n_embd] f32, ordered by capture.ids).
     pub fn readFeatures(self: *const Qwen35Model, pos: usize, dst: []f32) void {
-        const e = self.n_embd;
-        std.debug.assert(pos >= self.captureBegin() and pos < self.captureEnd());
-        const slot = pos % self.capture_cap;
-        for (0..self.capture_layer_ids.len) |ci| {
-            const off = (ci * self.capture_cap + slot) * e;
-            for (0..e) |i| {
-                dst[ci * e + i] = @floatCast(self.capture_ring[off + i]);
-            }
-        }
+        self.capture.read(self.captureBegin(), self.captureEnd(), pos, self.n_embd, dst);
     }
 
     /// Ring slot index for capture layer id `l`, or null when not captured.
     fn captureSlot(self: *const Qwen35Model, l: u32) ?usize {
-        return std.mem.findScalar(u32, self.capture_layer_ids, l);
+        return self.capture.findSlot(l);
     }
 };
 
@@ -2557,6 +2428,9 @@ test "ssmConvChannels Qwen3.8-27B" {
 }
 
 test "Qwen3.8-27B named geometry" {
+    const qwen38_27b_n_embd: u32 = 5120;
+    const qwen38_27b_head_dim: u32 = 256;
+    const qwen38_27b_n_layers: u32 = 64;
     try std.testing.expectEqual(@as(u32, 5120), qwen38_27b_n_embd);
     try std.testing.expectEqual(@as(u32, 256), qwen38_27b_head_dim);
     try std.testing.expectEqual(@as(u32, 64), qwen38_27b_n_layers);

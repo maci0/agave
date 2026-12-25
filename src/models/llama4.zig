@@ -17,7 +17,6 @@ const model_mod = @import("model.zig");
 const arch_mod = @import("../arch.zig");
 const math_ops = @import("../ops/math.zig");
 const attn_ops = @import("../ops/attention.zig");
-const quant = @import("../ops/quant.zig");
 const perf = @import("../perf.zig");
 const kv_quant = @import("../ops/kv_quant.zig");
 const kvcache = @import("../kvcache/manager.zig");
@@ -88,7 +87,6 @@ const max_active_experts: usize = 16;
 /// MoE layers use top-1 expert routing with an optional shared expert. Some
 /// layers may be dense (no router tensor present).
 pub const Llama4Model = struct {
-    const NormCacheEntry = model_mod.NormCacheEntry;
 
     // ── Configuration ───────────────────────────────────────────
     n_layers: u32,
@@ -151,8 +149,7 @@ pub const Llama4Model = struct {
     pf_chunk_size: u32 = default_pf_chunk_size,
 
     /// Cached pre-computed f32 norm weights (lazily populated on first token).
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
 
     // ── KV cache ────────────────────────────────────────────────
     paged_cache: PagedKvCache = undefined,
@@ -255,29 +252,8 @@ pub const Llama4Model = struct {
         };
 
         // KV cache: use TieredKvCache if provided, otherwise flat PagedKvCache.
-        if (tiered_cache) |tc| {
-            var ta = TieredBlockAllocator.init(tc, allocator);
-            self.seq_table = try ta.allocateSeqTable(nl);
-            errdefer ta.freeSeqTable(&self.seq_table);
-            try ta.appendBlock(&self.seq_table);
-            self.tiered_block_allocator = ta;
-        } else {
-            const blocks_per_layer = @divCeil(max_sl, paged_block_size);
-            const num_blocks = nl * blocks_per_layer;
-            self.paged_cache = try PagedKvCache.init(allocator, nl, kv_dim, num_blocks, paged_block_size);
-            errdefer self.paged_cache.deinit();
-            self.block_allocator = BlockAllocator.init(&self.paged_cache, allocator);
-            self.seq_table = try self.block_allocator.allocateSeqTable(nl);
-            errdefer self.block_allocator.freeSeqTable(&self.seq_table);
-            try model_mod.reservePagedKvBlocks(&self.block_allocator, &self.seq_table, self.max_seq_len);
-        }
-        // The errdefers inside the branches above end with their blocks.
-        errdefer if (self.tiered_block_allocator) |*ta| {
-            ta.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        };
+        try model_mod.initKvCache(&self, allocator, nl, kv_dim, max_sl, tiered_cache);
+        errdefer model_mod.deinitKvCache(&self);
 
         self.hidden = try allocator.alloc(f32, n_embd);
         errdefer allocator.free(self.hidden);
@@ -338,7 +314,7 @@ pub const Llama4Model = struct {
         errdefer pa.free(self.pf_positions);
 
         // Pre-populate norm cache so no allocations happen during inference.
-        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        errdefer self.norm_cache.deinit(allocator);
         try self.warmNormCache();
 
         return self;
@@ -347,17 +323,12 @@ pub const Llama4Model = struct {
     /// Release all heap allocations owned by this model.
     pub fn deinit(self: *Llama4Model) void {
         self.be.sync();
-        self.allocator.free(self.hidden);
-        self.allocator.free(self.hidden_pre_norm);
-        self.allocator.free(self.hidden2);
-        self.allocator.free(self.q_buf);
-        self.allocator.free(self.k_buf);
-        self.allocator.free(self.v_buf);
-        self.allocator.free(self.attn_out);
-        self.allocator.free(self.ff_gate);
-        self.allocator.free(self.ff_up);
-        self.allocator.free(self.logits_buf);
-        self.allocator.free(self.scores);
+        inline for (.{
+            &self.hidden,     &self.hidden_pre_norm, &self.hidden2,
+            &self.q_buf,      &self.k_buf,           &self.v_buf,
+            &self.attn_out,   &self.ff_gate,         &self.ff_up,
+            &self.logits_buf, &self.scores,
+        }) |buf| self.allocator.free(buf.*);
         if (self.n_experts > 0) {
             self.allocator.free(self.router_logits);
             self.allocator.free(self.moe_out);
@@ -369,13 +340,8 @@ pub const Llama4Model = struct {
         };
         inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
         if (self.pf_positions.len > 0) pa.free(self.pf_positions);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
-        if (self.tiered_block_allocator) |*ta| {
-            ta.freeSeqTable(&self.seq_table);
-        } else {
-            self.block_allocator.freeSeqTable(&self.seq_table);
-            self.paged_cache.deinit();
-        }
+        self.norm_cache.deinit(self.allocator);
+        model_mod.deinitKvCache(self);
     }
 
     /// Wrap this model in the generic `Model` interface.
@@ -653,29 +619,9 @@ pub const Llama4Model = struct {
             self.doGemv(hidden2_ptr, rw, self.router_logits.ptr, n_exp, e);
             self.be.sync();
 
-            // Softmax over router logits
-            {
-                const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
-                var sum_e: f32 = 0.0;
-                for (0..n_exp) |i| {
-                    self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
-                    sum_e += self.router_logits[i];
-                }
-                const inv = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-                for (0..n_exp) |i| self.router_logits[i] *= inv;
-            }
-
             var top_experts: [max_active_experts]usize = undefined;
             var top_scores: [max_active_experts]f32 = undefined;
-            math_ops.topKExperts(self.router_logits[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
-
-            // Renormalize selected weights
-            {
-                var sel_sum: f32 = 0.0;
-                for (0..n_active) |i| sel_sum += top_scores[i];
-                const inv = if (sel_sum > 0.0) 1.0 / sel_sum else 0.0;
-                for (0..n_active) |i| top_scores[i] *= inv;
-            }
+            model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
 
             // Accumulate weighted expert outputs into moe_out
             @memset(self.moe_out[0..e], 0);
@@ -818,11 +764,11 @@ pub const Llama4Model = struct {
         const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-        if (!is_nope and self.attn_chunk_size > 0 and model_mod.spansKvBlocks(self)) {
-            // Chunked attention over paged KV. attn_chunk_size is a multiple of
-            // the block size (checked at init), so the window is whole blocks.
-            const cs: usize = self.attn_chunk_size;
-            const win_start = (self.kv_seq_len / cs) * cs;
+        // Chunked attention: attn_chunk_size is a multiple of the block size
+        // (checked at init), so the window aligns to whole blocks.
+        const chunked = !is_nope and self.attn_chunk_size > 0;
+        const win_start: usize = if (chunked) (self.kv_seq_len / self.attn_chunk_size) * self.attn_chunk_size else 0;
+        if (model_mod.spansKvBlocks(self)) {
             self.be.sdpaPaged(
                 self.q_buf.ptr,
                 try self.getPagedKvView(li, win_start, self.kv_seq_len),
@@ -836,47 +782,11 @@ pub const Llama4Model = struct {
                 .f32,
                 .f32,
             );
-        } else if (!is_nope and self.attn_chunk_size > 0) {
-            // Chunked attention: attend within non-overlapping chunks of attn_chunk_size.
-            // Window start = floor(pos / attn_chunk_size) * attn_chunk_size
-            const cs: usize = self.attn_chunk_size;
-            const win_start = (self.kv_seq_len / cs) * cs;
-            const win_len = self.kv_seq_len + 1 - win_start;
-            attn_ops.scaledDotProductAttentionWindowed(
-                self.q_buf.ptr,
-                kv_keys_bytes,
-                kv_values_bytes,
-                self.k_buf,
-                self.v_buf,
-                self.attn_out.ptr,
-                self.scores.ptr,
-                nh,
-                nkv,
-                hd,
-                self.kv_seq_len,
-                attn_scale,
-                self.be,
-                .{ .start = win_start, .len = win_len },
-                .f32,
-                .f32,
-            );
-        } else if (model_mod.spansKvBlocks(self)) {
-            // Full attention with paged KV cache
-            self.be.sdpaPaged(
-                self.q_buf.ptr,
-                try self.getPagedKvView(li, 0, self.kv_seq_len),
-                self.k_buf.ptr,
-                self.v_buf.ptr,
-                self.attn_out.ptr,
-                nh,
-                nkv,
-                hd,
-                attn_scale,
-                .f32,
-                .f32,
-            );
         } else {
-            // Full attention with single-block fast path
+            const window: ?attn_ops.Window = if (chunked) .{
+                .start = win_start,
+                .len = self.kv_seq_len + 1 - win_start,
+            } else null;
             attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
@@ -891,7 +801,7 @@ pub const Llama4Model = struct {
                 self.kv_seq_len,
                 attn_scale,
                 self.be,
-                null,
+                window,
                 .f32,
                 .f32,
             );
@@ -974,29 +884,9 @@ pub const Llama4Model = struct {
         self.be.sync();
         self.perf.end(.gemv_ffn, t);
 
-        // Softmax over router logits, then top-K selection
-        {
-            const max_logit = std.mem.max(f32, self.router_logits[0..n_exp]);
-            var sum_e: f32 = 0.0;
-            for (0..n_exp) |i| {
-                self.router_logits[i] = @exp(self.router_logits[i] - max_logit);
-                sum_e += self.router_logits[i];
-            }
-            const inv = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-            for (0..n_exp) |i| self.router_logits[i] *= inv;
-        }
-
         var top_experts: [max_active_experts]usize = undefined;
         var top_scores: [max_active_experts]f32 = undefined;
-        math_ops.topKExperts(self.router_logits[0..n_exp], n_active, top_experts[0..n_active], top_scores[0..n_active]);
-
-        // Renormalize selected weights to sum to 1.0
-        {
-            var sel_sum: f32 = 0.0;
-            for (0..n_active) |i| sel_sum += top_scores[i];
-            const inv = if (sel_sum > 0.0) 1.0 / sel_sum else 0.0;
-            for (0..n_active) |i| top_scores[i] *= inv;
-        }
+        model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
 
         // Fetch packed expert tensor metadata
         const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
@@ -1074,18 +964,7 @@ pub const Llama4Model = struct {
 
     /// Get flat f32 view of KV cache for a layer from paged/tiered blocks.
     fn getLayerKvView(self: *Llama4Model, layer: usize) kvcache.KvF32View {
-        const num_blocks = self.seq_table.block_table[layer].len;
-        if (num_blocks == 0) return .{ .keys = &[_]f32{}, .values = &[_]f32{} };
-
-        const block_id = self.seq_table.block_table[layer][0];
-        if (self.tiered_cache) |tc| {
-            const kv = tc.keysValues(block_id);
-            return .{ .keys = kv.keys, .values = kv.values };
-        }
-        return .{
-            .keys = self.paged_cache.blocks[block_id].keys,
-            .values = self.paged_cache.blocks[block_id].values,
-        };
+        return model_mod.layerKvF32View(self, layer);
     }
 
     const PagedKvView = kvcache.PagedKvView;
@@ -1094,14 +973,7 @@ pub const Llama4Model = struct {
     /// block size) to `seq_len`, from the paged or the tiered cache.
     /// Errors: a tiered block could not be restored from SSD.
     fn getPagedKvView(self: *Llama4Model, layer: usize, first_pos: usize, seq_len: usize) TieredRestoreError!PagedKvView {
-        const bs = model_mod.kvBlockSize(self);
-        std.debug.assert(first_pos % bs == 0 and first_pos <= seq_len);
-        const table = self.seq_table.block_table[layer][first_pos / bs ..];
-        const blocks: []const kvcache.CacheBlock, const kv_dim = if (self.tiered_cache) |tc|
-            .{ try tc.residentBlocks(table), tc.kv_dim }
-        else
-            .{ self.paged_cache.blocks, self.paged_cache.kv_dim };
-        return PagedKvView.initView(table, blocks, @intCast(bs), kv_dim, seq_len - first_pos);
+        return model_mod.pagedKvView(self, layer, first_pos, seq_len, null);
     }
 
     /// Embedding lookup: fetch token embedding from weight table.
@@ -1150,27 +1022,16 @@ pub const Llama4Model = struct {
 
     /// Convert one non-f32 norm weight into the cache. Init only.
     fn cacheNorm(self: *Llama4Model, t: TensorInfo, n: usize) error{ OutOfMemory, InvalidModelConfig }!void {
-        if (t.dtype == .f32) return;
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return;
-        }
-        if (self.norm_cache_len >= max_norm_entries) return error.InvalidModelConfig;
-        const buf = try self.allocator.alloc(f32, n);
-        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
+        self.norm_cache.cache(self.allocator, t, n, false) catch |err| switch (err) {
+            error.NormCacheFull => return error.InvalidModelConfig,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     /// Stable f32 pointer to a norm weight: the tensor itself when f32, else
     /// its conversion from `warmNormCache`.
     fn normAsF32(self: *Llama4Model, t: TensorInfo) [*]const f32 {
-        if (t.dtype == .f32) return @ptrCast(@alignCast(t.data_ptr));
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-        @panic("llama4: norm weight was not converted at init (warmNormCache)");
+        return self.norm_cache.get(t, null, "llama4: norm weight was not converted at init (warmNormCache)");
     }
 };
 

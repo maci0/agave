@@ -32,7 +32,6 @@ const Io = std.Io;
 const math = std.math;
 const backend_mod = @import("../backend/backend.zig");
 const format_mod = @import("../format/format.zig");
-const quant = @import("../ops/quant.zig");
 const math_ops = @import("../ops/math.zig");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const model_mod = @import("model.zig");
@@ -108,7 +107,6 @@ const VisionVariant = enum {
 };
 
 /// Cached pointer-keyed entry for converted norm weights (defined in model.zig).
-const NormCacheEntry = model_mod.NormCacheEntry;
 /// Converting a weight into the norm cache fails on allocation or when the
 /// cache holds `max_norm_entries` already.
 const NormCacheError = Allocator.Error || error{NormCacheFull};
@@ -179,8 +177,7 @@ pub const VisionEncoder = struct {
     pool: ?*ThreadPool = null,
 
     // ── Norm weight cache ────────────────────────────────────────
-    norm_cache: [max_norm_entries]NormCacheEntry = undefined,
-    norm_cache_len: usize = 0,
+    norm_cache: model_mod.NormCache(max_norm_entries) = .{},
 
     // ── Working buffers (allocated once, reused per image) ────────
     /// Patch-embedded input: [n_patches, embd_dim].
@@ -498,7 +495,7 @@ pub const VisionEncoder = struct {
         // Function-scoped for the same reason as ffn_gate above.
         errdefer if (self.mlp_buf.len > 0) allocator.free(self.mlp_buf);
 
-        errdefer for (self.norm_cache[0..self.norm_cache_len]) |entry| allocator.free(entry.data);
+        errdefer self.norm_cache.deinit(allocator);
         try self.warmNormCache();
         return self;
     }
@@ -596,7 +593,7 @@ pub const VisionEncoder = struct {
     /// Release all heap allocations owned by this encoder.
     pub fn deinit(self: *VisionEncoder) void {
         self.be.sync();
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| self.allocator.free(entry.data);
+        self.norm_cache.deinit(self.allocator);
         const bufs = .{
             &self.patch_buf, &self.hidden,   &self.norm_buf,
             &self.q_buf,     &self.k_buf,    &self.v_buf,
@@ -1483,24 +1480,7 @@ pub const VisionEncoder = struct {
     /// `warmNormCache` makes every conversion at init; after that this only
     /// hits the cache.
     fn normAsF32(self: *VisionEncoder, t: TensorInfo, n: usize) NormCacheError![*]const f32 {
-        const key = @intFromPtr(t.data_ptr);
-        for (self.norm_cache[0..self.norm_cache_len]) |entry| {
-            if (entry.key == key) return entry.data.ptr;
-        }
-
-        const bake_one = self.shouldBakeRmsPlusOne(t);
-        if (t.dtype == .f32 and !bake_one) return @ptrCast(@alignCast(t.data_ptr));
-
-        if (self.norm_cache_len >= max_norm_entries)
-            return error.NormCacheFull;
-        const buf = try self.allocator.alloc(f32, n);
-        quant.dequantToF32(buf, t.data_ptr, t.dtype, n);
-        if (bake_one) {
-            for (buf) |*v| v.* += 1.0;
-        }
-        self.norm_cache[self.norm_cache_len] = .{ .key = key, .data = buf };
-        self.norm_cache_len += 1;
-        return buf.ptr;
+        return self.norm_cache.getOrInsert(self.allocator, t, n, self.shouldBakeRmsPlusOne(t));
     }
 
     /// HuggingFace Qwen3_5RMSNorm is `(1+w)*x/rms` with zero-init `w`.
@@ -2562,10 +2542,10 @@ test "vision encode runs a synthetic Qwen ViT" {
     var pixels: [TestQwenVit.image * TestQwenVit.image * n_channels]u8 = undefined;
     for (&pixels, 0..) |*p, i| p.* = @intCast(i * 37 % 256);
 
-    const cached = enc.norm_cache_len;
+    const cached = enc.norm_cache.len;
     const out = try enc.encode(&pixels);
     // Every f16 norm, bias and position table was converted at init.
-    try std.testing.expectEqual(cached, enc.norm_cache_len);
+    try std.testing.expectEqual(cached, enc.norm_cache.len);
     const n_tokens = TestQwenVit.grid * TestQwenVit.grid / (qwen_spatial_merge * qwen_spatial_merge);
     try std.testing.expectEqual(n_tokens * TestQwenVit.proj, out.len);
     var any_nonzero = false;
