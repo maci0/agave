@@ -142,16 +142,34 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
     if (hd > max_head_dim) @panic("CPU SDPA: head dimension exceeds max_head_dim");
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
-    // Cache Q for this head
+    // Cache Q for this head (reused as the rotated V accumulator after softmax).
     var q_cached: [max_head_dim]f32 align(32) = undefined;
-    @memcpy(q_cached[0..hd], q[q_base..][0..hd]);
+    const rot_len = kv_quant.rotatedLen(hd);
 
     // QK dot products with hoisted key-type specialization (19 variants, not 19x19).
+    // For linear rotation KV types, forward-rotate Q once per head before the KV loop.
     switch (kv_type_k) {
         inline else => |kt| {
-            for (0..sl) |t| {
-                const k_byte_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
-                scores_buf[t] = kv_quant.kvDotComptime(kt, q_cached[0..hd].ptr, keys + k_byte_off, hd) * scale;
+            if (comptime kv_quant.isComptimeRotationQuant(kt)) {
+                if (rot_len <= max_head_dim) {
+                    kv_quant.rotateQueryBlocks(kt, q_cached[0..].ptr, q + q_base, hd);
+                    for (0..sl) |t| {
+                        const k_byte_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                        scores_buf[t] = kv_quant.kvDotPrerotatedComptime(kt, q_cached[0..].ptr, keys + k_byte_off, hd) * scale;
+                    }
+                } else {
+                    @memcpy(q_cached[0..hd], q[q_base..][0..hd]);
+                    for (0..sl) |t| {
+                        const k_byte_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                        scores_buf[t] = kv_quant.kvDotComptime(kt, q_cached[0..hd].ptr, keys + k_byte_off, hd) * scale;
+                    }
+                }
+            } else {
+                @memcpy(q_cached[0..hd], q[q_base..][0..hd]);
+                for (0..sl) |t| {
+                    const k_byte_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                    scores_buf[t] = kv_quant.kvDotComptime(kt, q_cached[0..hd].ptr, keys + k_byte_off, hd) * scale;
+                }
             }
         },
     }
@@ -173,21 +191,34 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
     softmaxNormalize(scores, stats.sum_val);
 
     // V accumulation with stack accumulator for hd <= stack_out_dim and
-    // hoisted value-type specialization.
-    var out_acc: [stack_out_dim]f32 align(32) = undefined;
-    const use_stack = hd <= stack_out_dim;
-    const out_ptr: [*]f32 = if (use_stack) &out_acc else output + q_base;
-    @memset(out_ptr[0..hd], 0.0);
+    // hoisted value-type specialization. For linear rotation KV types, accumulate
+    // in the rotated codebook domain and inverse-rotate once per head after the loop.
     switch (kv_type_v) {
         inline else => |vt| {
+            if (comptime kv_quant.isComptimeRotationQuant(vt)) {
+                if (rot_len <= max_head_dim) {
+                    @memset(q_cached[0..rot_len], 0.0);
+                    for (0..sl) |t| {
+                        if (scores_buf[t] < sparse_v_threshold) continue;
+                        const v_byte_off = kv_quant.kvByteOffset(vt, t * kvd + kvh * hd);
+                        kv_quant.kvMulAccumRotatedComptime(vt, q_cached[0..].ptr, scores_buf[t], values + v_byte_off, hd);
+                    }
+                    kv_quant.finalizeRotatedAccum(vt, output + q_base, q_cached[0..].ptr, hd);
+                    return;
+                }
+            }
+            var out_acc: [stack_out_dim]f32 align(32) = undefined;
+            const use_stack = hd <= stack_out_dim;
+            const out_ptr: [*]f32 = if (use_stack) &out_acc else output + q_base;
+            @memset(out_ptr[0..hd], 0.0);
             for (0..sl) |t| {
                 if (scores_buf[t] < sparse_v_threshold) continue;
                 const v_byte_off = kv_quant.kvByteOffset(vt, t * kvd + kvh * hd);
                 kv_quant.kvMulAccumComptime(vt, out_ptr, scores_buf[t], values + v_byte_off, hd);
             }
+            if (use_stack) @memcpy(output[q_base..][0..hd], out_acc[0..hd]);
         },
     }
-    if (use_stack) @memcpy(output[q_base..][0..hd], out_acc[0..hd]);
 }
 
 /// SIMD dot product of q[0..hd] and k[0..hd].
@@ -883,4 +914,71 @@ test "fuzz: all sdpa functions" {
             }
         }
     }.f, .{});
+}
+
+test "sdpaQuantHeadWithStats hoisted rotations match unhoisted reference" {
+    const rot_types = [_]KvQuantType{
+        .turbo2,  .turbo3,  .turbo4,
+        .planar2, .planar3, .planar4,
+        .iso2,    .iso3,    .iso4,
+        .rotor2,  .rotor3,  .rotor4,
+    };
+    const dims = [_]usize{ 40, 64 };
+    const nh = 2;
+    const nkv = 1;
+    const sl = 4;
+
+    inline for (dims) |hd| {
+        const kvd = nkv * hd;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        var q: [nh * hd]f32 = undefined;
+        var k_raw: [sl * kvd]f32 = undefined;
+        var v_raw: [sl * kvd]f32 = undefined;
+        for (&q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37) * 0.9;
+        for (&k_raw, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.29) * 1.1;
+        for (&v_raw, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.43 + 0.5) * 1.3;
+        // Zero one position to exercise the norm == 0 skip in both paths.
+        @memset(k_raw[2 * kvd ..][0..kvd], 0.0);
+        @memset(v_raw[2 * kvd ..][0..kvd], 0.0);
+
+        inline for (rot_types) |kt| {
+            const kv_bytes = comptime kv_quant.kvSliceBytes(kt, sl * kvd);
+            var keys_buf: [kv_bytes]u8 = @splat(0);
+            var vals_buf: [kv_bytes]u8 = @splat(0);
+            for (0..sl) |t| {
+                const off = kv_quant.kvByteOffset(kt, t * kvd);
+                kv_quant.kvStore(keys_buf[off..].ptr, k_raw[t * kvd ..].ptr, kvd, kt);
+                kv_quant.kvStore(vals_buf[off..].ptr, v_raw[t * kvd ..].ptr, kvd, kt);
+            }
+
+            var out_hoisted: [nh * hd]f32 = undefined;
+            var max_hoisted: [nh]f32 = undefined;
+            var sum_hoisted: [nh]f32 = undefined;
+            sdpaQuantHeadsWithStats(&q, &keys_buf, &vals_buf, &out_hoisted, nh, nkv, hd, sl, scale, kt, kt, &max_hoisted, &sum_hoisted);
+
+            for (0..nh) |h| {
+                const kvh = h / (nh / nkv);
+                const q_base = h * hd;
+                var ref_scores: [sl]f32 = undefined;
+                for (0..sl) |t| {
+                    const k_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                    ref_scores[t] = kv_quant.kvDotComptime(kt, q[q_base..].ptr, keys_buf[k_off..].ptr, hd) * scale;
+                }
+                const ref_stats = softmaxWithStats(&ref_scores);
+                softmaxNormalize(&ref_scores, ref_stats.sum_val);
+                var ref_out: [hd]f32 = @splat(0.0);
+                for (0..sl) |t| {
+                    if (ref_scores[t] < sparse_v_threshold) continue;
+                    const v_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                    kv_quant.kvMulAccumComptime(kt, &ref_out, ref_scores[t], vals_buf[v_off..].ptr, hd);
+                }
+
+                try std.testing.expectApproxEqAbs(ref_stats.max_val, max_hoisted[h], 1e-4);
+                try std.testing.expectApproxEqAbs(ref_stats.sum_val, sum_hoisted[h], 1e-4);
+                for (0..hd) |d| {
+                    try std.testing.expectApproxEqAbs(ref_out[d], out_hoisted[q_base + d], 1e-4);
+                }
+            }
+        }
+    }
 }

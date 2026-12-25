@@ -3,6 +3,7 @@
 //! 2-row batched to share x-vector cache reads.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
 const prefetch = @import("prefetch.zig");
@@ -11,15 +12,68 @@ const common = @import("gemv_common.zig");
 const V8 = common.V8;
 const v8zero = common.v8zero;
 const V8u = common.V8u;
+const V8i8 = common.V8i8;
+const V16u = @Vector(16, u8);
+const V16i8 = @Vector(16, i8);
 
-/// Precomputed f32 table for IQ4_NL avoids int-to-float conversions on every element.
+const has_x86_avx = if (builtin.cpu.arch == .x86_64) std.Target.x86.featureSetHas(builtin.cpu.features, .avx) else false;
+const has_x86_ssse3 = if (builtin.cpu.arch == .x86_64) std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3) else false;
+const has_aarch64_neon = if (builtin.cpu.arch == .aarch64) std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon) else false;
+const has_shuffle_lut = has_x86_avx or has_x86_ssse3 or has_aarch64_neon;
+
+/// Precomputed f32 table for IQ4_NL avoids int-to-float conversions on scalar tail elements.
 const iq4nl_f32: [16]f32 = blk: {
     var t: [16]f32 = undefined;
     for (0..16) |i| t[i] = @floatFromInt(quant.iq4nl_table[i]);
     break :blk t;
 };
 
+const iq4nl_v16: V16i8 = quant.iq4nl_table;
+
+inline fn shuffleTable16(tbl: V16i8, idx: V16u) V16i8 {
+    if (comptime has_x86_avx) {
+        return asm ("vpshufb %[idx], %[tbl], %[out]"
+            : [out] "=x" (-> V16i8),
+            : [tbl] "x" (tbl),
+              [idx] "x" (idx),
+        );
+    } else if (comptime has_x86_ssse3) {
+        return asm ("pshufb %[idx], %[out]"
+            : [out] "=x" (-> V16i8),
+            : [tbl] "0" (tbl),
+              [idx] "x" (idx),
+        );
+    } else if (comptime has_aarch64_neon) {
+        return asm ("tbl %[out].16b, { %[tbl].16b }, %[idx].16b"
+            : [out] "=w" (-> V16i8),
+            : [tbl] "w" (tbl),
+              [idx] "w" (idx),
+        );
+    } else {
+        const tbl_arr: [16]i8 = tbl;
+        const idx_arr: [16]u8 = idx;
+        var out: [16]i8 = undefined;
+        inline for (0..16) |i| out[i] = tbl_arr[idx_arr[i] & 0x0F];
+        return out;
+    }
+}
+
+inline fn iq4Lookup16(raw: V16u, comptime is_hi: bool) [2]V8 {
+    const idx16: V16u = if (is_hi) (raw >> @as(@Vector(16, u3), @splat(4))) else (raw & @as(V16u, @splat(0x0F)));
+    const lut16 = shuffleTable16(iq4nl_v16, idx16);
+    const lo8: V8i8 = @shuffle(i8, lut16, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    const hi8: V8i8 = @shuffle(i8, lut16, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 });
+    return .{ @floatFromInt(lo8), @floatFromInt(hi8) };
+}
+
 inline fn iq4Lookup8(raw: V8u, comptime is_hi: bool) V8 {
+    if (comptime has_shuffle_lut) {
+        const nib: V8u = if (is_hi) (raw >> common.shift4) else (raw & common.nib_mask);
+        const idx16: V16u = @shuffle(u8, nib, @as(V8u, @splat(0)), [16]i32{ 0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, -4, -5, -6, -7, -8 });
+        const lut16 = shuffleTable16(iq4nl_v16, idx16);
+        const lo8: V8i8 = @shuffle(i8, lut16, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 });
+        return @floatFromInt(lo8);
+    }
     var out: V8 = undefined;
     inline for (0..8) |i| {
         const nib = if (is_hi) (raw[i] >> 4) else (raw[i] & 0x0F);
@@ -50,9 +104,16 @@ inline fn dotIq4Sub32(
         const x2: V8 = x[sub_bk + 16 ..][0..8].*;
         const x3: V8 = x[sub_bk + 24 ..][0..8].*;
         inline for (0..R) |r| {
-            const raw0: V8u = qs[r][0..8].*;
-            const raw1: V8u = qs[r][8..16].*;
-            const block_v = @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
+            const block_v = if (comptime has_shuffle_lut) blk: {
+                const raw16: V16u = qs[r][0..16].*;
+                const w_lo = iq4Lookup16(raw16, false);
+                const w_hi = iq4Lookup16(raw16, true);
+                break :blk @mulAdd(V8, x0, w_lo[0], @mulAdd(V8, x1, w_lo[1], @mulAdd(V8, x2, w_hi[0], x3 * w_hi[1])));
+            } else blk: {
+                const raw0: V8u = qs[r][0..8].*;
+                const raw1: V8u = qs[r][8..16].*;
+                break :blk @mulAdd(V8, x0, iq4Lookup8(raw0, false), @mulAdd(V8, x1, iq4Lookup8(raw1, false), @mulAdd(V8, x2, iq4Lookup8(raw0, true), x3 * iq4Lookup8(raw1, true))));
+            };
             acc[r] = @mulAdd(V8, block_v, @as(V8, @splat(scale[r])), acc[r]);
         }
     } else {
@@ -321,4 +382,33 @@ test "fuzz: gemvIQ4_NL gemvIQ4_XS" {
             }
         }
     }.f, .{});
+}
+
+test "iq4Lookup8 and iq4Lookup16 match iq4nl_f32 for all nibbles" {
+    const raw_a: V8u = .{ 0x80, 0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7 };
+    const raw_b: V8u = .{ 0x08, 0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F };
+    const lo_a: [8]f32 = iq4Lookup8(raw_a, false);
+    const lo_b: [8]f32 = iq4Lookup8(raw_b, false);
+    const hi_a: [8]f32 = iq4Lookup8(raw_a, true);
+    const hi_b: [8]f32 = iq4Lookup8(raw_b, true);
+    for (0..8) |i| {
+        try std.testing.expectEqual(iq4nl_f32[raw_a[i] & 0x0F], lo_a[i]);
+        try std.testing.expectEqual(iq4nl_f32[raw_b[i] & 0x0F], lo_b[i]);
+        try std.testing.expectEqual(iq4nl_f32[raw_a[i] >> 4], hi_a[i]);
+        try std.testing.expectEqual(iq4nl_f32[raw_b[i] >> 4], hi_b[i]);
+    }
+
+    const raw16: V16u = .{ 0x80, 0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7, 0x08, 0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F };
+    const p_lo = iq4Lookup16(raw16, false);
+    const p_hi = iq4Lookup16(raw16, true);
+    const p_lo0: [8]f32 = p_lo[0];
+    const p_lo1: [8]f32 = p_lo[1];
+    const p_hi0: [8]f32 = p_hi[0];
+    const p_hi1: [8]f32 = p_hi[1];
+    for (0..8) |i| {
+        try std.testing.expectEqual(iq4nl_f32[i], p_lo0[i]);
+        try std.testing.expectEqual(iq4nl_f32[i + 8], p_lo1[i]);
+        try std.testing.expectEqual(iq4nl_f32[i + 8], p_hi0[i]);
+        try std.testing.expectEqual(iq4nl_f32[i], p_hi1[i]);
+    }
 }

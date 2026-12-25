@@ -203,14 +203,14 @@ const iso_quaternions: [8][4]f32 = blk: {
     break :blk q;
 };
 
-/// Apply forward quaternion rotation to quartets buf[4i..4i+4].
-/// v' = q * v * conj(q) for each quartet.
-inline fn quatRotateForward(buf: *[32]f32) void {
+/// Apply quaternion rotation (forward when `inverse` is false, conjugate when true)
+/// to quartets buf[4i..4i+4].
+inline fn quatRotate(comptime inverse: bool, buf: *[32]f32) void {
     inline for (0..8) |i| {
         const w = iso_quaternions[i][0];
-        const qx = iso_quaternions[i][1];
-        const qy = iso_quaternions[i][2];
-        const qz = iso_quaternions[i][3];
+        const qx = if (inverse) -iso_quaternions[i][1] else iso_quaternions[i][1];
+        const qy = if (inverse) -iso_quaternions[i][2] else iso_quaternions[i][2];
+        const qz = if (inverse) -iso_quaternions[i][3] else iso_quaternions[i][3];
         const vx = buf[4 * i];
         const vy = buf[4 * i + 1];
         const vz = buf[4 * i + 2];
@@ -230,27 +230,15 @@ inline fn quatRotateForward(buf: *[32]f32) void {
     }
 }
 
+/// Apply forward quaternion rotation to quartets buf[4i..4i+4].
+/// v' = q * v * conj(q) for each quartet.
+inline fn quatRotateForward(buf: *[32]f32) void {
+    quatRotate(false, buf);
+}
+
 /// Apply inverse quaternion rotation (conjugate quaternion).
 inline fn quatRotateInverse(buf: *[32]f32) void {
-    inline for (0..8) |i| {
-        const w = iso_quaternions[i][0];
-        const qx = -iso_quaternions[i][1];
-        const qy = -iso_quaternions[i][2];
-        const qz = -iso_quaternions[i][3];
-        const vx = buf[4 * i];
-        const vy = buf[4 * i + 1];
-        const vz = buf[4 * i + 2];
-        const vw_unused = buf[4 * i + 3];
-
-        const t0 = qy * vz - qz * vy;
-        const t1 = qz * vx - qx * vz;
-        const t2 = qx * vy - qy * vx;
-
-        buf[4 * i] = vx + 2.0 * (w * t0 + qy * t2 - qz * t1);
-        buf[4 * i + 1] = vy + 2.0 * (w * t1 + qz * t0 - qx * t2);
-        buf[4 * i + 2] = vz + 2.0 * (w * t2 + qx * t1 - qy * t0);
-        buf[4 * i + 3] = vw_unused;
-    }
+    quatRotate(true, buf);
 }
 
 // ── RotorQuant: Clifford Cl(3,0) rotor rotation ─────────────────
@@ -480,6 +468,158 @@ fn rotorMulAccum(comptime bits: u3, comptime rot: Rotation, acc: [*]f32, weight:
         }
         while (si < count) : (si += 1) {
             acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
+        }
+    }
+}
+
+/// Block-rotation descriptor for hoisted SDPA attention over rotation-quantized KV types.
+const RotationSpec = struct {
+    bits: u3,
+    rot: Rotation,
+};
+
+/// Return the rotation spec for `kv_type`, or `null` for non-rotation formats.
+fn rotationSpec(comptime kv_type: KvQuantType) ?RotationSpec {
+    return switch (kv_type) {
+        .turbo2 => .{ .bits = 2, .rot = turbo_rotation },
+        .turbo3 => .{ .bits = 3, .rot = turbo_rotation },
+        .turbo4 => .{ .bits = 4, .rot = turbo_rotation },
+        .planar2 => .{ .bits = 2, .rot = givens_rotation },
+        .planar3 => .{ .bits = 3, .rot = givens_rotation },
+        .planar4 => .{ .bits = 4, .rot = givens_rotation },
+        .iso2 => .{ .bits = 2, .rot = quat_rotation },
+        .iso3 => .{ .bits = 3, .rot = quat_rotation },
+        .iso4 => .{ .bits = 4, .rot = quat_rotation },
+        .rotor2 => .{ .bits = 2, .rot = rotor_rotation },
+        .rotor3 => .{ .bits = 3, .rot = rotor_rotation },
+        .rotor4 => .{ .bits = 4, .rot = rotor_rotation },
+        else => null,
+    };
+}
+
+/// Comptime predicate: true when `kv_type` uses a linear 32-element block rotation
+/// whose forward/inverse transforms can be hoisted outside the SDPA KV loop.
+pub fn isComptimeRotationQuant(comptime kv_type: KvQuantType) bool {
+    return comptime rotationSpec(kv_type) != null;
+}
+
+/// Buffer length (in f32 elements) required to hold zero-padded 32-element rotation
+/// blocks covering `n` logical elements.
+pub fn rotatedLen(n: usize) usize {
+    return @divCeil(n, turbo_block_size) * turbo_block_size;
+}
+
+/// Forward-rotate query `q_vec[0..n]` block-by-block into `dst[0..rotatedLen(n)]`
+/// (folding `rot.post_scale` when present) so SDPA can reuse the rotated query across
+/// all KV positions.
+pub fn rotateQueryBlocks(comptime kv_type: KvQuantType, dst: [*]f32, q_vec: [*]const f32, n: usize) void {
+    const spec = comptime rotationSpec(kv_type).?;
+    const nb = @divCeil(n, turbo_block_size);
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+        const block_dst: *[turbo_block_size]f32 = dst[base..][0..turbo_block_size];
+        @memcpy(block_dst[0..count], q_vec[base..][0..count]);
+        @memset(block_dst[count..], 0);
+        spec.rot.forward(block_dst);
+        if (spec.rot.post_scale) |ps| {
+            const ps_v: V8 = @splat(ps);
+            comptime var si: usize = 0;
+            inline while (si + 8 <= turbo_block_size) : (si += 8) {
+                block_dst[si..][0..8].* = @as(V8, block_dst[si..][0..8].*) * ps_v;
+            }
+        }
+    }
+}
+
+/// Dot product of a pre-rotated query (`rotateQueryBlocks`) against rotation-quantized KV.
+pub inline fn kvDotPrerotatedComptime(comptime kv_type: KvQuantType, q_rot: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    const spec = comptime rotationSpec(kv_type).?;
+    const bb = comptime turboBlockBytes(spec.bits);
+    const codebook = comptime lloydMaxCodebook(spec.bits);
+    const nb = @divCeil(n, turbo_block_size);
+    const data_bytes = comptime bb - 2;
+    var sum: f32 = 0;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(spec.bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
+
+        var acc: V8 = @splat(@as(f32, 0.0));
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const qv: V8 = q_rot[base + si ..][0..8].*;
+            const cv: V8 = vals[si..][0..8].*;
+            acc = @mulAdd(V8, qv, cv, acc);
+        }
+        sum += norm * @reduce(.Add, acc);
+    }
+    return sum;
+}
+
+/// Accumulate `weight * norm * codebook[idx]` into rotated-domain buffer
+/// `acc_rot[0..rotatedLen(n)]`. Call `finalizeRotatedAccum` once after the KV loop
+/// to apply the inverse rotation and `post_scale`.
+pub inline fn kvMulAccumRotatedComptime(comptime kv_type: KvQuantType, acc_rot: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+    const spec = comptime rotationSpec(kv_type).?;
+    const bb = comptime turboBlockBytes(spec.bits);
+    const codebook = comptime lloydMaxCodebook(spec.bits);
+    const nb = @divCeil(n, turbo_block_size);
+    const data_bytes = comptime bb - 2;
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const bp = kv_data + blk * bb;
+        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        if (norm == 0) continue;
+
+        var indices: [turbo_block_size]u8 = undefined;
+        unpackIndices(spec.bits, bp[2..][0..data_bytes], &indices);
+
+        var vals: [turbo_block_size]f32 = undefined;
+        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
+
+        const scale_v: V8 = @splat(weight * norm);
+        comptime var si: usize = 0;
+        inline while (si + 8 <= turbo_block_size) : (si += 8) {
+            const bv: V8 = vals[si..][0..8].*;
+            const cv: V8 = acc_rot[base + si ..][0..8].*;
+            acc_rot[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        }
+    }
+}
+
+/// Inverse-rotate `acc_rot[0..rotatedLen(n)]` in-place, apply `post_scale` if present,
+/// and write the first `n` logical elements to `dst[0..n]`.
+pub fn finalizeRotatedAccum(comptime kv_type: KvQuantType, dst: [*]f32, acc_rot: [*]f32, n: usize) void {
+    const spec = comptime rotationSpec(kv_type).?;
+    const nb = @divCeil(n, turbo_block_size);
+
+    for (0..nb) |blk| {
+        const base = blk * turbo_block_size;
+        const count = @min(turbo_block_size, n - base);
+        const block_acc: *[turbo_block_size]f32 = acc_rot[base..][0..turbo_block_size];
+        spec.rot.inverse(block_acc);
+        if (spec.rot.post_scale) |ps| {
+            const ps_v: V8 = @splat(ps);
+            var si: usize = 0;
+            while (si + 8 <= count) : (si += 8) {
+                dst[base + si ..][0..8].* = @as(V8, block_acc[si..][0..8].*) * ps_v;
+            }
+            while (si < count) : (si += 1) {
+                dst[base + si] = block_acc[si] * ps;
+            }
+        } else {
+            @memcpy(dst[base..][0..count], block_acc[0..count]);
         }
     }
 }
@@ -1181,8 +1321,8 @@ pub inline fn kvMulAccumComptime(comptime kv_type: KvQuantType, acc: [*]f32, wei
     switch (kv_type) {
         .f32 => mulAccF32(acc, weight, kv_data, n),
         .f16 => mulAccF16(acc, weight, kv_data, n),
-        .q8_0 => mulAccQ8_0(acc, weight, kv_data, n),
-        .int8 => mulAccInt8(acc, weight, kv_data, n),
+        .q8_0 => mulAccInt8Block(f16, q8_0_block_bytes, q8_0_scale_bytes, acc, weight, kv_data, n),
+        .int8 => mulAccInt8Block(f32, int8_block_bytes, int8_scale_bytes, acc, weight, kv_data, n),
         .fp8_e4m3 => mulAccFp8(acc, weight, kv_data, n),
         .nvfp4 => mulAccNvfp4(acc, weight, kv_data, n),
         .nvfp4_ds_mla => mulAccNvfp4DsMla(acc, weight, kv_data, n),
@@ -1230,11 +1370,14 @@ fn mulAccF16(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     }
 }
 
-fn mulAccQ8_0(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
+fn mulAccInt8Block(comptime ScaleT: type, comptime block_bytes: usize, comptime scale_bytes: usize, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     const nb = @divCeil(n, block_size);
     for (0..nb) |b| {
-        const bp = kv_data + b * q8_0_block_bytes;
-        const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        const bp = kv_data + b * block_bytes;
+        const scale: f32 = if (ScaleT == f16)
+            @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)))
+        else
+            @as(*align(1) const f32, @ptrCast(bp)).*;
         const ws_v: V8 = @splat(weight * scale);
         const base = b * block_size;
         const count = @min(block_size, n - base);
@@ -1242,34 +1385,12 @@ fn mulAccQ8_0(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
         while (i + 8 <= count) : (i += 8) {
             const cur: V8 = acc[base + i ..][0..8].*;
             // Vector i8→f32 conversion (vpmovsxbd + vcvtdq2ps / sxtl + scvtf)
-            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + q8_0_scale_bytes + i)[0..8].*)));
+            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + scale_bytes + i)[0..8].*)));
             acc[base + i ..][0..8].* = @mulAdd(V8, ws_v, val_v, cur);
         }
         const ws = weight * scale;
         while (i < count) : (i += 1) {
-            acc[base + i] = @mulAdd(f32, ws, @as(f32, @floatFromInt(@as(i8, @bitCast(bp[q8_0_scale_bytes + i])))), acc[base + i]);
-        }
-    }
-}
-
-fn mulAccInt8(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const nb = @divCeil(n, block_size);
-    for (0..nb) |b| {
-        const bp = kv_data + b * int8_block_bytes;
-        const scale: f32 = @as(*align(1) const f32, @ptrCast(bp)).*;
-        const ws_v: V8 = @splat(weight * scale);
-        const base = b * block_size;
-        const count = @min(block_size, n - base);
-        var i: usize = 0;
-        while (i + 8 <= count) : (i += 8) {
-            const cur: V8 = acc[base + i ..][0..8].*;
-            // Vector i8→f32 conversion (vpmovsxbd + vcvtdq2ps / sxtl + scvtf)
-            const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + int8_scale_bytes + i)[0..8].*)));
-            acc[base + i ..][0..8].* = @mulAdd(V8, ws_v, val_v, cur);
-        }
-        const ws = weight * scale;
-        while (i < count) : (i += 1) {
-            acc[base + i] = @mulAdd(f32, ws, @as(f32, @floatFromInt(@as(i8, @bitCast(bp[int8_scale_bytes + i])))), acc[base + i]);
+            acc[base + i] = @mulAdd(f32, ws, @as(f32, @floatFromInt(@as(i8, @bitCast(bp[scale_bytes + i])))), acc[base + i]);
         }
     }
 }
@@ -2286,4 +2407,61 @@ test "fuzz: all kv_quant functions" {
             for (acc) |a| std.debug.assert(std.math.isFinite(a));
         }
     }.f, .{});
+}
+
+test "hoisted rotation dot and mulAccum match unhoisted paths" {
+    const rot_types = [_]KvQuantType{
+        .turbo2,  .turbo3,  .turbo4,
+        .planar2, .planar3, .planar4,
+        .iso2,    .iso3,    .iso4,
+        .rotor2,  .rotor3,  .rotor4,
+    };
+    const lens = [_]usize{ 13, 40, 64 };
+    const weights = [_]f32{ 0.45, 0.25, 0.1, 0.2 };
+
+    inline for (rot_types) |kt| {
+        comptime std.debug.assert(isComptimeRotationQuant(kt));
+        inline for (lens) |n| {
+            const rot_len = rotatedLen(n);
+            const kv_bytes = comptime kvSliceBytes(kt, n);
+            var q: [n]f32 = undefined;
+            for (&q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.41) * 1.2;
+
+            var q_rot: [64]f32 = undefined;
+            std.debug.assert(rot_len <= q_rot.len);
+            rotateQueryBlocks(kt, q_rot[0..].ptr, &q, n);
+
+            var acc_hoisted_rot: [64]f32 = @splat(0.0);
+            var acc_ref: [n]f32 = @splat(0.0);
+
+            for (weights, 0..) |w, t| {
+                var src: [n]f32 = undefined;
+                if (t == 2) {
+                    @memset(&src, 0.0);
+                } else {
+                    for (&src, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i + t * 17)) * 0.31) * 1.4;
+                }
+                var buf: [kv_bytes]u8 = undefined;
+                kvStore(&buf, &src, n, kt);
+
+                const dot_ref = kvDotComptime(kt, &q, &buf, n);
+                const dot_hoisted = kvDotPrerotatedComptime(kt, q_rot[0..].ptr, &buf, n);
+                try std.testing.expectApproxEqAbs(dot_ref, dot_hoisted, 1e-4);
+
+                kvMulAccumComptime(kt, &acc_ref, w, &buf, n);
+                kvMulAccumRotatedComptime(kt, acc_hoisted_rot[0..].ptr, w, &buf, n);
+            }
+
+            var acc_hoisted: [n]f32 = undefined;
+            finalizeRotatedAccum(kt, &acc_hoisted, acc_hoisted_rot[0..].ptr, n);
+            for (0..n) |i| {
+                try std.testing.expectApproxEqAbs(acc_ref[i], acc_hoisted[i], 1e-4);
+            }
+        }
+    }
+    comptime {
+        std.debug.assert(!isComptimeRotationQuant(.f32));
+        std.debug.assert(!isComptimeRotationQuant(.q8_0));
+        std.debug.assert(!isComptimeRotationQuant(.nvfp4_ds_mla));
+    }
 }
