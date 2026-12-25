@@ -910,6 +910,14 @@ fn storeNvfp4DsMla(dst: [*]u8, src: [*]const f32, n: usize) void {
 /// Compute dot product between f32 query vector and quantized KV vector.
 pub fn kvDot(q_vec: [*]const f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) f32 {
     return switch (kv_type) {
+        inline else => |kt| kvDotComptime(kt, q_vec, kv_data, n),
+    };
+}
+
+/// Comptime-specialized dot product between f32 query vector and quantized KV vector.
+/// Allows callers to hoist the `kv_type` switch outside sequence-length loops.
+pub inline fn kvDotComptime(comptime kv_type: KvQuantType, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
+    return switch (kv_type) {
         .f32 => dotF32(q_vec, kv_data, n),
         .f16 => dotF16(q_vec, kv_data, n),
         .q8_0 => dotQ8_0(q_vec, kv_data, n),
@@ -935,14 +943,17 @@ pub fn kvDot(q_vec: [*]const f32, kv_data: [*]const u8, n: usize, kv_type: KvQua
 fn dotF32(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const kv: [*]const f32 = @ptrCast(@alignCast(kv_data));
 
-    var acc: V8 = @splat(0.0);
+    var acc0: V8 = @splat(0.0);
+    var acc1: V8 = @splat(0.0);
     var i: usize = 0;
-    while (i + 8 <= n) : (i += 8) {
-        const qv: V8 = q_vec[i..][0..8].*;
-        const kv_v: V8 = kv[i..][0..8].*;
-        acc = @mulAdd(V8, qv, kv_v, acc);
+    while (i + 16 <= n) : (i += 16) {
+        acc0 = @mulAdd(V8, @as(V8, q_vec[i..][0..8].*), @as(V8, kv[i..][0..8].*), acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_vec[i + 8 ..][0..8].*), @as(V8, kv[i + 8 ..][0..8].*), acc1);
     }
-    var sum: f32 = @reduce(.Add, acc);
+    while (i + 8 <= n) : (i += 8) {
+        acc0 = @mulAdd(V8, @as(V8, q_vec[i..][0..8].*), @as(V8, kv[i..][0..8].*), acc0);
+    }
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
     while (i < n) : (i += 1) sum = @mulAdd(f32, q_vec[i], kv[i], sum);
     return sum;
 }
@@ -950,15 +961,20 @@ fn dotF32(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 fn dotF16(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const kv: [*]const u16 = @ptrCast(@alignCast(kv_data));
 
-    var acc: V8 = @splat(0.0);
+    var acc0: V8 = @splat(0.0);
+    var acc1: V8 = @splat(0.0);
     var i: usize = 0;
-    while (i + 8 <= n) : (i += 8) {
-        const qv: V8 = q_vec[i..][0..8].*;
-        // Vector f16→f32 conversion (uses hardware SIMD: vcvtph2ps / fcvtl)
-        const kv_v: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i..][0..8].*)));
-        acc = @mulAdd(V8, qv, kv_v, acc);
+    while (i + 16 <= n) : (i += 16) {
+        const kv0: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i..][0..8].*)));
+        const kv1: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i + 8 ..][0..8].*)));
+        acc0 = @mulAdd(V8, @as(V8, q_vec[i..][0..8].*), kv0, acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_vec[i + 8 ..][0..8].*), kv1, acc1);
     }
-    var sum: f32 = @reduce(.Add, acc);
+    while (i + 8 <= n) : (i += 8) {
+        const kv_v: V8 = @floatCast(@as(@Vector(8, f16), @bitCast(kv[i..][0..8].*)));
+        acc0 = @mulAdd(V8, @as(V8, q_vec[i..][0..8].*), kv_v, acc0);
+    }
+    var sum: f32 = @reduce(.Add, acc0 + acc1);
     while (i < n) : (i += 1) {
         sum = @mulAdd(f32, q_vec[i], @as(f32, @floatCast(@as(f16, @bitCast(kv[i])))), sum);
     }
@@ -967,10 +983,12 @@ fn dotF16(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
 
 fn dotQ8_0(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const nb = @divCeil(n, block_size);
-    var sum: f32 = 0;
+    var total_acc: V8 = @splat(0.0);
+    var tail_sum: f32 = 0;
     for (0..nb) |b| {
         const bp = kv_data + b * q8_0_block_bytes;
         const scale: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+        const scale_v: V8 = @splat(scale);
         const base = b * block_size;
         const count = @min(block_size, n - base);
         var acc: V8 = @splat(0.0);
@@ -981,22 +999,27 @@ fn dotQ8_0(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
             const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + q8_0_scale_bytes + i)[0..8].*)));
             acc = @mulAdd(V8, qv, val_v, acc);
         }
-        var block_sum: f32 = @reduce(.Add, acc);
-        while (i < count) : (i += 1) {
-            const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[q8_0_scale_bytes + i])));
-            block_sum = @mulAdd(f32, q_vec[base + i], val, block_sum);
+        total_acc = @mulAdd(V8, scale_v, acc, total_acc);
+        if (i < count) {
+            var block_tail: f32 = 0;
+            while (i < count) : (i += 1) {
+                const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[q8_0_scale_bytes + i])));
+                block_tail = @mulAdd(f32, q_vec[base + i], val, block_tail);
+            }
+            tail_sum = @mulAdd(f32, scale, block_tail, tail_sum);
         }
-        sum = @mulAdd(f32, scale, block_sum, sum);
     }
-    return sum;
+    return @reduce(.Add, total_acc) + tail_sum;
 }
 
 fn dotInt8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const nb = @divCeil(n, block_size);
-    var sum: f32 = 0;
+    var total_acc: V8 = @splat(0.0);
+    var tail_sum: f32 = 0;
     for (0..nb) |b| {
         const bp = kv_data + b * int8_block_bytes;
         const scale: f32 = @as(*align(1) const f32, @ptrCast(bp)).*;
+        const scale_v: V8 = @splat(scale);
         const base = b * block_size;
         const count = @min(block_size, n - base);
         var acc: V8 = @splat(0.0);
@@ -1007,14 +1030,17 @@ fn dotInt8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
             const val_v: V8 = @floatFromInt(@as(@Vector(8, i8), @bitCast((bp + int8_scale_bytes + i)[0..8].*)));
             acc = @mulAdd(V8, qv, val_v, acc);
         }
-        var block_sum: f32 = @reduce(.Add, acc);
-        while (i < count) : (i += 1) {
-            const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[int8_scale_bytes + i])));
-            block_sum = @mulAdd(f32, q_vec[base + i], val, block_sum);
+        total_acc = @mulAdd(V8, scale_v, acc, total_acc);
+        if (i < count) {
+            var block_tail: f32 = 0;
+            while (i < count) : (i += 1) {
+                const val: f32 = @floatFromInt(@as(i8, @bitCast(bp[int8_scale_bytes + i])));
+                block_tail = @mulAdd(f32, q_vec[base + i], val, block_tail);
+            }
+            tail_sum = @mulAdd(f32, scale, block_tail, tail_sum);
         }
-        sum = @mulAdd(f32, scale, block_sum, sum);
     }
-    return sum;
+    return @reduce(.Add, total_acc) + tail_sum;
 }
 
 fn dotFp8(q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
@@ -1124,6 +1150,14 @@ fn scaledCopyQ8_0(out: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void
 
 /// Accumulate: acc[0..n] += weight * dequant(kv_data[0..n]).
 pub fn kvMulAccum(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize, kv_type: KvQuantType) void {
+    switch (kv_type) {
+        inline else => |vt| kvMulAccumComptime(vt, acc, weight, kv_data, n),
+    }
+}
+
+/// Comptime-specialized weighted accumulation: acc[0..n] += weight * dequant(kv_data[0..n]).
+/// Allows callers to hoist the `kv_type` switch outside sequence-length loops.
+pub inline fn kvMulAccumComptime(comptime kv_type: KvQuantType, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     switch (kv_type) {
         .f32 => mulAccF32(acc, weight, kv_data, n),
         .f16 => mulAccF16(acc, weight, kv_data, n),

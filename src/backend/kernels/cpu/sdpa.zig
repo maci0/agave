@@ -27,6 +27,9 @@ pub fn sdpa(q: [*]const f32, keys: []f32, values: []f32, k_new: [*]const f32, v_
     sdpaHeads(q, keys.ptr, values.ptr, output, nh, nkv, hd, seq_len + 1, scale);
 }
 
+/// Stack buffer cap for V accumulation in single-head SDPA (512 B).
+const stack_out_dim: usize = 128;
+
 /// Process all heads sequentially with f32 KV data.
 pub fn sdpaHeads(q: [*]const f32, keys: [*]const f32, values: [*]const f32, output: [*]f32, nh: usize, nkv: usize, hd: usize, sl: usize, scale: f32) void {
     for (0..nh) |h| {
@@ -46,20 +49,27 @@ pub fn sdpaHead(q: [*]const f32, keys: [*]const f32, values: [*]const f32, outpu
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
     // Cache Q for this head
-    var q_cached: [max_head_dim]f32 = undefined;
+    var q_cached: [max_head_dim]f32 align(32) = undefined;
     @memcpy(q_cached[0..hd], q[q_base..][0..hd]);
 
-    // QK dot products
+    // QK dot products (4x unrolled accumulators)
     for (0..sl) |t| {
         const k_base = t * kvd + kvh * hd;
-        var acc: V8 = v8zero;
+        var acc0: V8 = v8zero;
+        var acc1: V8 = v8zero;
+        var acc2: V8 = v8zero;
+        var acc3: V8 = v8zero;
         var d: usize = 0;
-        while (d + 8 <= hd) : (d += 8) {
-            const qv: V8 = q_cached[d..][0..8].*;
-            const kv: V8 = keys[k_base + d ..][0..8].*;
-            acc = @mulAdd(V8, qv, kv, acc);
+        while (d + 32 <= hd) : (d += 32) {
+            acc0 = @mulAdd(V8, @as(V8, q_cached[d..][0..8].*), @as(V8, keys[k_base + d ..][0..8].*), acc0);
+            acc1 = @mulAdd(V8, @as(V8, q_cached[d + 8 ..][0..8].*), @as(V8, keys[k_base + d + 8 ..][0..8].*), acc1);
+            acc2 = @mulAdd(V8, @as(V8, q_cached[d + 16 ..][0..8].*), @as(V8, keys[k_base + d + 16 ..][0..8].*), acc2);
+            acc3 = @mulAdd(V8, @as(V8, q_cached[d + 24 ..][0..8].*), @as(V8, keys[k_base + d + 24 ..][0..8].*), acc3);
         }
-        var dot = @reduce(.Add, acc);
+        while (d + 8 <= hd) : (d += 8) {
+            acc0 = @mulAdd(V8, @as(V8, q_cached[d..][0..8].*), @as(V8, keys[k_base + d ..][0..8].*), acc0);
+        }
+        var dot = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
         while (d < hd) : (d += 1) dot = @mulAdd(f32, q_cached[d], keys[k_base + d], dot);
         scores_buf[t] = dot * scale;
     }
@@ -67,15 +77,17 @@ pub fn sdpaHead(q: [*]const f32, keys: [*]const f32, values: [*]const f32, outpu
     // Softmax
     softmax(scores_buf[0..sl]);
 
-    // V accumulation, position-outer, dimension-inner for cache locality.
-    // Each V row (hd floats) fits in L1; iterating dimensions sequentially
-    // avoids the kvd-stride cache thrashing of the dimension-outer layout.
+    // V accumulation: use a stack accumulator for hd <= stack_out_dim to avoid
+    // reading/writing output on every position t.
+    var out_acc: [stack_out_dim]f32 align(32) = undefined;
+    const use_stack = hd <= stack_out_dim;
+    const out_ptr: [*]f32 = if (use_stack) &out_acc else output + q_base;
     {
         var d: usize = 0;
         while (d + 8 <= hd) : (d += 8) {
-            output[q_base + d ..][0..8].* = v8zero;
+            out_ptr[d..][0..8].* = v8zero;
         }
-        while (d < hd) : (d += 1) output[q_base + d] = 0;
+        while (d < hd) : (d += 1) out_ptr[d] = 0;
 
         for (0..sl) |t| {
             if (scores_buf[t] < sparse_v_threshold) continue;
@@ -84,13 +96,14 @@ pub fn sdpaHead(q: [*]const f32, keys: [*]const f32, values: [*]const f32, outpu
             d = 0;
             while (d + 8 <= hd) : (d += 8) {
                 const vv: V8 = values[v_base + d ..][0..8].*;
-                const cur: V8 = output[q_base + d ..][0..8].*;
-                output[q_base + d ..][0..8].* = @mulAdd(V8, sv, vv, cur);
+                const cur: V8 = out_ptr[d..][0..8].*;
+                out_ptr[d..][0..8].* = @mulAdd(V8, sv, vv, cur);
             }
             while (d < hd) : (d += 1) {
-                output[q_base + d] = @mulAdd(f32, scores_buf[t], values[v_base + d], output[q_base + d]);
+                out_ptr[d] = @mulAdd(f32, scores_buf[t], values[v_base + d], out_ptr[d]);
             }
         }
+        if (use_stack) @memcpy(output[q_base..][0..hd], out_acc[0..hd]);
     }
 }
 
@@ -130,13 +143,17 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
     var scores_buf: [max_sdpa_seq_len]f32 = undefined;
 
     // Cache Q for this head
-    var q_cached: [max_head_dim]f32 = undefined;
+    var q_cached: [max_head_dim]f32 align(32) = undefined;
     @memcpy(q_cached[0..hd], q[q_base..][0..hd]);
 
-    // QK dot products using quantized KV (key type)
-    for (0..sl) |t| {
-        const k_byte_off = kv_quant.kvByteOffset(kv_type_k, t * kvd + kvh * hd);
-        scores_buf[t] = kv_quant.kvDot(q_cached[0..hd].ptr, keys + k_byte_off, hd, kv_type_k) * scale;
+    // QK dot products with hoisted key-type specialization (19 variants, not 19x19).
+    switch (kv_type_k) {
+        inline else => |kt| {
+            for (0..sl) |t| {
+                const k_byte_off = kv_quant.kvByteOffset(kt, t * kvd + kvh * hd);
+                scores_buf[t] = kv_quant.kvDotComptime(kt, q_cached[0..hd].ptr, keys + k_byte_off, hd) * scale;
+            }
+        },
     }
 
     // Softmax, SIMD-accelerated, capture max and sum before normalization
@@ -145,20 +162,32 @@ pub fn sdpaQuantHeadWithStats(q: [*]const f32, keys: [*]const u8, values: [*]con
 
     // Export stats for online softmax merge
     head_max.* = stats.max_val;
+    if (!std.math.isFinite(stats.sum_val) or stats.sum_val == 0.0) {
+        head_sum.* = 0.0;
+        @memset(output[q_base..][0..hd], 0.0);
+        return;
+    }
     head_sum.* = stats.sum_val;
 
     // Normalize
-    if (stats.sum_val > 0) {
-        softmaxNormalize(scores, stats.sum_val);
-    }
+    softmaxNormalize(scores, stats.sum_val);
 
-    // V accumulation using quantized KV (value type)
-    @memset(output[q_base..][0..hd], 0);
-    for (0..sl) |t| {
-        if (scores_buf[t] < sparse_v_threshold) continue;
-        const v_byte_off = kv_quant.kvByteOffset(kv_type_v, t * kvd + kvh * hd);
-        kv_quant.kvMulAccum(output + q_base, scores_buf[t], values + v_byte_off, hd, kv_type_v);
+    // V accumulation with stack accumulator for hd <= stack_out_dim and
+    // hoisted value-type specialization.
+    var out_acc: [stack_out_dim]f32 align(32) = undefined;
+    const use_stack = hd <= stack_out_dim;
+    const out_ptr: [*]f32 = if (use_stack) &out_acc else output + q_base;
+    @memset(out_ptr[0..hd], 0.0);
+    switch (kv_type_v) {
+        inline else => |vt| {
+            for (0..sl) |t| {
+                if (scores_buf[t] < sparse_v_threshold) continue;
+                const v_byte_off = kv_quant.kvByteOffset(vt, t * kvd + kvh * hd);
+                kv_quant.kvMulAccumComptime(vt, out_ptr, scores_buf[t], values + v_byte_off, hd);
+            }
+        },
     }
+    if (use_stack) @memcpy(output[q_base..][0..hd], out_acc[0..hd]);
 }
 
 /// SIMD dot product of q[0..hd] and k[0..hd].
@@ -243,7 +272,10 @@ fn softmaxNormalize(scores: []f32, sum_val: f32) void {
 /// In-place softmax over a score buffer. SIMD-accelerated: max pass, then fused exp+normalize.
 pub fn softmax(scores: []f32) void {
     const stats = softmaxWithStats(scores);
-    if (stats.sum_val == 0) return;
+    if (!std.math.isFinite(stats.sum_val) or stats.sum_val == 0.0) {
+        @memset(scores, 0.0);
+        return;
+    }
     softmaxNormalize(scores, stats.sum_val);
 }
 

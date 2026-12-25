@@ -13,15 +13,11 @@ const KvQuantType = kv_quant.KvQuantType;
 const sdpa_kernel = @import("sdpa.zig");
 
 const sparse_v_threshold = sdpa_kernel.sparse_v_threshold;
-const max_sdpa_seq_len = sdpa_kernel.max_sdpa_seq_len;
-const max_head_dim = sdpa_kernel.max_head_dim;
+pub const max_sdpa_seq_len = sdpa_kernel.max_sdpa_seq_len;
+pub const max_head_dim = sdpa_kernel.max_head_dim;
 
 /// Tree nodes one `[8]u64` ancestor mask can address.
-const max_tree_nodes: usize = 8 * 64;
-
-inline fn isAncestor(mask: [8]u64, j: usize) bool {
-    return mask[j / 64] & (@as(u64, 1) << @intCast(@as(u6, @truncate(j)))) != 0;
-}
+pub const max_tree_nodes: usize = 8 * 64;
 
 /// Tree-masked SDPA for CPU.
 ///
@@ -72,7 +68,9 @@ pub fn sdpaTree(
     }
 }
 
-fn sdpaTreeNodeHead(
+/// Process a single `(node_i, h)` pair for tree-masked SDPA.
+/// Public so backend dispatchers can parallelize across `n_nodes * nh`.
+pub fn sdpaTreeNodeHead(
     q_all: [*]const f32,
     prefix_keys: [*]const u8,
     prefix_values: [*]const u8,
@@ -109,10 +107,23 @@ fn sdpaTreeNodeHead(
         si += 1;
     }
 
-    // Score against tree nodes (f32, masked by ancestor bitmask)
+    // Score against tree nodes (f32, masked by ancestor bitmask via @ctz)
     const mask = ancestor_masks[node_i];
-    for (0..n_nodes) |j| {
-        if (isAncestor(mask, j)) {
+    const n_nodes_usize: usize = n_nodes;
+    const full_words = n_nodes_usize / 64;
+    const rem_bits = n_nodes_usize % 64;
+    for (0..8) |wi| {
+        if (wi > full_words) break;
+        var w = mask[wi];
+        if (wi == full_words) {
+            if (rem_bits == 0) break;
+            w &= (@as(u64, 1) << @intCast(rem_bits)) - 1;
+        }
+        const word_base = wi * 64;
+        while (w != 0) {
+            const bit = @ctz(w);
+            w &= w - 1;
+            const j = word_base + @as(usize, bit);
             scores[si] = sdpa_kernel.dotProductF32(&q_cached, tree_keys + j * kvd + kvh * hd, hd) * scale;
             si += 1;
         }
@@ -135,9 +146,19 @@ fn sdpaTreeNodeHead(
         kv_quant.kvMulAccum(output + out_base, scores[si], prefix_values + v_off, hd, kv_type_v);
         si += 1;
     }
-    // Tree V (f32, masked)
-    for (0..n_nodes) |j| {
-        if (isAncestor(mask, j)) {
+    // Tree V (f32, masked via @ctz)
+    for (0..8) |wi| {
+        if (wi > full_words) break;
+        var w = mask[wi];
+        if (wi == full_words) {
+            if (rem_bits == 0) break;
+            w &= (@as(u64, 1) << @intCast(rem_bits)) - 1;
+        }
+        const word_base = wi * 64;
+        while (w != 0) {
+            const bit = @ctz(w);
+            w &= w - 1;
+            const j = word_base + @as(usize, bit);
             if (scores[si] >= sparse_v_threshold) {
                 sdpa_kernel.mulAccumF32(output + out_base, scores[si], tree_values + j * kvd + kvh * hd, hd);
             }

@@ -52,40 +52,70 @@ var argmax_nan_warned: std.atomic.Value(bool) = .init(false);
 /// vocabulary-sized sweep is not paid twice. An all-NaN buffer reports index 0.
 inline fn maxWithIndex(buf: []const f32) struct { val: f32, idx: u32 } {
     if (buf.len == 0) return .{ .val = -std.math.inf(f32), .idx = 0 };
+    const V8u = @Vector(8, u32);
+    const neg_inf = -std.math.inf(f32);
+    const neg_inf_v: V8 = @splat(neg_inf);
+    var best_val: f32 = neg_inf;
     var best_idx: u32 = 0;
-    var best_val: f32 = buf[0];
-    var found_finite = !std.math.isNan(best_val);
-    if (!found_finite) best_val = -std.math.inf(f32);
-    var i: usize = 1;
-    while (i + 8 <= buf.len) : (i += 8) {
-        const chunk: V8 = buf[i..][0..8].*;
-        const local_max = @reduce(.Max, chunk);
-        if (std.math.isNan(local_max)) {
-            const arr: [8]f32 = chunk;
-            for (arr, 0..) |val, l| {
-                if (std.math.isNan(val)) continue;
-                if (!found_finite or val > best_val) {
-                    best_val = val;
-                    best_idx = @intCast(i + l);
-                    found_finite = true;
+    var found_finite = false;
+    var i: usize = 0;
+
+    if (buf.len >= 8) {
+        // Start aligned at index 0; NaN lanes stay un-found until a valid value appears.
+        const first: V8 = buf[0..8].*;
+        const valid = first == first;
+        var best_v: V8 = @select(f32, valid, first, neg_inf_v);
+        var best_idx_v: V8u = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var found_arr: [8]bool = valid;
+        var all_found = @reduce(.And, valid);
+        var idx_v: V8u = .{ 8, 9, 10, 11, 12, 13, 14, 15 };
+        const step_v: V8u = @splat(8);
+        i = 8;
+
+        while (i + 8 <= buf.len) : (i += 8) {
+            const chunk: V8 = buf[i..][0..8].*;
+            if (all_found) {
+                // Strict `>` ignores NaNs and preserves first-occurrence tie-break.
+                const better = chunk > best_v;
+                if (@reduce(.Or, better)) {
+                    best_v = @select(f32, better, chunk, best_v);
+                    best_idx_v = @select(u32, better, idx_v, best_idx_v);
                 }
+            } else {
+                const c_arr: [8]f32 = chunk;
+                var b_arr: [8]f32 = best_v;
+                var bi_arr: [8]u32 = best_idx_v;
+                all_found = true;
+                for (0..8) |l| {
+                    const v = c_arr[l];
+                    if (v != v) {
+                        if (!found_arr[l]) all_found = false;
+                        continue;
+                    }
+                    if (!found_arr[l] or v > b_arr[l]) {
+                        b_arr[l] = v;
+                        bi_arr[l] = @intCast(i + l);
+                        found_arr[l] = true;
+                    }
+                }
+                best_v = b_arr;
+                best_idx_v = bi_arr;
             }
-            continue;
+            idx_v += step_v;
         }
-        if (!found_finite or local_max > best_val) {
-            const arr: [8]f32 = chunk;
-            var lane: usize = 0;
-            for (arr, 0..) |val, l| {
-                if (val == local_max) {
-                    lane = l;
-                    break;
-                }
+
+        const b_arr: [8]f32 = best_v;
+        const bi_arr: [8]u32 = best_idx_v;
+        for (0..8) |l| {
+            if (!found_arr[l]) continue;
+            if (!found_finite or b_arr[l] > best_val or (b_arr[l] == best_val and bi_arr[l] < best_idx)) {
+                best_val = b_arr[l];
+                best_idx = bi_arr[l];
+                found_finite = true;
             }
-            best_val = local_max;
-            best_idx = @intCast(i + lane);
-            found_finite = true;
         }
     }
+
     while (i < buf.len) : (i += 1) {
         const v = buf[i];
         if (std.math.isNan(v)) continue;
@@ -97,7 +127,7 @@ inline fn maxWithIndex(buf: []const f32) struct { val: f32, idx: u32 } {
     }
     if (!found_finite) {
         if (!argmax_nan_warned.swap(true, .monotonic)) std.log.warn("argmax: NaN detected in logits", .{});
-        return .{ .val = -std.math.inf(f32), .idx = 0 };
+        return .{ .val = neg_inf, .idx = 0 };
     }
     return .{ .val = best_val, .idx = best_idx };
 }
@@ -311,6 +341,9 @@ pub fn applyLogitBias(logits: []f32, ids: []const u32, biases: []const f32, coun
     }
 }
 
+/// Multiplicative base for the rolling polynomial hash over trailing `al`-grams in `applyDry`.
+const dry_hash_base: u64 = 0x9e3779b97f4a7c15;
+
 /// DRY (Don't Repeat Yourself) sampling: penalize tokens that would continue
 /// a repeated n-gram sequence. For each candidate token, check if appending it
 /// would create an n-gram that already appeared in the recent output.
@@ -319,36 +352,54 @@ pub fn applyDry(logits: []f32, recent_ids: []const u32, multiplier: f32, allowed
     const al: usize = allowed_length;
     if (multiplier <= 0 or al == 0 or recent_ids.len <= al) return;
     const n = recent_ids.len;
+    const limit = n - al;
 
-    // Scan recent_ids to find which token would continue an existing n-gram.
-    // For each position where the last `al` tokens appear, extend the match
-    // backward to find the true repeated-prefix length, then penalize the
-    // token that would continue that repetition.  Longer repetitions get
-    // proportionally stronger penalties (DRY spec).  O(seq^2) worst-case.
-    for (0..n - al) |search_pos| {
-        // Check base al-length match.
-        var j: usize = 0;
-        while (j < al) : (j += 1) {
-            if (recent_ids[search_pos + j] != recent_ids[n - al + j]) break;
+    // Precompute rolling polynomial hash for the trailing `al`-gram and the
+    // power dry_hash_base^(al-1) so non-matching positions skip in O(1).
+    var pow_base: u64 = 1;
+    for (0..al - 1) |_| pow_base *%= dry_hash_base;
+
+    var tail_hash: u64 = 0;
+    var h: u64 = 0;
+    for (0..al) |j| {
+        tail_hash = tail_hash *% dry_hash_base +% @as(u64, recent_ids[limit + j]);
+        h = h *% dry_hash_base +% @as(u64, recent_ids[j]);
+    }
+
+    // Track the constant-token run immediately preceding the tail window so
+    // degenerate constant repeats extend backward in O(1) instead of O(n).
+    const run_tok = recent_ids[limit - 1];
+    var run_tail: usize = 0;
+    while (run_tail < limit and recent_ids[limit - 1 - run_tail] == run_tok) : (run_tail += 1) {}
+    var run_cur: usize = 0;
+
+    for (0..limit) |search_pos| {
+        const tid = recent_ids[search_pos + al];
+        if (h == tail_hash and tid < logits.len and logits[tid] != -std.math.inf(f32)) {
+            // Confirm exact al-length match on hash hit.
+            var j: usize = 0;
+            while (j < al) : (j += 1) {
+                if (recent_ids[search_pos + j] != recent_ids[limit + j]) break;
+            }
+            if (j == al) {
+                // Skip the shared constant-run suffix in O(1), then extend any remaining match.
+                var ext: usize = @min(run_cur, run_tail);
+                while (search_pos >= ext + 1 and al + ext < n) {
+                    if (recent_ids[search_pos - ext - 1] != recent_ids[limit - ext - 1]) break;
+                    ext += 1;
+                }
+                const match_len = al + ext;
+                const penalty = multiplier * @as(f32, @floatFromInt(match_len));
+                logits[tid] -= penalty;
+            }
         }
-        if (j < al) continue;
-
-        // Extend backward: each additional matching token before the base
-        // window increases the effective repetition length and the penalty.
-        var ext: usize = 0;
-        while (search_pos >= ext + 1 and al + ext < n) {
-            if (recent_ids[search_pos - ext - 1] != recent_ids[n - al - ext - 1]) break;
-            ext += 1;
+        if (recent_ids[search_pos] == run_tok) {
+            run_cur += 1;
+        } else {
+            run_cur = 0;
         }
-        const match_len = al + ext;
-
-        // The token at search_pos + al would continue the repeat.
-        const continuation_pos = search_pos + al;
-        if (continuation_pos >= n) continue;
-        const tid = recent_ids[continuation_pos];
-        if (tid < logits.len and logits[tid] != -std.math.inf(f32)) {
-            const penalty = multiplier * @as(f32, @floatFromInt(match_len));
-            logits[tid] -= penalty;
+        if (search_pos + 1 < limit) {
+            h = (h -% (@as(u64, recent_ids[search_pos]) *% pow_base)) *% dry_hash_base +% @as(u64, recent_ids[search_pos + al]);
         }
     }
 }
@@ -636,6 +687,127 @@ pub const Dist = struct {
     fallback: u32,
 };
 
+/// Candidate `(weight, token_id)` pair for zero-alloc top-k and top-p min-heaps.
+const Cand = struct { v: f32, idx: u32 };
+
+/// Restore binary min-heap ordering on `heap` (ordered by ascending `.v`).
+inline fn heapSiftDown(heap: []Cand, start: usize) void {
+    const len = heap.len;
+    var root = start;
+    while (true) {
+        const left = root * 2 + 1;
+        if (left >= len) break;
+        const right = left + 1;
+        var smallest = left;
+        if (right < len and heap[right].v < heap[left].v) smallest = right;
+        if (!(heap[smallest].v < heap[root].v)) break;
+        const tmp = heap[root];
+        heap[root] = heap[smallest];
+        heap[smallest] = tmp;
+        root = smallest;
+    }
+}
+
+/// Select the top `buf_k` non-NaN logits using a SIMD pre-filtered binary min-heap.
+/// Also captures the first-occurrence global maximum as `fallback`.
+fn selectTopK(logits: []const f32, buf_k: usize, heap: []Cand) struct { count: usize, fallback: u32, max_val: f32 } {
+    const neg_inf = -std.math.inf(f32);
+    const n = logits.len;
+    var n_filled: usize = 0;
+    var fallback: u32 = 0;
+    var fallback_logit: f32 = neg_inf;
+    var found_fallback = false;
+    var i: usize = 0;
+
+    while (i < n and n_filled < buf_k) : (i += 1) {
+        const v = logits[i];
+        if (std.math.isNan(v)) continue;
+        if (!found_fallback or v > fallback_logit) {
+            fallback_logit = v;
+            fallback = @intCast(i);
+            found_fallback = true;
+        }
+        heap[n_filled] = .{ .v = v, .idx = @intCast(i) };
+        n_filled += 1;
+    }
+
+    if (n_filled == buf_k) {
+        var h = buf_k / 2;
+        while (h > 0) {
+            h -= 1;
+            heapSiftDown(heap[0..buf_k], h);
+        }
+        var min_v: V8 = @splat(heap[0].v);
+        while (i + 8 <= n) : (i += 8) {
+            const chunk: V8 = logits[i..][0..8].*;
+            // Strict `>` skips NaNs and values <= heap minimum.
+            if (!@reduce(.Or, chunk > min_v)) continue;
+            const arr: [8]f32 = chunk;
+            for (arr, 0..) |v, l| {
+                if (!(v > heap[0].v)) continue;
+                if (v > fallback_logit) {
+                    fallback_logit = v;
+                    fallback = @intCast(i + l);
+                }
+                heap[0] = .{ .v = v, .idx = @intCast(i + l) };
+                heapSiftDown(heap[0..buf_k], 0);
+                min_v = @splat(heap[0].v);
+            }
+        }
+        while (i < n) : (i += 1) {
+            const v = logits[i];
+            if (!(v > heap[0].v)) continue;
+            if (v > fallback_logit) {
+                fallback_logit = v;
+                fallback = @intCast(i);
+            }
+            heap[0] = .{ .v = v, .idx = @intCast(i) };
+            heapSiftDown(heap[0..buf_k], 0);
+        }
+    }
+
+    return .{ .count = n_filled, .fallback = fallback, .max_val = fallback_logit };
+}
+
+/// Apply fused temperature-scaled softmax and optional top-p nucleus filtering
+/// over the selected top-k candidates in O(k log k) time.
+fn topKSoftmaxAndTopP(cands: []Cand, max_val: f32, eff_temp: f32, eff_top_p: f32) struct { sum: f32, kept: usize } {
+    if (cands.len == 0) return .{ .sum = 0, .kept = 0 };
+    var sum: f32 = 0;
+    if (eff_temp == 1.0) {
+        for (cands) |*c| {
+            c.v = @exp(c.v - max_val);
+            sum += c.v;
+        }
+    } else {
+        const inv_temp = 1.0 / eff_temp;
+        for (cands) |*c| {
+            c.v = @exp((c.v - max_val) * inv_temp);
+            sum += c.v;
+        }
+    }
+    var kept = cands.len;
+    if (eff_top_p < 1.0 and std.math.isFinite(sum) and sum > 0) {
+        std.mem.sort(Cand, cands, {}, struct {
+            fn less(_: void, a: Cand, b: Cand) bool {
+                return a.v > b.v;
+            }
+        }.less);
+        var cumsum: f32 = 0;
+        const target = eff_top_p * sum;
+        for (cands, 0..) |c, ci| {
+            cumsum += c.v;
+            if (cumsum >= target) {
+                kept = ci + 1;
+                break;
+            }
+        }
+        sum = 0;
+        for (cands[0..kept]) |c| sum += c.v;
+    }
+    return .{ .sum = sum, .kept = kept };
+}
+
 /// Apply temperature, top-k and top-p to `logits` in place, leaving the
 /// unnormalized weight of every surviving token and zero elsewhere.
 ///
@@ -645,12 +817,11 @@ pub const Dist = struct {
 /// two paths disagree and `--spec-mode` silently changes the output
 /// distribution.
 ///
-///   1. Scale logits by 1/temperature.
-///   2. If top_k > 0, keep only the top_k highest logits (rest set to -inf),
-///      then fuse the mask with softmax in a single SIMD pass.
-///   3. Softmax over remaining candidates.
-///   4. If top_p < 1.0, keep the smallest set of tokens whose cumulative
-///      probability >= top_p (nucleus filtering), zero the rest, recompute sum.
+///   1. If top_k > 0, select top_k via SIMD-filtered min-heap and run fused
+///      temperature softmax + top_p in O(k), then scatter surviving weights.
+///   2. Otherwise capture max/fallback from index 0 and fuse temperature
+///      scaling into exp((x - max) * inv_temp) in one SIMD pass.
+///   3. If top_p < 1.0, filter with a SIMD-filtered min-heap and tie fixup.
 pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Dist {
     if (logits.len == 0) return .{ .sum = 0, .fallback = 0 };
     // Invalid temperature/top_p must not silently become T=1 / no nucleus:
@@ -668,80 +839,35 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
     }
 
     const n = logits.len;
-    const neg_inf = -std.math.inf(f32);
-    // Index of the largest logit, needed only if filtering leaves nothing to
-    // sample. Captured in the sweeps that already run over the vocabulary
-    // rather than by a separate argmax pass: `logits` is overwritten with
-    // exponentials below, so the value has to come from before that. Scaling
-    // by a positive temperature preserves the ordering, so reading it after
-    // the scale step picks the same token.
-    var fallback: u32 = 0;
 
-    // 1. Temperature scaling (SIMD), skip identity scaling
-    if (eff_temp != 1.0) {
-        const inv_temp = 1.0 / eff_temp;
-        const inv_v: V8 = @splat(inv_temp);
-        var si: usize = 0;
-        while (si + 8 <= n) : (si += 8) {
-            logits[si..][0..8].* = @as(V8, logits[si..][0..8].*) * inv_v;
+    // Fast O(V + k log k) path when top_k is active: keep `(val, idx)` pairs,
+    // run fused temp softmax + top_p in O(k), then scatter surviving weights.
+    if (top_k > 0 and top_k < n) {
+        const buf_k = @min(@as(usize, top_k), max_top_k);
+        var cands_buf: [max_top_k]Cand = undefined;
+        const sel = selectTopK(logits, buf_k, cands_buf[0..buf_k]);
+        if (sel.count == 0) {
+            @memset(logits, 0);
+            return .{ .sum = 0, .fallback = sel.fallback };
         }
-        while (si < n) : (si += 1) logits[si] *= inv_temp;
+        const res = topKSoftmaxAndTopP(cands_buf[0..sel.count], sel.max_val, eff_temp, eff_top_p);
+        @memset(logits, 0);
+        if (res.kept > 0 and res.sum > 0 and std.math.isFinite(res.sum)) {
+            for (cands_buf[0..res.kept]) |c| logits[c.idx] = c.v;
+        }
+        return .{ .sum = res.sum, .fallback = sel.fallback };
     }
 
-    // 2+3. Top-k + softmax fused: when top-k active, derive max from
-    // top_buf O(k) and fuse mask+exp+sum into single vocab pass,
-    // saving 2 full SIMD sweeps vs. separate mask, max, exp+sum.
+    // Whole-vocab path: capture max/fallback aligned from index 0, then fuse
+    // temperature scaling into exp((x - max) * inv_temp) in a single SIMD sweep.
+    const mx = maxWithIndex(logits);
+    const max_val = mx.val;
+    const fallback = mx.idx;
+    const max_v: V8 = @splat(max_val);
+    var sum_v: V8 = @splat(@as(f32, 0.0));
     var sum: f32 = 0;
-    if (top_k > 0 and top_k < n) {
-        const k: usize = top_k;
-        var top_buf: [max_top_k]f32 = undefined;
-        const buf_k = @min(k, max_top_k);
-        @memset(top_buf[0..buf_k], neg_inf);
-        var mi: usize = 0;
-        var fallback_logit: f32 = neg_inf;
-
-        for (logits, 0..) |v, i| {
-            if (v > fallback_logit) {
-                fallback_logit = v;
-                fallback = @intCast(i);
-            }
-            if (v > top_buf[mi]) {
-                top_buf[mi] = v;
-                mi = 0;
-                for (1..buf_k) |j| {
-                    if (top_buf[j] < top_buf[mi]) mi = j;
-                }
-            }
-        }
-        const top_min = top_buf[mi];
-        var max_val: f32 = top_buf[0];
-        for (1..buf_k) |j| max_val = @max(max_val, top_buf[j]);
-
-        const min_v: V8 = @splat(top_min);
-        const neg_inf_v: V8 = @splat(neg_inf);
-        const max_v: V8 = @splat(max_val);
-        var sum_v: V8 = @splat(@as(f32, 0.0));
-        var si: usize = 0;
-        while (si + 8 <= n) : (si += 8) {
-            const chunk: V8 = logits[si..][0..8].*;
-            const masked = @select(f32, chunk < min_v, neg_inf_v, chunk);
-            const exp_vals = @exp(masked - max_v);
-            logits[si..][0..8].* = exp_vals;
-            sum_v += exp_vals;
-        }
-        sum = @reduce(.Add, sum_v);
-        while (si < n) : (si += 1) {
-            if (logits[si] < top_min) logits[si] = neg_inf;
-            logits[si] = @exp(logits[si] - max_val);
-            sum += logits[si];
-        }
-    } else {
-        const mx = maxWithIndex(logits);
-        const max_val = mx.val;
-        fallback = mx.idx;
-        const max_v: V8 = @splat(max_val);
-        var sum_v: V8 = @splat(@as(f32, 0.0));
-        var si: usize = 0;
+    var si: usize = 0;
+    if (eff_temp == 1.0) {
         while (si + 8 <= n) : (si += 8) {
             const exp_vals = @exp(@as(V8, logits[si..][0..8].*) - max_v);
             logits[si..][0..8].* = exp_vals;
@@ -752,41 +878,58 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
             logits[si] = @exp(logits[si] - max_val);
             sum += logits[si];
         }
+    } else {
+        const inv_temp = 1.0 / eff_temp;
+        const inv_v: V8 = @splat(inv_temp);
+        while (si + 8 <= n) : (si += 8) {
+            const exp_vals = @exp((@as(V8, logits[si..][0..8].*) - max_v) * inv_v);
+            logits[si..][0..8].* = exp_vals;
+            sum_v += exp_vals;
+        }
+        sum = @reduce(.Add, sum_v);
+        while (si < n) : (si += 1) {
+            logits[si] = @exp((logits[si] - max_val) * inv_temp);
+            sum += logits[si];
+        }
     }
 
-    // 4. Top-p (nucleus): threshold-based filtering.
-    // Collects top candidates via min-replacement scan, sorts them descending
-    // to find the cumulative-probability threshold, then zeroes out tokens
-    // below it. Buffer stores (value, index) pairs so the threshold is
-    // applied to exactly the counted tokens, not to value-twins outside the
-    // candidate set — near-tie over-counting could otherwise exceed top_p.
+    // 4. Top-p (nucleus): SIMD-filtered binary min-heap over positive weights.
     if (eff_top_p < 1.0) {
-        const Cand = struct { v: f32, idx: u32 };
         var top_cands: [nucleus_max_candidates]Cand = undefined;
         var n_top: usize = 0;
-        var mi2: usize = 0;
+        var i: usize = 0;
 
-        // Collect top-N candidates via min-replacement scan over value+index.
-        for (logits, 0..) |v, i| {
-            // Negated so NaN drops out too: every NaN comparison is false, so
-            // `v <= 0` would admit it and poison cumsum, leaving the threshold
-            // at 0 and silently disabling top-p.
+        while (i < n and n_top < nucleus_max_candidates) : (i += 1) {
+            const v = logits[i];
+            // Negated so NaN drops out too.
             if (!(v > 0)) continue;
-            if (n_top < nucleus_max_candidates) {
-                top_cands[n_top] = .{ .v = v, .idx = @intCast(i) };
-                n_top += 1;
-                if (n_top == nucleus_max_candidates) {
-                    // Buffer just filled, find initial minimum
-                    for (1..nucleus_max_candidates) |j| {
-                        if (top_cands[j].v < top_cands[mi2].v) mi2 = j;
-                    }
+            top_cands[n_top] = .{ .v = v, .idx = @intCast(i) };
+            n_top += 1;
+        }
+
+        if (n_top == nucleus_max_candidates) {
+            var h = nucleus_max_candidates / 2;
+            while (h > 0) {
+                h -= 1;
+                heapSiftDown(top_cands[0..nucleus_max_candidates], h);
+            }
+            var min_v: V8 = @splat(top_cands[0].v);
+            while (i + 8 <= n) : (i += 8) {
+                const chunk: V8 = logits[i..][0..8].*;
+                if (!@reduce(.Or, chunk > min_v)) continue;
+                const arr: [8]f32 = chunk;
+                for (arr, 0..) |v, l| {
+                    if (!(v > top_cands[0].v)) continue;
+                    top_cands[0] = .{ .v = v, .idx = @intCast(i + l) };
+                    heapSiftDown(top_cands[0..nucleus_max_candidates], 0);
+                    min_v = @splat(top_cands[0].v);
                 }
-            } else if (v > top_cands[mi2].v) {
-                top_cands[mi2] = .{ .v = v, .idx = @intCast(i) };
-                mi2 = 0;
-                for (1..nucleus_max_candidates) |j| {
-                    if (top_cands[j].v < top_cands[mi2].v) mi2 = j;
-                }
+            }
+            while (i < n) : (i += 1) {
+                const v = logits[i];
+                if (!(v > top_cands[0].v)) continue;
+                top_cands[0] = .{ .v = v, .idx = @intCast(i) };
+                heapSiftDown(top_cands[0..nucleus_max_candidates], 0);
             }
         }
 
@@ -809,8 +952,6 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
         }
 
         // Zero out tokens outside the kept candidate set, recompute sum.
-        // Threshold is the minimum kept candidate value; a tie fixup below
-        // removes equal-valued tokens outside the exact kept set.
         const threshold = if (keep_count > 0) top_cands[keep_count - 1].v else 0;
         var has_tie: bool = false;
         if (keep_count > 0 and keep_count < n_top) has_tie = top_cands[keep_count].v == threshold;
@@ -818,16 +959,16 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
         {
             const thresh_v: V8 = @splat(threshold);
             const zero_v: V8 = @splat(0.0);
-            var sum_v: V8 = zero_v;
-            var si: usize = 0;
+            var sum_v2: V8 = zero_v;
+            si = 0;
             while (si + 8 <= n) : (si += 8) {
                 const chunk: V8 = logits[si..][0..8].*;
                 const keep = chunk >= thresh_v;
                 const result = @select(f32, keep, chunk, zero_v);
                 logits[si..][0..8].* = result;
-                sum_v += result;
+                sum_v2 += result;
             }
-            sum = @reduce(.Add, sum_v);
+            sum = @reduce(.Add, sum_v2);
             while (si < n) : (si += 1) {
                 if (logits[si] < threshold) {
                     logits[si] = 0;
@@ -836,14 +977,10 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
                 }
             }
         }
-        // When ties straddle the cutoff, the value sweep above kept every
-        // equal-valued token, over-counting against top_p. Zero the surplus
-        // tie tokens that were not in the kept candidate set.
+        // When ties straddle the cutoff, zero surplus tie tokens outside kept set.
         if (has_tie) {
             for (logits, 0..) |*v, idx| {
                 if (v.* != threshold) continue;
-                // Binary search would need the full sorted list; the kept
-                // prefix is sorted, so linear scan over keep_count is bounded.
                 var kept: bool = false;
                 for (top_cands[0..keep_count]) |cand| {
                     if (cand.idx == @as(u32, @intCast(idx))) {
@@ -863,15 +1000,33 @@ pub fn truncatedDist(logits: []f32, temperature: f32, top_k: u32, top_p: f32) Di
 }
 
 /// Sample a token from logits using temperature, top-k, and top-p (nucleus)
-/// filtering. Modifies the logits buffer in place.
+/// filtering. May modify the logits buffer in place.
 ///
-/// Returns 0 for empty input. When temperature == 0, returns argmax (greedy).
-/// Otherwise truncates with `truncatedDist` and takes one weighted random
-/// draw from the surviving weights. If filtering zeroed everything, returns
-/// the largest pre-filter logit rather than biasing toward the last index.
+/// Returns 0 for empty input. When temperature <= 0 or NaN, returns argmax (greedy).
+/// When `top_k > 0 and top_k < logits.len`, runs selection, fused softmax, top-p,
+/// and weighted draw in O(k) without rescanning or rewriting the vocabulary.
+/// If filtering zeroed everything, returns the largest pre-filter logit.
 pub fn sampleToken(logits: []f32, temperature: f32, top_k: u32, top_p: f32, rng: std.Random) u32 {
     if (logits.len == 0) return 0;
-    if (temperature == 0) return argmax(logits);
+    const eff_temp: f32 = if (std.math.isFinite(temperature) and temperature >= 0) temperature else 0;
+    if (eff_temp == 0) return argmax(logits);
+
+    if (top_k > 0 and top_k < logits.len) {
+        const eff_top_p: f32 = if (std.math.isFinite(top_p) and top_p > 0 and top_p <= 1.0) top_p else 1.0;
+        const buf_k = @min(@as(usize, top_k), max_top_k);
+        var cands_buf: [max_top_k]Cand = undefined;
+        const sel = selectTopK(logits, buf_k, cands_buf[0..buf_k]);
+        if (sel.count == 0) return sel.fallback;
+        const res = topKSoftmaxAndTopP(cands_buf[0..sel.count], sel.max_val, eff_temp, eff_top_p);
+        if (res.kept == 0 or res.sum <= 0 or !std.math.isFinite(res.sum)) return sel.fallback;
+        var cumulative: f32 = 0;
+        const sample_threshold = rng.float(f32) * res.sum;
+        for (cands_buf[0..res.kept]) |c| {
+            cumulative += c.v;
+            if (sample_threshold < cumulative) return c.idx;
+        }
+        return cands_buf[res.kept - 1].idx;
+    }
 
     const dist = truncatedDist(logits, temperature, top_k, top_p);
     if (dist.sum <= 0 or !std.math.isFinite(dist.sum)) return dist.fallback;

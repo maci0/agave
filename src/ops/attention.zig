@@ -204,24 +204,32 @@ pub fn scaledDotProductAttentionWindowed(
         const q_base = h * hd;
         const kvh_hd = kvh * hd;
 
-        // QK dot products (key type)
-        for (0..win_len) |wi| {
-            const t = win_start + wi;
-            const elem_off = t * kvd + kvh_hd;
-            const k_off = kv_quant.kvByteOffset(kv_type_k, elem_off);
-            scores[wi] = kv_quant.kvDot(q + q_base, kv_keys[k_off..].ptr, hd, kv_type_k) * scale;
+        // QK dot products (key type) with hoisted specialization.
+        switch (kv_type_k) {
+            inline else => |kt| {
+                for (0..win_len) |wi| {
+                    const t = win_start + wi;
+                    const elem_off = t * kvd + kvh_hd;
+                    const k_off = kv_quant.kvByteOffset(kt, elem_off);
+                    scores[wi] = kv_quant.kvDotComptime(kt, q + q_base, kv_keys[k_off..].ptr, hd) * scale;
+                }
+            },
         }
 
         cpuSoftmax(scores, win_len);
 
-        // V accumulation (value type) with sparse V skip
-        for (0..win_len) |wi| {
-            const score = scores[wi];
-            if (score < sparse_v_threshold) continue;
-            const t = win_start + wi;
-            const elem_off = std.math.add(usize, std.math.mul(usize, t, kvd) catch @panic("elem_off overflow"), kvh_hd) catch @panic("elem_off overflow");
-            const v_off = kv_quant.kvByteOffset(kv_type_v, elem_off);
-            kv_quant.kvMulAccum(attn_out + q_base, score, kv_values[v_off..].ptr, hd, kv_type_v);
+        // V accumulation (value type) with sparse V skip and hoisted specialization.
+        switch (kv_type_v) {
+            inline else => |vt| {
+                for (0..win_len) |wi| {
+                    const score = scores[wi];
+                    if (score < sparse_v_threshold) continue;
+                    const t = win_start + wi;
+                    const elem_off = std.math.add(usize, std.math.mul(usize, t, kvd) catch @panic("elem_off overflow"), kvh_hd) catch @panic("elem_off overflow");
+                    const v_off = kv_quant.kvByteOffset(vt, elem_off);
+                    kv_quant.kvMulAccumComptime(vt, attn_out + q_base, score, kv_values[v_off..].ptr, hd);
+                }
+            },
         }
     }
 }

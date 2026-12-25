@@ -1,6 +1,6 @@
 //! Split-attention: CPU-GPU KV cache offloading.
-//! Partitions KV cache blocks by tier, runs CPU SDPA over the host prefix, then
-//! GPU SDPA over the resident suffix (`parallelFor` blocks, so the two do not overlap),
+//! Partitions KV cache blocks by tier, launches GPU SDPA over the resident
+//! suffix before running CPU SDPA over the host prefix (then calls `be.sync()`),
 //! and merges partial outputs via online softmax correction (FlashAttention-2 style).
 //!
 //! Architecture overview:
@@ -221,14 +221,14 @@ const CpuSdpaJob = struct {
     }
 };
 
-/// Split-attention: partitions KV by tier, runs CPU and GPU SDPA one after
-/// the other, merges via online softmax.
+/// Split-attention: partitions KV by tier, launches GPU SDPA on the suffix
+/// before running CPU SDPA on the prefix, syncs, and merges via online softmax.
 ///
 /// Falls through to regular `be.sdpa()` when all blocks are GPU-resident (zero
-/// overhead fast path). When blocks span tiers, CPU SDPA over the prefix runs
-/// on the thread pool and finishes (`parallelFor` blocks), then GPU SDPA with
-/// stats export runs over the suffix, and the two partial results are merged
-/// via `splitSdpaMerge()`.
+/// overhead fast path). When blocks span tiers, GPU SDPA with stats export
+/// is launched over the disjoint suffix before CPU SDPA runs over the prefix
+/// on the thread pool, `be.sync()` completes the GPU side, and the two partial
+/// results are merged via `splitSdpaMerge()`.
 ///
 /// Parameters:
 ///   - q: Query buffer [nh * hd].
@@ -301,6 +301,31 @@ pub fn splitAttention(
                 var max_gpu: [max_split_heads]f32 = @splat(0);
                 var sum_gpu: [max_split_heads]f32 = @splat(0);
 
+                // Resident suffix, positions [split, seq_len]. The backend
+                // re-appends the new K/V at the same bytes it already holds.
+                // Launch before CPU prefix work so an async GPU backend can
+                // overlap with the thread pool; prefix [0, split) and suffix
+                // [split, seq_len] are disjoint slices (kvStore already ran).
+                const k_slice_off = kv_quant.kvByteOffset(kv_type_k, start_elems);
+                const v_slice_off = kv_quant.kvByteOffset(kv_type_v, start_elems);
+                be.sdpaWithStats(
+                    q,
+                    kv_keys[k_slice_off..],
+                    kv_values[v_slice_off..],
+                    k_new,
+                    v_new,
+                    gpu_out,
+                    &max_gpu,
+                    &sum_gpu,
+                    nh,
+                    nkv,
+                    hd,
+                    seq_len - split,
+                    scale,
+                    kv_type_k,
+                    kv_type_v,
+                );
+
                 // Host prefix, positions [0, split). The new token is in the
                 // suffix, so this half must not see it.
                 if (pool) |p| {
@@ -325,28 +350,6 @@ pub fn splitAttention(
                         sdpa_cpu.sdpaQuantHeadWithStats(q, kv_keys.ptr, kv_values.ptr, cpu_out, h, nh, nkv, hd, split, scale, kv_type_k, kv_type_v, &max_cpu[h], &sum_cpu[h]);
                     }
                 }
-
-                // Resident suffix, positions [split, seq_len]. The backend
-                // re-appends the new K/V at the same bytes it already holds.
-                const k_slice_off = kv_quant.kvByteOffset(kv_type_k, start_elems);
-                const v_slice_off = kv_quant.kvByteOffset(kv_type_v, start_elems);
-                be.sdpaWithStats(
-                    q,
-                    kv_keys[k_slice_off..],
-                    kv_values[v_slice_off..],
-                    k_new,
-                    v_new,
-                    gpu_out,
-                    &max_gpu,
-                    &sum_gpu,
-                    nh,
-                    nkv,
-                    hd,
-                    seq_len - split,
-                    scale,
-                    kv_type_k,
-                    kv_type_v,
-                );
                 be.sync();
 
                 splitSdpaMerge(cpu_out, &max_cpu, &sum_cpu, gpu_out, &max_gpu, &sum_gpu, output, nh, hd);

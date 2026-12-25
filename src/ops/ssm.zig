@@ -59,7 +59,33 @@ fn conv1dImpl(
     // Every index below is under conv_ch * d (weights) or hist * conv_ch
     // (state), so one check here covers the plain arithmetic in the loops.
     _ = std.math.mul(usize, conv_ch, d) catch @panic("conv1d size overflow");
-    for (0..conv_ch) |ch| {
+    const V8 = @Vector(8, f32);
+    const one_v: V8 = @splat(1.0);
+    var ch: usize = 0;
+    while (ch + 8 <= conv_ch) : (ch += 8) {
+        var sum: V8 = if (conv_b) |b| b[ch..][0..8].* else @splat(0.0);
+        if (D) |dd| {
+            inline for (0..dd - 1) |k| {
+                const s_v: V8 = conv_state[k * conv_ch + ch ..][0..8].*;
+                var w_v: V8 = undefined;
+                inline for (0..8) |lane| w_v[lane] = conv_w[(ch + lane) * d + k];
+                sum = @mulAdd(V8, s_v, w_v, sum);
+            }
+        } else {
+            for (0..hist) |k| {
+                const s_v: V8 = conv_state[k * conv_ch + ch ..][0..8].*;
+                var w_v: V8 = undefined;
+                inline for (0..8) |lane| w_v[lane] = conv_w[(ch + lane) * d + k];
+                sum = @mulAdd(V8, s_v, w_v, sum);
+            }
+        }
+        const in_v: V8 = conv_in[ch..][0..8].*;
+        var w_last: V8 = undefined;
+        inline for (0..8) |lane| w_last[lane] = conv_w[(ch + lane) * d + hist];
+        sum = @mulAdd(V8, in_v, w_last, sum);
+        conv_out[ch..][0..8].* = sum * (one_v / (one_v + @exp(-sum)));
+    }
+    while (ch < conv_ch) : (ch += 1) {
         var sum: f32 = if (conv_b) |b| b[ch] else 0.0;
         const w_row = ch * d;
         if (D) |dd| {

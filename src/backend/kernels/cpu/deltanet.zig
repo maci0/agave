@@ -64,37 +64,75 @@ pub fn deltaNetHead(h: usize, gate_vals: *const [max_deltanet_v_heads]f32, beta_
     var kq = @reduce(.Add, kq_acc);
     while (ki < head_k_dim) : (ki += 1) kq += k_ptr[k_base + ki] * q_ptr[k_base + ki];
 
+    // Buffer the decayed row on stack for common head_k_dim so each ssm_state
+    // row is read once and written once (avoids 2x DRAM writes + store-to-load stall).
+    const max_stack_k_dim: usize = 256;
+    var s_dec_buf: [max_stack_k_dim]f32 = undefined;
+    const use_stack = head_k_dim <= max_stack_k_dim;
+
     for (0..head_v_dim) |vi| {
         const row_off = s_off + vi * head_k_dim;
         var acc_k: V8 = @splat(0.0);
         var acc_q: V8 = @splat(0.0);
-        ki = 0;
-        while (ki + 8 <= head_k_dim) : (ki += 8) {
-            const s_old: V8 = ssm_state[row_off + ki ..][0..8].*;
-            const s_dec = s_old * decay_v;
-            ssm_state[row_off + ki ..][0..8].* = s_dec;
-            const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
-            acc_k += s_dec * k_v;
-            acc_q += s_dec * @as(V8, q_ptr[k_base + ki ..][0..8].*);
-        }
-        var sk = @reduce(.Add, acc_k);
-        var sq_dec = @reduce(.Add, acc_q);
-        while (ki < head_k_dim) : (ki += 1) {
-            ssm_state[row_off + ki] *= decay;
-            sk += ssm_state[row_off + ki] * k_ptr[k_base + ki];
-            sq_dec += ssm_state[row_off + ki] * q_ptr[k_base + ki];
-        }
-        const delta = beta_h * (v_ptr[h * head_v_dim + vi] - sk);
-        output[h * head_v_dim + vi] = (sq_dec + delta * kq) * p.q_scale;
-        const delta_v: V8 = @splat(delta);
-        ki = 0;
-        while (ki + 8 <= head_k_dim) : (ki += 8) {
-            const s_dec: V8 = ssm_state[row_off + ki ..][0..8].*;
-            const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
-            ssm_state[row_off + ki ..][0..8].* = @mulAdd(V8, k_v, delta_v, s_dec);
-        }
-        while (ki < head_k_dim) : (ki += 1) {
-            ssm_state[row_off + ki] += k_ptr[k_base + ki] * delta;
+        if (use_stack) {
+            ki = 0;
+            while (ki + 8 <= head_k_dim) : (ki += 8) {
+                const s_old: V8 = ssm_state[row_off + ki ..][0..8].*;
+                const s_dec = s_old * decay_v;
+                s_dec_buf[ki..][0..8].* = s_dec;
+                const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
+                acc_k += s_dec * k_v;
+                acc_q += s_dec * @as(V8, q_ptr[k_base + ki ..][0..8].*);
+            }
+            var sk = @reduce(.Add, acc_k);
+            var sq_dec = @reduce(.Add, acc_q);
+            while (ki < head_k_dim) : (ki += 1) {
+                const s_dec = ssm_state[row_off + ki] * decay;
+                s_dec_buf[ki] = s_dec;
+                sk += s_dec * k_ptr[k_base + ki];
+                sq_dec += s_dec * q_ptr[k_base + ki];
+            }
+            const delta = beta_h * (v_ptr[h * head_v_dim + vi] - sk);
+            output[h * head_v_dim + vi] = (sq_dec + delta * kq) * p.q_scale;
+            const delta_v: V8 = @splat(delta);
+            ki = 0;
+            while (ki + 8 <= head_k_dim) : (ki += 8) {
+                const s_dec: V8 = s_dec_buf[ki..][0..8].*;
+                const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
+                ssm_state[row_off + ki ..][0..8].* = @mulAdd(V8, k_v, delta_v, s_dec);
+            }
+            while (ki < head_k_dim) : (ki += 1) {
+                ssm_state[row_off + ki] = s_dec_buf[ki] + k_ptr[k_base + ki] * delta;
+            }
+        } else {
+            ki = 0;
+            while (ki + 8 <= head_k_dim) : (ki += 8) {
+                const s_old: V8 = ssm_state[row_off + ki ..][0..8].*;
+                const s_dec = s_old * decay_v;
+                ssm_state[row_off + ki ..][0..8].* = s_dec;
+                const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
+                acc_k += s_dec * k_v;
+                acc_q += s_dec * @as(V8, q_ptr[k_base + ki ..][0..8].*);
+            }
+            var sk = @reduce(.Add, acc_k);
+            var sq_dec = @reduce(.Add, acc_q);
+            while (ki < head_k_dim) : (ki += 1) {
+                ssm_state[row_off + ki] *= decay;
+                sk += ssm_state[row_off + ki] * k_ptr[k_base + ki];
+                sq_dec += ssm_state[row_off + ki] * q_ptr[k_base + ki];
+            }
+            const delta = beta_h * (v_ptr[h * head_v_dim + vi] - sk);
+            output[h * head_v_dim + vi] = (sq_dec + delta * kq) * p.q_scale;
+            const delta_v: V8 = @splat(delta);
+            ki = 0;
+            while (ki + 8 <= head_k_dim) : (ki += 8) {
+                const s_dec: V8 = ssm_state[row_off + ki ..][0..8].*;
+                const k_v: V8 = k_ptr[k_base + ki ..][0..8].*;
+                ssm_state[row_off + ki ..][0..8].* = @mulAdd(V8, k_v, delta_v, s_dec);
+            }
+            while (ki < head_k_dim) : (ki += 1) {
+                ssm_state[row_off + ki] += k_ptr[k_base + ki] * delta;
+            }
         }
     }
 

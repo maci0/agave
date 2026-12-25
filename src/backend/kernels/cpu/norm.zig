@@ -31,6 +31,20 @@ pub fn rmsNorm(input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usi
     const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(n)) + eps);
     const inv_v: V8 = @splat(inv);
     i = 0;
+    while (i + 32 <= n) : (i += 32) {
+        const v0: V8 = input[i..][0..8].*;
+        const w0: V8 = weight[i..][0..8].*;
+        const v1: V8 = input[i + 8 ..][0..8].*;
+        const w1: V8 = weight[i + 8 ..][0..8].*;
+        const v2: V8 = input[i + 16 ..][0..8].*;
+        const w2: V8 = weight[i + 16 ..][0..8].*;
+        const v3: V8 = input[i + 24 ..][0..8].*;
+        const w3: V8 = weight[i + 24 ..][0..8].*;
+        output[i..][0..8].* = v0 * inv_v * w0;
+        output[i + 8 ..][0..8].* = v1 * inv_v * w1;
+        output[i + 16 ..][0..8].* = v2 * inv_v * w2;
+        output[i + 24 ..][0..8].* = v3 * inv_v * w3;
+    }
     while (i + 8 <= n) : (i += 8) {
         const vi: V8 = input[i..][0..8].*;
         const vw: V8 = weight[i..][0..8].*;
@@ -43,6 +57,7 @@ pub fn rmsNorm(input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usi
 /// Two passes instead of three (no separate add pass), avoids intermediate write.
 pub fn addRmsNorm(a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
     // Pass 1: compute a = a + b, accumulate sum of squares (4x unrolled).
+    // Load all 4 lanes before storing to avoid store-before-load aliasing stalls.
     var acc0: V8 = v8zero;
     var acc1: V8 = v8zero;
     var acc2: V8 = v8zero;
@@ -51,23 +66,23 @@ pub fn addRmsNorm(a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f
     while (i + 32 <= n) : (i += 32) {
         const va0: V8 = a[i..][0..8].*;
         const vb0: V8 = b[i..][0..8].*;
-        const vs0 = va0 + vb0;
-        a[i..][0..8].* = vs0;
-        acc0 = @mulAdd(V8, vs0, vs0, acc0);
         const va1: V8 = a[i + 8 ..][0..8].*;
         const vb1: V8 = b[i + 8 ..][0..8].*;
-        const vs1 = va1 + vb1;
-        a[i + 8 ..][0..8].* = vs1;
-        acc1 = @mulAdd(V8, vs1, vs1, acc1);
         const va2: V8 = a[i + 16 ..][0..8].*;
         const vb2: V8 = b[i + 16 ..][0..8].*;
-        const vs2 = va2 + vb2;
-        a[i + 16 ..][0..8].* = vs2;
-        acc2 = @mulAdd(V8, vs2, vs2, acc2);
         const va3: V8 = a[i + 24 ..][0..8].*;
         const vb3: V8 = b[i + 24 ..][0..8].*;
+        const vs0 = va0 + vb0;
+        const vs1 = va1 + vb1;
+        const vs2 = va2 + vb2;
         const vs3 = va3 + vb3;
+        a[i..][0..8].* = vs0;
+        a[i + 8 ..][0..8].* = vs1;
+        a[i + 16 ..][0..8].* = vs2;
         a[i + 24 ..][0..8].* = vs3;
+        acc0 = @mulAdd(V8, vs0, vs0, acc0);
+        acc1 = @mulAdd(V8, vs1, vs1, acc1);
+        acc2 = @mulAdd(V8, vs2, vs2, acc2);
         acc3 = @mulAdd(V8, vs3, vs3, acc3);
     }
     // Remaining 8-wide chunks
@@ -84,10 +99,24 @@ pub fn addRmsNorm(a: [*]f32, b: [*]const f32, weight: [*]const f32, output: [*]f
         a[i] = v;
         ss = @mulAdd(f32, v, v, ss);
     }
-    // Pass 2: normalize
+    // Pass 2: normalize (4x unrolled)
     const inv: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(n)) + eps);
     const inv_v: V8 = @splat(inv);
     i = 0;
+    while (i + 32 <= n) : (i += 32) {
+        const v0: V8 = a[i..][0..8].*;
+        const w0: V8 = weight[i..][0..8].*;
+        const v1: V8 = a[i + 8 ..][0..8].*;
+        const w1: V8 = weight[i + 8 ..][0..8].*;
+        const v2: V8 = a[i + 16 ..][0..8].*;
+        const w2: V8 = weight[i + 16 ..][0..8].*;
+        const v3: V8 = a[i + 24 ..][0..8].*;
+        const w3: V8 = weight[i + 24 ..][0..8].*;
+        output[i..][0..8].* = v0 * inv_v * w0;
+        output[i + 8 ..][0..8].* = v1 * inv_v * w1;
+        output[i + 16 ..][0..8].* = v2 * inv_v * w2;
+        output[i + 24 ..][0..8].* = v3 * inv_v * w3;
+    }
     while (i + 8 <= n) : (i += 8) {
         const vi: V8 = a[i..][0..8].*;
         const vw: V8 = weight[i..][0..8].*;
