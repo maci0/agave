@@ -5073,11 +5073,7 @@ fn generateDiffusion(
     };
     defer allocator.free(formatted);
 
-    const token_ids = switch (tok_kind) {
-        .spm => tok.encodeSpm(formatted),
-        .spm_no_dummy => tok.encodeSpmNoDummy(formatted),
-        .bpe => tok.encode(formatted),
-    } catch {
+    const token_ids = encodeWithKind(tok, tok_kind, formatted) catch {
         eprint("Error: tokenization failed\n", .{});
         return;
     };
@@ -5285,6 +5281,49 @@ fn generateAndPrint(
     }
 }
 
+/// Encode `text` according to `tok_kind`.
+fn encodeWithKind(tok: *BpeTokenizer, tok_kind: TokenizerKind, text: []const u8) ![]u32 {
+    return switch (tok_kind) {
+        .spm => tok.encodeSpm(text),
+        .spm_no_dummy => tok.encodeSpmNoDummy(text),
+        .bpe => tok.encode(text),
+    };
+}
+
+/// Run one single-token autoregressive fallback step inside `generateSpeculative`.
+/// Preserves the reduced `suffix_fallback_expert_budget` bracket, penalty/sampling
+/// order, and EOG check. Returns null when generation hit an error or EOG.
+fn specFallbackDecode(
+    target: *Model,
+    last: u32,
+    use_suffix: bool,
+    use_sampling: bool,
+    cli: *const CliArgs,
+    spec_pen: spec_decode.Penalties,
+    prng: *std.Random.DefaultPrng,
+    eog: anytype,
+    token_count: usize,
+) ?u32 {
+    if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
+    var next = target.forward(last) catch |err| {
+        eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
+        return null;
+    };
+    if (use_suffix) target.setExpertBudget(0);
+    if (use_sampling) {
+        const cl = target.getLogits();
+        if (spec_pen.active()) {
+            if (cli.repeat_penalty != 1.0) math_ops.applyRepeatPenalty(cl, spec_pen.history, cli.repeat_penalty);
+            if (cli.dry_multiplier > 0) math_ops.applyDry(cl, spec_pen.history, cli.dry_multiplier, cli.dry_length);
+        }
+        if (cli.min_p > 0) math_ops.applyMinP(cl, cli.min_p);
+        if (cli.xtc_probability > 0) math_ops.applyXtc(cl, cli.xtc_probability, cli.xtc_threshold, prng.random());
+        next = math_ops.sampleToken(cl, cli.temperature, cli.top_k, cli.top_p, prng.random());
+    }
+    if (isEogToken(next, eog)) return null;
+    return next;
+}
+
 /// Runs speculative decoding: tokenizes the prompt, prefills the target and draft models, then decodes with draft-verify speculation.
 /// `df2` carries a DFlash2 drafter (with its target feature reader) when the
 /// loaded --draft-model is one; both are null for every other mode.
@@ -5312,11 +5351,7 @@ fn generateSpeculative(
     };
     defer if (formatted.ptr != prompt.ptr) allocator.free(formatted);
 
-    const token_ids = switch (tok_kind) {
-        .spm => tok.encodeSpm(formatted),
-        .spm_no_dummy => tok.encodeSpmNoDummy(formatted),
-        .bpe => tok.encode(formatted),
-    } catch {
+    const token_ids = encodeWithKind(tok, tok_kind, formatted) catch {
         eprint("Error: tokenization failed\n", .{});
         return;
     };
@@ -5570,23 +5605,7 @@ fn generateSpeculative(
                 }
             }
             if (!cooldown_ng_drafted) {
-                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
-                last = target.forward(last) catch |err| {
-                    eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
-                    break;
-                };
-                if (use_suffix) target.setExpertBudget(0);
-                if (use_sampling) {
-                    const cl = target.getLogits();
-                    if (spec_pen.active()) {
-                        if (cli.repeat_penalty != 1.0) math_ops.applyRepeatPenalty(cl, spec_pen.history, cli.repeat_penalty);
-                        if (cli.dry_multiplier > 0) math_ops.applyDry(cl, spec_pen.history, cli.dry_multiplier, cli.dry_length);
-                    }
-                    if (cli.min_p > 0) math_ops.applyMinP(cl, cli.min_p);
-                    if (cli.xtc_probability > 0) math_ops.applyXtc(cl, cli.xtc_probability, cli.xtc_threshold, prng.random());
-                    last = math_ops.sampleToken(cl, cli.temperature, cli.top_k, cli.top_p, prng.random());
-                }
-                if (isEogToken(last, eog)) break;
+                last = specFallbackDecode(target, last, use_suffix, use_sampling, cli, spec_pen, &prng, eog, token_count) orelse break;
                 if (use_ngram or use_lookahead or use_dflash2) ngram_state.push(last);
                 if (token_count < gen_ids_buf.len) {
                     gen_ids_buf[token_count] = last;
@@ -5701,23 +5720,7 @@ fn generateSpeculative(
             // N-gram / Suffix / Lookahead / DFlash2: no draft, single-token decode
             if (use_ngram or use_suffix or use_lookahead or use_dflash2) {
                 // Use reduced expert budget for fallback forward (50% less I/O)
-                if (use_suffix) target.setExpertBudget(suffix_fallback_expert_budget);
-                last = target.forward(last) catch |err| {
-                    eprint("Error: generation failed at token {d}: {}\n", .{ token_count + 1, err });
-                    break;
-                };
-                if (use_suffix) target.setExpertBudget(0);
-                if (use_sampling) {
-                    const cl2 = target.getLogits();
-                    if (spec_pen.active()) {
-                        if (cli.repeat_penalty != 1.0) math_ops.applyRepeatPenalty(cl2, spec_pen.history, cli.repeat_penalty);
-                        if (cli.dry_multiplier > 0) math_ops.applyDry(cl2, spec_pen.history, cli.dry_multiplier, cli.dry_length);
-                    }
-                    if (cli.min_p > 0) math_ops.applyMinP(cl2, cli.min_p);
-                    if (cli.xtc_probability > 0) math_ops.applyXtc(cl2, cli.xtc_probability, cli.xtc_threshold, prng.random());
-                    last = math_ops.sampleToken(cl2, cli.temperature, cli.top_k, cli.top_p, prng.random());
-                }
-                if (isEogToken(last, eog)) break;
+                last = specFallbackDecode(target, last, use_suffix, use_sampling, cli, spec_pen, &prng, eog, token_count) orelse break;
                 if (use_ngram or use_lookahead or use_dflash2) ngram_state.push(last);
                 if (use_suffix) if (suffix_state_opt) |*ss| ss.push(last);
                 if (token_count < gen_ids_buf.len) {
@@ -5938,11 +5941,7 @@ fn generateAndPrintInner(
     defer if (format_prompt) allocator.free(formatted);
     if (g_debug) dbg("formatted prompt ({d} bytes)", .{formatted.len});
 
-    const text_token_ids = switch (tok_kind) {
-        .spm => tok.encodeSpm(formatted),
-        .spm_no_dummy => tok.encodeSpmNoDummy(formatted),
-        .bpe => tok.encode(formatted),
-    } catch {
+    const text_token_ids = encodeWithKind(tok, tok_kind, formatted) catch {
         eprint("Error: failed to encode prompt (tokenizer may not support this input)\n", .{});
         return null;
     };
@@ -5959,11 +5958,7 @@ fn generateAndPrintInner(
 
     const token_ids: []const u32 = if (n_visual_tokens > 0 and img_tokens != null) blk: {
         // Find insertion point: right after the user_prefix tokens.
-        const prefix_tokens = switch (tok_kind) {
-            .spm => tok.encodeSpm(template.user_prefix),
-            .spm_no_dummy => tok.encodeSpmNoDummy(template.user_prefix),
-            .bpe => tok.encode(template.user_prefix),
-        } catch {
+        const prefix_tokens = encodeWithKind(tok, tok_kind, template.user_prefix) catch {
             eprint("Error: failed to encode user prefix for image token insertion\n", .{});
             return null;
         };

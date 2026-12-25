@@ -418,30 +418,31 @@ pub fn assetUrl(rel: Release, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Wipe control codepoints (except a trailing newline) from a status line
-/// so an argv or env value echoed in an error cannot inject terminal
-/// escapes or forge log lines (CWE-117). Mirrors pull.zig sanitizeDisplay
-/// semantics without allocating.
-fn wipeControls(bytes: []const u8, buf: []u8) []const u8 {
+/// Copy `bytes` into `buf`, replacing C0, DEL, and C1 (U+0080..U+009F) control
+/// codepoints and invalid UTF-8 bytes with `?` (CWE-117), clipping on a
+/// codepoint boundary. When `keep_trailing_newlines` is true, trailing `\n`
+/// bytes are preserved untouched (for status lines); otherwise every control
+/// byte is replaced.
+pub fn sanitizeUtf8Controls(bytes: []const u8, buf: []u8, keep_trailing_newlines: bool) []const u8 {
     var tail: usize = 0;
-    while (tail < bytes.len and bytes[bytes.len - 1 - tail] == '\n') tail += 1;
+    if (keep_trailing_newlines) {
+        while (tail < bytes.len and bytes[bytes.len - 1 - tail] == '\n') tail += 1;
+    }
     const body = bytes[0 .. bytes.len - tail];
     var out: usize = 0;
     var i: usize = 0;
     while (i < body.len) {
         const seq_len = std.unicode.utf8ByteSequenceLength(body[i]) catch {
-            if (out < buf.len) {
-                buf[out] = '?';
-                out += 1;
-            }
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
             i += 1;
             continue;
         };
         if (i + seq_len > body.len or !std.unicode.utf8ValidateSlice(body[i..][0..seq_len])) {
-            if (out < buf.len) {
-                buf[out] = '?';
-                out += 1;
-            }
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
             i += 1;
             continue;
         }
@@ -457,11 +458,18 @@ fn wipeControls(bytes: []const u8, buf: []u8) []const u8 {
         }
         i += seq_len;
     }
-    if (out + tail <= buf.len) {
+    if (tail > 0 and out + tail <= buf.len) {
         @memcpy(buf[out..][0..tail], bytes[bytes.len - tail ..]);
         out += tail;
     }
     return buf[0..out];
+}
+
+/// Wipe control codepoints (except a trailing newline) from a status line
+/// so an argv or env value echoed in an error cannot inject terminal
+/// escapes or forge log lines (CWE-117).
+fn wipeControls(bytes: []const u8, buf: []u8) []const u8 {
+    return sanitizeUtf8Controls(bytes, buf, true);
 }
 
 fn writeErr(bytes: []const u8) void {
@@ -491,34 +499,42 @@ const fetch_stall_timeout_sec: i64 = 60;
 
 /// Apply SO_RCVTIMEO and SO_SNDTIMEO to the socket backing `req` so the body
 /// read and the request-head write cannot block forever. Advisory: a socket
-/// that cannot take the option (an already-released connection) warns and
-/// leaves the read untimed rather than failing the request.
-fn setFetchSocketTimeout(req: std.http.Client.Request, seconds: i64) void {
+/// that cannot take the option (an already-released connection) warns via
+/// `warn_fn` and leaves the read untimed rather than failing the request.
+pub fn setHttpSocketTimeout(
+    req: std.http.Client.Request,
+    seconds: i64,
+    label: []const u8,
+    warn_fn: *const fn ([]const u8) void,
+) void {
     const conn = req.connection orelse {
-        writeErr("Warning: connection already released, no read timeout set\n");
+        warn_fn("Warning: connection already released, no read timeout set\n");
         return;
     };
     const timeout = std.posix.timeval{ .sec = seconds, .usec = 0 };
-    std.posix.setsockopt(
-        conn.stream_reader.stream.socket.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        std.mem.asBytes(&timeout),
-    ) catch |err| {
-        var buf: [256]u8 = undefined;
-        const line = std.mem.print(&buf, "Warning: could not set the {d}s read timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set read timeout\n";
-        writeErr(line);
-    };
-    std.posix.setsockopt(
-        conn.stream_reader.stream.socket.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.SNDTIMEO,
-        std.mem.asBytes(&timeout),
-    ) catch |err| {
-        var buf: [256]u8 = undefined;
-        const line = std.mem.print(&buf, "Warning: could not set the {d}s write timeout ({}); a stalled connection must be interrupted with Ctrl+C\n", .{ seconds, err }) catch "Warning: could not set write timeout\n";
-        writeErr(line);
-    };
+    inline for (.{
+        .{ std.posix.SO.RCVTIMEO, "read" },
+        .{ std.posix.SO.SNDTIMEO, "write" },
+    }) |entry| {
+        std.posix.setsockopt(
+            conn.stream_reader.stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            entry[0],
+            std.mem.asBytes(&timeout),
+        ) catch |err| {
+            var buf: [256]u8 = undefined;
+            const line = std.mem.print(
+                &buf,
+                "Warning: could not set the {d}s {s}{s} timeout ({}); a stalled connection must be interrupted with Ctrl+C\n",
+                .{ seconds, label, entry[1], err },
+            ) catch "Warning: could not set socket timeout\n";
+            warn_fn(line);
+        };
+    }
+}
+
+fn setFetchSocketTimeout(req: std.http.Client.Request, seconds: i64) void {
+    setHttpSocketTimeout(req, seconds, "", writeErr);
 }
 
 fn fetchBody(

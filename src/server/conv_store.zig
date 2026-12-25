@@ -726,11 +726,16 @@ fn sidecarExists(path: []const u8) bool {
     return std.c.access(@ptrCast(buf[0..path.len :0]), 0) == 0;
 }
 
-/// Modification time of `path` in Unix seconds, or null when it cannot be
-/// stat'ed. Retention is wall-clock work (erasure deadlines are wall-clock),
-/// so callers compare against `sim_clock.milliNow`, whose override drives
-/// the tests. Monotonic time would be meaningless across restarts.
-fn sidecarMtimeSec(path: []const u8) ?i64 {
+const PathStat = struct {
+    mtime_sec: i64,
+    size: ?usize,
+    is_reg: bool,
+};
+
+/// Stat `path` (following symlinks when `follow_symlinks` is true), or null
+/// when the path is too long or cannot be stat'ed. Uses `statx` on Linux and
+/// `fstatat` elsewhere (no `std.c.lstat` on darwin in this Zig release).
+fn statPath(path: []const u8, follow_symlinks: bool) ?PathStat {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     if (path.len >= path_buf.len) return null;
     @memcpy(path_buf[0..path.len], path);
@@ -738,19 +743,37 @@ fn sidecarMtimeSec(path: []const u8) ?i64 {
     const c_path = path_buf[0..path.len :0];
     if (comptime builtin.target.os.tag == .linux) {
         var sx: std.os.linux.Statx = undefined;
+        const flags: u32 = if (follow_symlinks) std.os.linux.AT.EMPTY_PATH else std.os.linux.AT.SYMLINK_NOFOLLOW;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
             @ptrCast(c_path),
-            std.os.linux.AT.EMPTY_PATH,
-            std.os.linux.STATX{ .MTIME = true },
+            flags,
+            std.os.linux.STATX{ .MTIME = true, .SIZE = true, .MODE = true },
             &sx,
         );
         if (rc != 0) return null;
-        return sx.mtime.sec;
+        return .{
+            .mtime_sec = sx.mtime.sec,
+            .size = if (sx.size >= 0) @intCast(sx.size) else null,
+            .is_reg = (sx.mode & 0o170000) == 0o100000,
+        };
     }
     var st: std.posix.Stat = undefined;
-    if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, 0) != 0) return null;
-    return st.mtime().sec;
+    const flags: u32 = if (follow_symlinks) 0 else std.c.AT.SYMLINK_NOFOLLOW;
+    if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, flags) != 0) return null;
+    return .{
+        .mtime_sec = st.mtime().sec,
+        .size = if (st.size >= 0) @intCast(st.size) else null,
+        .is_reg = (st.mode & 0o170000) == 0o100000,
+    };
+}
+
+/// Modification time of `path` in Unix seconds, or null when it cannot be
+/// stat'ed. Retention is wall-clock work (erasure deadlines are wall-clock),
+/// so callers compare against `sim_clock.milliNow`, whose override drives
+/// the tests. Monotonic time would be meaningless across restarts.
+fn sidecarMtimeSec(path: []const u8) ?i64 {
+    return (statPath(path, true) orelse return null).mtime_sec;
 }
 
 /// Slot name of pre-deletion copy `n` for `path` ("{path}.deleted" for the
@@ -809,25 +832,11 @@ fn purgeOrphanedTmps(path: []const u8) void {
         if (!std.mem.startsWith(u8, name, prefix)) continue;
         var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const full = config.joinPath(&full_buf, parent, name) orelse continue;
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        if (full.len >= path_buf.len) continue;
-        @memcpy(path_buf[0..full.len], full);
-        path_buf[full.len] = 0;
-        const c_path = path_buf[0..full.len :0];
         // Regular files only, by the same lstat discipline as the write
         // path: a symlink or directory at a tmp name is not ours to remove.
-        const is_reg: bool = if (comptime builtin.target.os.tag == .linux) blk: {
-            var sx: std.os.linux.Statx = undefined;
-            const rc = std.os.linux.statx(std.posix.AT.FDCWD, @ptrCast(c_path), std.os.linux.AT.SYMLINK_NOFOLLOW, std.os.linux.STATX{ .MODE = true }, &sx);
-            break :blk rc == 0 and (sx.mode & 0o170000) == 0o100000;
-        } else blk: {
-            // No `std.c.lstat` on darwin in this Zig release; `fstatat` with
-            // AT_SYMLINK_NOFOLLOW is the lstat equivalent there too.
-            var st: std.posix.Stat = undefined;
-            break :blk std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, std.c.AT.SYMLINK_NOFOLLOW) == 0 and (st.mode & 0o170000) == 0o100000;
-        };
-        if (!is_reg) continue;
-        if (std.c.unlink(@ptrCast(c_path)) == 0) {
+        const st = statPath(full, false) orelse continue;
+        if (!st.is_reg) continue;
+        if (unlinkPath(full)) {
             std.log.warn("conversation store: removed orphaned tmp {s} left by a killed write; it was never published over the live store", .{full});
         } else {
             std.log.warn("conversation store: could not remove orphaned tmp {s}; purge retried on next load", .{full});
@@ -918,27 +927,7 @@ fn sidecarBytesAlreadyKept(allocator: Allocator, path: []const u8, suffix: []con
 
 /// File size of `path`, or null when it cannot be stat'ed.
 fn sidecarSize(path: []const u8) ?usize {
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (path.len >= path_buf.len) return null;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const c_path = path_buf[0..path.len :0];
-    if (comptime builtin.target.os.tag == .linux) {
-        var sx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            @ptrCast(c_path),
-            std.os.linux.AT.EMPTY_PATH,
-            std.os.linux.STATX{ .SIZE = true },
-            &sx,
-        );
-        if (rc != 0 or sx.size < 0) return null;
-        return @intCast(sx.size);
-    }
-    var st: std.posix.Stat = undefined;
-    if (std.c.fstatat(std.posix.AT.FDCWD, @ptrCast(c_path), &st, 0) != 0) return null;
-    if (st.size < 0) return null;
-    return @intCast(st.size);
+    return (statPath(path, true) orelse return null).size;
 }
 
 /// First free `{path}{suffix}`, then the first free `{path}{suffix}.{n}` up to

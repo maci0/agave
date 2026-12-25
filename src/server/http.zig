@@ -342,48 +342,7 @@ fn hexDigitValue(c: u8) ?u8 {
     return null;
 }
 
-/// Percent-decode `raw` into a newly allocated slice owned by the caller.
-/// Returns `null` when `raw` is not percent-encoded ASCII (see
-/// `isPercentEncodedAscii`), when a `%` escape is malformed, or on allocation
-/// failure. The caller frees the result with `allocator.free`.
-pub fn percentDecodeAsciiValue(allocator: Allocator, raw: []const u8) ?[]u8 {
-    if (!isPercentEncodedAscii(raw)) return null;
-    // Decoded length is raw.len minus 2 per render escape; count first so the
-    // single allocation below is exact (no second alloc + copy to trim).
-    var decoded_len: usize = 0;
-    {
-        var i: usize = 0;
-        while (i < raw.len) {
-            if (raw[i] == '%') {
-                i += 3;
-            } else {
-                i += 1;
-            }
-            decoded_len += 1;
-        }
-    }
-    const out = allocator.alloc(u8, decoded_len) catch return null;
-    errdefer allocator.free(out);
-    var o: usize = 0;
-    var i: usize = 0;
-    while (i < raw.len) {
-        if (raw[i] == '%') {
-            const hi = hexDigitValue(raw[i + 1]) orelse return null;
-            const lo = hexDigitValue(raw[i + 2]) orelse return null;
-            out[o] = hi * 16 + lo;
-            o += 1;
-            i += 3;
-        } else {
-            out[o] = raw[i];
-            o += 1;
-            i += 1;
-        }
-    }
-    std.debug.assert(o == out.len);
-    return out;
-}
-
-/// Percent-decode `raw` (escape-only ASCII, see `percentDecodeAsciiValue`)
+/// Percent-decode `raw` (escape-only ASCII, see `isPercentEncodedAscii`)
 /// into `buf` without allocating. Returns the decoded slice, or null when
 /// `raw` is not escape-only ASCII or the decoded form does not fit.
 pub fn percentDecodeAsciiValueInto(buf: []u8, raw: []const u8) ?[]const u8 {
@@ -609,21 +568,15 @@ test "fuzz: HTTP request-line, header, and host parsers" {
     }.f, .{});
 }
 
-test "percentDecodeAsciiValue decodes escapes and rejects raw forms" {
-    const a = std.testing.allocator;
-    const d1 = percentDecodeAsciiValue(a, "%35%31%32").?;
-    defer a.free(d1);
-    try std.testing.expectEqualStrings("512", d1);
-    const d2 = percentDecodeAsciiValue(a, "512").?;
-    defer a.free(d2);
-    try std.testing.expectEqualStrings("512", d2);
-    try std.testing.expect(percentDecodeAsciiValue(a, "+512") == null);
-    try std.testing.expect(percentDecodeAsciiValue(a, "5%3") == null);
-    try std.testing.expect(percentDecodeAsciiValue(a, "5%zz") == null);
-    try std.testing.expect(percentDecodeAsciiValue(a, "caf\xc3\xa9") == null);
-    const empty = percentDecodeAsciiValue(a, "").?;
-    defer a.free(empty);
-    try std.testing.expectEqualStrings("", empty);
+test "percentDecodeAsciiValueInto decodes escapes and rejects raw forms" {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("512", percentDecodeAsciiValueInto(&buf, "%35%31%32").?);
+    try std.testing.expectEqualStrings("512", percentDecodeAsciiValueInto(&buf, "512").?);
+    try std.testing.expect(percentDecodeAsciiValueInto(&buf, "+512") == null);
+    try std.testing.expect(percentDecodeAsciiValueInto(&buf, "5%3") == null);
+    try std.testing.expect(percentDecodeAsciiValueInto(&buf, "5%zz") == null);
+    try std.testing.expect(percentDecodeAsciiValueInto(&buf, "caf\xc3\xa9") == null);
+    try std.testing.expectEqualStrings("", percentDecodeAsciiValueInto(&buf, "").?);
 }
 
 test "presentedApiCredential takes x-api-key first, then Bearer, trimmed" {

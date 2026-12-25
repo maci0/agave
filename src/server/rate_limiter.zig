@@ -95,31 +95,8 @@ pub const RateLimiter = struct {
     }
 
     /// Try to consume one request and the given number of tokens.
-    /// Returns true if both buckets had sufficient tokens.
-    /// Checks both buckets before consuming either to avoid wasting
-    /// capacity when one bucket is exhausted.
-    /// Thread-safe: acquires mutex to protect bucket state.
-    pub fn tryConsumeRequest(self: *RateLimiter, token_count: u32) bool {
-        const now = milliTimestamp();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        const tokens_f64: f64 = @floatFromInt(token_count);
-        self.refillBuckets(now);
-
-        // Check both before consuming either
-        if (self.request_bucket.tokens >= 1.0 and self.token_bucket.tokens >= tokens_f64) {
-            self.request_bucket.tokens -= 1.0;
-            self.token_bucket.tokens -= tokens_f64;
-            return true;
-        }
-        return false;
-    }
-
-    /// Try to consume one request and the given number of tokens.
     /// Returns null on success (tokens consumed), or retry-after seconds on failure.
-    /// Single lock acquisition, avoids the TOCTOU gap and double-lock overhead
-    /// of calling tryConsumeRequest() then retryAfter() separately.
+    /// Single lock acquisition avoids TOCTOU gaps and double-lock overhead.
     pub fn tryConsumeOrRetryAfter(self: *RateLimiter, token_count: u32) ?u32 {
         const now = milliTimestamp();
         self.mutex.lockUncancelable(self.io);
@@ -136,22 +113,6 @@ pub const RateLimiter = struct {
         }
 
         // Rate limited, return retry-after under the same lock
-        return @max(
-            self.request_bucket.retryAfterSeconds(1.0),
-            self.token_bucket.retryAfterSeconds(tokens_f64),
-        );
-    }
-
-    /// Calculate retry-after delay in seconds.
-    /// Returns the maximum of the two bucket retry times.
-    /// Thread-safe: acquires mutex to read consistent bucket state.
-    pub fn retryAfter(self: *RateLimiter, token_count: u32) u32 {
-        const now = milliTimestamp();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        self.refillBuckets(now);
-        const tokens_f64: f64 = @floatFromInt(token_count);
         return @max(
             self.request_bucket.retryAfterSeconds(1.0),
             self.token_bucket.retryAfterSeconds(tokens_f64),
@@ -202,11 +163,11 @@ test "consume full capacity then fail" {
     // Consume all 10 requests
     var i: u32 = 0;
     while (i < 10) : (i += 1) {
-        try std.testing.expect(limiter.tryConsumeRequest(1));
+        try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     }
 
     // Next request should fail
-    try std.testing.expect(!limiter.tryConsumeRequest(1));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) != null);
 }
 
 test "refill after 1 second" {
@@ -215,20 +176,20 @@ test "refill after 1 second" {
     var limiter = RateLimiter.init(60, 600, sim_clock.testIo());
 
     // Consume one request
-    try std.testing.expect(limiter.tryConsumeRequest(10));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(10) == null);
 
     // Advance simulated clock by 1 second (refill driven by injectable clock)
     sim_clock.advanceMs(1000);
 
     // Should be able to consume again (refilled 1 request and 10 tokens)
-    try std.testing.expect(limiter.tryConsumeRequest(10));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(10) == null);
 }
 
 test "stale refill timestamps do not grant tokens twice" {
     defer sim_clock.setOverrideMs(null);
     sim_clock.setOverrideMs(1_000_000);
     var limiter = RateLimiter.init(60, 600, sim_clock.testIo());
-    try std.testing.expect(limiter.tryConsumeRequest(10));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(10) == null);
 
     limiter.refillBuckets(999_000);
     try std.testing.expectEqual(@as(i64, 1_000_000), limiter.request_bucket.last_refill);
@@ -246,7 +207,7 @@ test "long idle clamps to capacity" {
     // Consume 5 requests
     var i: u32 = 0;
     while (i < 5) : (i += 1) {
-        try std.testing.expect(limiter.tryConsumeRequest(1));
+        try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     }
 
     // Advance simulated clock by 10 minutes (would refill 100 requests without clamping)
@@ -255,9 +216,9 @@ test "long idle clamps to capacity" {
     // Should have exactly 10 requests available (clamped to capacity)
     i = 0;
     while (i < 10) : (i += 1) {
-        try std.testing.expect(limiter.tryConsumeRequest(1));
+        try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     }
-    try std.testing.expect(!limiter.tryConsumeRequest(1));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) != null);
 }
 
 test "retry after matches calculation" {
@@ -268,12 +229,11 @@ test "retry after matches calculation" {
     // Consume all requests (60)
     var i: u32 = 0;
     while (i < 60) : (i += 1) {
-        try std.testing.expect(limiter.tryConsumeRequest(1));
+        try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     }
 
     // Need 1 more request, refill rate is 1/sec, so retry = 1 second
-    const retry = limiter.retryAfter(1);
-    try std.testing.expectEqual(@as(u32, 1), retry);
+    try std.testing.expectEqual(@as(?u32, 1), limiter.tryConsumeOrRetryAfter(1));
 }
 
 test "token bucket exhaustion blocks even with requests available" {
@@ -286,16 +246,13 @@ test "token bucket exhaustion blocks even with requests available" {
     // Consume 5 requests with 1 token each, exhausts token bucket
     var i: u32 = 0;
     while (i < 5) : (i += 1) {
-        try std.testing.expect(limiter.tryConsumeRequest(1));
+        try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     }
 
-    // Request bucket has 95 remaining, but token bucket is empty → should fail
-    try std.testing.expect(!limiter.tryConsumeRequest(1));
-
+    // Request bucket has 95 remaining, but token bucket is empty → should fail.
     // Retry-after should reflect token bucket deficit, not request bucket
     // Token rate = 5/min = 1 per 12s, so retryAfter(1 token) = 12s
-    const retry = limiter.retryAfter(1);
-    try std.testing.expectEqual(@as(u32, 12), retry);
+    try std.testing.expectEqual(@as(?u32, 12), limiter.tryConsumeOrRetryAfter(1));
 }
 
 test "recordAuthFailure consumes request bucket and is a no-op when unconfigured" {
@@ -303,9 +260,9 @@ test "recordAuthFailure consumes request bucket and is a no-op when unconfigured
     sim_clock.setOverrideMs(1_000_000);
     var limiter = RateLimiter.init(2, 100, sim_clock.testIo());
     limiter.recordAuthFailure();
-    try std.testing.expect(limiter.tryConsumeRequest(1));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) == null);
     limiter.recordAuthFailure();
-    try std.testing.expect(!limiter.tryConsumeRequest(1));
+    try std.testing.expect(limiter.tryConsumeOrRetryAfter(1) != null);
 
     var off = RateLimiter.init(0, 0, sim_clock.testIo());
     off.recordAuthFailure();
@@ -386,11 +343,8 @@ test "fuzz: TokenBucket and RateLimiter" {
             var limiter = RateLimiter.init(req_pm, tok_pm, io);
             const consume_count = raw[12] % 5;
             for (0..consume_count) |_| {
-                _ = limiter.tryConsumeRequest(1);
+                _ = limiter.tryConsumeOrRetryAfter(1);
             }
-            // retryAfter must not crash.
-            const r = limiter.retryAfter(1);
-            try std.testing.expect(r <= TokenBucket.max_retry_after);
 
             // tryConsumeOrRetryAfter must return consistent results.
             const result = limiter.tryConsumeOrRetryAfter(1);
