@@ -1402,89 +1402,59 @@ pub const VulkanBackend = struct {
         return null;
     }
 
-    /// Get GPU buffer for a read-only input. Re-uploads from host if stale.
-    fn getInputBuf(self: *VulkanBackend, ptr: anytype, size: usize) VkBuf {
+    const ActMode = enum { read, write, in_place };
+
+    fn getActBuf(self: *VulkanBackend, ptr: anytype, size: usize, comptime mode: ActMode) VkBuf {
         const addr = @intFromPtr(ptr);
+        const needs_upload = mode != .write;
+        const marks_dirty = mode != .read;
+        const next_state: BufState = if (marks_dirty) .dirty else .clean;
         if (self.act_cache.getPtr(addr)) |act| {
             if (act.size >= size) {
-                if (act.state == .stale) {
+                if (needs_upload and act.state == .stale) {
                     // Upload act.size, not size: `stale` marks the WHOLE buffer, and
                     // a caller asking for a prefix (a batched op's first token) would
-                    // otherwise refresh only that prefix and then mark everything
-                    // clean, leaving tokens 1..n-1 reading stale device bytes. Correct
-                    // at n_tok == 1, silently wrong above it.
+                    // otherwise refresh only that prefix and leave the rest stale on
+                    // device. Correct at n_tok == 1, silently wrong above it.
                     self.uploadBuffer(act.vk_buf.mem, @ptrCast(ptr), act.size);
-                    act.state = .clean;
                 }
+                if (marks_dirty or act.state == .stale) act.state = next_state;
                 return act.vk_buf;
             }
             self.destroyBuffer(act.vk_buf);
             _ = self.act_cache.remove(addr);
         }
-        if (self.findContainingAct(addr, size, false, true)) |sub| return sub;
-        if (self.buf_cache.get(addr)) |cached| {
-            if (cached.size >= size) return cached.vk_buf;
+        if (self.findContainingAct(addr, size, marks_dirty, needs_upload)) |sub| return sub;
+        if (mode == .read) {
+            if (self.buf_cache.get(addr)) |cached| {
+                if (cached.size >= size) return cached.vk_buf;
+            }
         }
         const buf = self.createBuffer(size);
-        self.uploadBuffer(buf.mem, @ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .clean }) catch |err| {
+        if (needs_upload) self.uploadBuffer(buf.mem, @ptrCast(ptr), size);
+        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = next_state }) catch |err| {
             std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
             self.destroyBuffer(buf);
             const retry = self.createBuffer(size);
-            self.uploadBuffer(retry.mem, @ptrCast(ptr), size);
+            if (needs_upload) self.uploadBuffer(retry.mem, @ptrCast(ptr), size);
             return retry;
         };
         return buf;
+    }
+
+    /// Get GPU buffer for a read-only input. Re-uploads from host if stale.
+    fn getInputBuf(self: *VulkanBackend, ptr: anytype, size: usize) VkBuf {
+        return self.getActBuf(ptr, size, .read);
     }
 
     /// Get GPU buffer for a write-only output. Reuses existing allocation.
     fn getOutputBuf(self: *VulkanBackend, ptr: anytype, size: usize) VkBuf {
-        const addr = @intFromPtr(ptr);
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                act.state = .dirty;
-                return act.vk_buf;
-            }
-            self.destroyBuffer(act.vk_buf);
-            _ = self.act_cache.remove(addr);
-        }
-        if (self.findContainingAct(addr, size, true, false)) |sub| return sub;
-        const buf = self.createBuffer(size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
-            self.destroyBuffer(buf);
-            return self.createBuffer(size);
-        };
-        return buf;
+        return self.getActBuf(ptr, size, .write);
     }
 
     /// Get GPU buffer for in-place read+write. Re-uploads if stale, marks dirty.
     fn getInPlaceBuf(self: *VulkanBackend, ptr: anytype, size: usize) VkBuf {
-        const addr = @intFromPtr(ptr);
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                if (act.state == .stale) {
-                    // act.size, not size: `stale` describes the whole buffer, so
-                    // refreshing only a prefix leaves the rest stale on device.
-                    self.uploadBuffer(act.vk_buf.mem, @ptrCast(ptr), act.size);
-                }
-                act.state = .dirty;
-                return act.vk_buf;
-            }
-            self.destroyBuffer(act.vk_buf);
-            _ = self.act_cache.remove(addr);
-        }
-        if (self.findContainingAct(addr, size, true, true)) |sub| return sub;
-        const buf = self.createBuffer(size);
-        self.uploadBuffer(buf.mem, @ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .vk_buf = buf, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("Vulkan activation cache insert failed: {}; buffer freed", .{err});
-            self.destroyBuffer(buf);
-            const retry = self.createBuffer(size);
-            self.uploadBuffer(retry.mem, @ptrCast(ptr), size);
-            return retry;
-        };
-        return buf;
+        return self.getActBuf(ptr, size, .in_place);
     }
 
     /// Download all dirty GPU buffers to host, mark everything stale.

@@ -136,15 +136,7 @@ pub const Llama4Model = struct {
     moe_out: []f32 = &.{},
 
     // ── Prefill buffers (sized to pf_chunk_size * dim, page-aligned for GPU) ──
-    pf_hidden: []f32 = &.{},
-    pf_hidden2: []f32 = &.{},
-    pf_q: []f32 = &.{},
-    pf_k: []f32 = &.{},
-    pf_v: []f32 = &.{},
-    pf_attn_out: []f32 = &.{},
-    pf_ff_gate: []f32 = &.{},
-    pf_ff_up: []f32 = &.{},
-    pf_positions: []u32 = &.{},
+    pf: model_mod.PrefillScratch = .{},
     /// Prefill chunk size (tokens per batched GEMM, separate from attention chunk_size).
     pf_chunk_size: u32 = default_pf_chunk_size,
 
@@ -290,28 +282,8 @@ pub const Llama4Model = struct {
         errdefer if (self.n_experts > 0) allocator.free(self.router_logits);
         errdefer if (self.n_experts > 0) allocator.free(self.moe_out);
 
-        // Prefill buffers use page allocator for GPU compatibility (Metal's
-        // newBufferWithBytesNoCopy requires page-aligned pointers).
-        const pa = std.heap.page_allocator;
-        const pcs: usize = default_pf_chunk_size;
-        self.pf_hidden = try pa.alloc(f32, pcs * n_embd);
-        errdefer pa.free(self.pf_hidden);
-        self.pf_hidden2 = try pa.alloc(f32, pcs * n_embd);
-        errdefer pa.free(self.pf_hidden2);
-        self.pf_q = try pa.alloc(f32, pcs * qkv_dim);
-        errdefer pa.free(self.pf_q);
-        self.pf_k = try pa.alloc(f32, pcs * kv_dim);
-        errdefer pa.free(self.pf_k);
-        self.pf_v = try pa.alloc(f32, pcs * kv_dim);
-        errdefer pa.free(self.pf_v);
-        self.pf_attn_out = try pa.alloc(f32, pcs * qkv_dim);
-        errdefer pa.free(self.pf_attn_out);
-        self.pf_ff_gate = try pa.alloc(f32, pcs * max_ff);
-        errdefer pa.free(self.pf_ff_gate);
-        self.pf_ff_up = try pa.alloc(f32, pcs * max_ff);
-        errdefer pa.free(self.pf_ff_up);
-        self.pf_positions = try pa.alloc(u32, pcs);
-        errdefer pa.free(self.pf_positions);
+        self.pf = try model_mod.PrefillScratch.init(default_pf_chunk_size, n_embd, qkv_dim, kv_dim, qkv_dim, max_ff);
+        errdefer self.pf.deinit();
 
         // Pre-populate norm cache so no allocations happen during inference.
         errdefer self.norm_cache.deinit(allocator);
@@ -333,13 +305,7 @@ pub const Llama4Model = struct {
             self.allocator.free(self.router_logits);
             self.allocator.free(self.moe_out);
         }
-        const pa = std.heap.page_allocator;
-        const pf_bufs = .{
-            &self.pf_hidden, &self.pf_hidden2,  &self.pf_q,       &self.pf_k,
-            &self.pf_v,      &self.pf_attn_out, &self.pf_ff_gate, &self.pf_ff_up,
-        };
-        inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
-        if (self.pf_positions.len > 0) pa.free(self.pf_positions);
+        self.pf.deinit();
         self.norm_cache.deinit(self.allocator);
         model_mod.deinitKvCache(self);
     }
@@ -429,7 +395,7 @@ pub const Llama4Model = struct {
         // Final: rmsNorm + logits on the LAST token only
         const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
-        @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+        @memcpy(self.hidden, self.pf.hidden[last_in_chunk * e ..][0..e]);
         self.be.sync();
         @memcpy(self.hidden_pre_norm, self.hidden);
 
@@ -457,12 +423,12 @@ pub const Llama4Model = struct {
         // Embedding lookup for all tokens
         for (token_ids, 0..) |tid, t| {
             self.embLookup(tid);
-            @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+            @memcpy(self.pf.hidden[t * e ..][0..e], self.hidden);
         }
 
         // Build position array
         for (0..n_tok) |t| {
-            self.pf_positions[t] = base_pos + @as(u32, @intCast(t));
+            self.pf.positions[t] = base_pos + @as(u32, @intCast(t));
         }
 
         for (0..self.n_layers) |li| {
@@ -488,26 +454,26 @@ pub const Llama4Model = struct {
 
         // Pre-attention norm (batched)
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(norm_w), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         // QKV projections (batched GEMM)
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
         const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
         const vw = self.fmt.layerTensor(li, "attn_v.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_hidden2.ptr, qw, self.pf_q.ptr, n_tok, nh * hd, e);
-        self.doGemm(self.pf_hidden2.ptr, kw, self.pf_k.ptr, n_tok, nkv * hd, e);
-        self.doGemm(self.pf_hidden2.ptr, vw, self.pf_v.ptr, n_tok, nkv * hd, e);
+        self.doGemm(self.pf.hidden2.ptr, qw, self.pf.q.ptr, n_tok, nh * hd, e);
+        self.doGemm(self.pf.hidden2.ptr, kw, self.pf.k.ptr, n_tok, nkv * hd, e);
+        self.doGemm(self.pf.hidden2.ptr, vw, self.pf.v.ptr, n_tok, nkv * hd, e);
 
         // iRoPE: apply RoPE only on local (non-NoPE) layers
         if (!is_nope) {
-            self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, hd, self.rope_theta);
-            self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, hd, self.rope_theta);
+            self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, nh, hd, hd, self.rope_theta);
+            self.be.ropeBatched(self.pf.k.ptr, self.pf.positions.ptr, n_tok, nkv, hd, hd, self.rope_theta);
 
             // QK RMSNorm, applied AFTER RoPE on local layers only
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
                 const kn = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
-                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn), n_tok * nh, hd, self.rms_eps);
-                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn), n_tok * nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn), n_tok * nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.k.ptr, self.normAsF32(kn), n_tok * nkv, hd, self.rms_eps);
             }
         }
 
@@ -516,10 +482,10 @@ pub const Llama4Model = struct {
             self.be.sync();
             const qkv_dim = nh * hd;
             for (0..n_tok) |t| {
-                const pos_f: f32 = @floatFromInt(self.pf_positions[t] + 1);
+                const pos_f: f32 = @floatFromInt(self.pf.positions[t] + 1);
                 const temp = @log(@floor(pos_f / self.attn_floor_scale) + 1.0) * self.attn_temp_scale + 1.0;
                 if (temp != 1.0) {
-                    math_ops.simdScaleF32(self.pf_q.ptr + t * qkv_dim, temp, qkv_dim);
+                    math_ops.simdScaleF32(self.pf.q.ptr + t * qkv_dim, temp, qkv_dim);
                 }
             }
         }
@@ -530,22 +496,22 @@ pub const Llama4Model = struct {
         // cache, attention routes to the CPU through the block table: no
         // backend has a paged prefill kernel.
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const prev_len: usize = self.pf_positions[0];
+        const prev_len: usize = self.pf.positions[0];
         if (self.tiered_cache == null and prev_len + n_tok <= model_mod.kvBlockSize(self)) {
             const kv_view = self.getLayerKvView(li);
-            self.be.sdpaPrefill(self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, std.mem.sliceAsBytes(kv_view.keys), std.mem.sliceAsBytes(kv_view.values), self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, attn_scale, .f32, .f32);
+            self.be.sdpaPrefill(self.pf.q.ptr, self.pf.k.ptr, self.pf.v.ptr, std.mem.sliceAsBytes(kv_view.keys), std.mem.sliceAsBytes(kv_view.values), self.pf.attn_out.ptr, nh, nkv, hd, prev_len, n_tok, attn_scale, .f32, .f32);
         } else {
             self.be.sync();
             const mask: paged_prefill.Mask = if (!is_nope and self.attn_chunk_size > 0) .{ .chunked = self.attn_chunk_size } else .causal;
-            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), self.pf_q.ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, 0, prev_len), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, attn_scale, mask);
+            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), self.pf.q.ptr, self.pf.k.ptr, self.pf.v.ptr, try self.getPagedKvView(li, 0, prev_len), self.pf.attn_out.ptr, nh, nkv, hd, n_tok, attn_scale, mask);
         }
 
         // Output projection (batched GEMM)
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_attn_out.ptr, ow, self.pf_hidden2.ptr, n_tok, e, nh * hd);
+        self.doGemm(self.pf.attn_out.ptr, ow, self.pf.hidden2.ptr, n_tok, e, nh * hd);
 
         // Residual: hidden += attn_output
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// Batched feed-forward for prefill. Dense layers use batched GEMM;
@@ -557,7 +523,7 @@ pub const Llama4Model = struct {
         // Pre-FFN norm (batched)
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(norm_w), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         if (self.fmt.layerTensor(li, "ffn_gate_inp.weight")) |_| {
             // MoE layer: process tokens sequentially (different expert routing per token)
@@ -576,15 +542,15 @@ pub const Llama4Model = struct {
         const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
         const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
         const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
-        self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, gw, self.pf.ff_gate.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, uw, self.pf.ff_up.ptr, n_tok, ff, e);
 
-        self.be.siluMul(self.pf_ff_gate.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, n_tok * ff);
+        self.be.siluMul(self.pf.ff_gate.ptr, self.pf.ff_up.ptr, self.pf.ff_gate.ptr, n_tok * ff);
 
-        self.doGemm(self.pf_ff_gate.ptr, dw, self.pf_hidden2.ptr, n_tok, e, ff);
+        self.doGemm(self.pf.ff_gate.ptr, dw, self.pf.hidden2.ptr, n_tok, e, ff);
 
         // Residual: hidden += ffn_output
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// MoE FFN during prefill: each token is routed independently through top-K
@@ -592,8 +558,6 @@ pub const Llama4Model = struct {
     /// because each token routes to different experts.
     fn prefillMoeLayer(self: *Llama4Model, li: u32, n_tok: usize) !void {
         const e: usize = self.n_embd;
-        const n_exp: usize = self.n_experts;
-        const n_active: usize = self.n_experts_active;
 
         // Fetch packed expert tensor metadata
         const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
@@ -613,62 +577,117 @@ pub const Llama4Model = struct {
         const shared_down = self.fmt.layerTensor(li, "ffn_down_shexp.weight");
 
         for (0..n_tok) |t| {
-            const hidden2_ptr: [*]f32 = self.pf_hidden2.ptr + t * e;
-
-            // Router: logits = router_weight @ hidden2[t]
-            self.doGemv(hidden2_ptr, rw, self.router_logits.ptr, n_exp, e);
-            self.be.sync();
-
-            var top_experts: [max_active_experts]usize = undefined;
-            var top_scores: [max_active_experts]f32 = undefined;
-            model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
-
-            // Accumulate weighted expert outputs into moe_out
-            @memset(self.moe_out[0..e], 0);
-
-            for (0..n_active) |ti| {
-                const ei = top_experts[ti];
-                const mix_weight = top_scores[ti];
-
-                const gate_data = gate_exps.data_ptr + ei * gate_stride;
-                const up_data = up_exps.data_ptr + ei * up_stride;
-                const GemvOp = backend_mod.GemvOp;
-                const exp_ops = [_]GemvOp{
-                    .{ .w = .{ .data = gate_data, .dtype = gate_exps.dtype }, .y = self.ff_gate.ptr, .n = expert_ff },
-                    .{ .w = .{ .data = up_data, .dtype = up_exps.dtype }, .y = self.ff_up.ptr, .n = expert_ff },
-                };
-                self.be.gemvMulti(hidden2_ptr, &exp_ops, e);
-
-                self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, expert_ff);
-
-                const down_data = down_exps.data_ptr + ei * down_stride;
-                self.be.gemv(self.ff_gate.ptr, .{ .data = down_data, .dtype = down_exps.dtype }, self.attn_out.ptr, e, expert_ff);
-
-                // GPU-side accumulation, no sync needed (same command queue).
-                self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, mix_weight, e);
-            }
-
-            // Shared expert (optional)
-            if (shared_gate) |sg| {
-                const su = shared_up orelse return error.MissingTensor;
-                const sd = shared_down orelse return error.MissingTensor;
-                const shared_ff: usize = @intCast(sg.dims[0]);
-
-                self.be.beginBatch();
-                self.doGemv(hidden2_ptr, sg, self.ff_gate.ptr, shared_ff, e);
-                self.doGemv(hidden2_ptr, su, self.ff_up.ptr, shared_ff, e);
-                self.be.endBatch();
-                self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, shared_ff);
-                self.doGemv(self.ff_gate.ptr, sd, self.attn_out.ptr, e, shared_ff);
-
-                // GPU-side accumulation, no sync needed (same command queue).
-                self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, 1.0, e);
-            }
-
-            // Residual: pf_hidden[t] += moe_out
-            const hidden_ptr: [*]f32 = self.pf_hidden.ptr + t * e;
-            self.be.add(hidden_ptr, self.moe_out.ptr, hidden_ptr, e);
+            try self.moeToken(
+                self.pf.hidden.ptr + t * e,
+                self.pf.hidden2.ptr + t * e,
+                rw,
+                gate_exps,
+                up_exps,
+                down_exps,
+                gate_stride,
+                up_stride,
+                down_stride,
+                expert_ff,
+                shared_gate,
+                shared_up,
+                shared_down,
+                false,
+            );
         }
+    }
+
+    /// Run MoE routing, top-K experts, optional shared expert, and residual add for one token.
+    /// When `profile` is true (decode), records perf counters and syncs after the shared expert.
+    fn moeToken(
+        self: *Llama4Model,
+        hidden_ptr: [*]f32,
+        hidden2_ptr: [*]f32,
+        rw: TensorInfo,
+        gate_exps: TensorInfo,
+        up_exps: TensorInfo,
+        down_exps: TensorInfo,
+        gate_stride: usize,
+        up_stride: usize,
+        down_stride: usize,
+        expert_ff: usize,
+        shared_gate: ?TensorInfo,
+        shared_up: ?TensorInfo,
+        shared_down: ?TensorInfo,
+        comptime profile: bool,
+    ) !void {
+        const e: usize = self.n_embd;
+        const n_exp: usize = self.n_experts;
+        const n_active: usize = self.n_experts_active;
+
+        // Router: logits = router_weight @ hidden2
+        var t: i128 = if (profile) self.perf.start() else 0;
+        if (!profile) _ = &t;
+        self.doGemv(hidden2_ptr, rw, self.router_logits.ptr, n_exp, e);
+        self.be.sync();
+        if (profile) self.perf.end(.gemv_ffn, t);
+
+        var top_experts: [max_active_experts]usize = undefined;
+        var top_scores: [max_active_experts]f32 = undefined;
+        model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
+
+        // Accumulate weighted expert outputs into moe_out
+        @memset(self.moe_out[0..e], 0);
+
+        for (0..n_active) |ti| {
+            const ei = top_experts[ti];
+            const mix_weight = top_scores[ti];
+
+            if (profile) t = self.perf.start();
+            const gate_data = gate_exps.data_ptr + ei * gate_stride;
+            const up_data = up_exps.data_ptr + ei * up_stride;
+            const GemvOp = backend_mod.GemvOp;
+            const exp_ops = [_]GemvOp{
+                .{ .w = .{ .data = gate_data, .dtype = gate_exps.dtype }, .y = self.ff_gate.ptr, .n = expert_ff },
+                .{ .w = .{ .data = up_data, .dtype = up_exps.dtype }, .y = self.ff_up.ptr, .n = expert_ff },
+            };
+            self.be.gemvMulti(hidden2_ptr, &exp_ops, e);
+            if (profile) {
+                self.perf.end(.gemv_ffn, t);
+                t = self.perf.start();
+            }
+
+            // SwiGLU: silu(gate) * up
+            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, expert_ff);
+
+            // Down projection -> attn_out (reused as scratch, >= n_embd)
+            const down_data = down_exps.data_ptr + ei * down_stride;
+            self.be.gemv(self.ff_gate.ptr, .{ .data = down_data, .dtype = down_exps.dtype }, self.attn_out.ptr, e, expert_ff);
+            if (profile) self.perf.end(.gemv_ffn, t);
+
+            // GPU-side accumulation, no sync needed (same command queue).
+            self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, mix_weight, e);
+        }
+
+        // Shared expert (optional)
+        if (shared_gate) |sg| {
+            if (profile) t = self.perf.start();
+            const su = shared_up orelse return error.MissingTensor;
+            const sd = shared_down orelse return error.MissingTensor;
+            const shared_ff: usize = @intCast(sg.dims[0]);
+
+            self.be.beginBatch();
+            self.doGemv(hidden2_ptr, sg, self.ff_gate.ptr, shared_ff, e);
+            self.doGemv(hidden2_ptr, su, self.ff_up.ptr, shared_ff, e);
+            self.be.endBatch();
+            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, shared_ff);
+            self.doGemv(self.ff_gate.ptr, sd, self.attn_out.ptr, e, shared_ff);
+            if (profile) {
+                self.be.sync();
+                self.perf.end(.gemv_ffn, t);
+            }
+
+            self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, 1.0, e);
+        }
+
+        // Residual: hidden += moe_out
+        if (profile) t = self.perf.start();
+        self.be.add(hidden_ptr, self.moe_out.ptr, hidden_ptr, e);
+        if (profile) self.perf.end(.add, t);
     }
 
     /// Reset the KV cache position for a new conversation.
@@ -866,98 +885,42 @@ pub const Llama4Model = struct {
 
     /// MoE FFN layer: router + top-1 expert + optional shared expert + residual.
     fn moeLayer(self: *Llama4Model, li: u32) !void {
-        const e: usize = self.n_embd;
-        const n_exp: usize = self.n_experts;
-        const n_active: usize = self.n_experts_active;
-
         // Fused residual add + pre-FFN norm (hidden2 = deferred attention output).
-        var t = self.perf.start();
+        const t = self.perf.start();
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse
             self.fmt.layerTensor(li, "post_attention_layernorm.weight") orelse return error.MissingTensor;
         self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
-        // Router: logits = router_weight @ hidden2
-        t = self.perf.start();
         const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
-        self.doGemv(self.hidden2.ptr, rw, self.router_logits.ptr, n_exp, e);
-        self.be.sync();
-        self.perf.end(.gemv_ffn, t);
-
-        var top_experts: [max_active_experts]usize = undefined;
-        var top_scores: [max_active_experts]f32 = undefined;
-        model_mod.routeSoftmaxTopKRenorm(self.router_logits[0..n_exp], n_active, &top_experts, &top_scores);
-
-        // Fetch packed expert tensor metadata
         const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
         const up_exps = self.fmt.layerTensor(li, "ffn_up_exps.weight") orelse return error.MissingTensor;
         const down_exps = self.fmt.layerTensor(li, "ffn_down_exps.weight") orelse return error.MissingTensor;
         const gate_stride = model_mod.expertWeightStride(gate_exps);
         const up_stride = model_mod.expertWeightStride(up_exps);
         const down_stride = model_mod.expertWeightStride(down_exps);
-
-        // Infer expert FFN dim from the gate tensor shape
         // GGUF 3D: dims = [cols, rows, n_experts], expert output = dims[0]
         const expert_ff: usize = @intCast(gate_exps.dims[0]);
+        const shared_gate = self.fmt.layerTensor(li, "ffn_gate_shexp.weight");
+        const shared_up = self.fmt.layerTensor(li, "ffn_up_shexp.weight");
+        const shared_down = self.fmt.layerTensor(li, "ffn_down_shexp.weight");
 
-        // Accumulate weighted expert outputs
-        @memset(self.moe_out[0..e], 0);
-
-        for (0..n_active) |ti| {
-            const ei = top_experts[ti];
-            const mix_weight = top_scores[ti];
-
-            t = self.perf.start();
-            const gate_data = gate_exps.data_ptr + ei * gate_stride;
-            const up_data = up_exps.data_ptr + ei * up_stride;
-            const GemvOp = backend_mod.GemvOp;
-            const exp_ops = [_]GemvOp{
-                .{ .w = .{ .data = gate_data, .dtype = gate_exps.dtype }, .y = self.ff_gate.ptr, .n = expert_ff },
-                .{ .w = .{ .data = up_data, .dtype = up_exps.dtype }, .y = self.ff_up.ptr, .n = expert_ff },
-            };
-            self.be.gemvMulti(self.hidden2.ptr, &exp_ops, e);
-            self.perf.end(.gemv_ffn, t);
-
-            // SwiGLU: silu(gate) * up
-            t = self.perf.start();
-            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, expert_ff);
-
-            // Down projection -> attn_out (reused as scratch, >= n_embd)
-            const down_data = down_exps.data_ptr + ei * down_stride;
-            self.be.gemv(self.ff_gate.ptr, .{ .data = down_data, .dtype = down_exps.dtype }, self.attn_out.ptr, e, expert_ff);
-            self.perf.end(.gemv_ffn, t);
-
-            // Weighted accumulation, GPU-side, no sync needed between gemv and
-            // addScaled (same command queue guarantees ordering).
-            self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, mix_weight, e);
-        }
-
-        // Shared expert (optional)
-        if (self.fmt.layerTensor(li, "ffn_gate_shexp.weight")) |sg| {
-            t = self.perf.start();
-            const su = self.fmt.layerTensor(li, "ffn_up_shexp.weight") orelse return error.MissingTensor;
-            const sd = self.fmt.layerTensor(li, "ffn_down_shexp.weight") orelse return error.MissingTensor;
-
-            // Infer shared expert FFN dim from gate tensor
-            const shared_ff: usize = @intCast(sg.dims[0]);
-
-            self.be.beginBatch();
-            self.doGemv(self.hidden2.ptr, sg, self.ff_gate.ptr, shared_ff, e);
-            self.doGemv(self.hidden2.ptr, su, self.ff_up.ptr, shared_ff, e);
-            self.be.endBatch();
-            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, shared_ff);
-            self.doGemv(self.ff_gate.ptr, sd, self.attn_out.ptr, e, shared_ff);
-            self.be.sync();
-            self.perf.end(.gemv_ffn, t);
-
-            // Add shared expert output to MoE accumulator
-            self.be.addScaled(self.attn_out.ptr, self.moe_out.ptr, 1.0, e);
-        }
-
-        // Residual: hidden += moe_out
-        t = self.perf.start();
-        self.be.add(self.hidden.ptr, self.moe_out.ptr, self.hidden.ptr, e);
-        self.perf.end(.add, t);
+        try self.moeToken(
+            self.hidden.ptr,
+            self.hidden2.ptr,
+            rw,
+            gate_exps,
+            up_exps,
+            down_exps,
+            gate_stride,
+            up_stride,
+            down_stride,
+            expert_ff,
+            shared_gate,
+            shared_up,
+            shared_down,
+            true,
+        );
     }
 
     // ── Helpers ──────────────────────────────────────────────────

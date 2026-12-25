@@ -1632,34 +1632,8 @@ fn layerNormCpu(input: []const f32, output: []f32, weight: [*]const f32, bias: [
 /// CPU-side in-place full LayerNorm with weight and bias.
 /// x[i] = (x[i] - mean) / sqrt(var + eps) * weight[i] + bias[i]
 fn layerNormInPlace(x: []f32, weight: [*]const f32, bias: [*]const f32, n: usize, eps: f32) void {
-    const V8 = @Vector(8, f32);
-    var sum_v: V8 = @splat(0.0);
-    var i: usize = 0;
-    while (i + 8 <= n) : (i += 8) sum_v += @as(V8, x[i..][0..8].*);
-    var sum: f32 = @reduce(.Add, sum_v);
-    while (i < n) : (i += 1) sum += x[i];
-    const mean = sum / @as(f32, @floatFromInt(n));
-
-    const mean_v: V8 = @splat(mean);
-    var sq_v: V8 = @splat(0.0);
-    i = 0;
-    while (i + 8 <= n) : (i += 8) {
-        const d = @as(V8, x[i..][0..8].*) - mean_v;
-        sq_v = @mulAdd(V8, d, d, sq_v);
-    }
-    var sum_sq: f32 = @reduce(.Add, sq_v);
-    while (i < n) : (i += 1) {
-        const diff = x[i] - mean;
-        sum_sq += diff * diff;
-    }
-    const inv_std = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(n)) + eps);
-
-    const inv_v: V8 = @splat(inv_std);
-    i = 0;
-    while (i + 8 <= n) : (i += 8) {
-        x[i..][0..8].* = (@as(V8, x[i..][0..8].*) - mean_v) * inv_v * @as(V8, weight[i..][0..8].*) + @as(V8, bias[i..][0..8].*);
-    }
-    while (i < n) : (i += 1) x[i] = (x[i] - mean) * inv_std * weight[i] + bias[i];
+    // Safe to alias: layerNormCpu completes mean and inv_std reductions before writing output.
+    layerNormCpu(x, x, weight, bias, n, eps);
 }
 
 /// SiLU activation: x * sigmoid(x). Forward to `math_ops.silu`.

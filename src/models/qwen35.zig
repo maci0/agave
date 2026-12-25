@@ -130,15 +130,7 @@ pub const Qwen35Model = struct {
 
     // Prefill buffers (allocated via page_allocator for GPU zero-copy)
     chunk_size: usize = 256,
-    pf_hidden: []f32 = &.{},
-    pf_hidden2: []f32 = &.{},
-    pf_q: []f32 = &.{},
-    pf_k: []f32 = &.{},
-    pf_v: []f32 = &.{},
-    pf_attn_out: []f32 = &.{},
-    pf_ff_gate: []f32 = &.{},
-    pf_ff_up: []f32 = &.{},
-    pf_positions: []u32 = &.{},
+    pf: model_mod.PrefillScratch = .{},
 
     // MoE buffers (allocated only when is_moe == true)
     router_logits: []f32 = &.{},
@@ -504,31 +496,11 @@ pub const Qwen35Model = struct {
             self.moe_out = try allocator.alloc(f32, self.n_embd);
         }
 
-        // Prefill buffers (page_allocator for GPU zero-copy, Metal's
-        // newBufferWithBytesNoCopy requires page-aligned pointers).
-        // Only allocated for dense non-MLX models that benefit from batched prefill.
-        errdefer if (self.pf_hidden.len > 0) std.heap.page_allocator.free(self.pf_hidden);
-        errdefer if (self.pf_hidden2.len > 0) std.heap.page_allocator.free(self.pf_hidden2);
-        errdefer if (self.pf_q.len > 0) std.heap.page_allocator.free(self.pf_q);
-        errdefer if (self.pf_k.len > 0) std.heap.page_allocator.free(self.pf_k);
-        errdefer if (self.pf_v.len > 0) std.heap.page_allocator.free(self.pf_v);
-        errdefer if (self.pf_attn_out.len > 0) std.heap.page_allocator.free(self.pf_attn_out);
-        errdefer if (self.pf_ff_gate.len > 0) std.heap.page_allocator.free(self.pf_ff_gate);
-        errdefer if (self.pf_ff_up.len > 0) std.heap.page_allocator.free(self.pf_ff_up);
-        errdefer if (self.pf_positions.len > 0) std.heap.page_allocator.free(self.pf_positions);
+        // Prefill buffers (only for dense non-MLX models that benefit from batched prefill).
+        errdefer self.pf.deinit();
         if (!self.is_moe and !self.is_mlx) {
-            const pa = std.heap.page_allocator;
-            const cs = self.chunk_size;
             const q_pf_dim: usize = if (self.has_gate) qd * 2 else qd;
-            self.pf_hidden = try pa.alloc(f32, cs * self.n_embd);
-            self.pf_hidden2 = try pa.alloc(f32, cs * self.n_embd);
-            self.pf_q = try pa.alloc(f32, cs * q_pf_dim);
-            self.pf_k = try pa.alloc(f32, cs * kvd);
-            self.pf_v = try pa.alloc(f32, cs * kvd);
-            self.pf_attn_out = try pa.alloc(f32, cs * qd);
-            self.pf_ff_gate = try pa.alloc(f32, cs * self.n_ff);
-            self.pf_ff_up = try pa.alloc(f32, cs * self.n_ff);
-            self.pf_positions = try pa.alloc(u32, cs);
+            self.pf = try model_mod.PrefillScratch.init(self.chunk_size, self.n_embd, q_pf_dim, kvd, qd, self.n_ff);
         }
 
         // MTP buffers: flat KV cache for single transformer layer
@@ -708,16 +680,7 @@ pub const Qwen35Model = struct {
             self.allocator.free(self.router_logits);
             self.allocator.free(self.moe_out);
         }
-        // Prefill buffers (page_allocator, must match init allocation)
-        {
-            const pa = std.heap.page_allocator;
-            const pf_bufs = .{
-                &self.pf_hidden, &self.pf_hidden2,  &self.pf_q,       &self.pf_k,
-                &self.pf_v,      &self.pf_attn_out, &self.pf_ff_gate, &self.pf_ff_up,
-            };
-            inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
-            if (self.pf_positions.len > 0) pa.free(self.pf_positions);
-        }
+        self.pf.deinit();
         if (self.n_mtp_layers > 0) {
             self.allocator.free(self.mtp_concat_buf);
             self.allocator.free(self.mtp_logits_buf);
@@ -1246,6 +1209,25 @@ pub const Qwen35Model = struct {
         self.doGemvBatch2(self.hidden2.ptr, gw, self.ff_buf1.ptr, ff, uw, self.ff_buf2.ptr, ff, e);
         self.be.siluMul(self.ff_buf1.ptr, self.ff_buf2.ptr, self.ff_buf1.ptr, ff);
 
+        try self.dispatchFfnDown(li, e, ff);
+    }
+
+    /// Apply pre-FFN norm (`addRmsNorm` with `post_attention_norm` or `rmsNorm` with `ffn_norm`).
+    fn preFfnNorm(self: *Qwen35Model, li: u32, e: usize) !void {
+        const t = self.perf.start();
+        if (self.has_post_attn_norm) {
+            const nw = self.fmt.layerTensor(li, "post_attention_norm.weight") orelse return error.MissingTensor;
+            self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
+        } else {
+            const nw = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
+            self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
+        }
+        self.syncProfile();
+        self.perf.end(.rms_norm, t);
+    }
+
+    /// Dispatch FFN down projection with optional TP row sharding.
+    fn dispatchFfnDown(self: *Qwen35Model, li: u32, e: usize, ff: usize) !void {
         const dw_raw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
         if (self.tp_degree > 1 and self.tp_row_shard_buf.len > 0) {
             const dw = self.shardRowWeight(dw_raw, e, self.n_ff, self.tp_row_shard_buf);
@@ -1266,19 +1248,10 @@ pub const Qwen35Model = struct {
 
         // Pre-MLP norm: Qwen3.5 fuses residual add + norm (addRmsNorm with post_attention_norm),
         // Qwen3/2 uses standard separate pre-norm (rmsNorm with ffn_norm).
-        var t = self.perf.start();
-        if (self.has_post_attn_norm) {
-            const nw = self.fmt.layerTensor(li, "post_attention_norm.weight") orelse return error.MissingTensor;
-            self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
-        } else {
-            const nw = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
-            self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
-        }
-        self.syncProfile();
-        self.perf.end(.rms_norm, t);
+        try self.preFfnNorm(li, e);
 
         // SwiGLU FFN, gate+up projections + SiLU*mul
-        t = self.perf.start();
+        var t = self.perf.start();
         const gw_raw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
         const uw_raw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
         const gw = self.shardColumnWeight(gw_raw, self.n_ff, e);
@@ -1334,13 +1307,7 @@ pub const Qwen35Model = struct {
 
         // Down projection (row-split for TP)
         t = self.perf.start();
-        const dw_raw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
-        if (self.tp_degree > 1 and self.tp_row_shard_buf.len > 0) {
-            const dw = self.shardRowWeight(dw_raw, e, self.n_ff, self.tp_row_shard_buf);
-            self.doGemv(self.ff_buf1.ptr, dw, self.hidden2.ptr, e, ff);
-        } else {
-            self.doGemv(self.ff_buf1.ptr, dw_raw, self.hidden2.ptr, e, ff);
-        }
+        try self.dispatchFfnDown(li, e, ff);
         self.syncProfile();
         self.perf.end(.gemv_ffn, t);
 
@@ -1369,19 +1336,10 @@ pub const Qwen35Model = struct {
 
         // Post-attention norm: fuse residual add when has_post_attn_norm
         // (same as mlpLayer, attention output in hidden2 needs residual add to hidden)
-        var t = self.perf.start();
-        if (self.has_post_attn_norm) {
-            const nw = self.fmt.layerTensor(li, "post_attention_norm.weight") orelse return error.MissingTensor;
-            self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
-        } else {
-            const nw = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
-            self.be.rmsNorm(self.hidden.ptr, self.normAsF32(nw, e), self.hidden2.ptr, e, self.rms_eps);
-        }
-        self.syncProfile();
-        self.perf.end(.rms_norm, t);
+        try self.preFfnNorm(li, e);
 
         // 1. Router: logits = router_weight @ hidden2
-        t = self.perf.start();
+        var t = self.perf.start();
         const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
         self.doGemv(self.hidden2.ptr, rw, self.router_logits.ptr, n_exp, e);
         self.be.sync();
@@ -1706,21 +1664,10 @@ pub const Qwen35Model = struct {
         const t = self.perf.start();
         // Check if this is an image pad token, if so, inject the pre-computed
         // visual embedding instead of looking up from the token embedding table.
-        var is_image_token = false;
-        if (self.image_embeddings) |vis_embd| {
-            if (self.image_pad_token_id != 0 and token_id == self.image_pad_token_id) {
-                const idx = self.visual_token_idx;
-                if (idx < self.n_visual_tokens) {
-                    const offset = @as(usize, idx) * self.n_embd;
-                    const end = offset + self.n_embd;
-                    if (end <= vis_embd.len) {
-                        @memcpy(self.hidden, vis_embd[offset..end]);
-                        is_image_token = true;
-                    }
-                    if (self.image_seq_start == null) self.image_seq_start = self.kv_seq_len;
-                    self.visual_token_idx = idx + 1;
-                }
-            }
+        const prev_vis_idx = self.visual_token_idx;
+        const is_image_token = model_mod.injectImageToken(self, token_id);
+        if (self.visual_token_idx != prev_vis_idx and self.image_seq_start == null) {
+            self.image_seq_start = self.kv_seq_len;
         }
         if (!is_image_token) {
             try self.embLookup(token_id);
@@ -1936,8 +1883,8 @@ pub const Qwen35Model = struct {
         const has_deltanet = std.mem.findScalar(bool, self.layer_is_deltanet[0..self.n_layers], true) != null;
         // chunk_size is set after init (ModelStorage.setChunkSize); the pf_*
         // buffers hold pf_positions.len tokens.
-        const cs: usize = if (self.pf_hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture.ids.len == 0)
-            @min(self.chunk_size, self.pf_positions.len)
+        const cs: usize = if (self.pf.hidden.len > 0 and !has_deltanet and self.tp_degree <= 1 and self.capture.ids.len == 0)
+            @min(self.chunk_size, self.pf.positions.len)
         else
             1;
         if (cs <= 1 or token_ids.len == 1) {
@@ -1958,7 +1905,7 @@ pub const Qwen35Model = struct {
         // complete residual stream, so plain rmsNorm suffices (no addRmsNorm).
         const last_in_chunk = (token_ids.len - 1) % cs;
         const e: usize = self.n_embd;
-        @memcpy(self.hidden, self.pf_hidden[last_in_chunk * e ..][0..e]);
+        @memcpy(self.hidden, self.pf.hidden[last_in_chunk * e ..][0..e]);
         self.be.sync();
         @memcpy(self.hidden_pre_norm, self.hidden[0..e]);
 
@@ -1992,7 +1939,7 @@ pub const Qwen35Model = struct {
                         const off = @as(usize, idx) * e;
                         const end = off + e;
                         if (end <= vis_embd.len) {
-                            @memcpy(self.pf_hidden[t * e ..][0..e], vis_embd[off..end]);
+                            @memcpy(self.pf.hidden[t * e ..][0..e], vis_embd[off..end]);
                             is_image_token = true;
                         }
                         if (self.image_seq_start == null) self.image_seq_start = base_pos + t;
@@ -2002,7 +1949,7 @@ pub const Qwen35Model = struct {
             }
             if (!is_image_token) {
                 try self.embLookup(tid);
-                @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+                @memcpy(self.pf.hidden[t * e ..][0..e], self.hidden);
             }
         }
 
@@ -2010,11 +1957,11 @@ pub const Qwen35Model = struct {
         // buffer by host address and has no way to notice a host-side write, so a
         // second chunk would otherwise run against the first chunk's device copy.
         // Correct at one chunk, wrong from the second on.
-        self.be.invalidateActivation(self.pf_hidden.ptr);
+        self.be.invalidateActivation(self.pf.hidden.ptr);
 
         // Build position array
         for (0..n_tok) |t| {
-            self.pf_positions[t] = base_pos + @as(u32, @intCast(t));
+            self.pf.positions[t] = base_pos + @as(u32, @intCast(t));
         }
 
         for (0..self.n_layers) |li| {
@@ -2043,31 +1990,31 @@ pub const Qwen35Model = struct {
 
         // Pre-attention norm
         const nw = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(nw, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(nw, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         // Q/K/V projections, Q output size depends on gate presence
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
         const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
         const vw = self.fmt.layerTensor(li, "attn_v.weight") orelse return error.MissingTensor;
         const q_out: usize = if (self.has_gate) qd * 2 else qd;
-        self.doGemm(self.pf_hidden2.ptr, qw, self.pf_q.ptr, n_tok, q_out, e);
-        self.doGemm(self.pf_hidden2.ptr, kw, self.pf_k.ptr, n_tok, nkv * hd, e);
-        self.doGemm(self.pf_hidden2.ptr, vw, self.pf_v.ptr, n_tok, nkv * hd, e);
+        self.doGemm(self.pf.hidden2.ptr, qw, self.pf.q.ptr, n_tok, q_out, e);
+        self.doGemm(self.pf.hidden2.ptr, kw, self.pf.k.ptr, n_tok, nkv * hd, e);
+        self.doGemm(self.pf.hidden2.ptr, vw, self.pf.v.ptr, n_tok, nkv * hd, e);
 
         // Attention Q/K/V biases (Qwen2/2.5, per-token addScaled)
         if (self.has_attn_bias) {
             if (self.fmt.layerTensor(li, "attn_q.bias")) |qb| {
                 const bias = self.normAsF32(qb, q_out);
-                for (0..n_tok) |tok| self.be.addScaled(bias, self.pf_q.ptr + tok * q_out, 1.0, q_out);
+                for (0..n_tok) |tok| self.be.addScaled(bias, self.pf.q.ptr + tok * q_out, 1.0, q_out);
             }
             const kvd = nkv * hd;
             if (self.fmt.layerTensor(li, "attn_k.bias")) |kb| {
                 const kbias = self.normAsF32(kb, kvd);
-                for (0..n_tok) |tok| self.be.addScaled(kbias, self.pf_k.ptr + tok * kvd, 1.0, kvd);
+                for (0..n_tok) |tok| self.be.addScaled(kbias, self.pf.k.ptr + tok * kvd, 1.0, kvd);
             }
             if (self.fmt.layerTensor(li, "attn_v.bias")) |vb| {
                 const vbias = self.normAsF32(vb, kvd);
-                for (0..n_tok) |tok| self.be.addScaled(vbias, self.pf_v.ptr + tok * kvd, 1.0, kvd);
+                for (0..n_tok) |tok| self.be.addScaled(vbias, self.pf.v.ptr + tok * kvd, 1.0, kvd);
             }
         }
 
@@ -2077,19 +2024,19 @@ pub const Qwen35Model = struct {
             // Q → pf_ff_up (scratch, sized cs*n_ff ≥ cs*qd), gate → pf_ff_gate.
             // Treat n_tok*nh as total heads, splitQGate/deinterleave is per-head.
             if (self.is_safetensors) {
-                self.be.splitQGate(self.pf_q.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, hd, n_tok * nh);
+                self.be.splitQGate(self.pf.q.ptr, self.pf.ff_up.ptr, self.pf.ff_gate.ptr, hd, n_tok * nh);
             } else {
-                self.be.deinterleave(self.pf_q.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, hd, n_tok * nh);
+                self.be.deinterleave(self.pf.q.ptr, self.pf.ff_up.ptr, self.pf.ff_gate.ptr, hd, n_tok * nh);
             }
-            break :blk self.pf_ff_up.ptr;
-        } else self.pf_q.ptr;
+            break :blk self.pf.ff_up.ptr;
+        } else self.pf.q.ptr;
 
         // Q/K norms, per-head rmsNorm (Qwen3/3.5); treat n_tok*heads as total heads
         if (self.has_qk_norm) {
             const qnw = self.fmt.layerTensor(li, "attn_q_norm.weight") orelse return error.MissingTensor;
             self.be.rmsNormMulti(q_ptr, self.normAsF32(qnw, hd), n_tok * nh, hd, self.rms_eps);
             const knw = self.fmt.layerTensor(li, "attn_k_norm.weight") orelse return error.MissingTensor;
-            self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(knw, hd), n_tok * nkv, hd, self.rms_eps);
+            self.be.rmsNormMulti(self.pf.k.ptr, self.normAsF32(knw, hd), n_tok * nkv, hd, self.rms_eps);
         }
 
         // RoPE
@@ -2098,13 +2045,13 @@ pub const Qwen35Model = struct {
             const q_stride = nh * hd;
             const k_stride = nkv * hd;
             for (0..n_tok) |t| {
-                const seq_idx: usize = self.pf_positions[t];
+                const seq_idx: usize = self.pf.positions[t];
                 self.applyLmRope(q_ptr + t * q_stride, seq_idx, nh);
-                self.applyLmRope(self.pf_k.ptr + t * k_stride, seq_idx, nkv);
+                self.applyLmRope(self.pf.k.ptr + t * k_stride, seq_idx, nkv);
             }
         } else {
-            self.be.ropeBatched(q_ptr, self.pf_positions.ptr, n_tok, nh, hd, self.rope_dim, self.rope_theta);
-            self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, self.rope_dim, self.rope_theta);
+            self.be.ropeBatched(q_ptr, self.pf.positions.ptr, n_tok, nh, hd, self.rope_dim, self.rope_theta);
+            self.be.ropeBatched(self.pf.k.ptr, self.pf.positions.ptr, n_tok, nkv, hd, self.rope_dim, self.rope_theta);
         }
 
         // Causal attention. A span inside the first paged block runs the
@@ -2112,18 +2059,18 @@ pub const Qwen35Model = struct {
         // routes to the CPU through the block table: no backend has a paged
         // prefill kernel.
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const prev_len: usize = self.pf_positions[0];
+        const prev_len: usize = self.pf.positions[0];
         if (self.tiered_cache == null and prev_len + n_tok <= model_mod.kvBlockSize(self)) {
             const kv_view = self.getLayerKvView(li);
-            self.be.sdpaPrefill(q_ptr, self.pf_k.ptr, self.pf_v.ptr, kv_view.keys, kv_view.values, self.pf_attn_out.ptr, nh, nkv, hd, prev_len, n_tok, scale, .f32, .f32);
+            self.be.sdpaPrefill(q_ptr, self.pf.k.ptr, self.pf.v.ptr, kv_view.keys, kv_view.values, self.pf.attn_out.ptr, nh, nkv, hd, prev_len, n_tok, scale, .f32, .f32);
         } else {
             self.be.sync();
-            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf_k.ptr, self.pf_v.ptr, try self.getPagedKvView(li, prev_len), self.pf_attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
+            paged_prefill.sdpaPrefillPaged(self.be.cpuPool(), q_ptr, self.pf.k.ptr, self.pf.v.ptr, try self.getPagedKvView(li, prev_len), self.pf.attn_out.ptr, nh, nkv, hd, n_tok, scale, .causal);
         }
 
         // Gate: attn_out *= act(gate), Qwen3.5 Q-projection gate (sigmoid or SiLU)
         if (self.has_gate) {
-            self.applyAttnGate(self.pf_attn_out.ptr, self.pf_ff_gate.ptr, n_tok * qd);
+            self.applyAttnGate(self.pf.attn_out.ptr, self.pf.ff_gate.ptr, n_tok * qd);
         }
 
         // Full-attention output gate (Nex-N2-Pro): attn_out *= sigmoid(gate_proj(hidden2))
@@ -2131,24 +2078,24 @@ pub const Qwen35Model = struct {
             if (self.fmt.layerTensor(li, "attn_output_gate.weight")) |gw| {
                 // pf_hidden2 still holds pre-attention normed input at this point.
                 // Use pf_ff_up as scratch for gate output (cs*n_ff ≥ cs*qd).
-                self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_up.ptr, n_tok, qd, e);
-                self.applyAttnGate(self.pf_attn_out.ptr, self.pf_ff_up.ptr, n_tok * qd);
+                self.doGemm(self.pf.hidden2.ptr, gw, self.pf.ff_up.ptr, n_tok, qd, e);
+                self.applyAttnGate(self.pf.attn_out.ptr, self.pf.ff_up.ptr, n_tok * qd);
             }
         }
 
         // Output projection
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_attn_out.ptr, ow, self.pf_hidden2.ptr, n_tok, e, qd);
+        self.doGemm(self.pf.attn_out.ptr, ow, self.pf.hidden2.ptr, n_tok, e, qd);
 
         // Directional steering: same hook as decode fullAttnLayer, per token row.
         if (self.steering) |steer| {
             self.be.sync();
-            steer.applyAttnBatched(self.pf_hidden2.ptr, li, n_tok);
+            steer.applyAttnBatched(self.pf.hidden2.ptr, li, n_tok);
         }
 
         // Residual add (no deferred residuals in batched mode)
-        if (self.steering != null) self.be.invalidateActivation(self.pf_hidden2.ptr);
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        if (self.steering != null) self.be.invalidateActivation(self.pf.hidden2.ptr);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// Batched feed-forward for one layer: norm → gate/up GEMM → SiLU → down GEMM → residual.
@@ -2159,30 +2106,30 @@ pub const Qwen35Model = struct {
         // Pre-FFN norm: Qwen3.5 uses post_attention_norm, Qwen3/2 uses ffn_norm.
         const norm_name: []const u8 = if (self.has_post_attn_norm) "post_attention_norm.weight" else "ffn_norm.weight";
         const norm_w = self.fmt.layerTensor(li, norm_name) orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(norm_w, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         // SwiGLU FFN: gate + up projections
         const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
         const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
-        self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, gw, self.pf.ff_gate.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, uw, self.pf.ff_up.ptr, n_tok, ff, e);
 
         // SiLU activation
-        self.be.siluMul(self.pf_ff_gate.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, n_tok * ff);
+        self.be.siluMul(self.pf.ff_gate.ptr, self.pf.ff_up.ptr, self.pf.ff_gate.ptr, n_tok * ff);
 
         // Down projection
         const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_ff_gate.ptr, dw, self.pf_hidden2.ptr, n_tok, e, ff);
+        self.doGemm(self.pf.ff_gate.ptr, dw, self.pf.hidden2.ptr, n_tok, e, ff);
 
         // Directional steering: same hook as decode mlpLayer, per token row.
         if (self.steering) |steer| {
             self.be.sync();
-            steer.applyFfnBatched(self.pf_hidden2.ptr, li, n_tok);
+            steer.applyFfnBatched(self.pf.hidden2.ptr, li, n_tok);
         }
 
         // Residual add
-        if (self.steering != null) self.be.invalidateActivation(self.pf_hidden2.ptr);
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        if (self.steering != null) self.be.invalidateActivation(self.pf.hidden2.ptr);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// Send KV cache to a peer via transport (for disaggregated prefill/decode).

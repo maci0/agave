@@ -1099,67 +1099,48 @@ pub const CudaBackend = struct {
         return null;
     }
 
-    /// Get device buffer for a read-only input.
-    /// Returns cached device pointer if clean/dirty (device has current data).
-    /// Re-uploads from host if stale (host may have newer data after sync + CPU work).
-    fn getInputBuf(self: *CudaBackend, ptr: anytype, size: usize) CUdeviceptr {
+    const ActMode = enum { read, write, in_place };
+
+    fn getActBuf(self: *CudaBackend, ptr: anytype, size: usize, comptime mode: ActMode) CUdeviceptr {
         const addr = @intFromPtr(ptr);
-        // Exact match in activation cache
+        const needs_upload = mode != .write;
+        const marks_dirty = mode != .read;
+        const next_state: BufState = if (marks_dirty) .dirty else .clean;
         if (self.act_cache.getPtr(addr)) |act| {
             if (act.size >= size) {
-                if (act.state == .stale) {
+                if (needs_upload and act.state == .stale) {
                     // Upload act.size, not size: `stale` marks the WHOLE buffer, and
                     // a caller asking for a prefix (a batched op's first token) would
-                    // otherwise refresh only that prefix and then mark everything
-                    // clean, leaving tokens 1..n-1 reading stale device bytes. Correct
-                    // at n_tok == 1, silently wrong above it.
-                    // Blocking: async H2D from unpinned host memory is
+                    // otherwise refresh only that prefix and leave the rest stale on
+                    // device. Blocking: async H2D from unpinned host memory is
                     // rejected by the fresh-boot driver (719/700) on GB10.
-                    _ = cuCheck(self.cuMemcpyHtoD(act.dptr, @ptrCast(ptr), act.size), "cuMemcpyHtoD(act upload)");
-                    act.state = .clean;
+                    const label = if (mode == .read) "cuMemcpyHtoD(act upload)" else "cuMemcpyHtoD(weight upload)";
+                    _ = cuCheck(self.cuMemcpyHtoD(act.dptr, @ptrCast(ptr), act.size), label);
                 }
+                if (marks_dirty or act.state == .stale) act.state = next_state;
                 return act.dptr;
             }
             _ = self.cuMemFree(act.dptr);
             _ = self.act_cache.remove(addr);
         }
         // Sub-region of a cached buffer (e.g. per-head rmsNorm)
-        if (self.findContaining(addr, size, false, true)) |dptr| return dptr;
-        // Weight cache (read-only, permanent)
-        if (self.buf_cache.get(addr)) |cached| {
-            if (cached.size >= size) return cached.dptr;
-        }
-        // New buffer: allocate, upload, cache as clean
-        const dptr = self.uploadToDevice(@ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .clean }) catch |err| {
-            std.log.warn("activation cache put failed (read, size={d}): {}; buffer freed", .{ size, err });
-            _ = self.cuMemFree(dptr);
-            return self.uploadToDevice(@ptrCast(ptr), size);
-        };
-        return dptr;
-    }
-
-    /// Get device buffer for a write-only output.
-    /// Reuses existing allocation if available (no re-upload, kernel will write).
-    fn getOutputBuf(self: *CudaBackend, ptr: anytype, size: usize) CUdeviceptr {
-        const addr = @intFromPtr(ptr);
-        // Exact match
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                act.state = .dirty;
-                return act.dptr;
+        if (self.findContaining(addr, size, marks_dirty, needs_upload)) |dptr| return dptr;
+        if (mode == .read) {
+            // Weight cache (read-only, permanent)
+            if (self.buf_cache.get(addr)) |cached| {
+                if (cached.size >= size) return cached.dptr;
             }
-            _ = self.cuMemFree(act.dptr);
-            _ = self.act_cache.remove(addr);
         }
-        // Sub-region of a cached buffer
-        if (self.findContaining(addr, size, true, false)) |dptr| return dptr;
-        // Allocate new device buffer (no upload, kernel will write)
-        const dptr = self.allocAct(size);
-        if (dptr == 0) @panic("cuMemAlloc(output) failed");
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("activation cache put failed (output, size={d}): {}; buffer freed", .{ size, err });
+        const dptr = if (needs_upload) self.uploadToDevice(@ptrCast(ptr), size) else blk: {
+            const p = self.allocAct(size);
+            if (p == 0) @panic("cuMemAlloc(output) failed");
+            break :blk p;
+        };
+        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = next_state }) catch |err| {
+            const tag = if (mode == .read) "read" else if (mode == .write) "output" else "in-place";
+            std.log.warn("activation cache put failed ({s}, size={d}): {}; buffer freed", .{ tag, size, err });
             _ = self.cuMemFree(dptr);
+            if (needs_upload) return self.uploadToDevice(@ptrCast(ptr), size);
             const retry = self.allocAct(size);
             if (retry == 0) @panic("cuMemAlloc(output) failed");
             return retry;
@@ -1167,35 +1148,23 @@ pub const CudaBackend = struct {
         return dptr;
     }
 
+    /// Get device buffer for a read-only input.
+    /// Returns cached device pointer if clean/dirty (device has current data).
+    /// Re-uploads from host if stale (host may have newer data after sync + CPU work).
+    fn getInputBuf(self: *CudaBackend, ptr: anytype, size: usize) CUdeviceptr {
+        return self.getActBuf(ptr, size, .read);
+    }
+
+    /// Get device buffer for a write-only output.
+    /// Reuses existing allocation if available (no re-upload, kernel will write).
+    fn getOutputBuf(self: *CudaBackend, ptr: anytype, size: usize) CUdeviceptr {
+        return self.getActBuf(ptr, size, .write);
+    }
+
     /// Get device buffer for in-place read+write (e.g. softmax, rope, l2norm).
     /// Re-uploads from host if stale, then marks dirty.
     fn getInPlaceBuf(self: *CudaBackend, ptr: anytype, size: usize) CUdeviceptr {
-        const addr = @intFromPtr(ptr);
-        // Exact match
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                if (act.state == .stale) {
-                    // Upload act.size, not size: `stale` marks the WHOLE buffer.
-                    // A prefix refresh (batched first token) would leave the rest
-                    // stale on device, same contract as getInputBuf.
-                    _ = cuCheck(self.cuMemcpyHtoD(act.dptr, @ptrCast(ptr), act.size), "cuMemcpyHtoD(weight upload)");
-                }
-                act.state = .dirty;
-                return act.dptr;
-            }
-            _ = self.cuMemFree(act.dptr);
-            _ = self.act_cache.remove(addr);
-        }
-        // Sub-region of a cached buffer
-        if (self.findContaining(addr, size, true, true)) |dptr| return dptr;
-        // New: allocate, upload (need current data for read), mark dirty
-        const dptr = self.uploadToDevice(@ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("activation cache put failed (in-place, size={d}): {}; buffer freed", .{ size, err });
-            _ = self.cuMemFree(dptr);
-            return self.uploadToDevice(@ptrCast(ptr), size);
-        };
-        return dptr;
+        return self.getActBuf(ptr, size, .in_place);
     }
 
     /// Remove deferred copy-backs whose host range contains `addr` (the host

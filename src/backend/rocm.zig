@@ -620,84 +620,61 @@ pub const RocmBackend = struct {
         return null;
     }
 
-    /// Get device buffer for a read-only input.
-    fn getInputBuf(self: *RocmBackend, ptr: anytype, size: usize) DevicePtr {
+    const ActMode = enum { read, write, in_place };
+
+    fn getActBuf(self: *RocmBackend, ptr: anytype, size: usize, comptime mode: ActMode) DevicePtr {
         const addr = @intFromPtr(ptr);
+        const needs_upload = mode != .write;
+        const marks_dirty = mode != .read;
+        const next_state: BufState = if (marks_dirty) .dirty else .clean;
         if (self.act_cache.getPtr(addr)) |act| {
             if (act.size >= size) {
-                if (act.state == .stale) {
+                if (needs_upload and act.state == .stale) {
                     // Upload act.size, not size: `stale` marks the WHOLE buffer, and
                     // a caller asking for a prefix (a batched op's first token) would
-                    // otherwise refresh only that prefix and then mark everything
-                    // clean, leaving tokens 1..n-1 reading stale device bytes. Correct
-                    // at n_tok == 1, silently wrong above it.
-                    _ = hipCheck(self.hipMemcpy(@ptrFromInt(act.dptr), @as(?*const anyopaque, @ptrCast(ptr)), act.size, hipMemcpyHostToDevice), "hipMemcpy(act upload)");
-                    act.state = .clean;
+                    // otherwise refresh only that prefix and leave the rest stale on
+                    // device. Correct at n_tok == 1, silently wrong above it.
+                    const label = if (mode == .read) "hipMemcpy(act upload)" else "hipMemcpy(weight upload)";
+                    _ = hipCheck(self.hipMemcpy(@ptrFromInt(act.dptr), @as(?*const anyopaque, @ptrCast(ptr)), act.size, hipMemcpyHostToDevice), label);
                 }
+                if (marks_dirty or act.state == .stale) act.state = next_state;
                 return act.dptr;
             }
             _ = self.hipFree(@ptrFromInt(act.dptr));
             _ = self.act_cache.remove(addr);
         }
-        if (self.findContaining(addr, size, false, true)) |dptr| return dptr;
-        if (self.buf_cache.get(addr)) |cached| {
-            if (cached.size >= size) return cached.dptr;
-        }
-        const dptr = self.uploadToDevice(@ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .clean }) catch |err| {
-            std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
-            self.releaseWeightBuffer(dptr, size);
-            return self.uploadToDevice(@ptrCast(ptr), size);
-        };
-        return dptr;
-    }
-
-    /// Get device buffer for a write-only output.
-    fn getOutputBuf(self: *RocmBackend, ptr: anytype, size: usize) DevicePtr {
-        const addr = @intFromPtr(ptr);
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                act.state = .dirty;
-                return act.dptr;
+        if (self.findContaining(addr, size, marks_dirty, needs_upload)) |dptr| return dptr;
+        if (mode == .read) {
+            if (self.buf_cache.get(addr)) |cached| {
+                if (cached.size >= size) return cached.dptr;
             }
-            _ = self.hipFree(@ptrFromInt(act.dptr));
-            _ = self.act_cache.remove(addr);
         }
-        if (self.findContaining(addr, size, true, false)) |dptr| return dptr;
-        const dptr = self.deviceAlloc(size);
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
+        const dptr = if (needs_upload) self.uploadToDevice(@ptrCast(ptr), size) else self.deviceAlloc(size);
+        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = next_state }) catch |err| {
             std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
+            if (needs_upload) {
+                self.releaseWeightBuffer(dptr, size);
+                return self.uploadToDevice(@ptrCast(ptr), size);
+            }
             _ = self.hipFree(@ptrFromInt(dptr));
             return self.deviceAlloc(size);
         };
         return dptr;
     }
 
+    /// Get device buffer for a read-only input.
+    fn getInputBuf(self: *RocmBackend, ptr: anytype, size: usize) DevicePtr {
+        return self.getActBuf(ptr, size, .read);
+    }
+
+    /// Get device buffer for a write-only output.
+    fn getOutputBuf(self: *RocmBackend, ptr: anytype, size: usize) DevicePtr {
+        return self.getActBuf(ptr, size, .write);
+    }
+
     /// Get device buffer for in-place read+write.
     fn getInPlaceBuf(self: *RocmBackend, ptr: anytype, size: usize) DevicePtr {
-        const addr = @intFromPtr(ptr);
-        if (self.act_cache.getPtr(addr)) |act| {
-            if (act.size >= size) {
-                if (act.state == .stale) {
-                    // Upload act.size, not size: `stale` marks the WHOLE buffer.
-                    // A prefix refresh (batched first token) would leave the rest
-                    // stale on device, same contract as getInputBuf.
-                    _ = hipCheck(self.hipMemcpy(@ptrFromInt(act.dptr), @as(?*const anyopaque, @ptrCast(ptr)), act.size, hipMemcpyHostToDevice), "hipMemcpy(weight upload)");
-                }
-                act.state = .dirty;
-                return act.dptr;
-            }
-            _ = self.hipFree(@ptrFromInt(act.dptr));
-            _ = self.act_cache.remove(addr);
-        }
-        if (self.findContaining(addr, size, true, true)) |dptr| return dptr;
-        const dptr = self.uploadToDevice(@ptrCast(ptr), size);
-        self.act_cache.put(addr, .{ .dptr = dptr, .size = size, .state = .dirty }) catch |err| {
-            std.log.warn("ROCm act_cache put failed: {}; buffer freed", .{err});
-            self.releaseWeightBuffer(dptr, size);
-            return self.uploadToDevice(@ptrCast(ptr), size);
-        };
-        return dptr;
+        return self.getActBuf(ptr, size, .in_place);
     }
 
     /// Get device buffer for a norm weight, re-uploaded on every call. Models

@@ -1147,6 +1147,77 @@ pub fn NormCache(comptime max_entries: usize) type {
     };
 }
 
+/// Page-aligned scratch buffers for chunked prefill, shared across models.
+/// Allocated with `std.heap.page_allocator` so Metal's `newBufferWithBytesNoCopy`
+/// receives page-aligned pointers.
+pub const PrefillScratch = struct {
+    hidden: []f32 = &.{},
+    hidden2: []f32 = &.{},
+    q: []f32 = &.{},
+    k: []f32 = &.{},
+    v: []f32 = &.{},
+    attn_out: []f32 = &.{},
+    ff_gate: []f32 = &.{},
+    ff_up: []f32 = &.{},
+    positions: []u32 = &.{},
+
+    /// Allocate all 9 prefill buffers for `cs` tokens with per-model dimensions.
+    /// Frees partial allocations on `error.OutOfMemory`.
+    pub fn init(
+        cs: usize,
+        n_embd: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        attn_out_dim: usize,
+        ff_dim: usize,
+    ) error{OutOfMemory}!PrefillScratch {
+        const pa = std.heap.page_allocator;
+        var pf: PrefillScratch = .{};
+        errdefer pf.deinit();
+        pf.hidden = try pa.alloc(f32, cs * n_embd);
+        pf.hidden2 = try pa.alloc(f32, cs * n_embd);
+        pf.q = try pa.alloc(f32, cs * q_dim);
+        pf.k = try pa.alloc(f32, cs * kv_dim);
+        pf.v = try pa.alloc(f32, cs * kv_dim);
+        pf.attn_out = try pa.alloc(f32, cs * attn_out_dim);
+        pf.ff_gate = try pa.alloc(f32, cs * ff_dim);
+        pf.ff_up = try pa.alloc(f32, cs * ff_dim);
+        pf.positions = try pa.alloc(u32, cs);
+        return pf;
+    }
+
+    /// Release all non-empty page-aligned prefill buffers and reset fields.
+    pub fn deinit(self: *PrefillScratch) void {
+        const pa = std.heap.page_allocator;
+        inline for (.{
+            &self.hidden, &self.hidden2,  &self.q,       &self.k,
+            &self.v,      &self.attn_out, &self.ff_gate, &self.ff_up,
+        }) |buf| if (buf.len > 0) pa.free(buf.*);
+        if (self.positions.len > 0) pa.free(self.positions);
+        self.* = .{};
+    }
+};
+
+/// Inject the next pre-computed visual embedding into `self.hidden` when
+/// `token_id` matches `self.image_pad_token_id` (and is non-zero).
+/// Always increments `self.visual_token_idx` when `idx < self.n_visual_tokens`.
+/// Returns true when an embedding was copied into `self.hidden`.
+pub fn injectImageToken(self: anytype, token_id: u32) bool {
+    const vis_embd = self.image_embeddings orelse return false;
+    if (self.image_pad_token_id == 0 or token_id != self.image_pad_token_id) return false;
+    const idx = self.visual_token_idx;
+    if (idx >= self.n_visual_tokens) return false;
+    const offset = @as(usize, idx) * self.n_embd;
+    const end = offset + self.n_embd;
+    var copied = false;
+    if (end <= vis_embd.len) {
+        @memcpy(self.hidden, vis_embd[offset..end]);
+        copied = true;
+    }
+    self.visual_token_idx = idx + 1;
+    return copied;
+}
+
 /// Default block size (positions per block) for paged KV caches.
 pub const paged_kv_block_size: u16 = 256;
 

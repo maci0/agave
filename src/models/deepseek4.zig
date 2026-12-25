@@ -1037,18 +1037,7 @@ pub const Ds4Model = struct {
     ) void {
         const e = self.n_embd;
         const flat_size = n_hc * e;
-        const rms_inv = blk: {
-            const V8 = @Vector(8, f32);
-            var acc: V8 = @splat(0.0);
-            var ri: usize = 0;
-            while (ri + 8 <= flat_size) : (ri += 8) {
-                const v: V8 = self.hc_state[ri..][0..8].*;
-                acc = @mulAdd(V8, v, v, acc);
-            }
-            var ss: f32 = @reduce(.Add, acc);
-            while (ri < flat_size) : (ri += 1) ss += self.hc_state[ri] * self.hc_state[ri];
-            break :blk 1.0 / @sqrt(ss / @as(f32, @floatFromInt(flat_size)) + self.rms_eps);
-        };
+        const rms_inv = hcRmsInv(self.hc_state, flat_size, self.rms_eps);
 
         if (self.be == .cuda) {
             // CUDA: run the HC GEMV on the GPU (weights cached in buf_cache
@@ -1074,7 +1063,19 @@ pub const Ds4Model = struct {
 
         const base = self.normAsF32(hc_base, hc_mix_dim);
         const scale = self.normAsF32(hc_scale, 3);
-        const mixes = self.hc_mixes;
+        self.hcComputeAndReduce(self.hc_state, self.hidden, self.hc_mixes, base, scale, e);
+    }
+
+    /// Compute HC pre/post/comb weights, run Sinkhorn, and reduce streams into `out`.
+    fn hcComputeAndReduce(
+        self: *Ds4Model,
+        state: []const f32,
+        out: []f32,
+        mixes: []const f32,
+        base: [*]const f32,
+        scale: [*]const f32,
+        e: usize,
+    ) void {
         for (0..n_hc) |s| {
             self.hc_pre_w[s] = math_ops.sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
             self.hc_post_w[s] = math_ops.sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
@@ -1089,23 +1090,19 @@ pub const Ds4Model = struct {
             var acc: V8 = @splat(@as(f32, 0.0));
             for (0..n_hc) |s| {
                 const w: V8 = @splat(self.hc_pre_w[s]);
-                acc = @mulAdd(V8, @as(V8, self.hc_state[s * e + i ..][0..8].*), w, acc);
+                acc = @mulAdd(V8, @as(V8, state[s * e + i ..][0..8].*), w, acc);
             }
-            self.hidden[i..][0..8].* = acc;
+            out[i..][0..8].* = acc;
         }
         while (i < e) : (i += 1) {
             var v: f32 = 0.0;
-            for (0..n_hc) |s| v += self.hc_state[s * e + i] * self.hc_pre_w[s];
-            self.hidden[i] = v;
+            for (0..n_hc) |s| v += state[s * e + i] * self.hc_pre_w[s];
+            out[i] = v;
         }
     }
 
-    /// Update HC state after a sublayer. Sublayer output must be in `self.hidden`.
-    fn hcPost(self: *Ds4Model) void {
-        const e = self.n_embd;
-
-        self.be.sync();
-        const sub = self.hidden;
+    /// Compute updated HC streams from `state` and sublayer output `sub` into `self.new_hc`.
+    fn hcApplyPost(self: *Ds4Model, state: []const f32, sub: []const f32, e: usize) void {
         const V8 = @Vector(8, f32);
         for (0..n_hc) |dst| {
             const ns = self.new_hc[dst * e ..][0..e];
@@ -1116,16 +1113,22 @@ pub const Ds4Model = struct {
             while (i + 8 <= e) : (i += 8) {
                 var acc: V8 = @as(V8, sub[i..][0..8].*) * pw;
                 for (0..n_hc) |src| {
-                    acc = @mulAdd(V8, @as(V8, self.hc_state[src * e + i ..][0..8].*), cvec[src], acc);
+                    acc = @mulAdd(V8, @as(V8, state[src * e + i ..][0..8].*), cvec[src], acc);
                 }
                 ns[i..][0..8].* = acc;
             }
             while (i < e) : (i += 1) {
                 var v = sub[i] * self.hc_post_w[dst];
-                for (0..n_hc) |src| v += self.hc_state[src * e + i] * self.hc_comb[dst + src * n_hc];
+                for (0..n_hc) |src| v += state[src * e + i] * self.hc_comb[dst + src * n_hc];
                 ns[i] = v;
             }
         }
+    }
+
+    /// Update HC state after a sublayer. Sublayer output must be in `self.hidden`.
+    fn hcPost(self: *Ds4Model) void {
+        self.be.sync();
+        self.hcApplyPost(self.hc_state, self.hidden, self.n_embd);
         const tmp = self.hc_state;
         self.hc_state = self.new_hc;
         self.new_hc = tmp;
@@ -1271,8 +1274,8 @@ pub const Ds4Model = struct {
             }
         }
 
-        for (0..nh) |h| applyRopeTable(self.q_full[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
-        applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+        for (0..nh) |h| applyRopeTable(self.q_full[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
+        applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
 
         // Compressor: GPU projections done above; do APE + group compression here.
         // Works for both CSA (ratio=4, actual_comp_dim=1024) and HCA (ratio=128, actual_comp_dim=512).
@@ -1386,7 +1389,7 @@ pub const Ds4Model = struct {
                     // Uses pre-computed compress_rope_freqs (no pow() per token).
                     const comp_pos = group_start;
                     if (comp_pos == pos) {
-                        applyRopeTable(comp_rope[0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+                        applyRopeTable(comp_rope[0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
                     } else {
                         var cg_cos: [max_rope_pairs]f32 = undefined;
                         var cg_sin: [max_rope_pairs]f32 = undefined;
@@ -1406,7 +1409,7 @@ pub const Ds4Model = struct {
                             cg_cos[ci] = @cos(theta);
                             cg_sin[ci] = @sin(theta);
                         }
-                        applyRopeTable(comp_rope[0..rd], cg_cos[0..nd], cg_sin[0..nd]);
+                        applyRopeTable(comp_rope[0..rd], cg_cos[0..nd], cg_sin[0..nd], false);
                     }
 
                     // Store final compressed KV [kd=512] in CSA cache
@@ -1503,7 +1506,7 @@ pub const Ds4Model = struct {
         }
 
         self.be.sync();
-        for (0..nh) |h| applyRopeInverseTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+        for (0..nh) |h| applyRopeTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd], true);
 
         // Output LoRA: grouped wo_a [n_in=4096 per group, n_out=o_lora_rank] × 8 groups
         const og: usize = self.o_groups;
@@ -2465,7 +2468,7 @@ pub const Ds4Model = struct {
             rope_cos[ri] = @cos(theta);
             rope_sin[ri] = @sin(theta);
         }
-        applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+        applyRopeTable(self.kv_proj[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
 
         // Append to MTP KV cache (only on layer 0, shared cache)
         if (layer == 0 and self.mtp_kv_len < self.max_seq_len) {
@@ -2495,7 +2498,7 @@ pub const Ds4Model = struct {
         for (0..nh) |h| {
             const q_head = self.q_full[h * kd ..][0..kd];
             plainRmsNorm(q_head, self.rms_eps);
-            applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+            applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
         }
 
         // Per-head attention against MTP KV cache
@@ -2540,7 +2543,7 @@ pub const Ds4Model = struct {
 
         // Inverse RoPE on attention output
         for (0..nh) |h| {
-            applyRopeInverseTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+            applyRopeTable(self.attn_out[h * kd + nope ..][0..rd], rope_cos[0..nd], rope_sin[0..nd], true);
         }
 
         // wo_a → wo_b → residual add
@@ -2996,18 +2999,7 @@ pub const Ds4Model = struct {
         const scale_t = mtpLayerTensor(mtp, layer, "hc_" ++ stem ++ "_scale") orelse return error.MissingTensor;
 
         const flat_size = n_hc * e;
-        const V8 = @Vector(8, f32);
-        const rms_inv = blk: {
-            var acc: V8 = @splat(0.0);
-            var ri: usize = 0;
-            while (ri + 8 <= flat_size) : (ri += 8) {
-                const v: V8 = self.mtp_hc_state[ri..][0..8].*;
-                acc = @mulAdd(V8, v, v, acc);
-            }
-            var ss: f32 = @reduce(.Add, acc);
-            while (ri < flat_size) : (ri += 1) ss += self.mtp_hc_state[ri] * self.mtp_hc_state[ri];
-            break :blk 1.0 / @sqrt(ss / @as(f32, @floatFromInt(flat_size)) + self.rms_eps);
-        };
+        const rms_inv = hcRmsInv(self.mtp_hc_state, flat_size, self.rms_eps);
 
         var mixes: [hc_mix_dim]f32 = undefined;
         cpuGemvF32(fn_t.data_ptr, self.mtp_hc_state, &mixes, flat_size);
@@ -3015,55 +3007,12 @@ pub const Ds4Model = struct {
 
         const base: [*]const f32 = @ptrCast(@alignCast(base_t.data_ptr));
         const scale: [*]const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
-
-        for (0..n_hc) |s| {
-            self.hc_pre_w[s] = math_ops.sigmoid(mixes[s] * scale[0] + base[s]) + hc_eps;
-            self.hc_post_w[s] = math_ops.sigmoid(mixes[n_hc + s] * scale[1] + base[n_hc + s]) * 2.0;
-        }
-        for (0..n_hc * n_hc) |s| {
-            self.hc_comb[s] = mixes[2 * n_hc + s] * scale[2] + base[2 * n_hc + s];
-        }
-        hcSinkhorn(self.hc_comb);
-
-        var i: usize = 0;
-        while (i + 8 <= e) : (i += 8) {
-            var acc2: V8 = @splat(@as(f32, 0.0));
-            for (0..n_hc) |s| {
-                const w: V8 = @splat(self.hc_pre_w[s]);
-                acc2 = @mulAdd(V8, @as(V8, self.mtp_hc_state[s * e + i ..][0..8].*), w, acc2);
-            }
-            self.hidden2[i..][0..8].* = acc2;
-        }
-        while (i < e) : (i += 1) {
-            var v: f32 = 0.0;
-            for (0..n_hc) |s| v += self.mtp_hc_state[s * e + i] * self.hc_pre_w[s];
-            self.hidden2[i] = v;
-        }
+        self.hcComputeAndReduce(self.mtp_hc_state, self.hidden2, &mixes, base, scale, e);
     }
 
     /// MTP HC post: update MTP HC state from sublayer output in hidden2.
     fn mtpHcPost(self: *Ds4Model, e: usize) void {
-        const sub = self.hidden2;
-        const V8 = @Vector(8, f32);
-        for (0..n_hc) |dst| {
-            const ns = self.new_hc[dst * e ..][0..e];
-            const pw: V8 = @splat(self.hc_post_w[dst]);
-            var cvec: [n_hc]V8 = undefined;
-            for (0..n_hc) |src| cvec[src] = @splat(self.hc_comb[dst + src * n_hc]);
-            var i: usize = 0;
-            while (i + 8 <= e) : (i += 8) {
-                var acc: V8 = @as(V8, sub[i..][0..8].*) * pw;
-                for (0..n_hc) |src| {
-                    acc = @mulAdd(V8, @as(V8, self.mtp_hc_state[src * e + i ..][0..8].*), cvec[src], acc);
-                }
-                ns[i..][0..8].* = acc;
-            }
-            while (i < e) : (i += 1) {
-                var v = sub[i] * self.hc_post_w[dst];
-                for (0..n_hc) |src| v += self.mtp_hc_state[src * e + i] * self.hc_comb[dst + src * n_hc];
-                ns[i] = v;
-            }
-        }
+        self.hcApplyPost(self.mtp_hc_state, self.hidden2, e);
         // Swap: mtp_hc_state ← new_hc
         @memcpy(self.mtp_hc_state, self.new_hc[0 .. n_hc * e]);
     }
@@ -3390,7 +3339,7 @@ pub const Ds4Model = struct {
                         rc[i] = @cos(theta);
                         rs[i] = @sin(theta);
                     }
-                    applyRopeTable(self.pf_kv_proj[t * kd + nope ..][0..rd], rc[0..nd], rs[0..nd]);
+                    applyRopeTable(self.pf_kv_proj[t * kd + nope ..][0..rd], rc[0..nd], rs[0..nd], false);
                     const kv_k_l = self.kv_k_bytes[li * self.kvLayerBytes() ..];
                     const k_off = kv_quant.kvByteOffset(self.kv_type, (self.kv_seq_len + t) * kd);
                     kv_quant.kvStore(kv_k_l[k_off..].ptr, self.pf_kv_proj[t * kd ..].ptr, kd, self.kv_type);
@@ -3453,7 +3402,7 @@ pub const Ds4Model = struct {
                 for (0..nh) |h| {
                     const q_head = self.pf_q[t * nh * kd + h * kd ..][0..kd];
                     plainRmsNorm(q_head, self.rms_eps);
-                    applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd]);
+                    applyRopeTable(q_head[nope..][0..rd], rope_cos[0..nd], rope_sin[0..nd], false);
                 }
             }
 
@@ -3484,7 +3433,7 @@ pub const Ds4Model = struct {
                     rope_sin2[i] = @sin(theta);
                 }
                 for (0..nh) |hi| {
-                    applyRopeInverseTable(self.pf_attn_out[t * nh * kd + hi * kd + nope ..][0..rd], rope_cos2[0..nd], rope_sin2[0..nd]);
+                    applyRopeTable(self.pf_attn_out[t * nh * kd + hi * kd + nope ..][0..rd], rope_cos2[0..nd], rope_sin2[0..nd], true);
                 }
             }
 
@@ -3796,43 +3745,24 @@ inline fn plainRmsNorm(x: []f32, eps: f32) void {
     while (i < x.len) : (i += 1) x[i] *= scale;
 }
 
-/// Apply RoPE using a pre-computed cos/sin table. SIMD-vectorized: processes 4
-/// complex rotations per iteration (loads 8 consecutive f32, deinterleaves to
-/// even/odd, applies rotation matrix, interleaves back).
-inline fn applyRopeTable(x: []f32, cos_t: []const f32, sin_t: []const f32) void {
-    const V4 = @Vector(4, f32);
-    const n = cos_t.len;
-    var i: usize = 0;
-    while (i + 4 <= n) : (i += 4) {
-        const c: V4 = cos_t[i..][0..4].*;
-        const s: V4 = sin_t[i..][0..4].*;
-        // Deinterleave: x[2i], x[2i+2], x[2i+4], x[2i+6] → evens
-        //               x[2i+1], x[2i+3], x[2i+5], x[2i+7] → odds
-        const base = i * 2;
-        const x0 = V4{ x[base], x[base + 2], x[base + 4], x[base + 6] };
-        const x1 = V4{ x[base + 1], x[base + 3], x[base + 5], x[base + 7] };
-        const r0 = @mulAdd(V4, x0, c, -x1 * s);
-        const r1 = @mulAdd(V4, x0, s, x1 * c);
-        // Interleave back
-        x[base] = r0[0];
-        x[base + 1] = r1[0];
-        x[base + 2] = r0[1];
-        x[base + 3] = r1[1];
-        x[base + 4] = r0[2];
-        x[base + 5] = r1[2];
-        x[base + 6] = r0[3];
-        x[base + 7] = r1[3];
+/// Inverse RMS over `flat_size` elements of an HC stream state buffer.
+fn hcRmsInv(state: []const f32, flat_size: usize, rms_eps: f32) f32 {
+    const V8 = @Vector(8, f32);
+    var acc: V8 = @splat(0.0);
+    var ri: usize = 0;
+    while (ri + 8 <= flat_size) : (ri += 8) {
+        const v: V8 = state[ri..][0..8].*;
+        acc = @mulAdd(V8, v, v, acc);
     }
-    while (i < n) : (i += 1) {
-        const x0 = x[i * 2];
-        const x1 = x[i * 2 + 1];
-        x[i * 2] = x0 * cos_t[i] - x1 * sin_t[i];
-        x[i * 2 + 1] = x0 * sin_t[i] + x1 * cos_t[i];
-    }
+    var ss: f32 = @reduce(.Add, acc);
+    while (ri < flat_size) : (ri += 1) ss += state[ri] * state[ri];
+    return 1.0 / @sqrt(ss / @as(f32, @floatFromInt(flat_size)) + rms_eps);
 }
 
-/// Inverse RoPE using pre-computed table (negate sin). SIMD-vectorized.
-inline fn applyRopeInverseTable(x: []f32, cos_t: []const f32, sin_t: []const f32) void {
+/// Apply forward or inverse RoPE using a pre-computed cos/sin table.
+/// SIMD-vectorized: processes 4 complex rotations per iteration (loads 8
+/// consecutive f32, deinterleaves to even/odd, rotates, interleaves back).
+inline fn applyRopeTable(x: []f32, cos_t: []const f32, sin_t: []const f32, comptime inverse: bool) void {
     const V4 = @Vector(4, f32);
     const n = cos_t.len;
     var i: usize = 0;
@@ -3842,8 +3772,8 @@ inline fn applyRopeInverseTable(x: []f32, cos_t: []const f32, sin_t: []const f32
         const base = i * 2;
         const x0 = V4{ x[base], x[base + 2], x[base + 4], x[base + 6] };
         const x1 = V4{ x[base + 1], x[base + 3], x[base + 5], x[base + 7] };
-        const r0 = @mulAdd(V4, x0, c, x1 * s);
-        const r1 = @mulAdd(V4, x1, c, -x0 * s);
+        const r0 = if (inverse) @mulAdd(V4, x0, c, x1 * s) else @mulAdd(V4, x0, c, -x1 * s);
+        const r1 = if (inverse) @mulAdd(V4, x1, c, -x0 * s) else @mulAdd(V4, x0, s, x1 * c);
         x[base] = r0[0];
         x[base + 1] = r1[0];
         x[base + 2] = r0[1];
@@ -3856,8 +3786,13 @@ inline fn applyRopeInverseTable(x: []f32, cos_t: []const f32, sin_t: []const f32
     while (i < n) : (i += 1) {
         const x0 = x[i * 2];
         const x1 = x[i * 2 + 1];
-        x[i * 2] = x0 * cos_t[i] + x1 * sin_t[i];
-        x[i * 2 + 1] = -x0 * sin_t[i] + x1 * cos_t[i];
+        if (inverse) {
+            x[i * 2] = x0 * cos_t[i] + x1 * sin_t[i];
+            x[i * 2 + 1] = -x0 * sin_t[i] + x1 * cos_t[i];
+        } else {
+            x[i * 2] = x0 * cos_t[i] - x1 * sin_t[i];
+            x[i * 2 + 1] = x0 * sin_t[i] + x1 * cos_t[i];
+        }
     }
 }
 
@@ -4191,11 +4126,11 @@ test "applyRopeTable and inverse are inverses" {
     const original = x;
     const cos_t = [_]f32{ 0.5403, -0.4161, -0.9900, -0.6536 }; // cos(1), cos(2), cos(3), cos(4)
     const sin_t = [_]f32{ 0.8415, 0.9093, 0.1411, -0.7568 }; // sin(1), sin(2), sin(3), sin(4)
-    applyRopeTable(&x, &cos_t, &sin_t);
+    applyRopeTable(&x, &cos_t, &sin_t, false);
     // Values should have changed
     try std.testing.expect(x[0] != original[0]);
     // Apply inverse to recover original
-    applyRopeInverseTable(&x, &cos_t, &sin_t);
+    applyRopeTable(&x, &cos_t, &sin_t, true);
     for (x, original) |got, exp| {
         try std.testing.expectApproxEqAbs(exp, got, 1e-3);
     }

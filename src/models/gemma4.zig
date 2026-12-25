@@ -255,24 +255,7 @@ pub const Gemma4Model = struct {
     image_hidden: []f32 = &.{},
 
     // ── Prefill buffers (sized to chunk_size × dim, allocated at init) ──
-    /// Hidden states for batched prefill: [chunk_size * n_embd].
-    pf_hidden: []f32 = &.{},
-    /// Scratch buffer for batched prefill: [chunk_size * n_embd].
-    pf_hidden2: []f32 = &.{},
-    /// Q projections for batched prefill: [chunk_size * max_qkv_dim].
-    pf_q: []f32 = &.{},
-    /// K projections for batched prefill: [chunk_size * max_kv_dim].
-    pf_k: []f32 = &.{},
-    /// V projections for batched prefill: [chunk_size * max_kv_dim].
-    pf_v: []f32 = &.{},
-    /// Attention output for batched prefill: [chunk_size * max_qkv_dim].
-    pf_attn_out: []f32 = &.{},
-    /// Dense FFN gate buffer for batched prefill: [chunk_size * dense_ff_dim].
-    pf_ff_gate: []f32 = &.{},
-    /// Dense FFN up buffer for batched prefill: [chunk_size * dense_ff_dim].
-    pf_ff_up: []f32 = &.{},
-    /// Per-token positions for batched RoPE: [chunk_size].
-    pf_positions: []u32 = &.{},
+    pf: model_mod.PrefillScratch = .{},
     /// Prefill chunk size (tokens per batch).
     chunk_size: u32 = default_chunk_size,
 
@@ -912,28 +895,8 @@ pub const Gemma4Model = struct {
             allocator.free(self.ple_combined);
         };
 
-        // Prefill buffers use page allocator for GPU compatibility (Metal's
-        // newBufferWithBytesNoCopy requires page-aligned pointers).
-        const pa = std.heap.page_allocator;
-        const cs: usize = default_chunk_size;
-        self.pf_hidden = try pa.alloc(f32, cs * n_embd);
-        errdefer pa.free(self.pf_hidden);
-        self.pf_hidden2 = try pa.alloc(f32, cs * n_embd);
-        errdefer pa.free(self.pf_hidden2);
-        self.pf_q = try pa.alloc(f32, cs * max_qkv_dim);
-        errdefer pa.free(self.pf_q);
-        self.pf_k = try pa.alloc(f32, cs * max_kv_dim);
-        errdefer pa.free(self.pf_k);
-        self.pf_v = try pa.alloc(f32, cs * max_kv_dim);
-        errdefer pa.free(self.pf_v);
-        self.pf_attn_out = try pa.alloc(f32, cs * max_qkv_dim);
-        errdefer pa.free(self.pf_attn_out);
-        self.pf_ff_gate = try pa.alloc(f32, cs * dense_ff_dim);
-        errdefer pa.free(self.pf_ff_gate);
-        self.pf_ff_up = try pa.alloc(f32, cs * dense_ff_dim);
-        errdefer pa.free(self.pf_ff_up);
-        self.pf_positions = try pa.alloc(u32, cs);
-        errdefer pa.free(self.pf_positions);
+        self.pf = try model_mod.PrefillScratch.init(default_chunk_size, n_embd, max_qkv_dim, max_kv_dim, max_qkv_dim, dense_ff_dim);
+        errdefer self.pf.deinit();
 
         // Pre-populate norm cache
         self.warmNormCache();
@@ -977,13 +940,7 @@ pub const Gemma4Model = struct {
         if (self.eviction_scores.len > 0) self.allocator.free(self.eviction_scores);
         if (self.eviction_keep.len > 0) self.allocator.free(self.eviction_keep);
         if (self.tri_scratch.len > 0) self.allocator.free(self.tri_scratch);
-        const pa = std.heap.page_allocator;
-        const pf_bufs = .{
-            &self.pf_hidden, &self.pf_hidden2,  &self.pf_q,       &self.pf_k,
-            &self.pf_v,      &self.pf_attn_out, &self.pf_ff_gate, &self.pf_ff_up,
-        };
-        inline for (pf_bufs) |buf| if (buf.len > 0) pa.free(buf.*);
-        if (self.pf_positions.len > 0) pa.free(self.pf_positions);
+        self.pf.deinit();
         const bufs = .{
             &self.hidden,       &self.hidden_pre_norm, &self.hidden2,
             &self.q_buf,        &self.k_buf,           &self.v_buf,
@@ -1031,21 +988,7 @@ pub const Gemma4Model = struct {
         // This matches llama.cpp's ubatch.token=false path where embedding
         // lookup and sqrt(n_embd) scaling are both skipped for vision inputs.
         var t = self.perf.start();
-        var is_image_token = false;
-        if (self.image_embeddings) |vis_embd| {
-            if (self.image_pad_token_id != 0 and token_id == self.image_pad_token_id) {
-                const idx = self.visual_token_idx;
-                if (idx < self.n_visual_tokens) {
-                    const offset = @as(usize, idx) * self.n_embd;
-                    const end = offset + self.n_embd;
-                    if (end <= vis_embd.len) {
-                        @memcpy(self.hidden, vis_embd[offset..end]);
-                        is_image_token = true;
-                    }
-                    self.visual_token_idx = idx + 1;
-                }
-            }
-        }
+        const is_image_token = model_mod.injectImageToken(self, token_id);
         if (!is_image_token) {
             self.embLookup(token_id);
         }
@@ -1182,7 +1125,7 @@ pub const Gemma4Model = struct {
                 while (span_off < span.len) {
                     const chunk_len = @min(cs, span.len - span_off);
                     try self.prefillChunk(span[span_off..][0..chunk_len], @intCast(self.kv_seq_len));
-                    last_hidden = self.pf_hidden[(chunk_len - 1) * e ..][0..e];
+                    last_hidden = self.pf.hidden[(chunk_len - 1) * e ..][0..e];
                     span_off += chunk_len;
                 }
                 offset = span_end;
@@ -1227,12 +1170,12 @@ pub const Gemma4Model = struct {
         // Embedding lookup for all tokens + Gemma scaling
         for (token_ids, 0..) |tid, t| {
             self.embLookup(tid);
-            @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+            @memcpy(self.pf.hidden[t * e ..][0..e], self.hidden);
         }
 
         // Build position array
         for (0..n_tok) |t| {
-            self.pf_positions[t] = base_pos + @as(u32, @intCast(t));
+            self.pf.positions[t] = base_pos + @as(u32, @intCast(t));
         }
 
         // PLE: compute ple_combined once per token from initial embeddings.
@@ -1240,7 +1183,7 @@ pub const Gemma4Model = struct {
         // For batched prefill, we process last token's PLE (only its output matters for decode).
         // All prefill tokens except the last are discarded anyway, only KV cache persists.
         if (self.ple_dim > 0 and n_tok > 0) {
-            @memcpy(self.hidden, self.pf_hidden[(n_tok - 1) * e ..][0..e]);
+            @memcpy(self.hidden, self.pf.hidden[(n_tok - 1) * e ..][0..e]);
             self.computePleEmbeddings(token_ids[n_tok - 1]);
         }
 
@@ -1253,31 +1196,51 @@ pub const Gemma4Model = struct {
             // PLE: apply per-token (gate depends on per-token hidden state)
             if (self.ple_dim > 0) {
                 for (0..n_tok) |t| {
-                    @memcpy(self.hidden, self.pf_hidden[t * e ..][0..e]);
+                    @memcpy(self.hidden, self.pf.hidden[t * e ..][0..e]);
                     try self.applyPle(@intCast(li));
-                    @memcpy(self.pf_hidden[t * e ..][0..e], self.hidden);
+                    @memcpy(self.pf.hidden[t * e ..][0..e], self.hidden);
                 }
             }
 
             // Layer output scale (per-token)
             if (self.fmt.layerTensor(@intCast(li), "layer_output_scale.weight")) |scale_t| {
                 self.be.sync();
-                const scale_val: f32 = blk: {
-                    if (scale_t.dtype == .bf16) {
-                        const ptr: *const u16 = @ptrCast(@alignCast(scale_t.data_ptr));
-                        break :blk quant.bf16ToF32(ptr.*);
-                    } else {
-                        const ptr: *const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
-                        break :blk ptr.*;
-                    }
-                };
+                const scale_val = readLayerOutputScale(scale_t);
                 for (0..n_tok) |t| {
-                    math_ops.simdScaleF32(self.pf_hidden.ptr + t * e, scale_val, e);
+                    math_ops.simdScaleF32(self.pf.hidden.ptr + t * e, scale_val, e);
                 }
             }
         }
 
         self.kv_seq_len = base_pos + n_tok;
+    }
+
+    const RopeParams = struct { dim: usize, theta: f32 };
+
+    fn ropeParams(self: *const Gemma4Model, is_global: bool) RopeParams {
+        if (is_global) {
+            const rd: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
+            return .{ .dim = rd & ~@as(usize, 1), .theta = self.gl_rope_theta };
+        }
+        return .{ .dim = self.sl_rope_dim, .theta = self.sl_rope_theta };
+    }
+
+    fn attnWindow(self: *const Gemma4Model, is_global: bool, hd: usize, sl: usize) ?attn_ops.Window {
+        if (!is_global and self.sliding_window > 0) return .{
+            .start = if (sl > self.sliding_window) sl - self.sliding_window else 0,
+            .len = @min(sl, self.sliding_window),
+        };
+        if (hd > gpu_sdpa_max_head_dim) return .{ .start = 0, .len = sl };
+        return null;
+    }
+
+    fn readLayerOutputScale(scale_t: TensorInfo) f32 {
+        if (scale_t.dtype == .bf16) {
+            const ptr: *const u16 = @ptrCast(@alignCast(scale_t.data_ptr));
+            return quant.bf16ToF32(ptr.*);
+        }
+        const ptr: *const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
+        return ptr.*;
     }
 
     /// Batched attention: rmsNorm → Q/K/V GEMM → per-head QK norm → RoPE →
@@ -1298,78 +1261,65 @@ pub const Gemma4Model = struct {
 
         // 1. Batched pre-attention RMSNorm
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(norm_w, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         // 2. Q projection: GEMM [n_tok, e] @ W^T → [n_tok, qkv_dim]
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_hidden2.ptr, qw, self.pf_q.ptr, n_tok, qkv_dim, e);
+        self.doGemm(self.pf.hidden2.ptr, qw, self.pf.q.ptr, n_tok, qkv_dim, e);
 
         // 3. K/V projections (only for layers that own their KV cache)
         if (has_own_kv) {
             const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
             const vw = self.fmt.layerTensor(li, "attn_v.weight");
-            self.doGemm(self.pf_hidden2.ptr, kw, self.pf_k.ptr, n_tok, kv_dim, e);
+            self.doGemm(self.pf.hidden2.ptr, kw, self.pf.k.ptr, n_tok, kv_dim, e);
             if (vw) |vw_t| {
-                self.doGemm(self.pf_hidden2.ptr, vw_t, self.pf_v.ptr, n_tok, kv_dim, e);
+                self.doGemm(self.pf.hidden2.ptr, vw_t, self.pf.v.ptr, n_tok, kv_dim, e);
             }
 
             // Per-head QK RMSNorm: treat n_tok*n_heads as total heads.
             // For tied K=V: copy K to V AFTER K norm so V = k_norm(K_proj(x)).
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
-                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
             }
             if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |kn| {
-                self.be.rmsNormMulti(self.pf_k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
             }
             if (vw == null) {
                 // Tied K=V: copy K (after k_norm) then apply plain RMSNorm to V.
                 self.be.sync();
-                @memcpy(self.pf_v[0 .. n_tok * kv_dim], self.pf_k[0 .. n_tok * kv_dim]);
-                rmsNormPlainMulti(self.pf_v.ptr, n_tok * nkv, hd, self.rms_eps);
+                @memcpy(self.pf.v[0 .. n_tok * kv_dim], self.pf.k[0 .. n_tok * kv_dim]);
+                rmsNormPlainMulti(self.pf.v.ptr, n_tok * nkv, hd, self.rms_eps);
             }
 
             // Batched RoPE for Q and K
-            if (is_global) {
-                const rd: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
-                const rd_even = rd & ~@as(usize, 1);
-                if (rd_even > 0) {
-                    self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd_even, self.gl_rope_theta);
-                    self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, rd_even, self.gl_rope_theta);
-                }
-            } else {
-                const rd: usize = self.sl_rope_dim;
-                self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd, self.sl_rope_theta);
-                self.be.ropeBatched(self.pf_k.ptr, self.pf_positions.ptr, n_tok, nkv, hd, rd, self.sl_rope_theta);
+            const rp = self.ropeParams(is_global);
+            if (rp.dim > 0) {
+                self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, nh, hd, rp.dim, rp.theta);
+                self.be.ropeBatched(self.pf.k.ptr, self.pf.positions.ptr, n_tok, nkv, hd, rp.dim, rp.theta);
             }
 
             // Write K/V to cache for all tokens. Reserve the whole batch
             // first so a sliding layer's base is fixed for every write below
             // and for the attention loop that reads them back.
             self.be.sync();
-            if (n_tok > 0) _ = self.prepareKvBatch(li, self.pf_positions[0], n_tok);
+            if (n_tok > 0) _ = self.prepareKvBatch(li, self.pf.positions[0], n_tok);
             const kv_base = self.kvBase(li);
             const kv_view = self.getLayerKvView(li);
             for (0..n_tok) |t| {
-                const pos = @as(usize, self.pf_positions[t]) - kv_base;
+                const pos = @as(usize, self.pf.positions[t]) - kv_base;
                 const k_off = pos * kv_dim;
                 const v_off = pos * kv_dim;
-                @memcpy(kv_view.keys[k_off..][0..kv_dim], self.pf_k[t * kv_dim ..][0..kv_dim]);
-                @memcpy(kv_view.values[v_off..][0..kv_dim], self.pf_v[t * kv_dim ..][0..kv_dim]);
+                @memcpy(kv_view.keys[k_off..][0..kv_dim], self.pf.k[t * kv_dim ..][0..kv_dim]);
+                @memcpy(kv_view.values[v_off..][0..kv_dim], self.pf.v[t * kv_dim ..][0..kv_dim]);
             }
         } else {
             // Shared layer: Q norm + RoPE only (no K/V computed)
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
-                self.be.rmsNormMulti(self.pf_q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
             }
-            if (is_global) {
-                const rd: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
-                const rd_even = rd & ~@as(usize, 1);
-                if (rd_even > 0) {
-                    self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd_even, self.gl_rope_theta);
-                }
-            } else {
-                const rd: usize = self.sl_rope_dim;
-                self.be.ropeBatched(self.pf_q.ptr, self.pf_positions.ptr, n_tok, nh, hd, rd, self.sl_rope_theta);
+            const rp = self.ropeParams(is_global);
+            if (rp.dim > 0) {
+                self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, nh, hd, rp.dim, rp.theta);
             }
         }
 
@@ -1385,7 +1335,7 @@ pub const Gemma4Model = struct {
         // for the whole batch, so every index here is relative to it.
         const attn_base = self.kvBase(li);
         for (0..n_tok) |t| {
-            const pos = @as(usize, self.pf_positions[t]) - attn_base;
+            const pos = @as(usize, self.pf.positions[t]) - attn_base;
             const sl = pos + 1;
 
             // For shared layers, re-read source K/V at current position
@@ -1397,12 +1347,12 @@ pub const Gemma4Model = struct {
             } else {
                 // Copy this token's K/V from pf buffers (already written to cache, but SDPA
                 // also needs the "new" K/V for the append path)
-                @memcpy(self.k_buf[0..kv_dim], self.pf_k[t * kv_dim ..][0..kv_dim]);
-                @memcpy(self.v_buf[0..kv_dim], self.pf_v[t * kv_dim ..][0..kv_dim]);
+                @memcpy(self.k_buf[0..kv_dim], self.pf.k[t * kv_dim ..][0..kv_dim]);
+                @memcpy(self.v_buf[0..kv_dim], self.pf.v[t * kv_dim ..][0..kv_dim]);
             }
 
             // Copy this token's Q from pf_q
-            @memcpy(self.q_buf[0..qkv_dim], self.pf_q[t * qkv_dim ..][0..qkv_dim]);
+            @memcpy(self.q_buf[0..qkv_dim], self.pf.q[t * qkv_dim ..][0..qkv_dim]);
 
             // Every sliding-window layer takes the window now, whatever the
             // head dim. `scaledDotProductAttention` turns a window that ends
@@ -1410,13 +1360,7 @@ pub const Gemma4Model = struct {
             // the backend's fused kernel, so there is no longer a reason to
             // skip the window for small heads and attend to the whole
             // sequence instead.
-            const window: ?attn_ops.Window = if (!is_global and self.sliding_window > 0) .{
-                .start = if (sl > self.sliding_window) sl - self.sliding_window else 0,
-                .len = @min(sl, self.sliding_window),
-            } else if (hd > gpu_sdpa_max_head_dim) .{
-                .start = 0,
-                .len = sl,
-            } else null;
+            const window = self.attnWindow(is_global, hd, sl);
             attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
@@ -1438,18 +1382,18 @@ pub const Gemma4Model = struct {
 
             // Copy attention output to pf_attn_out
             self.be.sync();
-            @memcpy(self.pf_attn_out[t * qkv_dim ..][0..qkv_dim], self.attn_out[0..qkv_dim]);
+            @memcpy(self.pf.attn_out[t * qkv_dim ..][0..qkv_dim], self.attn_out[0..qkv_dim]);
         }
 
         // 6. Output projection: GEMM [n_tok, qkv_dim] @ W^T → [n_tok, e]
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_attn_out.ptr, ow, self.pf_hidden2.ptr, n_tok, e, qkv_dim);
+        self.doGemm(self.pf.attn_out.ptr, ow, self.pf.hidden2.ptr, n_tok, e, qkv_dim);
 
         // 7. Post-attention norm + residual (batched)
         if (self.fmt.layerTensor(li, "post_attention_norm.weight")) |post_norm| {
-            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+            self.be.rmsNormBatched(self.pf.hidden2.ptr, self.normAsF32(post_norm, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
         }
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// Batched dense FFN: pre-norm → gate/up GEMM → GELU*mul → down GEMM →
@@ -1460,33 +1404,33 @@ pub const Gemma4Model = struct {
 
         // Pre-FFN RMSNorm (batched)
         const norm_w = self.fmt.layerTensor(li, "ffn_norm.weight") orelse return error.MissingTensor;
-        self.be.rmsNormBatched(self.pf_hidden.ptr, self.normAsF32(norm_w, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+        self.be.rmsNormBatched(self.pf.hidden.ptr, self.normAsF32(norm_w, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
 
         // Gate + Up projections: GEMM [n_tok, e] → [n_tok, ff]
         const gw = self.fmt.layerTensor(li, "ffn_gate.weight") orelse return error.MissingTensor;
         const uw = self.fmt.layerTensor(li, "ffn_up.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_hidden2.ptr, gw, self.pf_ff_gate.ptr, n_tok, ff, e);
-        self.doGemm(self.pf_hidden2.ptr, uw, self.pf_ff_up.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, gw, self.pf.ff_gate.ptr, n_tok, ff, e);
+        self.doGemm(self.pf.hidden2.ptr, uw, self.pf.ff_up.ptr, n_tok, ff, e);
 
         // GELU activation + element-wise multiply (batched: n_tok * ff elements)
-        self.be.geluMul(self.pf_ff_gate.ptr, self.pf_ff_up.ptr, self.pf_ff_gate.ptr, n_tok * ff);
+        self.be.geluMul(self.pf.ff_gate.ptr, self.pf.ff_up.ptr, self.pf.ff_gate.ptr, n_tok * ff);
 
         // Down projection: GEMM [n_tok, ff] → [n_tok, e]
         const dw = self.fmt.layerTensor(li, "ffn_down.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf_ff_gate.ptr, dw, self.pf_hidden2.ptr, n_tok, e, ff);
+        self.doGemm(self.pf.ff_gate.ptr, dw, self.pf.hidden2.ptr, n_tok, e, ff);
 
         // Post-norm for dense path (post_ffw_norm_1)
         if (self.fmt.layerTensor(li, "post_ffw_norm_1.weight")) |post_norm| {
-            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+            self.be.rmsNormBatched(self.pf.hidden2.ptr, self.normAsF32(post_norm, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
         }
 
         // Post-FFW norm (combined or dense-only path)
         if (self.fmt.layerTensor(li, "post_ffw_norm.weight")) |post_norm| {
-            self.be.rmsNormBatched(self.pf_hidden2.ptr, self.normAsF32(post_norm, e), self.pf_hidden2.ptr, n_tok, e, self.rms_eps);
+            self.be.rmsNormBatched(self.pf.hidden2.ptr, self.normAsF32(post_norm, e), self.pf.hidden2.ptr, n_tok, e, self.rms_eps);
         }
 
         // Residual add (batched: n_tok * e elements)
-        self.be.add(self.pf_hidden.ptr, self.pf_hidden2.ptr, self.pf_hidden.ptr, n_tok * e);
+        self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
     /// GEMM dispatch: Y[n_tok, n_out] = X[n_tok, n_in] @ W[n_out, n_in]^T.
@@ -2077,20 +2021,11 @@ pub const Gemma4Model = struct {
             self.perf.end(.rms_norm, t);
 
             t = self.perf.start();
-            if (is_global) {
-                const rd: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
-                const rd_even = rd & ~@as(usize, 1);
-                if (rd_even > 0) {
-                    self.be.beginBatch();
-                    self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd_even, self.gl_rope_theta);
-                    self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rd_even, self.gl_rope_theta);
-                    self.be.endBatch();
-                }
-            } else {
-                const rd: usize = self.sl_rope_dim;
+            const rp = self.ropeParams(is_global);
+            if (rp.dim > 0) {
                 self.be.beginBatch();
-                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd, self.sl_rope_theta);
-                self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rd, self.sl_rope_theta);
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rp.dim, rp.theta);
+                self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rp.dim, rp.theta);
                 self.be.endBatch();
             }
             self.perf.end(.rope, t);
@@ -2103,15 +2038,9 @@ pub const Gemma4Model = struct {
             self.perf.end(.rms_norm, t);
 
             t = self.perf.start();
-            if (is_global) {
-                const rd: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(self.gl_head_dim)) * self.gl_partial_rotary));
-                const rd_even = rd & ~@as(usize, 1);
-                if (rd_even > 0) {
-                    self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd_even, self.gl_rope_theta);
-                }
-            } else {
-                const rd: usize = self.sl_rope_dim;
-                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rd, self.sl_rope_theta);
+            const rp = self.ropeParams(is_global);
+            if (rp.dim > 0) {
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rp.dim, rp.theta);
             }
             self.perf.end(.rope, t);
         }
@@ -2161,17 +2090,7 @@ pub const Gemma4Model = struct {
         const window: ?attn_ops.Window = if (self.non_causal_attn and image_local_end > 0) .{
             .start = 0,
             .len = image_local_end,
-        } else if (!is_global and self.sliding_window > 0) .{
-            // Every sliding-window layer takes the window now, whatever the
-            // head dim. `scaledDotProductAttention` serves a window ending at
-            // the current position from the backend's fused kernel on a shifted
-            // cache base.
-            .start = if (sl > self.sliding_window) sl - self.sliding_window else 0,
-            .len = @min(sl, self.sliding_window),
-        } else if (hd > gpu_sdpa_max_head_dim) .{
-            .start = 0,
-            .len = sl,
-        } else null;
+        } else self.attnWindow(is_global, hd, sl);
         // KV lives in layer_keys/layer_values, never in the paged blocks
         // (those only back the vtable's block bookkeeping).
         attn_ops.scaledDotProductAttentionWindowed(
@@ -2274,16 +2193,7 @@ pub const Gemma4Model = struct {
         if (self.fmt.layerTensor(li, "layer_output_scale.weight")) |scale_t| {
             const t_scale = self.perf.start();
             self.be.sync();
-            const scale_val: f32 = blk: {
-                if (scale_t.dtype == .bf16) {
-                    const ptr: *const u16 = @ptrCast(@alignCast(scale_t.data_ptr));
-                    break :blk quant.bf16ToF32(ptr.*);
-                } else {
-                    const ptr: *const f32 = @ptrCast(@alignCast(scale_t.data_ptr));
-                    break :blk ptr.*;
-                }
-            };
-            math_ops.simdScaleF32(self.hidden.ptr, scale_val, e);
+            math_ops.simdScaleF32(self.hidden.ptr, readLayerOutputScale(scale_t), e);
             self.perf.end(.add, t_scale);
         }
     }
