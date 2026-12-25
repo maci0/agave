@@ -215,21 +215,6 @@ pub inline fn silu(x: f32) f32 {
     return x * sigmoid(x);
 }
 
-/// Squared ReLU activation in-place: x[i] = max(0, x[i])². SIMD-optimized.
-pub fn applyReluSquared(x: []f32) void {
-    const zero: V8 = @splat(0.0);
-    var i: usize = 0;
-    while (i + 8 <= x.len) : (i += 8) {
-        const v: V8 = x[i..][0..8].*;
-        const r = @max(v, zero);
-        x[i..][0..8].* = r * r;
-    }
-    while (i < x.len) : (i += 1) {
-        const v = @max(x[i], 0.0);
-        x[i] = v * v;
-    }
-}
-
 /// GELU activation in-place (tanh approximation), SIMD-optimized.
 /// Tanh computed via clamped exp to avoid overflow.
 pub fn applyGelu(x: []f32) void {
@@ -1111,24 +1096,6 @@ test "sigmoid" {
     try std.testing.expectApproxEqAbs(@as(f32, 4.5397868e-5), sigmoid(-10.0), 1e-5);
 }
 
-test "applyReluSquared" {
-    var buf = [_]f32{ -2.0, 0.0, 3.0, -1.0, 0.5, 4.0, -0.1, 2.0, 1.0 };
-    applyReluSquared(&buf);
-    // Negative values → 0
-    try std.testing.expectEqual(@as(f32, 0.0), buf[0]);
-    try std.testing.expectEqual(@as(f32, 0.0), buf[3]);
-    try std.testing.expectEqual(@as(f32, 0.0), buf[6]);
-    // Zero stays zero
-    try std.testing.expectEqual(@as(f32, 0.0), buf[1]);
-    // Positive values squared
-    try std.testing.expectEqual(@as(f32, 9.0), buf[2]);
-    try std.testing.expectEqual(@as(f32, 0.25), buf[4]);
-    try std.testing.expectEqual(@as(f32, 16.0), buf[5]);
-    // Last SIMD lane (index 7) and scalar tail (index 8)
-    try std.testing.expectEqual(@as(f32, 4.0), buf[7]);
-    try std.testing.expectEqual(@as(f32, 1.0), buf[8]);
-}
-
 test "applyGelu" {
     // 10 elements: 8 via SIMD loop + 2 via scalar tail
     var buf = [_]f32{ 0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 3.0, -3.0, 1.5 };
@@ -1189,37 +1156,6 @@ test "simdScaleF32 lanes keep scalar bits, spare lanes untouched" {
             want[i] = 777.0;
         }
         simdScaleF32(&buf, -2.5, n);
-        for (0..31) |i| {
-            try std.testing.expect(f32SameBits(want[i], buf[i]));
-        }
-    }
-}
-
-test "applyReluSquared lanes keep scalar bits, spare lanes untouched" {
-    var prng = std.Random.DefaultPrng.init(777);
-    const rand = prng.random();
-    const lens = [_]usize{ 0, 1, 7, 8, 9, 16, 17, 31 };
-    for (lens) |n| {
-        var buf: [31]f32 = undefined;
-        var want: [31]f32 = undefined;
-        for (0..n) |i| {
-            buf[i] = switch (rand.int(u8) % 8) {
-                0 => 0.0,
-                1 => -0.0,
-                2 => std.math.inf(f32),
-                3 => -std.math.inf(f32),
-                4 => std.math.nan(f32),
-                5 => -1.0e30,
-                else => rand.float(f32) * 20.0 - 10.0,
-            };
-            const v = @max(buf[i], 0.0);
-            want[i] = v * v;
-        }
-        for (n..31) |i| {
-            buf[i] = 777.0;
-            want[i] = 777.0;
-        }
-        applyReluSquared(buf[0..n]);
         for (0..31) |i| {
             try std.testing.expect(f32SameBits(want[i], buf[i]));
         }
@@ -2120,12 +2056,6 @@ test "fuzz: all math functions" {
                 const x = @as(f32, @floatFromInt(x_raw)) * 0.01;
                 const s = silu(x);
                 std.debug.assert(std.math.isFinite(s));
-            }
-
-            {
-                var relu_buf: [buf_len]f32 = buf;
-                applyReluSquared(&relu_buf);
-                for (relu_buf) |v| std.debug.assert(v >= 0);
             }
 
             {

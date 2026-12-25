@@ -452,7 +452,7 @@ result = select(mask, a, v8zero)       # result[i] = mask[i] ? a[i] : 0.0
 Used in ReLU-family activations (max(0, x)):
 
 ```text
-applyReluSquared(x):
+reluSquared(x):
     zero = splat(0.0)
     i = 0
     while i + 8 <= len(x):
@@ -466,7 +466,7 @@ applyReluSquared(x):
         i += 1
 ```
 
-**Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`applyReluSquared`, uses `@max`; production activation is ReLU^2, plain ReLU shown here for masking clarity)
+**Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`applyGelu` uses branch-free `@min`/`@max` clamping; Metal megakernels use `mega_relu_squared` in [`src/backend/kernels/metal/mega_common.metal`](../../src/backend/kernels/metal/mega_common.metal))
 
 ### Transcendental Functions
 
@@ -580,7 +580,7 @@ while i + 8 <= n:
     i += 8
 ```
 
-**Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`applyReluSquared`, branch-free `@max`)
+**Implementation:** [`src/ops/math.zig`](../../src/ops/math.zig) (`applyGelu`, branch-free `@min`/`@max`)
 
 ## Real-World Example: RMSNorm
 

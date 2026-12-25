@@ -1310,21 +1310,6 @@ test "fuzz: silu scalar no crash" {
     }.f, .{});
 }
 
-test "fuzz: applyReluSquared no crash" {
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            var x: [32]f32 = undefined;
-            for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i)))) / 10.0;
-            const n = smith.indexWithHash(32, 50) + 1;
-            math_ops.applyReluSquared(x[0..n]);
-            for (x[0..n]) |v| {
-                try std.testing.expect(std.math.isFinite(v));
-                try std.testing.expect(v >= 0.0);
-            }
-        }
-    }.f, .{});
-}
-
 test "fuzz: applyGelu no crash" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *Smith) !void {
@@ -2378,56 +2363,6 @@ test "fuzz: causalConv1dSilu variable d_conv" {
     }.f, .{});
 }
 
-test "fuzz: mamba2Recurrence no crash" {
-    const ssm = @import("ops/ssm.zig");
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            const num_heads: usize = 2;
-            const head_dim: usize = 4;
-            const d_state: usize = 4;
-            const hpg: usize = 2;
-            const state_size = num_heads * head_dim * d_state;
-            var y: [num_heads * head_dim]f32 = undefined;
-            var state: [state_size]f32 = undefined;
-            var x: [num_heads * head_dim]f32 = undefined;
-            var B: [1 * d_state]f32 = undefined; // n_groups = num_heads / hpg = 1
-            var C: [1 * d_state]f32 = undefined;
-            var dt_raw: [num_heads]f32 = undefined;
-            var dt_bias: [num_heads]f32 = undefined;
-            var ssm_a: [num_heads]f32 = undefined;
-            var ssm_d: [num_heads]f32 = undefined;
-            for (&state, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i)))) / 100.0;
-            for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 40)))) / 10.0;
-            for (&B, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 50)))) / 10.0;
-            for (&C, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 60)))) / 10.0;
-            for (&dt_raw, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 70)))) / 50.0;
-            for (&dt_bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 80)))) / 50.0;
-            for (&ssm_a, 0..) |*v, i| v.* = -@as(f32, @floatFromInt(smith.valueWithHash(u8, @truncate(i + 90)))) / 50.0;
-            for (&ssm_d, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 100)))) / 10.0;
-            ssm.mamba2Recurrence(&y, &state, &x, &B, &C, &dt_raw, &dt_bias, &ssm_a, &ssm_d, num_heads, head_dim, d_state, hpg);
-            for (y) |v| try std.testing.expect(std.math.isFinite(v));
-        }
-    }.f, .{});
-}
-
-test "fuzz: groupRmsNormSiluGate no crash" {
-    const ssm = @import("ops/ssm.zig");
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            const d_inner: usize = 16;
-            const n_groups: usize = 2;
-            var y: [d_inner]f32 = undefined;
-            var z: [d_inner]f32 = undefined;
-            var norm_w: [d_inner]f32 = undefined;
-            for (&y, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i)))) / 10.0;
-            for (&z, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 20)))) / 10.0;
-            for (&norm_w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(smith.valueWithHash(i8, @truncate(i + 40)))) / 10.0;
-            ssm.groupRmsNormSiluGate(&y, &z, &norm_w, d_inner, n_groups, 1e-6);
-            for (y) |v| try std.testing.expect(std.math.isFinite(v));
-        }
-    }.f, .{});
-}
-
 // ── SDPA Kernel Fuzzing ────────────────────────────────────────
 
 test "fuzz: sdpaHead no crash" {
@@ -2934,7 +2869,6 @@ test "fuzz: MetaValue asStr no crash" {
             };
             const val = vals[smith.indexWithHash(vals.len, 4)];
             _ = val.asStr();
-            _ = val.asBool();
         }
     }.f, .{});
 }
@@ -2951,25 +2885,6 @@ test "GGMLType blockSize + bytesPerBlock cover every named tag" {
         // Whole blocks: three blocks of elements take three blocks of bytes.
         try std.testing.expectEqual(3 * bpb, t.tensorBytes(3 * bs));
     }
-}
-
-test "fuzz: GGUF dequantQ4_0 + dequantQ8_0 no crash" {
-    const gguf = @import("format/format.zig");
-    try std.testing.fuzz({}, struct {
-        fn f(_: void, smith: *Smith) !void {
-            var block_q4: [18]u8 align(2) = undefined;
-            smith.bytesWithHash(&block_q4, 0);
-            var out_q4: [32]f32 = undefined;
-            gguf.GGUFFile.dequantQ4_0(&block_q4, &out_q4);
-            for (out_q4) |v| try std.testing.expect(!std.math.isNan(v));
-
-            var block_q8: [34]u8 align(2) = undefined;
-            smith.bytesWithHash(&block_q8, 10);
-            var out_q8: [32]f32 = undefined;
-            gguf.GGUFFile.dequantQ8_0(&block_q8, &out_q8);
-            for (out_q8) |v| try std.testing.expect(!std.math.isNan(v));
-        }
-    }.f, .{});
 }
 
 // ── NGram Extended Fuzzing ─────────────────────────────────────

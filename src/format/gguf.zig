@@ -236,14 +236,6 @@ pub const MetaValue = union(enum) {
             else => null,
         };
     }
-
-    /// Attempts to extract a boolean value.
-    pub fn asBool(self: MetaValue) ?bool {
-        return switch (self) {
-            .bool_val => |v| v,
-            else => null,
-        };
-    }
 };
 
 /// Parsed tensor metadata from a GGUF file header.
@@ -1076,27 +1068,6 @@ pub const GGUFFile = struct {
         }
         return null;
     }
-
-    /// Dequantizes a single Q4_0 block (32 elements) into f32 output.
-    pub fn dequantQ4_0(block: [*]const u8, output: [*]f32) void {
-        const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
-        for (0..16) |i| {
-            const byte = block[2 + i];
-            const lo: i8 = @as(i8, @intCast(byte & 0x0F)) - 8;
-            const hi: i8 = @as(i8, @intCast(byte >> 4)) - 8;
-            output[i * 2] = @as(f32, @floatFromInt(lo)) * scale;
-            output[i * 2 + 1] = @as(f32, @floatFromInt(hi)) * scale;
-        }
-    }
-
-    /// Dequantizes a single Q8_0 block (32 elements) into f32 output.
-    pub fn dequantQ8_0(block: [*]const u8, output: [*]f32) void {
-        const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little))));
-        for (0..32) |i| {
-            const val: i8 = @bitCast(block[2 + i]);
-            output[i] = @as(f32, @floatFromInt(val)) * scale;
-        }
-    }
 };
 
 // ── HF → GGUF name translation ────────────────────────────────────────────────
@@ -1309,97 +1280,6 @@ test "MetaValue conversions" {
 
     const str_val = MetaValue{ .string = "hello" };
     try std.testing.expectEqualStrings("hello", str_val.asStr().?);
-
-    const bool_val = MetaValue{ .bool_val = true };
-    try std.testing.expectEqual(@as(?bool, true), bool_val.asBool());
-}
-
-test "dequantQ4_0 correctness" {
-    // Build a Q4_0 block: f16 scale = 0.5, varied nibble patterns
-    var block: [18]u8 = undefined;
-    // f16 0.5 = 0x3800
-    std.mem.writeInt(u16, block[0..2], 0x3800, .little);
-    // byte[0] = 0xA3 → low=3 (3-8=-5)*0.5=-2.5, high=0xA=10 (10-8=2)*0.5=1.0
-    block[2] = 0xA3;
-    // byte[1] = 0x0F → low=0xF=15 (15-8=7)*0.5=3.5, high=0 (0-8=-8)*0.5=-4.0
-    block[3] = 0x0F;
-    // Fill rest with zero-offset nibbles for simpler verification
-    @memset(block[4..], 0x88);
-
-    var output: [32]f32 = undefined;
-    GGUFFile.dequantQ4_0(&block, &output);
-
-    try std.testing.expectApproxEqAbs(@as(f32, -2.5), output[0], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), output[1], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 3.5), output[2], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, -4.0), output[3], 0.001);
-    // Remaining elements use zero-offset nibbles (8-8)*0.5 = 0
-    for (output[4..]) |v| {
-        try std.testing.expectApproxEqAbs(@as(f32, 0.0), v, 0.001);
-    }
-}
-
-test "dequantQ4_0 nonzero" {
-    var block: [18]u8 = undefined;
-    // f16 2.0 = 0x4000
-    std.mem.writeInt(u16, block[0..2], 0x4000, .little);
-    // byte = 0x0F → low nibble = 0xF = 15, high nibble = 0
-    // dequant: lo = (15 - 8) * 2.0 = 14.0, hi = (0 - 8) * 2.0 = -16.0
-    @memset(block[2..], 0x0F);
-
-    var output: [32]f32 = undefined;
-    GGUFFile.dequantQ4_0(&block, &output);
-    // Verify ALL 32 outputs, not just the first two.
-    // Even indices (from low nibble): (15 - 8) * 2.0 = 14.0
-    // Odd indices (from high nibble): (0 - 8) * 2.0 = -16.0
-    for (0..16) |i| {
-        try std.testing.expectApproxEqAbs(@as(f32, 14.0), output[i * 2], 0.001);
-        try std.testing.expectApproxEqAbs(@as(f32, -16.0), output[i * 2 + 1], 0.001);
-    }
-}
-
-test "dequantQ4_0 mixed nibbles" {
-    var block: [18]u8 = undefined;
-    // f16 1.0 = 0x3C00
-    std.mem.writeInt(u16, block[0..2], 0x3C00, .little);
-    // byte[0] = 0x19 → low=9 (9-8=1)*1.0=1.0, high=1 (1-8=-7)*1.0=-7.0
-    block[2] = 0x19;
-    // byte[1] = 0xF0 → low=0 (0-8=-8)*1.0=-8.0, high=15 (15-8=7)*1.0=7.0
-    block[3] = 0xF0;
-    @memset(block[4..], 0x88); // rest = zero
-
-    var output: [32]f32 = undefined;
-    GGUFFile.dequantQ4_0(&block, &output);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), output[0], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, -7.0), output[1], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, -8.0), output[2], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 7.0), output[3], 0.001);
-}
-
-test "dequantQ8_0 correctness" {
-    var block: [34]u8 = undefined;
-    // f16 0.5 = 0x3800
-    std.mem.writeInt(u16, block[0..2], 0x3800, .little);
-    // Set quant value 0 = 10 (as i8), value 1 = -5 (as i8)
-    block[2] = @bitCast(@as(i8, 10));
-    block[3] = @bitCast(@as(i8, -5));
-    // Set boundary values: max i8 = 127, min i8 = -128
-    block[4] = @bitCast(@as(i8, 127));
-    block[5] = @bitCast(@as(i8, -128));
-    @memset(block[6..], 0);
-
-    var output: [32]f32 = undefined;
-    GGUFFile.dequantQ8_0(&block, &output);
-    // 10 * 0.5 = 5.0
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), output[0], 0.001);
-    // -5 * 0.5 = -2.5
-    try std.testing.expectApproxEqAbs(@as(f32, -2.5), output[1], 0.001);
-    // 127 * 0.5 = 63.5
-    try std.testing.expectApproxEqAbs(@as(f32, 63.5), output[2], 0.001);
-    // -128 * 0.5 = -64.0
-    try std.testing.expectApproxEqAbs(@as(f32, -64.0), output[3], 0.001);
-    // Remaining zeros: 0 * 0.5 = 0.0
-    for (output[4..]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.0), v, 0.001);
 }
 
 test "ggmlToDType complete mapping" {
@@ -1578,15 +1458,10 @@ test "MetaValue asF32 type coercion" {
     try std.testing.expectEqual(@as(?f32, null), (MetaValue{ .float32 = std.math.nan(f32) }).asF32());
 }
 
-test "MetaValue asStr and asBool null cases" {
+test "MetaValue asStr null cases" {
     // asStr returns null for non-string
     try std.testing.expectEqual(@as(?[]const u8, null), (MetaValue{ .uint32 = 42 }).asStr());
     try std.testing.expectEqual(@as(?[]const u8, null), (MetaValue{ .float32 = 1.0 }).asStr());
-    // asBool returns null for non-bool
-    try std.testing.expectEqual(@as(?bool, null), (MetaValue{ .uint32 = 1 }).asBool());
-    try std.testing.expectEqual(@as(?bool, null), (MetaValue{ .string = "true" }).asBool());
-    // asBool with false
-    try std.testing.expectEqual(@as(?bool, false), (MetaValue{ .bool_val = false }).asBool());
 }
 
 test "TensorInfo numElements and dataBytes" {
@@ -1815,7 +1690,7 @@ test "fuzz: all gguf functions" {
             const tb = ggml_type.tensorBytes(n_elems);
             _ = tb;
 
-            // --- MetaValue: asU32, asF32, asStr, asBool ---
+            // --- MetaValue: asU32, asF32, asStr ---
             const mv_tag = smith.valueWithHash(u8, 2) % 7;
             const mv: MetaValue = switch (mv_tag) {
                 0 => .{ .uint32 = smith.valueWithHash(u32, 3) },
@@ -1829,7 +1704,6 @@ test "fuzz: all gguf functions" {
             _ = mv.asU32();
             _ = mv.asF32();
             _ = mv.asStr();
-            _ = mv.asBool();
 
             // --- TensorInfo: numElements, dataBytes ---
             const ti = TensorInfo{
@@ -1889,20 +1763,6 @@ test "fuzz: all gguf functions" {
 
             // --- GGUFFile.open, errors on non-existent path ---
             _ = GGUFFile.open(allocator, "/__nonexistent_fuzz_path__") catch {};
-
-            // --- dequantQ4_0 ---
-            var q4_block: [18]u8 align(2) = @splat(0);
-            for (&q4_block, 0..) |*b, i| b.* = smith.valueWithHash(u8, @intCast(81 + i));
-            var q4_out: [32]f32 = undefined;
-            GGUFFile.dequantQ4_0(&q4_block, &q4_out);
-            for (q4_out) |v| if (!std.math.isFinite(v)) return; // NaN/Inf from f16 is ok, just bail
-
-            // --- dequantQ8_0 ---
-            var q8_block: [34]u8 align(2) = @splat(0);
-            for (&q8_block, 0..) |*b, i| b.* = smith.valueWithHash(u8, @intCast(99 + i));
-            var q8_out: [32]f32 = undefined;
-            GGUFFile.dequantQ8_0(&q8_block, &q8_out);
-            for (q8_out) |v| if (!std.math.isFinite(v)) return;
         }
     }.f, .{});
 }
@@ -2056,7 +1916,6 @@ test "fuzz: GGUF fromBuffer structured metadata and tensors" {
                 _ = e.value_ptr.asU32();
                 _ = e.value_ptr.asF32();
                 _ = e.value_ptr.asStr();
-                _ = e.value_ptr.asBool();
             }
             var tit = g.tensors.valueIterator();
             while (tit.next()) |info| {

@@ -361,8 +361,6 @@ Activated via `--serve` (default port 49453, override with `--port`); serves Ope
 | `sampleToken` | math.zig | Temperature + top-k + top-p nucleus sampling |
 | `Stack.apply` | sampler_stack.zig | Ordered logit interceptors; `dispose` clears LIFO |
 | `causalConv1dSilu` | ssm.zig | Causal conv1d with ring buffer + SiLU |
-| `mamba2Recurrence` | ssm.zig | Mamba-2 per-head state update + output |
-| `groupRmsNormSiluGate` | ssm.zig | Group RMS norm followed by SiLU gate |
 | `expertWeightStride` | model.zig | Byte stride between experts in packed weights |
 
 ### Grammar (`src/grammar.zig`)

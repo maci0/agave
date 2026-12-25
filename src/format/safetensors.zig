@@ -98,6 +98,16 @@ fn metaFloatAsU32(f: f64) ?u32 {
     return @intCast(as_u64);
 }
 
+/// Read a config.json integer field as `u32` (accepts integral `.float`).
+fn metaConfigU32(config_meta: *const std.StringHashMap(MetaValue), key: []const u8) ?u32 {
+    const v = config_meta.get(key) orelse return null;
+    return switch (v) {
+        .uint => |u| if (u <= std.math.maxInt(u32)) @intCast(u) else null,
+        .float => |f| metaFloatAsU32(f),
+        else => null,
+    };
+}
+
 // ── Public struct ─────────────────────────────────────────────────────────────
 
 /// Loader for a directory of .safetensors shard files plus config.json and
@@ -1223,16 +1233,7 @@ fn fuseNvfp4Experts(
     owned: *std.ArrayList([]u8),
 ) !void {
     // Determine number of layers from config metadata.
-    const n_layers: u32 = blk: {
-        if (config_meta.get("num_hidden_layers")) |v| {
-            switch (v) {
-                .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else return,
-                .float => |f| break :blk metaFloatAsU32(f) orelse return,
-                else => return,
-            }
-        }
-        return; // Can't determine layer count
-    };
+    const n_layers: u32 = metaConfigU32(config_meta, "num_hidden_layers") orelse return;
 
     // Detect compressed-tensors NVFP4 by probing for weight_packed tensors.
     // Try expert (MoE) and dense (non-MoE) tensor patterns with all prefixes.
@@ -1257,13 +1258,7 @@ fn fuseNvfp4Experts(
     // Determine expert count from config (0 = dense model, no MoE).
     const n_experts: u32 = blk: {
         inline for (.{ "n_routed_experts", "num_local_experts", "num_experts" }) |key| {
-            if (config_meta.get(key)) |v| {
-                switch (v) {
-                    .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else 0,
-                    .float => |fv| break :blk metaFloatAsU32(fv) orelse 0,
-                    else => {},
-                }
-            }
+            if (metaConfigU32(config_meta, key)) |v| break :blk v;
         }
         break :blk 0; // Dense model (no experts)
     };
@@ -1367,6 +1362,41 @@ fn repackNvfp4GlobalScales(
     }
 }
 
+/// Register a synthetic fused entry under `blk.{layer}.{suffix}`.
+/// Returns silently when the formatted name exceeds `fusion_name_buf_size`.
+fn putFusedEntry(
+    allocator: Allocator,
+    fused: *std.StringHashMap(TensorEntry),
+    owned: *std.ArrayList([]u8),
+    layer: u32,
+    suffix: []const u8,
+    entry: TensorEntry,
+) !void {
+    var buf: [fusion_name_buf_size]u8 = undefined;
+    const name = std.mem.print(&buf, "blk.{d}.{s}", .{ layer, suffix }) catch return;
+    const owned_name = try dupeString(allocator, owned, name);
+    try fused.put(owned_name, entry);
+}
+
+/// Register a fused NVFP4 weight + FP8 E4M3 scale tensor pair under `blk.{layer}.*`.
+fn putNvfp4Pair(
+    allocator: Allocator,
+    fused: *std.StringHashMap(TensorEntry),
+    owned: *std.ArrayList([]u8),
+    layer: u32,
+    gguf_weight_name: []const u8,
+    gguf_scales_name: []const u8,
+    weight: TensorEntry,
+    scales: TensorEntry,
+) !void {
+    var w_entry = weight;
+    w_entry.dtype = .nvfp4;
+    var s_entry = scales;
+    s_entry.dtype = .fp8_e4m3;
+    try putFusedEntry(allocator, fused, owned, layer, gguf_weight_name, w_entry);
+    try putFusedEntry(allocator, fused, owned, layer, gguf_scales_name, s_entry);
+}
+
 /// Fuse a single NVFP4 compressed-tensors weight+scale into a GGUF-named entry.
 /// Used for non-expert tensors (attention projections, DeltaNet projections).
 fn fuseSingleNvfp4Tensor(
@@ -1393,45 +1423,29 @@ fn fuseSingleNvfp4Tensor(
     const s_rows = if (s_entry.n_dims >= 1) s_entry.dims[0] else return;
     const s_cols = if (s_entry.n_dims >= 2) s_entry.dims[1] else return;
 
-    var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_w = std.mem.print(&gguf_w_buf, "blk.{d}.{s}.weight", .{ layer, gguf_component }) catch return;
-    const owned_w = try dupeString(allocator, owned, gguf_w);
-    try fused.put(owned_w, TensorEntry{
-        .shard_idx = w_entry.shard_idx,
-        .data_start = w_entry.data_start,
-        .data_end = w_entry.data_end,
-        .dtype = .nvfp4,
-        .n_dims = 2,
-        .dims = .{ w_rows, w_cols, 0, 0 },
-    });
+    var w_suf_buf: [fusion_name_buf_size]u8 = undefined;
+    var s_suf_buf: [fusion_name_buf_size]u8 = undefined;
+    const w_suf = std.mem.print(&w_suf_buf, "{s}.weight", .{gguf_component}) catch return;
+    const s_suf = std.mem.print(&s_suf_buf, "{s}.scales", .{gguf_component}) catch return;
+    try putNvfp4Pair(
+        allocator,
+        fused,
+        owned,
+        layer,
+        w_suf,
+        s_suf,
+        .{ .shard_idx = w_entry.shard_idx, .data_start = w_entry.data_start, .data_end = w_entry.data_end, .dtype = .nvfp4, .n_dims = 2, .dims = .{ w_rows, w_cols, 0, 0 } },
+        .{ .shard_idx = s_entry.shard_idx, .data_start = s_entry.data_start, .data_end = s_entry.data_end, .dtype = .fp8_e4m3, .n_dims = 2, .dims = .{ s_rows, s_cols, 0, 0 } },
+    );
 
-    var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_s = std.mem.print(&gguf_s_buf, "blk.{d}.{s}.scales", .{ layer, gguf_component }) catch return;
-    const owned_s = try dupeString(allocator, owned, gguf_s);
-    try fused.put(owned_s, TensorEntry{
-        .shard_idx = s_entry.shard_idx,
-        .data_start = s_entry.data_start,
-        .data_end = s_entry.data_end,
-        .dtype = .fp8_e4m3,
-        .n_dims = 2,
-        .dims = .{ s_rows, s_cols, 0, 0 },
-    });
-
-    var gs_buf2: [fusion_name_buf_size]u8 = undefined;
-    const gs_name = std.mem.print(&gs_buf2, "{s}layers.{d}.{s}.weight_global_scale", .{ prefix, layer, hf_name }) catch return;
-    if (tensors.get(gs_name)) |gs_entry| {
-        var gguf_gs_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_gs = std.mem.print(&gguf_gs_buf2, "blk.{d}.{s}.global_scale", .{ layer, gguf_component }) catch return;
-        const owned_gs = try dupeString(allocator, owned, gguf_gs);
-        try fused.put(owned_gs, gs_entry);
-    }
-    var is_buf: [fusion_name_buf_size]u8 = undefined;
-    const is_name = std.mem.print(&is_buf, "{s}layers.{d}.{s}.input_global_scale", .{ prefix, layer, hf_name }) catch return;
-    if (tensors.get(is_name)) |is_entry| {
-        var gguf_is_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_is = std.mem.print(&gguf_is_buf, "blk.{d}.{s}.input_scale", .{ layer, gguf_component }) catch return;
-        const owned_is = try dupeString(allocator, owned, gguf_is);
-        try fused.put(owned_is, is_entry);
+    inline for (.{ .{ ".weight_global_scale", ".global_scale" }, .{ ".input_global_scale", ".input_scale" } }) |pair| {
+        var src_buf: [fusion_name_buf_size]u8 = undefined;
+        const src_name = std.mem.print(&src_buf, "{s}layers.{d}.{s}" ++ pair[0], .{ prefix, layer, hf_name }) catch return;
+        if (tensors.get(src_name)) |entry| {
+            var suf_buf: [fusion_name_buf_size]u8 = undefined;
+            const suf = std.mem.print(&suf_buf, "{s}" ++ pair[1], .{gguf_component}) catch return;
+            try putFusedEntry(allocator, fused, owned, layer, suf, entry);
+        }
     }
 }
 
@@ -1513,7 +1527,19 @@ fn fuseOneProjection(
         }
     }
 
-    if (!contiguous) {
+    var w_shard: usize = e0_w.shard_idx;
+    var w_start: usize = e0_w.data_start;
+    var w_end: usize = undefined;
+    var s_shard: usize = e0_s.shard_idx;
+    var s_start: usize = e0_s.data_start;
+    var s_end: usize = undefined;
+
+    if (contiguous) {
+        const total_w = std.math.mul(usize, @as(usize, n_experts), w_bytes) catch return;
+        const total_s = std.math.mul(usize, @as(usize, n_experts), s_bytes) catch return;
+        w_end = std.math.add(usize, w_start, total_w) catch return;
+        s_end = std.math.add(usize, s_start, total_s) catch return;
+    } else {
         const total_w = std.math.mul(usize, @as(usize, n_experts), w_bytes) catch return error.Overflow;
         const total_s = std.math.mul(usize, @as(usize, n_experts), s_bytes) catch return error.Overflow;
         // Use page_allocator for GPU compatibility (Metal newBufferWithBytesNoCopy
@@ -1549,59 +1575,24 @@ fn fuseOneProjection(
 
         // Repacked entries encode the buffer pointer in data_start/data_end
         // under the max_shard_count sentinel; entryToInfo resolves it.
-        var gguf_w_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_w_name2 = std.mem.print(&gguf_w_buf2, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
-        const owned_w_name2 = try dupeString(allocator, owned, gguf_w_name2);
-        try fused.put(owned_w_name2, TensorEntry{
-            .shard_idx = max_shard_count, // sentinel: repacked data
-            .data_start = @intFromPtr(repacked_w.ptr),
-            .data_end = std.math.add(usize, @intFromPtr(repacked_w.ptr), total_w) catch return,
-            .dtype = .nvfp4,
-            .n_dims = 3,
-            .dims = .{ w_rows, w_cols, n_experts, 0 },
-        });
-
-        var gguf_s_buf2: [fusion_name_buf_size]u8 = undefined;
-        const gguf_s_name2 = std.mem.print(&gguf_s_buf2, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
-        const owned_s_name2 = try dupeString(allocator, owned, gguf_s_name2);
-        try fused.put(owned_s_name2, TensorEntry{
-            .shard_idx = max_shard_count,
-            .data_start = @intFromPtr(repacked_s.ptr),
-            .data_end = std.math.add(usize, @intFromPtr(repacked_s.ptr), total_s) catch return,
-            .dtype = .fp8_e4m3,
-            .n_dims = 3,
-            .dims = .{ s_rows, s_cols, n_experts, 0 },
-        });
-
-        if (create_global_scale) {
-            try repackNvfp4GlobalScales(allocator, tensors, fused, repacked_f32, shard_data, owned, prefix, layer, n_experts, hf_proj, gguf_weight_name);
-        }
-        return;
+        w_shard = max_shard_count;
+        w_start = @intFromPtr(repacked_w.ptr);
+        w_end = std.math.add(usize, w_start, total_w) catch return;
+        s_shard = max_shard_count;
+        s_start = @intFromPtr(repacked_s.ptr);
+        s_end = std.math.add(usize, s_start, total_s) catch return;
     }
 
-    var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_w_name = std.mem.print(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch return;
-    const owned_w_name = try dupeString(allocator, owned, gguf_w_name);
-    try fused.put(owned_w_name, TensorEntry{
-        .shard_idx = e0_w.shard_idx,
-        .data_start = e0_w.data_start,
-        .data_end = std.math.add(usize, e0_w.data_start, std.math.mul(usize, @as(usize, n_experts), w_bytes) catch return) catch return,
-        .dtype = .nvfp4,
-        .n_dims = 3,
-        .dims = .{ w_rows, w_cols, n_experts, 0 },
-    });
-
-    var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-    const gguf_s_name = std.mem.print(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch return;
-    const owned_s_name = try dupeString(allocator, owned, gguf_s_name);
-    try fused.put(owned_s_name, TensorEntry{
-        .shard_idx = e0_s.shard_idx,
-        .data_start = e0_s.data_start,
-        .data_end = std.math.add(usize, e0_s.data_start, std.math.mul(usize, @as(usize, n_experts), s_bytes) catch return) catch return,
-        .dtype = .fp8_e4m3,
-        .n_dims = 3,
-        .dims = .{ s_rows, s_cols, n_experts, 0 },
-    });
+    try putNvfp4Pair(
+        allocator,
+        fused,
+        owned,
+        layer,
+        gguf_weight_name,
+        gguf_scales_name,
+        .{ .shard_idx = w_shard, .data_start = w_start, .data_end = w_end, .dtype = .nvfp4, .n_dims = 3, .dims = .{ w_rows, w_cols, n_experts, 0 } },
+        .{ .shard_idx = s_shard, .data_start = s_start, .data_end = s_end, .dtype = .fp8_e4m3, .n_dims = 3, .dims = .{ s_rows, s_cols, n_experts, 0 } },
+    );
 
     if (create_global_scale) {
         try repackNvfp4GlobalScales(allocator, tensors, fused, repacked_f32, shard_data, owned, prefix, layer, n_experts, hf_proj, gguf_weight_name);
@@ -1633,38 +1624,15 @@ fn fuseSharedExpertProjection(
         const s_name = std.mem.print(&s_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
         const s_entry = tensors.get(s_name) orelse continue;
 
-        var gguf_w_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_w = std.mem.print(&gguf_w_buf, "blk.{d}.{s}", .{ layer, gguf_weight_name }) catch continue;
-        const owned_w = try dupeString(allocator, owned, gguf_w);
-        try fused.put(owned_w, TensorEntry{
-            .shard_idx = w_entry.shard_idx,
-            .data_start = w_entry.data_start,
-            .data_end = w_entry.data_end,
-            .dtype = .nvfp4,
-            .n_dims = w_entry.n_dims,
-            .dims = w_entry.dims,
-        });
-
-        var gguf_s_buf: [fusion_name_buf_size]u8 = undefined;
-        const gguf_s = std.mem.print(&gguf_s_buf, "blk.{d}.{s}", .{ layer, gguf_scales_name }) catch continue;
-        const owned_s = try dupeString(allocator, owned, gguf_s);
-        try fused.put(owned_s, TensorEntry{
-            .shard_idx = s_entry.shard_idx,
-            .data_start = s_entry.data_start,
-            .data_end = s_entry.data_end,
-            .dtype = .fp8_e4m3,
-            .n_dims = s_entry.n_dims,
-            .dims = s_entry.dims,
-        });
+        try putNvfp4Pair(allocator, fused, owned, layer, gguf_weight_name, gguf_scales_name, w_entry, s_entry);
 
         var gs_buf: [fusion_name_buf_size]u8 = undefined;
         const gs_name = std.mem.print(&gs_buf, "{s}layers.{d}.mlp.{s}.{s}.weight_global_scale", .{ prefix, layer, sp, hf_proj }) catch continue;
         if (tensors.get(gs_name)) |gs_entry| {
             var gguf_gs_buf: [fusion_name_buf_size]u8 = undefined;
             const base = gguf_weight_name[0 .. gguf_weight_name.len - ".weight".len];
-            const gguf_gs = std.mem.print(&gguf_gs_buf, "blk.{d}.{s}.global_scale", .{ layer, base }) catch continue;
-            const owned_gs = try dupeString(allocator, owned, gguf_gs);
-            try fused.put(owned_gs, gs_entry);
+            const gguf_gs = std.mem.print(&gguf_gs_buf, "{s}.global_scale", .{base}) catch continue;
+            try putFusedEntry(allocator, fused, owned, layer, gguf_gs, gs_entry);
         }
 
         break; // Found matching shared expert
@@ -1707,26 +1675,8 @@ fn fuseDs4Flash0731(
         }
     } else return;
 
-    const n_layers: u32 = blk: {
-        if (config_meta.get("num_hidden_layers")) |v| {
-            switch (v) {
-                .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else return,
-                .float => |f| break :blk metaFloatAsU32(f) orelse return,
-                else => return,
-            }
-        }
-        return;
-    };
-    const n_experts: u32 = blk: {
-        if (config_meta.get("n_routed_experts")) |v| {
-            switch (v) {
-                .uint => |u| break :blk if (u <= std.math.maxInt(u32)) @intCast(u) else return,
-                .float => |f| break :blk metaFloatAsU32(f) orelse return,
-                else => return,
-            }
-        }
-        return;
-    };
+    const n_layers: u32 = metaConfigU32(config_meta, "num_hidden_layers") orelse return;
+    const n_experts: u32 = metaConfigU32(config_meta, "n_routed_experts") orelse return;
     if (n_experts == 0 or n_experts > max_ds4_experts) return;
     if (n_layers == 0 or n_layers > max_ds4_layers) return;
 
@@ -1929,19 +1879,13 @@ fn fuseDs4Fp8ToBf16(
     owned: *std.ArrayList([]u8),
 ) !void {
     const w = tensors.get(hf_name) orelse return;
-    if (w.shard_idx >= shard_data.len) return;
-    const sh = shard_data[w.shard_idx];
-    if (sh.data.len == 0) return;
     const w_rows: u64 = if (w.n_dims >= 1) w.dims[0] else return;
     const w_cols: u64 = if (w.n_dims >= 2) w.dims[1] else return;
     if (w_rows == 0 or w_cols == 0 or w_rows > max_ds4_fp8_dim or w_cols > max_ds4_fp8_dim) return;
     const out_dim: usize = @intCast(w_rows);
     const in_dim: usize = @intCast(w_cols);
     const w_bytes = std.math.mul(usize, out_dim, in_dim) catch return;
-    const w_src_start = std.math.add(usize, sh.tensor_base, w.data_start) catch return;
-    const w_src_end = std.math.add(usize, w_src_start, w_bytes) catch return;
-    if (w_src_end > sh.data.len) return;
-    const w_src = sh.data[w_src_start..w_src_end];
+    const w_src = shardSpan(shard_data, w, w_bytes) orelse return;
 
     // Scale: [out/128, in/128] F8_E8M0. The checkpoint stores the companion
     // as "<name>.scale" (the .weight suffix is dropped, not appended).
@@ -1951,17 +1895,11 @@ fn fuseDs4Fp8ToBf16(
     else
         (std.mem.print(&s_buf, "{s}.scale", .{hf_name}) catch return);
     const s = tensors.get(s_name) orelse return;
-    if (s.shard_idx >= shard_data.len) return;
-    const ssh = shard_data[s.shard_idx];
-    if (ssh.data.len == 0) return;
     const s_rows: u64 = if (s.n_dims >= 1) s.dims[0] else return;
     const s_cols: u64 = if (s.n_dims >= 2) s.dims[1] else return;
     if (s_rows == 0 or s_cols == 0) return;
     const s_bytes = std.math.mul(usize, @intCast(s_rows), @intCast(s_cols)) catch return;
-    const s_src_start = std.math.add(usize, ssh.tensor_base, s.data_start) catch return;
-    const s_src_end = std.math.add(usize, s_src_start, s_bytes) catch return;
-    if (s_src_end > ssh.data.len) return;
-    const s_src = ssh.data[s_src_start..s_src_end];
+    const s_src = shardSpan(shard_data, s, s_bytes) orelse return;
 
     // Dequantize to bf16: out×in×2 bytes.
     const pa = std.heap.page_allocator;
