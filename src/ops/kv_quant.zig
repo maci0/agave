@@ -16,10 +16,20 @@
 //!   - rotor2-4:  RotorQuant, Clifford Cl(3,0) rotor rotation + Lloyd-Max (same sizes as turbo)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const quant = @import("quant.zig");
 
 /// 8-wide SIMD vector type for f32, used across all SIMD helpers in this module.
 const V8 = @Vector(8, f32);
+const V8u32 = @Vector(8, u32);
+const V8i32 = @Vector(8, i32);
+const V16u8 = @Vector(16, u8);
+const V8u8 = @Vector(8, u8);
+
+const has_x86_avx2 = if (builtin.cpu.arch == .x86_64)
+    std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)
+else
+    false;
 
 /// Floor for near-zero absmax; below this, treat as unit scale to avoid /0.
 const absmax_epsilon: f32 = 1e-7;
@@ -114,6 +124,157 @@ inline fn turboBlockBytes(comptime bits: u3) usize {
         4 => turbo4_block_bytes,
         else => @compileError("TurboQuant only supports 2, 3, or 4 bits"),
     };
+}
+
+/// Lloyd-Max 2-bit table duplicated across both 4-lane halves so `vpermps`
+/// (which masks indices to bits `2:0`) indexes `idx & 3` without an explicit mask.
+const lloyd_max_2bit_v8: V8 = .{
+    lloyd_max_2bit[0], lloyd_max_2bit[1], lloyd_max_2bit[2], lloyd_max_2bit[3],
+    lloyd_max_2bit[0], lloyd_max_2bit[1], lloyd_max_2bit[2], lloyd_max_2bit[3],
+};
+/// Lloyd-Max 3-bit table fits in one 8-lane `ymm` register for `vpermps`.
+const lloyd_max_3bit_v8: V8 = lloyd_max_3bit;
+/// Negative half (indices `0..7`) of the antisymmetric Lloyd-Max 4-bit table.
+/// Indices `8..15` equal `-lloyd_max_4bit[15 - idx]` bit-for-bit.
+const lloyd_max_4bit_neg_v8: V8 = lloyd_max_4bit[0..8].*;
+
+comptime {
+    for (0..8) |i| {
+        const lo_bits: u32 = @bitCast(lloyd_max_4bit[i]);
+        const hi_bits: u32 = @bitCast(lloyd_max_4bit[15 - i]);
+        std.debug.assert((lo_bits ^ 0x8000_0000) == hi_bits);
+    }
+}
+
+/// Permute 8 f32 lanes from `tbl` by the low 3 bits (`idx[i] & 7`) of each lane.
+/// Uses AVX2 `vpermps` (AT&T operand order: tbl, idx, out) on x86_64 with AVX2.
+inline fn permute8F32(tbl: V8, idx: V8u32) V8 {
+    if (comptime has_x86_avx2) {
+        return asm ("vpermps %[tbl], %[idx], %[out]"
+            : [out] "=x" (-> V8),
+            : [tbl] "x" (tbl),
+              [idx] "x" (idx),
+        );
+    } else {
+        const tbl_arr: [8]f32 = tbl;
+        const idx_arr: [8]u32 = idx;
+        var out: [8]f32 = undefined;
+        inline for (0..8) |i| out[i] = tbl_arr[idx_arr[i] & 7];
+        return out;
+    }
+}
+
+/// Exact 16-entry Lloyd-Max 4-bit lookup using one `vpermps` and antisymmetric sign flip.
+/// `idx` lanes must be in `0..15`.
+inline fn lookupCodebook4Avx2(idx: V8u32) V8 {
+    // Bit 3 selects sign: 0 -> negative (0..7), 1 -> positive (8..15).
+    // `vpermps` ignores bits 31:3, so `idx ^ m` maps 8..15 -> 7..0 with no `& 7`.
+    const s: V8u32 = idx << @as(@Vector(8, u5), @splat(28));
+    const m: V8u32 = @bitCast(@as(V8i32, @bitCast(s)) >> @as(@Vector(8, u5), @splat(31)));
+    const mag: V8u32 = @bitCast(permute8F32(lloyd_max_4bit_neg_v8, idx ^ m));
+    const sign_flip: V8u32 = s & @as(V8u32, @splat(@as(u32, 0x8000_0000)));
+    return @bitCast(mag ^ sign_flip);
+}
+
+/// AVX2 exact f32 codebook unpack for 32 packed 2/3/4-bit Lloyd-Max indices.
+inline fn unpackCodebookBlockAvx2(comptime bits: u3, src: *const [turboBlockBytes(bits) - 2]u8) [4]V8 {
+    if (bits == 4) {
+        const raw: V16u8 = src.*;
+        const lo: V16u8 = raw & @as(V16u8, @splat(0x0F));
+        const hi: V16u8 = raw >> @as(@Vector(16, u3), @splat(4));
+        const idx01: V16u8 = @shuffle(u8, lo, hi, [16]i32{
+            0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8,
+        });
+        const idx23: V16u8 = @shuffle(u8, lo, hi, [16]i32{
+            8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16,
+        });
+        const q0_b: V8u8 = @shuffle(u8, idx01, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 });
+        const q1_b: V8u8 = @shuffle(u8, idx01, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 });
+        const q2_b: V8u8 = @shuffle(u8, idx23, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 });
+        const q3_b: V8u8 = @shuffle(u8, idx23, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 });
+        return .{
+            lookupCodebook4Avx2(@intCast(q0_b)),
+            lookupCodebook4Avx2(@intCast(q1_b)),
+            lookupCodebook4Avx2(@intCast(q2_b)),
+            lookupCodebook4Avx2(@intCast(q3_b)),
+        };
+    } else if (bits == 3) {
+        // 8 x 3-bit indices = 3 bytes; read last group at src[8..12] shifted by +8 to stay in-bounds.
+        const shifts3_lo: @Vector(8, u5) = .{ 0, 3, 6, 9, 12, 15, 18, 21 };
+        const shifts3_hi: @Vector(8, u5) = .{ 8, 11, 14, 17, 20, 23, 26, 29 };
+        const w0: V8u32 = @splat(std.mem.readInt(u32, src[0..4], .little));
+        const w1: V8u32 = @splat(std.mem.readInt(u32, src[3..7], .little));
+        const w2: V8u32 = @splat(std.mem.readInt(u32, src[6..10], .little));
+        const w3: V8u32 = @splat(std.mem.readInt(u32, src[8..12], .little));
+        return .{
+            permute8F32(lloyd_max_3bit_v8, w0 >> shifts3_lo),
+            permute8F32(lloyd_max_3bit_v8, w1 >> shifts3_lo),
+            permute8F32(lloyd_max_3bit_v8, w2 >> shifts3_lo),
+            permute8F32(lloyd_max_3bit_v8, w3 >> shifts3_hi),
+        };
+    } else if (bits == 2) {
+        const shifts2: @Vector(8, u5) = .{ 0, 2, 4, 6, 8, 10, 12, 14 };
+        var out: [4]V8 = undefined;
+        inline for (0..4) |qi| {
+            const w: V8u32 = @splat(@as(u32, std.mem.readInt(u16, src[qi * 2 ..][0..2], .little)));
+            out[qi] = permute8F32(lloyd_max_2bit_v8, w >> shifts2);
+        }
+        return out;
+    } else {
+        @compileError("TurboQuant only supports 2, 3, or 4 bits");
+    }
+}
+
+/// Portable exact f32 codebook unpack without an intermediate `indices[32]` buffer.
+inline fn unpackCodebookBlockScalar(comptime bits: u3, src: *const [turboBlockBytes(bits) - 2]u8) [4]V8 {
+    var out: [4]V8 = undefined;
+    if (bits == 4) {
+        inline for (0..4) |qi| {
+            var v: V8 = undefined;
+            inline for (0..4) |p| {
+                const byte = src[qi * 4 + p];
+                v[p * 2] = lloyd_max_4bit[byte & 0x0F];
+                v[p * 2 + 1] = lloyd_max_4bit[byte >> 4];
+            }
+            out[qi] = v;
+        }
+    } else if (bits == 3) {
+        const words = [4]u32{
+            std.mem.readInt(u32, src[0..4], .little),
+            std.mem.readInt(u32, src[3..7], .little),
+            std.mem.readInt(u32, src[6..10], .little),
+            std.mem.readInt(u32, src[8..12], .little) >> 8,
+        };
+        inline for (0..4) |qi| {
+            const w = words[qi];
+            var v: V8 = undefined;
+            inline for (0..8) |j| {
+                v[j] = lloyd_max_3bit[(w >> @as(u5, @intCast(j * 3))) & 0x07];
+            }
+            out[qi] = v;
+        }
+    } else if (bits == 2) {
+        inline for (0..4) |qi| {
+            const w = std.mem.readInt(u16, src[qi * 2 ..][0..2], .little);
+            var v: V8 = undefined;
+            inline for (0..8) |j| {
+                v[j] = lloyd_max_2bit[(w >> @as(u4, @intCast(j * 2))) & 0x03];
+            }
+            out[qi] = v;
+        }
+    } else {
+        @compileError("TurboQuant only supports 2, 3, or 4 bits");
+    }
+    return out;
+}
+
+/// Unpack 32 packed Lloyd-Max indices into 4 exact f32 SIMD vectors.
+/// Dispatches to AVX2 `vpermps` on x86_64 with AVX2 and portable unrolled gather otherwise.
+inline fn unpackCodebookBlock(comptime bits: u3, src: *const [turboBlockBytes(bits) - 2]u8) [4]V8 {
+    if (comptime has_x86_avx2) {
+        return unpackCodebookBlockAvx2(bits, src);
+    }
+    return unpackCodebookBlockScalar(bits, src);
 }
 
 /// In-place Walsh-Hadamard Transform of 32 elements (5-stage butterfly network).
@@ -401,7 +562,6 @@ fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]con
 /// query block and dot it against the codebook values.
 fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const bb = comptime turboBlockBytes(bits);
-    const codebook = comptime lloydMaxCodebook(bits);
     const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
     var sum: f32 = 0;
@@ -418,20 +578,14 @@ fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_d
         @memset(q_buf[count..], 0);
         rot.forward(&q_buf);
 
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
-
-        var vals: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
-
-        var acc: V8 = @splat(@as(f32, 0.0));
-        comptime var si: usize = 0;
-        inline while (si + 8 <= turbo_block_size) : (si += 8) {
-            const qv: V8 = q_buf[si..][0..8].*;
-            const cv: V8 = vals[si..][0..8].*;
-            acc = @mulAdd(V8, qv, cv, acc);
-        }
-        const block_dot = norm * @reduce(.Add, acc);
+        const vals = unpackCodebookBlock(bits, bp[2..][0..data_bytes]);
+        var acc0: V8 = @splat(@as(f32, 0.0));
+        var acc1: V8 = @splat(@as(f32, 0.0));
+        acc0 = @mulAdd(V8, @as(V8, q_buf[0..8].*), vals[0], acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_buf[8..16].*), vals[1], acc1);
+        acc0 = @mulAdd(V8, @as(V8, q_buf[16..24].*), vals[2], acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_buf[24..32].*), vals[3], acc1);
+        const block_dot = norm * @reduce(.Add, acc0 + acc1);
         sum += if (rot.post_scale) |ps| block_dot * ps else block_dot;
     }
     return sum;
@@ -440,7 +594,6 @@ fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_d
 /// acc[0..n] += weight * dequant(data), one block at a time.
 fn rotorMulAccum(comptime bits: u3, comptime rot: Rotation, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
-    const codebook = comptime lloydMaxCodebook(bits);
     const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
 
@@ -450,11 +603,9 @@ fn rotorMulAccum(comptime bits: u3, comptime rot: Rotation, acc: [*]f32, weight:
         const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
         if (norm == 0) continue;
 
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
-
+        const vals = unpackCodebookBlock(bits, bp[2..][0..data_bytes]);
         var buf: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| buf[i] = codebook[indices[i]];
+        inline for (0..4) |qi| buf[qi * 8 ..][0..8].* = vals[qi];
         rot.inverse(&buf);
 
         const scale = if (rot.post_scale) |ps| weight * norm * ps else weight * norm;
@@ -537,10 +688,9 @@ pub fn rotateQueryBlocks(comptime kv_type: KvQuantType, dst: [*]f32, q_vec: [*]c
 pub inline fn kvDotPrerotatedComptime(comptime kv_type: KvQuantType, q_rot: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
     const spec = comptime rotationSpec(kv_type).?;
     const bb = comptime turboBlockBytes(spec.bits);
-    const codebook = comptime lloydMaxCodebook(spec.bits);
     const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
-    var sum: f32 = 0;
+    var total_acc: V8 = @splat(@as(f32, 0.0));
 
     for (0..nb) |blk| {
         const base = blk * turbo_block_size;
@@ -548,22 +698,16 @@ pub inline fn kvDotPrerotatedComptime(comptime kv_type: KvQuantType, q_rot: [*]c
         const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
         if (norm == 0) continue;
 
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(spec.bits, bp[2..][0..data_bytes], &indices);
-
-        var vals: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
-
-        var acc: V8 = @splat(@as(f32, 0.0));
-        comptime var si: usize = 0;
-        inline while (si + 8 <= turbo_block_size) : (si += 8) {
-            const qv: V8 = q_rot[base + si ..][0..8].*;
-            const cv: V8 = vals[si..][0..8].*;
-            acc = @mulAdd(V8, qv, cv, acc);
-        }
-        sum += norm * @reduce(.Add, acc);
+        const vals = unpackCodebookBlock(spec.bits, bp[2..][0..data_bytes]);
+        var acc0: V8 = @splat(@as(f32, 0.0));
+        var acc1: V8 = @splat(@as(f32, 0.0));
+        acc0 = @mulAdd(V8, @as(V8, q_rot[base..][0..8].*), vals[0], acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_rot[base + 8 ..][0..8].*), vals[1], acc1);
+        acc0 = @mulAdd(V8, @as(V8, q_rot[base + 16 ..][0..8].*), vals[2], acc0);
+        acc1 = @mulAdd(V8, @as(V8, q_rot[base + 24 ..][0..8].*), vals[3], acc1);
+        total_acc = @mulAdd(V8, @as(V8, @splat(norm)), acc0 + acc1, total_acc);
     }
-    return sum;
+    return @reduce(.Add, total_acc);
 }
 
 /// Accumulate `weight * norm * codebook[idx]` into rotated-domain buffer
@@ -572,7 +716,6 @@ pub inline fn kvDotPrerotatedComptime(comptime kv_type: KvQuantType, q_rot: [*]c
 pub inline fn kvMulAccumRotatedComptime(comptime kv_type: KvQuantType, acc_rot: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
     const spec = comptime rotationSpec(kv_type).?;
     const bb = comptime turboBlockBytes(spec.bits);
-    const codebook = comptime lloydMaxCodebook(spec.bits);
     const nb = @divCeil(n, turbo_block_size);
     const data_bytes = comptime bb - 2;
 
@@ -582,18 +725,12 @@ pub inline fn kvMulAccumRotatedComptime(comptime kv_type: KvQuantType, acc_rot: 
         const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
         if (norm == 0) continue;
 
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(spec.bits, bp[2..][0..data_bytes], &indices);
-
-        var vals: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| vals[i] = codebook[indices[i]];
-
+        const vals = unpackCodebookBlock(spec.bits, bp[2..][0..data_bytes]);
         const scale_v: V8 = @splat(weight * norm);
-        comptime var si: usize = 0;
-        inline while (si + 8 <= turbo_block_size) : (si += 8) {
-            const bv: V8 = vals[si..][0..8].*;
-            const cv: V8 = acc_rot[base + si ..][0..8].*;
-            acc_rot[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
+        inline for (0..4) |qi| {
+            const off = base + qi * 8;
+            const cv: V8 = acc_rot[off..][0..8].*;
+            acc_rot[off..][0..8].* = @mulAdd(V8, vals[qi], scale_v, cv);
         }
     }
 }
@@ -2410,6 +2547,7 @@ test "fuzz: all kv_quant functions" {
 }
 
 test "hoisted rotation dot and mulAccum match unhoisted paths" {
+    @setEvalBranchQuota(20000);
     const rot_types = [_]KvQuantType{
         .turbo2,  .turbo3,  .turbo4,
         .planar2, .planar3, .planar4,
@@ -2463,5 +2601,128 @@ test "hoisted rotation dot and mulAccum match unhoisted paths" {
         std.debug.assert(!isComptimeRotationQuant(.f32));
         std.debug.assert(!isComptimeRotationQuant(.q8_0));
         std.debug.assert(!isComptimeRotationQuant(.nvfp4_ds_mla));
+    }
+}
+
+test "unpackCodebookBlock matches scalar unpackIndices bit-for-bit across all bit widths" {
+    inline for ([_]u3{ 2, 3, 4 }) |bits| {
+        const data_bytes = comptime turboBlockBytes(bits) - 2;
+        const levels: u8 = @as(u8, 1) << bits;
+        const codebook = comptime lloydMaxCodebook(bits);
+        var lcg: u32 = 0x1234_5678 ^ @as(u32, bits);
+
+        for (0..12) |pat| {
+            var indices: [turbo_block_size]u8 = undefined;
+            for (&indices, 0..) |*idx, i| {
+                idx.* = switch (pat) {
+                    0 => 0,
+                    1 => levels - 1,
+                    2 => @intCast(i % levels),
+                    3 => @intCast((levels - 1) - (i % levels)),
+                    else => blk: {
+                        lcg = lcg *% 1664525 +% 1013904223;
+                        break :blk @intCast((lcg >> 24) & (levels - 1));
+                    },
+                };
+            }
+
+            var packed_buf: [data_bytes]u8 = undefined;
+            packIndices(bits, &packed_buf, &indices);
+
+            var ref_idx: [turbo_block_size]u8 = undefined;
+            unpackIndices(bits, &packed_buf, &ref_idx);
+
+            const got_dispatch = unpackCodebookBlock(bits, &packed_buf);
+            const got_scalar = unpackCodebookBlockScalar(bits, &packed_buf);
+            inline for (0..4) |qi| {
+                const d_arr: [8]f32 = got_dispatch[qi];
+                const s_arr: [8]f32 = got_scalar[qi];
+                inline for (0..8) |j| {
+                    const want_bits: u32 = @bitCast(codebook[ref_idx[qi * 8 + j]]);
+                    try std.testing.expectEqual(want_bits, @as(u32, @bitCast(d_arr[j])));
+                    try std.testing.expectEqual(want_bits, @as(u32, @bitCast(s_arr[j])));
+                }
+            }
+
+            if (comptime has_x86_avx2) {
+                const got_avx2 = unpackCodebookBlockAvx2(bits, &packed_buf);
+                inline for (0..4) |qi| {
+                    const a_arr: [8]f32 = got_avx2[qi];
+                    inline for (0..8) |j| {
+                        const want_bits: u32 = @bitCast(codebook[ref_idx[qi * 8 + j]]);
+                        try std.testing.expectEqual(want_bits, @as(u32, @bitCast(a_arr[j])));
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "SIMD rotated KV dot and mulAccum match scalar unpackIndices across all 12 rotation types" {
+    @setEvalBranchQuota(20000);
+    const rot_types = [_]KvQuantType{
+        .turbo2,  .turbo3,  .turbo4,
+        .planar2, .planar3, .planar4,
+        .iso2,    .iso3,    .iso4,
+        .rotor2,  .rotor3,  .rotor4,
+    };
+    const lens = [_]usize{ 13, 32, 40, 64, 128 };
+
+    inline for (rot_types) |kt| {
+        const spec = comptime rotationSpec(kt).?;
+        const bb = comptime turboBlockBytes(spec.bits);
+        const data_bytes = comptime bb - 2;
+        const codebook = comptime lloydMaxCodebook(spec.bits);
+
+        inline for (lens) |n| {
+            const rot_len = comptime rotatedLen(n);
+            const nb = comptime @divCeil(n, turbo_block_size);
+            const kv_bytes = comptime kvSliceBytes(kt, n);
+
+            var q: [n]f32 = undefined;
+            for (&q, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.41) * 0.25;
+            var q_rot: [rot_len]f32 = undefined;
+            rotateQueryBlocks(kt, &q_rot, &q, n);
+
+            var src: [n]f32 = undefined;
+            for (&src, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)) * 0.31) * 1.1;
+            var buf: [kv_bytes]u8 = undefined;
+            kvStore(&buf, &src, n, kt);
+
+            // Force zero norm on block 1 when present to verify skip parity.
+            if (nb > 1) @memset(buf[bb .. bb * 2], 0);
+
+            var ref_dot: f32 = 0.0;
+            var ref_acc: [rot_len]f32 = @splat(0.125);
+            var got_acc: [rot_len]f32 = @splat(0.125);
+            const weight: f32 = 0.37;
+
+            for (0..nb) |blk| {
+                const base = blk * turbo_block_size;
+                const bp = buf[blk * bb ..].ptr;
+                const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
+                if (norm == 0) continue;
+
+                var idx: [turbo_block_size]u8 = undefined;
+                unpackIndices(spec.bits, bp[2..][0..data_bytes], &idx);
+
+                var blk_dot: f32 = 0.0;
+                const wn = weight * norm;
+                for (0..turbo_block_size) |i| {
+                    const c = codebook[idx[i]];
+                    blk_dot = @mulAdd(f32, q_rot[base + i], c, blk_dot);
+                    ref_acc[base + i] = @mulAdd(f32, c, wn, ref_acc[base + i]);
+                }
+                ref_dot += norm * blk_dot;
+            }
+
+            const got_dot = kvDotPrerotatedComptime(kt, &q_rot, &buf, n);
+            try std.testing.expectApproxEqAbs(ref_dot, got_dot, 1e-5);
+
+            kvMulAccumRotatedComptime(kt, &got_acc, weight, &buf, n);
+            for (0..rot_len) |i| {
+                try std.testing.expectApproxEqAbs(ref_acc[i], got_acc[i], 1e-5);
+            }
+        }
     }
 }
