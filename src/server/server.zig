@@ -169,9 +169,6 @@ const rate_limit_unlimited_tpm: u32 = 100_000_000;
 const auth_throttle_rpm: u32 = 60;
 const scheduler_max_batch_size: usize = 8;
 const scheduler_timeout_sec: u32 = 120;
-const scheduler_poll_interval_ns: u64 = 1_000_000; // 1ms, matches scheduler_poll_ns in scheduler.zig
-/// Allows Ctrl+C to interrupt the accept loop.
-const accept_timeout_sec: i64 = 1;
 const ms_per_second: f32 = 1000.0;
 
 const stderr_file = Io.File.stderr();
@@ -262,18 +259,59 @@ fn uptimeSeconds(start_mono_ms: i64, now_mono_ms: i64) i64 {
     return @divFloor(@max(0, now_mono_ms - start_mono_ms), std.time.ms_per_s);
 }
 
-/// Background sleep monitor: checks idle time every 10s.
-/// Sets g_server.sleeping=true after sleep_after_s seconds of inactivity.
-/// Flag-only signal for orchestrators via /health (docs/ARCHITECTURE.md,
-/// tutorial 23): weights, KV cache, and prefix/ngram state stay resident so
-/// the next request pays no wake-up prefill cost.
+/// Background sleep monitor: parks on `sleep_wake_gen` while sleeping and waits
+/// only the remaining idle window (capped at 60s) when awake outside virtual
+/// clock mode. Sets g_server.sleeping=true after sleep_after_s seconds of
+/// inactivity. Flag-only signal for orchestrators via /health
+/// (docs/ARCHITECTURE.md, tutorial 23): weights, KV cache, and prefix/ngram
+/// state stay resident so the next request pays no wake-up prefill cost.
 fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
-    const poll_interval_ns: u64 = 10 * std.time.ns_per_s; // check every 10s
-    while (!shutdown.load(.acquire)) {
-        sleepNs(poll_interval_ns);
-        if (shutdown.load(.acquire)) break;
+    const poll_interval_ns: u64 = 10 * std.time.ns_per_s; // virtual-clock poll and busy-server recheck
+    const max_idle_wait_s: u32 = 60;
+    while (!shutdown.load(.seq_cst)) {
         const sleep_after_s = g_server.sleep_after_s;
-        if (sleep_after_s == 0) continue;
+        if (sleep_after_s == 0) return;
+
+        if (sim_clock.isOverridden()) {
+            sleepNs(poll_interval_ns);
+            if (shutdown.load(.acquire)) break;
+        } else if (g_server.sleeping.load(.seq_cst)) {
+            // Already sleeping: park until a request wakes the server or shutdown runs.
+            const gen = g_server.sleep_wake_gen.load(.seq_cst);
+            _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
+            defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
+            if (g_server.sleeping.load(.seq_cst) and
+                !shutdown.load(.seq_cst) and
+                g_server.sleep_wake_gen.load(.seq_cst) == gen)
+            {
+                g_server.io.futexWaitUncancelable(u32, &g_server.sleep_wake_gen.raw, gen);
+            }
+            continue;
+        } else {
+            const last_ms = g_server.last_request_ms.load(.acquire);
+            const now_ms = milliTimestamp();
+            const idle_s: u32 = idleSeconds(now_ms, last_ms);
+            if (idle_s < sleep_after_s) {
+                const wait_s: u32 = @min(sleep_after_s - idle_s, max_idle_wait_s);
+                const wait_ns: i96 = @as(i96, wait_s) * std.time.ns_per_s;
+                const gen = g_server.sleep_wake_gen.load(.seq_cst);
+                _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
+                defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
+                if (!g_server.sleeping.load(.seq_cst) and
+                    !shutdown.load(.seq_cst) and
+                    g_server.sleep_wake_gen.load(.seq_cst) == gen)
+                {
+                    g_server.io.futexWaitTimeout(
+                        u32,
+                        &g_server.sleep_wake_gen.raw,
+                        gen,
+                        .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } },
+                    ) catch return;
+                }
+                continue;
+            }
+        }
+        if (shutdown.load(.acquire)) break;
         const last_ms = g_server.last_request_ms.load(.acquire);
         const now_ms = milliTimestamp();
         const idle_s: u32 = idleSeconds(now_ms, last_ms);
@@ -293,7 +331,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
                     const now_locked = milliTimestamp();
                     const idle_locked: u32 = idleSeconds(now_locked, last_locked);
                     if (idle_locked >= sleep_after_s) {
-                        g_server.sleeping.store(true, .release);
+                        g_server.sleeping.store(true, .seq_cst);
                         entered_sleep = true;
                     }
                 }
@@ -301,9 +339,47 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
             if (entered_sleep) {
                 g_server.metrics.updateSleeping(true);
                 std.log.info("server: entering sleep mode after {d}s idle", .{idle_s});
+            } else if (!sim_clock.isOverridden() and !g_server.sleeping.load(.seq_cst)) {
+                // Active connection outlasted sleep_after_s or a request just arrived;
+                // avoid busy-spinning until the next check window or shutdown.
+                const gen = g_server.sleep_wake_gen.load(.seq_cst);
+                _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
+                defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
+                if (!g_server.sleeping.load(.seq_cst) and
+                    !shutdown.load(.seq_cst) and
+                    g_server.sleep_wake_gen.load(.seq_cst) == gen)
+                {
+                    g_server.io.futexWaitTimeout(
+                        u32,
+                        &g_server.sleep_wake_gen.raw,
+                        gen,
+                        .{ .duration = .{ .raw = .fromNanoseconds(poll_interval_ns), .clock = .awake } },
+                    ) catch return;
+                }
             }
         }
     }
+}
+
+/// Wait for a new token or terminal state change on a scheduled request.
+fn waitRequestChange(req: *scheduler.Request, seen_seq: *u32) void {
+    req.waitForChange(g_server.io, seen_seq);
+}
+
+/// Wait until the scheduler removes `req` from its queues and transfers
+/// ownership back to this handler.
+fn waitSchedulerDone(rm: *scheduler.RequestManager, req: *scheduler.Request) void {
+    rm.waitDone(req);
+}
+
+/// Mark a self-pipe descriptor close-on-exec and non-blocking.
+fn setPipeFdFlags(fd: std.posix.fd_t) error{PipeError}!void {
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.PipeError;
+    const old_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    if (old_fl < 0) return error.PipeError;
+    const OInt = @typeInfo(std.posix.O).@"struct".backing_integer.?;
+    const nonblock_bits: c_int = @bitCast(@as(OInt, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    if (std.c.fcntl(fd, std.c.F.SETFL, old_fl | nonblock_bits) < 0) return error.PipeError;
 }
 
 /// Copy per-request sampling onto a scheduler Request (enqueue defaults to greedy).
@@ -338,6 +414,7 @@ fn configureSchedulerSampling(req: *scheduler.Request, sampling: SamplingParams)
     req.n_visual_tokens = pending_visual_tokens;
     req.image_pad_token_id = if (pending_visual_tokens > 0) g_server.image_pad_token_id else 0;
     req.sampling_ready.store(true, .release);
+    if (g_server.request_manager) |rm| rm.wake();
 }
 
 /// Install this handler's pending vision embeddings on the model.
@@ -700,6 +777,14 @@ const Server = struct {
     last_request_ms: std.atomic.Value(i64) = .init(0),
     /// True when the server is in sleep mode (idle too long).
     sleeping: std.atomic.Value(bool) = .init(false),
+    /// Generation counter bumped when waking from sleep or shutting down so
+    /// `sleepMonitorLoop` parks with zero periodic wakeups while sleeping.
+    sleep_wake_gen: std.atomic.Value(u32) = .init(0),
+    /// Count of threads parked or about to park on `sleep_wake_gen`.
+    sleep_wake_waiters: std.atomic.Value(u32) = .init(0),
+    /// Write end of the accept-loop shutdown self-pipe (-1 when inactive).
+    /// Written with one byte by the async-signal-safe SIGINT/SIGTERM handler.
+    shutdown_pipe_w: std.atomic.Value(std.posix.fd_t) = .init(-1),
     /// Last published `/health` state (`HealthState`) for transition-only logs.
     health_state: std.atomic.Value(u8) = .init(@backingInt(HealthState.ok)),
     /// Completed and failed request counts as of the last time the server was
@@ -719,6 +804,13 @@ const Server = struct {
     tool_registry: tools_mod.Registry = .{},
     /// gzip of `html_page`, filled once in `run()`. Empty if compression failed.
     html_gzip: []const u8 = &.{},
+
+    fn wakeSleepMonitor(self: *Server) void {
+        _ = self.sleep_wake_gen.fetchAdd(1, .seq_cst);
+        if (self.sleep_wake_waiters.load(.seq_cst) > 0) {
+            self.io.futexWake(u32, &self.sleep_wake_gen.raw, 1);
+        }
+    }
 
     fn getActiveConv(self: *Server) ?*Conversation {
         return self.getConvById(self.active_id);
@@ -2844,12 +2936,13 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         g_server.mutex.lockUncancelable(g_server.io);
         defer g_server.mutex.unlock(g_server.io);
         g_server.last_request_ms.store(request_start, .release);
-        if (g_server.sleeping.swap(false, .acq_rel)) {
+        if (g_server.sleeping.swap(false, .seq_cst)) {
             woke_from_sleep = true;
         }
     }
     if (woke_from_sleep) {
         g_server.metrics.updateSleeping(false);
+        g_server.wakeSleepMonitor();
         std.log.info("server: waking from sleep mode", .{});
     }
     const path = req.path;
@@ -5318,8 +5411,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         };
         configureSchedulerSampling(req, sampling);
         defer {
-            while (!req.scheduler_done.load(.acquire))
-                sleepNs(scheduler_poll_interval_ns);
+            waitSchedulerDone(rm, req);
             req.deinit();
             g_server.allocator.destroy(req);
         }
@@ -5330,6 +5422,7 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         var stop_token_count: ?u32 = null;
 
         // Block until request completes
+        var seen_seq = req.notifySeq();
         while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
             if (req.visible_len.load(.acquire) >= max_tokens) {
                 req.is_cancelled.store(true, .release);
@@ -5339,15 +5432,14 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
                 stop_token_count = n;
                 break;
             }
-            sleepNs(scheduler_poll_interval_ns);
+            waitRequestChange(req, &seen_seq);
         }
 
         // Wait for the scheduler to finish touching this request before reading
         // tokens. Otherwise a cancel that races mid-appendToken can publish a
         // visible_len that the scheduler is still writing past, or we decode
         // while radix_tree.insert still holds the slice.
-        while (!req.scheduler_done.load(.acquire))
-            sleepNs(scheduler_poll_interval_ns);
+        waitSchedulerDone(rm, req);
 
         const gen_end = milliTimestamp();
         const time_ms = elapsedBetween(gen_start, gen_end);
@@ -5906,8 +5998,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
     };
     configureSchedulerSampling(req, sampling);
     defer {
-        while (!req.scheduler_done.load(.acquire))
-            sleepNs(scheduler_poll_interval_ns);
+        waitSchedulerDone(rm, req);
         req.deinit();
         g_server.allocator.destroy(req);
     }
@@ -5919,6 +6010,7 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
     var checked_len: usize = 0;
     var hit_stop = false;
     var chat_hb = Utf8Holdback{};
+    var seen_seq = req.notifySeq();
     while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
         if (pollSchedulerStop(req, tok, sampling, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
             hit_stop = true;
@@ -5935,11 +6027,10 @@ fn chatStreamGeneratePre(stream: http.TcpStream, formatted: []const u8, max_toke
             req.is_cancelled.store(true, .release);
         }
         if (!client_connected or streamed_count >= max_tokens) break;
-        sleepNs(scheduler_poll_interval_ns);
+        waitRequestChange(req, &seen_seq);
     }
     // Wait for scheduler to finish before draining/decoding (same race as generateN).
-    while (!req.scheduler_done.load(.acquire))
-        sleepNs(scheduler_poll_interval_ns);
+    waitSchedulerDone(rm, req);
     // Drain remaining tokens up to stop / max_tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
     while (client_connected and streamed_count < final_len and streamed_count < max_tokens) {
@@ -6699,8 +6790,7 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
     };
     configureSchedulerSampling(req, sampling_a);
     defer {
-        while (!req.scheduler_done.load(.acquire))
-            sleepNs(scheduler_poll_interval_ns);
+        waitSchedulerDone(rm, req);
         req.deinit();
         g_server.allocator.destroy(req);
     }
@@ -6715,6 +6805,7 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
     var checked_len: usize = 0;
     var hit_stop = false;
     var anth_hb = Utf8Holdback{};
+    var seen_seq = req.notifySeq();
     while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
         if (pollSchedulerStop(req, tok, sampling_a, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
             hit_stop = true;
@@ -6731,11 +6822,10 @@ fn generateAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_to
             req.is_cancelled.store(true, .release);
         }
         if (!anth_client_connected or token_count >= max_tokens) break;
-        sleepNs(scheduler_poll_interval_ns);
+        waitRequestChange(req, &seen_seq);
     }
 
-    while (!req.scheduler_done.load(.acquire))
-        sleepNs(scheduler_poll_interval_ns);
+    waitSchedulerDone(rm, req);
 
     // Drain remaining tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
@@ -7033,8 +7123,7 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
     };
     configureSchedulerSampling(req, sampling_r);
     defer {
-        while (!req.scheduler_done.load(.acquire))
-            sleepNs(scheduler_poll_interval_ns);
+        waitSchedulerDone(rm, req);
         req.deinit();
         g_server.allocator.destroy(req);
     }
@@ -7049,6 +7138,7 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
     var checked_len: usize = 0;
     var hit_stop = false;
     var resp_hb = Utf8Holdback{};
+    var seen_seq = req.notifySeq();
     while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
         if (pollSchedulerStop(req, tok, sampling_r, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
             hit_stop = true;
@@ -7065,11 +7155,10 @@ fn generateResponsesStream(stream: http.TcpStream, formatted: []const u8, max_to
             req.is_cancelled.store(true, .release);
         }
         if (!resp_client_connected or token_count >= max_tokens) break;
-        sleepNs(scheduler_poll_interval_ns);
+        waitRequestChange(req, &seen_seq);
     }
 
-    while (!req.scheduler_done.load(.acquire))
-        sleepNs(scheduler_poll_interval_ns);
+    waitSchedulerDone(rm, req);
 
     // Drain remaining tokens
     const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
@@ -7611,8 +7700,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         };
         configureSchedulerSampling(req, sampling);
         defer {
-            while (!req.scheduler_done.load(.acquire))
-                sleepNs(scheduler_poll_interval_ns);
+            waitSchedulerDone(rm, req);
             req.deinit();
             g_server.allocator.destroy(req);
         }
@@ -7627,6 +7715,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         var stop_len: usize = 0;
         var checked_len: usize = 0;
         var hit_stop = false;
+        var seen_seq = req.notifySeq();
         while (!req.is_finished.load(.acquire) and !req.is_cancelled.load(.acquire)) {
             if (pollSchedulerStop(req, tok, sampling, &stop_buf, &stop_len, &checked_len, g_server.allocator)) |_| {
                 hit_stop = true;
@@ -7652,11 +7741,10 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
                 }
             }
             if (!chunk_client_connected or token_count >= max_tokens) break;
-            sleepNs(scheduler_poll_interval_ns);
+            waitRequestChange(req, &seen_seq);
         }
 
-        while (!req.scheduler_done.load(.acquire))
-            sleepNs(scheduler_poll_interval_ns);
+        waitSchedulerDone(rm, req);
 
         // Drain any remaining tokens after completion
         const final_len = if (hit_stop) checked_len else req.visible_len.load(.acquire);
@@ -8372,14 +8460,16 @@ pub fn run(config: ServerConfig) !void {
     });
     server.scheduler_thread = sched_thread;
     errdefer {
-        server.scheduler_shutdown.store(true, .release);
+        server.scheduler_shutdown.store(true, .seq_cst);
+        request_manager.wake();
         sched_thread.join();
         server.scheduler_thread = null;
     }
 
-    // Sleep-mode monitor: background thread checks idle time every 10 seconds.
-    // When the server has been idle for sleep_after_s seconds, sets sleeping=true
-    // and logs a message. Wake-up happens automatically on the next request.
+    // Sleep-mode monitor: parks on sleep_wake_gen while sleeping and waits only
+    // the remaining idle timeout when awake. When the server has been idle for
+    // sleep_after_s seconds, sets sleeping=true and logs a message. Wake-up
+    // happens automatically on the next request.
     var sleep_thread: ?std.Thread = null;
     if (config.sleep_after_s > 0) {
         server.last_request_ms.store(milliTimestamp(), .release);
@@ -8388,9 +8478,11 @@ pub fn run(config: ServerConfig) !void {
         if (sleep_thread != null) std.log.info("server: sleep mode enabled (idle timeout: {d}s)", .{config.sleep_after_s});
     }
     // The monitor only exits once the shutdown flag is set, and it runs before
-    // the errdefer that sets it, so set it here: joining first would hang.
+    // the errdefer that sets it, so set and wake here: joining first would hang.
     defer if (sleep_thread) |t| {
-        server.scheduler_shutdown.store(true, .release);
+        server.scheduler_shutdown.store(true, .seq_cst);
+        request_manager.wake();
+        server.wakeSleepMonitor();
         t.join();
     };
 
@@ -8406,14 +8498,29 @@ pub fn run(config: ServerConfig) !void {
         _ = std.posix.system.write(stderr_file.handle, msg.ptr, msg.len);
         return error.ListenError;
     };
-
-    // Set accept timeout so signal handler can interrupt the loop.
-    // Without this, accept() blocks indefinitely and Ctrl+C doesn't work on macOS.
-    const timeout = std.posix.timeval{ .sec = accept_timeout_sec, .usec = 0 };
-    std.posix.setsockopt(tcp.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
-        std.log.warn("server: failed to set accept timeout: {}", .{err});
-    };
     defer tcp.deinit(io);
+
+    // Self-pipe wakes poll() immediately on SIGINT/SIGTERM without a periodic
+    // accept timeout (std.posix.poll restarts on EINTR).
+    var shutdown_pipe: [2]std.posix.fd_t = .{ -1, -1 };
+    if (std.c.pipe(&shutdown_pipe) != 0) {
+        std.log.err("server: failed to create shutdown pipe", .{});
+        return error.ListenError;
+    }
+    defer {
+        server.shutdown_pipe_w.store(-1, .seq_cst);
+        _ = std.posix.system.close(shutdown_pipe[0]);
+        _ = std.posix.system.close(shutdown_pipe[1]);
+    }
+    setPipeFdFlags(shutdown_pipe[0]) catch {
+        std.log.err("server: failed to configure shutdown pipe read end", .{});
+        return error.ListenError;
+    };
+    setPipeFdFlags(shutdown_pipe[1]) catch {
+        std.log.err("server: failed to configure shutdown pipe write end", .{});
+        return error.ListenError;
+    };
+    server.shutdown_pipe_w.store(shutdown_pipe[1], .release);
 
     const t = getTimeComponents();
     var buf: [hdr_buf_size]u8 = undefined;
@@ -8438,11 +8545,16 @@ pub fn run(config: ServerConfig) !void {
                 _ = std.posix.system.write(stderr_file.handle, force_msg.ptr, force_msg.len);
                 std.process.exit(1);
             }
-            // First signal, write immediately (async-signal-safe)
+            // First signal, write immediately (async-signal-safe; no futexWake here).
             const shutdown_msg = "\nShutting down (Ctrl+C again to force)...\n";
             _ = std.posix.system.write(stderr_file.handle, shutdown_msg.ptr, shutdown_msg.len);
             g_server.shutdown_requested.store(true, .release);
             g_server.scheduler_shutdown.store(true, .release);
+            const wake_fd = g_server.shutdown_pipe_w.load(.acquire);
+            if (wake_fd >= 0) {
+                const byte = [1]u8{1};
+                _ = std.posix.system.write(wake_fd, &byte, byte.len);
+            }
             g_server.model.cancel();
         }
     };
@@ -8451,17 +8563,41 @@ pub fn run(config: ServerConfig) !void {
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    var old_term: std.posix.Sigaction = undefined;
+    var old_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TERM, &act, &old_term);
+    std.posix.sigaction(std.posix.SIG.INT, &act, &old_int);
+    defer {
+        // Restore handlers before the earlier defer closes shutdown_pipe.
+        server.shutdown_pipe_w.store(-1, .seq_cst);
+        std.posix.sigaction(std.posix.SIG.TERM, &old_term, null);
+        std.posix.sigaction(std.posix.SIG.INT, &old_int, null);
+    }
 
     // Accept loop, each connection handled on its own thread.
     // Reject new connections when at the concurrency limit to prevent resource exhaustion.
-    // Exit loop when graceful shutdown is requested.
+    // Exit loop when graceful shutdown is requested via shutdown_pipe.
+    var poll_fds = [2]std.posix.pollfd{
+        .{ .fd = tcp.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = shutdown_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
+    };
     while (!g_server.shutdown_requested.load(.acquire)) {
+        poll_fds[0].revents = 0;
+        poll_fds[1].revents = 0;
+        _ = std.posix.poll(&poll_fds, -1) catch |err| {
+            if (g_server.shutdown_requested.load(.acquire)) break;
+            std.log.err("Accept poll failed: {}", .{err});
+            continue;
+        };
+        if (g_server.shutdown_requested.load(.acquire) or (poll_fds[1].revents & std.posix.POLL.IN) != 0) break;
+        if ((poll_fds[0].revents & std.posix.POLL.NVAL) != 0) {
+            std.log.err("Listen socket became invalid", .{});
+            break;
+        }
+        if ((poll_fds[0].revents & std.posix.POLL.IN) == 0) continue;
         const net_stream = tcp.accept(io) catch |err| {
             if (g_server.shutdown_requested.load(.acquire)) break;
-            // Timeout is expected, allows periodic shutdown check
-            if (err == error.WouldBlock or err == error.Unexpected) continue;
+            if (err == error.WouldBlock or err == error.ConnectionAborted or err == error.Unexpected) continue;
             std.log.err("Accept failed: {}", .{err});
             continue;
         };
@@ -8499,8 +8635,10 @@ pub fn run(config: ServerConfig) !void {
         slog("\n" ++ log_time_fmt ++ " Server shutting down...\n", .{ tc.hours, tc.minutes, tc.seconds });
     }
 
-    // Stop scheduler thread before draining connections
-    server.scheduler_shutdown.store(true, .release);
+    // Stop scheduler thread and wake sleep monitor before draining connections
+    server.scheduler_shutdown.store(true, .seq_cst);
+    request_manager.wake();
+    server.wakeSleepMonitor();
     if (server.scheduler_thread) |sched_t| sched_t.join();
     server.scheduler_thread = null;
 
