@@ -639,7 +639,7 @@ pub const SafeTensorsDir = struct {
             const buf = self.repacked_u8.items[i];
             if (buf.len > release_repacked_min_bytes) {
                 pa.free(buf);
-                _ = self.repacked_u8.orderedRemove(i);
+                _ = self.repacked_u8.swapRemove(i);
             } else i += 1;
         }
         i = 0;
@@ -647,7 +647,7 @@ pub const SafeTensorsDir = struct {
             const buf = self.repacked_f32.items[i];
             if (buf.len > release_repacked_min_bytes) {
                 self.allocator.free(buf);
-                _ = self.repacked_f32.orderedRemove(i);
+                _ = self.repacked_f32.swapRemove(i);
             } else i += 1;
         }
     }
@@ -664,7 +664,7 @@ pub const SafeTensorsDir = struct {
             const buf = self.repacked_u8.items[i];
             if (@intFromPtr(buf.ptr) == addr and buf.len > release_repacked_min_bytes) {
                 pa.free(buf);
-                _ = self.repacked_u8.orderedRemove(i);
+                _ = self.repacked_u8.swapRemove(i);
                 return;
             }
             i += 1;
@@ -674,7 +674,7 @@ pub const SafeTensorsDir = struct {
             const buf = self.repacked_f32.items[i];
             if (@intFromPtr(buf.ptr) == addr and buf.len > release_repacked_min_bytes) {
                 self.allocator.free(buf);
-                _ = self.repacked_f32.orderedRemove(i);
+                _ = self.repacked_f32.swapRemove(i);
                 return;
             }
             i += 1;
@@ -2207,6 +2207,59 @@ fn dupeUnescaped(allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u
     return result;
 }
 
+/// Fixed-chunk bump allocator for read-only tokenizer strings (vocab/merges).
+/// Every allocated chunk is appended directly to `owned` so existing cleanup
+/// paths free the chunks automatically without per-token malloc/free overhead.
+const ChunkedStringSlab = struct {
+    const chunk_size: usize = 64 * 1024;
+    cur: []u8 = &.{},
+    pos: usize = 0,
+
+    fn allocSpace(self: *ChunkedStringSlab, allocator: Allocator, owned: *std.ArrayList([]u8), n: usize) ![]u8 {
+        if (n == 0) return &.{};
+        if (self.cur.len - self.pos < n) {
+            const cap = @max(chunk_size, n);
+            const chunk = try allocator.alloc(u8, cap);
+            errdefer allocator.free(chunk);
+            try owned.append(allocator, chunk);
+            self.cur = chunk;
+            self.pos = 0;
+        }
+        const out = self.cur[self.pos..][0..n];
+        self.pos += n;
+        return out;
+    }
+
+    fn dupe(self: *ChunkedStringSlab, allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
+        if (s.len == 0) return @constCast(&[_]u8{});
+        const out = try self.allocSpace(allocator, owned, s.len);
+        @memcpy(out, s);
+        return out;
+    }
+
+    fn dupeJoined(self: *ChunkedStringSlab, allocator: Allocator, owned: *std.ArrayList([]u8), a: []const u8, b: []const u8) ![]u8 {
+        const total = std.math.add(usize, a.len, b.len +| 1) catch return error.OutOfMemory;
+        if (b.len == std.math.maxInt(usize)) return error.OutOfMemory;
+        const out = try self.allocSpace(allocator, owned, total);
+        @memcpy(out[0..a.len], a);
+        out[a.len] = ' ';
+        @memcpy(out[a.len + 1 ..][0..b.len], b);
+        return out;
+    }
+
+    fn dupeUnescaped(self: *ChunkedStringSlab, allocator: Allocator, owned: *std.ArrayList([]u8), s: []const u8) ![]u8 {
+        if (std.mem.findScalar(u8, s, '\\') == null) {
+            return self.dupe(allocator, owned, s);
+        }
+        const unesc = try json_mod.jsonUnescapeOwned(allocator, s);
+        // Copy into slab when it fits? Keeping it owned directly is already
+        // free for the rare escaped token and avoids an extra copy.
+        errdefer allocator.free(unesc);
+        try owned.append(allocator, unesc);
+        return unesc;
+    }
+};
+
 // ── Minimal JSON scanner ──────────────────────────────────────────────────────
 
 /// Skip ASCII whitespace; return index of first non-WS byte.
@@ -2447,8 +2500,11 @@ fn parseShardHeader(
                 const want = std.math.mul(u64, n_elements, eb) catch return error.InvalidSafeTensors;
                 if (data_end - data_start != want) return error.InvalidSafeTensors;
             }
-            const owned_name = try dupeString(allocator, owned, name_res.val);
-            try tensors.put(owned_name, TensorEntry{
+            // Tensor names borrow directly from the mmap'd shard header JSON,
+            // which remains mapped in `shard_data` until `SafeTensorsDir.deinit`.
+            _ = allocator;
+            _ = owned;
+            try tensors.put(name_res.val, TensorEntry{
                 .shard_idx = shard_idx,
                 .data_start = std.math.cast(usize, data_start) orelse return error.InvalidSafeTensors,
                 .data_end = std.math.cast(usize, data_end) orelse return error.InvalidSafeTensors,
@@ -2988,7 +3044,8 @@ fn parseVocab(
         break :blk new;
     };
 
-    // Second pass: populate.
+    // Second pass: populate using a chunked slab to avoid ~256K tiny mallocs.
+    var slab = ChunkedStringSlab{};
     var i = try expect(json, start, '{');
     while (true) {
         i = skipWs(json, i);
@@ -3003,7 +3060,7 @@ fn parseVocab(
         {}
         if (parseU64Slice(json[id_s..i])) |id| {
             if (id < vocab_size) {
-                vocab_arr[id] = try dupeUnescaped(allocator, owned, tok_res.val);
+                vocab_arr[id] = try slab.dupeUnescaped(allocator, owned, tok_res.val);
             }
         } else |_| {}
         i = skipWs(json, i);
@@ -3027,6 +3084,7 @@ fn parseMerges(
     var list: std.ArrayList([]u8) = .empty;
     // Elements are owned by `owned`; free only the ArrayList wrapper on error.
     errdefer list.deinit(allocator);
+    var slab = ChunkedStringSlab{};
 
     while (true) {
         i = skipWs(json, i);
@@ -3036,7 +3094,7 @@ fn parseMerges(
             // String format: "a b"
             const mr = try parseString(json, i);
             i = mr.next;
-            const owned_m = try dupeString(allocator, owned, mr.val);
+            const owned_m = try slab.dupe(allocator, owned, mr.val);
             try list.append(allocator, owned_m);
         } else if (json[i] == '[') {
             // Array format: ["a", "b"], join with space
@@ -3051,12 +3109,8 @@ fn parseMerges(
             i = second.next;
             i = skipWs(json, i);
             if (i < json.len and json[i] == ']') i += 1;
-            // Join "a" + " " + "b"
-            const joined = try allocator.print("{s} {s}", .{ first.val, second.val });
-            {
-                errdefer allocator.free(joined);
-                try owned.append(allocator, joined);
-            }
+            // Join "a" + " " + "b" directly inside slab
+            const joined = try slab.dupeJoined(allocator, owned, first.val, second.val);
             try list.append(allocator, joined);
         } else {
             return error.UnexpectedToken;

@@ -24,19 +24,75 @@ pub const AppendError = error{ OutOfBlocks, OutOfMemory };
 /// failures `TieredKvCache.allocBlock` can hit (`tiered.RestoreError`).
 pub const TieredAppendError = AppendError || error{ SsdNotConfigured, SsdBlockNotSpilled, ReadError, Overflow };
 
+const u32s_per_usize: usize = @sizeOf(usize) / @sizeOf(u32);
+const min_layer_cap: usize = 8;
+const stack_layer_limit: usize = 128;
+
+/// Allocate a `[]u32` layer table backed by a `[]usize` slab whose element 0
+/// stores the usable `u32` capacity. Keeps `SeqBlockTable` layout unchanged
+/// (`view.zig`) and works even when two `BlockAllocator` instances share an
+/// allocator and table.
+fn allocLayerTable(allocator: Allocator, min_cap: usize) Allocator.Error![]u32 {
+    const n_data_words = if (min_cap == 0) 0 else (min_cap - 1) / u32s_per_usize + 1;
+    const total_words = std.math.add(usize, 1, n_data_words) catch return error.OutOfMemory;
+    const backing = try allocator.alloc(usize, total_words);
+    backing[0] = n_data_words * u32s_per_usize;
+    const data_ptr: [*]u32 = @ptrCast(backing.ptr + 1);
+    return data_ptr[0..0];
+}
+
+fn layerBacking(layer_table: []u32) []usize {
+    std.debug.assert(layer_table.len > 0);
+    const data_addr = @intFromPtr(layer_table.ptr);
+    const backing_ptr: [*]usize = @ptrFromInt(data_addr - @sizeOf(usize));
+    const cap_u32 = backing_ptr[0];
+    return backing_ptr[0 .. 1 + cap_u32 / u32s_per_usize];
+}
+
+fn layerCapacity(layer_table: []u32) usize {
+    if (layer_table.len == 0) return 0;
+    const data_addr = @intFromPtr(layer_table.ptr);
+    const backing_ptr: [*]usize = @ptrFromInt(data_addr - @sizeOf(usize));
+    return backing_ptr[0];
+}
+
+fn freeLayerTable(allocator: Allocator, layer_table: []u32) void {
+    if (layer_table.len == 0) return;
+    allocator.free(layerBacking(layer_table));
+}
+
 /// Shared helper: append one physical block from `cache` to every layer.
-/// Grows every layer table into new memory first and takes blocks only after,
-/// so a failure at any layer leaves `seq_table` untouched and every taken
-/// block back in the pool (a block freed but left in a table would be freed
-/// again by `freeSeqTable` and handed to two sequences).
+/// Reuses existing geometric capacity when available; grows only layers that
+/// are full and takes blocks only after all growths succeed, so a failure at
+/// any layer leaves `seq_table` untouched and every taken block back in the
+/// pool (a block freed but left in a table would be freed again by
+/// `freeSeqTable` and handed to two sequences).
 fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anytype) (if (@TypeOf(cache) == *PagedKvCache) AppendError else TieredAppendError)!void {
-    const new_tables = try allocator.alloc([]u32, seq_table.block_table.len);
-    defer allocator.free(new_tables);
+    const n_layers = seq_table.block_table.len;
+    var stack_tables: [stack_layer_limit][]u32 = undefined;
+    var stack_is_new: [stack_layer_limit]bool = undefined;
+    const use_stack = n_layers <= stack_layer_limit;
+    const new_tables = if (use_stack) stack_tables[0..n_layers] else try allocator.alloc([]u32, n_layers);
+    defer if (!use_stack) allocator.free(new_tables);
+    const is_new = if (use_stack) stack_is_new[0..n_layers] else try allocator.alloc(bool, n_layers);
+    defer if (!use_stack) allocator.free(is_new);
+
     var grown: usize = 0;
-    errdefer for (new_tables[0..grown]) |t| allocator.free(t);
-    for (seq_table.block_table, new_tables) |old, *t| {
-        t.* = try allocator.alloc(u32, old.len + 1);
-        @memcpy(t.*[0..old.len], old);
+    errdefer for (0..grown) |i| {
+        if (is_new[i]) freeLayerTable(allocator, new_tables[i]);
+    };
+    for (seq_table.block_table, new_tables, is_new) |old, *t, *allocated| {
+        const cap = layerCapacity(old);
+        if (old.len < cap) {
+            t.* = old.ptr[0 .. old.len + 1];
+            allocated.* = false;
+        } else {
+            const next_cap = if (cap == 0) min_layer_cap else std.math.mul(usize, cap, 2) catch (std.math.add(usize, old.len, 1) catch return error.OutOfMemory);
+            const fresh = try allocLayerTable(allocator, next_cap);
+            if (old.len > 0) @memcpy(fresh.ptr[0..old.len], old);
+            t.* = fresh.ptr[0 .. old.len + 1];
+            allocated.* = true;
+        }
         grown += 1;
     }
 
@@ -54,8 +110,8 @@ fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anyty
         taken += 1;
     }
 
-    for (seq_table.block_table, new_tables) |*layer_table, t| {
-        if (layer_table.len > 0) allocator.free(layer_table.*);
+    for (seq_table.block_table, new_tables, is_new) |*layer_table, t, allocated| {
+        if (allocated and layer_table.len > 0) freeLayerTable(allocator, layer_table.*);
         layer_table.* = t;
     }
     seq_table.seq_len += cache.block_size;
@@ -65,7 +121,7 @@ fn appendBlockImpl(allocator: Allocator, seq_table: *SeqBlockTable, cache: anyty
 /// a repeated `freeSeqTable` is a no-op instead of a double free.
 fn freeSeqTableImpl(allocator: Allocator, seq_table: *SeqBlockTable) void {
     for (seq_table.block_table) |layer_table| {
-        if (layer_table.len > 0) allocator.free(layer_table);
+        freeLayerTable(allocator, layer_table);
     }
     allocator.free(seq_table.block_table);
     seq_table.* = .{ .block_table = &.{} };

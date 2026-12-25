@@ -870,8 +870,8 @@ pub const GGUFFile = struct {
                     }
                     return .{ .val = .{ .array_u32 = ids }, .len = pos - off };
                 }
-                // Skip other non-string arrays
-                for (0..arr_len) |_| {
+                // Skip other non-string arrays in O(1).
+                if (arr_len > 0) {
                     const elem_size: usize = switch (arr_type) {
                         .uint8, .int8, .bool_type => 1,
                         .uint16, .int16 => 2,
@@ -879,8 +879,9 @@ pub const GGUFFile = struct {
                         .uint64, .int64, .float64 => 8,
                         else => return error.UnsupportedGGUFVersion,
                     };
-                    if (self.file_size < elem_size or pos > self.file_size - elem_size) return error.OffsetOutOfBounds;
-                    pos = std.math.add(usize, pos, elem_size) catch return error.OffsetOutOfBounds;
+                    const total_bytes = std.math.mul(usize, arr_len, elem_size) catch return error.OffsetOutOfBounds;
+                    if (self.file_size < total_bytes or pos > self.file_size - total_bytes) return error.OffsetOutOfBounds;
+                    pos += total_bytes;
                 }
                 return .{ .val = .{ .uint32 = 0 }, .len = pos - off };
             },
@@ -906,10 +907,15 @@ pub const GGUFFile = struct {
         off += 8;
         if (metadata_kv_count > max_metadata_kv_count) return error.TooManyMetadataKeys;
 
-        // Parse metadata
+        // Pre-size both hashmaps to avoid incremental rehashes during open.
+        if (metadata_kv_count > 0) try self.metadata.ensureTotalCapacity(@intCast(metadata_kv_count));
+        if (self.tensor_count > 0) try self.tensors.ensureTotalCapacity(@intCast(self.tensor_count));
+
+        // Parse metadata (keys borrow from self.data(), which outlives GGUFFile
+        // and extra_shards mappings).
         for (0..@intCast(metadata_kv_count)) |_| {
             const key_info = try self.readString(off);
-            const key = try self.own(key_info.str);
+            const key = key_info.str;
             off = std.math.add(usize, off, key_info.len) catch return error.OffsetOutOfBounds;
             const val_result = try self.readMetaValue(off);
             off = std.math.add(usize, off, val_result.len) catch return error.OffsetOutOfBounds;
@@ -923,10 +929,10 @@ pub const GGUFFile = struct {
             }
         }
 
-        // Parse tensor infos
+        // Parse tensor infos (names borrow from self.data() / extra_shards).
         for (0..@intCast(self.tensor_count)) |_| {
             const name_info = try self.readString(off);
-            const name = try self.own(name_info.str);
+            const name = name_info.str;
             off = std.math.add(usize, off, name_info.len) catch return error.OffsetOutOfBounds;
 
             const n_dims = try self.readU32(off);

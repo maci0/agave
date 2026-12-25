@@ -81,6 +81,40 @@ fn copyContinuation(hist: []const u32, cont_pos: usize, max_draft: usize, out: [
     return n_out;
 }
 
+/// Find the continuation index of the longest suffix match (length in `[min_n, max_n]`)
+/// between the tail of `query` and an earlier position in `hist` in a single
+/// backward pass. Recency breaks ties within the same match length.
+/// `self_match_excluded`: when true (`hist` aliases `query`), skips the final
+/// position `hist.len - 1` (already excluded since `end <= hist.len - 2`).
+fn findLongestContinuation(hist: []const u32, query: []const u32, min_n: usize, max_n: usize) ?struct { cont_pos: usize, match_len: usize } {
+    if (hist.len < min_n + 1 or query.len < min_n) return null;
+    const cap_n = @min(max_n, @min(query.len, hist.len - 1));
+    const last = query[query.len - 1];
+    const prev = query[query.len - 2];
+
+    var best_len: usize = 0;
+    var best_cont: usize = 0;
+    // end is the index in hist aligned with query[query.len - 1].
+    // Need end + 1 < hist.len (continuation exists) and end + 1 >= min_n.
+    var pos: usize = hist.len - 1;
+    while (pos > min_n - 1) {
+        const end = std.mem.findScalarLast(u32, hist[min_n - 1 .. pos], last) orelse break;
+        const abs_end = (min_n - 1) + end;
+        pos = abs_end;
+        if (hist[abs_end - 1] != prev) continue;
+        var m: usize = 2;
+        const limit = @min(cap_n, abs_end + 1);
+        while (m < limit and hist[abs_end - m] == query[query.len - 1 - m]) : (m += 1) {}
+        if (m >= min_n and m > best_len) {
+            best_len = m;
+            best_cont = abs_end + 1;
+            if (m == cap_n) break;
+        }
+    }
+    if (best_len == 0) return null;
+    return .{ .cont_pos = best_cont, .match_len = best_len };
+}
+
 /// N-gram proposal state. Maintains a ring buffer of generated tokens.
 pub const NgramState = struct {
     history: [history_capacity]u32 = undefined,
@@ -98,16 +132,8 @@ pub const NgramState = struct {
         std.debug.assert(self.len <= self.history.len);
 
         const hist = self.history[0..self.len];
-        // Try longest n-gram first (greedy, longer match = better prediction)
-        const max_n = @min(max_ngram, self.len - 1);
-        var n: usize = max_n;
-        while (n >= min_ngram) : (n -= 1) {
-            const pattern = hist[self.len - n ..];
-            if (findLatestContinuation(hist, pattern)) |cont_pos| {
-                return copyContinuation(hist, cont_pos, max_draft, out);
-            }
-        }
-        return 0;
+        const match = findLongestContinuation(hist, hist, min_ngram, max_ngram) orelse return 0;
+        return copyContinuation(hist, match.cont_pos, max_draft, out);
     }
 };
 
@@ -119,8 +145,7 @@ pub const NgramState = struct {
 /// Inspired by llama.cpp ngram-mod (PR #19164): a shared pool means concurrent
 /// requests on similar content benefit from each other's history for free.
 ///
-/// Thread-safety: guarded by a `std.atomic.Mutex` spinlock around a
-/// ring-buffer push or a snapshot memcpy.
+/// Thread-safety: guarded by a `std.atomic.Mutex` spinlock.
 ///
 /// Not on a token hot path today: `--serve --spec-mode ngram` creates
 /// `global_pool` but server slots never speculate, so they only `clear` it,
@@ -164,36 +189,18 @@ pub const SharedNgramPool = struct {
     /// `tail` is the most recent tokens (the n-gram query); writes into `out`.
     /// Returns number of tokens proposed (0 if no match).
     ///
-    /// The lock is held only for the memcpy snapshot, the O(hist × ngram_levels)
-    /// search runs outside the lock so concurrent server slots do not spin waiting.
+    /// Runs the single-pass search directly on the pool history under the
+    /// spinlock to avoid a 32 KiB stack snapshot copy on every call.
     pub fn propose(self: *SharedNgramPool, tail: []const u32, max_draft: usize, out: []u32) usize {
         if (tail.len < min_ngram or max_draft == 0) return 0;
 
-        // Snapshot under the lock; the array is small (pool_capacity * 4 bytes = 32 KB).
-        var hist_snap: [pool_capacity]u32 = undefined;
-        var snap_len: usize = 0;
-        {
-            self.lock();
-            snap_len = self.len;
-            if (snap_len > 0) @memcpy(hist_snap[0..snap_len], self.history[0..snap_len]);
-            self.unlock();
-        }
+        self.lock();
+        defer self.unlock();
+        if (self.len < min_ngram + 1) return 0;
 
-        if (snap_len < min_ngram + 1) return 0;
-
-        const hist = hist_snap[0..snap_len];
-        // snap_len - 1: need ≥1 token after a match to draft from.
-        const max_n = @min(max_ngram, @min(tail.len, snap_len - 1));
-        var n: usize = max_n;
-        while (n >= min_ngram) : (n -= 1) {
-            const pat = tail[tail.len - n ..];
-            // Tail is an external query; every alignment with ≥1 continuation
-            // token is a valid match (no self-match exclusion needed here).
-            if (findLatestContinuation(hist, pat)) |cont_pos| {
-                return copyContinuation(hist, cont_pos, max_draft, out);
-            }
-        }
-        return 0;
+        const hist = self.history[0..self.len];
+        const match = findLongestContinuation(hist, tail, min_ngram, max_ngram) orelse return 0;
+        return copyContinuation(hist, match.cont_pos, max_draft, out);
     }
 };
 
@@ -205,7 +212,7 @@ pub var global_pool: ?SharedNgramPool = null;
 /// vLLM-style suffix decoding (https://docs.vllm.ai/en/latest/features/speculative_decoding/suffix/):
 /// - Maintains a per-request token history (10k tokens)
 /// - Finds the LONGEST suffix of the current context that exists earlier in the history
-/// - Longer matches → deeper speculation (up to `max_k`)
+/// - Longer matches -> deeper speculation (up to `max_k`)
 /// - No draft model required; zero overhead beyond cache lookups
 ///
 /// Dynamic depth: k = `max_k` * min(1, quality + 0.2) where quality ramps 0 at
@@ -215,16 +222,56 @@ pub const SuffixState = struct {
     const min_suffix: usize = 2; // minimum suffix length to attempt
     const max_suffix: usize = 32; // maximum suffix length to search
     const default_max_k: usize = 96; // vLLM default max tree depth
+    const hash_buckets: usize = 2048; // power of two
+    const hash_mask: usize = hash_buckets - 1;
+    const max_chain_probes: usize = 512;
 
     history: []u32,
+    /// Open-chaining bigram index: `head[hash2(tok[i-1], tok[i])]` holds the
+    /// latest end index `i`, and `prev[i]` links to the preceding occurrence.
+    head: []i32,
+    prev: []i32,
     len: usize = 0,
     max_k: usize = default_max_k,
     allocator: std.mem.Allocator,
 
-    /// Allocate the suffix token cache (cache_capacity entries). Caller owns the result.
+    inline fn hashBigram(a: u32, b: u32) usize {
+        const h = (a *% 0x9E3779B1) ^ (b *% 0x85EBCA77);
+        return @as(usize, h ^ (h >> 16)) & hash_mask;
+    }
+
+    fn indexEnd(self: *SuffixState, end: usize) void {
+        if (end == 0) {
+            self.prev[0] = -1;
+            return;
+        }
+        const bucket = hashBigram(self.history[end - 1], self.history[end]);
+        self.prev[end] = self.head[bucket];
+        self.head[bucket] = @intCast(end);
+    }
+
+    fn rebuildIndex(self: *SuffixState) void {
+        @memset(self.head, -1);
+        @memset(self.prev, -1);
+        for (1..self.len) |end| {
+            self.indexEnd(end);
+        }
+    }
+
+    /// Allocate the suffix token cache (cache_capacity entries) and its bigram index.
+    /// Caller owns the result.
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!SuffixState {
+        const history = try allocator.alloc(u32, cache_capacity);
+        errdefer allocator.free(history);
+        const head = try allocator.alloc(i32, hash_buckets);
+        errdefer allocator.free(head);
+        const prev = try allocator.alloc(i32, cache_capacity);
+        @memset(head, -1);
+        @memset(prev, -1);
         return SuffixState{
-            .history = try allocator.alloc(u32, cache_capacity),
+            .history = history,
+            .head = head,
+            .prev = prev,
             .allocator = allocator,
         };
     }
@@ -234,35 +281,62 @@ pub const SuffixState = struct {
     pub fn deinit(self: *SuffixState) void {
         if (self.history.len == 0) return;
         @memset(self.history, 0);
+        @memset(self.head, 0);
+        @memset(self.prev, 0);
         self.allocator.free(self.history);
+        self.allocator.free(self.head);
+        self.allocator.free(self.prev);
         self.history = &.{};
+        self.head = &.{};
+        self.prev = &.{};
         self.len = 0;
     }
 
     /// Add a generated token to the suffix cache.
     pub fn push(self: *SuffixState, token: u32) void {
+        const compacted = self.len >= self.history.len;
         historyPush(self.history, &self.len, token);
+        if (compacted) {
+            self.rebuildIndex();
+        } else {
+            self.indexEnd(self.len - 1);
+        }
     }
 
     /// Propose up to `max_draft` tokens using suffix matching.
     /// Returns both the number proposed AND the effective match length
-    /// (used to compute dynamic k: longer match → more draft tokens).
+    /// (used to compute dynamic k: longer match -> more draft tokens).
     fn proposeWithDepth(self: *const SuffixState, max_draft: usize, out: []u32) struct { n: usize, match_len: usize } {
         if (self.len < min_suffix + 1 or max_draft == 0) return .{ .n = 0, .match_len = 0 };
         std.debug.assert(self.len <= self.history.len);
 
         const hist = self.history[0..self.len];
-
-        // Try longest suffix first (dynamic: longer match → more tokens proposed)
         const max_n = @min(max_suffix, self.len - 1);
-        var n: usize = max_n;
-        while (n >= min_suffix) : (n -= 1) {
-            const suffix = hist[self.len - n ..];
-            if (findLatestContinuation(hist, suffix)) |cont_pos| {
-                return .{ .n = copyContinuation(hist, cont_pos, max_draft, out), .match_len = n };
+        const last = hist[self.len - 1];
+        const prev_tok = hist[self.len - 2];
+
+        const bucket = hashBigram(prev_tok, last);
+        var cur = self.head[bucket];
+        var best_len: usize = 0;
+        var best_cont: usize = 0;
+        var probes: usize = 0;
+        while (cur >= 0 and probes < max_chain_probes) : (probes += 1) {
+            const end: usize = @intCast(cur);
+            cur = self.prev[end];
+            // Skip self-match at the tail and positions too short for min_suffix.
+            if (end >= self.len - 1 or end < min_suffix - 1) continue;
+            if (hist[end] != last or hist[end - 1] != prev_tok) continue;
+            var m: usize = 2;
+            const limit = @min(max_n, end + 1);
+            while (m < limit and hist[end - m] == hist[self.len - 1 - m]) : (m += 1) {}
+            if (m >= min_suffix and m > best_len) {
+                best_len = m;
+                best_cont = end + 1;
+                if (m == max_n) break;
             }
         }
-        return .{ .n = 0, .match_len = 0 };
+        if (best_len == 0) return .{ .n = 0, .match_len = 0 };
+        return .{ .n = copyContinuation(hist, best_cont, max_draft, out), .match_len = best_len };
     }
 
     /// Propose tokens and compute dynamic speculation depth.

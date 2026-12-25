@@ -92,9 +92,10 @@ pub const SpecState = struct {
     /// `vocab_size` alone, so `k == 0` still returns memory the caller must
     /// release. Track success with a flag, not with `state.k > 0`.
     pub fn init(allocator: std.mem.Allocator, k: u32, vocab_size: u32) std.mem.Allocator.Error!SpecState {
-        const n_log_probs = std.math.mul(usize, max_draft_tokens, vocab_size) catch return error.OutOfMemory;
-        const draft_log_probs = try allocator.alloc(f32, n_log_probs);
-        errdefer allocator.free(draft_log_probs);
+        const slots = @min(@as(usize, k), max_draft_tokens);
+        const n_log_probs = std.math.mul(usize, slots, vocab_size) catch return error.OutOfMemory;
+        const draft_log_probs: []f32 = if (n_log_probs > 0) try allocator.alloc(f32, n_log_probs) else &.{};
+        errdefer if (draft_log_probs.len > 0) allocator.free(draft_log_probs);
         const sampling_buf = try allocator.alloc(f32, vocab_size);
         return .{
             .k = k,
@@ -818,7 +819,8 @@ pub fn verifyDDTree(
 
     if (builder.n_nodes == 0) return .{ .accepted = 0, .next_token = last_accepted_token };
 
-    const tree = builder.compile(@intCast(pre_draft_pos));
+    var tree: ddtree.CompiledTree = undefined;
+    builder.compileInto(@intCast(pre_draft_pos), &tree);
 
     batch: {
         var aug_ids: [ddtree.max_budget + 1]u32 = undefined;
@@ -828,19 +830,19 @@ pub fn verifyDDTree(
 
         aug_ids[0] = last_accepted_token;
         aug_pos[0] = @intCast(pre_draft_pos);
-        @memset(&aug_masks[0], 0);
+        aug_masks[0] = @splat(0);
         aug_masks[0][0] = 1;
 
         for (0..tree.n_nodes) |i| {
             aug_ids[i + 1] = tree.input_ids[i];
             aug_pos[i + 1] = tree.position_ids[i] + 1;
-            @memset(&aug_masks[i + 1], 0);
-            aug_masks[i + 1][0] = 1;
-            for (0..tree.n_nodes) |j| {
-                if (ddtree.CompiledTree.isAncestor(tree.ancestor_masks[i], j)) {
-                    const shifted = j + 1;
-                    aug_masks[i + 1][shifted / 64] |= @as(u64, 1) << @as(u6, @truncate(shifted));
-                }
+            const src = tree.ancestor_masks[i];
+            // Shift all 512 ancestor bits left by 1 and set bit 0 for root token.
+            // Safe because builder.budget <= max_budget - 1 keeps bit 511 zero.
+            var carry: u64 = 1;
+            inline for (0..8) |w| {
+                aug_masks[i + 1][w] = (src[w] << 1) | carry;
+                carry = src[w] >> 63;
             }
         }
 
@@ -1522,7 +1524,7 @@ test "SpecState init owns its buffers even when k is zero" {
     var s = try SpecState.init(std.testing.allocator, 0, 100);
     defer s.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), s.k);
-    try std.testing.expectEqual(max_draft_tokens * 100, s.draft_log_probs.len);
+    try std.testing.expectEqual(@as(usize, 0), s.draft_log_probs.len);
     try std.testing.expectEqual(@as(usize, 100), s.sampling_buf.len);
 }
 

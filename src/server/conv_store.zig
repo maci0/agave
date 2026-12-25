@@ -138,6 +138,38 @@ fn ensureParent(path: []const u8) !void {
     try mkdirP(parent);
 }
 
+const purge_interval_ms: i64 = 60_000;
+var purge_cache_mu: std.atomic.Mutex = .unlocked;
+var purge_cache_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+var purge_cache_path_len: usize = 0;
+var purge_cache_mono_ms: i64 = 0;
+var purge_cache_valid: bool = false;
+
+fn maybePurgeExpiredDeletedSnapshots(path: []const u8, force: bool) void {
+    const now_mono = sim_clock.monoMilli();
+    if (!force) {
+        while (!purge_cache_mu.tryLock()) std.atomic.spinLoopHint();
+        const fresh = purge_cache_valid and
+            path.len == purge_cache_path_len and
+            std.mem.eql(u8, purge_cache_path[0..purge_cache_path_len], path) and
+            now_mono >= purge_cache_mono_ms and
+            (now_mono - purge_cache_mono_ms) < purge_interval_ms;
+        purge_cache_mu.unlock();
+        if (fresh) return;
+    }
+    purgeExpiredDeletedSnapshots(path);
+    while (!purge_cache_mu.tryLock()) std.atomic.spinLoopHint();
+    if (path.len <= purge_cache_path.len) {
+        @memcpy(purge_cache_path[0..path.len], path);
+        purge_cache_path_len = path.len;
+        purge_cache_mono_ms = now_mono;
+        purge_cache_valid = true;
+    } else {
+        purge_cache_valid = false;
+    }
+    purge_cache_mu.unlock();
+}
+
 /// Serialize `convs` and atomically replace `path`.
 pub fn save(
     allocator: Allocator,
@@ -147,9 +179,9 @@ pub fn save(
     convs: []const ConvView,
 ) !void {
     // A long-running server may never load again, so the retention purge
-    // cannot wait for the next restart: every save is the next moment
-    // erased content's deadline can be enforced.
-    purgeExpiredDeletedSnapshots(path);
+    // cannot wait for the next restart: rate-limited to once per 60s per path
+    // so per-turn saves avoid 8 statx syscalls while keeping 24h retention.
+    maybePurgeExpiredDeletedSnapshots(path, false);
     ensureParent(path) catch |err| {
         std.log.err("conversation store: could not create parent directory for {s}: {}", .{ path, err });
         return err;
@@ -169,15 +201,18 @@ pub fn encode(
     convs: []const ConvView,
 ) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    // Pre-size to avoid log-growth reallocs and copies: 64MiB store cap,
-    // title/content escapes expand at most 6x.
+    errdefer {
+        @memset(buf.items, 0);
+        buf.deinit(allocator);
+    }
+    // Reserve ~1.125x raw size instead of 6x worst-case so 10 MiB history does
+    // not allocate 60 MiB transiently; appendEscaped grows on demand.
     var estimated: usize = 256;
     for (convs) |conv| {
-        estimated += conv.title.len * 6 + 64;
+        estimated +|= conv.title.len +| (conv.title.len >> 3) +| 64;
         for (conv.messages) |msg| {
-            estimated += msg.content.len * 6 + 64;
-            if (msg.tool_call_id) |tcid| estimated += tcid.len * 6 + 32;
+            estimated +|= msg.content.len +| (msg.content.len >> 3) +| 64;
+            if (msg.tool_call_id) |tcid| estimated +|= tcid.len +| (tcid.len >> 3) +| 32;
         }
     }
     try buf.ensureTotalCapacity(allocator, estimated);
@@ -187,9 +222,6 @@ pub fn encode(
         format_version, active_id, next_id,
     });
 
-    // Write escapes directly into `buf` after reserving worst-case 6x.
-    // `jsonEscape` allocated a temp copy per string; the pre-reserved
-    // capacity makes a direct append avoid that alloc+copy entirely.
     for (convs, 0..) |conv, ci| {
         if (ci > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"id\":");
@@ -223,57 +255,85 @@ pub fn encode(
     return buf.toOwnedSlice(allocator);
 }
 
-/// Append `src` JSON-escaped to `buf`, writing exactly the escaped bytes.
-/// Falls back to `json.jsonEscape` when the pre-reserved capacity is
-/// insufficient (should not happen after `encode`'s estimate, but safe).
+inline fn jsonEscapeByte(c: u8) ?[]const u8 {
+    return switch (c) {
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        0x08 => "\\b",
+        0x0C => "\\f",
+        0x00 => "\\u0000",
+        0x01 => "\\u0001",
+        0x02 => "\\u0002",
+        0x03 => "\\u0003",
+        0x04 => "\\u0004",
+        0x05 => "\\u0005",
+        0x06 => "\\u0006",
+        0x07 => "\\u0007",
+        0x0B => "\\u000b",
+        0x0E => "\\u000e",
+        0x0F => "\\u000f",
+        0x10 => "\\u0010",
+        0x11 => "\\u0011",
+        0x12 => "\\u0012",
+        0x13 => "\\u0013",
+        0x14 => "\\u0014",
+        0x15 => "\\u0015",
+        0x16 => "\\u0016",
+        0x17 => "\\u0017",
+        0x18 => "\\u0018",
+        0x19 => "\\u0019",
+        0x1A => "\\u001a",
+        0x1B => "\\u001b",
+        0x1C => "\\u001c",
+        0x1D => "\\u001d",
+        0x1E => "\\u001e",
+        0x1F => "\\u001f",
+        else => null,
+    };
+}
+
+/// Append `src` JSON-escaped to `buf` in a single pass, copying contiguous
+/// safe ASCII runs directly and replacing invalid UTF-8 with U+FFFD.
 fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8) !void {
-    // Cheap path: no specials → copy verbatim without scanning for UTF-8 validity.
-    // `jsonEscape` also handles invalid UTF-8; detect that via its step logic
-    // by falling through to the alloc path when any byte needs escaping.
-    var needs_escape = false;
-    for (src) |c| {
-        if (c < 0x20 or c == '"' or c == '\\') {
-            needs_escape = true;
-            break;
-        }
-    }
-    if (!needs_escape) {
-        // Still need to validate UTF-8 exactly like jsonEscape does.
-        var i: usize = 0;
+    const utf8_replacement = "\xef\xbf\xbd";
+    var i: usize = 0;
+    while (i < src.len) {
+        const start = i;
         while (i < src.len) {
-            const seq_len = std.unicode.utf8ByteSequenceLength(src[i]) catch {
-                needs_escape = true;
-                break;
-            };
-            if (i + seq_len > src.len) {
-                needs_escape = true;
+            const c = src[i];
+            if (c >= 0x20 and c < 0x80 and c != '"' and c != '\\') {
+                i += 1;
+            } else {
                 break;
             }
-            if (!std.unicode.utf8ValidateSlice(src[i..][0..seq_len])) {
-                needs_escape = true;
-                break;
-            }
-            i += seq_len;
         }
-        if (!needs_escape) {
-            try buf.appendSlice(allocator, src);
-            return;
+        if (i > start) {
+            try buf.appendSlice(allocator, src[start..i]);
+            if (i >= src.len) break;
         }
+        const c = src[i];
+        if (jsonEscapeByte(c)) |rep| {
+            try buf.appendSlice(allocator, rep);
+            i += 1;
+            continue;
+        }
+        // Non-ASCII byte: validate UTF-8 sequence, replace invalid with U+FFFD.
+        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            try buf.appendSlice(allocator, utf8_replacement);
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > src.len or !std.unicode.utf8ValidateSlice(src[i..][0..seq_len])) {
+            try buf.appendSlice(allocator, utf8_replacement);
+            i += 1;
+            continue;
+        }
+        try buf.appendSlice(allocator, src[i..][0..seq_len]);
+        i += seq_len;
     }
-    // Escape step-by-step into `buf` using its pre-reserved capacity (see
-    // encode's 6x estimate). `jsonEscapeInto` writes into a fixed slice and
-    // returns null when the escaped form does not fit; fall back to the
-    // allocating `jsonEscape` then. jsonEscapeInto's step logic is the same
-    // as jsonEscape's, so output is byte-identical.
-    if (buf.capacity - buf.items.len >= src.len * 6) {
-        const dst = buf.allocatedSlice()[buf.items.len..buf.capacity];
-        const written = json.jsonEscapeInto(dst, src) orelse unreachable;
-        buf.items.len += written.len;
-        return;
-    }
-    const esc = try json.jsonEscape(allocator, src);
-    defer if (esc.ptr != src.ptr) allocator.free(esc);
-    try buf.appendSlice(allocator, esc);
 }
 
 /// Load a store from `path`. FileNotFound if missing. Quarantines a corrupt
@@ -282,7 +342,7 @@ fn appendEscaped(allocator: Allocator, buf: *std.ArrayList(u8), src: []const u8)
 /// live file left in place. OutOfMemory and I/O errors leave the live file in
 /// place (error.QuarantineFailed if a corrupt file could not be preserved).
 pub fn load(allocator: Allocator, path: []const u8) !Snapshot {
-    purgeExpiredDeletedSnapshots(path);
+    maybePurgeExpiredDeletedSnapshots(path, true);
     purgeOrphanedTmps(path);
     restrictToOwner(path);
     const data = readFile(allocator, path) catch |err| {

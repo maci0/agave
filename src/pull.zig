@@ -980,12 +980,6 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
         return PullError.HttpRequestFailed;
     };
 
-    // Cap the listing body while reading. Checking length after
-    // `toOwnedSlice` still allocated the full payload (CWE-400).
-    const cap = max_api_response_size + 1;
-    const buf = try allocator.alloc(u8, cap);
-    defer allocator.free(buf);
-
     var redirect_buf: [8 * 1024]u8 = undefined;
     var response = req.receiveHead(&redirect_buf) catch |err| {
         eprint("Error: HTTP request failed: {}\n", .{err});
@@ -998,18 +992,6 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
         return PullError.HttpRequestFailed;
     }
 
-    var transfer_buf: [64 * 1024]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    var writer: std.Io.Writer = .fixed(buf);
-    _ = reader.streamRemaining(&writer) catch |err| {
-        if (err == error.WriteFailed) {
-            eprint("Error: API response exceeds {d} bytes\n", .{max_api_response_size});
-        } else {
-            eprint("Error: HTTP request failed after {d}s without completing: {}\n", .{ api_stall_timeout_sec, err });
-        }
-        return PullError.HttpRequestFailed;
-    };
-
     switch (response.head.status) {
         .ok => {},
         .not_found => return PullError.RepoNotFound,
@@ -1020,12 +1002,31 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
         },
     }
 
-    if (writer.end > max_api_response_size) {
-        eprint("Error: API response exceeds {d} bytes\n", .{max_api_response_size});
-        return PullError.HttpRequestFailed;
+    // Stream into a small growable buffer while enforcing `max_api_response_size`
+    // before appending so oversized responses abort early without a 10 MiB upfront alloc (CWE-400).
+    const initial_api_buf_cap: usize = 4 * 1024;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, initial_api_buf_cap);
+    defer out.deinit();
+
+    var transfer_buf: [64 * 1024]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+    var chunk: [16 * 1024]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = reader.readSliceShort(&chunk) catch |err| {
+            eprint("Error: HTTP request failed after {d}s without completing: {}\n", .{ api_stall_timeout_sec, err });
+            return PullError.HttpRequestFailed;
+        };
+        if (n == 0) break;
+        if (n > max_api_response_size or total > max_api_response_size - n) {
+            eprint("Error: API response exceeds {d} bytes\n", .{max_api_response_size});
+            return PullError.HttpRequestFailed;
+        }
+        out.writer.writeAll(chunk[0..n]) catch return Allocator.Error.OutOfMemory;
+        total += n;
     }
 
-    return allocator.dupe(u8, buf[0..writer.end]);
+    return out.toOwnedSlice();
 }
 
 // ── Cache layout & file system helpers ───────────────────────────────────────

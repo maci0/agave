@@ -304,41 +304,45 @@ fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usi
             n_required += 1;
         }
     }
+    var props: [max_tool_arg_properties]Member = undefined;
+    var prop_values: [max_tool_arg_properties]?[]const u8 = @splat(null);
+    var n_props: usize = 0;
+    var overflow = false;
     var pit = ObjectIterator.init(props_obj);
     while (pit.next()) |prop| {
-        const pname = prop.key;
-        const ptype = stringMemberOf(prop.value, "type");
-        var ait = ObjectIterator.init(args_obj);
-        var found: ?[]const u8 = null;
-        while (ait.next()) |member| {
-            if (rawKeyEql(member.key, pname)) found = member.value;
+        if (n_props >= max_tool_arg_properties) {
+            overflow = true;
+            break;
         }
+        props[n_props] = prop;
+        n_props += 1;
+    }
+    if (overflow) return true;
+
+    // Single pass over args_obj: last duplicate key wins (matching prior loop).
+    var ait = ObjectIterator.init(args_obj);
+    while (ait.next()) |member| {
         for (required_names[0..n_required], 0..) |rname, ri| {
-            if (rawKeyEql(rname, pname) and found != null) required_seen[ri] = true;
+            if (rawKeyEql(member.key, rname)) required_seen[ri] = true;
         }
-        if (found) |fvalue| {
-            if (!valueInEnum(fvalue, prop.value)) return false;
-            if (ptype) |tname| {
-                if (!valueMatchesType(fvalue, tname)) return false;
-                if (std.mem.eql(u8, tname, "object") and fvalue.len > 0 and fvalue[0] == '{') {
-                    if (!nestedObjectConforms(fvalue, prop.value, depth + 1)) return false;
-                }
+        for (props[0..n_props], 0..) |prop, pi| {
+            if (rawKeyEql(member.key, prop.key)) {
+                prop_values[pi] = member.value;
             }
         }
     }
-    // Required names naming no property still gate: a required field the
-    // schema never describes is still required.
-    for (required_names[0..n_required], 0..) |rname, ri| {
-        if (required_seen[ri]) continue;
-        var ait2 = ObjectIterator.init(args_obj);
-        var present = false;
-        while (ait2.next()) |member| {
-            if (rawKeyEql(member.key, rname)) {
-                present = true;
-                break;
+    for (props[0..n_props], 0..) |prop, pi| {
+        const fvalue = prop_values[pi] orelse continue;
+        if (!valueInEnum(fvalue, prop.value)) return false;
+        if (stringMemberOf(prop.value, "type")) |tname| {
+            if (!valueMatchesType(fvalue, tname)) return false;
+            if (std.mem.eql(u8, tname, "object") and fvalue.len > 0 and fvalue[0] == '{') {
+                if (!nestedObjectConforms(fvalue, prop.value, depth + 1)) return false;
             }
         }
-        if (!present) return false;
+    }
+    for (required_seen[0..n_required]) |was_seen| {
+        if (!was_seen) return false;
     }
     return true;
 }
@@ -364,13 +368,15 @@ fn nestedObjectConforms(args_obj: []const u8, schema_obj: []const u8, depth: usi
 pub fn toolArgsConforming(args_obj: []const u8, parameters_json: []const u8) bool {
     if (args_obj.len == 0 or args_obj[0] != '{') return true;
     const props_obj = memberOf(parameters_json, "properties") orelse return true;
-    // Count declared properties: past the cap this pass gives up (true)
+    // Index declared properties once: past the cap this pass gives up (true)
     // rather than walking a caller-sized schema on every model token.
-    var count: usize = 0;
-    var cit = ObjectIterator.init(props_obj);
-    while (cit.next()) |_| {
-        count += 1;
-        if (count > max_tool_arg_properties) return true;
+    var props: [max_tool_arg_properties]Member = undefined;
+    var n_props: usize = 0;
+    var pit = ObjectIterator.init(props_obj);
+    while (pit.next()) |prop| {
+        if (n_props >= max_tool_arg_properties) return true;
+        props[n_props] = prop;
+        n_props += 1;
     }
     // Required names, and whether extras are forbidden at the top level.
     var required_names: [max_tool_arg_properties][]const u8 = undefined;
@@ -399,8 +405,7 @@ pub fn toolArgsConforming(args_obj: []const u8, parameters_json: []const u8) boo
         }
         // Locate the declared property this member names, if any.
         var declared: ?Member = null;
-        var pit = ObjectIterator.init(props_obj);
-        while (pit.next()) |prop| {
+        for (props[0..n_props]) |prop| {
             if (rawKeyEql(member.key, prop.key)) {
                 declared = prop;
                 break;
@@ -733,21 +738,346 @@ pub fn extractLastMessage(json: []const u8) ?[]const u8 {
     return last;
 }
 
+fn parseRawFloat(raw: []const u8) ?f32 {
+    if (raw.len == 0 or raw.len > max_json_number_chars) return null;
+    for (raw) |c| {
+        if (!isJsonNumberChar(c)) return null;
+    }
+    const v = std.fmt.parseFloat(f32, raw) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+fn parseRawInt(raw: []const u8) ?usize {
+    if (raw.len == 0 or raw.len > max_json_number_chars) return null;
+    for (raw) |c| {
+        if (!isJsonNumberChar(c)) return null;
+    }
+    if (std.fmt.parseInt(usize, raw, 10)) |v| return v else |_| {}
+    const v = std.fmt.parseFloat(f64, raw) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > max_exact_f64_int) return null;
+    const truncated = @floor(v);
+    if (truncated != v) return null;
+    return @intFromFloat(truncated);
+}
+
+fn stripJsonQuotes(raw: []const u8) ?[]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+    return raw[1 .. raw.len - 1];
+}
+
+fn parseStopValue(result: *SamplingParams, val: []const u8) void {
+    if (stripJsonQuotes(val)) |stop_str| {
+        if (stop_str.len > 0) {
+            result.setStopSeq(0, stop_str);
+            result.n_stop = 1;
+        }
+    } else if (val.len > 0 and val[0] == '[') {
+        var it = ArrayIterator.init(val);
+        while (result.n_stop < max_stop_sequences) {
+            const elem = it.next() orelse break;
+            if (elem.len < 2 or elem[0] != '"') break;
+            const seq = elem[1 .. elem.len - 1];
+            if (seq.len > 0) {
+                result.setStopSeq(result.n_stop, seq);
+                result.n_stop += 1;
+            }
+        }
+    }
+}
+
+fn parseLogitBiasObject(result: *SamplingParams, lb_str: []const u8) void {
+    var i: usize = 0;
+    while (i < lb_str.len and result.logit_bias_count < max_logit_bias) {
+        if (std.mem.findScalarPos(u8, lb_str, i, '"')) |q1| {
+            if (std.mem.findScalarPos(u8, lb_str, q1 + 1, '"')) |q2| {
+                const key = lb_str[q1 + 1 .. q2];
+                const tid = std.fmt.parseInt(u32, key, 10) catch {
+                    i = q2 + 1;
+                    continue;
+                };
+                if (std.mem.findScalarPos(u8, lb_str, q2 + 1, ':')) |colon| {
+                    var vi = colon + 1;
+                    while (vi < lb_str.len and lb_str[vi] == ' ') vi += 1;
+                    var ve = vi;
+                    while (ve < lb_str.len and isJsonNumberChar(lb_str[ve])) ve += 1;
+                    if (ve > vi) {
+                        const bias = std.fmt.parseFloat(f32, lb_str[vi..ve]) catch {
+                            i = ve;
+                            continue;
+                        };
+                        if (!std.math.isFinite(bias)) {
+                            i = ve;
+                            continue;
+                        }
+                        const idx = result.logit_bias_count;
+                        result.logit_bias_ids[idx] = tid;
+                        result.logit_bias_vals[idx] = bias;
+                        result.logit_bias_count += 1;
+                    }
+                    i = ve;
+                } else i = q2 + 1;
+            } else break;
+        } else break;
+    }
+}
+
 /// Parse and clamp sampling parameters from a JSON request body into `out`.
 /// Negative temperature is treated as 0 (greedy). top_p is clamped to [0, 1].
 /// Out-param style: decoded stop sequences live in `out.stop_storage`, so the
 /// value must not be copied to a different address while its stop slices are
 /// in use (handler stack frames satisfy this).
 pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
+    const trimmed = std.mem.trimStart(u8, body, " \t\r\n");
+    if (trimmed.len >= 2 and trimmed[0] == '{') {
+        var result = SamplingParams{};
+        var rf_schema: ?[]const u8 = null;
+        var top_json_schema: ?[]const u8 = null;
+        var stop_val: ?[]const u8 = null;
+        var stop_seqs_val: ?[]const u8 = null;
+        var logit_bias_val: ?[]const u8 = null;
+        var thinking_obj: ?[]const u8 = null;
+        var has_thinking_budget = false;
+
+        var saw_temp = false;
+        var saw_top_p = false;
+        var saw_top_k = false;
+        var saw_min_p = false;
+        var saw_xtc_prob = false;
+        var saw_xtc_thresh = false;
+        var saw_dry_mult = false;
+        var saw_dry_allowed = false;
+        var saw_mirostat = false;
+        var saw_mirostat_tau = false;
+        var saw_mirostat_eta = false;
+        var saw_freq_pen = false;
+        var saw_pres_pen = false;
+        var saw_rep_pen = false;
+        var saw_seed = false;
+        var saw_logprobs = false;
+        var saw_top_logprobs = false;
+        var saw_stream_opts = false;
+        var saw_n = false;
+        var saw_rf = false;
+        var saw_grammar = false;
+        var saw_trunc = false;
+
+        var it = ObjectIterator.init(trimmed);
+        while (it.next()) |m| {
+            const k = m.key;
+            const v = m.value;
+            if (k.len == 0) continue;
+            switch (k[0]) {
+                't' => {
+                    if (!saw_temp and std.mem.eql(u8, k, "temperature")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.temperature = std.math.clamp(f, 0, max_temperature);
+                            saw_temp = true;
+                        }
+                    } else if (!saw_top_p and std.mem.eql(u8, k, "top_p")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.top_p = std.math.clamp(f, 0, 1.0);
+                            saw_top_p = true;
+                        }
+                    } else if (!saw_top_k and std.mem.eql(u8, k, "top_k")) {
+                        if (parseRawInt(v)) |n| {
+                            result.top_k = @intCast(@min(n, max_top_k));
+                            saw_top_k = true;
+                        }
+                    } else if (!saw_top_logprobs and std.mem.eql(u8, k, "top_logprobs")) {
+                        if (parseRawInt(v)) |n| {
+                            result.top_logprobs = @intCast(@min(n, 20));
+                            saw_top_logprobs = true;
+                        }
+                    } else if (!saw_trunc and std.mem.eql(u8, k, "truncation_side")) {
+                        if (stripJsonQuotes(v)) |ts| {
+                            if (jsonStringEquals(ts, "left")) result.truncation_side = .left;
+                            saw_trunc = true;
+                        }
+                    } else if (!has_thinking_budget and std.mem.eql(u8, k, "thinking_budget_tokens")) {
+                        if (parseRawInt(v)) |b| {
+                            result.thinking_budget_tokens = @intCast(@min(b, max_thinking_budget_tokens));
+                            has_thinking_budget = true;
+                        }
+                    } else if (thinking_obj == null and std.mem.eql(u8, k, "thinking")) {
+                        if (v.len > 0 and v[0] == '{') thinking_obj = v;
+                    }
+                },
+                'm' => {
+                    if (!saw_min_p and std.mem.eql(u8, k, "min_p")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.min_p = std.math.clamp(f, 0, 1.0);
+                            saw_min_p = true;
+                        }
+                    } else if (!saw_mirostat and std.mem.eql(u8, k, "mirostat")) {
+                        if (parseRawInt(v)) |n| {
+                            result.mirostat = @intCast(@min(n, 2));
+                            saw_mirostat = true;
+                        }
+                    } else if (!saw_mirostat_tau and std.mem.eql(u8, k, "mirostat_tau")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.mirostat_tau = if (f > 0) f else 5.0;
+                            saw_mirostat_tau = true;
+                        }
+                    } else if (!saw_mirostat_eta and std.mem.eql(u8, k, "mirostat_eta")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.mirostat_eta = if (f > 0) f else 0.1;
+                            saw_mirostat_eta = true;
+                        }
+                    }
+                },
+                'f' => {
+                    if (!saw_freq_pen and std.mem.eql(u8, k, "frequency_penalty")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.frequency_penalty = std.math.clamp(f, -2.0, 2.0);
+                            saw_freq_pen = true;
+                        }
+                    }
+                },
+                'p' => {
+                    if (!saw_pres_pen and std.mem.eql(u8, k, "presence_penalty")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.presence_penalty = std.math.clamp(f, -2.0, 2.0);
+                            saw_pres_pen = true;
+                        }
+                    }
+                },
+                'r' => {
+                    if (!saw_rep_pen and std.mem.eql(u8, k, "repetition_penalty")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.repetition_penalty = if (f > 0) f else 1.0;
+                            saw_rep_pen = true;
+                        }
+                    } else if (!saw_rf and std.mem.eql(u8, k, "response_format")) {
+                        if (v.len > 0 and v[0] == '{') {
+                            saw_rf = true;
+                            if (stringMemberOf(v, "type")) |rf_type| {
+                                if (std.mem.eql(u8, rf_type, "json_object")) {
+                                    result.json_mode = true;
+                                } else if (std.mem.eql(u8, rf_type, "json_schema")) {
+                                    const nested = memberOf(v, "schema") orelse if (memberOf(v, "json_schema")) |js|
+                                        (if (js.len > 0 and js[0] == '{') memberOf(js, "schema") else null)
+                                    else
+                                        null;
+                                    if (nested) |s| {
+                                        if (s.len > 0 and s[0] == '{') rf_schema = s;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                'x' => {
+                    if (!saw_xtc_prob and std.mem.eql(u8, k, "xtc_probability")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.xtc_probability = std.math.clamp(f, 0, 1.0);
+                            saw_xtc_prob = true;
+                        }
+                    } else if (!saw_xtc_thresh and std.mem.eql(u8, k, "xtc_threshold")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.xtc_threshold = std.math.clamp(f, 0, 1.0);
+                            saw_xtc_thresh = true;
+                        }
+                    }
+                },
+                'd' => {
+                    if (!saw_dry_mult and std.mem.eql(u8, k, "dry_multiplier")) {
+                        if (parseRawFloat(v)) |f| {
+                            result.dry_multiplier = @max(f, 0);
+                            saw_dry_mult = true;
+                        }
+                    } else if (!saw_dry_allowed and std.mem.eql(u8, k, "dry_allowed_length")) {
+                        if (parseRawInt(v)) |n| {
+                            result.dry_allowed_length = @intCast(@min(n, math_ops.max_dry_length));
+                            saw_dry_allowed = true;
+                        }
+                    }
+                },
+                's' => {
+                    if (!saw_seed and std.mem.eql(u8, k, "seed")) {
+                        if (parseRawInt(v)) |s| {
+                            result.seed = @intCast(s);
+                            saw_seed = true;
+                        }
+                    } else if (!saw_stream_opts and std.mem.eql(u8, k, "stream_options")) {
+                        if (v.len > 0 and v[0] == '{') {
+                            saw_stream_opts = true;
+                            if (memberOf(v, "include_usage")) |iu| {
+                                result.stream_include_usage = std.mem.startsWith(u8, iu, "true");
+                            }
+                        }
+                    } else if (stop_val == null and std.mem.eql(u8, k, "stop")) {
+                        stop_val = v;
+                    } else if (stop_seqs_val == null and std.mem.eql(u8, k, "stop_sequences")) {
+                        stop_seqs_val = v;
+                    }
+                },
+                'l' => {
+                    if (!saw_logprobs and std.mem.eql(u8, k, "logprobs")) {
+                        result.logprobs = std.mem.startsWith(u8, v, "true");
+                        saw_logprobs = true;
+                    } else if (logit_bias_val == null and std.mem.eql(u8, k, "logit_bias")) {
+                        if (v.len > 0 and (v[0] == '{' or v[0] == '[')) logit_bias_val = v;
+                    }
+                },
+                'n' => {
+                    if (!saw_n and k.len == 1) {
+                        if (parseRawInt(v)) |n| {
+                            result.n = @intCast(@max(1, @min(n, 128)));
+                            saw_n = true;
+                        }
+                    }
+                },
+                'g' => {
+                    if (!saw_grammar and std.mem.eql(u8, k, "grammar")) {
+                        if (stripJsonQuotes(v)) |gs| {
+                            result.grammar_string = gs;
+                            saw_grammar = true;
+                        }
+                    }
+                },
+                'j' => {
+                    if (top_json_schema == null and std.mem.eql(u8, k, "json_schema")) {
+                        if (stripJsonQuotes(v)) |js| {
+                            top_json_schema = js;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        // Verify the iterator reached the closing brace; otherwise fall back to
+        // the legacy field scanner for malformed/truncated bodies.
+        var tail = it.pos;
+        while (tail < trimmed.len and isJsonSpace(trimmed[tail])) : (tail += 1) {}
+        if (tail < trimmed.len and trimmed[tail] == '}') {
+            result.json_schema = top_json_schema orelse rf_schema;
+            if (stop_val) |sv| parseStopValue(&result, sv);
+            if (result.n_stop == 0) {
+                if (stop_seqs_val) |sv| parseStopValue(&result, sv);
+            }
+            if (logit_bias_val) |lb| parseLogitBiasObject(&result, lb);
+            if (!has_thinking_budget) {
+                if (thinking_obj) |to| {
+                    if (extractIntField(to, "budget_tokens")) |b| {
+                        result.thinking_budget_tokens = @intCast(@min(b, max_thinking_budget_tokens));
+                    }
+                }
+            }
+            out.* = result;
+            return;
+        }
+    }
+
+    parseSamplingFallback(out, body);
+}
+
+fn parseSamplingFallback(out: *SamplingParams, body: []const u8) void {
     const raw_temp = extractFloatField(body, "temperature") orelse 0;
     const raw_top_p = extractFloatField(body, "top_p") orelse 1.0;
     const raw_top_k = extractIntField(body, "top_k") orelse 0;
     const raw_freq_pen = extractFloatField(body, "frequency_penalty") orelse 0;
     const raw_pres_pen = extractFloatField(body, "presence_penalty") orelse 0;
-    // OpenAI response_format: {"type": "json_object"} or {"type": "json_schema", ...}
-    // Read the `type` field (not a substring of the whole object) so a schema
-    // description that mentions "json_object" cannot flip json_mode on. Nested
-    // `schema` is taken from the response_format object, not the full body.
     var json_mode = false;
     var schema_from_rf: ?[]const u8 = null;
     if (extractObjectField(body, "response_format")) |rf_obj| {
@@ -799,9 +1129,6 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
         .logprobs = extractBoolField(body, "logprobs"),
         .top_logprobs = @intCast(@min(extractIntField(body, "top_logprobs") orelse 0, 20)),
         .stream_include_usage = blk: {
-            // stream_options.include_usage, default true when the key is omitted
-            // (docs/API.md). extractBoolField returns false for a missing key, so
-            // only override when the field is actually present.
             if (extractObjectField(body, "stream_options")) |so| {
                 var key_buf: [extract_field_buf_size]u8 = undefined;
                 const needle = quoteFieldKey(&key_buf, "include_usage") orelse break :blk true;
@@ -812,17 +1139,13 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
             }
             break :blk true;
         },
-        .user = null, // not ingested: OpenAI "user" is often email/username; unused by inference
+        .user = null,
         .n = @intCast(@max(1, @min(extractIntField(body, "n") orelse 1, 128))),
         .json_mode = json_mode,
         .grammar_string = extractField(body, "grammar"),
         .json_schema = extractField(body, "json_schema") orelse schema_from_rf,
     };
 
-    // Parse stop sequences: "stop": "string" or "stop": ["s1", "s2"]
-    // Also accepts "stop_sequences" (Anthropic API field name).
-    // Empty strings are ignored: endsWith(haystack, "") is always true and would
-    // truncate generation on the first token.
     const stop_field_names = [_][]const u8{ "stop", "stop_sequences" };
     for (stop_field_names) |stop_field| {
         if (result.n_stop > 0) break;
@@ -846,59 +1169,17 @@ pub fn parseSampling(out: *SamplingParams, body: []const u8) void {
         }
     }
 
-    // Parse logit_bias: {"logit_bias": {"123": 5.0, "456": -2.0}}
     if (extractObjectField(body, "logit_bias")) |lb_str| {
-        var i: usize = 0;
-        while (i < lb_str.len and result.logit_bias_count < max_logit_bias) {
-            // Find quoted key (token ID)
-            if (std.mem.findScalarPos(u8, lb_str, i, '"')) |q1| {
-                if (std.mem.findScalarPos(u8, lb_str, q1 + 1, '"')) |q2| {
-                    const key = lb_str[q1 + 1 .. q2];
-                    const tid = std.fmt.parseInt(u32, key, 10) catch {
-                        i = q2 + 1;
-                        continue;
-                    };
-                    // Find colon then value
-                    if (std.mem.findScalarPos(u8, lb_str, q2 + 1, ':')) |colon| {
-                        var vi = colon + 1;
-                        while (vi < lb_str.len and lb_str[vi] == ' ') vi += 1;
-                        // Find end of number
-                        var ve = vi;
-                        while (ve < lb_str.len and isJsonNumberChar(lb_str[ve])) ve += 1;
-                        if (ve > vi) {
-                            const bias = std.fmt.parseFloat(f32, lb_str[vi..ve]) catch {
-                                i = ve;
-                                continue;
-                            };
-                            // Overflow (e.g. 45 nines) → Inf; two Inf biases → NaN in softmax.
-                            if (!std.math.isFinite(bias)) {
-                                i = ve;
-                                continue;
-                            }
-                            const idx = result.logit_bias_count;
-                            result.logit_bias_ids[idx] = tid;
-                            result.logit_bias_vals[idx] = bias;
-                            result.logit_bias_count += 1;
-                        }
-                        i = ve;
-                    } else i = q2 + 1;
-                } else break;
-            } else break;
-        }
+        parseLogitBiasObject(&result, lb_str);
     }
 
-    // Parse truncation_side: "left" drops beginning of prompt; "right" (default) drops tail.
     if (extractField(body, "truncation_side")) |ts| {
         if (jsonStringEquals(ts, "left")) result.truncation_side = .left;
     }
 
-    // Parse thinking budget: Anthropic API "thinking": {"type": "enabled", "budget_tokens": N}
-    // or OpenAI-style "thinking_budget_tokens": N.
     if (extractIntField(body, "thinking_budget_tokens")) |b| {
         result.thinking_budget_tokens = @intCast(@min(b, max_thinking_budget_tokens));
     } else if (extractObjectField(body, "thinking")) |thinking_obj| {
-        // Search for budget_tokens within the thinking object only,
-        // not the full body, avoids false matches from unrelated fields.
         if (extractIntField(thinking_obj, "budget_tokens")) |b| {
             result.thinking_budget_tokens = @intCast(@min(b, max_thinking_budget_tokens));
         }

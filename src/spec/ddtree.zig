@@ -218,14 +218,13 @@ pub const DDTreeBuilder = struct {
         }
     }
 
-    /// Compile tree into flat arrays for verification.
+    /// Compile tree into caller-owned flat arrays (avoids 166 KiB return copy).
     /// Requires `n_nodes <= max_budget` and every node's `parent` to be
-    /// -1 or an earlier node index: the parent-chain walk is unbounded
-    /// otherwise (a cycle or forward parent never terminates / indexes
-    /// the wrong mask row). `buildTree` guarantees both.
-    pub fn compile(self: *const DDTreeBuilder, base_pos: u32) CompiledTree {
+    /// -1 or an earlier node index: parent-before-child ordering guarantees
+    /// `ancestor_masks[parent]` is already complete. `buildTree` guarantees both.
+    pub fn compileInto(self: *const DDTreeBuilder, base_pos: u32, result: *CompiledTree) void {
         std.debug.assert(self.n_nodes <= max_budget);
-        var result = CompiledTree{};
+        result.child_counts = @splat(0);
         result.base_pos = base_pos;
         result.n_nodes = self.n_nodes;
 
@@ -234,22 +233,15 @@ pub const DDTreeBuilder = struct {
             result.input_ids[i] = node.token_id;
             result.position_ids[i] = base_pos + node.depth;
 
-            // Build ancestor mask: walk parent chain
-            @memset(&result.ancestor_masks[i], 0);
-            result.ancestor_masks[i][i / 64] |= @as(u64, 1) << @as(u6, @truncate(i));
-            var p = node.parent;
-            var steps: usize = 0;
-            while (p >= 0) : (steps += 1) {
-                // Parent links form a chain of length at most i (parents
-                // precede children), so more steps than nodes is a cycle.
-                // Fail fast instead of walking forever on a malformed tree.
-                std.debug.assert(steps <= i);
-                std.debug.assert(p < @as(i32, @intCast(i)));
-                const pi: usize = @intCast(p);
-                result.ancestor_masks[i][pi / 64] |= @as(u64, 1) << @as(u6, @truncate(pi));
-                p = self.nodes[pi].parent;
+            // Build ancestor mask in O(1) by copying parent's mask and OR'ing self bit.
+            if (node.parent >= 0) {
+                std.debug.assert(node.parent < @as(i32, @intCast(i)));
+                const pi: usize = @intCast(node.parent);
+                result.ancestor_masks[i] = result.ancestor_masks[pi];
+            } else {
+                result.ancestor_masks[i] = @splat(0);
             }
-            std.debug.assert(steps <= i);
+            result.ancestor_masks[i][i / 64] |= @as(u64, 1) << @as(u6, @truncate(i));
 
             // Build child index for parent
             const pidx: usize = if (node.parent < 0) max_budget else @intCast(node.parent);
@@ -262,7 +254,13 @@ pub const DDTreeBuilder = struct {
                 std.log.warn("DDTree: node {d} exceeds max_children_per_node ({d}), dropping child token {d}", .{ pidx, max_children_per_node, node.token_id });
             }
         }
+    }
 
+    /// Compile tree into flat arrays for verification.
+    /// Prefer `compileInto` on hot paths to avoid returning `CompiledTree` by value.
+    pub fn compile(self: *const DDTreeBuilder, base_pos: u32) CompiledTree {
+        var result: CompiledTree = undefined;
+        self.compileInto(base_pos, &result);
         return result;
     }
 };
@@ -300,19 +298,14 @@ fn partialTopK(src: []const f32, out_vals: []f32, out_ids: []u32) u32 {
         }
     }
 
-    // Sort descending, moving both arrays together. sortContext is a stable
-    // insertion sort, so ties keep their heap order.
-    std.mem.sortContext(0, k, struct {
-        vals: []f32,
-        ids: []u32,
-        pub fn lessThan(c: @This(), a: usize, b: usize) bool {
-            return c.vals[a] > c.vals[b];
-        }
-        pub fn swap(c: @This(), a: usize, b: usize) void {
-            std.mem.swap(f32, &c.vals[a], &c.vals[b]);
-            std.mem.swap(u32, &c.ids[a], &c.ids[b]);
-        }
-    }{ .vals = out_vals[0..k], .ids = out_ids[0..k] });
+    // Extract min-heap into tail slots to yield descending order in O(k log k).
+    var end: usize = k;
+    while (end > 1) {
+        end -= 1;
+        std.mem.swap(f32, &out_vals[0], &out_vals[end]);
+        std.mem.swap(u32, &out_ids[0], &out_ids[end]);
+        siftDown(out_vals[0..end], out_ids[0..end], 0);
+    }
 
     return @intCast(k);
 }

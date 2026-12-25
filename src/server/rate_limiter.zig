@@ -183,12 +183,12 @@ pub const RateLimiter = struct {
     /// no rate limit is configured. Checked before credentials so an
     /// exhausted bucket answers 429 even for a correct key.
     pub fn authRetryAfter(self: *RateLimiter) ?u32 {
+        if (self.request_bucket.capacity == 0) return null;
         const rl = self;
         const now = milliTimestamp();
         rl.mutex.lockUncancelable(rl.io);
         defer rl.mutex.unlock(rl.io);
         rl.refillBuckets(now);
-        if (rl.request_bucket.capacity == 0) return null;
         if (rl.request_bucket.tokens >= 1.0) return null;
         return rl.request_bucket.retryAfterSeconds(1.0);
     }

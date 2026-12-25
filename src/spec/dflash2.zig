@@ -48,13 +48,23 @@ pub fn groupedDynamicConv(
             const base_row = base[j * E ..][0..E];
             const dyn_row = dyn[(t * kernel + j) * groups ..][0..groups];
             if (first) {
-                for (0..E) |c| {
-                    out_row[c] = (base_row[c] + dyn_row[c / group_size]) * in_row[c];
+                for (0..groups) |g| {
+                    const d = dyn_row[g];
+                    const base_c = g * group_size;
+                    for (0..group_size) |off| {
+                        const c = base_c + off;
+                        out_row[c] = (base_row[c] + d) * in_row[c];
+                    }
                 }
                 first = false;
             } else {
-                for (0..E) |c| {
-                    out_row[c] += (base_row[c] + dyn_row[c / group_size]) * in_row[c];
+                for (0..groups) |g| {
+                    const d = dyn_row[g];
+                    const base_c = g * group_size;
+                    for (0..group_size) |off| {
+                        const c = base_c + off;
+                        out_row[c] += (base_row[c] + d) * in_row[c];
+                    }
                 }
             }
         }
@@ -136,18 +146,33 @@ pub fn selectPath(
     q_out: ?[]f32,
     chosen_logq: ?[]f32,
 ) SelectResult {
+    const max_stack_rank: usize = 256;
+    var g_buf: [max_stack_rank]f32 = undefined;
     var pred = anchor;
     for (0..slots) |t| {
         const a_row = a_codebook[@as(usize, pred) * rank ..][0..rank];
         const hid_row = hid[t * rank ..][0..rank];
         // Precompute gated predecessor embedding: g[r] = A[p,r] * H[h,r]
-        for (0..k) |ci| {
-            const b_row = b_codebook[@as(usize, cand_ids[t * k + ci]) * rank ..][0..rank];
-            var dot: f32 = 0;
-            for (0..rank) |r| {
-                dot += b_row[r] * (a_row[r] * hid_row[r]);
+        if (rank <= max_stack_rank) {
+            const g = g_buf[0..rank];
+            for (0..rank) |r| g[r] = a_row[r] * hid_row[r];
+            for (0..k) |ci| {
+                const b_row = b_codebook[@as(usize, cand_ids[t * k + ci]) * rank ..][0..rank];
+                var dot: f32 = 0;
+                for (0..rank) |r| {
+                    dot += b_row[r] * g[r];
+                }
+                edge_scratch[ci] = unary[t * k + ci] + dot;
             }
-            edge_scratch[ci] = unary[t * k + ci] + dot;
+        } else {
+            for (0..k) |ci| {
+                const b_row = b_codebook[@as(usize, cand_ids[t * k + ci]) * rank ..][0..rank];
+                var dot: f32 = 0;
+                for (0..rank) |r| {
+                    dot += b_row[r] * (a_row[r] * hid_row[r]);
+                }
+                edge_scratch[ci] = unary[t * k + ci] + dot;
+            }
         }
         if (temperature <= 0) {
             var best: usize = 0;

@@ -77,6 +77,8 @@ pub fn freeKvCache(allocator: Allocator, cache: KvCache) void {
 /// Block-based paged KV cache allocator.
 pub const PagedKvCache = struct {
     blocks: []CacheBlock,
+    keys_slab: []f32,
+    values_slab: []f32,
     free_list: std.ArrayList(u32),
     block_size: u16,
     kv_dim: usize,
@@ -90,21 +92,20 @@ pub const PagedKvCache = struct {
         const blocks = try allocator.alloc(CacheBlock, num_blocks);
         errdefer allocator.free(blocks);
 
-        var init_count: usize = 0;
-        errdefer {
-            for (0..init_count) |i| {
-                allocator.free(blocks[i].keys);
-                allocator.free(blocks[i].values);
-            }
-        }
+        const slot_size = std.math.mul(usize, @as(usize, block_size), kv_dim) catch return error.OutOfMemory;
+        const total_elems = std.math.mul(usize, num_blocks, slot_size) catch return error.OutOfMemory;
+
+        const keys_slab: []f32 = if (total_elems > 0) try allocator.alloc(f32, total_elems) else &.{};
+        errdefer if (keys_slab.len > 0) allocator.free(keys_slab);
+        const values_slab: []f32 = if (total_elems > 0) try allocator.alloc(f32, total_elems) else &.{};
+        errdefer if (values_slab.len > 0) allocator.free(values_slab);
 
         for (0..num_blocks) |i| {
-            const slot_size = std.math.mul(usize, @as(usize, block_size), kv_dim) catch return error.OutOfMemory;
-            const block_keys = try allocator.alloc(f32, slot_size);
-            errdefer allocator.free(block_keys);
-            const block_values = try allocator.alloc(f32, slot_size);
-            blocks[i] = .{ .keys = block_keys, .values = block_values };
-            init_count = i + 1;
+            const off = i * slot_size;
+            blocks[i] = .{
+                .keys = keys_slab[off..][0..slot_size],
+                .values = values_slab[off..][0..slot_size],
+            };
         }
 
         var free_list: std.ArrayList(u32) = .empty;
@@ -118,6 +119,8 @@ pub const PagedKvCache = struct {
 
         return .{
             .blocks = blocks,
+            .keys_slab = keys_slab,
+            .values_slab = values_slab,
             .free_list = free_list,
             .block_size = block_size,
             .kv_dim = kv_dim,
@@ -163,10 +166,8 @@ pub const PagedKvCache = struct {
 
     /// Free all cache blocks and the free list.
     pub fn deinit(self: *PagedKvCache) void {
-        for (self.blocks) |blk| {
-            self.allocator.free(blk.keys);
-            self.allocator.free(blk.values);
-        }
+        if (self.keys_slab.len > 0) self.allocator.free(self.keys_slab);
+        if (self.values_slab.len > 0) self.allocator.free(self.values_slab);
         self.allocator.free(self.blocks);
         self.free_list.deinit(self.allocator);
     }
@@ -214,15 +215,14 @@ const RadixNode = struct {
     block_ids: []u32,
     /// Child nodes indexed by hash of next token ID.
     children: [radix_fanout]?*RadixNode,
+    /// Number of non-null entries in `children`.
+    child_count: u16 = 0,
     /// Last access timestamp for LRU eviction.
     last_access: i64 = 0,
 
     /// A node with no children. Only these are safe to evict: see `lruLeaf`.
-    fn isLeaf(self: *const RadixNode) bool {
-        for (self.children) |child| {
-            if (child != null) return false;
-        }
-        return true;
+    inline fn isLeaf(self: *const RadixNode) bool {
+        return self.child_count == 0;
     }
 
     fn init(allocator: Allocator, tokens: []const u32, block_ids: []const u32) !*RadixNode {
@@ -235,6 +235,7 @@ const RadixNode = struct {
             .tokens = duped_tokens,
             .block_ids = duped_blocks,
             .children = @splat(null),
+            .child_count = 0,
         };
         return node;
     }
@@ -246,6 +247,7 @@ const RadixNode = struct {
                 child.* = null;
             }
         }
+        self.child_count = 0;
         allocator.free(self.tokens);
         allocator.free(self.block_ids);
         allocator.destroy(self);
@@ -335,17 +337,21 @@ pub const RadixTree = struct {
     /// Uses xxHash fast path for repeated queries (same system prompt).
     pub fn matchPrefix(self: *RadixTree, tokens: []const u32) PrefixMatch {
         // Fast path: check hash cache for exact prefix match
+        var primary_hash: u64 = 0;
+        var verify_hash: ?u64 = null;
         if (tokens.len > 0) {
-            const h = hashTokens(tokens, hash_seed_primary);
-            if (self.hash_cache.get(h)) |entry| {
+            primary_hash = hashTokens(tokens, hash_seed_primary);
+            if (self.hash_cache.get(primary_hash)) |entry| {
                 // Length plus a second independent hash: a single xxHash64
                 // collision of two same-length queries must not return the
                 // other query's node / block IDs.
-                if (entry.query_len == tokens.len and entry.matched <= tokens.len and
-                    entry.verify_hash == hashTokens(tokens, hash_seed_verify))
-                {
-                    self.touchNode(entry.node);
-                    return .{ .matched = entry.matched, .blocks = entry.node.block_ids };
+                if (entry.query_len == tokens.len and entry.matched <= tokens.len) {
+                    const vh = hashTokens(tokens, hash_seed_verify);
+                    verify_hash = vh;
+                    if (entry.verify_hash == vh) {
+                        self.touchNode(entry.node);
+                        return .{ .matched = entry.matched, .blocks = entry.node.block_ids };
+                    }
                 }
             }
         }
@@ -379,17 +385,16 @@ pub const RadixTree = struct {
             node = child.?;
         }
 
-        // Cache result for future lookups
+        // Cache result for future lookups using already-computed hashes.
         if (pos > 0 and tokens.len > 0) {
-            const h = hashTokens(tokens, hash_seed_primary);
-            if (self.hash_cache.count() >= hash_cache_max_entries and self.hash_cache.get(h) == null) {
+            if (self.hash_cache.count() >= hash_cache_max_entries and self.hash_cache.get(primary_hash) == null) {
                 self.evictOneHashCacheEntry();
             }
-            self.hash_cache.put(h, .{
+            self.hash_cache.put(primary_hash, .{
                 .matched = pos,
                 .node = node,
                 .query_len = tokens.len,
-                .verify_hash = hashTokens(tokens, hash_seed_verify),
+                .verify_hash = verify_hash orelse hashTokens(tokens, hash_seed_verify),
             }) catch |err| {
                 std.log.debug("prefix cache hash insert failed: {t}", .{err});
             };
@@ -502,6 +507,7 @@ pub const RadixTree = struct {
                     // Re-attach shortened child under intermediate node
                     const suffix_attach = tokenBucket(child.tokens[0]);
                     mid.children[suffix_attach] = child;
+                    mid.child_count += 1;
 
                     // Attach new leaf if created
                     if (new_leaf) |nl| {
@@ -520,6 +526,7 @@ pub const RadixTree = struct {
                             self.destroyNode(nl);
                         } else {
                             mid.children[attach_bucket] = nl;
+                            mid.child_count += 1;
                         }
                     }
 
@@ -535,6 +542,7 @@ pub const RadixTree = struct {
                 const new_child = try self.createNode(remaining_tokens, remaining_blocks);
                 self.touchNode(new_child);
                 node.children[free_bucket] = new_child;
+                node.child_count += 1;
                 break;
             }
         }
@@ -581,8 +589,11 @@ pub const RadixTree = struct {
         while (depth > 0) {
             depth -= 1;
             const node = stack[depth];
+            var remaining = node.child_count;
+            if (remaining == 0) continue;
             for (&node.children, 0..) |*slot, bucket| {
                 const child = slot.* orelse continue;
+                remaining -= 1;
                 if (child.isLeaf()) {
                     if (child.last_access < best_access) {
                         best_access = child.last_access;
@@ -593,6 +604,7 @@ pub const RadixTree = struct {
                     stack[depth] = child;
                     depth += 1;
                 }
+                if (remaining == 0) break;
             }
         }
         return best;
@@ -606,7 +618,9 @@ pub const RadixTree = struct {
     /// eviction drops the node and never frees its `block_ids`.
     pub fn evictLru(self: *RadixTree) bool {
         const slot = self.lruLeaf() orelse return false;
+        std.debug.assert(slot.parent.child_count > 0);
         slot.parent.children[slot.bucket] = null;
+        slot.parent.child_count -= 1;
         self.destroyNode(slot.node);
         self.invalidateHashCache();
         return true;

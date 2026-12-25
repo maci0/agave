@@ -3597,15 +3597,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         };
         defer decision_req.deinit();
 
-        const resp_buf = g_server.allocator.alloc(u8, systemone_response_buf_size) catch {
+        const systemone_initial_buf_size: usize = 4 * 1024;
+        var aw = std.Io.Writer.Allocating.initCapacity(g_server.allocator, systemone_initial_buf_size) catch {
             sendJsonError(stream, "500 Internal Server Error", "server_error", "Out of memory");
             g_server.metrics.recordFailure();
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        defer g_server.allocator.free(resp_buf);
+        defer aw.deinit();
 
-        var w = std.Io.Writer.fixed(resp_buf);
+        const w = &aw.writer;
         var input_tokens: usize = 0;
         var failure: ?ReadOutcome = null;
         // A failed write leaves a truncated body in `w`; it must not go out as 200.
@@ -3614,7 +3615,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const direct_kv = DirectKv.claim(g_server, .lowest_free);
             defer direct_kv.release();
             g_server.mutex.lockUncancelable(g_server.io);
-            defer g_server.mutex.unlock(g_server.io);
+            var server_locked = true;
+            defer if (server_locked) g_server.mutex.unlock(g_server.io);
             lockModelWithScheduler();
             defer unlockModelWithScheduler();
             if (!direct_kv.select()) {
@@ -3622,8 +3624,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 break :reads;
             }
             // The reads rewrite the KV cache, so whatever prefix the server
-            // had cached no longer describes it.
-            defer g_server.clearCachedPromptIds();
+            // had cached no longer describes it. Clear up front so we can
+            // release g_server.mutex while holding rm.model_mutex.
+            g_server.kv_valid = false;
+            g_server.clearCachedPromptIds();
+            if (g_server.request_manager != null) {
+                g_server.mutex.unlock(g_server.io);
+                server_locked = false;
+            }
 
             w.writeAll("{\"answers\":{") catch {
                 too_large = true;
@@ -3637,12 +3645,14 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                         break;
                     },
                 }
+                if (too_large) continue;
                 if (qi > 0) w.writeAll(",") catch {
                     too_large = true;
                 };
-                writeDecisionAnswer(&w, q, probs[0..q.labelCount()]) catch {
+                writeDecisionAnswer(w, q, probs[0..q.labelCount()]) catch {
                     too_large = true;
                 };
+                if (aw.written().len > systemone_response_buf_size) too_large = true;
             }
         }
         if (failure) |bad| {
@@ -3691,8 +3701,16 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             logRequestDone(method, path, 500, elapsedMs(request_start));
             return;
         };
-        sendJson(stream, w.buffered());
-        g_server.completeIdempotencyKey("200 OK", "application/json", w.buffered());
+        const resp_body = aw.written();
+        if (resp_body.len > systemone_response_buf_size) {
+            sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
+            g_server.metrics.recordFailure();
+            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
+            logRequestDone(method, path, 500, elapsedMs(request_start));
+            return;
+        }
+        sendJson(stream, resp_body);
+        g_server.completeIdempotencyKey("200 OK", "application/json", resp_body);
         g_server.metrics.recordCompletion();
         logRequestDone(method, path, 200, elapsedMs(request_start));
         return;
@@ -5509,12 +5527,55 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     }
 
     // Direct forward path: no scheduler, or a constrained request it cannot run.
+    // Parse and compile grammar before taking any lock or touching KV state.
+    var grammar_storage: ?grammar_mod.Grammar = null;
+    var grammar_state_storage: ?grammar_mod.GrammarState = null;
+    defer {
+        if (grammar_state_storage) |*gs| gs.deinit();
+        if (grammar_storage) |*g| g.deinit();
+    }
+    const use_grammar = (sampling.grammar_string != null or sampling.json_schema != null) and !sampling.json_mode;
+    if (sampling.json_schema) |schema| {
+        grammar_storage = grammar_mod.Grammar.fromJsonSchema(g_server.allocator, schema) catch |err| blk: {
+            std.log.err("req={d} json_schema grammar parse failed: {}", .{ log_request_id, err });
+            break :blk null;
+        };
+        if (grammar_storage) |*g| grammar_state_storage = g.initState() catch |err| blk: {
+            std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
+            break :blk null;
+        };
+    } else if (sampling.grammar_string) |gs| grammar_blk: {
+        // JSON-unescape the grammar string: extractField returns raw JSON content
+        // with escape sequences intact (e.g., \" for literal quotes in GBNF).
+        // On OOM keep grammar_storage null; the fail-closed check below
+        // returns a grammar error instead of parsing escape-laden raw.
+        const unescaped_gs = json.jsonUnescape(g_server.allocator, gs) catch |err| {
+            std.log.err("req={d} grammar unescape failed ({d} bytes input): {}", .{ log_request_id, gs.len, err });
+            break :grammar_blk;
+        };
+        defer if (unescaped_gs.ptr != gs.ptr) g_server.allocator.free(@constCast(unescaped_gs));
+        grammar_storage = grammar_mod.Grammar.parse(g_server.allocator, unescaped_gs) catch |err| blk: {
+            std.log.err("req={d} grammar parse failed: {}", .{ log_request_id, err });
+            break :blk null;
+        };
+        if (grammar_storage) |*g| grammar_state_storage = g.initState() catch |err| blk: {
+            std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
+            break :blk null;
+        };
+    }
+    // Fail closed: never generate unconstrained output when the client asked for a grammar.
+    if (use_grammar and (grammar_storage == null or grammar_state_storage == null)) {
+        return .{ .data = g_server.allocator.dupe(u8, "[grammar error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
+    }
+
     const direct_kv = DirectKv.claim(g_server, .lowest_free);
     defer direct_kv.release();
     g_server.mutex.lockUncancelable(g_server.io);
-    defer g_server.mutex.unlock(g_server.io);
+    var server_locked = true;
+    defer if (server_locked) g_server.mutex.unlock(g_server.io);
     lockModelWithScheduler();
-    defer unlockModelWithScheduler();
+    var model_locked = true;
+    defer if (model_locked) unlockModelWithScheduler();
     if (!direct_kv.select()) {
         std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
         return .{ .data = g_server.allocator.dupe(u8, "[kv slot error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
@@ -5555,10 +5616,25 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         g_server.clearCachedPromptIds();
     }
 
+    // With a scheduler present, rm.model_mutex + DirectKv serialize the model,
+    // so release g_server.mutex across prefill and decode to unblock other routes.
+    if (g_server.request_manager != null) {
+        g_server.mutex.unlock(g_server.io);
+        server_locked = false;
+    }
+
     // BOS token, required by models like Gemma to initialize state correctly
     if (prefix_len == 0 and actual_reset and g_server.bos_token_id > 0) {
         _ = model.forward(g_server.bos_token_id) catch |err| {
             std.log.warn("req={d} BOS forward failed: {}", .{ log_request_id, err });
+            if (!server_locked) {
+                if (model_locked) {
+                    unlockModelWithScheduler();
+                    model_locked = false;
+                }
+                g_server.mutex.lockUncancelable(g_server.io);
+                server_locked = true;
+            }
             invalidateKvBookkeeping();
             return .{ .data = g_server.allocator.dupe(u8, "[BOS forward error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
         };
@@ -5572,17 +5648,37 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         first_gen_token = model.forward(tid) catch |err| {
             if (err == error.Cancelled) {
                 std.log.info("req={d} prefill cancelled", .{log_request_id});
+                if (!server_locked) {
+                    if (model_locked) {
+                        unlockModelWithScheduler();
+                        model_locked = false;
+                    }
+                    g_server.mutex.lockUncancelable(g_server.io);
+                    server_locked = true;
+                }
                 invalidateKvBookkeeping();
                 return .{ .data = g_server.allocator.dupe(u8, "[cancelled]") catch &.{}, .finish_reason = "stop", .stats = .{ .tokens_generated = 0, .prompt_tokens = prompt_token_count, .time_ms = 0, .tokens_per_sec = 0, .prefill_ms = 0, .prefill_tps = 0 } };
             }
             std.log.warn("req={d} prefill forward failed: {}", .{ log_request_id, err });
+            if (!server_locked) {
+                if (model_locked) {
+                    unlockModelWithScheduler();
+                    model_locked = false;
+                }
+                g_server.mutex.lockUncancelable(g_server.io);
+                server_locked = true;
+            }
             invalidateKvBookkeeping();
             return .{ .data = g_server.allocator.dupe(u8, "[prefill error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
         };
     }
 
     // Cache the prompt token IDs for next request's prefix matching (zeros old IDs).
-    g_server.publishCachedPromptIds(token_ids, n_visual);
+    // When g_server.mutex was released for the scheduler path, publish after decode
+    // releases model_mutex to preserve lock order (server.mutex -> model_mutex).
+    if (server_locked) {
+        g_server.publishCachedPromptIds(token_ids, n_visual);
+    }
     const prefill_ms: u64 = elapsedMs(prefill_start);
     const prefill_tps: f32 = tokensPerSec(prompt_token_count, prefill_ms);
     g_server.metrics.recordTTFT(prefill_ms, prompt_token_count);
@@ -5598,47 +5694,6 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
     // the end of generation means the model ran out of tokens mid-object, and
     // the client must not read the truncated fragment as a finished answer.
     var json_complete = false;
-
-    // Grammar-constrained decoding: parse GBNF and init state
-    var grammar_storage: ?grammar_mod.Grammar = null;
-    var grammar_state_storage: ?grammar_mod.GrammarState = null;
-    defer {
-        if (grammar_state_storage) |*gs| gs.deinit();
-        if (grammar_storage) |*g| g.deinit();
-    }
-    const use_grammar = (sampling.grammar_string != null or sampling.json_schema != null) and !sampling.json_mode;
-    if (sampling.json_schema) |schema| {
-        grammar_storage = grammar_mod.Grammar.fromJsonSchema(g_server.allocator, schema) catch |err| blk: {
-            std.log.err("req={d} json_schema grammar parse failed: {}", .{ log_request_id, err });
-            break :blk null;
-        };
-        if (grammar_storage) |*g| grammar_state_storage = g.initState() catch |err| blk: {
-            std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
-            break :blk null;
-        };
-    } else if (sampling.grammar_string) |gs| grammar_blk: {
-        // JSON-unescape the grammar string: extractField returns raw JSON content
-        // with escape sequences intact (e.g., \" for literal quotes in GBNF).
-        // On OOM keep grammar_storage null; the fail-closed check below
-        // returns a grammar error instead of parsing escape-laden raw.
-        const unescaped_gs = json.jsonUnescape(g_server.allocator, gs) catch |err| {
-            std.log.err("req={d} grammar unescape failed ({d} bytes input): {}", .{ log_request_id, gs.len, err });
-            break :grammar_blk;
-        };
-        defer if (unescaped_gs.ptr != gs.ptr) g_server.allocator.free(@constCast(unescaped_gs));
-        grammar_storage = grammar_mod.Grammar.parse(g_server.allocator, unescaped_gs) catch |err| blk: {
-            std.log.err("req={d} grammar parse failed: {}", .{ log_request_id, err });
-            break :blk null;
-        };
-        if (grammar_storage) |*g| grammar_state_storage = g.initState() catch |err| blk: {
-            std.log.err("req={d} grammar state init failed: {}", .{ log_request_id, err });
-            break :blk null;
-        };
-    }
-    // Fail closed: never generate unconstrained output when the client asked for a grammar.
-    if (use_grammar and (grammar_storage == null or grammar_state_storage == null)) {
-        return .{ .data = g_server.allocator.dupe(u8, "[grammar error]") catch &.{}, .finish_reason = "error", .stats = zero_stats };
-    }
 
     const vocab_texts = g_server.tokenizer.getVocabTexts();
 
@@ -5898,6 +5953,20 @@ fn generateNPre(formatted: []const u8, reset: bool, max_tokens: usize, sampling:
         }
         last = next;
         token_count += 1;
+    }
+
+    if (!server_locked) {
+        if (model_locked) {
+            unlockModelWithScheduler();
+            model_locked = false;
+        }
+        g_server.mutex.lockUncancelable(g_server.io);
+        defer g_server.mutex.unlock(g_server.io);
+        if (forward_failed or cancelled) {
+            invalidateKvBookkeeping();
+        } else {
+            g_server.publishCachedPromptIds(token_ids, n_visual);
+        }
     }
 
     const gen_end = milliTimestamp();
@@ -7799,53 +7868,7 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     }
 
     // Direct forward path: no scheduler, or a grammar request it cannot run.
-    const direct_kv = DirectKv.claim(g_server, .lowest_free);
-    defer direct_kv.release();
-    g_server.mutex.lockUncancelable(g_server.io);
-    defer g_server.mutex.unlock(g_server.io);
-    lockModelWithScheduler();
-    defer unlockModelWithScheduler();
-    if (!direct_kv.select()) {
-        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
-        g_server.metrics.recordFailure();
-        _ = sseWriteData(stream, "[DONE]");
-        return 500;
-    }
-    const model = g_server.model;
-    const n_visual = pending_visual_tokens;
-    applyPendingVisionEmbeddings();
-
-    // Prompt prefix caching (streaming): reuse KV cache for shared prefix
-    var s_prefix_len: usize = 0;
-    if (prefixCacheApplies(n_visual, model.ssmStateBytes()) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
-        const s_max_match = @min(g_server.cached_prompt_ids.len, token_ids.len);
-        while (s_prefix_len < s_max_match and g_server.cached_prompt_ids[s_prefix_len] == token_ids[s_prefix_len]) {
-            s_prefix_len += 1;
-        }
-        if (s_prefix_len > 0 and s_prefix_len < token_ids.len) {
-            const s_bos_off: usize = if (g_server.bos_token_id > 0) 1 else 0;
-            model.setKvSeqLen(s_prefix_len + s_bos_off);
-        } else {
-            s_prefix_len = 0;
-        }
-    }
-    if (s_prefix_len == 0) {
-        model.resetCache();
-        g_server.clearCachedPromptIds();
-    }
-
-    // BOS token, required by models like Gemma to initialize state correctly
-    if (s_prefix_len == 0 and g_server.bos_token_id > 0) {
-        _ = model.forward(g_server.bos_token_id) catch |err| {
-            std.log.err("req={d} BOS forward failed: {}", .{ log_request_id, err });
-            invalidateKvBookkeeping();
-            g_server.metrics.recordFailure();
-            _ = sseWriteData(stream, "[DONE]");
-            return 500;
-        };
-    }
-
-    // Grammar-constrained streaming
+    // Parse and compile grammar before taking any lock or touching KV state.
     var s_grammar: ?grammar_mod.Grammar = null;
     var s_grammar_state: ?grammar_mod.GrammarState = null;
     defer {
@@ -7879,13 +7902,73 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     }
     // Fail closed: never stream unconstrained tokens when the client asked for a grammar.
     if (use_grammar_s and (s_grammar == null or s_grammar_state == null)) {
-        // The prefix rollback above already truncated KV seq_len; drop the
-        // bookkeeping so the next request re-prefills instead of trusting it.
-        invalidateKvBookkeeping();
         g_server.metrics.recordFailure();
         _ = sseWriteData(stream, "{\"error\":\"grammar setup failed\"}");
         _ = sseWriteData(stream, "[DONE]");
         return 500;
+    }
+
+    const direct_kv = DirectKv.claim(g_server, .lowest_free);
+    defer direct_kv.release();
+    g_server.mutex.lockUncancelable(g_server.io);
+    var s_server_locked = true;
+    defer if (s_server_locked) g_server.mutex.unlock(g_server.io);
+    lockModelWithScheduler();
+    var s_model_locked = true;
+    defer if (s_model_locked) unlockModelWithScheduler();
+    if (!direct_kv.select()) {
+        std.log.err("req={d} could not select a KV sequence for direct generation", .{log_request_id});
+        g_server.metrics.recordFailure();
+        _ = sseWriteData(stream, "[DONE]");
+        return 500;
+    }
+    const model = g_server.model;
+    const n_visual = pending_visual_tokens;
+    applyPendingVisionEmbeddings();
+
+    // Prompt prefix caching (streaming): reuse KV cache for shared prefix
+    var s_prefix_len: usize = 0;
+    if (prefixCacheApplies(n_visual, model.ssmStateBytes()) and g_server.cached_prompt_ids.len > 0 and token_ids.len > 0) {
+        const s_max_match = @min(g_server.cached_prompt_ids.len, token_ids.len);
+        while (s_prefix_len < s_max_match and g_server.cached_prompt_ids[s_prefix_len] == token_ids[s_prefix_len]) {
+            s_prefix_len += 1;
+        }
+        if (s_prefix_len > 0 and s_prefix_len < token_ids.len) {
+            const s_bos_off: usize = if (g_server.bos_token_id > 0) 1 else 0;
+            model.setKvSeqLen(s_prefix_len + s_bos_off);
+        } else {
+            s_prefix_len = 0;
+        }
+    }
+    if (s_prefix_len == 0) {
+        model.resetCache();
+        g_server.clearCachedPromptIds();
+    }
+
+    // With a scheduler present, rm.model_mutex + DirectKv serialize the model,
+    // so release g_server.mutex across prefill and streaming decode.
+    if (g_server.request_manager != null) {
+        g_server.mutex.unlock(g_server.io);
+        s_server_locked = false;
+    }
+
+    // BOS token, required by models like Gemma to initialize state correctly
+    if (s_prefix_len == 0 and g_server.bos_token_id > 0) {
+        _ = model.forward(g_server.bos_token_id) catch |err| {
+            std.log.err("req={d} BOS forward failed: {}", .{ log_request_id, err });
+            if (!s_server_locked) {
+                if (s_model_locked) {
+                    unlockModelWithScheduler();
+                    s_model_locked = false;
+                }
+                g_server.mutex.lockUncancelable(g_server.io);
+                s_server_locked = true;
+            }
+            invalidateKvBookkeeping();
+            g_server.metrics.recordFailure();
+            _ = sseWriteData(stream, "[DONE]");
+            return 500;
+        };
     }
 
     // Prefill, capture the last forward's return value (first generated token)
@@ -7900,12 +7983,28 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
         first_gen_token = model.forward(tid) catch |err| {
             if (err == error.Cancelled) {
                 std.log.info("req={d} openai stream prefill cancelled", .{log_request_id});
+                if (!s_server_locked) {
+                    if (s_model_locked) {
+                        unlockModelWithScheduler();
+                        s_model_locked = false;
+                    }
+                    g_server.mutex.lockUncancelable(g_server.io);
+                    s_server_locked = true;
+                }
                 invalidateKvBookkeeping();
                 g_server.metrics.recordCancellation();
                 _ = sseWriteData(stream, "[DONE]");
                 return stream_status_client_gone;
             }
             std.log.warn("req={d} prefill forward failed: {}", .{ log_request_id, err });
+            if (!s_server_locked) {
+                if (s_model_locked) {
+                    unlockModelWithScheduler();
+                    s_model_locked = false;
+                }
+                g_server.mutex.lockUncancelable(g_server.io);
+                s_server_locked = true;
+            }
             invalidateKvBookkeeping();
             g_server.metrics.recordFailure();
             _ = sseWriteData(stream, "[DONE]");
@@ -8153,7 +8252,25 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
     } else if (stream_forward_failed) g_server.metrics.recordFailure() else g_server.metrics.recordCompletion();
 
     // Update prompt prefix cache for next request (zeros old IDs).
-    g_server.publishCachedPromptIds(token_ids, n_visual);
+    // When g_server.mutex was released for the scheduler path, unlock model_mutex
+    // first to keep strict lock order (server.mutex -> model_mutex).
+    if (!s_server_locked) {
+        if (s_model_locked) {
+            unlockModelWithScheduler();
+            s_model_locked = false;
+        }
+        g_server.mutex.lockUncancelable(g_server.io);
+        defer g_server.mutex.unlock(g_server.io);
+        if (stream_forward_failed) {
+            invalidateKvBookkeeping();
+        } else {
+            g_server.publishCachedPromptIds(token_ids, n_visual);
+        }
+    } else if (stream_forward_failed) {
+        invalidateKvBookkeeping();
+    } else {
+        g_server.publishCachedPromptIds(token_ids, n_visual);
+    }
 
     return streamFinishStatus(!stream_disconnected, stream_forward_failed, false);
 }
@@ -8161,6 +8278,99 @@ fn generateStream(stream: http.TcpStream, prompt: []const u8, req_id: u64, creat
 // JSON field extraction, encoding, and form-parsing utilities are in json.zig.
 
 // ── Connection handler & server entry point ─────────────────────
+
+const http_header_buf_size: usize = 16 * 1024;
+
+const LazyReadResult = union(enum) {
+    ok: http.HttpRequest,
+    body_too_large: []const u8,
+    malformed: []const u8,
+    connection_closed,
+    read_error,
+    oom: usize,
+};
+
+/// Read HTTP headers into a 16 KiB stack buffer, parse Content-Length, and
+/// heap-allocate the exact body size only when a body does not fit in the
+/// remainder of `hdr_buf`. Tracks bytes actually read in `hdr_read` and
+/// `heap_body_written` so callers wipe only received bytes (zero 1 MiB page
+/// faults and zero 1 MiB memset on small GETs like /health and /metrics).
+fn readHttpRequestLazy(
+    stream: http.TcpStream,
+    allocator: Allocator,
+    hdr_buf: *[http_header_buf_size]u8,
+    hdr_read: *usize,
+    heap_body: *?[]u8,
+    heap_body_written: *usize,
+    max_body: usize,
+) LazyReadResult {
+    var total: usize = 0;
+    var hdr_end: usize = undefined;
+    while (total < hdr_buf.len) {
+        const n = stream.read(hdr_buf[total..]) catch return .read_error;
+        if (n == 0) return .connection_closed;
+        const scan_start = if (total >= 3) total - 3 else 0;
+        total += n;
+        hdr_read.* = total;
+        if (std.mem.find(u8, hdr_buf[scan_start..total], "\r\n\r\n")) |pos| {
+            hdr_end = scan_start + pos;
+            break;
+        }
+    } else return .{ .malformed = "" };
+
+    const req_line_end = std.mem.find(u8, hdr_buf[0..hdr_end], "\r\n") orelse return .{ .malformed = "" };
+    const parsed_line = http.parseRequestLine(hdr_buf[0..req_line_end]) orelse return .{ .malformed = "" };
+    const method = parsed_line.method;
+    const path = parsed_line.path;
+    const query = parsed_line.query;
+    const version = parsed_line.version;
+    const headers = hdr_buf[req_line_end + 2 .. hdr_end];
+
+    if (http.hasHeader(headers, "transfer-encoding")) return .{ .malformed = path };
+    const content_length = http.parseContentLength(headers) orelse return .{ .malformed = path };
+    const body_start = hdr_end + 4;
+
+    if (content_length == 0) {
+        return .{ .ok = .{ .method = method, .path = path, .query = query, .headers = headers, .body = "", .version = version } };
+    }
+    if (content_length > max_body) return .{ .body_too_large = path };
+    const body_end = std.math.add(usize, body_start, content_length) catch return .{ .body_too_large = path };
+    if (body_end > http_buf_size) return .{ .body_too_large = path };
+
+    const already = @min(total - body_start, content_length);
+    if (already == content_length) {
+        return .{ .ok = .{
+            .method = method,
+            .path = path,
+            .query = query,
+            .headers = headers,
+            .body = hdr_buf[body_start .. body_start + content_length],
+            .version = version,
+        } };
+    }
+
+    const body = allocator.alloc(u8, content_length) catch return .{ .oom = content_length };
+    heap_body.* = body;
+    if (already > 0) {
+        @memcpy(body[0..already], hdr_buf[body_start .. body_start + already]);
+        heap_body_written.* = already;
+    }
+    var got = already;
+    while (got < content_length) {
+        const n = stream.read(body[got..content_length]) catch return .read_error;
+        if (n == 0) return .connection_closed;
+        got += n;
+        heap_body_written.* = got;
+    }
+    return .{ .ok = .{
+        .method = method,
+        .path = path,
+        .query = query,
+        .headers = headers,
+        .body = body[0..content_length],
+        .version = version,
+    } };
+}
 
 fn handleConnection(stream: http.TcpStream) void {
     // Set read/write timeouts to prevent slow loris attacks, without this,
@@ -8185,26 +8395,17 @@ fn handleConnection(stream: http.TcpStream) void {
         _ = g_server.metrics.active_connections.fetchSub(1, .release);
         stream.close();
     }
-    // Heap buffer: avoid ~1MB stack per connection thread (up to max_concurrent_connections).
-    const buf = g_server.allocator.alloc(u8, http_buf_size) catch {
-        log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
-        log_client_rid_len = 0;
-        log_idem_token = 0;
-        log_idem_owner = Idempotency.anonymous_owner;
-        log_idem_presented_owner = Idempotency.anonymous_owner;
-        log_idem_route_len = 0;
-        g_server.metrics.recordRequest();
-        g_server.metrics.recordFailure();
-        const t = getTimeComponents();
-        slog(log_time_fmt ++ " req={d} OOM allocating {d}-byte connection buffer -> 503\n", .{ t.hours, t.minutes, t.seconds, log_request_id, http_buf_size });
-        sendJsonErrorEx(stream, "503 Service Unavailable", "server_error", "Out of memory", null, "server_overloaded");
-        return;
+    // Small stack header buffer; large request bodies heap-allocate exact
+    // Content-Length lazily. Wipe only bytes actually received before exit.
+    var hdr_buf: [http_header_buf_size]u8 = undefined;
+    var hdr_read: usize = 0;
+    defer if (hdr_read > 0) @memset(hdr_buf[0..hdr_read], 0);
+    var heap_body: ?[]u8 = null;
+    var heap_body_written: usize = 0;
+    defer if (heap_body) |b| {
+        if (heap_body_written > 0) @memset(b[0..heap_body_written], 0);
+        g_server.allocator.free(b);
     };
-    // Wipe before free: buffer holds Authorization secrets and prompt/message bodies.
-    defer {
-        @memset(buf, 0);
-        g_server.allocator.free(buf);
-    }
     // Assign the correlation ID before any log so socket-option failures
     // can be grepped with the same req=N as the rest of the request.
     log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
@@ -8215,9 +8416,16 @@ fn handleConnection(stream: http.TcpStream) void {
     log_idem_route_len = 0;
     // One request per connection, and every response says `Connection:
     // close`. Reuse would need length framing on SSE responses and a carry
-    // for bytes readHttpRequest reads past the request (pipelining).
-    switch (http.readHttpRequest(stream, buf, max_request_body_size)) {
+    // for bytes read beyond the request (pipelining).
+    switch (readHttpRequestLazy(stream, g_server.allocator, &hdr_buf, &hdr_read, &heap_body, &heap_body_written, max_request_body_size)) {
         .ok => |req| handleRequest(stream, req),
+        .oom => |needed| {
+            g_server.metrics.recordRequest();
+            g_server.metrics.recordFailure();
+            const t = getTimeComponents();
+            slog(log_time_fmt ++ " req={d} OOM allocating {d}-byte request body buffer -> 503\n", .{ t.hours, t.minutes, t.seconds, log_request_id, needed });
+            sendJsonErrorEx(stream, "503 Service Unavailable", "server_error", "Out of memory", null, "server_overloaded");
+        },
         .body_too_large => |ep_path| {
             g_server.metrics.recordRequest();
             g_server.metrics.recordClientError();
