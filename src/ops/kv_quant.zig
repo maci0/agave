@@ -227,6 +227,7 @@ inline fn unpackCodebookBlockAvx2(comptime bits: u3, src: *const [turboBlockByte
 
 /// Portable exact f32 codebook unpack without an intermediate `indices[32]` buffer.
 inline fn unpackCodebookBlockScalar(comptime bits: u3, src: *const [turboBlockBytes(bits) - 2]u8) [4]V8 {
+    @setEvalBranchQuota(10000);
     var out: [4]V8 = undefined;
     if (bits == 4) {
         inline for (0..4) |qi| {
