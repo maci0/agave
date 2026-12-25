@@ -960,6 +960,27 @@ const Parser = struct {
         if (self.pos < self.input.len) self.pos += 1;
     }
 
+    /// Decode one codepoint in a `[...]` class, resolving backslash escapes.
+    fn parseCharClassAtom(self: *Parser) u32 {
+        const dec = decodeCodepoint(self.input, self.pos);
+        self.pos += dec.len;
+        if (dec.cp == '\\' and self.pos < self.input.len) {
+            const esc = decodeCodepoint(self.input, self.pos);
+            const cp: u32 = switch (self.input[self.pos]) {
+                'n' => 0x0A,
+                't' => 0x09,
+                'r' => 0x0D,
+                '\\' => 0x5C,
+                ']' => 0x5D,
+                '-' => 0x2D,
+                else => esc.cp,
+            };
+            self.pos += esc.len;
+            return cp;
+        }
+        return dec.cp;
+    }
+
     fn parseCharClass(self: *Parser) !void {
         self.pos += 1;
         var negate = false;
@@ -974,43 +995,11 @@ const Parser = struct {
         while (self.pos < self.input.len and self.input[self.pos] != ']') {
             // Codepoints, not bytes: [α-ω] is U+03B1..U+03C9; read byte-wise
             // the range was lo=0xCE hi=0xB1 (empty), so it matched nothing.
-            var lo: u32 = decodeCodepoint(self.input, self.pos).cp;
-            const lo_len: usize = decodeCodepoint(self.input, self.pos).len;
-            self.pos += lo_len;
-            // Handle escape sequences inside character class
-            if (lo == '\\' and self.pos < self.input.len) {
-                const esc = decodeCodepoint(self.input, self.pos);
-                lo = switch (self.input[self.pos]) {
-                    'n' => 0x0A,
-                    't' => 0x09,
-                    'r' => 0x0D,
-                    '\\' => 0x5C,
-                    ']' => 0x5D,
-                    '-' => 0x2D,
-                    else => esc.cp,
-                };
-                self.pos += esc.len;
-            }
+            const lo = self.parseCharClassAtom();
             var hi = lo;
             if (self.pos + 1 < self.input.len and self.input[self.pos] == '-' and self.input[self.pos + 1] != ']') {
                 self.pos += 1;
-                const hi_dec = decodeCodepoint(self.input, self.pos);
-                hi = hi_dec.cp;
-                self.pos += hi_dec.len;
-                // Handle escape sequences for range endpoint
-                if (hi == '\\' and self.pos < self.input.len) {
-                    const esc = decodeCodepoint(self.input, self.pos);
-                    hi = switch (self.input[self.pos]) {
-                        'n' => 0x0A,
-                        't' => 0x09,
-                        'r' => 0x0D,
-                        '\\' => 0x5C,
-                        ']' => 0x5D,
-                        '-' => 0x2D,
-                        else => esc.cp,
-                    };
-                    self.pos += esc.len;
-                }
+                hi = self.parseCharClassAtom();
             }
             if (n_ranges >= ranges.len) return error.GrammarTooLarge;
             ranges[n_ranges] = .{ .lo = lo, .hi = hi };
@@ -1186,41 +1175,37 @@ const SchemaConverter = struct {
         var entry_schemas: [max_json_properties]?std.json.Value = undefined;
         var n_req: usize = 0;
         var n_total: usize = 0;
+        const appendUniqueProp = struct {
+            fn call(
+                keys: *[max_json_properties][]const u8,
+                schemas: *[max_json_properties]?std.json.Value,
+                count: *usize,
+                props_map: std.json.ObjectMap,
+                key: []const u8,
+            ) ConvertError!bool {
+                for (keys[0..count.*]) |seen_key| {
+                    if (std.mem.eql(u8, seen_key, key)) return false;
+                }
+                // props.count() <= cap and required entries already counted, so
+                // a required name outside `properties` can push past it.
+                if (count.* >= max_json_properties) return error.GrammarTooLarge;
+                keys[count.*] = key;
+                schemas[count.*] = props_map.get(key);
+                count.* += 1;
+                return true;
+            }
+        }.call;
         if (obj.get("required")) |req| switch (req) {
             .array => |arr| for (arr.items) |item| {
                 if (item != .string) continue;
-                const key = item.string;
-                var dup = false;
-                for (entry_keys[0..n_total]) |seen_key| {
-                    if (std.mem.eql(u8, seen_key, key)) {
-                        dup = true;
-                        break;
-                    }
+                if (try appendUniqueProp(&entry_keys, &entry_schemas, &n_total, props, item.string)) {
+                    n_req += 1;
                 }
-                if (dup) continue;
-                if (n_total >= max_json_properties) return error.GrammarTooLarge;
-                entry_keys[n_total] = key;
-                entry_schemas[n_total] = props.get(key);
-                n_total += 1;
-                n_req += 1;
             },
             else => return error.InvalidSchema,
         };
         for (props.keys()) |key| {
-            var dup = false;
-            for (entry_keys[0..n_total]) |seen_key| {
-                if (std.mem.eql(u8, seen_key, key)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-            // props.count() <= cap and required entries already counted, so
-            // a required name outside `properties` can push past it.
-            if (n_total >= max_json_properties) return error.GrammarTooLarge;
-            entry_keys[n_total] = key;
-            entry_schemas[n_total] = props.get(key);
-            n_total += 1;
+            _ = try appendUniqueProp(&entry_keys, &entry_schemas, &n_total, props, key);
         }
         if (n_total == 0) {
             try self.emit(name);

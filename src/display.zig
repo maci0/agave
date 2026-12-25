@@ -334,23 +334,24 @@ pub fn sanitizePathForLog(buf: *[max_path_log_len]u8, s: []const u8) []const u8 
 /// Maximum length of a sanitized path in a log line.
 pub const max_path_log_len: usize = 1024;
 
-fn sanitizeInto(buf: []u8, s: []const u8) []const u8 {
+/// Copy `s` into `buf`, replacing C0, DEL, C1 (U+0080..U+009F) control
+/// codepoints and invalid UTF-8 bytes with `?`, clipping on a codepoint boundary.
+/// Returns a slice of `buf`.
+pub fn sanitizeInto(buf: []u8, s: []const u8) []const u8 {
     var i: usize = 0;
     var out: usize = 0;
     while (i < s.len) {
         const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
-            if (out < buf.len) {
-                buf[out] = '?';
-                out += 1;
-            }
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
             i += 1;
             continue;
         };
         if (i + seq_len > s.len or !std.unicode.utf8ValidateSlice(s[i..][0..seq_len])) {
-            if (out < buf.len) {
-                buf[out] = '?';
-                out += 1;
-            }
+            if (out >= buf.len) break;
+            buf[out] = '?';
+            out += 1;
             i += 1;
             continue;
         }

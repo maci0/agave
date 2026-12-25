@@ -793,41 +793,6 @@ pub fn selectModel(result: *const ListResult, quant: ?[]const u8) PullError!Sele
     return PullError.NoGgufFiles;
 }
 
-/// Select the best GGUF file from the list based on quantization preference.
-/// GGUF-only subset of `selectModel` (which also handles SafeTensors).
-pub fn selectFile(files: []const GgufFile, quant: ?[]const u8) PullError!GgufFile {
-    if (files.len == 0) return PullError.NoGgufFiles;
-
-    if (quant) |q| {
-        for (files) |f| {
-            if (std.ascii.findIgnoreCase(f.filename, q) != null) {
-                return f;
-            }
-        }
-        eprint("Error: no GGUF file found matching quantization '{s}'\n", .{q});
-        eprint("Available files:\n", .{});
-        for (files) |f| {
-            if (f.size > 0) {
-                const size_gib = @as(f64, @floatFromInt(f.size)) / bytes_per_gib;
-                eprint("  {s}  ({d:.1} GiB)\n", .{ f.filename, size_gib });
-            } else {
-                eprint("  {s}\n", .{f.filename});
-            }
-        }
-        return PullError.QuantNotFound;
-    }
-
-    for (&quant_preference) |pref| {
-        for (files) |f| {
-            if (std.ascii.findIgnoreCase(f.filename, pref) != null) {
-                return f;
-            }
-        }
-    }
-
-    return files[0];
-}
-
 /// Print a formatted list of available model files with sizes to stdout (pipeable).
 pub fn printFileList(files: []const GgufFile, st_model: ?SafeTensorsModel) void {
     const stdout = Io.File.stdout();
@@ -1762,21 +1727,9 @@ fn pullGgufModel(
                     break;
                 }
             }
-            const shard_gib = @as(f64, @floatFromInt(shard_size)) / bytes_per_gib;
-            const shard_blob = std.Io.Dir.path.join(pa, &.{ blobs_dir, shard_name }) catch return error.OutOfMemory;
-            const shard_link = std.Io.Dir.path.join(pa, &.{ snapshots_dir, shard_name }) catch return error.OutOfMemory;
-
-            const shard_done = isLocalBlobComplete(shard_blob, shard_size);
-            if (shard_done) {
-                eprint("  shard {d}/{d} already downloaded: {s}\n", .{ shard_idx, total_shards, shard_name });
-            }
-
-            if (!shard_done) {
-                eprint("  shard {d}/{d}: {s} ({d:.1} GiB)\n", .{ shard_idx, total_shards, shard_name, shard_gib });
-                try downloadFile(allocator, args.repo, shard_name, shard_blob, args.token, shard_size);
-                eprint("  shard {d}/{d} complete.\n", .{ shard_idx, total_shards });
-            }
-            try atomicSymlink(pa, pa.print("../../blobs/{s}", .{shard_name}) catch return error.OutOfMemory, shard_link);
+            var prefix_buf: [48]u8 = undefined;
+            const prefix = std.mem.print(&prefix_buf, "  shard {d}/{d}: ", .{ shard_idx, total_shards }) catch "";
+            try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, shard_name, shard_size, prefix);
         }
     }
 
@@ -1794,15 +1747,7 @@ fn pullGgufModel(
 
     try atomicSymlink(pa, relative_blob, snapshot_link);
 
-    // Write refs/main and create convenience symlink.
-    writeRefsMain(pa, refs_dir, list_result.commit_sha);
-    createAgaveSymlink(allocator, args.repo, snapshots_dir);
-
-    // Print final model path.
-    fileWrite(Io.File.stdout(), snapshot_link);
-    fileWrite(Io.File.stdout(), "\n");
-    eprint("\nModel ready at:\n  {s}\n", .{snapshot_link});
-    eprint("Run:\n  agave {s} \"your prompt\"\n", .{snapshot_link});
+    finishPull(allocator, pa, args.repo, refs_dir, list_result.commit_sha, snapshots_dir, snapshot_link);
 }
 
 /// Download a SafeTensors model: all shards + config.json + tokenizer files.
@@ -1825,53 +1770,50 @@ fn pullSafeTensorsModel(
     const refs_dir = cache.refs;
 
     for (st.shards, st.shard_sizes, 0..) |shard, expected_size, i| {
-        const blob_path = std.Io.Dir.path.join(pa, &.{ blobs_dir, shard }) catch return error.OutOfMemory;
-
-        const already_complete = isLocalBlobComplete(blob_path, expected_size);
-        if (already_complete) {
-            eprint("[{d}/{d}] Already downloaded: {s}\n", .{ i + 1, st.shards.len, shard });
-        }
-
-        if (!already_complete) {
-            eprint("[{d}/{d}] Downloading {s}...\n", .{ i + 1, st.shards.len, shard });
-            try downloadFile(allocator, args.repo, shard, blob_path, args.token, expected_size);
-        }
-
-        // Create snapshot symlink for this shard.
-        // Propagate: a skipped link leaves the snapshot missing a shard after
-        // "Download complete.".
-        const snapshot_link = try std.Io.Dir.path.join(pa, &.{ snapshots_dir, shard });
-        const relative_blob = try pa.print("../../blobs/{s}", .{shard});
-        try atomicSymlink(pa, relative_blob, snapshot_link);
+        var prefix_buf: [48]u8 = undefined;
+        const prefix = std.mem.print(&prefix_buf, "[{d}/{d}] ", .{ i + 1, st.shards.len }) catch "";
+        try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, shard, expected_size, prefix);
     }
 
     if (st.has_index) {
-        try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, "model.safetensors.index.json", st.index_size);
+        try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, "model.safetensors.index.json", st.index_size, "");
     }
 
     const aux_flags = [_]bool{ st.has_config, st.has_tokenizer, st.has_tokenizer_config };
     const aux_sizes = [_]u64{ st.config_size, st.tokenizer_size, st.tokenizer_config_size };
     for (&safetensors_aux_files, aux_flags, aux_sizes) |aux_name, has_file, aux_size| {
         if (!has_file) continue;
-        try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, aux_name, aux_size);
+        try pullSidecarFile(allocator, pa, args, blobs_dir, snapshots_dir, aux_name, aux_size, "");
     }
 
     eprint("Download complete.\n", .{});
 
-    writeRefsMain(pa, refs_dir, list_result.commit_sha);
-    createAgaveSymlink(allocator, args.repo, snapshots_dir);
-
-    // Print final model path (the snapshot directory for SafeTensors).
-    fileWrite(Io.File.stdout(), snapshots_dir);
-    fileWrite(Io.File.stdout(), "\n");
-    eprint("\nModel ready at:\n  {s}\n", .{snapshots_dir});
-    eprint("Run:\n  agave {s} \"your prompt\"\n", .{snapshots_dir});
+    finishPull(allocator, pa, args.repo, refs_dir, list_result.commit_sha, snapshots_dir, snapshots_dir);
 }
 
-/// Download one SafeTensors sidecar (index or tokenizer/config) with the same
-/// size-based skip used for shards. A leftover from a failed attempt whose
-/// length does not match the listing is re-fetched instead of being treated
-/// as complete, so a second `agave pull` converges on the repository file.
+/// Write `refs/main`, update the convenience symlink, and print the ready path.
+fn finishPull(
+    allocator: Allocator,
+    pa: Allocator,
+    repo: []const u8,
+    refs_dir: []const u8,
+    commit_sha: []const u8,
+    snapshots_dir: []const u8,
+    ready_path: []const u8,
+) void {
+    writeRefsMain(pa, refs_dir, commit_sha);
+    createAgaveSymlink(allocator, repo, snapshots_dir);
+
+    fileWrite(Io.File.stdout(), ready_path);
+    fileWrite(Io.File.stdout(), "\n");
+    eprint("\nModel ready at:\n  {s}\n", .{ready_path});
+    eprint("Run:\n  agave {s} \"your prompt\"\n", .{ready_path});
+}
+
+/// Download one model shard or sidecar with size-based skip and atomic snapshot
+/// symlink. A leftover from a failed attempt whose length does not match the
+/// listing is re-fetched instead of being treated as complete, so a second
+/// `agave pull` converges on the repository file.
 fn pullSidecarFile(
     allocator: Allocator,
     pa: Allocator,
@@ -1880,14 +1822,20 @@ fn pullSidecarFile(
     snapshots_dir: []const u8,
     filename: []const u8,
     expected_size: u64,
+    prefix: []const u8,
 ) (PullError || Allocator.Error)!void {
     const blob_path = std.Io.Dir.path.join(pa, &.{ blobs_dir, filename }) catch
         return error.OutOfMemory;
     if (isLocalBlobComplete(blob_path, expected_size)) {
-        eprint("Already downloaded: {s}\n", .{filename});
+        eprint("{s}Already downloaded: {s}\n", .{ prefix, filename });
     } else {
-        eprint("Downloading {s}...\n", .{filename});
-        // Propagate: a half-written sidecar that is symlinked and reported as
+        if (prefix.len > 0 and expected_size > 0) {
+            const gib = @as(f64, @floatFromInt(expected_size)) / bytes_per_gib;
+            eprint("{s}Downloading {s} ({d:.1} GiB)...\n", .{ prefix, filename, gib });
+        } else {
+            eprint("{s}Downloading {s}...\n", .{ prefix, filename });
+        }
+        // Propagate: a half-written file that is symlinked and reported as
         // complete is accepted by every later run's size check.
         try downloadFile(allocator, args.repo, filename, blob_path, args.token, expected_size);
     }
@@ -2081,65 +2029,65 @@ test "progressBar 50 percent" {
     }
 }
 
-test "selectFile with explicit quant" {
+fn ggufOnlyListResult(files: []const GgufFile) ListResult {
+    return .{
+        .files = @constCast(files),
+        .safetensors = null,
+        .commit_sha = "abc123",
+        .arena = undefined,
+    };
+}
+
+test "selectModel with explicit quant" {
     const files = [_]GgufFile{
         .{ .filename = "model-Q8_0.gguf", .size = 1000 },
         .{ .filename = "model-Q4_K_M.gguf", .size = 500 },
         .{ .filename = "model-f16.gguf", .size = 2000 },
     };
-    const result = try selectFile(&files, "Q4_K_M");
-    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", result.filename);
+    const listing = ggufOnlyListResult(&files);
+    const result = try selectModel(&listing, "Q4_K_M");
+    try std.testing.expect(result == .gguf);
+    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", result.gguf.filename);
 }
 
-test "selectFile auto preference" {
-    const files = [_]GgufFile{
-        .{ .filename = "model-Q8_0.gguf", .size = 1000 },
-        .{ .filename = "model-Q4_K_M.gguf", .size = 500 },
-        .{ .filename = "model-f16.gguf", .size = 2000 },
-    };
-    const result = try selectFile(&files, null);
-    // Q4_K_M is highest preference.
-    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", result.filename);
-}
-
-test "selectFile fallback to first" {
+test "selectModel fallback to first GGUF" {
     const files = [_]GgufFile{
         .{ .filename = "model-weird.gguf", .size = 1000 },
     };
-    const result = try selectFile(&files, null);
-    try std.testing.expectEqualStrings("model-weird.gguf", result.filename);
+    const listing = ggufOnlyListResult(&files);
+    const result = try selectModel(&listing, null);
+    try std.testing.expect(result == .gguf);
+    try std.testing.expectEqualStrings("model-weird.gguf", result.gguf.filename);
 }
 
-test "selectFile quant not found" {
+test "selectModel quant not found" {
     const files = [_]GgufFile{
         .{ .filename = "model-Q8_0.gguf", .size = 1000 },
     };
-    const result = selectFile(&files, "NONEXISTENT");
-    try std.testing.expectError(PullError.QuantNotFound, result);
+    const listing = ggufOnlyListResult(&files);
+    try std.testing.expectError(PullError.QuantNotFound, selectModel(&listing, "NONEXISTENT"));
 }
 
-test "selectFile empty files" {
-    const files = [_]GgufFile{};
-    const result = selectFile(&files, null);
-    try std.testing.expectError(PullError.NoGgufFiles, result);
-}
-
-test "selectFile case insensitive match" {
+test "selectModel case insensitive GGUF match" {
     const files = [_]GgufFile{
         .{ .filename = "model-Q4_K_M.gguf", .size = 500 },
     };
-    const result = try selectFile(&files, "q4_k_m");
-    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", result.filename);
+    const listing = ggufOnlyListResult(&files);
+    const result = try selectModel(&listing, "q4_k_m");
+    try std.testing.expect(result == .gguf);
+    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", result.gguf.filename);
 }
 
-test "selectFile preference order" {
-    // Q4_K_S should be picked over Q6_K (higher in quant_preference)
+test "selectModel preference order" {
+    // Q4_K_S should be picked over Q6_K (higher in quant_preference).
     const files = [_]GgufFile{
         .{ .filename = "model-Q6_K.gguf", .size = 1000 },
         .{ .filename = "model-Q4_K_S.gguf", .size = 600 },
     };
-    const result = try selectFile(&files, null);
-    try std.testing.expectEqualStrings("model-Q4_K_S.gguf", result.filename);
+    const listing = ggufOnlyListResult(&files);
+    const result = try selectModel(&listing, null);
+    try std.testing.expect(result == .gguf);
+    try std.testing.expectEqualStrings("model-Q4_K_S.gguf", result.gguf.filename);
 }
 
 test "replaceSlashes empty string" {
@@ -2568,9 +2516,9 @@ test "fuzz: pull helper functions" {
                 for (result) |c| try std.testing.expect(c != '/');
             }
 
-            // selectFile: empty slice returns error.
-            const empty: []const GgufFile = &.{};
-            try std.testing.expectError(PullError.NoGgufFiles, selectFile(empty, null));
+            // selectModel: empty listing returns error.
+            const empty_result = ggufOnlyListResult(&.{});
+            try std.testing.expectError(PullError.NoGgufFiles, selectModel(&empty_result, null));
 
             // progressBar: any pct value must not crash.
             var pbar_buf: [progress_bar_width + 2]u8 = undefined;

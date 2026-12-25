@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const config = @import("config.zig");
 const durable = @import("durable_file.zig");
 const clispec = @import("clispec.zig");
+const display = @import("display.zig");
 const term = @import("term.zig");
 
 const version = @import("build_options").version;
@@ -428,36 +429,8 @@ pub fn sanitizeUtf8Controls(bytes: []const u8, buf: []u8, keep_trailing_newlines
     if (keep_trailing_newlines) {
         while (tail < bytes.len and bytes[bytes.len - 1 - tail] == '\n') tail += 1;
     }
-    const body = bytes[0 .. bytes.len - tail];
-    var out: usize = 0;
-    var i: usize = 0;
-    while (i < body.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(body[i]) catch {
-            if (out >= buf.len) break;
-            buf[out] = '?';
-            out += 1;
-            i += 1;
-            continue;
-        };
-        if (i + seq_len > body.len or !std.unicode.utf8ValidateSlice(body[i..][0..seq_len])) {
-            if (out >= buf.len) break;
-            buf[out] = '?';
-            out += 1;
-            i += 1;
-            continue;
-        }
-        if (out + seq_len > buf.len) break;
-        var it = std.unicode.Utf8View.initUnchecked(body[i..][0..seq_len]).iterator();
-        const cp = it.nextCodepoint().?;
-        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) {
-            buf[out] = '?';
-            out += 1;
-        } else {
-            @memcpy(buf[out..][0..seq_len], body[i..][0..seq_len]);
-            out += seq_len;
-        }
-        i += seq_len;
-    }
+    const clean = display.sanitizeInto(buf, bytes[0 .. bytes.len - tail]);
+    var out = clean.len;
     if (tail > 0 and out + tail <= buf.len) {
         @memcpy(buf[out..][0..tail], bytes[bytes.len - tail ..]);
         out += tail;
