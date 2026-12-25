@@ -2978,68 +2978,48 @@ pub const MetalBackend = struct {
         }
 
         // ── GPU SDPA: FlashAttention-2 ──
-        if (is_f32_k and is_f32_v) {
-            // Pure f32 path: select kernel by head dim (hd>256 → hd512 variant with block_size=8)
-            const sdpa_pipe = if (hd > sdpa_fa2_max_head_dim) self.pipe_sdpa_hd512 else self.pipe_sdpa;
-            const f32_keys: [*]f32 = @ptrCast(@alignCast(keys.ptr));
-            const f32_values: [*]f32 = @ptrCast(@alignCast(values.ptr));
-            const q_ref = self.getBufRef(@ptrCast(q), nh * hd * @sizeOf(f32));
-            const keys_ref = self.getBufRef(@ptrCast(f32_keys), keys.len);
-            const vals_ref = self.getBufRef(@ptrCast(f32_values), values.len);
-            const out_ref = self.getBufRef(@ptrCast(output), nh * hd * @sizeOf(f32));
-            const enc = self.getEncoder(sdpa_pipe);
-            setBuf(enc, q_ref, 0);
-            setBuf(enc, keys_ref, 1);
-            setBuf(enc, vals_ref, 2);
-            setBuf(enc, out_ref, 3);
-            const nh_u: u32 = @intCast(nh);
-            const nkv_u: u32 = @intCast(nkv);
-            const hd_u: u32 = @intCast(hd);
-            const sl_u: u32 = @intCast(sl);
-            setBytes(enc, @ptrCast(&nh_u), @sizeOf(u32), 4);
-            setBytes(enc, @ptrCast(&nkv_u), @sizeOf(u32), 5);
-            setBytes(enc, @ptrCast(&hd_u), @sizeOf(u32), 6);
-            setBytes(enc, @ptrCast(&sl_u), @sizeOf(u32), 7);
-            setBytes(enc, @ptrCast(&scale), @sizeOf(f32), 8);
-            const stats = self.sdpaStatsRefs(head_max, head_sum, nh);
+        const is_f32 = is_f32_k and is_f32_v;
+        const sdpa_pipe = if (is_f32)
+            (if (hd > sdpa_fa2_max_head_dim) self.pipe_sdpa_hd512 else self.pipe_sdpa)
+        else
+            self.pipe_sdpa_turbo;
+        const k_bytes = if (is_f32) keys.len else kv_quant.kvSliceBytes(kv_type_k, sl * kvd);
+        const v_bytes = if (is_f32) values.len else kv_quant.kvSliceBytes(kv_type_v, sl * kvd);
+        const q_ref = self.getBufRef(@ptrCast(q), nh * hd * @sizeOf(f32));
+        const keys_ref = self.getBufRef(@ptrCast(keys.ptr), k_bytes);
+        const vals_ref = self.getBufRef(@ptrCast(values.ptr), v_bytes);
+        const out_ref = self.getBufRef(@ptrCast(output), nh * hd * @sizeOf(f32));
+        const enc = self.getEncoder(sdpa_pipe);
+        setBuf(enc, q_ref, 0);
+        setBuf(enc, keys_ref, 1);
+        setBuf(enc, vals_ref, 2);
+        setBuf(enc, out_ref, 3);
+        const nh_u: u32 = @intCast(nh);
+        const nkv_u: u32 = @intCast(nkv);
+        const hd_u: u32 = @intCast(hd);
+        const sl_u: u32 = @intCast(sl);
+        setBytes(enc, @ptrCast(&nh_u), @sizeOf(u32), 4);
+        setBytes(enc, @ptrCast(&nkv_u), @sizeOf(u32), 5);
+        setBytes(enc, @ptrCast(&hd_u), @sizeOf(u32), 6);
+        setBytes(enc, @ptrCast(&sl_u), @sizeOf(u32), 7);
+        setBytes(enc, @ptrCast(&scale), @sizeOf(f32), 8);
+        const stats = self.sdpaStatsRefs(head_max, head_sum, nh);
+        if (is_f32) {
             setBuf(enc, stats.max_ref, 9);
             setBuf(enc, stats.sum_ref, 10);
-            self.endEncodeThreadgroups(enc, nh, sdpa_threadgroup_size);
         } else {
-            // Turbo or mixed path: use sdpa_fa2_turbo kernel with in-GPU dequant
-            const k_cache_bytes = kv_quant.kvSliceBytes(kv_type_k, sl * kvd);
-            const v_cache_bytes = kv_quant.kvSliceBytes(kv_type_v, sl * kvd);
-            const q_ref = self.getBufRef(@ptrCast(q), nh * hd * @sizeOf(f32));
-            const keys_ref = self.getBufRef(@ptrCast(keys.ptr), k_cache_bytes);
-            const vals_ref = self.getBufRef(@ptrCast(values.ptr), v_cache_bytes);
-            const out_ref = self.getBufRef(@ptrCast(output), nh * hd * @sizeOf(f32));
-            const enc = self.getEncoder(self.pipe_sdpa_turbo);
-            setBuf(enc, q_ref, 0);
-            setBuf(enc, keys_ref, 1);
-            setBuf(enc, vals_ref, 2);
-            setBuf(enc, out_ref, 3);
-            const nh_u: u32 = @intCast(nh);
-            const nkv_u: u32 = @intCast(nkv);
-            const hd_u: u32 = @intCast(hd);
-            const sl_u: u32 = @intCast(sl);
             const bits_k_u: u32 = kv_type_k.turboBits();
             const bits_v_u: u32 = kv_type_v.turboBits();
             const bb_k_u: u32 = kv_type_k.turboBlockByteSize();
             const bb_v_u: u32 = kv_type_v.turboBlockByteSize();
-            setBytes(enc, @ptrCast(&nh_u), @sizeOf(u32), 4);
-            setBytes(enc, @ptrCast(&nkv_u), @sizeOf(u32), 5);
-            setBytes(enc, @ptrCast(&hd_u), @sizeOf(u32), 6);
-            setBytes(enc, @ptrCast(&sl_u), @sizeOf(u32), 7);
-            setBytes(enc, @ptrCast(&scale), @sizeOf(f32), 8);
             setBytes(enc, @ptrCast(&bits_k_u), @sizeOf(u32), 9);
             setBytes(enc, @ptrCast(&bits_v_u), @sizeOf(u32), 10);
             setBytes(enc, @ptrCast(&bb_k_u), @sizeOf(u32), 11);
             setBytes(enc, @ptrCast(&bb_v_u), @sizeOf(u32), 12);
-            const stats = self.sdpaStatsRefs(head_max, head_sum, nh);
             setBuf(enc, stats.max_ref, 13);
             setBuf(enc, stats.sum_ref, 14);
-            self.endEncodeThreadgroups(enc, nh, sdpa_threadgroup_size);
         }
+        self.endEncodeThreadgroups(enc, nh, sdpa_threadgroup_size);
     }
 
     /// Paged SDPA: block-table-indexed attention for non-contiguous KV cache.

@@ -260,6 +260,28 @@ fn uptimeSeconds(start_mono_ms: i64, now_mono_ms: i64) i64 {
     return @divFloor(@max(0, now_mono_ms - start_mono_ms), std.time.ms_per_s);
 }
 
+fn waitSleepWake(shutdown: *const std.atomic.Value(bool), expect_sleeping: bool, timeout_ns: ?i96) bool {
+    const gen = g_server.sleep_wake_gen.load(.seq_cst);
+    _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
+    defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
+    if (g_server.sleeping.load(.seq_cst) == expect_sleeping and
+        !shutdown.load(.seq_cst) and
+        g_server.sleep_wake_gen.load(.seq_cst) == gen)
+    {
+        if (timeout_ns) |ns| {
+            g_server.io.futexWaitTimeout(
+                u32,
+                &g_server.sleep_wake_gen.raw,
+                gen,
+                .{ .duration = .{ .raw = .fromNanoseconds(ns), .clock = .awake } },
+            ) catch return false;
+        } else {
+            g_server.io.futexWaitUncancelable(u32, &g_server.sleep_wake_gen.raw, gen);
+        }
+    }
+    return true;
+}
+
 /// Background sleep monitor: parks on `sleep_wake_gen` while sleeping and waits
 /// only the remaining idle window (capped at 60s) when awake outside virtual
 /// clock mode. Sets g_server.sleeping=true after sleep_after_s seconds of
@@ -278,15 +300,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
             if (shutdown.load(.acquire)) break;
         } else if (g_server.sleeping.load(.seq_cst)) {
             // Already sleeping: park until a request wakes the server or shutdown runs.
-            const gen = g_server.sleep_wake_gen.load(.seq_cst);
-            _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
-            defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
-            if (g_server.sleeping.load(.seq_cst) and
-                !shutdown.load(.seq_cst) and
-                g_server.sleep_wake_gen.load(.seq_cst) == gen)
-            {
-                g_server.io.futexWaitUncancelable(u32, &g_server.sleep_wake_gen.raw, gen);
-            }
+            _ = waitSleepWake(shutdown, true, null);
             continue;
         } else {
             const last_ms = g_server.last_request_ms.load(.acquire);
@@ -294,21 +308,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
             const idle_s: u32 = idleSeconds(now_ms, last_ms);
             if (idle_s < sleep_after_s) {
                 const wait_s: u32 = @min(sleep_after_s - idle_s, max_idle_wait_s);
-                const wait_ns: i96 = @as(i96, wait_s) * std.time.ns_per_s;
-                const gen = g_server.sleep_wake_gen.load(.seq_cst);
-                _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
-                defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
-                if (!g_server.sleeping.load(.seq_cst) and
-                    !shutdown.load(.seq_cst) and
-                    g_server.sleep_wake_gen.load(.seq_cst) == gen)
-                {
-                    g_server.io.futexWaitTimeout(
-                        u32,
-                        &g_server.sleep_wake_gen.raw,
-                        gen,
-                        .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } },
-                    ) catch return;
-                }
+                if (!waitSleepWake(shutdown, false, @as(i96, wait_s) * std.time.ns_per_s)) return;
                 continue;
             }
         }
@@ -343,20 +343,7 @@ fn sleepMonitorLoop(shutdown: *const std.atomic.Value(bool)) void {
             } else if (!sim_clock.isOverridden() and !g_server.sleeping.load(.seq_cst)) {
                 // Active connection outlasted sleep_after_s or a request just arrived;
                 // avoid busy-spinning until the next check window or shutdown.
-                const gen = g_server.sleep_wake_gen.load(.seq_cst);
-                _ = g_server.sleep_wake_waiters.fetchAdd(1, .seq_cst);
-                defer _ = g_server.sleep_wake_waiters.fetchSub(1, .release);
-                if (!g_server.sleeping.load(.seq_cst) and
-                    !shutdown.load(.seq_cst) and
-                    g_server.sleep_wake_gen.load(.seq_cst) == gen)
-                {
-                    g_server.io.futexWaitTimeout(
-                        u32,
-                        &g_server.sleep_wake_gen.raw,
-                        gen,
-                        .{ .duration = .{ .raw = .fromNanoseconds(poll_interval_ns), .clock = .awake } },
-                    ) catch return;
-                }
+                if (!waitSleepWake(shutdown, false, poll_interval_ns)) return;
             }
         }
     }
@@ -2107,11 +2094,9 @@ fn sendIdempotentReplay(stream: http.TcpStream, replay: Idempotency.Replay) void
     writeHeaderAndBody(stream, hdr, replay.body, "replay");
 }
 
-/// 304 without `Vary: Accept-Encoding`, for the single-encoding social card:
-/// its cache key does not vary, so the document variant would overstate it.
-fn sendDocumentNotModifiedNoVary(stream: http.TcpStream, etag: []const u8) void {
+fn sendNotModified(stream: http.TcpStream, etag: []const u8, comptime extra_headers: []const u8) void {
     var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers_base ++ "Cache-Control: private, no-cache\r\n" ++ "Connection: close\r\n\r\n", .{ etag, log_request_id, http.corsHeaders() }) catch {
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++ extra_headers ++ "Connection: close\r\n\r\n", .{ etag, log_request_id, http.corsHeaders() }) catch {
         std.log.warn("req={d} 304 header overflow", .{log_request_id});
         return;
     };
@@ -2120,17 +2105,14 @@ fn sendDocumentNotModifiedNoVary(stream: http.TcpStream, etag: []const u8) void 
     };
 }
 
+/// 304 without `Vary: Accept-Encoding`, for the single-encoding social card:
+/// its cache key does not vary, so the document variant would overstate it.
+fn sendDocumentNotModifiedNoVary(stream: http.TcpStream, etag: []const u8) void {
+    sendNotModified(stream, etag, http.security_headers_base ++ "Cache-Control: private, no-cache\r\n");
+}
+
 fn sendDocumentNotModified(stream: http.TcpStream, etag: []const u8) void {
-    var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: {s}\r\nX-Request-Id: {d}\r\n{s}" ++
-        not_modified_headers ++
-        "Connection: close\r\n\r\n", .{ etag, log_request_id, http.corsHeaders() }) catch {
-        std.log.warn("req={d} 304 header overflow", .{log_request_id});
-        return;
-    };
-    stream.writeAll(hdr) catch |err| {
-        std.log.warn("req={d} 304 write failed: {}", .{ log_request_id, err });
-    };
+    sendNotModified(stream, etag, not_modified_headers);
 }
 
 /// Serve the embedded chat UI. Brotli when the client accepts it and the
@@ -2609,6 +2591,73 @@ fn finishJsonSuccess(stream: http.TcpStream, json_body: []const u8, req_start_ti
     logRequestDone(method, path, 200, elapsedMs(request_start));
 }
 
+fn finishJsonOk(stream: http.TcpStream, body: []const u8, idempotent: bool, method: []const u8, path: []const u8, request_start: i64) void {
+    sendJson(stream, body);
+    if (idempotent) g_server.completeIdempotencyKey("200 OK", "application/json", body);
+    g_server.metrics.recordCompletion();
+    logRequestDone(method, path, 200, elapsedMs(request_start));
+}
+
+fn finishStreamTurn(stream_status: u16, record_latency: bool, method: []const u8, path: []const u8, request_start: i64) void {
+    if (record_latency) recordStreamLatency(stream_status, request_start);
+    g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
+    logRequestDone(method, path, stream_status, elapsedMs(request_start));
+}
+
+fn rejectSingleCompletionViolation(stream: http.TcpStream, body: []const u8, anthropic: bool, method: []const u8, path: []const u8, request_start: i64) bool {
+    if ((json.extractIntField(body, "n") orelse 1) <= 1) return false;
+    const msg = "n > 1 is not supported; only single completions are available";
+    if (anthropic) {
+        failAnthropic(stream, "400", 400, "invalid_request_error", msg, method, path, request_start);
+    } else {
+        failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", msg, "n", "n_not_supported", method, path, request_start);
+    }
+    return true;
+}
+
+fn unescapeRequiredField(stream: http.TcpStream, body: []const u8, field: []const u8, err_ctx: []const u8, method: []const u8, path: []const u8, request_start: i64) ?[]u8 {
+    const raw = json.extractField(body, field) orelse {
+        var msg_buf: [64]u8 = undefined;
+        const has = json.hasField(body, field);
+        const msg = (if (has)
+            std.mem.print(&msg_buf, "{s} must be a string", .{field})
+        else
+            std.mem.print(&msg_buf, "Missing required field: {s}", .{field})) catch "Invalid required field";
+        failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", msg, field, if (has) "invalid_value" else "missing_required_parameter", method, path, request_start);
+        return null;
+    };
+    return json.jsonUnescapeOwned(g_server.allocator, raw) catch |err| {
+        std.log.err("req={d} {s} unescape failed ({d} bytes input): {}", .{ log_request_id, err_ctx, raw.len, err });
+        failOpenAi(stream, "500 Internal Server Error", 500, "server_error", if (std.mem.eql(u8, field, "prompt")) "Failed to decode prompt" else "Failed to decode input", method, path, request_start);
+        return null;
+    };
+}
+
+fn plainContentOrFail500(stream: http.TcpStream, anthropic: bool, raw: []const u8, escaped: []const u8, method: []const u8, path: []const u8, request_start: i64) ?PlainContent {
+    return plainContent(g_server.allocator, raw, escaped, serverToolTags()) catch {
+        std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
+        failGen500(stream, anthropic, "Failed to encode response", null, method, path, request_start);
+        return null;
+    };
+}
+
+fn printGenRespOrFail500(stream: http.TcpStream, anthropic: bool, buf: []u8, escaped_len: usize, comptime fmt: []const u8, args: anytype, method: []const u8, path: []const u8, request_start: i64) ?[]const u8 {
+    return std.mem.print(buf, fmt, args) catch {
+        std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, escaped_len, response_buf_size });
+        failGen500(stream, anthropic, "Response too large", null, method, path, request_start);
+        return null;
+    };
+}
+
+fn rejectUnauthPreflight(stream: http.TcpStream, method: []const u8, path: []const u8, request_start: i64, warn_msg: []const u8, code: []const u8, msg: []const u8) void {
+    logRequest(method, path);
+    g_server.metrics.recordRequest();
+    g_server.metrics.recordClientError();
+    std.log.warn("req={d} {s}", .{ log_request_id, warn_msg });
+    sendPreflightErrorEx(stream, path, "403 Forbidden", code, msg);
+    logRequestDone(method, path, 403, elapsedMs(request_start));
+}
+
 const RateLimitResult = struct { ids: ?[]u32, tokens: u32, limited: bool };
 
 /// Encode `text` for prompt-token estimation and enforce rate limiting.
@@ -2659,6 +2708,12 @@ fn runChatStreamTurn(stream: http.TcpStream, formatted: []const u8, max_tokens: 
     logRequestDone(method, path, if (failed) 500 else 200, elapsedMs(request_start));
 }
 
+fn sendChatHtmlOutcome(stream: http.TcpStream, status: []const u8, code: u16, body: []const u8, method: []const u8, path: []const u8, request_start: i64) void {
+    sendHtmlResponse(stream, status, body);
+    g_server.completeIdempotencyKey(status, "text/html; charset=utf-8", body);
+    logRequestDone(method, path, code, elapsedMs(request_start));
+}
+
 fn finishChatHtmlTurn(stream: http.TcpStream, result: GenResult, user_decoded: ?[]const u8, method: []const u8, path: []const u8, request_start: i64) void {
     const persisted = storeConversationResponse(result.data, result.stats);
     g_server.metrics.recordLatency(result.stats.time_ms);
@@ -2670,18 +2725,14 @@ fn finishChatHtmlTurn(stream: http.TcpStream, result: GenResult, user_decoded: ?
 
     // Never fall back to unescaped model/user output; OOM must not enable XSS (CWE-79).
     const escaped_resp = json.htmlEscape(g_server.allocator, result.data) catch {
-        sendHtmlResponse(stream, status, render_error_page);
-        g_server.completeIdempotencyKey(status, "text/html; charset=utf-8", render_error_page);
-        logRequestDone(method, path, code, elapsedMs(request_start));
+        sendChatHtmlOutcome(stream, status, code, render_error_page, method, path, request_start);
         return;
     };
     defer if (escaped_resp.ptr != result.data.ptr) wipeFree(g_server.allocator, escaped_resp);
     var html_buf: [response_buf_size]u8 = undefined;
     const html: []const u8 = if (user_decoded) |ud| blk: {
         const escaped_user = json.htmlEscape(g_server.allocator, ud) catch {
-            sendHtmlResponse(stream, status, render_error_page);
-            g_server.completeIdempotencyKey(status, "text/html; charset=utf-8", render_error_page);
-            logRequestDone(method, path, code, elapsedMs(request_start));
+            sendChatHtmlOutcome(stream, status, code, render_error_page, method, path, request_start);
             return;
         };
         defer if (escaped_user.ptr != ud.ptr) wipeFree(g_server.allocator, escaped_user);
@@ -2691,9 +2742,7 @@ fn finishChatHtmlTurn(stream: http.TcpStream, result: GenResult, user_decoded: ?
     } else std.mem.print(&html_buf,
         \\<div class="msg assistant" data-tokens="{d}" data-time="{d}" data-tps="{d:.2}" data-prefill-tokens="{d}" data-prefill-ms="{d}" data-prefill-tps="{d:.1}">{s}</div>
     , .{ result.stats.tokens_generated, result.stats.time_ms, result.stats.tokens_per_sec, result.stats.prompt_tokens, result.stats.prefill_ms, result.stats.prefill_tps, escaped_resp }) catch "<div class=\"msg assistant\">Error</div>";
-    sendHtmlResponse(stream, status, html);
-    g_server.completeIdempotencyKey(status, "text/html; charset=utf-8", html);
-    logRequestDone(method, path, code, elapsedMs(request_start));
+    sendChatHtmlOutcome(stream, status, code, html, method, path, request_start);
 }
 
 /// Holds `g_server.vision_mutex` and clears pending visual embeddings on
@@ -2738,6 +2787,17 @@ const PreparedChatPrompt = struct {
 /// completion, and returns null. When `extracted == null`, OpenAI passes `null`
 /// as the system prompt to `chat_template.format`, whereas Anthropic passes
 /// `effective_system`.
+fn failApi(stream: http.TcpStream, is_anthropic: bool, code: u16, err_type: []const u8, message: []const u8, param: ?[]const u8, err_code: ?[]const u8, method: []const u8, path: []const u8, request_start: i64) void {
+    if (is_anthropic) {
+        const status_str: []const u8 = if (code >= 500) "500" else "400";
+        const a_type: []const u8 = if (code >= 500) "api_error" else err_type;
+        failAnthropic(stream, status_str, code, a_type, message, method, path, request_start);
+    } else {
+        const status_str: []const u8 = if (code >= 500) "500 Internal Server Error" else "400 Bad Request";
+        failOpenAiEx(stream, status_str, code, err_type, message, param, err_code, method, path, request_start);
+    }
+}
+
 fn prepareChatPrompt(
     stream: http.TcpStream,
     body: []const u8,
@@ -2755,22 +2815,14 @@ fn prepareChatPrompt(
     defer if (extracted) |ex| ex.deinit(g_server.allocator);
     const fallback_raw = json.extractLastMessage(body);
     if (extracted == null and fallback_raw == null) {
-        if (is_anthropic) {
-            failAnthropic(stream, "400", 400, "invalid_request_error", "Missing or empty messages array", method, path, request_start);
-        } else {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Missing or empty messages array", "messages", "missing_required_parameter", method, path, request_start);
-        }
+        failApi(stream, is_anthropic, 400, "invalid_request_error", "Missing or empty messages array", "messages", "missing_required_parameter", method, path, request_start);
         return null;
     }
     if (rejectBadImage(stream, body, false, is_anthropic, request_start, method, path)) return null;
     const fallback_str = fallback_raw orelse "";
     const fallback_content = json.jsonUnescapeOwned(g_server.allocator, fallback_str) catch |err| {
         std.log.err("req={d} {s} fallback unescape failed ({d} bytes input, extracted null={}): {}", .{ log_request_id, label, fallback_str.len, extracted == null, err });
-        if (is_anthropic) {
-            failAnthropic(stream, "500", 500, "api_error", "Failed to decode message content", method, path, request_start);
-        } else {
-            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode message content", method, path, request_start);
-        }
+        failApi(stream, is_anthropic, 500, "server_error", "Failed to decode message content", null, null, method, path, request_start);
         return null;
     };
     defer wipeFree(g_server.allocator, fallback_content);
@@ -2783,11 +2835,7 @@ fn prepareChatPrompt(
     if (want_tools) {
         tool_system = buildToolSystemPrompt(g_server.allocator, g_server.chat_template, tool_params, base_system, &g_server.tool_registry) catch |err| {
             std.log.err("req={d} {s} tool system prompt build failed: {}", .{ log_request_id, label, err });
-            if (is_anthropic) {
-                failAnthropic(stream, "500", 500, "api_error", "Failed to build tool definitions", method, path, request_start);
-            } else {
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to build tool definitions", method, path, request_start);
-            }
+            failApi(stream, is_anthropic, 500, "server_error", "Failed to build tool definitions", null, null, method, path, request_start);
             return null;
         };
     }
@@ -2796,26 +2844,14 @@ fn prepareChatPrompt(
     // Format with full conversation context when available. Fail closed on
     // formatting failure: the raw last message would skip role framing and
     // control-token stripping.
-    const formatted = if (extracted) |ex|
-        g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages) catch |err| {
-            std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-            if (is_anthropic) {
-                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
-            } else {
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
-            }
-            return null;
-        }
+    const formatted = (if (extracted) |ex|
+        g_server.chat_template.formatConversation(g_server.allocator, effective_system, ex.messages)
     else
-        g_server.chat_template.format(g_server.allocator, if (is_anthropic) effective_system else null, fallback_content) catch |err| {
-            std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
-            if (is_anthropic) {
-                failAnthropic(stream, "500", 500, "api_error", "Failed to format prompt", method, path, request_start);
-            } else {
-                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to format prompt", method, path, request_start);
-            }
-            return null;
-        };
+        g_server.chat_template.format(g_server.allocator, if (is_anthropic) effective_system else null, fallback_content)) catch |err| {
+        std.log.err("req={d} chat template formatting failed: {}", .{ log_request_id, err });
+        failApi(stream, is_anthropic, 500, "server_error", "Failed to format prompt", null, null, method, path, request_start);
+        return null;
+    };
 
     const rl = encodeAndCheckRateLimit(stream, formatted, max_tokens, is_anthropic, method, path, request_start);
     if (rl.limited) {
@@ -2826,11 +2862,7 @@ fn prepareChatPrompt(
         if (rl.ids) |ids| wipeFreeTokens(g_server.allocator, ids);
         wipeFree(g_server.allocator, formatted);
         std.log.warn("req={d} {s} image attached but decode/encode failed (400, client error)", .{ log_request_id, label });
-        if (is_anthropic) {
-            failAnthropic(stream, "400", 400, "invalid_request_error", "Failed to decode or encode attached image", method, path, request_start);
-        } else {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Failed to decode or encode attached image", "image", "image_decode_failed", method, path, request_start);
-        }
+        failApi(stream, is_anthropic, 400, "invalid_request_error", "Failed to decode or encode attached image", "image", "image_decode_failed", method, path, request_start);
         return null;
     };
     return .{
@@ -3212,12 +3244,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // Unauthenticated servers only accept loopback Host. A public name that
     // DNS-rebinds to 127.0.0.1 would pass Origin==Host and skip the CSRF check.
     if (isRebindHostUnauthenticated(req.headers)) {
-        logRequest(method, path);
-        g_server.metrics.recordRequest();
-        g_server.metrics.recordClientError();
-        std.log.warn("req={d} non-loopback Host rejected (no API key)", .{log_request_id});
-        sendPreflightErrorEx(stream, path, "403 Forbidden", "host_forbidden", "Host not allowed");
-        logRequestDone(method, path, 403, elapsedMs(request_start));
+        rejectUnauthPreflight(stream, method, path, request_start, "non-loopback Host rejected (no API key)", "host_forbidden", "Host not allowed");
         return;
     }
 
@@ -3225,12 +3252,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
     // API key so a malicious page cannot drive inference or read conversation
     // state on a loopback --serve (CWE-352 / CWE-942).
     if (isCrossOriginUnauthenticated(req.headers)) {
-        logRequest(method, path);
-        g_server.metrics.recordRequest();
-        g_server.metrics.recordClientError();
-        std.log.warn("req={d} cross-origin/cross-site request rejected (no API key)", .{log_request_id});
-        sendPreflightErrorEx(stream, path, "403 Forbidden", "cross_origin_forbidden", "Cross-origin request rejected");
-        logRequestDone(method, path, 403, elapsedMs(request_start));
+        rejectUnauthPreflight(stream, method, path, request_start, "cross-origin/cross-site request rejected (no API key)", "cross_origin_forbidden", "Cross-origin request rejected");
         return;
     }
 
@@ -3343,41 +3365,19 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         noteHealthTransition(hv);
         // Unauthenticated probes omit queue/KV details; degraded still includes `reason`.
         const authed = g_server.api_key == null or validateAuth(g_server, req.headers);
-        if (hv.shutting_down) {
-            if (authed) {
-                var sbuf: [health_buf_size]u8 = undefined;
-                const sjson = std.mem.print(&sbuf,
-                    \\{{"status":"shutting_down","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
-                , .{ hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"shutting_down\"}";
-                sendResponse(stream, "503 Service Unavailable", "application/json", sjson);
-            } else {
-                sendResponse(stream, "503 Service Unavailable", "application/json", "{\"status\":\"shutting_down\"}");
-            }
-        } else if (!hv.ready()) {
-            if (authed) {
-                var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.mem.print(&rbuf,
-                    \\{{"status":"degraded","reason":"{s}","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
-                , .{ hv.reasonStr(), hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"degraded\"}";
-                sendResponse(stream, "503 Service Unavailable", "application/json", rjson);
-            } else {
-                var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.mem.print(&rbuf,
-                    \\{{"status":"degraded","reason":"{s}"}}
-                , .{hv.reasonStr()}) catch "{\"status\":\"degraded\"}";
-                sendResponse(stream, "503 Service Unavailable", "application/json", rjson);
-            }
-        } else {
-            if (authed) {
-                var rbuf: [health_buf_size]u8 = undefined;
-                const rjson = std.mem.print(&rbuf,
-                    \\{{"status":"ready","queue_depth":{d},"kv_cache_used":{d},"kv_cache_total":{d}}}
-                , .{ hv.queue, hv.kv_used, hv.kv_total }) catch "{\"status\":\"ready\"}";
-                sendJson(stream, rjson);
-            } else {
-                sendJson(stream, "{\"status\":\"ready\"}");
-            }
-        }
+        const is_degraded = !hv.shutting_down and !hv.ready();
+        const status_str: []const u8 = if (hv.shutting_down) "shutting_down" else if (is_degraded) "degraded" else "ready";
+        const http_status: []const u8 = if (hv.shutting_down or is_degraded) "503 Service Unavailable" else "200 OK";
+        var rbuf: [health_buf_size]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&rbuf);
+        const body: []const u8 = blk: {
+            w.print("{{\"status\":\"{s}\"", .{status_str}) catch break :blk "{\"status\":\"degraded\"}";
+            if (is_degraded) w.print(",\"reason\":\"{s}\"", .{hv.reasonStr()}) catch break :blk "{\"status\":\"degraded\"}";
+            if (authed) w.print(",\"queue_depth\":{d},\"kv_cache_used\":{d},\"kv_cache_total\":{d}", .{ hv.queue, hv.kv_used, hv.kv_total }) catch break :blk "{\"status\":\"degraded\"}";
+            w.writeByte('}') catch break :blk "{\"status\":\"degraded\"}";
+            break :blk w.buffered();
+        };
+        sendResponse(stream, http_status, "application/json", body);
         return;
     }
 
@@ -3434,8 +3434,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             sendResponse(stream, "200 OK", "image/png", social_card_png);
             return;
         };
-        stream.writeAll(sc_hdr) catch return;
-        stream.writeAll(social_card_png) catch return;
+        writeHeaderAndBody(stream, sc_hdr, social_card_png, "social-card");
         return;
     }
 
@@ -3467,9 +3466,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response too large", method, path, request_start);
             return;
         };
-        sendJson(stream, json_body);
-        g_server.metrics.recordCompletion();
-        logRequestDone(method, path, 200, elapsedMs(request_start));
+        finishJsonOk(stream, json_body, false, method, path, request_start);
         return;
     }
 
@@ -3490,10 +3487,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const body = req.body;
 
         // Reject n > 1 (multiple completions not supported)
-        if ((json.extractIntField(body, "n") orelse 1) > 1) {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "n > 1 is not supported; only single completions are available", "n", "n_not_supported", method, path, request_start);
-            return;
-        }
+        if (rejectSingleCompletionViolation(stream, body, false, method, path, request_start)) return;
         const max_tokens = extractMaxGenTokens(body, &.{ "max_tokens", "max_completion_tokens" });
         var sampling = json.SamplingParams{};
         json.parseSampling(&sampling, body);
@@ -3511,11 +3505,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 startStreamWithTools(stream, formatted, max_tokens, sampling, serverToolCallCtx(&tool_params))
             else
                 startStream(stream, formatted, true, max_tokens, sampling);
-            recordStreamLatency(stream_status, request_start);
             // Streamed bytes are not buffered for replay, but the key still
             // completes so a retry does not generate (and charge) twice.
-            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
-            logRequestDone(method, path, stream_status, elapsedMs(request_start));
+            finishStreamTurn(stream_status, true, method, path, request_start);
             return;
         }
 
@@ -3540,19 +3532,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             // No declared tool parsed. Return the text without the tag markup:
             // the server just refused this payload, so a client that scans for
             // tags must not find it in the content either.
-            const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
-                std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
-                failGen500(stream, false, "Failed to encode response", null, method, path, request_start);
-                return;
-            };
+            const plain = plainContentOrFail500(stream, false, gen.raw, gen.escaped, method, path, request_start) orelse return;
             defer plain.deinit(g_server.allocator);
-            break :blk std.mem.print(&resp_buf,
+            break :blk printGenRespOrFail500(stream, false, &resp_buf, gen.escaped.len,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-            , .{ req_id, created, g_server.model_name, system_fingerprint, plain.text, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
-                std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
-                failGen500(stream, false, "Response too large", null, method, path, request_start);
-                return;
-            };
+            , .{ req_id, created, g_server.model_name, system_fingerprint, plain.text, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }, method, path, request_start) orelse return;
         } else blk: {
             // Split reasoning_content from content for thinking models (DeepSeek R1, QwQ, Gemma 4 12B).
             const split = splitThinking(gen.raw);
@@ -3578,13 +3562,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     return;
                 };
             }
-            break :blk std.mem.print(&resp_buf,
+            break :blk printGenRespOrFail500(stream, false, &resp_buf, gen.escaped.len,
                 \\{{"id":"chatcmpl-{d}","object":"chat.completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-            , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
-                std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
-                failGen500(stream, false, "Response too large", null, method, path, request_start);
-                return;
-            };
+            , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }, method, path, request_start) orelse return;
         };
         finishJsonSuccess(stream, json_body, req_start_time, gen.stats.tokens_generated, method, path, request_start);
         return;
@@ -3604,25 +3584,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         g_server.metrics.recordRequest();
 
         const body = req.body;
-        if ((json.extractIntField(body, "n") orelse 1) > 1) {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "n > 1 is not supported; only single completions are available", "n", "n_not_supported", method, path, request_start);
-            return;
-        }
-        const prompt_raw = json.extractField(body, "prompt") orelse {
-            if (json.hasField(body, "prompt")) {
-                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "prompt must be a string", "prompt", "invalid_value");
-            } else {
-                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Missing required field: prompt", "prompt", "missing_required_parameter");
-            }
-            g_server.metrics.recordClientError();
-            logRequestDone(method, path, 400, elapsedMs(request_start));
-            return;
-        };
-        const prompt = json.jsonUnescapeOwned(g_server.allocator, prompt_raw) catch |err| {
-            std.log.err("req={d} prompt unescape failed ({d} bytes input): {}", .{ log_request_id, prompt_raw.len, err });
-            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode prompt", method, path, request_start);
-            return;
-        };
+        if (rejectSingleCompletionViolation(stream, body, false, method, path, request_start)) return;
+        const prompt = unescapeRequiredField(stream, body, "prompt", "prompt", method, path, request_start) orelse return;
         defer wipeFree(g_server.allocator, prompt);
         const max_tokens = extractMaxGenTokens(body, &.{"max_tokens"});
         var sampling_c = json.SamplingParams{};
@@ -3640,9 +3603,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "response_format json_object is not supported with stream on /v1/completions", "response_format", "unsupported_value", method, path, request_start);
                 return;
             }
-            const stream_status = startStreamRaw(stream, prompt, max_tokens, sampling_c);
-            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
-            logRequestDone(method, path, stream_status, elapsedMs(request_start));
+            finishStreamTurn(startStreamRaw(stream, prompt, max_tokens, sampling_c), false, method, path, request_start);
             return;
         }
 
@@ -3660,13 +3621,9 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         const created = timestamp();
         const total = gen.stats.tokens_generated + gen.stats.prompt_tokens;
         var resp_buf: [response_buf_size]u8 = undefined;
-        const json_body = std.mem.print(&resp_buf,
+        const json_body = printGenRespOrFail500(stream, false, &resp_buf, gen.escaped.len,
             \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","system_fingerprint":"{s}","choices":[{{"text":"{s}","index":0,"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-        , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
-            std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
-            failGen500(stream, false, "Response too large", null, method, path, request_start);
-            return;
-        };
+        , .{ req_id, created, g_server.model_name, system_fingerprint, gen.escaped, gen.finish_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }, method, path, request_start) orelse return;
         finishJsonSuccess(stream, json_body, req_start_time, gen.stats.tokens_generated, method, path, request_start);
         return;
     }
@@ -3781,34 +3738,22 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
             return;
         }
-        if (too_large) {
-            sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
-            g_server.metrics.recordFailure();
-            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
-            logRequestDone(method, path, 500, elapsedMs(request_start));
-            return;
-        }
         // output_tokens is 0 by construction: a decision is read off the
         // logits, never generated.
+        if (too_large) {
+            failGen500(stream, false, "Response too large", null, method, path, request_start);
+            return;
+        }
         w.print("}},\"model\":\"{s}\",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}", .{ g_server.model_name, input_tokens }) catch {
-            sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
-            g_server.metrics.recordFailure();
-            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
-            logRequestDone(method, path, 500, elapsedMs(request_start));
+            failGen500(stream, false, "Response too large", null, method, path, request_start);
             return;
         };
         const resp_body = aw.written();
         if (resp_body.len > systemone_response_buf_size) {
-            sendJsonError(stream, "500 Internal Server Error", "server_error", "Response too large");
-            g_server.metrics.recordFailure();
-            g_server.completeIdempotencyKey("500 Internal Server Error", "application/json", "");
-            logRequestDone(method, path, 500, elapsedMs(request_start));
+            failGen500(stream, false, "Response too large", null, method, path, request_start);
             return;
         }
-        sendJson(stream, resp_body);
-        g_server.completeIdempotencyKey("200 OK", "application/json", resp_body);
-        g_server.metrics.recordCompletion();
-        logRequestDone(method, path, 200, elapsedMs(request_start));
+        finishJsonOk(stream, resp_body, true, method, path, request_start);
         return;
     }
 
@@ -3818,61 +3763,48 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         // Accept: {"text":"..."} or {"content":"..."} (raw text)
         // Also accept: {"messages":[...]} (chat-completion format, apply template then tokenize)
         const body = req.body;
-        const input_text: []const u8 = blk: {
-            if (json.extractField(body, "text")) |t| break :blk t;
-            if (json.extractField(body, "content")) |t| break :blk t;
-            if (json.extractMessages(body, g_server.allocator)) |msgs| {
-                defer msgs.deinit(g_server.allocator);
-                const sys = msgs.system orelse "";
-                const formatted = g_server.chat_template.formatConversation(g_server.allocator, sys, msgs.messages) catch |err| {
-                    std.log.err("req={d} tokenize formatConversation failed: {}", .{ log_request_id, err });
-                    failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Tokenization failed", method, path, request_start);
-                    return;
-                };
-                defer wipeFree(g_server.allocator, formatted);
-                const tids = g_server.tokenizer.encode(formatted) catch |err| {
-                    std.log.err("req={d} tokenize encode failed ({d} bytes input): {}", .{ log_request_id, formatted.len, err });
-                    failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Tokenization failed", method, path, request_start);
-                    return;
-                };
-                defer wipeFreeTokens(g_server.allocator, tids);
-                var resp_buf2: [response_buf_size]u8 = undefined;
-                const resp2 = std.mem.print(&resp_buf2, "{{\"count\":{d},\"model\":\"{s}\"}}", .{ tids.len, g_server.model_name }) catch {
-                    failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response too large", method, path, request_start);
-                    return;
-                };
-                sendJson(stream, resp2);
-                g_server.metrics.recordCompletion();
-                logRequestDone(method, path, 200, elapsedMs(request_start));
+        var owned_input: ?[]u8 = null;
+        defer if (owned_input) |buf| wipeFree(g_server.allocator, buf);
+        const to_encode: []const u8 = if (json.extractField(body, "text") orelse json.extractField(body, "content")) |text| blk: {
+            const unescaped = json.jsonUnescapeOwned(g_server.allocator, text) catch |err| {
+                std.log.err("req={d} tokenize input unescape failed ({d} bytes input): {}", .{ log_request_id, text.len, err });
+                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode input", method, path, request_start);
                 return;
-            }
+            };
+            owned_input = unescaped;
+            break :blk unescaped;
+        } else if (json.extractMessages(body, g_server.allocator)) |msgs| blk: {
+            defer msgs.deinit(g_server.allocator);
+            const formatted = g_server.chat_template.formatConversation(g_server.allocator, msgs.system orelse "", msgs.messages) catch |err| {
+                std.log.err("req={d} tokenize formatConversation failed: {}", .{ log_request_id, err });
+                failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Tokenization failed", method, path, request_start);
+                return;
+            };
+            owned_input = @constCast(formatted);
+            break :blk formatted;
+        } else {
             // Distinguish "field absent" from "field present but not a string",
             // the way /v1/completions and /v1/responses do for `prompt`/`input`.
             // Name the offending field so the caller knows which one to fix.
             const bad_text = json.hasField(body, "text") and json.extractField(body, "text") == null;
             const bad_content = json.hasField(body, "content") and json.extractField(body, "content") == null;
             const wrong_type = bad_text or bad_content;
-            sendJsonErrorEx(
+            failOpenAiEx(
                 stream,
                 "400 Bad Request",
+                400,
                 "invalid_request_error",
                 if (wrong_type) "text and content must be strings" else "Provide text, content, or messages",
                 if (bad_text) "text" else if (bad_content) "content" else null,
                 if (wrong_type) "invalid_value" else "missing_required_parameter",
+                method,
+                path,
+                request_start,
             );
-            g_server.metrics.recordClientError();
-            logRequestDone(method, path, 400, elapsedMs(request_start));
             return;
         };
-        const text = input_text;
-        const unescaped = json.jsonUnescapeOwned(g_server.allocator, text) catch |err| {
-            std.log.err("req={d} tokenize input unescape failed ({d} bytes input): {}", .{ log_request_id, text.len, err });
-            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode input", method, path, request_start);
-            return;
-        };
-        defer wipeFree(g_server.allocator, unescaped);
-        const token_ids = g_server.tokenizer.encode(unescaped) catch |err| {
-            std.log.err("req={d} tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, unescaped.len, err });
+        const token_ids = g_server.tokenizer.encode(to_encode) catch |err| {
+            std.log.err("req={d} tokenizer encode failed ({d} bytes input): {}", .{ log_request_id, to_encode.len, err });
             failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Tokenization failed", method, path, request_start);
             return;
         };
@@ -3886,9 +3818,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response too large", method, path, request_start);
             return;
         };
-        sendJson(stream, resp);
-        g_server.metrics.recordCompletion();
-        logRequestDone(method, path, 200, elapsedMs(request_start));
+        finishJsonOk(stream, resp, false, method, path, request_start);
         return;
     }
 
@@ -3930,9 +3860,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response too large", method, path, request_start);
             return;
         };
-        sendJson(stream, resp);
-        g_server.metrics.recordCompletion();
-        logRequestDone(method, path, 200, elapsedMs(request_start));
+        finishJsonOk(stream, resp, false, method, path, request_start);
         return;
     }
 
@@ -3974,9 +3902,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response too large", method, path, request_start);
             return;
         };
-        sendJson(stream, info_json);
-        g_server.metrics.recordCompletion();
-        logRequestDone(method, path, 200, elapsedMs(request_start));
+        finishJsonOk(stream, info_json, false, method, path, request_start);
         return;
     }
 
@@ -4012,9 +3938,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                     return;
                 },
                 .unsupported => {
-                    sendJsonErrorEx(stream, "501 Not Implemented", "not_implemented", "Model does not support KV export", null, "not_implemented");
-                    g_server.metrics.recordClientError();
-                    logRequestDone(method, path, 501, elapsedMs(request_start));
+                    failOpenAiEx(stream, "501 Not Implemented", 501, "not_implemented", "Model does not support KV export", null, "not_implemented", method, path, request_start);
                     return;
                 },
                 .ok => |blob| {
@@ -4041,10 +3965,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             }
             var import_buf: [clear_response_buf_size]u8 = undefined;
             const import_resp = std.mem.print(&import_buf, "{{\"imported\":{d}}}", .{n_tokens}) catch "{\"ok\":true}";
-            sendJson(stream, import_resp);
-            g_server.completeIdempotencyKey("200 OK", "application/json", import_resp);
-            g_server.metrics.recordCompletion();
-            logRequestDone(method, path, 200, elapsedMs(request_start));
+            finishJsonOk(stream, import_resp, true, method, path, request_start);
         }
         return;
     }
@@ -4072,25 +3993,8 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         g_server.metrics.recordRequest();
 
         const body = req.body;
-        if ((json.extractIntField(body, "n") orelse 1) > 1) {
-            failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "n > 1 is not supported; only single completions are available", "n", "n_not_supported", method, path, request_start);
-            return;
-        }
-        const input_raw = json.extractField(body, "input") orelse {
-            if (json.hasField(body, "input")) {
-                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "input must be a string", "input", "invalid_value");
-            } else {
-                sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Missing required field: input", "input", "missing_required_parameter");
-            }
-            g_server.metrics.recordClientError();
-            logRequestDone(method, path, 400, elapsedMs(request_start));
-            return;
-        };
-        const input = json.jsonUnescapeOwned(g_server.allocator, input_raw) catch |err| {
-            std.log.err("req={d} responses input unescape failed ({d} bytes input): {}", .{ log_request_id, input_raw.len, err });
-            failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Failed to decode input", method, path, request_start);
-            return;
-        };
+        if (rejectSingleCompletionViolation(stream, body, false, method, path, request_start)) return;
+        const input = unescapeRequiredField(stream, body, "input", "responses input", method, path, request_start) orelse return;
         defer wipeFree(g_server.allocator, input);
         const max_tokens = extractMaxGenTokens(body, &.{ "max_output_tokens", "max_tokens", "max_completion_tokens" });
         var sampling_r = json.SamplingParams{};
@@ -4124,10 +4028,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
 
         if (json.extractBoolField(body, "stream")) {
             const tools_r: ?ToolCallCtx = if (toolsWanted(&tool_params_r)) serverToolCallCtx(&tool_params_r) else null;
-            const stream_status = startResponsesStream(stream, formatted_rl, max_tokens, sampling_r, tools_r);
-            recordStreamLatency(stream_status, request_start);
-            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
-            logRequestDone(method, path, stream_status, elapsedMs(request_start));
+            finishStreamTurn(startResponsesStream(stream, formatted_rl, max_tokens, sampling_r, tools_r), true, method, path, request_start);
             return;
         }
 
@@ -4152,19 +4053,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             buildResponsesToolCallResponse(&resp_buf, gen.raw, req_id, created, gen.stats.prompt_tokens, gen.stats.tokens_generated, serverToolCallCtx(&tool_params_r))
         else
             "";
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
-            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
-            failGen500(stream, false, "Failed to encode response", null, method, path, request_start);
-            return;
-        };
+        const plain = plainContentOrFail500(stream, false, gen.raw, gen.escaped, method, path, request_start) orelse return;
         defer plain.deinit(g_server.allocator);
-        const json_body = if (tc_body.len > 0) tc_body else std.mem.print(&resp_buf,
+        const json_body = if (tc_body.len > 0) tc_body else printGenRespOrFail500(stream, false, &resp_buf, gen.escaped.len,
             \\{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}
-        , .{ req_id, created, g_server.model_name, resp_stop_reason, plain.text, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }) catch {
-            std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
-            failGen500(stream, false, "Response too large", null, method, path, request_start);
-            return;
-        };
+        , .{ req_id, created, g_server.model_name, resp_stop_reason, plain.text, gen.stats.prompt_tokens, gen.stats.tokens_generated, total }, method, path, request_start) orelse return;
         finishJsonSuccess(stream, json_body, req_start_time, gen.stats.tokens_generated, method, path, request_start);
         return;
     }
@@ -4184,10 +4077,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         g_server.metrics.recordRequest();
 
         const body = req.body;
-        if ((json.extractIntField(body, "n") orelse 1) > 1) {
-            failAnthropic(stream, "400", 400, "invalid_request_error", "n > 1 is not supported; only single completions are available", method, path, request_start);
-            return;
-        }
+        if (rejectSingleCompletionViolation(stream, body, true, method, path, request_start)) return;
         const max_tokens_m = extractMaxGenTokens(body, &.{"max_tokens"});
         var sampling_m = json.SamplingParams{};
         json.parseSampling(&sampling_m, body);
@@ -4219,9 +4109,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 startAnthropicStreamWithTools(stream, formatted_m, max_tokens_m, prompt_tokens_m, sampling_m, serverToolCallCtx(&tool_params_m))
             else
                 startAnthropicStream(stream, formatted_m, max_tokens_m, prompt_tokens_m, sampling_m);
-            recordStreamLatency(stream_status, request_start);
-            g_server.completeIdempotencyKey(streamStatusLine(stream_status), "text/event-stream", "");
-            logRequestDone(method, path, stream_status, elapsedMs(request_start));
+            finishStreamTurn(stream_status, true, method, path, request_start);
             return;
         }
 
@@ -4251,19 +4139,11 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
         }
 
         var resp_buf: [response_buf_size]u8 = undefined;
-        const plain = plainContent(g_server.allocator, gen.raw, gen.escaped, serverToolTags()) catch {
-            std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
-            failGen500(stream, true, "Failed to encode response", null, method, path, request_start);
-            return;
-        };
+        const plain = plainContentOrFail500(stream, true, gen.raw, gen.escaped, method, path, request_start) orelse return;
         defer plain.deinit(g_server.allocator);
-        const json_body = std.mem.print(&resp_buf,
+        const json_body = printGenRespOrFail500(stream, true, &resp_buf, gen.escaped.len,
             \\{{"id":"msg_{d}","type":"message","role":"assistant","content":[{{"type":"text","text":"{s}"}}],"model":"{s}","stop_reason":"{s}","stop_sequence":null,"usage":{{"input_tokens":{d},"output_tokens":{d}}}}}
-        , .{ req_id, plain.text, g_server.model_name, stop_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated }) catch {
-            std.log.warn("req={d} response buffer overflow: output {d} bytes exceeds {d} byte buffer", .{ log_request_id, gen.escaped.len, response_buf_size });
-            failGen500(stream, true, "Response too large", null, method, path, request_start);
-            return;
-        };
+        , .{ req_id, plain.text, g_server.model_name, stop_reason, gen.stats.prompt_tokens, gen.stats.tokens_generated }, method, path, request_start) orelse return;
         finishJsonSuccess(stream, json_body, req_start_time, gen.stats.tokens_generated, method, path, request_start);
         return;
     }
@@ -4295,9 +4175,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 break :blk @as(?[]const u8, w.buffered());
             };
             if (response) |json_data| {
-                sendJson(stream, json_data);
-                g_server.metrics.recordCompletion();
-                logRequestDone(method, path, 200, elapsedMs(request_start));
+                finishJsonOk(stream, json_data, false, method, path, request_start);
             } else {
                 failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response buffer overflow", method, path, request_start);
             }
@@ -4345,10 +4223,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const njson = std.mem.print(&nbuf,
                 \\{{"ok":true,"id":{d}}}
             , .{new_id}) catch "{\"ok\":true}";
-            sendJson(stream, njson);
-            g_server.completeIdempotencyKey("200 OK", "application/json", njson);
-            g_server.metrics.recordCompletion();
-            logRequestDone(method, path, 200, elapsedMs(request_start));
+            finishJsonOk(stream, njson, true, method, path, request_start);
         } else if (std.mem.eql(u8, action, "select")) {
             g_server.metrics.recordRequest();
             const id = requireFormConversationId(stream, body, method, path, request_start) orelse return;
@@ -4377,9 +4252,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                         failOpenAiEx(stream, "500 Internal Server Error", 500, "server_error", "Conversation selection was not persisted", null, "conv_store_save_failed", method, path, request_start);
                         return;
                     }
-                    sendJson(stream, mw.buffered());
-                    g_server.metrics.recordCompletion();
-                    logRequestDone(method, path, 200, elapsedMs(request_start));
+                    finishJsonOk(stream, mw.buffered(), false, method, path, request_start);
                 },
                 .format_fail => {
                     failOpenAi(stream, "500 Internal Server Error", 500, "server_error", "Response buffer overflow", method, path, request_start);
@@ -4406,10 +4279,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 break :blk g_server.getConvById(id) == null and id < g_server.next_id;
             };
             if (already_gone) {
-                sendJson(stream, "{\"ok\":true,\"cleared\":false}");
-                g_server.completeIdempotencyKey("200 OK", "application/json", "{\"ok\":true,\"cleared\":false}");
-                g_server.metrics.recordCompletion();
-                logRequestDone(method, path, 200, elapsedMs(request_start));
+                finishJsonOk(stream, "{\"ok\":true,\"cleared\":false}", true, method, path, request_start);
                 return;
             }
             // The conversation is about to leave the only store that holds it:
@@ -4446,10 +4316,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
             const djson = std.mem.print(&dbuf,
                 \\{{"ok":true,"cleared":{s}}}
             , .{if (was_active) "true" else "false"}) catch "{\"ok\":true}";
-            sendJson(stream, djson);
-            g_server.completeIdempotencyKey("200 OK", "application/json", djson);
-            g_server.metrics.recordCompletion();
-            logRequestDone(method, path, 200, elapsedMs(request_start));
+            finishJsonOk(stream, djson, true, method, path, request_start);
         } else {
             g_server.metrics.recordRequest();
             failOpenAiEx(stream, "400 Bad Request", 400, "invalid_request_error", "Unknown conversation action", "action", "unknown_conversation_action", method, path, request_start);
@@ -4784,14 +4651,7 @@ fn handleRequest(stream: http.TcpStream, req: http.HttpRequest) void {
                 logRequestDone(method, path, 405, elapsedMs(request_start));
                 return;
             };
-            stream.writeAll(hdr) catch |err| {
-                std.log.warn("req={d} 405 write failed: {}", .{ log_request_id, err });
-                return;
-            };
-            stream.writeAll(body) catch |err| {
-                std.log.warn("req={d} 405 write failed (body): {}", .{ log_request_id, err });
-                return;
-            };
+            writeHeaderAndBody(stream, hdr, body, "405");
             g_server.metrics.recordClientError();
             logRequestDone(method, path, 405, elapsedMs(request_start));
             return;
@@ -6327,10 +6187,7 @@ fn sseWriteEvent(stream: http.TcpStream, event_type: []const u8, data: []const u
 
 /// Start an Anthropic-format SSE streaming response for /v1/messages.
 fn startAnthropicStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, input_tokens: u32, sampling: SamplingParams) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
     if (needsConstrainedDecoding(sampling)) return bufferedAnthropicStream(stream, formatted, max_tokens, input_tokens, sampling);
     return generateAnthropicStream(stream, formatted, max_tokens, input_tokens, sampling);
 }
@@ -6347,18 +6204,23 @@ fn needsConstrainedDecoding(sampling: SamplingParams) bool {
 /// sse_event_buf_size, or the piece is dropped.
 const buffered_delta_piece_len: usize = 128;
 
+fn nextUtf8PieceEnd(text: []const u8, piece_start: usize) usize {
+    var piece_end = @min(piece_start + buffered_delta_piece_len, text.len);
+    if (piece_end < text.len) {
+        while (piece_end > piece_start and (text[piece_end] & 0xC0) == 0x80) piece_end -= 1;
+        // More continuation bytes than the piece is long leaves no lead
+        // byte in range. Step forward so the walk always progresses.
+        if (piece_end == piece_start) piece_end = piece_start + 1;
+    }
+    return piece_end;
+}
+
 /// Send `text` through `emitFn` in pieces of at most buffered_delta_piece_len
 /// bytes, never splitting a UTF-8 sequence. Returns false on client disconnect.
 fn emitTextPieces(stream: http.TcpStream, text: []const u8, comptime emitFn: fn (http.TcpStream, []const u8) bool) bool {
     var piece_start: usize = 0;
     while (piece_start < text.len) {
-        var piece_end = @min(piece_start + buffered_delta_piece_len, text.len);
-        if (piece_end < text.len) {
-            while (piece_end > piece_start and (text[piece_end] & 0xC0) == 0x80) piece_end -= 1;
-            // More continuation bytes than the piece is long leaves no lead
-            // byte in range. Step forward so the walk always progresses.
-            if (piece_end == piece_start) piece_end = piece_start + 1;
-        }
+        const piece_end = nextUtf8PieceEnd(text, piece_start);
         if (!emitFn(stream, text[piece_start..piece_end])) return false;
         piece_start = piece_end;
     }
@@ -6426,10 +6288,7 @@ fn recordBufferedStreamMetrics(stats: Stats, start: i64) void {
 /// content blocks: one `tool_use` block per call (stop_reason "tool_use"), or
 /// the raw text as a `text` block when nothing parses (small-model fallback).
 fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, input_tokens: u32, sampling: SamplingParams, ctx: ToolCallCtx) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
 
     const req_id = currentRequestId();
     const tool_stream_start = milliTimestamp();
@@ -6518,11 +6377,7 @@ fn startAnthropicStreamWithTools(stream: http.TcpStream, formatted: []const u8, 
 fn emitAnthropicInputJson(stream: http.TcpStream, index: usize, args: []const u8) bool {
     var piece_start: usize = 0;
     while (piece_start < args.len) {
-        var piece_end = @min(piece_start + buffered_delta_piece_len, args.len);
-        if (piece_end < args.len) {
-            while (piece_end > piece_start and (args[piece_end] & 0xC0) == 0x80) piece_end -= 1;
-            if (piece_end == piece_start) piece_end = piece_start + 1;
-        }
+        const piece_end = nextUtf8PieceEnd(args, piece_start);
         var esc_buf: [buffered_delta_piece_len * json_escape_max_expansion]u8 = undefined;
         const escaped = json.jsonEscapeInto(&esc_buf, args[piece_start..piece_end]) orelse unreachable;
         var dbuf: [sse_event_buf_size]u8 = undefined;
@@ -6553,17 +6408,21 @@ const ResolvedToolInput = struct {
     owned: ?[]u8 = null,
 };
 
+fn warnToolArgs(call_idx: ?usize, comptime reason: []const u8) void {
+    if (call_idx) |idx| {
+        std.log.warn("req={d} tool call {d}: " ++ reason ++ ", substituting {{}}", .{ log_request_id, idx });
+    } else {
+        std.log.warn("req={d} tool call " ++ reason ++ ", substituting {{}}", .{log_request_id});
+    }
+}
+
 /// Resolve the JSON object text for a `<tool_call>` payload's `arguments`.
 /// Object literals are kept verbatim when complete; JSON string literals are
 /// unwrapped when they decode to a complete object; everything else substitutes `{}`.
 fn resolveToolInput(allocator: Allocator, tc_json: []const u8, call_idx: ?usize) ResolvedToolInput {
     if (json.extractObjectField(tc_json, "arguments")) |o| {
         if (isCompleteJsonObject(o)) return .{ .obj = o };
-        if (call_idx) |idx| {
-            std.log.warn("req={d} tool call {d}: arguments object is truncated, substituting {{}}", .{ log_request_id, idx });
-        } else {
-            std.log.warn("req={d} tool call arguments object is truncated, substituting {{}}", .{log_request_id});
-        }
+        warnToolArgs(call_idx, "arguments object is truncated");
         return .{ .obj = "{}" };
     }
     // Not an object literal: a JSON string holding one is unwrapped, anything
@@ -6581,11 +6440,7 @@ fn resolveToolInput(allocator: Allocator, tc_json: []const u8, call_idx: ?usize)
     if (isCompleteJsonObject(trimmed)) {
         return .{ .obj = trimmed, .owned = if (unescaped.ptr == s.ptr) null else @constCast(unescaped) };
     }
-    if (call_idx) |idx| {
-        std.log.warn("req={d} tool call {d}: arguments not a JSON object, substituting {{}}", .{ log_request_id, idx });
-    } else {
-        std.log.warn("req={d} tool call arguments not a JSON object, substituting {{}}", .{log_request_id});
-    }
+    warnToolArgs(call_idx, "arguments not a JSON object");
     if (unescaped.ptr != s.ptr) allocator.free(@constCast(unescaped));
     return .{ .obj = "{}" };
 }
@@ -6746,10 +6601,7 @@ fn emitAnthropicDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
 /// `tools` is non-null when the request declared tools: tool calls are only
 /// detectable in the finished output, so those requests are buffered.
 fn startResponsesStream(stream: http.TcpStream, formatted: []const u8, max_tokens: usize, sampling: SamplingParams, tools: ?ToolCallCtx) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
     if (tools != null or needsConstrainedDecoding(sampling)) return bufferedResponsesStream(stream, formatted, max_tokens, sampling, tools);
     return generateResponsesStream(stream, formatted, max_tokens, sampling);
 }
@@ -6848,43 +6700,32 @@ fn emitResponsesDeltaPiece(stream: http.TcpStream, text: []const u8) bool {
     );
 }
 
+fn writeResponsesEvent(stream: http.TcpStream, buf: *[response_buf_size]u8, event_name: []const u8, text_len: usize, comptime fmt: []const u8, args: anytype) bool {
+    const evt = std.mem.print(buf, fmt, args) catch {
+        std.log.warn("req={d} {s} exceeded buffer ({d} bytes text)", .{ log_request_id, event_name, text_len });
+        return false;
+    };
+    _ = sseWriteEvent(stream, event_name, evt);
+    return true;
+}
+
 /// Send the Responses API final events: output_text.done, content_part.done,
 /// output_item.done, response.completed.
 fn sendResponsesFinalEvents(stream: http.TcpStream, req_id: u64, created: i64, stop_reason: []const u8, escaped_text: []const u8, input_tokens: u32, output_tokens: u32) void {
     var buf: [response_buf_size]u8 = undefined;
     const total = input_tokens + output_tokens;
-
-    const text_done = std.mem.print(&buf,
+    if (!writeResponsesEvent(stream, &buf, "response.output_text.done", escaped_text.len,
         \\{{"type":"response.output_text.done","item_id":"msg_0","output_index":0,"content_index":0,"text":"{s}"}}
-    , .{escaped_text}) catch {
-        std.log.warn("req={d} responses output_text.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
-        return;
-    };
-    _ = sseWriteEvent(stream, "response.output_text.done", text_done);
-
-    const part_done = std.mem.print(&buf,
+    , .{escaped_text})) return;
+    if (!writeResponsesEvent(stream, &buf, "response.content_part.done", escaped_text.len,
         \\{{"type":"response.content_part.done","item_id":"msg_0","output_index":0,"content_index":0,"part":{{"type":"output_text","text":"{s}"}}}}
-    , .{escaped_text}) catch {
-        std.log.warn("req={d} responses content_part.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
-        return;
-    };
-    _ = sseWriteEvent(stream, "response.content_part.done", part_done);
-
-    const item_done = std.mem.print(&buf,
+    , .{escaped_text})) return;
+    if (!writeResponsesEvent(stream, &buf, "response.output_item.done", escaped_text.len,
         \\{{"type":"response.output_item.done","output_index":0,"item":{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}}}
-    , .{escaped_text}) catch {
-        std.log.warn("req={d} responses output_item.done exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
-        return;
-    };
-    _ = sseWriteEvent(stream, "response.output_item.done", item_done);
-
-    const completed = std.mem.print(&buf,
+    , .{escaped_text})) return;
+    _ = writeResponsesEvent(stream, &buf, "response.completed", escaped_text.len,
         \\{{"type":"response.completed","response":{{"id":"resp-{d}","object":"response","created_at":{d},"status":"completed","model":"{s}","stop_reason":"{s}","output":[{{"type":"message","id":"msg_0","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"{s}"}}]}}],"usage":{{"input_tokens":{d},"output_tokens":{d},"total_tokens":{d}}}}}}}
-    , .{ req_id, created, g_server.model_name, stop_reason, escaped_text, input_tokens, output_tokens, total }) catch {
-        std.log.warn("req={d} responses completed event exceeded buffer ({d} bytes text)", .{ log_request_id, escaped_text.len });
-        return;
-    };
-    _ = sseWriteEvent(stream, "response.completed", completed);
+    , .{ req_id, created, g_server.model_name, stop_reason, escaped_text, input_tokens, output_tokens, total });
 }
 
 /// Run generation and stream tokens as Responses API SSE events.
@@ -6999,6 +6840,20 @@ fn recordStreamLatency(stream_status: u16, request_start: i64) void {
     g_server.metrics.recordLatency(elapsedMs(request_start));
 }
 
+fn beginSseStream(stream: http.TcpStream) bool {
+    if (sendSseHeaders(stream)) return true;
+    g_server.metrics.recordCancellation();
+    return false;
+}
+
+fn failOpenAiStream500(stream: http.TcpStream, err_json: []const u8) u16 {
+    _ = sseWriteData(stream, err_json);
+    _ = sseWriteData(stream, "[DONE]");
+    // Latency for this status is recorded by the caller (`recordStreamLatency`).
+    g_server.metrics.recordFailure();
+    return 500;
+}
+
 /// Start an SSE streaming response. Writes headers, generates tokens inline,
 /// and writes each as an SSE frame. Runs synchronously on the handler thread.
 /// Returns the status the access log records for the request.
@@ -7007,10 +6862,7 @@ fn startStream(stream: http.TcpStream, prompt: []const u8, is_chat: bool, max_to
         std.debug.assert(is_chat);
         return startBufferedChatStream(stream, prompt, max_tokens, sampling);
     }
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
     return generateStream(stream, prompt, currentRequestId(), timestamp(), is_chat, max_tokens, sampling);
 }
 
@@ -7018,20 +6870,14 @@ fn startStream(stream: http.TcpStream, prompt: []const u8, is_chat: bool, max_to
 /// enforces grammar and json_schema but not json_mode, so generateNPre runs to
 /// completion and the text goes out as content deltas.
 fn startBufferedChatStream(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
     const req_id = currentRequestId();
     const created = timestamp();
     const start = milliTimestamp();
     const gen = generateEscapedN(prompt, true, max_tokens, sampling);
     defer gen.deinit();
     if (std.mem.eql(u8, gen.finish_reason, "error")) {
-        _ = sseWriteData(stream, "{\"error\":\"Generation failed\"}");
-        _ = sseWriteData(stream, "[DONE]");
-        g_server.metrics.recordFailure();
-        return 500;
+        return failOpenAiStream500(stream, "{\"error\":\"Generation failed\"}");
     }
     var chunk_buf: [response_buf_size]u8 = undefined;
     writeStreamedContent(stream, &chunk_buf, g_server.model_name, req_id, created, gen.escaped, gen.finish_reason);
@@ -7104,10 +6950,7 @@ fn writeStreamedContent(stream: anytype, chunk_buf: []u8, model_name: []const u8
 /// Streaming with tool call support. Generates full output first, then emits
 /// tool_calls delta chunks if tool calls detected, otherwise streams content.
 fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams, ctx: ToolCallCtx) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
 
     const req_id = currentRequestId();
     const created = timestamp();
@@ -7116,13 +6959,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
     defer gen.deinit();
 
     if (std.mem.eql(u8, gen.finish_reason, "error")) {
-        _ = sseWriteData(stream, "{\"error\":\"Generation failed\"}");
-        _ = sseWriteData(stream, "[DONE]");
-        // Latency for this status is recorded by the caller
-        // (see `recordStreamLatency`); recording it here too would
-        // double-count the same request in the histogram.
-        g_server.metrics.recordFailure();
-        return 500;
+        return failOpenAiStream500(stream, "{\"error\":\"Generation failed\"}");
     }
 
     var chunk_buf: [response_buf_size]u8 = undefined;
@@ -7169,10 +7006,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
         // the payload the server just refused.
         const plain = plainContent(ctx.allocator, gen.raw, gen.escaped, ctx.tags) catch {
             std.log.err("req={d} tool-tag strip OOM", .{log_request_id});
-            _ = sseWriteData(stream, "{\"error\":\"Failed to encode response\"}");
-            _ = sseWriteData(stream, "[DONE]");
-            g_server.metrics.recordFailure();
-            return 500;
+            return failOpenAiStream500(stream, "{\"error\":\"Failed to encode response\"}");
         };
         defer plain.deinit(ctx.allocator);
         writeStreamedContent(stream, &chunk_buf, g_server.model_name, req_id, created, plain.text, gen.finish_reason);
@@ -7190,10 +7024,7 @@ fn startStreamWithTools(stream: http.TcpStream, prompt: []const u8, max_tokens: 
 
 /// Start an SSE streaming response without chat template wrapping (for /v1/completions).
 fn startStreamRaw(stream: http.TcpStream, prompt: []const u8, max_tokens: usize, sampling: SamplingParams) u16 {
-    if (!sendSseHeaders(stream)) {
-        g_server.metrics.recordCancellation();
-        return stream_status_client_gone;
-    }
+    if (!beginSseStream(stream)) return stream_status_client_gone;
     return generateStream(stream, prompt, currentRequestId(), timestamp(), false, max_tokens, sampling);
 }
 
@@ -7279,25 +7110,17 @@ fn writeOpenAiChunk(
         "";
     const has_lp = lp_json.len > 0;
 
-    const chunk = if (is_chat) blk: {
-        break :blk if (has_lp)
-            std.mem.print(chunk_buf,
-                \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"content":"{s}"}},{s},"finish_reason":null}}]}}
-            , .{ req_id, created, g_server.model_name, escaped, lp_json })
-        else
-            std.mem.print(chunk_buf,
-                \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"content":"{s}"}},"finish_reason":null}}]}}
-            , .{ req_id, created, g_server.model_name, escaped });
-    } else blk: {
-        break :blk if (has_lp)
-            std.mem.print(chunk_buf,
-                \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":0,{s},"finish_reason":null}}]}}
-            , .{ req_id, created, g_server.model_name, escaped, lp_json })
-        else
-            std.mem.print(chunk_buf,
-                \\{{"id":"cmpl-{d}","object":"text_completion","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":0,"finish_reason":null}}]}}
-            , .{ req_id, created, g_server.model_name, escaped });
-    };
+    const id_prefix: []const u8 = if (is_chat) "chatcmpl" else "cmpl";
+    const obj_type: []const u8 = if (is_chat) "chat.completion.chunk" else "text_completion";
+    const lp_sep: []const u8 = if (has_lp) "," else "";
+    const chunk = if (is_chat)
+        std.mem.print(chunk_buf,
+            \\{{"id":"{s}-{d}","object":"{s}","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{"content":"{s}"}}{s}{s},"finish_reason":null}}]}}
+        , .{ id_prefix, req_id, obj_type, created, g_server.model_name, escaped, lp_sep, lp_json })
+    else
+        std.mem.print(chunk_buf,
+            \\{{"id":"{s}-{d}","object":"{s}","created":{d},"model":"{s}","choices":[{{"text":"{s}","index":0{s}{s},"finish_reason":null}}]}}
+        , .{ id_prefix, req_id, obj_type, created, g_server.model_name, escaped, lp_sep, lp_json });
 
     if (chunk) |c| {
         return sseWriteData(stream, c);
@@ -8009,22 +7832,20 @@ fn handleConnection(stream: http.TcpStream, pool: *ConnPool) void {
             g_server.metrics.recordClientError();
             const t = getTimeComponents();
             slog(log_time_fmt ++ " req={d} Rejected oversized request body (>{d} bytes) -> 413\n", .{ t.hours, t.minutes, t.seconds, log_request_id, max_request_body_size });
-            if (isAnthropicPath(ep_path)) {
-                sendAnthropicError(stream, "413", "request_too_large", "Request body too large");
-            } else {
+            if (isAnthropicPath(ep_path))
+                sendAnthropicError(stream, "413", "request_too_large", "Request body too large")
+            else
                 sendJsonErrorEx(stream, "413 Payload Too Large", "invalid_request_error", "Request body too large", null, "request_too_large");
-            }
         },
         .malformed => |ep_path| {
             g_server.metrics.recordRequest();
             g_server.metrics.recordClientError();
             const t = getTimeComponents();
             slog(log_time_fmt ++ " req={d} Malformed HTTP request -> 400\n", .{ t.hours, t.minutes, t.seconds, log_request_id });
-            if (isAnthropicPath(ep_path)) {
-                sendAnthropicError(stream, "400", "invalid_request_error", "Malformed HTTP request");
-            } else {
+            if (isAnthropicPath(ep_path))
+                sendAnthropicError(stream, "400", "invalid_request_error", "Malformed HTTP request")
+            else
                 sendJsonErrorEx(stream, "400 Bad Request", "invalid_request_error", "Malformed HTTP request", null, "malformed_request");
-            }
         },
         // Connection-level failures below are not client protocol errors: no
         // 4xx is produced (the peer is gone or unresponsive), so they are kept

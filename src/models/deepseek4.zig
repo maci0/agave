@@ -2291,10 +2291,7 @@ pub const Ds4Model = struct {
                 );
                 // kv_a_norm. Optional: kv_proj stays unnormalized without it.
                 if (mtp.get("mtp.0.attn.kv_norm.weight")) |kvn_t| {
-                    var kvn_f32: [mtp_max_kv_lora_rank]f32 = undefined;
-                    self.dequantBf16(&kvn_f32, kvn_t.data_ptr, kd);
-                    self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
-                    self.be.sync();
+                    self.mtpBf16RmsNorm(mtp_max_kv_lora_rank, self.kv_proj.ptr, kvn_t.data_ptr, self.kv_proj.ptr, kd);
                 }
                 // Append to MTP KV cache
                 const pos = self.mtp_kv_len;
@@ -2421,6 +2418,13 @@ pub const Ds4Model = struct {
         }
     }
 
+    fn mtpBf16RmsNorm(self: *Ds4Model, comptime cap: usize, x: [*]const f32, w_bf16: [*]const u8, out: [*]f32, n: usize) void {
+        var w_f32: [cap]f32 = undefined;
+        self.dequantBf16(&w_f32, w_bf16, n);
+        self.computeBackend().rmsNorm(x, &w_f32, out, n, self.rms_eps);
+        self.be.sync();
+    }
+
     /// The MTP path's stack buffers are sized for DeepSeek V4 Flash dims.
     fn checkMtpDims(self: *const Ds4Model) error{InvalidFormat}!void {
         if (self.n_embd > mtp_max_embd or self.kv_lora_rank > mtp_max_kv_lora_rank or self.q_lora_rank > mtp_max_q_lora_rank)
@@ -2439,10 +2443,7 @@ pub const Ds4Model = struct {
 
         // attn_norm
         const atn_t = mtpLayerTensor(mtp, layer, "attn_norm.weight") orelse return error.MissingTensor;
-        var atn_f32: [mtp_max_embd]f32 = undefined;
-        self.dequantBf16(&atn_f32, atn_t.data_ptr, e);
-        self.computeBackend().rmsNorm(self.hidden2.ptr, &atn_f32, self.expert_scratch.ptr, e, self.rms_eps);
-        self.be.sync();
+        self.mtpBf16RmsNorm(mtp_max_embd, self.hidden2.ptr, atn_t.data_ptr, self.expert_scratch.ptr, e);
 
         // KV projection
         const kv_w = mtpLayerTensor(mtp, layer, "attn.wkv.weight") orelse return error.MissingTensor;
@@ -2450,10 +2451,7 @@ pub const Ds4Model = struct {
         gemv_mxfp8_fn(self.expert_scratch.ptr, kv_w.data_ptr, kv_s.data_ptr, self.kv_proj.ptr, kd, e, @intCast(kv_s.shape[1]));
         // kv_norm. Optional: kv_proj stays unnormalized without it.
         if (mtpLayerTensor(mtp, layer, "attn.kv_norm.weight")) |kvn_t| {
-            var kvn_f32: [mtp_max_kv_lora_rank]f32 = undefined;
-            self.dequantBf16(&kvn_f32, kvn_t.data_ptr, kd);
-            self.computeBackend().rmsNorm(self.kv_proj.ptr, &kvn_f32, self.kv_proj.ptr, kd, self.rms_eps);
-            self.be.sync();
+            self.mtpBf16RmsNorm(mtp_max_kv_lora_rank, self.kv_proj.ptr, kvn_t.data_ptr, self.kv_proj.ptr, kd);
         }
 
         // RoPE on KV (rope dims = last 64 of 512)
@@ -2484,10 +2482,7 @@ pub const Ds4Model = struct {
         gemv_mxfp8_fn(self.expert_scratch.ptr, qa_w.data_ptr, qa_s.data_ptr, self.q_compressed.ptr, ql, e, @intCast(qa_s.shape[1]));
         // Optional: q_compressed stays unnormalized without it.
         if (mtpLayerTensor(mtp, layer, "attn.q_norm.weight")) |qn_t| {
-            var qn_f32: [mtp_max_q_lora_rank]f32 = undefined;
-            self.dequantBf16(&qn_f32, qn_t.data_ptr, ql);
-            self.computeBackend().rmsNorm(self.q_compressed.ptr, &qn_f32, self.q_compressed.ptr, ql, self.rms_eps);
-            self.be.sync();
+            self.mtpBf16RmsNorm(mtp_max_q_lora_rank, self.q_compressed.ptr, qn_t.data_ptr, self.q_compressed.ptr, ql);
         }
         const qb_w = mtpLayerTensor(mtp, layer, "attn.wq_b.weight") orelse return error.MissingTensor;
         const qb_s = mtpLayerTensor(mtp, layer, "attn.wq_b.scale") orelse return error.MissingTensor;

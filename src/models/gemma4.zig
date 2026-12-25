@@ -1243,21 +1243,41 @@ pub const Gemma4Model = struct {
         return ptr.*;
     }
 
-    /// Batched attention: rmsNorm → Q/K/V GEMM → per-head QK norm → RoPE →
-    /// sequential SDPA → output GEMM → post-norm → residual.
-    fn prefillAttention(self: *Gemma4Model, li: u32, n_tok: usize) !void {
-        const e: usize = self.n_embd;
-        const is_global = self.layer_is_global[li];
-        const has_own_kv = (self.kv_source[li] == li);
+    const AttnDims = struct {
+        is_global: bool,
+        has_own_kv: bool,
+        src_layer: u32,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        qkv_dim: usize,
+        kv_dim: usize,
+    };
 
-        // Select attention dimensions based on layer type
+    fn layerAttnDims(self: *const Gemma4Model, li: u32) AttnDims {
+        const is_global = self.layer_is_global[li];
         const src_layer = self.kv_source[li];
         const src_is_global = self.layer_is_global[src_layer];
         const nh: usize = if (is_global) self.gl_n_head else self.sl_n_head;
         const nkv: usize = self.per_layer_n_kv_head[src_layer];
         const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
-        const qkv_dim = nh * hd;
-        const kv_dim = nkv * hd;
+        return .{
+            .is_global = is_global,
+            .has_own_kv = src_layer == li,
+            .src_layer = src_layer,
+            .nh = nh,
+            .nkv = nkv,
+            .hd = hd,
+            .qkv_dim = nh * hd,
+            .kv_dim = nkv * hd,
+        };
+    }
+
+    /// Batched attention: rmsNorm → Q/K/V GEMM → per-head QK norm → RoPE →
+    /// sequential SDPA → output GEMM → post-norm → residual.
+    fn prefillAttention(self: *Gemma4Model, li: u32, n_tok: usize) !void {
+        const e: usize = self.n_embd;
+        const d = self.layerAttnDims(li);
 
         // 1. Batched pre-attention RMSNorm
         const norm_w = self.fmt.layerTensor(li, "attn_norm.weight") orelse return error.MissingTensor;
@@ -1265,37 +1285,37 @@ pub const Gemma4Model = struct {
 
         // 2. Q projection: GEMM [n_tok, e] @ W^T → [n_tok, qkv_dim]
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf.hidden2.ptr, qw, self.pf.q.ptr, n_tok, qkv_dim, e);
+        self.doGemm(self.pf.hidden2.ptr, qw, self.pf.q.ptr, n_tok, d.qkv_dim, e);
+
+        const rp = self.ropeParams(d.is_global);
+        if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
+            self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn, d.hd), n_tok * d.nh, d.hd, self.rms_eps);
+        }
+        if (rp.dim > 0) {
+            self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, d.nh, d.hd, rp.dim, rp.theta);
+        }
 
         // 3. K/V projections (only for layers that own their KV cache)
-        if (has_own_kv) {
+        if (d.has_own_kv) {
             const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
             const vw = self.fmt.layerTensor(li, "attn_v.weight");
-            self.doGemm(self.pf.hidden2.ptr, kw, self.pf.k.ptr, n_tok, kv_dim, e);
+            self.doGemm(self.pf.hidden2.ptr, kw, self.pf.k.ptr, n_tok, d.kv_dim, e);
             if (vw) |vw_t| {
-                self.doGemm(self.pf.hidden2.ptr, vw_t, self.pf.v.ptr, n_tok, kv_dim, e);
+                self.doGemm(self.pf.hidden2.ptr, vw_t, self.pf.v.ptr, n_tok, d.kv_dim, e);
             }
 
-            // Per-head QK RMSNorm: treat n_tok*n_heads as total heads.
-            // For tied K=V: copy K to V AFTER K norm so V = k_norm(K_proj(x)).
-            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
-                self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
-            }
+            // Per-head K RMSNorm. For tied K=V: copy K to V AFTER K norm so V = k_norm(K_proj(x)).
             if (self.fmt.layerTensor(li, "attn_k_norm.weight")) |kn| {
-                self.be.rmsNormMulti(self.pf.k.ptr, self.normAsF32(kn, hd), n_tok * nkv, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.pf.k.ptr, self.normAsF32(kn, d.hd), n_tok * d.nkv, d.hd, self.rms_eps);
             }
             if (vw == null) {
                 // Tied K=V: copy K (after k_norm) then apply plain RMSNorm to V.
                 self.be.sync();
-                @memcpy(self.pf.v[0 .. n_tok * kv_dim], self.pf.k[0 .. n_tok * kv_dim]);
-                rmsNormPlainMulti(self.pf.v.ptr, n_tok * nkv, hd, self.rms_eps);
+                @memcpy(self.pf.v[0 .. n_tok * d.kv_dim], self.pf.k[0 .. n_tok * d.kv_dim]);
+                rmsNormPlainMulti(self.pf.v.ptr, n_tok * d.nkv, d.hd, self.rms_eps);
             }
-
-            // Batched RoPE for Q and K
-            const rp = self.ropeParams(is_global);
             if (rp.dim > 0) {
-                self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, nh, hd, rp.dim, rp.theta);
-                self.be.ropeBatched(self.pf.k.ptr, self.pf.positions.ptr, n_tok, nkv, hd, rp.dim, rp.theta);
+                self.be.ropeBatched(self.pf.k.ptr, self.pf.positions.ptr, n_tok, d.nkv, d.hd, rp.dim, rp.theta);
             }
 
             // Write K/V to cache for all tokens. Reserve the whole batch
@@ -1307,19 +1327,9 @@ pub const Gemma4Model = struct {
             const kv_view = self.getLayerKvView(li);
             for (0..n_tok) |t| {
                 const pos = @as(usize, self.pf.positions[t]) - kv_base;
-                const k_off = pos * kv_dim;
-                const v_off = pos * kv_dim;
-                @memcpy(kv_view.keys[k_off..][0..kv_dim], self.pf.k[t * kv_dim ..][0..kv_dim]);
-                @memcpy(kv_view.values[v_off..][0..kv_dim], self.pf.v[t * kv_dim ..][0..kv_dim]);
-            }
-        } else {
-            // Shared layer: Q norm + RoPE only (no K/V computed)
-            if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
-                self.be.rmsNormMulti(self.pf.q.ptr, self.normAsF32(qn, hd), n_tok * nh, hd, self.rms_eps);
-            }
-            const rp = self.ropeParams(is_global);
-            if (rp.dim > 0) {
-                self.be.ropeBatched(self.pf.q.ptr, self.pf.positions.ptr, n_tok, nh, hd, rp.dim, rp.theta);
+                const off = pos * d.kv_dim;
+                @memcpy(kv_view.keys[off..][0..d.kv_dim], self.pf.k[t * d.kv_dim ..][0..d.kv_dim]);
+                @memcpy(kv_view.values[off..][0..d.kv_dim], self.pf.v[t * d.kv_dim ..][0..d.kv_dim]);
             }
         }
 
@@ -1339,20 +1349,19 @@ pub const Gemma4Model = struct {
             const sl = pos + 1;
 
             // For shared layers, re-read source K/V at current position
-            if (!has_own_kv) {
-                const k_off = pos * kv_dim;
-                const v_off = pos * kv_dim;
-                @memcpy(self.k_buf[0..kv_dim], kv_view.keys[k_off..][0..kv_dim]);
-                @memcpy(self.v_buf[0..kv_dim], kv_view.values[v_off..][0..kv_dim]);
+            if (!d.has_own_kv) {
+                const off = pos * d.kv_dim;
+                @memcpy(self.k_buf[0..d.kv_dim], kv_view.keys[off..][0..d.kv_dim]);
+                @memcpy(self.v_buf[0..d.kv_dim], kv_view.values[off..][0..d.kv_dim]);
             } else {
                 // Copy this token's K/V from pf buffers (already written to cache, but SDPA
                 // also needs the "new" K/V for the append path)
-                @memcpy(self.k_buf[0..kv_dim], self.pf.k[t * kv_dim ..][0..kv_dim]);
-                @memcpy(self.v_buf[0..kv_dim], self.pf.v[t * kv_dim ..][0..kv_dim]);
+                @memcpy(self.k_buf[0..d.kv_dim], self.pf.k[t * d.kv_dim ..][0..d.kv_dim]);
+                @memcpy(self.v_buf[0..d.kv_dim], self.pf.v[t * d.kv_dim ..][0..d.kv_dim]);
             }
 
             // Copy this token's Q from pf_q
-            @memcpy(self.q_buf[0..qkv_dim], self.pf.q[t * qkv_dim ..][0..qkv_dim]);
+            @memcpy(self.q_buf[0..d.qkv_dim], self.pf.q[t * d.qkv_dim ..][0..d.qkv_dim]);
 
             // Every sliding-window layer takes the window now, whatever the
             // head dim. `scaledDotProductAttention` turns a window that ends
@@ -1360,18 +1369,18 @@ pub const Gemma4Model = struct {
             // the backend's fused kernel, so there is no longer a reason to
             // skip the window for small heads and attend to the whole
             // sequence instead.
-            const window = self.attnWindow(is_global, hd, sl);
+            const window = self.attnWindow(d.is_global, d.hd, sl);
             attn_ops.scaledDotProductAttentionWindowed(
                 self.q_buf.ptr,
                 kv_keys_bytes,
                 kv_values_bytes,
-                self.k_buf[0..kv_dim],
-                self.v_buf[0..kv_dim],
+                self.k_buf[0..d.kv_dim],
+                self.v_buf[0..d.kv_dim],
                 self.attn_out.ptr,
                 self.scores.ptr,
-                nh,
-                nkv,
-                hd,
+                d.nh,
+                d.nkv,
+                d.hd,
                 pos,
                 scale,
                 self.be,
@@ -1382,12 +1391,12 @@ pub const Gemma4Model = struct {
 
             // Copy attention output to pf_attn_out
             self.be.sync();
-            @memcpy(self.pf.attn_out[t * qkv_dim ..][0..qkv_dim], self.attn_out[0..qkv_dim]);
+            @memcpy(self.pf.attn_out[t * d.qkv_dim ..][0..d.qkv_dim], self.attn_out[0..d.qkv_dim]);
         }
 
         // 6. Output projection: GEMM [n_tok, qkv_dim] @ W^T → [n_tok, e]
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
-        self.doGemm(self.pf.attn_out.ptr, ow, self.pf.hidden2.ptr, n_tok, e, qkv_dim);
+        self.doGemm(self.pf.attn_out.ptr, ow, self.pf.hidden2.ptr, n_tok, e, d.qkv_dim);
 
         // 7. Post-attention norm + residual (batched)
         if (self.fmt.layerTensor(li, "post_attention_norm.weight")) |post_norm| {
@@ -1504,13 +1513,12 @@ pub const Gemma4Model = struct {
             self.fmt.prefetchLayer(@intCast(li + 1));
 
             const layer_idx: u32 = @intCast(li);
-            const is_global = self.layer_is_global[li];
-            const has_own_kv = (self.kv_source[li] == li);
-            const src_layer = self.kv_source[li];
-            const src_is_global = self.layer_is_global[src_layer];
-            const nkv: usize = self.per_layer_n_kv_head[src_layer];
-            const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
-            const kv_dim = nkv * hd;
+            const d = self.layerAttnDims(layer_idx);
+            const is_global = d.is_global;
+            const has_own_kv = d.has_own_kv;
+            const nkv = d.nkv;
+            const hd = d.hd;
+            const kv_dim = d.kv_dim;
 
             // Phase 1: Write ALL K/V to cache for this layer
             if (has_own_kv) {
@@ -1618,6 +1626,28 @@ pub const Gemma4Model = struct {
         };
     }
 
+    fn copyKvPrefix(self: *Gemma4Model, comptime is_import: bool, buf: anytype, n_tokens: usize) usize {
+        var offset: usize = prefix_header.Header.size;
+        for (self.layer_keys, self.layer_values, 0..) |keys, vals, i| {
+            const kvd = self.layer_kvd[i];
+            const k_floats = n_tokens * kvd;
+            if (k_floats > keys.len or k_floats > vals.len) return 0;
+            const n_bytes = k_floats * @sizeOf(f32);
+            if (offset + n_bytes + n_bytes > buf.len) return 0;
+            if (is_import) {
+                @memcpy(std.mem.sliceAsBytes(keys[0..k_floats]), buf[offset..][0..n_bytes]);
+                offset += n_bytes;
+                @memcpy(std.mem.sliceAsBytes(vals[0..k_floats]), buf[offset..][0..n_bytes]);
+            } else {
+                @memcpy(buf[offset..][0..n_bytes], std.mem.sliceAsBytes(keys[0..k_floats]));
+                offset += n_bytes;
+                @memcpy(buf[offset..][0..n_bytes], std.mem.sliceAsBytes(vals[0..k_floats]));
+            }
+            offset += n_bytes;
+        }
+        return offset;
+    }
+
     /// Export KV cache for positions [0, n_tokens) into a flat byte buffer.
     /// Layout: a `prefix_header.Header` then
     /// [layer_0_keys | layer_0_values | layer_1_keys | ...] as f32. Per-layer
@@ -1633,20 +1663,7 @@ pub const Gemma4Model = struct {
         // hand out.
         if (self.anyLayerCompacted()) return 0;
         if (!prefix_header.write(dst, self.prefixHeader(n_tokens))) return 0;
-        var offset: usize = prefix_header.Header.size;
-        for (self.layer_keys, self.layer_values, 0..) |keys, vals, i| {
-            const kvd = self.layer_kvd[i];
-            const k_floats = n_tokens * kvd;
-            if (k_floats > keys.len or k_floats > vals.len) return 0;
-            const k_bytes = k_floats * @sizeOf(f32);
-            const v_bytes = k_bytes;
-            if (offset + k_bytes + v_bytes > dst.len) return 0;
-            @memcpy(dst[offset..][0..k_bytes], std.mem.sliceAsBytes(keys[0..k_floats]));
-            offset += k_bytes;
-            @memcpy(dst[offset..][0..v_bytes], std.mem.sliceAsBytes(vals[0..k_floats]));
-            offset += v_bytes;
-        }
-        return offset;
+        return self.copyKvPrefix(false, dst, n_tokens);
     }
 
     /// Import KV cache from a buffer (previously exported by exportKvPrefix).
@@ -1670,19 +1687,7 @@ pub const Gemma4Model = struct {
         const incoming = prefix_header.read(src) orelse return false;
         if (!incoming.compatible(self.prefixHeader(n_tokens))) return false;
         if (incoming.n_tokens != n_tokens) return false;
-        var offset: usize = prefix_header.Header.size;
-        for (self.layer_keys, self.layer_values, 0..) |keys, vals, i| {
-            const kvd = self.layer_kvd[i];
-            const k_floats = n_tokens * kvd;
-            if (k_floats > keys.len or k_floats > vals.len) return false;
-            const k_bytes = k_floats * @sizeOf(f32);
-            const v_bytes = k_bytes;
-            if (offset + k_bytes + v_bytes > src.len) return false;
-            @memcpy(std.mem.sliceAsBytes(keys[0..k_floats]), src[offset..][0..k_bytes]);
-            offset += k_bytes;
-            @memcpy(std.mem.sliceAsBytes(vals[0..k_floats]), src[offset..][0..v_bytes]);
-            offset += v_bytes;
-        }
+        if (self.copyKvPrefix(true, src, n_tokens) == 0) return false;
         self.kv_seq_len = n_tokens;
         // Host KV is now the source of truth. Discrete GPU backends cache a
         // device mirror keyed by host address and would otherwise keep the
@@ -1958,19 +1963,7 @@ pub const Gemma4Model = struct {
     /// Shared-KV layers skip K/V projection and read from the source layer's cache.
     fn attention(self: *Gemma4Model, li: u32) !void {
         const e: usize = self.n_embd;
-        const is_global = self.layer_is_global[li];
-        const has_own_kv = (self.kv_source[li] == li);
-
-        // Select attention dimensions based on layer type.
-        // Query heads (nh) use the CURRENT layer's type; KV dimensions (nkv, hd)
-        // use the SOURCE layer's type because we attend against its cache.
-        const src_layer = self.kv_source[li];
-        const src_is_global = self.layer_is_global[src_layer];
-        const nh: usize = if (is_global) self.gl_n_head else self.sl_n_head;
-        const nkv: usize = self.per_layer_n_kv_head[src_layer];
-        const hd: usize = if (src_is_global) self.gl_head_dim else self.sl_head_dim;
-        const qkv_dim = nh * hd;
-        const kv_dim = nkv * hd;
+        const d = self.layerAttnDims(li);
 
         // 1. Pre-attention RMSNorm, fuse with deferred FFN residual add if pending.
         var t = self.perf.start();
@@ -1988,19 +1981,14 @@ pub const Gemma4Model = struct {
         // 3. K/V projections, only for layers that own their KV cache.
         t = self.perf.start();
         const qw = self.fmt.layerTensor(li, "attn_q.weight") orelse return error.MissingTensor;
-        self.doGemv(self.hidden2.ptr, qw, self.q_buf.ptr, qkv_dim, e);
-        if (has_own_kv) {
+        self.doGemv(self.hidden2.ptr, qw, self.q_buf.ptr, d.qkv_dim, e);
+        if (d.has_own_kv) {
             const kw = self.fmt.layerTensor(li, "attn_k.weight") orelse return error.MissingTensor;
             const vw = self.fmt.layerTensor(li, "attn_v.weight");
             self.be.beginBatch();
-            self.doGemv(self.hidden2.ptr, kw, self.k_buf.ptr, kv_dim, e);
-            if (vw) |vw_t| {
-                self.doGemv(self.hidden2.ptr, vw_t, self.v_buf.ptr, kv_dim, e);
-                self.be.endBatch();
-            } else {
-                // Tied K=V: endBatch first, then K norm runs before V copy
-                self.be.endBatch();
-            }
+            self.doGemv(self.hidden2.ptr, kw, self.k_buf.ptr, d.kv_dim, e);
+            if (vw) |vw_t| self.doGemv(self.hidden2.ptr, vw_t, self.v_buf.ptr, d.kv_dim, e);
+            self.be.endBatch();
             self.perf.end(.gemv_qkv, t);
 
             // Per-head QK RMSNorm (with learned weights).
@@ -2009,23 +1997,23 @@ pub const Gemma4Model = struct {
             const qn_t = self.fmt.layerTensor(li, "attn_q_norm.weight");
             const kn_t = self.fmt.layerTensor(li, "attn_k_norm.weight");
             if (qn_t != null and kn_t != null) self.be.beginBatch();
-            if (qn_t) |qn| self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
-            if (kn_t) |kn| self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, hd), nkv, hd, self.rms_eps);
+            if (qn_t) |qn| self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, d.hd), d.nh, d.hd, self.rms_eps);
+            if (kn_t) |kn| self.be.rmsNormMulti(self.k_buf.ptr, self.normAsF32(kn, d.hd), d.nkv, d.hd, self.rms_eps);
             if (qn_t != null and kn_t != null) self.be.endBatch();
             if (vw == null) {
                 // Tied K=V: copy K (after k_norm) to V, then apply plain RMSNorm to V.
                 self.be.sync();
-                @memcpy(self.v_buf[0..kv_dim], self.k_buf[0..kv_dim]);
-                rmsNormPlainMulti(self.v_buf.ptr, nkv, hd, self.rms_eps);
+                @memcpy(self.v_buf[0..d.kv_dim], self.k_buf[0..d.kv_dim]);
+                rmsNormPlainMulti(self.v_buf.ptr, d.nkv, d.hd, self.rms_eps);
             }
             self.perf.end(.rms_norm, t);
 
             t = self.perf.start();
-            const rp = self.ropeParams(is_global);
+            const rp = self.ropeParams(d.is_global);
             if (rp.dim > 0) {
                 self.be.beginBatch();
-                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rp.dim, rp.theta);
-                self.be.rope(self.k_buf.ptr, self.kv_seq_len, nkv, hd, rp.dim, rp.theta);
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, d.nh, d.hd, rp.dim, rp.theta);
+                self.be.rope(self.k_buf.ptr, self.kv_seq_len, d.nkv, d.hd, rp.dim, rp.theta);
                 self.be.endBatch();
             }
             self.perf.end(.rope, t);
@@ -2033,14 +2021,14 @@ pub const Gemma4Model = struct {
             // Shared layer: Q norm + RoPE only (no K/V computed)
             t = self.perf.start();
             if (self.fmt.layerTensor(li, "attn_q_norm.weight")) |qn| {
-                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, hd), nh, hd, self.rms_eps);
+                self.be.rmsNormMulti(self.q_buf.ptr, self.normAsF32(qn, d.hd), d.nh, d.hd, self.rms_eps);
             }
             self.perf.end(.rms_norm, t);
 
             t = self.perf.start();
-            const rp = self.ropeParams(is_global);
+            const rp = self.ropeParams(d.is_global);
             if (rp.dim > 0) {
-                self.be.rope(self.q_buf.ptr, self.kv_seq_len, nh, hd, rp.dim, rp.theta);
+                self.be.rope(self.q_buf.ptr, self.kv_seq_len, d.nh, d.hd, rp.dim, rp.theta);
             }
             self.perf.end(.rope, t);
         }
@@ -2055,13 +2043,13 @@ pub const Gemma4Model = struct {
         // is local to the cache rather than absolute in the sequence. The
         // source layer of a shared pair already advanced the base, so this
         // only reads it back.
-        const kv_pos = if (has_own_kv)
+        const kv_pos = if (d.has_own_kv)
             self.prepareKvSlot(li, self.kv_seq_len)
         else
             self.kv_seq_len - self.kvBase(li);
 
         const kv_view = self.getLayerKvView(li);
-        const src_kvd = self.layer_kvd[src_layer];
+        const src_kvd = self.layer_kvd[d.src_layer];
         const kv_keys_bytes: []u8 = std.mem.sliceAsBytes(kv_view.keys);
         const kv_values_bytes: []u8 = std.mem.sliceAsBytes(kv_view.values);
         const scale: f32 = attn_scale;
@@ -2072,11 +2060,10 @@ pub const Gemma4Model = struct {
 
         // For shared layers, re-read the source's K/V from cache at current position
         // so the SDPA "append" is a harmless no-op (writes same data back).
-        if (!has_own_kv) {
-            const k_off = kv_pos * src_kvd;
-            const v_off = kv_pos * src_kvd;
-            @memcpy(self.k_buf[0..src_kvd], kv_view.keys[k_off..][0..src_kvd]);
-            @memcpy(self.v_buf[0..src_kvd], kv_view.values[v_off..][0..src_kvd]);
+        if (!d.has_own_kv) {
+            const off = kv_pos * src_kvd;
+            @memcpy(self.k_buf[0..src_kvd], kv_view.keys[off..][0..src_kvd]);
+            @memcpy(self.v_buf[0..src_kvd], kv_view.values[off..][0..src_kvd]);
         }
 
         // Non-causal attention (Pass 2 of image batch): use a window covering
@@ -2090,20 +2077,20 @@ pub const Gemma4Model = struct {
         const window: ?attn_ops.Window = if (self.non_causal_attn and image_local_end > 0) .{
             .start = 0,
             .len = image_local_end,
-        } else self.attnWindow(is_global, hd, sl);
+        } else self.attnWindow(d.is_global, d.hd, sl);
         // KV lives in layer_keys/layer_values, never in the paged blocks
         // (those only back the vtable's block bookkeeping).
         attn_ops.scaledDotProductAttentionWindowed(
             self.q_buf.ptr,
             kv_keys_bytes,
             kv_values_bytes,
-            self.k_buf[0..kv_dim],
-            self.v_buf[0..kv_dim],
+            self.k_buf[0..d.kv_dim],
+            self.v_buf[0..d.kv_dim],
             self.attn_out.ptr,
             self.scores.ptr,
-            nh,
-            nkv,
-            hd,
+            d.nh,
+            d.nkv,
+            d.hd,
             kv_pos,
             scale,
             self.be,
@@ -2116,7 +2103,7 @@ pub const Gemma4Model = struct {
         // 6. Output projection + post-attention norm + residual
         t = self.perf.start();
         const ow = self.fmt.layerTensor(li, "attn_output.weight") orelse return error.MissingTensor;
-        self.doGemv(self.attn_out.ptr, ow, self.hidden2.ptr, e, qkv_dim);
+        self.doGemv(self.attn_out.ptr, ow, self.hidden2.ptr, e, d.qkv_dim);
         self.perf.end(.gemv_out, t);
 
         t = self.perf.start();

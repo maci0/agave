@@ -1090,26 +1090,31 @@ pub const WebGpuBackend = struct {
 
     // ── Core Compute Operations ─────────────────────────────────
 
+    const ElemParams = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
+
+    fn dispatchElemChunked(self: *WebGpuBackend, pipe: PipelineInfo, n: usize, entries: []WGPUBindGroupEntry) void {
+        var elem_offset: u32 = 0;
+        while (elem_offset < n) {
+            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
+            const params_buf = self.createUniformBuf(ElemParams, .{ .n = @intCast(n), .elem_offset = elem_offset });
+            entries[entries.len - 1] = uniformEntry(@intCast(entries.len - 1), params_buf, ElemParams);
+            self.dispatchCompute(pipe, entries, @intCast(@divCeil(chunk, workgroup_size)));
+            elem_offset += chunk;
+        }
+    }
+
     /// Shared elementwise unary-op dispatch: upload f32 input, bind [in, out, params],
     /// launch chunked workgroups, and cache the GPU result for `output`.
     fn dispatchUnaryOp(self: *WebGpuBackend, pipe: PipelineInfo, input: [*]const f32, output: [*]f32, n: usize) void {
         const size = n * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
-
-        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
-        var elem_offset: u32 = 0;
-        while (elem_offset < n) {
-            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
-            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, in_buf, size),
-                storageEntry(1, out_buf, size),
-                uniformEntry(2, params_buf, Params),
-            };
-            self.dispatchCompute(pipe, &entries, @intCast(@divCeil(chunk, workgroup_size)));
-            elem_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, in_buf, size),
+            storageEntry(1, out_buf, size),
+            undefined,
+        };
+        self.dispatchElemChunked(pipe, n, &entries);
         self.cacheGpuResult(output, out_buf, size);
     }
 
@@ -1133,21 +1138,13 @@ pub const WebGpuBackend = struct {
         const buf_a = self.getOrUpload(@ptrCast(a), size);
         const buf_b = self.getOrUpload(@ptrCast(b), size);
         const out_buf = self.createOutputBuf(size);
-
-        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
-        var elem_offset: u32 = 0;
-        while (elem_offset < n) {
-            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
-            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, buf_a, size),
-                storageEntry(1, buf_b, size),
-                storageEntry(2, out_buf, size),
-                uniformEntry(3, params_buf, Params),
-            };
-            self.dispatchCompute(pipe, &entries, @intCast(@divCeil(chunk, workgroup_size)));
-            elem_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, buf_a, size),
+            storageEntry(1, buf_b, size),
+            storageEntry(2, out_buf, size),
+            undefined,
+        };
+        self.dispatchElemChunked(pipe, n, &entries);
         self.cacheGpuResult(out, out_buf, size);
     }
 
@@ -1183,6 +1180,8 @@ pub const WebGpuBackend = struct {
         self.dispatchBinaryOp(self.pipe_gelu_mul, a, b, out, n);
     }
 
+    const NormParams = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
+
     /// RMS normalization with learned scale.
     pub fn rmsNorm(self: *WebGpuBackend, input: [*]const f32, weight: [*]const f32, output: [*]f32, n: usize, eps: f32) void {
         if (n == 0) return;
@@ -1190,16 +1189,12 @@ pub const WebGpuBackend = struct {
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const w_buf = self.getOrUpload(@ptrCast(weight), size);
         const out_buf = self.createOutputBuf(size);
-
-        const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
-        const params = Params{ .n = @intCast(n), .eps = eps };
-        const params_buf = self.createUniformBuf(Params, params);
-
+        const params_buf = self.createUniformBuf(NormParams, .{ .n = @intCast(n), .eps = eps });
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, in_buf, size),
             storageEntry(1, w_buf, size),
             storageEntry(2, out_buf, size),
-            uniformEntry(3, params_buf, Params),
+            uniformEntry(3, params_buf, NormParams),
         };
         self.dispatchCompute(self.pipe_rms_norm, &entries, 1);
         self.cacheGpuResult(output, out_buf, size);
@@ -1210,11 +1205,8 @@ pub const WebGpuBackend = struct {
         if (n == 0) return;
         const size = n * @sizeOf(f32);
         const data_buf = self.getOrUpload(@ptrCast(data), size);
-
         const Params = extern struct { n: u32, _pad: [12]u8 = @splat(0) };
-        const params = Params{ .n = @intCast(n) };
-        const params_buf = self.createUniformBuf(Params, params);
-
+        const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n) });
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
             uniformEntry(1, params_buf, Params),
@@ -1314,7 +1306,7 @@ pub const WebGpuBackend = struct {
         const x_buf = self.getOrUpload(@ptrCast(x), x_size);
         const out_buf = self.createOutputBuf(y_size);
 
-        const Params = extern struct { n: u32, k: u32, row_offset: u32, _pad: u32 };
+        const Params = extern struct { n: u32, k: u32, row_offset: u32, _pad: u32 = 0 };
 
         const pipe = switch (w.dtype) {
             .f32 => self.pipe_gemv_f32,
@@ -1343,20 +1335,13 @@ pub const WebGpuBackend = struct {
         if (w_size == std.math.maxInt(usize)) @panic("WebGPU gemv: weight size overflows usize");
         const w_buf = self.getOrUpload(w.data, w_size);
 
-        var row_offset: u32 = 0;
-        while (row_offset < n) {
-            const chunk = @min(@as(u32, @intCast(n)) - row_offset, max_workgroups_per_dim);
-            const params = Params{ .n = @intCast(n), .k = @intCast(k), .row_offset = row_offset, ._pad = 0 };
-            const params_buf = self.createUniformBuf(Params, params);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_buf, x_size),
-                storageEntry(1, w_buf, w_size),
-                storageEntry(2, out_buf, y_size),
-                uniformEntry(3, params_buf, Params),
-            };
-            self.dispatchCompute(pipe, &entries, chunk);
-            row_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, x_buf, x_size),
+            storageEntry(1, w_buf, w_size),
+            storageEntry(2, out_buf, y_size),
+            undefined,
+        };
+        self.dispatchRowChunked(pipe, Params, n, .{ .n = @intCast(n), .k = @intCast(k), .row_offset = 0 }, &entries);
         self.cacheGpuResult(y, out_buf, y_size);
     }
 
@@ -1372,14 +1357,10 @@ pub const WebGpuBackend = struct {
         if (n == 0) return;
         const size = n * @sizeOf(f32);
         const data_buf = self.getOrUpload(@ptrCast(data), size);
-
-        const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
-        const params = Params{ .n = @intCast(n), .eps = eps };
-        const params_buf = self.createUniformBuf(Params, params);
-
+        const params_buf = self.createUniformBuf(NormParams, .{ .n = @intCast(n), .eps = eps });
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
-            uniformEntry(1, params_buf, Params),
+            uniformEntry(1, params_buf, NormParams),
         };
         self.dispatchCompute(self.pipe_l2_norm, &entries, 1);
         self.cacheGpuResult(data, data_buf, size);
@@ -1394,17 +1375,13 @@ pub const WebGpuBackend = struct {
         const res_buf = self.getOrUpload(@ptrCast(residual), size);
         const w_buf = self.getOrUpload(@ptrCast(weight), size);
         const out_buf = self.createOutputBuf(size);
-
-        const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
-        const params = Params{ .n = @intCast(n), .eps = eps };
-        const params_buf = self.createUniformBuf(Params, params);
-
+        const params_buf = self.createUniformBuf(NormParams, .{ .n = @intCast(n), .eps = eps });
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, data_buf, size),
             storageEntry(1, res_buf, size),
             storageEntry(2, w_buf, size),
             storageEntry(3, out_buf, size),
-            uniformEntry(4, params_buf, Params),
+            uniformEntry(4, params_buf, NormParams),
         };
         self.dispatchCompute(self.pipe_add_rms_norm, &entries, 1);
         // Cache both data (modified in-place with residual add) and normalized output
@@ -1419,14 +1396,12 @@ pub const WebGpuBackend = struct {
         const a_buf = self.getOrUpload(@ptrCast(a), size);
         const w_buf = self.getOrUpload(@ptrCast(weight), size);
         const b_buf = self.getOrUpload(@ptrCast(b), size);
-        const Params = extern struct { n: u32, eps: f32, _pad: [8]u8 = @splat(0) };
-        const p = Params{ .n = @intCast(n), .eps = eps };
-        const params_buf = self.createUniformBuf(Params, p);
+        const params_buf = self.createUniformBuf(NormParams, .{ .n = @intCast(n), .eps = eps });
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, a_buf, size),
             storageEntry(1, w_buf, size),
             storageEntry(2, b_buf, size),
-            uniformEntry(3, params_buf, Params),
+            uniformEntry(3, params_buf, NormParams),
         };
         self.dispatchCompute(self.pipe_rms_norm_add, &entries, 1);
         self.cacheGpuResult(b, b_buf, size);
@@ -1792,6 +1767,32 @@ pub const WebGpuBackend = struct {
         self.cacheGpuResult(y, out_buf, y_size);
     }
 
+    fn destroyBuffer(self: *WebGpuBackend, buf: WGPUBuffer) void {
+        self.fn_buffer_destroy(buf);
+        self.fn_buffer_release(buf);
+    }
+
+    fn dispatchRowChunked(
+        self: *WebGpuBackend,
+        pipe: PipelineInfo,
+        comptime Params: type,
+        n: usize,
+        base_params: Params,
+        entries: []WGPUBindGroupEntry,
+    ) void {
+        const n_u: u32 = @intCast(n);
+        var row_offset: u32 = 0;
+        while (row_offset < n_u) {
+            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
+            var p = base_params;
+            p.row_offset = row_offset;
+            const params_buf = self.createUniformBuf(Params, p);
+            entries[entries.len - 1] = uniformEntry(@intCast(entries.len - 1), params_buf, Params);
+            self.dispatchCompute(pipe, entries, chunk);
+            row_offset += chunk;
+        }
+    }
+
     pub fn gemvNvfp4St(self: *WebGpuBackend, x: [*]const f32, w_packed: [*]const u8, w_scales: [*]const u8, y: [*]f32, n: usize, k: usize) void {
         if (n == 0) return;
         const x_sz = std.math.mul(usize, k, @sizeOf(f32)) catch @panic("WebGPU gemvNvfp4St: size overflows usize");
@@ -1804,22 +1805,14 @@ pub const WebGpuBackend = struct {
         const s_buf = self.getOrUpload(@ptrCast(w_scales), s_sz);
         const y_buf = self.createOutputBuf(y_sz);
         const Params = extern struct { n: u32, k: u32, row_offset: u32, _pad: u32 = 0 };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{ .n = n_u, .k = @intCast(k), .row_offset = row_offset };
-            const params_buf = self.createUniformBuf(Params, p);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_buf, x_sz),
-                storageEntry(1, w_buf, w_sz),
-                storageEntry(2, s_buf, s_sz),
-                storageEntry(3, y_buf, y_sz),
-                uniformEntry(4, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gemv_nvfp4_st, &entries, chunk);
-            row_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, x_buf, x_sz),
+            storageEntry(1, w_buf, w_sz),
+            storageEntry(2, s_buf, s_sz),
+            storageEntry(3, y_buf, y_sz),
+            undefined,
+        };
+        self.dispatchRowChunked(self.pipe_gemv_nvfp4_st, Params, n, .{ .n = @intCast(n), .k = @intCast(k), .row_offset = 0 }, &entries);
         self.cacheGpuResult(y, y_buf, y_sz);
     }
 
@@ -1844,27 +1837,18 @@ pub const WebGpuBackend = struct {
         const b_buf = self.getOrUpload(@ptrCast(w_biases), b_sz);
         const y_buf = self.createOutputBuf(y_sz);
         const Params = extern struct { n: u32, k: u32, row_offset: u32, _pad: u32 = 0 };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{ .n = n_u, .k = @intCast(k), .row_offset = row_offset };
-            const params_buf = self.createUniformBuf(Params, p);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_pool.buf, x_sz),
-                storageEntry(1, w_buf, w_sz),
-                storageEntry(2, s_buf, s_sz),
-                storageEntry(3, b_buf, b_sz),
-                storageEntry(4, y_buf, y_sz),
-                uniformEntry(5, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gemv_mlx_q4, &entries, chunk);
-            row_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, x_pool.buf, x_sz),
+            storageEntry(1, w_buf, w_sz),
+            storageEntry(2, s_buf, s_sz),
+            storageEntry(3, b_buf, b_sz),
+            storageEntry(4, y_buf, y_sz),
+            undefined,
+        };
+        self.dispatchRowChunked(self.pipe_gemv_mlx_q4, Params, n, .{ .n = @intCast(n), .k = @intCast(k), .row_offset = 0 }, &entries);
         // Host-visible y so DS4 CPU rmsNorm / CSA / HC can read the result.
         self.downloadF32(y_buf, y, n);
-        self.fn_buffer_destroy(y_buf);
-        self.fn_buffer_release(y_buf);
+        self.destroyBuffer(y_buf);
     }
     pub fn gemvMlxQGpu(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, b: [*]const u8, y: [*]f32, n: usize, k: usize, bits: u32, gs: u32) void {
         self.gemvMlxQ(x, w, s, b, y, n, k, bits, gs);
@@ -1900,35 +1884,24 @@ pub const WebGpuBackend = struct {
             _pad1: u32 = 0,
             _pad2: u32 = 0,
         };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{
-                .n = n_u,
-                .k = @intCast(k),
-                .row_offset = row_offset,
-                .gs = group_size,
-                .scale_fmt = scale_fmt,
-            };
-            const params_buf = self.createUniformBuf(Params, p);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_pool.buf, x_sz),
-                storageEntry(1, w_buf, w_sz),
-                storageEntry(2, s_buf, s_sz),
-                storageEntry(3, y_buf, y_sz),
-                uniformEntry(4, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gemv_mxfp4_st, &entries, chunk);
-            row_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, x_pool.buf, x_sz),
+            storageEntry(1, w_buf, w_sz),
+            storageEntry(2, s_buf, s_sz),
+            storageEntry(3, y_buf, y_sz),
+            undefined,
+        };
+        self.dispatchRowChunked(self.pipe_gemv_mxfp4_st, Params, n, .{
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .row_offset = 0,
+            .gs = group_size,
+            .scale_fmt = scale_fmt,
+        }, &entries);
         self.downloadF32(y_buf, y, n);
-        self.fn_buffer_destroy(w_buf);
-        self.fn_buffer_release(w_buf);
-        self.fn_buffer_destroy(s_buf);
-        self.fn_buffer_release(s_buf);
-        self.fn_buffer_destroy(y_buf);
-        self.fn_buffer_release(y_buf);
+        self.destroyBuffer(w_buf);
+        self.destroyBuffer(s_buf);
+        self.destroyBuffer(y_buf);
     }
     pub fn gemvMxfp4StGpu(self: *WebGpuBackend, x: [*]const f32, w: [*]const u8, s: [*]const u8, y: [*]f32, n: usize, k: usize, gs: usize, sf: mlx_ops.Mxfp4ScaleFormat) void {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
@@ -1958,22 +1931,15 @@ pub const WebGpuBackend = struct {
         const y_buf = self.createOutputBuf(y_sz);
 
         const Params = extern struct { n_v: u32, k_v: u32, gs: u32, row_offset: u32 = 0 };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const params_buf = self.createUniformBuf(Params, .{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset });
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_buf, x_sz),
-                storageEntry(1, w_buf, w_sz),
-                storageEntry(2, s_buf, s_sz),
-                storageEntry(3, z_buf, z_sz),
-                storageEntry(4, y_buf, y_sz),
-                uniformEntry(5, params_buf, Params),
-            };
-            self.dispatchCompute(pipe, &entries, chunk);
-            row_offset += chunk;
-        }
+        var entries = [_]WGPUBindGroupEntry{
+            storageEntry(0, x_buf, x_sz),
+            storageEntry(1, w_buf, w_sz),
+            storageEntry(2, s_buf, s_sz),
+            storageEntry(3, z_buf, z_sz),
+            storageEntry(4, y_buf, y_sz),
+            undefined,
+        };
+        self.dispatchRowChunked(pipe, Params, n, .{ .n_v = @intCast(n), .k_v = @intCast(k), .gs = group_size }, &entries);
         self.cacheGpuResult(y, y_buf, y_sz);
     }
 

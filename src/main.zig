@@ -941,27 +941,26 @@ fn validatePrefixColor() void {
     }
 }
 
+fn exitSubcommand(code: u8) bool {
+    if (code == 2) usageExit();
+    if (code != 0) failureExit();
+    return true;
+}
+
+fn usageError(comptime fmt: []const u8, args: anytype, comptime help_cmd: []const u8) noreturn {
+    eprint(fmt ++ "\n", args);
+    eprint("Run 'agave " ++ help_cmd ++ "' for more information.\n", .{});
+    usageExit();
+}
+
 /// Check if the first positional arg is a subcommand (e.g. "pull").
 /// Returns true if a subcommand was handled (caller should return).
 fn checkSubcommand(allocator: std.mem.Allocator) bool {
-    if (clispec.badOutput(init_args)) |msg| {
-        eprint("{s}\n", .{msg});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
-    if (clispec.hasColorConflict(init_args)) {
-        eprint("Error: conflicting --color and --no-color; use only one\n", .{});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    if (clispec.badOutput(init_args)) |msg| usageError("{s}", .{msg}, "--help");
+    if (clispec.hasColorConflict(init_args)) usageError("Error: conflicting --color and --no-color; use only one", .{}, "--help");
     validatePrefixColor();
     const first = clispec.commandWord(init_args) orelse return false;
-    if (std.mem.eql(u8, first, "schema")) {
-        const code = clispec.schemaMain(init_args);
-        if (code == 2) usageExit();
-        if (code != 0) failureExit();
-        return true;
-    }
+    if (std.mem.eql(u8, first, "schema")) return exitSubcommand(clispec.schemaMain(init_args));
     if (std.mem.eql(u8, first, "version")) {
         // `version` takes no arguments after the output-format flags that
         // precede it (`-o json`, `--json`, `--color`, `--no-color`).
@@ -974,11 +973,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         clispec.skipThrough(&ver_iter, "version");
         var past_dashdash = false;
         while (ver_iter.next()) |extra| {
-            if (past_dashdash) {
-                eprint("Error: unexpected argument '{s}'\n", .{extra});
-                eprint("Run 'agave version --help' for more information.\n", .{});
-                usageExit();
-            }
+            if (past_dashdash) usageError("Error: unexpected argument '{s}'", .{extra}, "version --help");
             if (std.mem.eql(u8, extra, "--help") or std.mem.eql(u8, extra, "-h") or std.mem.eql(u8, extra, "help")) {
                 clispec.printVersionUsage();
                 return true;
@@ -1005,11 +1000,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 continue;
             }
             if (std.mem.eql(u8, extra, "--color")) {
-                const val = ver_iter.next() orelse {
-                    eprint("Error: --color requires a value\n", .{});
-                    eprint("Run 'agave --help' for more information.\n", .{});
-                    usageExit();
-                };
+                const val = ver_iter.next() orelse usageError("Error: --color requires a value", .{}, "--help");
                 colorModeOrExit(val);
                 continue;
             }
@@ -1017,9 +1008,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 colorModeOrExit(extra["--color=".len..]);
                 continue;
             }
-            eprint("Error: unexpected argument '{s}'\n", .{extra});
-            eprint("Run 'agave version --help' for more information.\n", .{});
-            usageExit();
+            usageError("Error: unexpected argument '{s}'", .{extra}, "version --help");
         }
         clispec.printVersionCommand(init_args);
         return true;
@@ -1031,26 +1020,9 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         // parseCli's --version branch then runs the same checks.
         return false;
     }
-    if (std.mem.eql(u8, first, "pull")) {
-        const exit_code = pull.run(allocator, init_args, g_io);
-        if (exit_code == 2) usageExit();
-        if (exit_code != 0) failureExit();
-        return true;
-    }
-    if (std.mem.eql(u8, first, "calibrate")) {
-        const calibrate = @import("calibrate.zig");
-        const exit_code = calibrate.run(allocator, init_args, g_io);
-        if (exit_code == 2) usageExit();
-        if (exit_code != 0) failureExit();
-        return true;
-    }
-    if (std.mem.eql(u8, first, "update")) {
-        const update = @import("update.zig");
-        const exit_code = update.run(allocator, init_args, g_io);
-        if (exit_code == 2) usageExit();
-        if (exit_code != 0) failureExit();
-        return true;
-    }
+    if (std.mem.eql(u8, first, "pull")) return exitSubcommand(pull.run(allocator, init_args, g_io));
+    if (std.mem.eql(u8, first, "calibrate")) return exitSubcommand(@import("calibrate.zig").run(allocator, init_args, g_io));
+    if (std.mem.eql(u8, first, "update")) return exitSubcommand(@import("update.zig").run(allocator, init_args, g_io));
     // Support `agave help [subcommand]` (git convention)
     if (std.mem.eql(u8, first, "help")) {
         var args_iter = init_args.iterate();
@@ -1066,11 +1038,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             if (std.mem.eql(u8, sub, topic.name)) is_topic = true;
         }
         if (is_topic) {
-            if (args_iter.next()) |extra| {
-                eprint("Error: unexpected argument '{s}'\n", .{extra});
-                eprint("Run 'agave --help' for more information.\n", .{});
-                usageExit();
-            }
+            if (args_iter.next()) |extra| usageError("Error: unexpected argument '{s}'", .{extra}, "--help");
             _ = helpTopicPrintUsage(sub);
             return true;
         }
@@ -1084,11 +1052,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
         }
         if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-v")) {
             // `help --version extra` behaves like `version extra`.
-            if (args_iter.next()) |extra| {
-                eprint("Error: unexpected argument '{s}'\n", .{extra});
-                eprint("Run 'agave help --help' for more information.\n", .{});
-                usageExit();
-            }
+            if (args_iter.next()) |extra| usageError("Error: unexpected argument '{s}'", .{extra}, "help --help");
             if (clispec.versionMain(init_args) == 2) usageExit();
             return true;
         }
@@ -1104,9 +1068,7 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
             if (i > 0) eprint(", ", .{});
             eprint("{s}", .{topic.name});
         }
-        eprint("\n", .{});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
+        usageError("", .{}, "--help");
     }
     return false;
 }
@@ -1129,9 +1091,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     // flags with --help/--version (e.g. `--quiet --help`, `-qv`) still work.
     if (res.flag("help") or res.flag("version")) {
         if (res.option("color") != null and res.flag("no-color")) {
-            eprint("Error: conflicting --color and --no-color; use only one\n", .{});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
+            usageError("Error: conflicting --color and --no-color; use only one", .{}, "--help");
         }
         if (res.option("output")) |raw| {
             requireOutputMode(if (raw.len > 0 and raw[0] == '=') raw[1..] else raw);
@@ -1152,11 +1112,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     if (res.flag("version")) {
         // Like `version extra` and `--list-devices extra`: a stray positional
         // is a usage error, not silently dropped with exit 0 on stdout.
-        if (res.positionals.items.len > 0) {
-            eprint("Error: unexpected argument '{s}'\n", .{res.positionals.items[0]});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
-        }
+        if (res.positionals.items.len > 0) usageError("Error: unexpected argument '{s}'", .{res.positionals.items[0]}, "--help");
         if (outputSelectsJson(&res)) {
             clispec.printVersionCommand(init_args);
             return null;
@@ -1179,11 +1135,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     }
 
     // Error on options that appeared at end of args without a value
-    if (res.missing_value) |name| {
-        eprint("Error: --{s} requires a value\n", .{name});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    if (res.missing_value) |name| usageError("Error: --{s} requires a value", .{name}, "--help");
 
     // Reject --flag=value on boolean flags (parser stores them in options).
     rejectEqualsOnFlag(&res);
@@ -1208,9 +1160,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     g_color = blk: {
         // Conflicting pair: require a single explicit choice.
         if (res.option("color") != null and res.flag("no-color")) {
-            eprint("Error: conflicting --color and --no-color; use only one\n", .{});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
+            usageError("Error: conflicting --color and --no-color; use only one", .{}, "--help");
         }
         // --color=always|never|auto takes precedence
         if (res.option("color")) |cm| {
@@ -1240,11 +1190,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     // Takes no positional: `agave --list-devices model.gguf` must not
     // silently drop the model and exit 0 like `version extra` would.
     if (res.flag("list-devices")) {
-        if (res.positionals.items.len > 0) {
-            eprint("Error: unexpected argument '{s}'\n", .{res.positionals.items[0]});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
-        }
+        if (res.positionals.items.len > 0) usageError("Error: unexpected argument '{s}'", .{res.positionals.items[0]}, "--help");
         const discovery = @import("devices/discovery.zig");
         const device_list = discovery.enumerate();
         if (json_mode) {
@@ -1270,44 +1216,20 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         usageExit();
     } else 0;
 
-    const temperature = parseF32(res.option("temperature"), "temperature") orelse 0.0;
+    const temperature = posFloatOrExit(res.option("temperature"), "temperature", 0.0, true);
     const top_p = parseF32(res.option("top-p"), "top-p") orelse 1.0;
-    const repeat_penalty = parseF32(res.option("repeat-penalty"), "repeat-penalty") orelse 1.0;
     const grammar_path = res.option("grammar");
     const grammar_string = res.option("grammar-string");
     const json_schema = res.option("json-schema");
-
     // Validate sampling parameter ranges
-    if (temperature < 0) {
-        eprint("Error: --temperature must be >= 0 (got {d:.2})\n", .{temperature});
-        usageExit();
-    }
-    if (top_p <= 0 or top_p > 1.0) {
-        eprint("Error: --top-p must be in (0, 1.0] (got {d:.2})\n", .{top_p});
-        usageExit();
-    }
-    if (repeat_penalty <= 0) {
-        eprint("Error: --repeat-penalty must be > 0 (got {d:.2})\n", .{repeat_penalty});
-        usageExit();
-    }
+    if (top_p <= 0 or top_p > 1.0) errExit("Error: --top-p must be in (0, 1.0] (got {d:.2})", .{top_p});
+    const repeat_penalty = posFloatOrExit(res.option("repeat-penalty"), "repeat-penalty", 1.0, false);
     const min_p = floatOrExit(res.option("min-p"), "min-p", 0.0, 0.0, 1.0);
-    const dry_multiplier = parseF32(res.option("dry-multiplier"), "dry-multiplier") orelse 0;
-    if (dry_multiplier < 0) {
-        eprint("Error: --dry-multiplier must be >= 0 (got {d:.2})\n", .{dry_multiplier});
-        usageExit();
-    }
+    const dry_multiplier = posFloatOrExit(res.option("dry-multiplier"), "dry-multiplier", 0.0, true);
     const xtc_probability = floatOrExit(res.option("xtc-probability"), "xtc-probability", 0.0, 0.0, 1.0);
     const xtc_threshold = floatOrExit(res.option("xtc-threshold"), "xtc-threshold", 0.1, 0.0, 1.0);
-    const mirostat_tau = parseF32(res.option("mirostat-tau"), "mirostat-tau") orelse 5.0;
-    if (mirostat_tau <= 0) {
-        eprint("Error: --mirostat-tau must be > 0 (got {d:.2})\n", .{mirostat_tau});
-        usageExit();
-    }
-    const mirostat_eta = parseF32(res.option("mirostat-eta"), "mirostat-eta") orelse 0.1;
-    if (mirostat_eta <= 0) {
-        eprint("Error: --mirostat-eta must be > 0 (got {d:.2})\n", .{mirostat_eta});
-        usageExit();
-    }
+    const mirostat_tau = posFloatOrExit(res.option("mirostat-tau"), "mirostat-tau", 5.0, false);
+    const mirostat_eta = posFloatOrExit(res.option("mirostat-eta"), "mirostat-eta", 0.1, false);
 
     // Validate --kv-tiers value (mutable copy needed for "off" → null conversion)
     var kv_tiers_val = res.option("kv-tiers");
@@ -1316,60 +1238,46 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             // "off" is the documented default, treat as if the flag was not passed
             kv_tiers_val = null;
         } else if (!std.mem.eql(u8, tiers_str, "vram+ram") and !std.mem.eql(u8, tiers_str, "vram+ram+ssd")) {
-            eprint("Error: unknown --kv-tiers value '{s}'\n", .{tiers_str});
-            eprint("  Valid options: off, vram+ram, vram+ram+ssd\n", .{});
-            usageExit();
+            errExit("Error: unknown --kv-tiers value '{s}'\n  Valid options: off, vram+ram, vram+ram+ssd", .{tiers_str});
         }
     }
 
     // Warn about KV tier flags that have no effect without --kv-tiers
     if (kv_tiers_val == null) {
-        if (res.option("kv-ram-budget") != null)
-            eprint("Warning: --kv-ram-budget has no effect without --kv-tiers\n", .{});
-        if (res.option("kv-ssd-budget") != null)
-            eprint("Warning: --kv-ssd-budget has no effect without --kv-tiers\n", .{});
-        if (res.option("kv-ssd-path") != null)
-            eprint("Warning: --kv-ssd-path has no effect without --kv-tiers\n", .{});
+        if (res.option("kv-ram-budget") != null) eprint("Warning: --kv-ram-budget has no effect without --kv-tiers\n", .{});
+        if (res.option("kv-ssd-budget") != null) eprint("Warning: --kv-ssd-budget has no effect without --kv-tiers\n", .{});
+        if (res.option("kv-ssd-path") != null) eprint("Warning: --kv-ssd-path has no effect without --kv-tiers\n", .{});
     } else if (kv_tiers_val) |tiers_str| {
         // Warn about SSD flags when --kv-tiers doesn't include ssd
         if (std.mem.find(u8, tiers_str, "ssd") == null) {
-            if (res.option("kv-ssd-path") != null)
-                eprint("Warning: --kv-ssd-path has no effect without ssd in --kv-tiers\n", .{});
-            if (res.option("kv-ssd-budget") != null)
-                eprint("Warning: --kv-ssd-budget has no effect without ssd in --kv-tiers\n", .{});
+            if (res.option("kv-ssd-path") != null) eprint("Warning: --kv-ssd-path has no effect without ssd in --kv-tiers\n", .{});
+            if (res.option("kv-ssd-budget") != null) eprint("Warning: --kv-ssd-budget has no effect without ssd in --kv-tiers\n", .{});
         }
     }
 
     // Validate --kv-eviction value
     if (res.option("kv-eviction")) |ev_str| {
         if (!std.mem.eql(u8, ev_str, "none") and !std.mem.eql(u8, ev_str, "norm") and !std.mem.eql(u8, ev_str, "tri")) {
-            eprint("Error: unknown --kv-eviction value '{s}'\n", .{ev_str});
-            eprint("  Valid options: none, norm, tri\n", .{});
-            usageExit();
+            errExit("Error: unknown --kv-eviction value '{s}'\n  Valid options: none, norm, tri", .{ev_str});
         }
     }
 
     // Warn about --kv-budget without --kv-eviction
     if (res.option("kv-budget") != null) {
         const has_eviction = if (res.option("kv-eviction")) |e| (!std.mem.eql(u8, e, "none")) else false;
-        if (!has_eviction)
-            eprint("Warning: --kv-budget has no effect without --kv-eviction\n", .{});
+        if (!has_eviction) eprint("Warning: --kv-budget has no effect without --kv-eviction\n", .{});
     }
 
     // Warn about --kv-type having no effect when both per-component types are set
     if (res.option("kv-type") != null) {
         const has_k = res.option("kv-type-k") != null or res.option("cache-type-k") != null;
         const has_v = res.option("kv-type-v") != null or res.option("cache-type-v") != null;
-        if (has_k and has_v)
-            eprint("Warning: --kv-type has no effect when both --kv-type-k and --kv-type-v are set\n", .{});
+        if (has_k and has_v) eprint("Warning: --kv-type has no effect when both --kv-type-k and --kv-type-v are set\n", .{});
     }
 
     // Validate max-tokens
     if (parseU32(res.option("max-tokens"), "max-tokens")) |mt| {
-        if (mt == 0 or mt > max_tokens_cap) {
-            eprint("Error: --max-tokens must be between 1 and {d}\n", .{max_tokens_cap});
-            usageExit();
-        }
+        if (mt == 0 or mt > max_tokens_cap) errExit("Error: --max-tokens must be between 1 and {d}", .{max_tokens_cap});
     }
 
     // Validate prefill batch size
@@ -1377,39 +1285,22 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
 
     // Validate mirostat-mode (only 0 and 2 are supported)
     if (parseU32(res.option("mirostat-mode"), "mirostat-mode")) |mm| {
-        if (mm != 0 and mm != 2) {
-            eprint("Error: --mirostat-mode must be 0 (disabled) or 2 (Mirostat 2.0), got {d}\n", .{mm});
-            usageExit();
-        }
+        if (mm != 0 and mm != 2) errExit("Error: --mirostat-mode must be 0 (disabled) or 2 (Mirostat 2.0), got {d}", .{mm});
     }
 
     // Validate DRY minimum n-gram length (0 would match everything)
     if (parseU32(res.option("dry-length"), "dry-length")) |dl| {
-        if (dl == 0 or dl > math_ops.max_dry_length) {
-            eprint("Error: --dry-length must be 1..{d}\n", .{math_ops.max_dry_length});
-            usageExit();
-        }
+        if (dl == 0 or dl > math_ops.max_dry_length) errExit("Error: --dry-length must be 1..{d}", .{math_ops.max_dry_length});
     }
     if (parseU32(res.option("top-k"), "top-k")) |k| {
-        if (k > math_ops.max_top_k) {
-            eprint("Error: --top-k must be 0..{d}\n", .{math_ops.max_top_k});
-            usageExit();
-        }
+        if (k > math_ops.max_top_k) errExit("Error: --top-k must be 0..{d}", .{math_ops.max_top_k});
     }
 
     // Validate parallelism degrees (must be >= 1; transport is a fixed 2-rank pair)
     const tp_deg = countOrExit(res.option("tp"), "tp", 1);
-    if (tp_deg > 2) {
-        eprint("Error: --tp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
-        eprint("  Use --tp 2 with --transport nccl (CUDA) or tcp/shm, or run a single rank.\n", .{});
-        usageExit();
-    }
+    if (tp_deg > 2) errExit("Error: --tp > 2 is not supported yet (transport is a 2-rank pair only)\n  Use --tp 2 with --transport nccl (CUDA) or tcp/shm, or run a single rank.", .{});
     const pp_deg = countOrExit(res.option("pp"), "pp", 1);
-    if (pp_deg > 2) {
-        eprint("Error: --pp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
-        eprint("  Use --pp 2, or run a single stage (--pp 1).\n", .{});
-        usageExit();
-    }
+    if (pp_deg > 2) errExit("Error: --pp > 2 is not supported yet (transport is a 2-rank pair only)\n  Use --pp 2, or run a single stage (--pp 1).", .{});
     if ((tp_deg > 1 or pp_deg > 1) and temperature > 0) {
         eprint("Warning: --temperature ignored with --tp/--pp (greedy lockstep)\n", .{});
     }
@@ -1417,10 +1308,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         const world = @max(pp_deg, tp_deg);
         // Single-rank (world 1) admits only rank 0: `--rank 1` with no
         // --tp/--pp must not silently run as rank 0.
-        if (rank >= world) {
-            eprint("Error: --rank {d} is out of range for world size {d} (valid: 0..{d})\n", .{ rank, world, world - 1 });
-            usageExit();
-        }
+        if (rank >= world) errExit("Error: --rank {d} is out of range for world size {d} (valid: 0..{d})", .{ rank, world, world - 1 });
     }
 
     // Validate speculative decoding parameters
@@ -1438,14 +1326,9 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     const port_label: []const u8 = if (port_cli != null) "--port" else "AGAVE_PORT";
     const parsed_port: u16 = blk: {
         const p = parseUintLabel(u16, port_raw, port_label) orelse break :blk default_port;
-        if (p == 0) {
-            eprint("Error: {s} must be in range 1-65535\n", .{port_label});
-            usageExit();
-        }
+        if (p == 0) errExit("Error: {s} must be in range 1-65535", .{port_label});
         if (config.isReservedDistributedPort(p)) {
-            eprint("Error: {s} {d} is reserved for distributed inference (TP discovery 49454, PP discovery 49455, disagg transport 49456)\n", .{ port_label, p });
-            eprint("  Pick a different --port (default 49453) or unset AGAVE_PORT.\n", .{});
-            usageExit();
+            errExit("Error: {s} {d} is reserved for distributed inference (TP discovery 49454, PP discovery 49455, disagg transport 49456)\n  Pick a different --port (default 49453) or unset AGAVE_PORT.", .{ port_label, p });
         }
         break :blk p;
     };
@@ -1457,12 +1340,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     const max_batch_size = countOrExit(res.option("max-batch-size"), "max-batch-size", 8);
 
     // Validate --video-fps early so bad values are reported before "missing model path"
-    if (parseF32(res.option("video-fps"), "video-fps")) |v| {
-        if (v <= 0) {
-            eprint("Error: --video-fps must be > 0 (got {d:.2})\n", .{v});
-            usageExit();
-        }
-    }
+    _ = posFloatOrExit(res.option("video-fps"), "video-fps", 1.0, false);
 
     // Require model after option values are validated so typos like
     // --temperature=abc report the bad value instead of "missing model path".
@@ -1706,8 +1584,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         var parts: [4]u8 = undefined;
         if (!peer_link.parseIpv4(host_str, &parts)) {
             const host_label: []const u8 = if (res.option("host") != null) "--host" else "AGAVE_HOST";
-            eprint("Error: invalid host address '{s}' from {s} (expected IPv4, 'localhost', '0.0.0.0', or '0')\n", .{ host_str, host_label });
-            usageExit();
+            errExit("Error: invalid host address '{s}' from {s} (expected IPv4, 'localhost', '0.0.0.0', or '0')", .{ host_str, host_label });
         }
         break :blk parts;
     };
@@ -1721,17 +1598,12 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         const is_loopback = bind_host[0] == 127;
         if (res.flag("serve") and !is_loopback and key == null) {
             const host_str = res.option("host") orelse config.nonemptyEnv(g_environ.get("AGAVE_HOST")) orelse "127.0.0.1";
-            eprint("Error: --host {s} requires --api-key (or AGAVE_API_KEY) for non-loopback binds\n", .{host_str});
-            eprint("  Use --host 127.0.0.1 for local-only access without auth.\n", .{});
-            usageExit();
+            errExit("Error: --host {s} requires --api-key (or AGAVE_API_KEY) for non-loopback binds\n  Use --host 127.0.0.1 for local-only access without auth.", .{host_str});
         }
         // Empty/whitespace --api-key would satisfy "key present" checks while accepting any empty header.
         if (key) |k| {
             const trimmed = std.mem.trim(u8, k, " \t\r\n");
-            if (trimmed.len == 0) {
-                eprint("Error: --api-key (or AGAVE_API_KEY) must be non-empty\n", .{});
-                usageExit();
-            }
+            if (trimmed.len == 0) errExit("Error: --api-key (or AGAVE_API_KEY) must be non-empty", .{});
             break :blk trimmed;
         }
         break :blk null;
@@ -1746,13 +1618,10 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         const dist = res.flag("disagg") or res.option("peers") != null or tp_deg > 1 or pp_deg > 1;
         const shm_only = res.option("transport") != null and std.mem.eql(u8, res.option("transport").?, "shm");
         if (dist and !shm_only and !peer_auth.tokenUsable(token)) {
-            eprint("Error: distributed TCP inference requires --peer-token / AGAVE_PEER_TOKEN (at least {d} chars)\n", .{peer_auth.min_token_len});
-            eprint("  Set the same token on every rank. Pure local shared memory (--transport shm) is exempt.\n", .{});
-            usageExit();
+            errExit("Error: distributed TCP inference requires --peer-token / AGAVE_PEER_TOKEN (at least {d} chars)\n  Set the same token on every rank. Pure local shared memory (--transport shm) is exempt.", .{peer_auth.min_token_len});
         }
         if (token != null and !peer_auth.tokenUsable(token) and dist) {
-            eprint("Error: --peer-token / AGAVE_PEER_TOKEN must be at least {d} characters\n", .{peer_auth.min_token_len});
-            usageExit();
+            errExit("Error: --peer-token / AGAVE_PEER_TOKEN must be at least {d} characters", .{peer_auth.min_token_len});
         }
     }
 
@@ -1787,10 +1656,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             if (res.flag("no-kv-cache")) break :blk 0;
             const raw = res.option("ctx-size") orelse break :blk 0;
             if (std.mem.eql(u8, raw, "auto")) break :blk std.math.maxInt(u32);
-            break :blk std.fmt.parseInt(u32, raw, 10) catch {
-                eprint("Error: --ctx-size must be a non-negative integer or 'auto', got '{s}'\n", .{raw});
-                usageExit();
-            };
+            break :blk std.fmt.parseInt(u32, raw, 10) catch errExit("Error: --ctx-size must be a non-negative integer or 'auto', got '{s}'", .{raw});
         },
         .no_kv_cache = res.flag("no-kv-cache"),
         .seed = parseU64(res.option("seed"), "seed") orelse autoSeed(),
@@ -1823,14 +1689,10 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         .tp_rank = parseU32(res.option("rank"), "rank") orelse 0,
         .tp_peers = res.option("peers"),
         .peer_token = preferredSecret(g_environ.get("AGAVE_PEER_TOKEN"), res.option("peer-token")) orelse "",
-        .transport = if (res.option("transport")) |t| blk: {
-            const choice = std.meta.stringToEnum(TransportChoice, t) orelse {
-                eprint("Error: unknown transport '{s}'\n", .{t});
-                eprint("  Valid options: auto, tcp, shm, nccl\n", .{});
-                usageExit();
-            };
-            break :blk choice;
-        } else .auto,
+        .transport = if (res.option("transport")) |t|
+            std.meta.stringToEnum(TransportChoice, t) orelse errExit("Error: unknown transport '{s}'\n  Valid options: auto, tcp, shm, nccl", .{t})
+        else
+            .auto,
         .pp_degree = pp_deg,
         .disagg = res.flag("disagg"),
         .use_mmap = res.flag("mmap"),
@@ -1859,10 +1721,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             const dm = res.option("draft-model");
             const sm = res.option("spec-mode") orelse break :blk if (dm != null) SpecMode.ddtree else SpecMode.none;
             if (std.mem.eql(u8, sm, "auto")) break :blk if (dm != null) SpecMode.ddtree else SpecMode.ngram;
-            break :blk spec_mode_map.get(sm) orelse {
-                eprint("Error: unknown --spec-mode '{s}' (expected: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)\n", .{sm});
-                usageExit();
-            };
+            break :blk spec_mode_map.get(sm) orelse errExit("Error: unknown --spec-mode '{s}' (expected: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)", .{sm});
         },
         .draft_layers = parseU32(res.option("draft-layers"), "draft-layers"),
         .pflash_alpha = floatOrExit(res.option("pflash-alpha"), "pflash-alpha", 0.85, 0.0, 2.0),
@@ -1883,20 +1742,13 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             const raw = res.option("vram-budget-policy") orelse break :blk .mru;
             if (std.mem.eql(u8, raw, "mru")) break :blk .mru;
             if (std.mem.eql(u8, raw, "lru")) break :blk .lru;
-            eprint("Error: --vram-budget-policy must be 'mru' or 'lru', got '{s}'\n", .{raw});
-            usageExit();
+            errExit("Error: --vram-budget-policy must be 'mru' or 'lru', got '{s}'", .{raw});
         },
         .vram_budget_bytes = blk: {
             const raw = res.option("vram-budget") orelse break :blk 0;
             if (std.mem.eql(u8, raw, "auto")) break :blk 0;
-            const gib = std.fmt.parseFloat(f64, raw) catch {
-                eprint("Error: --vram-budget must be a number of GiB, got '{s}'\n", .{raw});
-                usageExit();
-            };
-            if (!(gib >= 0) or gib > 1024) { // NaN fails the >= test
-                eprint("Error: --vram-budget must be between 0 and 1024 GiB, got '{s}'\n", .{raw});
-                usageExit();
-            }
+            const gib = std.fmt.parseFloat(f64, raw) catch errExit("Error: --vram-budget must be a number of GiB, got '{s}'", .{raw});
+            if (!(gib >= 0) or gib > 1024) errExit("Error: --vram-budget must be between 0 and 1024 GiB, got '{s}'", .{raw});
             // Split into whole GiB + fractional remainder so the byte count
             // is exact for every gib in [0, 1024]: gib * 2^30 in f64 is exact
             // only when the mantissa fits (any gib up to 1024 * 2^30 needs
@@ -2138,34 +1990,26 @@ fn rejectEqualsOnFlag(res: *const cli_mod.ParseResult) void {
     }
 }
 
+fn checkUnknownKeys(it: anytype, found: *bool) void {
+    var iter = it;
+    while (iter.next()) |entry| {
+        if (!isKnownSpec(entry.key_ptr.*)) {
+            eprint("Error: unknown option '--{s}'", .{entry.key_ptr.*});
+            if (suggestSpec(entry.key_ptr.*)) |s|
+                eprint(" (did you mean '--{s}'?)", .{s});
+            eprint("\n", .{});
+            found.* = true;
+        }
+    }
+}
+
 /// Reject flags or options not recognized by cli_specs (exit 2).
 /// Catches typos like --temeprature that would otherwise silently use defaults.
 fn rejectUnknownOptions(res: *const cli_mod.ParseResult) void {
     var found = false;
-    var flag_it = res.flags.iterator();
-    while (flag_it.next()) |entry| {
-        if (!isKnownSpec(entry.key_ptr.*)) {
-            eprint("Error: unknown option '--{s}'", .{entry.key_ptr.*});
-            if (suggestSpec(entry.key_ptr.*)) |s|
-                eprint(" (did you mean '--{s}'?)", .{s});
-            eprint("\n", .{});
-            found = true;
-        }
-    }
-    var opt_it = res.options.iterator();
-    while (opt_it.next()) |entry| {
-        if (!isKnownSpec(entry.key_ptr.*)) {
-            eprint("Error: unknown option '--{s}'", .{entry.key_ptr.*});
-            if (suggestSpec(entry.key_ptr.*)) |s|
-                eprint(" (did you mean '--{s}'?)", .{s});
-            eprint("\n", .{});
-            found = true;
-        }
-    }
-    if (found) {
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    checkUnknownKeys(res.flags.iterator(), &found);
+    checkUnknownKeys(res.options.iterator(), &found);
+    if (found) usageError("", .{}, "--help");
 }
 
 /// Reject when an option's value looks like a known flag that was accidentally consumed.
@@ -2175,16 +2019,10 @@ fn rejectFlagAsValue(res: *const cli_mod.ParseResult) void {
     var opt_it = res.options.iterator();
     while (opt_it.next()) |entry| {
         const val = entry.value_ptr.*;
-        if (val.len > 2 and val[0] == '-' and val[1] == '-' and isKnownSpec(val[2..])) {
-            eprint("Error: --{s} has value '{s}' which looks like a flag (missing value for --{s}?)\n", .{ entry.key_ptr.*, val, entry.key_ptr.* });
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
-        } else if (val.len == 2 and val[0] == '-' and val[1] != '-') {
-            if (isKnownShort(val[1])) {
-                eprint("Error: --{s} has value '{s}' which looks like a flag (missing value for --{s}?)\n", .{ entry.key_ptr.*, val, entry.key_ptr.* });
-                eprint("Run 'agave --help' for more information.\n", .{});
-                usageExit();
-            }
+        const is_long = val.len > 2 and val[0] == '-' and val[1] == '-' and isKnownSpec(val[2..]);
+        const is_short = val.len == 2 and val[0] == '-' and val[1] != '-' and isKnownShort(val[1]);
+        if (is_long or is_short) {
+            usageError("Error: --{s} has value '{s}' which looks like a flag (missing value for --{s}?)", .{ entry.key_ptr.*, val, entry.key_ptr.* }, "--help");
         }
     }
 }
@@ -2209,9 +2047,7 @@ fn rejectUnknownShortPositionals(res: *const cli_mod.ParseResult) void {
         if (looksLikeUnknownShortOpt(pos)) {
             eprint("Error: unknown option '{s}'\n", .{pos});
             var buf: [short_list_buf_size]u8 = undefined;
-            eprint("  Valid short options: {s}\n", .{shortOptionList(&buf)});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
+            usageError("  Valid short options: {s}", .{shortOptionList(&buf)}, "--help");
         }
     }
 }
@@ -2245,16 +2081,8 @@ fn isKnownShort(ch: u8) bool {
 
 fn parseF32(s: ?[]const u8, comptime flag: []const u8) ?f32 {
     const str = s orelse return null;
-    const val = std.fmt.parseFloat(f32, str) catch {
-        eprint("Error: invalid value for --" ++ flag ++ ": '{s}' is not a valid number\n", .{str});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    };
-    if (!std.math.isFinite(val)) {
-        eprint("Error: --" ++ flag ++ " must be a finite number, got '{s}'\n", .{str});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    const val = std.fmt.parseFloat(f32, str) catch usageError("Error: invalid value for --" ++ flag ++ ": '{s}' is not a valid number", .{str}, "--help");
+    if (!std.math.isFinite(val)) usageError("Error: --" ++ flag ++ " must be a finite number, got '{s}'", .{str}, "--help");
     return val;
 }
 
@@ -2366,17 +2194,26 @@ fn openAuxModel(
     return aux_fmt;
 }
 
+fn errExit(comptime fmt: []const u8, args: anytype) noreturn {
+    eprint(fmt ++ "\n", args);
+    usageExit();
+}
+
+fn posFloatOrExit(s: ?[]const u8, comptime flag: []const u8, default: f32, comptime allow_zero: bool) f32 {
+    const val = parseF32(s, flag) orelse return default;
+    if (if (allow_zero) val < 0 else val <= 0) {
+        errExit("Error: --" ++ flag ++ " must be " ++ (if (allow_zero) ">= 0" else "> 0") ++ " (got {d:.2})", .{val});
+    }
+    return val;
+}
+
 /// Range check a float option. NaN compares false against every bound, so a
 /// bare `<`/`>` test would accept `--pflash-alpha nan` and silently disable the
 /// feature it gates; `inFloatRange` is the guard, `parseF32` rejects the
 /// infinities that would otherwise saturate every comparison.
 fn floatOrExit(s: ?[]const u8, comptime flag: []const u8, default: f32, lo: f32, hi: f32) f32 {
     const val = parseF32(s, flag) orelse return default;
-    if (!inFloatRange(val, lo, hi)) {
-        eprint("Error: --" ++ flag ++ " must be in [{d:.1}, {d:.1}] (got {d:.2})\n", .{ lo, hi, val });
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    if (!inFloatRange(val, lo, hi)) usageError("Error: --" ++ flag ++ " must be in [{d:.1}, {d:.1}] (got {d:.2})", .{ lo, hi, val }, "--help");
     return val;
 }
 
@@ -2388,35 +2225,22 @@ fn inFloatRange(val: f32, lo: f32, hi: f32) bool {
 /// the value a run actually used is always the value the operator asked for.
 fn countOrExit(s: ?[]const u8, comptime flag: []const u8, default: u32) u32 {
     const val = parseU32(s, flag) orelse return default;
-    if (val == 0) {
-        eprint("Error: --" ++ flag ++ " must be >= 1\n", .{});
-        eprint("Run 'agave --help' for more information.\n", .{});
-        usageExit();
-    }
+    if (val == 0) usageError("Error: --" ++ flag ++ " must be >= 1", .{}, "--help");
     return val;
 }
 
 /// Check that a file path exists before expensive model loading.
 /// Exit with a usage error when a constrained-decoding grammar fails to build.
 fn checkGrammar(comptime flag: []const u8, built: grammar_mod.Grammar.Error!grammar_mod.Grammar) void {
-    var g = built catch |err| {
-        eprint("Error: " ++ flag ++ " is not a valid grammar: {t}\n", .{err});
-        usageExit();
-    };
+    var g = built catch |err| errExit("Error: " ++ flag ++ " is not a valid grammar: {t}", .{err});
     defer g.deinit();
     // Expanding the root catches left recursion and overdeep nesting now.
-    var state = g.initState() catch |err| {
-        eprint("Error: " ++ flag ++ " cannot be matched: {t}\n", .{err});
-        usageExit();
-    };
+    var state = g.initState() catch |err| errExit("Error: " ++ flag ++ " cannot be matched: {t}", .{err});
     state.deinit();
 }
 
 fn validateFileExists(path: []const u8, comptime flag: []const u8) void {
-    const file = Io.Dir.cwd().openFile(g_io, path, .{}) catch {
-        eprint("Error: " ++ flag ++ " file not found: '{s}'\n", .{path});
-        usageExit();
-    };
+    const file = Io.Dir.cwd().openFile(g_io, path, .{}) catch errExit("Error: " ++ flag ++ " file not found: '{s}'", .{path});
     file.close(g_io);
 }
 
@@ -2682,29 +2506,20 @@ fn runFrontierBench(model: *Model, tok_state: anytype, allocator: std.mem.Alloca
         var dev_buf: [512]u8 = undefined;
         var drv_buf: [512]u8 = undefined;
         var be_buf: [64]u8 = undefined;
-        if (cli.json) {
-            const msg = std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode }) catch {
-                snapshot_failed = true;
-                break;
-            };
-            if (emitted > 0 and !writeAllStdout(",")) snapshot_failed = true;
-            if (writeAllStdout(msg)) {
-                emitted += 1;
-            } else {
-                snapshot_failed = true;
-            }
+        const msg = (if (cli.json)
+            std.mem.print(&buf, "{{\"ctx\":{d},\"prefill_tokens\":{d},\"prefill_tps\":{d:.1},\"decode_tps\":{d:.1},\"backend_name\":\"{s}\",\"device_name\":\"{s}\",\"driver_version\":\"{s}\",\"build_mode\":\"{s}\",\"clock_level\":\"unpinned\"}}", .{ ctx_len, slice.len, pf_tps, dec_tps, jsonEscaped(bench_backend_name, &be_buf), jsonEscaped(bench_device_name, &dev_buf), jsonEscaped(bench_driver_version, &drv_buf), display_mod.build_mode })
+        else
+            std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len })) catch {
+            // Formatting failure on one frontier must not silently drop
+            // it: count it as failed so the run refuses below.
+            snapshot_failed = true;
+            break;
+        };
+        if (cli.json and emitted > 0 and !writeAllStdout(",")) snapshot_failed = true;
+        if (writeAllStdout(msg)) {
+            emitted += 1;
         } else {
-            const msg = std.mem.print(&buf, "  ctx={d:6}: prefill {d:.1} t/s  decode {d:.1} t/s  (prefill {d} tok)\n", .{ ctx_len, pf_tps, dec_tps, slice.len }) catch {
-                // Formatting failure on one frontier must not silently drop
-                // it: count it as failed so the run refuses below.
-                snapshot_failed = true;
-                break;
-            };
-            if (writeAllStdout(msg)) {
-                emitted += 1;
-            } else {
-                snapshot_failed = true;
-            }
+            snapshot_failed = true;
         }
         // A failed restore was reported above with this frontier's numbers
         // already emitted; stop here so no later frontier is measured (or
@@ -4139,6 +3954,7 @@ fn initAndRun(
         }
     }
 
+    var vision_in_ckpt = false;
     if (mmproj_path) |mpath| {
         mmproj_gguf = GGUFFile.open(allocator, mpath) catch |err| {
             eprint("Error: failed to load mmproj '{s}': {}\n", .{ mpath, err });
@@ -4149,15 +3965,6 @@ fn initAndRun(
             eprint("Error: failed to init vision encoder: {}\n", .{err});
             return false;
         };
-        if (!g_quiet) {
-            const ve = &vision_enc.?;
-            eprint("vision: {d} layers, {d}x{d} patches -> {d}D\n", .{
-                ve.n_blocks,
-                ve.image_size / ve.patch_size,
-                ve.image_size / ve.patch_size,
-                ve.projection_dim,
-            });
-        }
     } else if (cli.image != null or cli.serve or cli.video != null) {
         // Qwen3.8 ships the ViT in the same checkpoint (model.visual.* / v.blk.*).
         if (fmt.getTensor("v.blk.0.attn_qkv.weight") != null) {
@@ -4165,17 +3972,19 @@ fn initAndRun(
                 eprint("Error: failed to init in-checkpoint vision encoder: {}\n", .{err});
                 return false;
             };
-            if (!g_quiet) {
-                const ve = &vision_enc.?;
-                eprint("vision: in-checkpoint {d} layers, {d}x{d} patches -> {d}D\n", .{
-                    ve.n_blocks,
-                    ve.image_size / ve.patch_size,
-                    ve.image_size / ve.patch_size,
-                    ve.projection_dim,
-                });
-            }
+            vision_in_ckpt = true;
         }
     }
+    if (!g_quiet) if (vision_enc) |*ve| {
+        const patches = ve.image_size / ve.patch_size;
+        eprint("vision: {s}{d} layers, {d}x{d} patches -> {d}D\n", .{
+            if (vision_in_ckpt) "in-checkpoint " else "",
+            ve.n_blocks,
+            patches,
+            patches,
+            ve.projection_dim,
+        });
+    };
 
     // Resolve image pad token ID for multimodal prompt injection.
     const img_tokens = arch.imageTokens();
