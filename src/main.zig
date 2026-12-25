@@ -889,15 +889,23 @@ fn failureExit() noreturn {
     std.process.exit(1);
 }
 
+fn isOutputMode(v: []const u8) bool {
+    return std.mem.eql(u8, v, "auto") or std.mem.eql(u8, v, "text") or std.mem.eql(u8, v, "json");
+}
+
+fn requireOutputMode(v: []const u8) void {
+    if (!isOutputMode(v)) {
+        eprint("agave: --output requires auto, text, or json\n", .{});
+        eprint("Run 'agave --help' for more information.\n", .{});
+        usageExit();
+    }
+}
+
 fn outputSelectsJson(res: *const cli_mod.ParseResult) bool {
     if (res.option("output")) |raw| {
         // `-o=json`: the short-option parser keeps the `=`, clispec strips it.
         const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
-        if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
-            eprint("agave: --output requires auto, text, or json\n", .{});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
-        }
+        requireOutputMode(value);
         return std.mem.eql(u8, value, "json");
     }
     return res.flag("json");
@@ -976,36 +984,17 @@ fn checkSubcommand(allocator: std.mem.Allocator) bool {
                 return true;
             }
             if (std.mem.eql(u8, extra, "--output") or std.mem.eql(u8, extra, "-o")) {
-                const val = ver_iter.next() orelse {
-                    eprint("agave: --output requires auto, text, or json\n", .{});
-                    eprint("Run 'agave --help' for more information.\n", .{});
-                    usageExit();
-                };
-                const v = if (val.len > 0 and val[0] == '=') val[1..] else val;
-                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
-                    eprint("agave: --output requires auto, text, or json\n", .{});
-                    eprint("Run 'agave --help' for more information.\n", .{});
-                    usageExit();
-                }
+                const val = ver_iter.next() orelse "";
+                requireOutputMode(if (val.len > 0 and val[0] == '=') val[1..] else val);
                 continue;
             }
             if (std.mem.startsWith(u8, extra, "--output=")) {
-                const v = extra["--output=".len..];
-                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
-                    eprint("agave: --output requires auto, text, or json\n", .{});
-                    eprint("Run 'agave --help' for more information.\n", .{});
-                    usageExit();
-                }
+                requireOutputMode(extra["--output=".len..]);
                 continue;
             }
             if (extra.len > 2 and extra[0] == '-' and extra[1] == 'o') {
-                var v = extra[2..];
-                if (v.len > 0 and v[0] == '=') v = v[1..];
-                if (!std.mem.eql(u8, v, "auto") and !std.mem.eql(u8, v, "text") and !std.mem.eql(u8, v, "json")) {
-                    eprint("agave: --output requires auto, text, or json\n", .{});
-                    eprint("Run 'agave --help' for more information.\n", .{});
-                    usageExit();
-                }
+                const rest = extra[2..];
+                requireOutputMode(if (rest.len > 0 and rest[0] == '=') rest[1..] else rest);
                 continue;
             }
             if (std.mem.eql(u8, extra, "--")) {
@@ -1145,17 +1134,10 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             usageExit();
         }
         if (res.option("output")) |raw| {
-            const value = if (raw.len > 0 and raw[0] == '=') raw[1..] else raw;
-            if (!std.mem.eql(u8, value, "auto") and !std.mem.eql(u8, value, "text") and !std.mem.eql(u8, value, "json")) {
-                eprint("agave: --output requires auto, text, or json\n", .{});
-                eprint("Run 'agave --help' for more information.\n", .{});
-                usageExit();
-            }
+            requireOutputMode(if (raw.len > 0 and raw[0] == '=') raw[1..] else raw);
         }
         if (res.missing_value != null and std.mem.eql(u8, res.missing_value.?, "output")) {
-            eprint("agave: --output requires auto, text, or json\n", .{});
-            eprint("Run 'agave --help' for more information.\n", .{});
-            usageExit();
+            requireOutputMode("");
         }
         rejectEqualsOnFlag(&res);
         rejectUnknownOptions(&res);
@@ -1308,26 +1290,14 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         eprint("Error: --repeat-penalty must be > 0 (got {d:.2})\n", .{repeat_penalty});
         usageExit();
     }
-    const min_p = parseF32(res.option("min-p"), "min-p") orelse 0.0;
-    if (min_p < 0 or min_p > 1.0) {
-        eprint("Error: --min-p must be in [0, 1.0] (got {d:.2})\n", .{min_p});
-        usageExit();
-    }
+    const min_p = floatOrExit(res.option("min-p"), "min-p", 0.0, 0.0, 1.0);
     const dry_multiplier = parseF32(res.option("dry-multiplier"), "dry-multiplier") orelse 0;
     if (dry_multiplier < 0) {
         eprint("Error: --dry-multiplier must be >= 0 (got {d:.2})\n", .{dry_multiplier});
         usageExit();
     }
-    const xtc_probability = parseF32(res.option("xtc-probability"), "xtc-probability") orelse 0;
-    if (xtc_probability < 0 or xtc_probability > 1.0) {
-        eprint("Error: --xtc-probability must be in [0, 1.0] (got {d:.2})\n", .{xtc_probability});
-        usageExit();
-    }
-    const xtc_threshold = parseF32(res.option("xtc-threshold"), "xtc-threshold") orelse 0.1;
-    if (xtc_threshold < 0 or xtc_threshold > 1.0) {
-        eprint("Error: --xtc-threshold must be in [0, 1.0] (got {d:.2})\n", .{xtc_threshold});
-        usageExit();
-    }
+    const xtc_probability = floatOrExit(res.option("xtc-probability"), "xtc-probability", 0.0, 0.0, 1.0);
+    const xtc_threshold = floatOrExit(res.option("xtc-threshold"), "xtc-threshold", 0.1, 0.0, 1.0);
     const mirostat_tau = parseF32(res.option("mirostat-tau"), "mirostat-tau") orelse 5.0;
     if (mirostat_tau <= 0) {
         eprint("Error: --mirostat-tau must be > 0 (got {d:.2})\n", .{mirostat_tau});
@@ -1403,12 +1373,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     }
 
     // Validate prefill batch size
-    if (parseU32(res.option("prefill-batch-size"), "prefill-batch-size")) |pbs| {
-        if (pbs == 0) {
-            eprint("Error: --prefill-batch-size must be >= 1\n", .{});
-            usageExit();
-        }
-    }
+    const prefill_batch_size = countOrExit(res.option("prefill-batch-size"), "prefill-batch-size", default_chunk_size);
 
     // Validate mirostat-mode (only 0 and 2 are supported)
     if (parseU32(res.option("mirostat-mode"), "mirostat-mode")) |mm| {
@@ -1432,44 +1397,24 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         }
     }
 
-    // Validate parallelism degrees (must be >= 1)
-    if (parseU32(res.option("tp"), "tp")) |tp| {
-        if (tp == 0) {
-            eprint("Error: --tp must be >= 1\n", .{});
-            usageExit();
-        }
-        // Transport is a fixed rank-0 ↔ rank-1 pair (NCCL unique-id exchange,
-        // shm names, tcp_fds[0]). Same cap as --pp.
-        if (tp > 2) {
-            eprint("Error: --tp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
-            eprint("  Use --tp 2 with --transport nccl (CUDA) or tcp/shm, or run a single rank.\n", .{});
-            usageExit();
-        }
+    // Validate parallelism degrees (must be >= 1; transport is a fixed 2-rank pair)
+    const tp_deg = countOrExit(res.option("tp"), "tp", 1);
+    if (tp_deg > 2) {
+        eprint("Error: --tp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
+        eprint("  Use --tp 2 with --transport nccl (CUDA) or tcp/shm, or run a single rank.\n", .{});
+        usageExit();
     }
-    if (parseU32(res.option("pp"), "pp")) |pp| {
-        if (pp == 0) {
-            eprint("Error: --pp must be >= 1\n", .{});
-            usageExit();
-        }
-        // Transport is a fixed rank-0 ↔ rank-1 pair (shm names, tcp_fds[0],
-        // sendBuf peer). Multi-stage rings are not implemented yet.
-        if (pp > 2) {
-            eprint("Error: --pp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
-            eprint("  Use --pp 2, or run a single stage (--pp 1).\n", .{});
-            usageExit();
-        }
+    const pp_deg = countOrExit(res.option("pp"), "pp", 1);
+    if (pp_deg > 2) {
+        eprint("Error: --pp > 2 is not supported yet (transport is a 2-rank pair only)\n", .{});
+        eprint("  Use --pp 2, or run a single stage (--pp 1).\n", .{});
+        usageExit();
     }
-    {
-        const tp = parseU32(res.option("tp"), "tp") orelse 1;
-        const pp = parseU32(res.option("pp"), "pp") orelse 1;
-        if ((tp > 1 or pp > 1) and temperature > 0) {
-            eprint("Warning: --temperature ignored with --tp/--pp (greedy lockstep)\n", .{});
-        }
+    if ((tp_deg > 1 or pp_deg > 1) and temperature > 0) {
+        eprint("Warning: --temperature ignored with --tp/--pp (greedy lockstep)\n", .{});
     }
     if (parseU32(res.option("rank"), "rank")) |rank| {
-        const pp = parseU32(res.option("pp"), "pp") orelse 1;
-        const tp = parseU32(res.option("tp"), "tp") orelse 1;
-        const world = @max(pp, tp);
+        const world = @max(pp_deg, tp_deg);
         // Single-rank (world 1) admits only rank 0: `--rank 1` with no
         // --tp/--pp must not silently run as rank 0.
         if (rank >= world) {
@@ -1479,18 +1424,8 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     }
 
     // Validate speculative decoding parameters
-    if (parseU32(res.option("spec-tokens"), "spec-tokens")) |st| {
-        if (st == 0) {
-            eprint("Error: --spec-tokens must be >= 1\n", .{});
-            usageExit();
-        }
-    }
-    if (parseU32(res.option("tree-budget"), "tree-budget")) |tb| {
-        if (tb == 0) {
-            eprint("Error: --tree-budget must be >= 1\n", .{});
-            usageExit();
-        }
-    }
+    const spec_tokens = countOrExit(res.option("spec-tokens"), "spec-tokens", 5);
+    const tree_budget = countOrExit(res.option("tree-budget"), "tree-budget", 64);
 
     // Validate port range (1-65535, u16 parse already enforces upper bound).
     // CLI --port wins over AGAVE_PORT. Empty AGAVE_PORT is unset (Compose `${VAR:-}`).
@@ -1519,12 +1454,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     // `parseCli` runs after, so a second pass would double-print.
 
     // Validate max-batch-size (0 would silently fall back inside the server)
-    if (parseU32(res.option("max-batch-size"), "max-batch-size")) |mbs| {
-        if (mbs == 0) {
-            eprint("Error: --max-batch-size must be >= 1\n", .{});
-            usageExit();
-        }
-    }
+    const max_batch_size = countOrExit(res.option("max-batch-size"), "max-batch-size", 8);
 
     // Validate --video-fps early so bad values are reported before "missing model path"
     if (parseF32(res.option("video-fps"), "video-fps")) |v| {
@@ -1715,16 +1645,20 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     }
 
     // Early file existence checks, fail fast before slow model loading
+    inline for (.{
+        .{ "image", "--image" },
+        .{ "video", "--video" },
+        .{ "lora", "--lora" },
+        .{ "mmproj", "--mmproj" },
+        .{ "draft-model", "--draft-model" },
+        .{ "pflash-scorer", "--pflash-scorer" },
+        .{ "spec-token-map", "--spec-token-map" },
+        .{ "dir-steering-file", "--dir-steering-file" },
+        .{ "expert-profile-in", "--expert-profile-in" },
+    }) |entry| {
+        if (res.option(entry[0])) |p| validateFileExists(p, entry[1]);
+    }
     if (grammar_path) |p| validateFileExists(p, "--grammar");
-    if (res.option("image")) |p| validateFileExists(p, "--image");
-    if (res.option("video")) |p| validateFileExists(p, "--video");
-    if (res.option("lora")) |p| validateFileExists(p, "--lora");
-    if (res.option("mmproj")) |p| validateFileExists(p, "--mmproj");
-    if (res.option("draft-model")) |p| validateFileExists(p, "--draft-model");
-    if (res.option("pflash-scorer")) |p| validateFileExists(p, "--pflash-scorer");
-    if (res.option("spec-token-map")) |p| validateFileExists(p, "--spec-token-map");
-    if (res.option("dir-steering-file")) |p| validateFileExists(p, "--dir-steering-file");
-    if (res.option("expert-profile-in")) |p| validateFileExists(p, "--expert-profile-in");
 
     // Build the constraint that takes effect (same precedence as the warning
     // above) before the model loads: generation otherwise reports the parse
@@ -1809,9 +1743,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
     {
         const peer_auth = @import("parallel/peer_auth.zig");
         const token = preferredSecret(g_environ.get("AGAVE_PEER_TOKEN"), res.option("peer-token"));
-        const dist = res.flag("disagg") or res.option("peers") != null or
-            (parseU32(res.option("tp"), "tp") orelse 1) > 1 or
-            (parseU32(res.option("pp"), "pp") orelse 1) > 1;
+        const dist = res.flag("disagg") or res.option("peers") != null or tp_deg > 1 or pp_deg > 1;
         const shm_only = res.option("transport") != null and std.mem.eql(u8, res.option("transport").?, "shm");
         if (dist and !shm_only and !peer_auth.tokenUsable(token)) {
             eprint("Error: distributed TCP inference requires --peer-token / AGAVE_PEER_TOKEN (at least {d} chars)\n", .{peer_auth.min_token_len});
@@ -1863,22 +1795,9 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         .no_kv_cache = res.flag("no-kv-cache"),
         .seed = parseU64(res.option("seed"), "seed") orelse autoSeed(),
         .seed_explicit = res.option("seed") != null,
-        .kv_type_k = blk: {
-            if (res.option("kv-type-k")) |s| break :blk kvTypeOrExit(s, "--kv-type-k");
-            if (res.option("cache-type-k")) |s| break :blk kvTypeOrExit(s, "--cache-type-k");
-            const kv_str = res.option("kv-type") orelse break :blk KvQuantType.f16;
-            // "turbo" preset: asymmetric K=q8_0 V=turbo4 (K needs precision for QK score accuracy)
-            if (std.mem.eql(u8, kv_str, "turbo")) break :blk KvQuantType.q8_0;
-            break :blk kvTypeOrExit(kv_str, "--kv-type");
-        },
-        .kv_type_v = blk: {
-            if (res.option("kv-type-v")) |s| break :blk kvTypeOrExit(s, "--kv-type-v");
-            if (res.option("cache-type-v")) |s| break :blk kvTypeOrExit(s, "--cache-type-v");
-            const kv_str = res.option("kv-type") orelse break :blk KvQuantType.f16;
-            // "turbo" preset: asymmetric K=q8_0 V=turbo4 (V compression is nearly free)
-            if (std.mem.eql(u8, kv_str, "turbo")) break :blk KvQuantType.turbo4;
-            break :blk kvTypeOrExit(kv_str, "--kv-type");
-        },
+        // "turbo" preset: asymmetric K=q8_0 V=turbo4 (K needs precision for QK scores, V compression is nearly free)
+        .kv_type_k = resolveKvType(&res, "kv-type-k", "cache-type-k", .q8_0),
+        .kv_type_v = resolveKvType(&res, "kv-type-v", "cache-type-v", .turbo4),
         // Turbo preset enables boundary V protection (first/last 2 layers at f16-V)
         .kv_boundary_v = if (res.option("kv-type")) |kv| (if (std.mem.eql(u8, kv, "turbo")) @as(u32, 2) else 0) else 0,
         .kv_tiers = kv_tiers_val,
@@ -1900,7 +1819,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         .benchmark = res.flag("benchmark"),
         .profile = res.flag("profile"),
         .megakernel = res.flag("megakernel"),
-        .tp_degree = parseU32(res.option("tp"), "tp") orelse 1,
+        .tp_degree = tp_deg,
         .tp_rank = parseU32(res.option("rank"), "rank") orelse 0,
         .tp_peers = res.option("peers"),
         .peer_token = preferredSecret(g_environ.get("AGAVE_PEER_TOKEN"), res.option("peer-token")) orelse "",
@@ -1912,10 +1831,10 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             };
             break :blk choice;
         } else .auto,
-        .pp_degree = parseU32(res.option("pp"), "pp") orelse 1,
+        .pp_degree = pp_deg,
         .disagg = res.flag("disagg"),
         .use_mmap = res.flag("mmap"),
-        .prefill_batch_size = parseU32(res.option("prefill-batch-size"), "prefill-batch-size") orelse default_chunk_size,
+        .prefill_batch_size = prefill_batch_size,
         .prefill_batch_size_explicit = res.option("prefill-batch-size") != null,
         .lora_path = res.option("lora"),
         .mmproj = res.option("mmproj"),
@@ -1923,7 +1842,7 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
         .draft_model_path = res.option("draft-model"),
         .mtp_model_path = res.option("mtp-model"),
         .sleep_after_s = parseU32(res.option("sleep-after"), "sleep-after") orelse 0,
-        .max_batch_size = parseU32(res.option("max-batch-size"), "max-batch-size") orelse 8,
+        .max_batch_size = max_batch_size,
         .rate_limit_rpm = parseU32(res.option("rate-limit-rpm"), "rate-limit-rpm") orelse 0,
         .rate_limit_tpm = parseU32(res.option("rate-limit-tpm"), "rate-limit-tpm") orelse 0,
         .conv_store_path = res.option("conv-store"),
@@ -1934,46 +1853,20 @@ fn parseCli(allocator: std.mem.Allocator) ?CliArgs {
             if (parseF32(res.option("video-fps"), "video-fps")) |v| break :blk v;
             break :blk 1.0;
         },
-        .spec_tokens = parseU32(res.option("spec-tokens"), "spec-tokens") orelse 5,
-        .tree_budget = parseU32(res.option("tree-budget"), "tree-budget") orelse 64,
+        .spec_tokens = spec_tokens,
+        .tree_budget = tree_budget,
         .spec_mode = blk: {
             const dm = res.option("draft-model");
-            const sm = res.option("spec-mode");
-            if (sm) |s| {
-                if (std.mem.eql(u8, s, "none")) break :blk SpecMode.none;
-                if (std.mem.eql(u8, s, "standard")) break :blk SpecMode.standard;
-                if (std.mem.eql(u8, s, "ddtree")) break :blk SpecMode.ddtree;
-                if (std.mem.eql(u8, s, "self")) break :blk SpecMode.self_spec;
-                if (std.mem.eql(u8, s, "ngram")) break :blk SpecMode.ngram;
-                if (std.mem.eql(u8, s, "suffix")) break :blk SpecMode.suffix;
-                if (std.mem.eql(u8, s, "mtp")) break :blk SpecMode.mtp;
-                // Medusa heads share the MTP inference path; normalize at the CLI boundary.
-                if (std.mem.eql(u8, s, "medusa")) break :blk SpecMode.mtp;
-                if (std.mem.eql(u8, s, "eagle")) break :blk SpecMode.eagle;
-                if (std.mem.eql(u8, s, "eagle3")) break :blk SpecMode.eagle3;
-                if (std.mem.eql(u8, s, "mlp")) break :blk SpecMode.mlp;
-                if (std.mem.eql(u8, s, "lookahead")) break :blk SpecMode.lookahead;
-                if (std.mem.eql(u8, s, "pflash")) break :blk SpecMode.pflash;
-                if (std.mem.eql(u8, s, "dspark")) break :blk SpecMode.dspark;
-                if (std.mem.eql(u8, s, "dflash2")) break :blk SpecMode.dflash2;
-                // DFlash CLI alias: the published checkpoints are DFlash2.
-                if (std.mem.eql(u8, s, "dflash")) break :blk SpecMode.dflash2;
-                if (std.mem.eql(u8, s, "auto")) break :blk if (dm != null) SpecMode.ddtree else SpecMode.ngram;
-                eprint("Error: unknown --spec-mode '{s}' (expected: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)\n", .{s});
+            const sm = res.option("spec-mode") orelse break :blk if (dm != null) SpecMode.ddtree else SpecMode.none;
+            if (std.mem.eql(u8, sm, "auto")) break :blk if (dm != null) SpecMode.ddtree else SpecMode.ngram;
+            break :blk spec_mode_map.get(sm) orelse {
+                eprint("Error: unknown --spec-mode '{s}' (expected: auto, none, standard, ddtree, self, ngram, suffix, lookahead, mtp, medusa, eagle, eagle3, mlp, pflash, dspark, dflash2, dflash)\n", .{sm});
                 usageExit();
-            }
-            break :blk if (dm != null) SpecMode.ddtree else SpecMode.none;
+            };
         },
         .draft_layers = parseU32(res.option("draft-layers"), "draft-layers"),
         .pflash_alpha = floatOrExit(res.option("pflash-alpha"), "pflash-alpha", 0.85, 0.0, 2.0),
-        .pflash_block_size = blk: {
-            const v = parseU32(res.option("pflash-block-size"), "pflash-block-size") orelse 64;
-            if (v == 0) {
-                eprint("Error: --pflash-block-size must be >= 1\n", .{});
-                usageExit();
-            }
-            break :blk v;
-        },
+        .pflash_block_size = countOrExit(res.option("pflash-block-size"), "pflash-block-size", 64),
         .pflash_scorer_path = res.option("pflash-scorer"),
         .spec_token_map = res.option("spec-token-map"),
         .dir_steering_file = res.option("dir-steering-file"),
@@ -2363,6 +2256,114 @@ fn parseF32(s: ?[]const u8, comptime flag: []const u8) ?f32 {
         usageExit();
     }
     return val;
+}
+
+const spec_mode_map = std.StaticStringMap(SpecMode).initComptime(.{
+    .{ "none", .none },
+    .{ "standard", .standard },
+    .{ "ddtree", .ddtree },
+    .{ "self", .self_spec },
+    .{ "ngram", .ngram },
+    .{ "suffix", .suffix },
+    .{ "mtp", .mtp },
+    // Medusa heads share the MTP inference path; normalize at the CLI boundary.
+    .{ "medusa", .mtp },
+    .{ "eagle", .eagle },
+    .{ "eagle3", .eagle3 },
+    .{ "mlp", .mlp },
+    .{ "lookahead", .lookahead },
+    .{ "pflash", .pflash },
+    .{ "dspark", .dspark },
+    .{ "dflash2", .dflash2 },
+    // DFlash CLI alias: the published checkpoints are DFlash2.
+    .{ "dflash", .dflash2 },
+});
+
+fn resolveKvType(
+    res: *const cli_mod.ParseResult,
+    comptime primary: []const u8,
+    comptime alias: []const u8,
+    comptime turbo_type: KvQuantType,
+) KvQuantType {
+    if (res.option(primary)) |s| return kvTypeOrExit(s, "--" ++ primary);
+    if (res.option(alias)) |s| return kvTypeOrExit(s, "--" ++ alias);
+    const kv_str = res.option("kv-type") orelse return KvQuantType.f16;
+    if (std.mem.eql(u8, kv_str, "turbo")) return turbo_type;
+    return kvTypeOrExit(kv_str, "--kv-type");
+}
+
+fn maybeDiscoverPeer(cli: *CliArgs, degree: u32, port: u16, ip_buf: *[16]u8) void {
+    if (cli.tp_peers != null) return;
+    const peer_discovery = @import("parallel/peer_discovery.zig");
+    if (peer_discovery.discoverPeer(cli.tp_rank, degree, port, cli.peer_token)) |ip| {
+        const ip_str = std.mem.print(ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
+        if (ip_str.len > 0) cli.tp_peers = ip_str;
+    }
+}
+
+fn pinNamedWeight(fmt: Format, ec: anytype, li: usize, comptime label: []const u8, name: []const u8) bool {
+    const t = fmt.getTensor(name) orelse return false;
+    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) return true;
+    eprint("Warning: ssd-streaming: could not mlock " ++ label ++ " '{s}' of layer {d}; it will fault in on demand\n", .{ name, li });
+    return false;
+}
+
+fn openAuxModel(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    be: Backend,
+    pool: ?*ThreadPool,
+    ctx_size: u32,
+    comptime label: []const u8,
+    comptime check_dflash2: bool,
+    out_gguf: *?GGUFFile,
+    out_st: *?SafeTensorsDir,
+    out_storage: *?ModelStorage,
+    out_model: *Model,
+) ?Format {
+    const is_dir = blk: {
+        const d = Io.Dir.cwd().openDir(g_io, path, .{}) catch break :blk false;
+        d.close(g_io);
+        break :blk true;
+    };
+    const aux_fmt: Format = if (is_dir) blk: {
+        out_st.* = SafeTensorsDir.open(allocator, path) catch |e| {
+            eprint("Error: failed to open " ++ label ++ " '{s}': {}\n", .{ path, e });
+            return null;
+        };
+        break :blk out_st.*.?.format();
+    } else blk: {
+        out_gguf.* = GGUFFile.open(allocator, path) catch |e| {
+            eprint("Error: failed to open " ++ label ++ " '{s}': {}\n", .{ path, e });
+            return null;
+        };
+        break :blk out_gguf.*.?.format();
+    };
+    const arch_str = aux_fmt.getMetaStr("general.architecture") orelse
+        aux_fmt.getMetaStr("model_type") orelse "unknown";
+    // HF DFlash2 checkpoints declare model_type "qwen3" (or a qwen3.5
+    // name); fingerprint them by their selector codebooks so they route
+    // to the dflash2 drafter.
+    const arch: Arch = if (check_dflash2 and aux_fmt.getTensor("candidate_selector.predecessor_codebook") != null)
+        .dflash2
+    else
+        Arch.detect(arch_str) orelse {
+            eprint("Error: unsupported " ++ label ++ " architecture '{s}'\n", .{arch_str});
+            return null;
+        };
+    if (!arch.isEnabled()) {
+        eprint("Error: " ++ label ++ " arch {s} disabled at compile time\n", .{arch.displayName()});
+        return null;
+    }
+    out_storage.* = ModelStorage.initFromArch(arch, allocator, aux_fmt, be, ctx_size, .f16, .f16, 0, 0, null, 0, 1) catch |e| {
+        eprint("Error: failed to init " ++ label ++ ": {}\n", .{e});
+        return null;
+    };
+    out_storage.*.?.setPool(pool);
+    out_storage.*.?.fixBlockAllocator();
+    out_model.* = out_storage.*.?.model();
+    eprint("{s}: {s} · {s}\n", .{ if (check_dflash2) "draft" else "pflash scorer", arch.displayName(), Format.getQuantName(aux_fmt) });
+    return aux_fmt;
 }
 
 /// Range check a float option. NaN compares false against every bound, so a
@@ -3810,13 +3811,7 @@ fn initAndRun(
         std.log.info("TP={d} rank={d} active", .{ cli.tp_degree, cli.tp_rank });
 
         // Auto-discover peers via UDP broadcast if --peers not specified.
-        if (cli.tp_peers == null and cli.tp_degree > 1) {
-            const peer_discovery = @import("parallel/peer_discovery.zig");
-            if (peer_discovery.discoverPeer(cli.tp_rank, cli.tp_degree, tp_discovery_port, cli.peer_token)) |ip| {
-                const ip_str = std.mem.print(&tp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
-                if (ip_str.len > 0) cli.tp_peers = ip_str;
-            }
-        }
+        if (cli.tp_degree > 1) maybeDiscoverPeer(cli, cli.tp_degree, tp_discovery_port, &tp_ip_buf);
 
         // Distributed TP: connect to peers. A failed transport (e.g. peer not
         // up yet) is fatal: running without it would allReduce over garbage.
@@ -3836,13 +3831,7 @@ fn initAndRun(
     if (cli.pp_degree > 1) {
         std.log.info("PP={d} rank={d}", .{ cli.pp_degree, cli.tp_rank });
         // Auto-discover peers for PP if --peers not specified.
-        if (cli.tp_peers == null) {
-            const peer_discovery = @import("parallel/peer_discovery.zig");
-            if (peer_discovery.discoverPeer(cli.tp_rank, cli.pp_degree, pp_discovery_port, cli.peer_token)) |ip| {
-                const ip_str = std.mem.print(&pp_ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
-                if (ip_str.len > 0) cli.tp_peers = ip_str;
-            }
-        }
+        maybeDiscoverPeer(cli, cli.pp_degree, pp_discovery_port, &pp_ip_buf);
         const peers_str = cli.tp_peers orelse {
             // No --peers and discovery found nothing. Same reasoning as the
             // transport failure below: continuing here would leave pp_degree=1
@@ -4029,33 +4018,18 @@ fn initAndRun(
     // available page cache space and hurts overall throughput when model >> RAM.
     const total_mem = @import("backend/backend.zig").detectSystemMem();
     if (cli.expert_profile_in == null and cli.ssd_streaming and expert_cache_opt != null and total_mem > auto_pin_min_system_mem) {
-        var ec = &expert_cache_opt.?;
+        const ec = &expert_cache_opt.?;
         var auto_pin: u32 = 0;
         for (0..n_lay) |li| {
+            var buf: [128]u8 = undefined;
             // Pin shared expert weights (always activated, every layer)
             for ([_][]const u8{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" }) |suffix| {
-                var buf: [128]u8 = undefined;
                 const name = std.mem.print(&buf, "blk.{d}.{s}", .{ li, suffix }) catch continue;
-                if (fmt.getTensor(name)) |t| {
-                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) {
-                        auto_pin += 1;
-                    } else {
-                        eprint("Warning: ssd-streaming: could not mlock shared weight '{s}' of layer {d}; it will fault in on demand\n", .{ name, li });
-                    }
-                }
+                if (pinNamedWeight(fmt, ec, li, "shared weight", name)) auto_pin += 1;
             }
             // Pin router gate (small, always read for expert routing)
-            {
-                var buf: [128]u8 = undefined;
-                const name = std.mem.print(&buf, "blk.{d}.ffn_gate_inp.weight", .{li}) catch continue;
-                if (fmt.getTensor(name)) |t| {
-                    if (ec.pinExpert(t.data_ptr, t.dataByteLen())) {
-                        auto_pin += 1;
-                    } else {
-                        eprint("Warning: ssd-streaming: could not mlock router gate '{s}' of layer {d}; it will fault in on demand\n", .{ name, li });
-                    }
-                }
-            }
+            const name = std.mem.print(&buf, "blk.{d}.ffn_gate_inp.weight", .{li}) catch continue;
+            if (pinNamedWeight(fmt, ec, li, "router gate", name)) auto_pin += 1;
         }
         if (auto_pin > 0) {
             eprint("ssd-streaming: auto-pinned {d} non-routed weight ranges ({d} MB)\n", .{
@@ -4481,50 +4455,20 @@ fn initAndRun(
     var draft_model_if: Model = undefined;
 
     if (cli.draft_model_path) |draft_path| {
-        const draft_is_dir = blk: {
-            const d = Io.Dir.cwd().openDir(g_io, draft_path, .{}) catch break :blk false;
-            d.close(g_io);
-            break :blk true;
-        };
-        var draft_fmt: Format = undefined;
-        if (draft_is_dir) {
-            draft_st = SafeTensorsDir.open(allocator, draft_path) catch |e| {
-                eprint("Error: failed to open draft model '{s}': {}\n", .{ draft_path, e });
-                return false;
-            };
-            draft_fmt = draft_st.?.format();
-        } else {
-            draft_gguf = GGUFFile.open(allocator, draft_path) catch |e| {
-                eprint("Error: failed to open draft model '{s}': {}\n", .{ draft_path, e });
-                return false;
-            };
-            draft_fmt = draft_gguf.?.format();
-        }
-        const draft_arch_str = draft_fmt.getMetaStr("general.architecture") orelse
-            draft_fmt.getMetaStr("model_type") orelse "unknown";
-        // HF DFlash2 checkpoints declare model_type "qwen3" (or a qwen3.5
-        // name); fingerprint them by their selector codebooks so they route
-        // to the dflash2 drafter.
-        const draft_arch: Arch = if (draft_fmt.getTensor("candidate_selector.predecessor_codebook") != null)
-            .dflash2
-        else
-            Arch.detect(draft_arch_str) orelse {
-                eprint("Error: unsupported draft model architecture '{s}'\n", .{draft_arch_str});
-                return false;
-            };
-        if (!draft_arch.isEnabled()) {
-            eprint("Error: draft model arch {s} disabled at compile time\n", .{draft_arch.displayName()});
-            return false;
-        }
-        draft_mdl_storage = ModelStorage.initFromArch(draft_arch, allocator, draft_fmt, be, cli.ctx_size, .f16, .f16, 0, 0, null, 0, 1) catch |e| {
-            eprint("Error: failed to init draft model: {}\n", .{e});
-            return false;
-        };
-        draft_mdl_storage.?.setPool(pool);
-        draft_mdl_storage.?.fixBlockAllocator();
-        draft_model_if = draft_mdl_storage.?.model();
+        const draft_fmt = openAuxModel(
+            allocator,
+            draft_path,
+            be,
+            pool,
+            cli.ctx_size,
+            "draft model",
+            true,
+            &draft_gguf,
+            &draft_st,
+            &draft_mdl_storage,
+            &draft_model_if,
+        ) orelse return false;
         draft_ptr = &draft_model_if;
-        eprint("draft: {s} · {s}\n", .{ draft_arch.displayName(), Format.getQuantName(draft_fmt) });
 
         // ── DFlash2 drafter wiring ───────────────────────────────
         // The checkpoint ships no embeddings or LM head; bind the target's.
@@ -4551,50 +4495,27 @@ fn initAndRun(
                 };
             }
         }
+        _ = draft_fmt;
     } else if (cli.spec_mode != .none) {
         draft_ptr = &model_if;
     }
 
     // ── PFlash scorer model (separate model for block importance scoring) ──
     if (cli.pflash_scorer_path) |scorer_path| {
-        const scorer_is_dir = blk: {
-            const d = Io.Dir.cwd().openDir(g_io, scorer_path, .{}) catch break :blk false;
-            d.close(g_io);
-            break :blk true;
-        };
-        var scorer_fmt: Format = undefined;
-        if (scorer_is_dir) {
-            scorer_st = SafeTensorsDir.open(allocator, scorer_path) catch |e| {
-                eprint("Error: failed to open pflash scorer '{s}': {}\n", .{ scorer_path, e });
-                return false;
-            };
-            scorer_fmt = scorer_st.?.format();
-        } else {
-            scorer_gguf = GGUFFile.open(allocator, scorer_path) catch |e| {
-                eprint("Error: failed to open pflash scorer '{s}': {}\n", .{ scorer_path, e });
-                return false;
-            };
-            scorer_fmt = scorer_gguf.?.format();
-        }
-        const scorer_arch_str = scorer_fmt.getMetaStr("general.architecture") orelse
-            scorer_fmt.getMetaStr("model_type") orelse "unknown";
-        const scorer_arch = Arch.detect(scorer_arch_str) orelse {
-            eprint("Error: unsupported pflash scorer architecture '{s}'\n", .{scorer_arch_str});
-            return false;
-        };
-        if (!scorer_arch.isEnabled()) {
-            eprint("Error: pflash scorer arch {s} disabled at compile time\n", .{scorer_arch.displayName()});
-            return false;
-        }
-        scorer_mdl_storage = ModelStorage.initFromArch(scorer_arch, allocator, scorer_fmt, be, cli.ctx_size, .f16, .f16, 0, 0, null, 0, 1) catch |e| {
-            eprint("Error: failed to init pflash scorer: {}\n", .{e});
-            return false;
-        };
-        scorer_mdl_storage.?.setPool(pool);
-        scorer_mdl_storage.?.fixBlockAllocator();
-        scorer_model_if = scorer_mdl_storage.?.model();
+        if (openAuxModel(
+            allocator,
+            scorer_path,
+            be,
+            pool,
+            cli.ctx_size,
+            "pflash scorer",
+            false,
+            &scorer_gguf,
+            &scorer_st,
+            &scorer_mdl_storage,
+            &scorer_model_if,
+        ) == null) return false;
         scorer_ptr = &scorer_model_if;
-        eprint("pflash scorer: {s} · {s}\n", .{ scorer_arch.displayName(), Format.getQuantName(scorer_fmt) });
     }
 
     if (cli.frontier_bench) {

@@ -994,17 +994,7 @@ def check_docs_workflow_paths() -> list[str]:
     # old "tools/**" markdown-era pattern) still never runs this gate on a
     # pull_request that touches it, so coverage must hold per trigger, not
     # in the union. Sections run to the next top-level key.
-    trigger_patterns: list[tuple[str, list[str]]] = []
-    for trigger in ("push", "pull_request"):
-        marker = re.search(rf"^  {trigger}:\n", text, re.M)
-        if marker is None:
-            continue
-        rest = text[marker.end() :]
-        nxt = re.search(r"^  \S", rest, re.M)
-        section = rest[: nxt.start()] if nxt else rest
-        pats = re.findall(r"^\s+- '([^']+)'$", section, re.M)
-        if pats:
-            trigger_patterns.append((trigger, pats))
+    trigger_patterns = _extract_trigger_patterns(text)
     if not trigger_patterns:
         trigger_patterns = [("push", all_patterns)]
 
@@ -1044,6 +1034,22 @@ def check_docs_workflow_paths() -> list[str]:
         for trigger, patterns in trigger_patterns
         if not covered(rel, patterns)
     ]
+
+
+def _extract_trigger_patterns(text: str) -> list[tuple[str, list[str]]]:
+    """Extract quoted path-filter entries per push/pull_request trigger section."""
+    trigger_patterns: list[tuple[str, list[str]]] = []
+    for trigger in ("push", "pull_request"):
+        marker = re.search(rf"^  {trigger}:\n", text, re.M)
+        if marker is None:
+            continue
+        rest = text[marker.end() :]
+        nxt = re.search(r"^  \S", rest, re.M)
+        section = rest[: nxt.start()] if nxt else rest
+        pats = re.findall(r"^\s+- '([^']+)'$", section, re.M)
+        if pats:
+            trigger_patterns.append((trigger, pats))
+    return trigger_patterns
 
 
 # Trees the fmt-check readers in ci.yml rglob/grep for markdown install
@@ -1104,24 +1110,13 @@ def check_ci_workflow_paths() -> list[str]:
                 state = not neg
         return state
 
-    errors: list[str] = []
-    for trigger in ("push", "pull_request"):
-        marker = re.search(rf"^  {trigger}:\n", text, re.M)
-        if marker is None:
-            continue
-        rest = text[marker.end() :]
-        nxt = re.search(r"^  \S", rest, re.M)
-        section = rest[: nxt.start()] if nxt else rest
-        pats = re.findall(r"^\s+- '([^']+)'$", section, re.M)
-        if not pats:
-            continue
-        errors.extend(
-            f".github/workflows/ci.yml: {trigger} paths-ignore covers {rel} "
-            "(fmt-check readers grep it for install pins, so its checks would not run)"
-            for rel in CI_MANUAL_PIN_MD_INPUTS
-            if ignored(rel, pats)
-        )
-    return errors
+    return [
+        f".github/workflows/ci.yml: {trigger} paths-ignore covers {rel} "
+        "(fmt-check readers grep it for install pins, so its checks would not run)"
+        for trigger, pats in _extract_trigger_patterns(text)
+        for rel in CI_MANUAL_PIN_MD_INPUTS
+        if ignored(rel, pats)
+    ]
 
 
 def main() -> int:

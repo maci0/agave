@@ -658,8 +658,10 @@ fn parseModelListing(allocator: Allocator, body: []const u8) (PullError || Alloc
         else => &[_]std.json.Value{},
     } else &[_]std.json.Value{};
 
-    var gguf_count: usize = 0;
-    var st_count: usize = 0;
+    var gguf_files: std.ArrayList(GgufFile) = .empty;
+    var shards: std.ArrayList([]const u8) = .empty;
+    var shard_sizes: std.ArrayList(u64) = .empty;
+    var total_size: u64 = 0;
     var has_st_index = false;
     var has_config = false;
     var has_tokenizer = false;
@@ -674,9 +676,15 @@ fn parseModelListing(allocator: Allocator, body: []const u8) (PullError || Alloc
         if (rfilename != .string) continue;
         const name = rfilename.string;
         if (std.mem.endsWith(u8, name, ".gguf") and isSafeFilename(name)) {
-            gguf_count += 1;
+            try gguf_files.append(arena_alloc, .{ .filename = name, .size = siblingSize(sibling) });
         } else if (std.mem.endsWith(u8, name, ".safetensors") and isSafeFilename(name)) {
-            st_count += 1;
+            const size = siblingSize(sibling);
+            try shards.append(arena_alloc, name);
+            try shard_sizes.append(arena_alloc, size);
+            // Sizes come from a remote listing, so a sum can exceed u64.
+            // Saturate: keeping the pre-overflow total would advertise a
+            // download size smaller than the sum of its own shards.
+            total_size = std.math.add(u64, total_size, size) catch std.math.maxInt(u64);
         } else if (std.mem.eql(u8, name, "model.safetensors.index.json")) {
             has_st_index = true;
             index_size = siblingSize(sibling);
@@ -692,66 +700,24 @@ fn parseModelListing(allocator: Allocator, body: []const u8) (PullError || Alloc
         }
     }
 
-    if (gguf_count == 0 and st_count == 0) return PullError.NoGgufFiles;
+    if (gguf_files.items.len == 0 and shards.items.len == 0) return PullError.NoGgufFiles;
 
-    var gguf_files: []GgufFile = &.{};
-    if (gguf_count > 0) {
-        gguf_files = try arena_alloc.alloc(GgufFile, gguf_count);
-        var idx: usize = 0;
-        for (siblings) |sibling| {
-            if (sibling != .object) continue;
-            const rfilename = sibling.object.get("rfilename") orelse continue;
-            if (rfilename != .string) continue;
-            if (!std.mem.endsWith(u8, rfilename.string, ".gguf") or !isSafeFilename(rfilename.string)) continue;
-
-            gguf_files[idx] = .{
-                .filename = rfilename.string,
-                .size = siblingSize(sibling),
-            };
-            idx += 1;
-        }
-        gguf_files = gguf_files[0..idx];
-    }
-
-    var st_model: ?SafeTensorsModel = null;
-    if (st_count > 0) {
-        const shards = try arena_alloc.alloc([]const u8, st_count);
-        const shard_sizes = try arena_alloc.alloc(u64, st_count);
-        var st_idx: usize = 0;
-        var total_size: u64 = 0;
-        for (siblings) |sibling| {
-            if (sibling != .object) continue;
-            const rfilename = sibling.object.get("rfilename") orelse continue;
-            if (rfilename != .string) continue;
-            if (!std.mem.endsWith(u8, rfilename.string, ".safetensors") or !isSafeFilename(rfilename.string)) continue;
-
-            const size = siblingSize(sibling);
-            shards[st_idx] = rfilename.string;
-            shard_sizes[st_idx] = size;
-            // Sizes come from a remote listing, so a sum can exceed u64.
-            // Saturate: keeping the pre-overflow total would advertise a
-            // download size smaller than the sum of its own shards.
-            total_size = std.math.add(u64, total_size, size) catch std.math.maxInt(u64);
-            st_idx += 1;
-        }
-
-        st_model = .{
-            .shards = shards[0..st_idx],
-            .shard_sizes = shard_sizes[0..st_idx],
-            .total_size = total_size,
-            .has_index = has_st_index,
-            .index_size = index_size,
-            .has_config = has_config,
-            .config_size = config_size,
-            .has_tokenizer = has_tokenizer,
-            .tokenizer_size = tokenizer_size,
-            .has_tokenizer_config = has_tokenizer_config,
-            .tokenizer_config_size = tokenizer_config_size,
-        };
-    }
+    const st_model: ?SafeTensorsModel = if (shards.items.len > 0) .{
+        .shards = shards.items,
+        .shard_sizes = shard_sizes.items,
+        .total_size = total_size,
+        .has_index = has_st_index,
+        .index_size = index_size,
+        .has_config = has_config,
+        .config_size = config_size,
+        .has_tokenizer = has_tokenizer,
+        .tokenizer_size = tokenizer_size,
+        .has_tokenizer_config = has_tokenizer_config,
+        .tokenizer_config_size = tokenizer_config_size,
+    } else null;
 
     return ListResult{
-        .files = gguf_files,
+        .files = gguf_files.items,
         .safetensors = st_model,
         .commit_sha = commit_sha,
         .arena = arena,

@@ -231,26 +231,31 @@ def load_baselines(path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def run_benchmark(binary: Path, entry: dict[str, Any], root: Path) -> dict[str, float]:
-    """Run one `--benchmark --json` pass and return its parsed numbers."""
+def _run_entry(
+    binary: Path,
+    entry: dict[str, Any],
+    root: Path,
+    before_backend: list[str],
+    after_backend: list[str],
+    label: str,
+) -> str:
     model = Path(entry["model"])
     if not model.is_absolute():
         model = root / model
-    cmd = [
-        str(binary),
-        str(model),
-        "--benchmark",
-        "--json",
-        "--backend",
-        str(entry["backend"]),
-    ]
+    cmd = [str(binary), str(model), *before_backend, "--backend", str(entry["backend"]), *after_backend]
     cmd += [str(a) for a in entry.get("args", [])]
     proc = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT_S, check=False
     )
     if proc.returncode != 0:
-        raise GateError(f"{entry['name']}: benchmark exited {proc.returncode}\n{proc.stderr.strip()}")
-    for raw in reversed(proc.stdout.splitlines()):
+        raise GateError(f"{entry['name']}: {label} exited {proc.returncode}\n{proc.stderr.strip()}")
+    return proc.stdout
+
+
+def run_benchmark(binary: Path, entry: dict[str, Any], root: Path) -> dict[str, float]:
+    """Run one `--benchmark --json` pass and return its parsed numbers."""
+    stdout = _run_entry(binary, entry, root, ["--benchmark", "--json"], [], "benchmark")
+    for raw in reversed(stdout.splitlines()):
         line = raw.strip()
         if line.startswith("{"):
             return json.loads(line)
@@ -259,32 +264,23 @@ def run_benchmark(binary: Path, entry: dict[str, Any], root: Path) -> dict[str, 
 
 def run_greedy(binary: Path, entry: dict[str, Any], root: Path) -> str:
     """Generate once at a fixed seed and virtual clock, returning the text."""
-    model = Path(entry["model"])
-    if not model.is_absolute():
-        model = root / model
-    cmd = [
-        str(binary),
-        str(model),
-        entry.get("prompt", "Count to five."),
-        "--quiet",
-        "--backend",
-        str(entry["backend"]),
-        "--seed",
-        str(DETERMINISM_SEED),
-        "--sim-clock-ms",
-        str(DETERMINISM_CLOCK_MS),
-        "-t",
-        "0",
-        "-n",
-        str(DETERMINISM_TOKENS),
-    ]
-    cmd += [str(a) for a in entry.get("args", [])]
-    proc = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=RUN_TIMEOUT_S, check=False
+    return _run_entry(
+        binary,
+        entry,
+        root,
+        [entry.get("prompt", "Count to five."), "--quiet"],
+        [
+            "--seed",
+            str(DETERMINISM_SEED),
+            "--sim-clock-ms",
+            str(DETERMINISM_CLOCK_MS),
+            "-t",
+            "0",
+            "-n",
+            str(DETERMINISM_TOKENS),
+        ],
+        "generation",
     )
-    if proc.returncode != 0:
-        raise GateError(f"{entry['name']}: generation exited {proc.returncode}\n{proc.stderr.strip()}")
-    return proc.stdout
 
 
 def best_decode_tps(binary: Path, entry: dict[str, Any], root: Path) -> tuple[float, dict[str, float]]:

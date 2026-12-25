@@ -194,6 +194,33 @@ pub fn hasColorConflict(args: std.process.Args) bool {
     return seen_color and seen_no_color;
 }
 
+const OutputArg = union(enum) {
+    none,
+    missing,
+    value: []const u8,
+};
+
+fn matchOutputArg(arg: []const u8, iter: *std.process.Args.Iterator) OutputArg {
+    if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+        return if (iter.next()) |v| .{ .value = v } else .missing;
+    }
+    if (std.mem.startsWith(u8, arg, "--output=")) {
+        return .{ .value = arg["--output=".len..] };
+    }
+    if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') {
+        const rest = arg[2..];
+        return .{ .value = if (rest.len > 0 and rest[0] == '=') rest[1..] else rest };
+    }
+    return .none;
+}
+
+fn versionArgErr(prefix: []const u8, arg: []const u8) u8 {
+    writeStderr(prefix);
+    writeStderr(arg);
+    writeStderr("'\nRun 'agave help version' for more information.\n");
+    return 2;
+}
+
 /// True when `--json` or `--output json` precedes the command. An explicit
 /// `--output` wins over `--json` regardless of order, matching
 /// `outputSelectsJson` on the run path: `--output text --json` is text.
@@ -210,33 +237,28 @@ pub fn wantsJson(args: std.process.Args) bool {
             if (!seen_output and !bad_output) json = true;
             continue;
         }
-        const short_o = arg.len > 2 and arg[0] == '-' and arg[1] == 'o';
-        const is_output = std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=") or short_o;
-        if (is_output) {
-            const value: ?[]const u8 = if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output"))
-                iter.next()
-            else if (std.mem.startsWith(u8, arg, "--output="))
-                arg["--output=".len..]
-            else blk: {
-                const rest = arg[2..];
-                break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
-            };
+        const out = matchOutputArg(arg, &iter);
+        if (out != .none) {
             // `agave calibrate --output` is the .cal path, not the format.
             if (word != null and std.mem.eql(u8, word.?, "calibrate")) continue;
             seen_output = true;
-            if (value) |got| {
-                if (parseMode(got)) |mode| {
-                    json = std.mem.eql(u8, mode, "json");
-                } else {
-                    // A bad --output is a usage error before format
-                    // selection settles: `--output=bogus --json` must not
-                    // acquire a JSON error line from the trailing --json.
+            switch (out) {
+                .value => |got| {
+                    if (parseMode(got)) |mode| {
+                        json = std.mem.eql(u8, mode, "json");
+                    } else {
+                        // A bad --output is a usage error before format
+                        // selection settles: `--output=bogus --json` must not
+                        // acquire a JSON error line from the trailing --json.
+                        bad_output = true;
+                        json = false;
+                    }
+                },
+                .missing => {
                     bad_output = true;
                     json = false;
-                }
-            } else {
-                bad_output = true;
-                json = false;
+                },
+                .none => unreachable,
             }
             continue;
         }
@@ -307,22 +329,14 @@ pub fn versionMain(args: std.process.Args) u8 {
     while (iter.next()) |arg| {
         if (!seen_word) {
             if (std.mem.eql(u8, arg, "--json")) continue;
-            if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-                _ = iter.next();
-                continue;
-            }
-            if (std.mem.startsWith(u8, arg, "--output=")) continue;
-            if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') continue;
+            if (matchOutputArg(arg, &iter) != .none) continue;
             if (std.mem.eql(u8, arg, "--")) break;
             seen_word = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--")) {
             if (iter.next()) |extra| {
-                writeStderr("Error: unexpected argument '");
-                writeStderr(extra);
-                writeStderr("'\nRun 'agave help version' for more information.\n");
-                return 2;
+                return versionArgErr("Error: unexpected argument '", extra);
             }
             break;
         }
@@ -331,43 +345,24 @@ pub fn versionMain(args: std.process.Args) u8 {
             return 0;
         }
         if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) continue;
-        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-            const got = iter.next() orelse {
+        switch (matchOutputArg(arg, &iter)) {
+            .none => {},
+            .missing => {
                 writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
                 return 2;
-            };
-            if (parseMode(got) == null) {
-                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
-                return 2;
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--output=")) {
-            if (parseMode(arg["--output=".len..]) == null) {
-                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
-                return 2;
-            }
-            continue;
-        }
-        if (arg.len > 2 and arg[0] == '-' and arg[1] == 'o') {
-            const rest = arg[2..];
-            const got = if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
-            if (parseMode(got) == null) {
-                writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
-                return 2;
-            }
-            continue;
+            },
+            .value => |got| {
+                if (parseMode(got) == null) {
+                    writeStderr(bad_output_msg ++ "\nRun 'agave --help' for more information.\n");
+                    return 2;
+                }
+                continue;
+            },
         }
         if (arg.len > 0 and arg[0] == '-') {
-            writeStderr("Error: unknown option '");
-            writeStderr(arg);
-            writeStderr("'\nRun 'agave help version' for more information.\n");
-            return 2;
+            return versionArgErr("Error: unknown option '", arg);
         }
-        writeStderr("Error: unexpected argument '");
-        writeStderr(arg);
-        writeStderr("'\nRun 'agave help version' for more information.\n");
-        return 2;
+        return versionArgErr("Error: unexpected argument '", arg);
     }
     printVersionCommand(args);
     return 0;

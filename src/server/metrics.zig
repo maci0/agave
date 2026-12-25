@@ -512,57 +512,44 @@ pub const Metrics = extern struct {
         }, comptime histBounds(&token_buckets), "gen_tok_inf");
     }
 
+    const PromField = struct {
+        name: []const u8,
+        help: []const u8,
+        kind: []const u8,
+        field: []const u8,
+    };
+
+    fn emitPromInt(writer: *std.Io.Writer, name: []const u8, help: []const u8, kind: []const u8, val: anytype) !void {
+        try writer.print("# HELP {s} {s}\n# TYPE {s} {s}\n{s} {d}\n", .{ name, help, name, kind, name, val });
+    }
+
+    fn emitPromFloat(writer: *std.Io.Writer, name: []const u8, help: []const u8, kind: []const u8, comptime prec: []const u8, val: f64) !void {
+        try writer.print("# HELP {s} {s}\n# TYPE {s} {s}\n{s} {d:." ++ prec ++ "}\n", .{ name, help, name, kind, name, val });
+    }
+
+    fn emitPromFields(self: *const Metrics, writer: *std.Io.Writer, comptime specs: []const PromField) !void {
+        inline for (specs) |s| {
+            try emitPromInt(writer, s.name, s.help, s.kind, @field(self, s.field).load(.monotonic));
+        }
+    }
+
     /// Render metrics in Prometheus text format.
     pub fn renderPrometheus(self: *const Metrics, writer: *std.Io.Writer) !void {
-        // Counters
-        try writer.writeAll("# HELP agave_requests_total Total HTTP requests received\n");
-        try writer.writeAll("# TYPE agave_requests_total counter\n");
-        try writer.print("agave_requests_total {d}\n", .{self.requests_total.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_completed_total Total requests completed successfully\n");
-        try writer.writeAll("# TYPE agave_requests_completed_total counter\n");
-        try writer.print("agave_requests_completed_total {d}\n", .{self.requests_completed.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_cancelled_total Total requests cancelled (timeout or client disconnect)\n");
-        try writer.writeAll("# TYPE agave_requests_cancelled_total counter\n");
-        try writer.print("agave_requests_cancelled_total {d}\n", .{self.requests_cancelled.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_failed_total Total requests failed with server errors (5xx / inference faults)\n");
-        try writer.writeAll("# TYPE agave_requests_failed_total counter\n");
-        try writer.print("agave_requests_failed_total {d}\n", .{self.requests_failed.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_client_error_total Total requests rejected as client errors (4xx)\n");
-        try writer.writeAll("# TYPE agave_requests_client_error_total counter\n");
-        try writer.print("agave_requests_client_error_total {d}\n", .{self.requests_client_error.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_replayed_total Keyed retries served from the replay ledger without re-running the operation\n");
-        try writer.writeAll("# TYPE agave_requests_replayed_total counter\n");
-        try writer.print("agave_requests_replayed_total {d}\n", .{self.requests_replayed.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_tokens_generated_total Total tokens generated\n");
-        try writer.writeAll("# TYPE agave_tokens_generated_total counter\n");
-        try writer.print("agave_tokens_generated_total {d}\n", .{self.tokens_generated_total.load(.monotonic)});
-
-        // Gauges
-        try writer.writeAll("# HELP agave_queue_depth Current request queue depth\n");
-        try writer.writeAll("# TYPE agave_queue_depth gauge\n");
-        try writer.print("agave_queue_depth {d}\n", .{self.queue_depth.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_active_requests Currently running requests\n");
-        try writer.writeAll("# TYPE agave_active_requests gauge\n");
-        try writer.print("agave_active_requests {d}\n", .{self.active_requests.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_active_connections Current HTTP connections\n");
-        try writer.writeAll("# TYPE agave_active_connections gauge\n");
-        try writer.print("agave_active_connections {d}\n", .{self.active_connections.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_kv_blocks_used KV cache blocks in use\n");
-        try writer.writeAll("# TYPE agave_kv_blocks_used gauge\n");
-        try writer.print("agave_kv_blocks_used {d}\n", .{self.kv_blocks_used.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_kv_blocks_total Total KV cache blocks available\n");
-        try writer.writeAll("# TYPE agave_kv_blocks_total gauge\n");
-        try writer.print("agave_kv_blocks_total {d}\n", .{self.kv_blocks_total.load(.monotonic)});
+        // Counters and gauges
+        try self.emitPromFields(writer, &.{
+            .{ .name = "agave_requests_total", .help = "Total HTTP requests received", .kind = "counter", .field = "requests_total" },
+            .{ .name = "agave_requests_completed_total", .help = "Total requests completed successfully", .kind = "counter", .field = "requests_completed" },
+            .{ .name = "agave_requests_cancelled_total", .help = "Total requests cancelled (timeout or client disconnect)", .kind = "counter", .field = "requests_cancelled" },
+            .{ .name = "agave_requests_failed_total", .help = "Total requests failed with server errors (5xx / inference faults)", .kind = "counter", .field = "requests_failed" },
+            .{ .name = "agave_requests_client_error_total", .help = "Total requests rejected as client errors (4xx)", .kind = "counter", .field = "requests_client_error" },
+            .{ .name = "agave_requests_replayed_total", .help = "Keyed retries served from the replay ledger without re-running the operation", .kind = "counter", .field = "requests_replayed" },
+            .{ .name = "agave_tokens_generated_total", .help = "Total tokens generated", .kind = "counter", .field = "tokens_generated_total" },
+            .{ .name = "agave_queue_depth", .help = "Current request queue depth", .kind = "gauge", .field = "queue_depth" },
+            .{ .name = "agave_active_requests", .help = "Currently running requests", .kind = "gauge", .field = "active_requests" },
+            .{ .name = "agave_active_connections", .help = "Current HTTP connections", .kind = "gauge", .field = "active_connections" },
+            .{ .name = "agave_kv_blocks_used", .help = "KV cache blocks in use", .kind = "gauge", .field = "kv_blocks_used" },
+            .{ .name = "agave_kv_blocks_total", .help = "Total KV cache blocks available", .kind = "gauge", .field = "kv_blocks_total" },
+        });
 
         // Histograms, Prometheus requires cumulative buckets (each includes all lower)
         try self.renderHistogram(writer, "agave_request_duration_seconds", "Request latency histogram", .{
@@ -578,71 +565,35 @@ pub const Metrics = extern struct {
         }, comptime histLes(&latency_buckets), "ttft_sum", ms_per_second);
 
         // Prefill tokens
-        try writer.writeAll("# HELP agave_prefill_tokens_total Total prompt tokens processed during prefill\n");
-        try writer.writeAll("# TYPE agave_prefill_tokens_total counter\n");
-        try writer.print("agave_prefill_tokens_total {d}\n", .{self.prefill_tokens_total.load(.monotonic)});
+        try emitPromInt(writer, "agave_prefill_tokens_total", "Total prompt tokens processed during prefill", "counter", self.prefill_tokens_total.load(.monotonic));
 
         // Throughput gauge
-        try writer.writeAll("# HELP agave_tokens_per_second Tokens per second from last completed request\n");
-        try writer.writeAll("# TYPE agave_tokens_per_second gauge\n");
-        const tps_x100 = self.last_tps_x100.load(.monotonic);
-        const tps: f64 = @as(f64, @floatFromInt(tps_x100)) / 100.0;
-        try writer.print("agave_tokens_per_second {d:.2}\n", .{tps});
+        const tps: f64 = @as(f64, @floatFromInt(self.last_tps_x100.load(.monotonic))) / 100.0;
+        try emitPromFloat(writer, "agave_tokens_per_second", "Tokens per second from last completed request", "gauge", "2", tps);
 
         // Prefix cache metrics, expose raw counters for Prometheus rate() queries.
         // Derived ratios (hit_rate, reuse_ratio) should be computed in PromQL via
         // rate(hits) / (rate(hits) + rate(misses)) for proper windowed aggregation.
-        try writer.writeAll("# HELP agave_kv_cache_hits_total Prefix cache hits\n");
-        try writer.writeAll("# TYPE agave_kv_cache_hits_total counter\n");
-        try writer.print("agave_kv_cache_hits_total {d}\n", .{self.kv_cache_hits.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_kv_cache_misses_total Prefix cache misses\n");
-        try writer.writeAll("# TYPE agave_kv_cache_misses_total counter\n");
-        try writer.print("agave_kv_cache_misses_total {d}\n", .{self.kv_cache_misses.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_prefix_tokens_reused_total Tokens served from prefix cache\n");
-        try writer.writeAll("# TYPE agave_prefix_tokens_reused_total counter\n");
-        try writer.print("agave_prefix_tokens_reused_total {d}\n", .{self.prefix_tokens_reused.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_prefix_tokens_total Total prompt tokens processed through prefix cache lookup\n");
-        try writer.writeAll("# TYPE agave_prefix_tokens_total counter\n");
-        try writer.print("agave_prefix_tokens_total {d}\n", .{self.prefix_tokens_total.load(.monotonic)});
-
         // Auth/rate-limit counters (security monitoring)
-        try writer.writeAll("# HELP agave_requests_auth_failed_total Requests rejected due to invalid authentication\n");
-        try writer.writeAll("# TYPE agave_requests_auth_failed_total counter\n");
-        try writer.print("agave_requests_auth_failed_total {d}\n", .{self.requests_auth_failed.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_rate_limited_total Requests rejected due to rate limiting\n");
-        try writer.writeAll("# TYPE agave_requests_rate_limited_total counter\n");
-        try writer.print("agave_requests_rate_limited_total {d}\n", .{self.requests_rate_limited.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_connections_rejected_total Connections rejected at capacity (503)\n");
-        try writer.writeAll("# TYPE agave_connections_rejected_total counter\n");
-        try writer.print("agave_connections_rejected_total {d}\n", .{self.connections_rejected.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_requests_timeout_total Requests cancelled due to server-side timeout\n");
-        try writer.writeAll("# TYPE agave_requests_timeout_total counter\n");
-        try writer.print("agave_requests_timeout_total {d}\n", .{self.requests_timeout.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_scheduler_errors_total Scheduler step failures\n");
-        try writer.writeAll("# TYPE agave_scheduler_errors_total counter\n");
-        try writer.print("agave_scheduler_errors_total {d}\n", .{self.scheduler_errors.load(.monotonic)});
+        try self.emitPromFields(writer, &.{
+            .{ .name = "agave_kv_cache_hits_total", .help = "Prefix cache hits", .kind = "counter", .field = "kv_cache_hits" },
+            .{ .name = "agave_kv_cache_misses_total", .help = "Prefix cache misses", .kind = "counter", .field = "kv_cache_misses" },
+            .{ .name = "agave_prefix_tokens_reused_total", .help = "Tokens served from prefix cache", .kind = "counter", .field = "prefix_tokens_reused" },
+            .{ .name = "agave_prefix_tokens_total", .help = "Total prompt tokens processed through prefix cache lookup", .kind = "counter", .field = "prefix_tokens_total" },
+            .{ .name = "agave_requests_auth_failed_total", .help = "Requests rejected due to invalid authentication", .kind = "counter", .field = "requests_auth_failed" },
+            .{ .name = "agave_requests_rate_limited_total", .help = "Requests rejected due to rate limiting", .kind = "counter", .field = "requests_rate_limited" },
+            .{ .name = "agave_connections_rejected_total", .help = "Connections rejected at capacity (503)", .kind = "counter", .field = "connections_rejected" },
+            .{ .name = "agave_requests_timeout_total", .help = "Requests cancelled due to server-side timeout", .kind = "counter", .field = "requests_timeout" },
+            .{ .name = "agave_scheduler_errors_total", .help = "Scheduler step failures", .kind = "counter", .field = "scheduler_errors" },
+        });
 
         // Process metadata
-        try writer.writeAll("# HELP agave_up Whether the agave server is running\n");
-        try writer.writeAll("# TYPE agave_up gauge\n");
-        try writer.writeAll("agave_up 1\n");
-
-        try writer.writeAll("# HELP agave_sleeping Whether the server is in idle sleep mode (1=sleeping)\n");
-        try writer.writeAll("# TYPE agave_sleeping gauge\n");
-        try writer.print("agave_sleeping {d}\n", .{self.sleeping.load(.monotonic)});
+        try emitPromInt(writer, "agave_up", "Whether the agave server is running", "gauge", @as(u32, 1));
+        try emitPromInt(writer, "agave_sleeping", "Whether the server is in idle sleep mode (1=sleeping)", "gauge", self.sleeping.load(.monotonic));
 
         const start = self.process_start_time.load(.monotonic);
         if (start > 0) {
-            try writer.writeAll("# HELP agave_process_start_time_seconds Unix timestamp when the server started\n");
-            try writer.writeAll("# TYPE agave_process_start_time_seconds gauge\n");
-            try writer.print("agave_process_start_time_seconds {d}\n", .{start});
+            try emitPromInt(writer, "agave_process_start_time_seconds", "Unix timestamp when the server started", "gauge", start);
         }
 
         // ── llm-d routing metrics ──────────────────────────────────────
@@ -651,40 +602,30 @@ pub const Metrics = extern struct {
         const kv_used = self.kv_blocks_used.load(.monotonic);
         const kv_total = self.kv_blocks_total.load(.monotonic);
         const kv_usage_perc: f64 = if (kv_total > 0) @as(f64, @floatFromInt(kv_used)) / @as(f64, @floatFromInt(kv_total)) else 0.0;
-        try writer.writeAll("# HELP agave_kv_cache_usage_perc Fraction of KV cache blocks in use (0-1)\n");
-        try writer.writeAll("# TYPE agave_kv_cache_usage_perc gauge\n");
-        try writer.print("agave_kv_cache_usage_perc {d:.4}\n", .{kv_usage_perc});
+        try emitPromFloat(writer, "agave_kv_cache_usage_perc", "Fraction of KV cache blocks in use (0-1)", "gauge", "4", kv_usage_perc);
 
         // Prefix cache hit rate (derived from hits / (hits + misses))
         const cache_hits = self.kv_cache_hits.load(.monotonic);
         const cache_misses = self.kv_cache_misses.load(.monotonic);
         const cache_queries = cache_hits + cache_misses;
         const cache_hit_rate: f64 = if (cache_queries > 0) @as(f64, @floatFromInt(cache_hits)) / @as(f64, @floatFromInt(cache_queries)) else 0.0;
-        try writer.writeAll("# HELP agave_prefix_cache_hit_rate Fraction of requests with prefix cache hit (0-1)\n");
-        try writer.writeAll("# TYPE agave_prefix_cache_hit_rate gauge\n");
-        try writer.print("agave_prefix_cache_hit_rate {d:.4}\n", .{cache_hit_rate});
+        try emitPromFloat(writer, "agave_prefix_cache_hit_rate", "Fraction of requests with prefix cache hit (0-1)", "gauge", "4", cache_hit_rate);
 
         // Input tokens in flight
-        try writer.writeAll("# HELP agave_input_tokens_in_flight Prompt tokens currently being prefilled\n");
-        try writer.writeAll("# TYPE agave_input_tokens_in_flight gauge\n");
-        try writer.print("agave_input_tokens_in_flight {d}\n", .{self.input_tokens_in_flight.load(.monotonic)});
+        try emitPromInt(writer, "agave_input_tokens_in_flight", "Prompt tokens currently being prefilled", "gauge", self.input_tokens_in_flight.load(.monotonic));
 
         // Average prompt throughput (derived: prefill_tokens / ttft_sum)
         const pf_tokens = self.prefill_tokens_total.load(.monotonic);
         const ttft_ms_total = self.ttft_sum.load(.monotonic);
         const avg_prompt_tps: f64 = if (ttft_ms_total > 0) @as(f64, @floatFromInt(pf_tokens)) / (@as(f64, @floatFromInt(ttft_ms_total)) / ms_per_second) else 0.0;
-        try writer.writeAll("# HELP agave_avg_prompt_throughput_toks_per_s Average prompt processing throughput\n");
-        try writer.writeAll("# TYPE agave_avg_prompt_throughput_toks_per_s gauge\n");
-        try writer.print("agave_avg_prompt_throughput_toks_per_s {d:.2}\n", .{avg_prompt_tps});
+        try emitPromFloat(writer, "agave_avg_prompt_throughput_toks_per_s", "Average prompt processing throughput", "gauge", "2", avg_prompt_tps);
 
         // Average generation throughput (derived: gen_tokens / (latency_sum - ttft_sum))
         const gen_tokens = self.tokens_generated_total.load(.monotonic);
         const total_latency_ms = self.latency_sum.load(.monotonic);
         const decode_ms_total = if (total_latency_ms > ttft_ms_total) total_latency_ms - ttft_ms_total else 0;
         const avg_gen_tps: f64 = if (decode_ms_total > 0) @as(f64, @floatFromInt(gen_tokens)) / (@as(f64, @floatFromInt(decode_ms_total)) / ms_per_second) else 0.0;
-        try writer.writeAll("# HELP agave_avg_generation_throughput_toks_per_s Average token generation throughput\n");
-        try writer.writeAll("# TYPE agave_avg_generation_throughput_toks_per_s gauge\n");
-        try writer.print("agave_avg_generation_throughput_toks_per_s {d:.2}\n", .{avg_gen_tps});
+        try emitPromFloat(writer, "agave_avg_generation_throughput_toks_per_s", "Average token generation throughput", "gauge", "2", avg_gen_tps);
 
         // Cache config info (static, set once at startup)
         const blk_size = self.cache_block_size.load(.monotonic);
@@ -722,9 +663,7 @@ pub const Metrics = extern struct {
         const vram_used = self.vram_kv_blocks_used.load(.monotonic);
         const vram_total = self.vram_kv_blocks_total.load(.monotonic);
         const vram_perc: f64 = if (vram_total > 0) @as(f64, @floatFromInt(vram_used)) / @as(f64, @floatFromInt(vram_total)) else 0.0;
-        try writer.writeAll("# HELP agave_gpu_cache_usage_perc Fraction of GPU (VRAM) KV cache blocks in use (0-1)\n");
-        try writer.writeAll("# TYPE agave_gpu_cache_usage_perc gauge\n");
-        try writer.print("agave_gpu_cache_usage_perc {d:.4}\n", .{vram_perc});
+        try emitPromFloat(writer, "agave_gpu_cache_usage_perc", "Fraction of GPU (VRAM) KV cache blocks in use (0-1)", "gauge", "4", vram_perc);
 
         // Inter-token latency histogram
         try self.renderHistogram(writer, "agave_inter_token_latency_seconds", "Inter-token latency: elapsed monotonic time between consecutive tokens", .{
@@ -748,21 +687,12 @@ pub const Metrics = extern struct {
 
         // Tier demotions. A sustained rate on either counter is KV pressure;
         // rate(vram_to_ram) climbing while latency climbs points at VRAM sizing.
-        try writer.writeAll("# HELP agave_kv_cache_demotions_vram_to_ram_total Blocks demoted from the VRAM to the RAM tier under cache pressure\n");
-        try writer.writeAll("# TYPE agave_kv_cache_demotions_vram_to_ram_total counter\n");
-        try writer.print("agave_kv_cache_demotions_vram_to_ram_total {d}\n", .{self.kv_demotions_vram_to_ram.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_kv_cache_demotions_ram_to_ssd_total Blocks demoted from the RAM to the SSD tier under cache pressure\n");
-        try writer.writeAll("# TYPE agave_kv_cache_demotions_ram_to_ssd_total counter\n");
-        try writer.print("agave_kv_cache_demotions_ram_to_ssd_total {d}\n", .{self.kv_demotions_ram_to_ssd.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_kv_promote_failures_total Blocks the scheduler could not promote to the VRAM tier\n");
-        try writer.writeAll("# TYPE agave_kv_promote_failures_total counter\n");
-        try writer.print("agave_kv_promote_failures_total {d}\n", .{self.kv_promote_failures.load(.monotonic)});
-
-        try writer.writeAll("# HELP agave_conv_store_save_failures_total Conversation store writes that failed, dropping history\n");
-        try writer.writeAll("# TYPE agave_conv_store_save_failures_total counter\n");
-        try writer.print("agave_conv_store_save_failures_total {d}\n", .{self.conv_store_save_failures.load(.monotonic)});
+        try self.emitPromFields(writer, &.{
+            .{ .name = "agave_kv_cache_demotions_vram_to_ram_total", .help = "Blocks demoted from the VRAM to the RAM tier under cache pressure", .kind = "counter", .field = "kv_demotions_vram_to_ram" },
+            .{ .name = "agave_kv_cache_demotions_ram_to_ssd_total", .help = "Blocks demoted from the RAM to the SSD tier under cache pressure", .kind = "counter", .field = "kv_demotions_ram_to_ssd" },
+            .{ .name = "agave_kv_promote_failures_total", .help = "Blocks the scheduler could not promote to the VRAM tier", .kind = "counter", .field = "kv_promote_failures" },
+            .{ .name = "agave_conv_store_save_failures_total", .help = "Conversation store writes that failed, dropping history", .kind = "counter", .field = "conv_store_save_failures" },
+        });
     }
 };
 

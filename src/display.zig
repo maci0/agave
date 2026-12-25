@@ -675,16 +675,30 @@ pub const Display = struct {
 
     // ── System Info ──────────────────────────────────────────
 
+    fn appendMemRatio(buf: *[out_buf_size]u8, pos: *usize, avail_mem: usize, total_mem: usize, label: []const u8) void {
+        const total = formatSize(total_mem);
+        if (avail_mem > 0 and @as(u128, avail_mem) * 100 < @as(u128, total_mem) * avail_display_threshold_pct) {
+            const avail = formatSize(avail_mem);
+            bufAppend(buf, pos, " \xc2\xb7 {d:.1}/{d:.1}{s} {s}", .{ avail.val, total.val, total.unit, label });
+        } else {
+            bufAppend(buf, pos, " \xc2\xb7 {d:.1}{s} {s}", .{ total.val, total.unit, label });
+        }
+    }
+
+    fn flushDimLine(self: Display, buf: *[out_buf_size]u8, pos: *usize) void {
+        if (self.mode == .tty) bufAppend(buf, pos, "{s}", .{term.ctlseqs.sgr_reset});
+        bufAppend(buf, pos, "\n", .{});
+        writeStderr(buf[0..pos.*]);
+    }
+
     /// Print system/backend information after the banner.
     /// Shows platform, device, VRAM, loaded libraries, kernel count, and threads.
     pub fn printSystemInfo(self: Display, info: BackendInfo) void {
         if (self.mode == .json) return;
-        const ctl = term.ctlseqs;
-        const is_tty = self.mode == .tty;
         var buf: [out_buf_size]u8 = undefined;
         var pos: usize = 0;
 
-        if (is_tty) bufAppend(&buf, &pos, "{s}", .{ctl.dim_set});
+        if (self.mode == .tty) bufAppend(&buf, &pos, "{s}", .{term.ctlseqs.dim_set});
         if (info.os_version.len > 0) {
             bufAppend(&buf, &pos, "system: {s} ({s})", .{ info.os_version, info.arch });
         } else {
@@ -694,24 +708,12 @@ pub const Display = struct {
         if (info.device_name.len > 0) bufAppend(&buf, &pos, " \xc2\xb7 {s}", .{info.device_name});
         if (info.compute_cap.len > 0) bufAppend(&buf, &pos, " ({s})", .{info.compute_cap});
         if (info.total_mem > 0) {
-            const total = formatSize(info.total_mem);
             const is_gpu = info.n_gpu_kernels > 0;
             const label: []const u8 = if (info.is_uma) "unified" else if (is_gpu) "VRAM" else "RAM";
-            if (info.avail_mem > 0 and @as(u128, info.avail_mem) * 100 < @as(u128, info.total_mem) * avail_display_threshold_pct) {
-                const avail = formatSize(info.avail_mem);
-                bufAppend(&buf, &pos, " \xc2\xb7 {d:.1}/{d:.1}{s} {s}", .{ avail.val, total.val, total.unit, label });
-            } else {
-                bufAppend(&buf, &pos, " \xc2\xb7 {d:.1}{s} {s}", .{ total.val, total.unit, label });
-            }
+            appendMemRatio(&buf, &pos, info.avail_mem, info.total_mem, label);
         }
         if (info.n_gpu_kernels > 0 and !info.is_uma and info.system_mem > 0) {
-            const sys_total = formatSize(info.system_mem);
-            if (info.system_avail > 0 and @as(u128, info.system_avail) * 100 < @as(u128, info.system_mem) * avail_display_threshold_pct) {
-                const sys_avail = formatSize(info.system_avail);
-                bufAppend(&buf, &pos, " \xc2\xb7 {d:.1}/{d:.1}{s} RAM", .{ sys_avail.val, sys_total.val, sys_total.unit });
-            } else {
-                bufAppend(&buf, &pos, " \xc2\xb7 {d:.1}{s} RAM", .{ sys_total.val, sys_total.unit });
-            }
+            appendMemRatio(&buf, &pos, info.system_avail, info.system_mem, "RAM");
         }
         if (info.l2_cache > 0) {
             if (info.l1_cache > 0) {
@@ -729,10 +731,7 @@ pub const Display = struct {
         if (info.driver_version.len > 0) bufAppend(&buf, &pos, " \xc2\xb7 {s}", .{info.driver_version});
         if (info.n_gpu_kernels > 0) bufAppend(&buf, &pos, " \xc2\xb7 {d} {s} kernels", .{ info.n_gpu_kernels, info.kernel_type });
         if (info.n_threads > 0) bufAppend(&buf, &pos, " \xc2\xb7 {d} threads", .{info.n_threads});
-        if (is_tty) bufAppend(&buf, &pos, "{s}", .{ctl.sgr_reset});
-        bufAppend(&buf, &pos, "\n", .{});
-
-        writeStderr(buf[0..pos]);
+        self.flushDimLine(&buf, &pos);
     }
 
     // ── Load Info ────────────────────────────────────────────
@@ -740,12 +739,10 @@ pub const Display = struct {
     /// Print technical loading details (tensors, tokenizer, template, init time).
     pub fn printLoadInfo(self: Display, info: LoadInfo) void {
         if (self.mode == .json) return;
-        const ctl = term.ctlseqs;
-        const is_tty = self.mode == .tty;
         var buf: [out_buf_size]u8 = undefined;
         var pos: usize = 0;
 
-        if (is_tty) bufAppend(&buf, &pos, "{s}", .{ctl.dim_set});
+        if (self.mode == .tty) bufAppend(&buf, &pos, "{s}", .{term.ctlseqs.dim_set});
         bufAppend(&buf, &pos, "loaded:", .{});
         if (info.format_name.len > 0) bufAppend(&buf, &pos, " {s}", .{info.format_name});
         if (info.n_tensors > 0) bufAppend(&buf, &pos, " \xc2\xb7 {d} tensors", .{info.n_tensors});
@@ -759,10 +756,7 @@ pub const Display = struct {
         if (info.n_eog > 1) bufAppend(&buf, &pos, " (+{d} eog)", .{info.n_eog - 1});
         if (info.template_name.len > 0) bufAppend(&buf, &pos, " \xc2\xb7 {s} template", .{info.template_name});
         if (info.init_ms > 0) bufAppend(&buf, &pos, " \xc2\xb7 init {d}ms", .{info.init_ms});
-        if (is_tty) bufAppend(&buf, &pos, "{s}", .{ctl.sgr_reset});
-        bufAppend(&buf, &pos, "\n", .{});
-
-        writeStderr(buf[0..pos]);
+        self.flushDimLine(&buf, &pos);
     }
 
     // ── Prefill Progress ─────────────────────────────────────

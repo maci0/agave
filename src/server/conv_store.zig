@@ -402,11 +402,12 @@ fn restrictToOwner(path: []const u8) void {
 /// Best-effort: the copy is a second chance, and the live file is still intact
 /// at this point, so a failure here costs the sidecar, not the store.
 fn preserveOverflow(allocator: Allocator, path: []const u8, data: []const u8) void {
+    const slots = scanSidecars(path, ".overflow");
     // Restart before first save re-runs load on identical truncated bytes;
     // a repeat must not burn next bounded slot on bytes already kept.
-    if (sidecarBytesAlreadyKept(allocator, path, ".overflow", data)) return;
+    if (sidecarBytesAlreadyKeptIn(allocator, path, ".overflow", data, &slots)) return;
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dest = freeSidecarPath(&dest_buf, path, ".overflow") orelse {
+    const dest = freeSidecarFromScan(&dest_buf, path, ".overflow", &slots) orelse {
         std.log.err("conversation store: store at {s} exceeds the load caps and no free {s}.overflow[.n] name is left ({d} kept); the part past the caps is lost on the next save", .{ path, path, max_sidecar_copies });
         return;
     };
@@ -455,19 +456,20 @@ pub fn snapshotBeforeDelete(allocator: std.mem.Allocator, path: []const u8) void
     };
     defer wipeFree(allocator, data);
 
+    const slots = scanSidecars(path, ".deleted");
     // A retry of the same deletion reads the same live bytes the first run
     // already kept; taking the next slot would burn one of the bounded copies
     // on identical history and eventually leave a later, different deletion
     // with no slot. Treat the repeat as the no-op it is.
-    if (sidecarBytesAlreadyKept(allocator, path, ".deleted", data)) return;
+    if (sidecarBytesAlreadyKeptIn(allocator, path, ".deleted", data, &slots)) return;
 
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dest = freeSidecarPath(&dest_buf, path, ".deleted") orelse blk: {
+    const dest = freeSidecarFromScan(&dest_buf, path, ".deleted", &slots) orelse blk: {
         // Every slot holds a copy inside the retention window, or none could
         // be named at all. Reuse the oldest expired slot so erased content
         // does not accumulate without bound beside the live store.
         var expired_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const expired = oldestExpiredDeletedSidecar(&expired_buf, path) orelse {
+        const expired = oldestExpiredFromScan(&expired_buf, path, &slots) orelse {
             std.log.warn("conversation store: no free {s}.deleted[.n] name is left that is past the {d}s retention window ({d} kept); this deletion is recoverable only from the backup tier", .{ path, deleted_snapshot_retention_sec, max_sidecar_copies });
             return;
         };
@@ -559,18 +561,7 @@ fn parse(allocator: Allocator, data: []const u8) !ParseResult {
 
     var i: usize = 1;
     convs_loop: while (i < arr.len) {
-        // The next save writes back only what loaded here, so hitting the cap
-        // deletes the overflow with no record. Name it instead of dropping it.
-        if (convs.items.len == max_conversations) {
-            truncated = true;
-            std.log.warn("conversation store: more than {d} conversations; the rest are dropped on the next save", .{max_conversations});
-            break;
-        }
-        while (i < arr.len and (arr[i] == ' ' or arr[i] == '\n' or arr[i] == '\r' or arr[i] == '\t' or arr[i] == ',')) : (i += 1) {}
-        if (i >= arr.len or arr[i] == ']') break;
-        if (arr[i] != '{') return error.CorruptStore;
-
-        const obj = try scanObject(arr, &i);
+        const obj = (try nextArrayObject(arr, &i, convs.items.len, max_conversations, &truncated, "conversation store: more than {d} conversations; the rest are dropped on the next save")) orelse break;
 
         const id_raw = json.extractIntField(obj, "id") orelse return error.CorruptStore;
         const id: u32 = try castId(id_raw);
@@ -621,6 +612,20 @@ fn parse(allocator: Allocator, data: []const u8) !ParseResult {
     };
 }
 
+fn nextArrayObject(arr: []const u8, idx: *usize, count: usize, cap: usize, truncated: *bool, comptime cap_warn: []const u8) !?[]const u8 {
+    // The next save writes back only what loaded here, so hitting the cap
+    // deletes the overflow with no record. Name it instead of dropping it.
+    if (count == cap) {
+        truncated.* = true;
+        std.log.warn(cap_warn, .{cap});
+        return null;
+    }
+    while (idx.* < arr.len and (arr[idx.*] == ' ' or arr[idx.*] == '\n' or arr[idx.*] == '\r' or arr[idx.*] == '\t' or arr[idx.*] == ',')) : (idx.* += 1) {}
+    if (idx.* >= arr.len or arr[idx.*] == ']') return null;
+    if (arr[idx.*] != '{') return error.CorruptStore;
+    return try scanObject(arr, idx);
+}
+
 fn parseMessages(allocator: Allocator, arr: []const u8, truncated: *bool) ![]Message {
     if (arr.len < 2 or arr[0] != '[') return error.CorruptStore;
     var list: std.ArrayList(Message) = .empty;
@@ -631,16 +636,7 @@ fn parseMessages(allocator: Allocator, arr: []const u8, truncated: *bool) ![]Mes
 
     var i: usize = 1;
     while (i < arr.len) {
-        if (list.items.len == max_messages_per_conv) {
-            truncated.* = true;
-            std.log.warn("conversation store: more than {d} messages in one conversation; the rest are dropped on the next save", .{max_messages_per_conv});
-            break;
-        }
-        while (i < arr.len and (arr[i] == ' ' or arr[i] == '\n' or arr[i] == '\r' or arr[i] == '\t' or arr[i] == ',')) : (i += 1) {}
-        if (i >= arr.len or arr[i] == ']') break;
-        if (arr[i] != '{') return error.CorruptStore;
-
-        const obj = try scanObject(arr, &i);
+        const obj = (try nextArrayObject(arr, &i, list.items.len, max_messages_per_conv, truncated, "conversation store: more than {d} messages in one conversation; the rest are dropped on the next save")) orelse break;
 
         const role_str = json.extractField(obj, "role") orelse return error.CorruptStore;
         const role: Role = if (std.mem.eql(u8, role_str, "user"))
@@ -743,7 +739,7 @@ fn statPath(path: []const u8, follow_symlinks: bool) ?PathStat {
     const c_path = path_buf[0..path.len :0];
     if (comptime builtin.target.os.tag == .linux) {
         var sx: std.os.linux.Statx = undefined;
-        const flags: u32 = if (follow_symlinks) std.os.linux.AT.EMPTY_PATH else std.os.linux.AT.SYMLINK_NOFOLLOW;
+        const flags: u32 = if (follow_symlinks) 0 else std.os.linux.AT.SYMLINK_NOFOLLOW;
         const rc = std.os.linux.statx(
             std.posix.AT.FDCWD,
             @ptrCast(c_path),
@@ -768,20 +764,36 @@ fn statPath(path: []const u8, follow_symlinks: bool) ?PathStat {
     };
 }
 
-/// Modification time of `path` in Unix seconds, or null when it cannot be
-/// stat'ed. Retention is wall-clock work (erasure deadlines are wall-clock),
-/// so callers compare against `sim_clock.milliNow`, whose override drives
-/// the tests. Monotonic time would be meaningless across restarts.
-fn sidecarMtimeSec(path: []const u8) ?i64 {
-    return (statPath(path, true) orelse return null).mtime_sec;
+/// Slot name of sidecar copy `n` ("{path}{suffix}" for the first,
+/// "{path}{suffix}.{n}" after), written into `buf`. Null when it does not fit.
+fn sidecarSlotName(buf: []u8, path: []const u8, suffix: []const u8, n: usize) ?[]u8 {
+    if (n == 0) return std.mem.print(buf, "{s}{s}", .{ path, suffix }) catch null;
+    return std.mem.print(buf, "{s}{s}.{d}", .{ path, suffix, n }) catch null;
 }
 
 /// Slot name of pre-deletion copy `n` for `path` ("{path}.deleted" for the
 /// first, "{path}.deleted.{n}" after), written into `buf`. Null when the
 /// name does not fit.
 fn deletedSidecarName(buf: []u8, path: []const u8, n: usize) ?[]u8 {
-    if (n == 0) return std.mem.print(buf, "{s}.deleted", .{path}) catch null;
-    return std.mem.print(buf, "{s}.deleted.{d}", .{ path, n }) catch null;
+    return sidecarSlotName(buf, path, ".deleted", n);
+}
+
+const SidecarSlot = struct {
+    stat: ?PathStat = null,
+    name_fit: bool = false,
+};
+
+/// Single metadata pass across all `max_sidecar_copies` slots for `suffix`,
+/// reusing size/mtime/existence across dedup, slot allocation, and expiry checks.
+fn scanSidecars(path: []const u8, suffix: []const u8) [max_sidecar_copies]SidecarSlot {
+    var slots: [max_sidecar_copies]SidecarSlot = @splat(.{});
+    var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (&slots, 0..) |*slot, n| {
+        const name = sidecarSlotName(&name_buf, path, suffix, n) orelse continue;
+        slot.name_fit = true;
+        slot.stat = statPath(name, true);
+    }
+    return slots;
 }
 
 /// Remove every pre-deletion copy past `deleted_snapshot_retention_sec`.
@@ -793,11 +805,12 @@ fn purgeExpiredDeletedSnapshots(path: []const u8) void {
     // Floor: mtime seconds are floor epoch seconds; truncating a
     // fractional pre-epoch `now` would read one second younger.
     const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
-    for (0..max_sidecar_copies) |n| {
+    const slots = scanSidecars(path, ".deleted");
+    for (slots, 0..) |slot, n| {
+        const st = slot.stat orelse continue;
+        if (!retentionExpired(now, st.mtime_sec, deleted_snapshot_retention_sec)) continue;
         var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = deletedSidecarName(&name_buf, path, n) orelse continue;
-        const mtime = sidecarMtimeSec(name) orelse continue;
-        if (!retentionExpired(now, mtime, deleted_snapshot_retention_sec)) continue;
+        const name = sidecarSlotName(&name_buf, path, ".deleted", n) orelse continue;
         if (unlinkPath(name)) {
             std.log.warn("conversation store: removed expired pre-deletion copy {s} (older than {d}s); its erased content is dropped", .{ name, deleted_snapshot_retention_sec });
         } else {
@@ -871,77 +884,71 @@ fn retentionExpired(now: i64, mtime: i64, retention_sec: i64) bool {
     return gap >= @as(i128, retention_sec);
 }
 
-/// Oldest pre-deletion copy past `deleted_snapshot_retention_sec`, named in
-/// `buf`. Null when every kept copy is still inside the window. A copy whose
-/// mtime cannot be read is treated as retained: overwriting data whose age is
-/// unknown would trade a bounded leak for silent loss of the only copy.
-fn oldestExpiredDeletedSidecar(buf: []u8, path: []const u8) ?[]u8 {
+/// Oldest pre-deletion copy past `deleted_snapshot_retention_sec` from `slots`,
+/// named in `buf`. Null when every kept copy is still inside the window. A copy
+/// whose mtime cannot be read is treated as retained: overwriting data whose age
+/// is unknown would trade a bounded leak for silent loss of the only copy.
+fn oldestExpiredFromScan(buf: []u8, path: []const u8, slots: *const [max_sidecar_copies]SidecarSlot) ?[]u8 {
     const now = @divFloor(sim_clock.milliNow(), std.time.ms_per_s);
     var best_mtime: i64 = 0;
     var best_len: usize = 0;
     var found = false;
-    for (0..max_sidecar_copies) |n| {
-        var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const name = deletedSidecarName(&name_buf, path, n) orelse continue;
-        const mtime = sidecarMtimeSec(name) orelse continue;
-        if (!retentionExpired(now, mtime, deleted_snapshot_retention_sec)) continue;
-        if (found and mtime >= best_mtime) continue;
+    var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (slots, 0..) |slot, n| {
+        const st = slot.stat orelse continue;
+        if (!retentionExpired(now, st.mtime_sec, deleted_snapshot_retention_sec)) continue;
+        if (found and st.mtime_sec >= best_mtime) continue;
+        const name = sidecarSlotName(&name_buf, path, ".deleted", n) orelse continue;
         if (name.len > buf.len) continue;
         @memcpy(buf[0..name.len], name);
         best_len = name.len;
-        best_mtime = mtime;
+        best_mtime = st.mtime_sec;
         found = true;
     }
     return if (found) buf[0..best_len] else null;
 }
 
-/// Every kept copy of the live-store bytes `data` already reserves: true when
-/// snapshotting `data` again would add no recovery information. A path that
-/// does not fit the buffer is reported as kept (`true`): `freeSidecarPath`
-/// will then also fail to name a slot, and callers log that failure loudly.
-/// Returning `false` here instead would claim "not kept" and let the caller
-/// burn the next slot on bytes that are already preserved: the failure looks
-/// like progress while a later, different event loses its last copy.
-fn sidecarBytesAlreadyKept(allocator: Allocator, path: []const u8, suffix: []const u8, data: []const u8) bool {
-    // Same content: a different length can never match, so skip the
-    // read+alloc for sidecars whose size differs from `data`.
-    const keptMatches = struct {
-        fn f(alloc: Allocator, source_path: []const u8, want: []const u8) bool {
-            const kept = sidecarSize(source_path) orelse return false;
-            if (kept != want.len) return false;
-            const bytes = readFile(alloc, source_path) catch return false;
-            defer alloc.free(bytes);
-            return std.mem.eql(u8, bytes, want);
-        }
-    }.f;
-    var first_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const first = std.mem.print(&first_buf, "{s}{s}", .{ path, suffix }) catch return true;
-    if (keptMatches(allocator, first, data)) return true;
-    var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    for (1..max_sidecar_copies) |n| {
-        const candidate = std.mem.print(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch continue;
-        if (keptMatches(allocator, candidate, data)) return true;
+/// True when any kept copy in `slots` matches `data` byte-for-byte. If slot 0
+/// does not fit the path buffer, returns `true`: `freeSidecarFromScan` will
+/// also fail to name a slot, and callers log that failure loudly. Returning
+/// `false` here instead would claim "not kept" and let the caller burn the
+/// next slot on bytes already preserved.
+fn sidecarBytesAlreadyKeptIn(
+    allocator: Allocator,
+    path: []const u8,
+    suffix: []const u8,
+    data: []const u8,
+    slots: *const [max_sidecar_copies]SidecarSlot,
+) bool {
+    if (!slots[0].name_fit) return true;
+    var name_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (slots, 0..) |slot, n| {
+        const st = slot.stat orelse continue;
+        const sz = st.size orelse continue;
+        if (sz != data.len) continue;
+        const name = sidecarSlotName(&name_buf, path, suffix, n) orelse continue;
+        const bytes = readFile(allocator, name) catch continue;
+        defer allocator.free(bytes);
+        if (std.mem.eql(u8, bytes, data)) return true;
     }
     return false;
 }
 
-/// File size of `path`, or null when it cannot be stat'ed.
-fn sidecarSize(path: []const u8) ?usize {
-    return (statPath(path, true) orelse return null).size;
+/// First free slot name from `slots`, or null when a slot name does not fit or
+/// every slot is taken.
+fn freeSidecarFromScan(buf: []u8, path: []const u8, suffix: []const u8, slots: *const [max_sidecar_copies]SidecarSlot) ?[]u8 {
+    for (slots, 0..) |slot, n| {
+        if (!slot.name_fit) return null;
+        if (slot.stat == null) return sidecarSlotName(buf, path, suffix, n);
+    }
+    return null;
 }
 
 /// First free `{path}{suffix}`, then the first free `{path}{suffix}.{n}` up to
 /// `max_sidecar_copies`. Null when the name does not fit or every slot is taken.
 fn freeSidecarPath(buf: []u8, path: []const u8, suffix: []const u8) ?[]u8 {
-    const first = std.mem.print(buf, "{s}{s}", .{ path, suffix }) catch return null;
-    if (!sidecarExists(first)) return first;
-    var numbered: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    for (1..max_sidecar_copies) |n| {
-        const candidate = std.mem.print(&numbered, "{s}{s}.{d}", .{ path, suffix, n }) catch return null;
-        if (sidecarExists(candidate)) continue;
-        return std.mem.print(buf, "{s}", .{candidate}) catch null;
-    }
-    return null;
+    const slots = scanSidecars(path, suffix);
+    return freeSidecarFromScan(buf, path, suffix, &slots);
 }
 
 /// Name of sidecar slot `n`: the bare suffix for the first, `.N` after it.
@@ -951,11 +958,12 @@ fn sidecarIndexSuffix(n: usize, buf: []u8) ![]const u8 {
 }
 
 fn quarantine(allocator: Allocator, path: []const u8, data: []const u8) !void {
+    const slots = scanSidecars(path, ".corrupt");
     // Restart/retry on identical corrupt bytes (e.g. a replica rewrites the
     // live path before the rename lands, or a crash leaves it in place):
     // the bytes are already kept, so vacate the live path without burning
     // another bounded slot. Same guard as overflow/deleted sidecars.
-    if (sidecarBytesAlreadyKept(allocator, path, ".corrupt", data)) {
+    if (sidecarBytesAlreadyKeptIn(allocator, path, ".corrupt", data, &slots)) {
         if (unlinkPath(path)) {
             std.log.warn("conversation store: corrupt file at {s} already kept; vacated live path without a second copy", .{path});
         } else {
@@ -964,7 +972,7 @@ fn quarantine(allocator: Allocator, path: []const u8, data: []const u8) !void {
         return;
     }
     var dest_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const dest = freeSidecarPath(&dest_buf, path, ".corrupt") orelse return error.TooManyQuarantines;
+    const dest = freeSidecarFromScan(&dest_buf, path, ".corrupt", &slots) orelse return error.TooManyQuarantines;
     durable.renameOver(path, dest) catch |err| {
         // Rename is preferred so the live path is vacated. If it fails, copy
         // the already-read bytes so the next save cannot destroy the only copy.
