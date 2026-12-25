@@ -276,56 +276,6 @@ pub fn gemmQ6_KRows(
     }
 }
 
-/// Chunked AVX2 Q8 tiled Q6_K GEMM: unpacks each super-block once and reuses it across `T` tokens.
-pub fn gemmQ6_K_Q8Chunk(
-    comptime T: usize,
-    xq: *const [T]common.XQuantChunk,
-    w: [*]const u8,
-    w_row_bytes: usize,
-    y: [*]f32,
-    y_stride: usize,
-    n_rows: usize,
-    chunk_k: usize,
-    first_chunk: bool,
-) void {
-    const q2_mask_32: common.V32u = @splat(qh_2bit_mask);
-    const sh2_32: @Vector(32, u3) = @splat(2);
-    const sh4_32: @Vector(32, u3) = @splat(4);
-    const sh6_32: @Vector(32, u3) = @splat(6);
-    common.gemmQ8RowLoop(T, quant.q6_k_block_bytes, quant.quant_super_block_elems, xq, w, w_row_bytes, y, y_stride, n_rows, chunk_k, first_chunk, struct {
-        inline fn dot(comptime TT: usize, bp: [*]const u8, b: usize, c_xq: *const [TT]common.XQuantChunk, acc: *[TT]f32) void {
-            const d = common.readF16LE(bp, q6_k_d_offset);
-            const q8_base = b * 8;
-            inline for (0..2) |chunk| {
-                const cb = q8_base + chunk * 4;
-                const ql = bp + chunk * q6_k_ql_chunk_bytes;
-                const qh = bp + q6_k_qh_offset + chunk * q6_k_qh_chunk_bytes;
-                const sc: [*]const i8 = @ptrCast(bp + q6_k_sc_offset + chunk * q6_k_sc_chunk_bytes);
-                const ql0: common.V32u = ql[0..32].*;
-                const ql1: common.V32u = ql[32..64].*;
-                const qh32: common.V32u = qh[0..32].*;
-                const ws = [4]common.V32u{
-                    (ql0 & common.nib_mask_32) | ((qh32 & q2_mask_32) << sh4_32),
-                    (ql1 & common.nib_mask_32) | (((qh32 >> sh2_32) & q2_mask_32) << sh4_32),
-                    (ql0 >> sh4_32) | (((qh32 >> sh4_32) & q2_mask_32) << sh4_32),
-                    (ql1 >> sh4_32) | ((qh32 >> sh6_32) << sh4_32),
-                };
-                inline for (0..TT) |t| {
-                    inline for (0..4) |j| {
-                        const xd = c_xq[t].d[cb + j];
-                        if (xd != 0.0) {
-                            const h = common.reduceHalf16(common.dotU8I8_32Vec(ws[j], c_xq[t].q[cb + j]));
-                            const c_j = @as(i32, sc[j * 2]) * (h[0] - 32 * c_xq[t].sum_lo[cb + j]) +
-                                @as(i32, sc[j * 2 + 1]) * (h[1] - 32 * c_xq[t].sum_hi[cb + j]);
-                            acc[t] = @mulAdd(f32, @floatFromInt(c_j), xd * d, acc[t]);
-                        }
-                    }
-                }
-            }
-        }
-    }.dot);
-}
-
 test "gemvQ6_K all zeros" {
     // 2 rows, k=256. 6-bit signed values biased -32.
     // ql=0x00, qh=0xAA → q = (0 | (2<<4)) - 32 = 32 - 32 = 0 for all positions.
@@ -417,50 +367,4 @@ test "fuzz: gemvQ6_K" {
             for (y) |v| try std.testing.expect(std.math.isFinite(v));
         }
     }.f, .{});
-}
-
-test "gemmQ6_K_Q8Chunk matches gemmQ6_KRows within 1% across chunks" {
-    const bpb = quant.q6_k_block_bytes;
-    const bs = quant.quant_super_block_elems;
-    const T = 4;
-    const n_rows = 4;
-    const n_in = 1280; // 1024 full chunk + 256 tail chunk
-    const nb = n_in / bs;
-    const rb = nb * bpb;
-    var prng = std.Random.DefaultPrng.init(0x666B0001);
-    const rng = prng.random();
-
-    var w: [n_rows * rb]u8 = undefined;
-    for (0..n_rows * nb) |bi| {
-        const bp = w[bi * bpb ..][0..bpb];
-        for (bp[0..q6_k_d_offset]) |*b| b.* = rng.int(u8);
-        const d: f16 = @floatCast(0.05 + rng.float(f32) * 0.4);
-        std.mem.writeInt(u16, bp[q6_k_d_offset..][0..2], @bitCast(d), .little);
-    }
-    var x: [T * n_in]f32 = undefined;
-    for (&x) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.0;
-
-    var y_ref: [T * n_rows]f32 = undefined;
-    var y_q8: [T * n_rows]f32 = @splat(0.0);
-    gemmQ6_KRows(T, &x, &w, &y_ref, n_rows, n_rows, n_in);
-
-    var k_off: usize = 0;
-    while (k_off < n_in) {
-        const chunk_k = @min(common.max_q8_chunk_blocks * common.q8_input_block_elems, n_in - k_off);
-        var xq: [T]common.XQuantChunk = undefined;
-        for (0..T) |t| try std.testing.expect(common.quantizeXToQ8Chunk(x[t * n_in + k_off ..].ptr, chunk_k, &xq[t]));
-        const b_off = k_off / bs;
-        gemmQ6_K_Q8Chunk(T, &xq, w[b_off * bpb ..].ptr, rb, &y_q8, n_rows, n_rows, chunk_k, k_off == 0);
-        k_off += chunk_k;
-    }
-
-    var err_sq: f64 = 0.0;
-    var ref_sq: f64 = 0.0;
-    for (0..T * n_rows) |i| {
-        const diff: f64 = @as(f64, y_q8[i]) - @as(f64, y_ref[i]);
-        err_sq += diff * diff;
-        ref_sq += @as(f64, y_ref[i]) * @as(f64, y_ref[i]);
-    }
-    try std.testing.expect(ref_sq > 0.0);
-    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.01);
 }

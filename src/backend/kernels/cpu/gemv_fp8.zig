@@ -74,15 +74,14 @@ const fp8_e5m2_half: u8 = 0x38;
 
 /// FP8_E4M3 GEMV using a caller-computed BlockMask.
 /// Hoists `* 256.0` outside the inner `k` loop with a per-32B cold NaN check
-/// and 16-element dual-accumulator unrolling.
+/// and a single YMM accumulator per row to avoid register spills on AVX2.
 pub fn gemvFP8_E4M3Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
     const nb = (k + sparse_chunk - 1) / sparse_chunk;
     const Ctx = struct { x: [*]const f32, w: [*]const u8, y: [*]f32, k: usize, nb: usize, mask: *const sparsity.BlockMask };
     common.gemvRowLoop(4, n, Ctx{ .x = x, .w = w, .y = y, .k = k, .nb = nb, .mask = mask }, struct {
         inline fn run(comptime R: usize, row: usize, c: Ctx) void {
             const nan_mask_v: V32u = @splat(fp8_e4m3_nan_mask);
-            var acc0: [R]V8 = @splat(common.v8zero);
-            var acc1: [R]V8 = @splat(common.v8zero);
+            var acc: [R]V8 = @splat(common.v8zero);
             var tail_v: [R]V8 = @splat(common.v8zero);
             var tail: [R]f32 = @splat(0.0);
             var roff: [R]usize = undefined;
@@ -100,25 +99,19 @@ pub fn gemvFP8_E4M3Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, 
                     }
                     if (@reduce(.Max, max_masked) == fp8_e4m3_nan_mask) {
                         // Cold path (never taken on valid weights): exact NaN propagation with *256.0 applied.
-                        inline for (0..2) |pair| {
-                            const idx0 = bk + pair * 16;
-                            const idx1 = idx0 + 8;
-                            const xv0: V8 = c.x[idx0..][0..8].*;
-                            const xv1: V8 = c.x[idx1..][0..8].*;
+                        inline for (0..4) |chunk| {
+                            const idx = bk + chunk * 8;
+                            const xv: V8 = c.x[idx..][0..8].*;
                             inline for (0..R) |r| {
-                                tail_v[r] = @mulAdd(V8, xv0, fp8e4m3ToV8(c.w + roff[r] + idx0), tail_v[r]);
-                                tail_v[r] = @mulAdd(V8, xv1, fp8e4m3ToV8(c.w + roff[r] + idx1), tail_v[r]);
+                                tail_v[r] = @mulAdd(V8, xv, fp8e4m3ToV8(c.w + roff[r] + idx), tail_v[r]);
                             }
                         }
                     } else {
-                        inline for (0..2) |pair| {
-                            const idx0 = bk + pair * 16;
-                            const idx1 = idx0 + 8;
-                            const xv0: V8 = c.x[idx0..][0..8].*;
-                            const xv1: V8 = c.x[idx1..][0..8].*;
+                        inline for (0..4) |chunk| {
+                            const idx = bk + chunk * 8;
+                            const xv: V8 = c.x[idx..][0..8].*;
                             inline for (0..R) |r| {
-                                acc0[r] = @mulAdd(V8, xv0, fp8e4m3NoNanUnscaledToV8(c.w + roff[r] + idx0), acc0[r]);
-                                acc1[r] = @mulAdd(V8, xv1, fp8e4m3NoNanUnscaledToV8(c.w + roff[r] + idx1), acc1[r]);
+                                acc[r] = @mulAdd(V8, xv, fp8e4m3NoNanUnscaledToV8(c.w + roff[r] + idx), acc[r]);
                             }
                         }
                     }
@@ -139,7 +132,7 @@ pub fn gemvFP8_E4M3Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, 
                 }
             }
             inline for (0..R) |r| {
-                const unscaled = @reduce(.Add, acc0[r] + acc1[r]);
+                const unscaled = @reduce(.Add, acc[r]);
                 c.y[row + r] = @mulAdd(f32, unscaled, fp8_e4m3_scale_bias, @reduce(.Add, tail_v[r]) + tail[r]);
             }
         }

@@ -386,8 +386,7 @@ pub inline fn gemvElem32Masked(
     const ctx = Ctx{ .x = x, .w = w, .y = y, .k = k, .nb = nb, .mask = mask };
     gemvRowLoop(batch, n, ctx, struct {
         inline fn run(comptime R: usize, row: usize, c: Ctx) void {
-            var acc0: [R]V8 = @splat(v8zero);
-            var acc1: [R]V8 = @splat(v8zero);
+            var acc: [R]V8 = @splat(v8zero);
             var tail: [R]f32 = @splat(0.0);
             var roff: [R]usize = undefined;
             var wb: [R][*]const u8 = undefined;
@@ -401,14 +400,11 @@ pub inline fn gemvElem32Masked(
                 if (c.mask.isSparse(b)) continue;
                 const bk = b * elem_sparse_chunk;
                 if (bk + elem_sparse_chunk <= c.k) {
-                    inline for (0..2) |pair| {
-                        const idx0 = bk + pair * 16;
-                        const idx1 = idx0 + 8;
-                        const xv0: V8 = c.x[idx0..][0..8].*;
-                        const xv1: V8 = c.x[idx1..][0..8].*;
+                    inline for (0..4) |chunk| {
+                        const idx = bk + chunk * 8;
+                        const xv: V8 = c.x[idx..][0..8].*;
                         inline for (0..R) |r| {
-                            acc0[r] = @mulAdd(V8, xv0, loadV8(c.w + roff[r] + idx0), acc0[r]);
-                            acc1[r] = @mulAdd(V8, xv1, loadV8(c.w + roff[r] + idx1), acc1[r]);
+                            acc[r] = @mulAdd(V8, xv, loadV8(c.w + roff[r] + idx), acc[r]);
                         }
                     }
                 } else {
@@ -416,7 +412,7 @@ pub inline fn gemvElem32Masked(
                     while (i + 8 <= c.k) : (i += 8) {
                         const xv: V8 = c.x[i..][0..8].*;
                         inline for (0..R) |r| {
-                            acc0[r] = @mulAdd(V8, xv, loadV8(c.w + roff[r] + i), acc0[r]);
+                            acc[r] = @mulAdd(V8, xv, loadV8(c.w + roff[r] + i), acc[r]);
                         }
                     }
                     while (i < c.k) : (i += 1) {
@@ -427,7 +423,7 @@ pub inline fn gemvElem32Masked(
                     }
                 }
             }
-            inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc0[r] + acc1[r]) + tail[r];
+            inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]) + tail[r];
         }
     }.run);
 }

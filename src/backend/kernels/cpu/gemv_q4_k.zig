@@ -252,58 +252,6 @@ pub fn gemmQ4_KRows(
     }
 }
 
-/// Chunked AVX2 Q8 tiled Q4_K GEMM: unpacks each super-block once and reuses it across `T` tokens.
-pub fn gemmQ4_K_Q8Chunk(
-    comptime T: usize,
-    xq: *const [T]common.XQuantChunk,
-    w: [*]const u8,
-    w_row_bytes: usize,
-    y: [*]f32,
-    y_stride: usize,
-    n_rows: usize,
-    chunk_k: usize,
-    first_chunk: bool,
-) void {
-    common.gemmQ8RowLoop(T, quant.q4_k_block_bytes, quant.quant_super_block_elems, xq, w, w_row_bytes, y, y_stride, n_rows, chunk_k, first_chunk, struct {
-        inline fn dot(comptime TT: usize, bp: [*]const u8, b: usize, c_xq: *const [TT]common.XQuantChunk, acc: *[TT]f32) void {
-            const d = common.readF16LE(bp, 0);
-            const dmin = common.readF16LE(bp, 2);
-            const scales = bp[4..16];
-            const qs = bp + 16;
-            const q8_base = b * 8;
-            inline for (0..4) |g| {
-                var sc_lo: u8 = undefined;
-                var m_lo: u8 = undefined;
-                var sc_hi: u8 = undefined;
-                var m_hi: u8 = undefined;
-                quant.getScaleMinK4(g * 2 + 0, scales, &sc_lo, &m_lo);
-                quant.getScaleMinK4(g * 2 + 1, scales, &sc_hi, &m_hi);
-                const raw32: common.V32u = qs[g * 32 ..][0..32].*;
-                const w_lo = raw32 & common.nib_mask_32;
-                const w_hi = raw32 >> common.shift4_32;
-                const d_sc_lo = d * @as(f32, @floatFromInt(sc_lo));
-                const dm_m_lo = -dmin * @as(f32, @floatFromInt(m_lo));
-                const d_sc_hi = d * @as(f32, @floatFromInt(sc_hi));
-                const dm_m_hi = -dmin * @as(f32, @floatFromInt(m_hi));
-                const q8_lo = q8_base + g * 2;
-                const q8_hi = q8_lo + 1;
-                inline for (0..TT) |t| {
-                    const xd_lo = c_xq[t].d[q8_lo];
-                    if (xd_lo != 0.0) {
-                        const dot_lo = common.dotU8I8_32(w_lo, c_xq[t].q[q8_lo]);
-                        acc[t] = @mulAdd(f32, @mulAdd(f32, @floatFromInt(dot_lo), d_sc_lo, @as(f32, @floatFromInt(c_xq[t].sum_i32[q8_lo])) * dm_m_lo), xd_lo, acc[t]);
-                    }
-                    const xd_hi = c_xq[t].d[q8_hi];
-                    if (xd_hi != 0.0) {
-                        const dot_hi = common.dotU8I8_32(w_hi, c_xq[t].q[q8_hi]);
-                        acc[t] = @mulAdd(f32, @mulAdd(f32, @floatFromInt(dot_hi), d_sc_hi, @as(f32, @floatFromInt(c_xq[t].sum_i32[q8_hi])) * dm_m_hi), xd_hi, acc[t]);
-                    }
-                }
-            }
-        }
-    }.dot);
-}
-
 test "gemvQ4_K uniform weights" {
     // 2 rows, k=256 (one super-block per row). d=1.0, dmin=0.0.
     // scales: sc=1 for all 8 group indices, m=0.
@@ -468,52 +416,4 @@ test "fuzz: gemvQ4_K" {
             for (y) |v| try std.testing.expect(std.math.isFinite(v));
         }
     }.f, .{});
-}
-
-test "gemmQ4_K_Q8Chunk matches gemmQ4_KRows within 1% across chunks" {
-    const bpb = quant.q4_k_block_bytes;
-    const bs = quant.quant_super_block_elems;
-    const T = 4;
-    const n_rows = 4;
-    const n_in = 1280; // 1024 full chunk + 256 tail chunk
-    const nb = n_in / bs;
-    const rb = nb * bpb;
-    var prng = std.Random.DefaultPrng.init(0x444B0001);
-    const rng = prng.random();
-
-    var w: [n_rows * rb]u8 = undefined;
-    for (0..n_rows * nb) |bi| {
-        const bp = w[bi * bpb ..][0..bpb];
-        const d: f16 = @floatCast(0.05 + rng.float(f32) * 0.4);
-        const dm: f16 = @floatCast(0.02 + rng.float(f32) * 0.2);
-        std.mem.writeInt(u16, bp[0..2], @bitCast(d), .little);
-        std.mem.writeInt(u16, bp[2..4], @bitCast(dm), .little);
-        for (bp[4..]) |*b| b.* = rng.int(u8);
-    }
-    var x: [T * n_in]f32 = undefined;
-    for (&x) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 2.0;
-
-    var y_ref: [T * n_rows]f32 = undefined;
-    var y_q8: [T * n_rows]f32 = @splat(0.0);
-    gemmQ4_KRows(T, &x, &w, &y_ref, n_rows, n_rows, n_in);
-
-    var k_off: usize = 0;
-    while (k_off < n_in) {
-        const chunk_k = @min(common.max_q8_chunk_blocks * common.q8_input_block_elems, n_in - k_off);
-        var xq: [T]common.XQuantChunk = undefined;
-        for (0..T) |t| try std.testing.expect(common.quantizeXToQ8Chunk(x[t * n_in + k_off ..].ptr, chunk_k, &xq[t]));
-        const b_off = k_off / bs;
-        gemmQ4_K_Q8Chunk(T, &xq, w[b_off * bpb ..].ptr, rb, &y_q8, n_rows, n_rows, chunk_k, k_off == 0);
-        k_off += chunk_k;
-    }
-
-    var err_sq: f64 = 0.0;
-    var ref_sq: f64 = 0.0;
-    for (0..T * n_rows) |i| {
-        const diff: f64 = @as(f64, y_q8[i]) - @as(f64, y_ref[i]);
-        err_sq += diff * diff;
-        ref_sq += @as(f64, y_ref[i]) * @as(f64, y_ref[i]);
-    }
-    try std.testing.expect(ref_sq > 0.0);
-    try std.testing.expect(@sqrt(err_sq / ref_sq) < 0.01);
 }

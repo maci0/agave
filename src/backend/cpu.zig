@@ -566,11 +566,9 @@ const Q8GemmEntry = struct {
 };
 
 const q8_gemm_table = [_]Q8GemmEntry{
-    .{ .dtype = .q8_0, .block_k = 32, .block_bytes = quant.q8_0_block_bytes, .mod = gemv_q8_0_k, .fn_name = "gemmQ8_0_Q8Chunk" },
-    .{ .dtype = .q4_0, .block_k = 32, .block_bytes = quant.q4_0_block_bytes, .mod = gemv_q4_0_k, .fn_name = "gemmQ4_0_Q8Chunk" },
-    .{ .dtype = .q4_k, .block_k = 256, .block_bytes = quant.q4_k_block_bytes, .mod = gemv_q4_k_k, .fn_name = "gemmQ4_K_Q8Chunk" },
+    // On Haswell-EP, dual-port FMA tiled GEMM beats single-port vpmaddubsw/vpmaddwd
+    // on q8_0/q4_0/q4_k/q6_k; only q5_k wins from hoisting its 5th-bit unpack.
     .{ .dtype = .q5_k, .block_k = 256, .block_bytes = quant.q5_k_block_bytes, .mod = gemv_q5_k_k, .fn_name = "gemmQ5_K_Q8Chunk" },
-    .{ .dtype = .q6_k, .block_k = 256, .block_bytes = quant.q6_k_block_bytes, .mod = gemv_q6_k_k, .fn_name = "gemmQ6_K_Q8Chunk" },
 };
 
 fn canUseQ8Gemm(dtype: DType, n_out: usize, n_in: usize) bool {
