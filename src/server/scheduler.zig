@@ -217,6 +217,11 @@ pub const Request = struct {
     /// Count of handlers parked or about to park on `notify_seq`. Skips the
     /// `futexWake` syscall when no handler is waiting.
     notify_waiters: std.atomic.Value(u32) = .init(0),
+    /// True once `notify` has fired after `is_finished` or `is_cancelled`
+    /// was observed by the scheduler. Prevents a second `futexWake` on
+    /// `notify_seq` when the next `step()` drains the request.
+    /// Scheduler-thread only.
+    terminal_notified: bool = false,
 
     /// Fill `sampler` from current sampling fields. Call after configuring
     /// temperature/bias/penalties, not on the token loop.
@@ -247,6 +252,14 @@ pub const Request = struct {
         if (self.notify_waiters.load(.seq_cst) > 0) {
             io.futexWake(u32, &self.notify_seq.raw, std.math.maxInt(u32));
         }
+    }
+
+    /// Wake handlers waiting on `notify_seq` for a terminal state transition
+    /// at most once. Scheduler-thread only.
+    fn notifyTerminal(self: *Request, io: Io) void {
+        if (self.terminal_notified) return;
+        self.terminal_notified = true;
+        self.notify(io);
     }
 
     /// Block until `notify_seq` advances past `seen_seq.*`, updating `seen_seq.*`.
@@ -339,7 +352,7 @@ fn timeoutRequest(req: *Request, now: i64, timeout_sec: u32, metrics: *Metrics, 
     std.log.warn("req={d} timed out after {d}s (limit {d}s), cancelling", .{ req.id, elapsed, timeout_sec });
     req.is_timed_out.store(true, .release);
     req.is_cancelled.store(true, .release);
-    req.notify(io);
+    req.notifyTerminal(io);
     metrics.recordTimeout();
 }
 
@@ -677,7 +690,9 @@ pub const RequestManager = struct {
             try self.waiting.append(self.allocator, req);
             self.queue_dirty = true;
         }
-        self.wakeWork();
+        // Do not wake here: sampling_ready is still false, so the scheduler
+        // cannot admit this request yet. Callers wake via wake() once sampling
+        // is published (configureSchedulerSampling).
         return req;
     }
 
@@ -765,7 +780,7 @@ pub const RequestManager = struct {
         if (model.selectKvSlot(req.kv_slot)) return true;
         std.log.err("req={d} could not select KV slot {d}; cancelling rather than sharing another request's cache", .{ req.id, req.kv_slot });
         req.is_cancelled.store(true, .release);
-        req.notify(io);
+        req.notifyTerminal(io);
         return false;
     }
 
@@ -812,7 +827,7 @@ pub const RequestManager = struct {
                     self.running_dirty = true;
                     self.completed_total += 1;
                     // Notify before publishing scheduler_done so req stays alive across futexWake.
-                    req.notify(self.io);
+                    req.notifyTerminal(self.io);
                     req.scheduler_done.store(true, .seq_cst);
                     released_done = true;
                 } else if (req.is_cancelled.load(.acquire)) {
@@ -821,7 +836,7 @@ pub const RequestManager = struct {
                     _ = self.running.swapRemove(i);
                     self.running_dirty = true;
                     self.cancelled_total += 1;
-                    req.notify(self.io);
+                    req.notifyTerminal(self.io);
                     req.scheduler_done.store(true, .seq_cst);
                     released_done = true;
                 } else {
@@ -839,7 +854,7 @@ pub const RequestManager = struct {
                     _ = self.waiting.swapRemove(j);
                     self.cancelled_total += 1;
                     self.queue_dirty = true;
-                    req_w.notify(self.io);
+                    req_w.notifyTerminal(self.io);
                     req_w.scheduler_done.store(true, .seq_cst);
                     released_done = true;
                 } else {
@@ -898,7 +913,7 @@ pub const RequestManager = struct {
                         self.waiting.append(self.allocator, candidate) catch {
                             std.log.err("req={d} OOM re-queuing after batch-fill failure, cancelling", .{candidate.id});
                             candidate.is_cancelled.store(true, .release);
-                            candidate.notify(self.io);
+                            candidate.notifyTerminal(self.io);
                             candidate.scheduler_done.store(true, .seq_cst);
                             released_done = true;
                         };
@@ -1059,7 +1074,7 @@ pub const RequestManager = struct {
                 const greedy = model.forward(req.last_token_id) catch |err| {
                     std.log.err("req={d} forward failed: {}", .{ req.id, err });
                     req.is_cancelled.store(true, .release);
-                    req.notify(self.io);
+                    req.notifyTerminal(self.io);
                     continue;
                 };
                 const next_token = sampleNextToken(req, model, greedy);
@@ -1072,6 +1087,9 @@ pub const RequestManager = struct {
                 if (req.is_cancelled.load(.acquire)) continue;
 
                 req.appendToken(next_token, eog_ids);
+                if (req.is_finished.load(.acquire) or req.is_cancelled.load(.acquire)) {
+                    req.terminal_notified = true;
+                }
                 req.notify(self.io);
 
                 // On completion: RadixTree insert (prefix bookkeeping for
@@ -1110,7 +1128,7 @@ pub const RequestManager = struct {
                     _ = model.forward(self.bos_token_id) catch |err| {
                         std.log.err("req={d} BOS forward failed: {}", .{ req.id, err });
                         req.is_cancelled.store(true, .release);
-                        req.notify(self.io);
+                        req.notifyTerminal(self.io);
                         break :prefill;
                     };
                 }
@@ -1124,7 +1142,7 @@ pub const RequestManager = struct {
                     last_token = model.forward(req.prompt_tokens_slice[req.prefill_pos]) catch |err| {
                         std.log.err("req={d} prefill failed: {}", .{ req.id, err });
                         req.is_cancelled.store(true, .release);
-                        req.notify(self.io);
+                        req.notifyTerminal(self.io);
                         break;
                     };
                     req.prefill_pos += 1;
@@ -1141,6 +1159,9 @@ pub const RequestManager = struct {
                     const first = sampleNextToken(req, model, last_token);
                     req.last_token_id = first;
                     req.appendToken(first, eog_ids);
+                    if (req.is_finished.load(.acquire) or req.is_cancelled.load(.acquire)) {
+                        req.terminal_notified = true;
+                    }
                     req.notify(self.io);
                 }
             }
@@ -1220,12 +1241,12 @@ fn drainForShutdown(manager: *RequestManager) void {
         for (manager.running.items) |req| {
             req.is_cancelled.store(true, .release);
             // Notify before publishing scheduler_done so req stays alive across futexWake.
-            req.notify(manager.io);
+            req.notifyTerminal(manager.io);
             req.scheduler_done.store(true, .seq_cst);
         }
         for (manager.waiting.items) |req| {
             req.is_cancelled.store(true, .release);
-            req.notify(manager.io);
+            req.notifyTerminal(manager.io);
             req.scheduler_done.store(true, .seq_cst);
         }
         // Drop the pointers without dereferencing: handlers that already saw both

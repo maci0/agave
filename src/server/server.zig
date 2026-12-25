@@ -5,9 +5,10 @@
 //! /v1/chat (built-in web UI), /v1/chat/regenerate, /v1/tokenize, /v1/detokenize,
 //! /health, /ready, and /metrics.
 //! Supports both synchronous JSON responses and SSE streaming.
-//! Uses `Io.net` with per-connection threads; inference is mutex-serialized.
+//! Uses `Io.net` with a bounded worker pool; inference is mutex-serialized.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
@@ -2810,45 +2811,37 @@ fn sendSseHeaders(stream: http.TcpStream) bool {
 
 const rate_limit_fallback = "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_exceeded\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}";
 
+/// Send a JSON response with a `Retry-After` header, coalescing header and
+/// body into one write syscall when they fit in `hdr_buf_size`.
+fn sendRetryResponse(
+    stream: http.TcpStream,
+    comptime status: []const u8,
+    body: []const u8,
+    retry_after: u32,
+    comptime label: []const u8,
+) void {
+    var hdr_buf: [hdr_buf_size]u8 = undefined;
+    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 " ++ status ++ "\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
+        // Always respond, a hung client is worse than a response without Retry-After.
+        std.log.warn("req={d} " ++ label ++ " header format failed, using fallback", .{log_request_id});
+        sendResponse(stream, status, "application/json", body);
+        return;
+    };
+    writeHeaderAndBody(stream, hdr, body, label);
+}
+
 /// Send 429 Too Many Requests with Retry-After header.
 fn send429(stream: http.TcpStream, retry_after: u32) void {
     g_server.metrics.recordRateLimit();
     std.log.warn("req={d} rate limited (retry_after={d}s)", .{ log_request_id, retry_after });
     var buf: [error_body_buf_size]u8 = undefined;
     const body = std.mem.print(&buf, "{{\"error\":{{\"message\":\"Rate limit exceeded. Retry after {d} seconds.\",\"type\":\"rate_limit_exceeded\",\"param\":null,\"code\":\"rate_limit_exceeded\"}}}}", .{retry_after}) catch rate_limit_fallback;
-    var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
-        // Always respond, a hung client is worse than a response without Retry-After.
-        std.log.warn("req={d} 429 header format failed, using fallback", .{log_request_id});
-        sendResponse(stream, "429 Too Many Requests", "application/json", body);
-        return;
-    };
-    stream.writeAll(hdr) catch |err| {
-        std.log.warn("req={d} 429 write failed (headers): {}", .{ log_request_id, err });
-        return;
-    };
-    stream.writeAll(body) catch |err| {
-        std.log.warn("req={d} 429 write failed (body): {}", .{ log_request_id, err });
-        return;
-    };
+    sendRetryResponse(stream, "429 Too Many Requests", body, retry_after, "429");
 }
 
 /// Send 503 with Retry-After (connection capacity / spawn failure).
 fn send503Retry(stream: http.TcpStream, body: []const u8, retry_after: u32) void {
-    var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
-        std.log.warn("req={d} 503 header format failed, using fallback", .{log_request_id});
-        sendResponse(stream, "503 Service Unavailable", "application/json", body);
-        return;
-    };
-    stream.writeAll(hdr) catch |err| {
-        std.log.warn("req={d} 503 write failed (headers): {}", .{ log_request_id, err });
-        return;
-    };
-    stream.writeAll(body) catch |err| {
-        std.log.warn("req={d} 503 write failed (body): {}", .{ log_request_id, err });
-        return;
-    };
+    sendRetryResponse(stream, "503 Service Unavailable", body, retry_after, "503");
 }
 
 // ── Request handler ─────────────────────────────────────────────
@@ -4806,7 +4799,7 @@ fn snapshotBeforeDeletion() void {
 /// otherwise steps the conversation must run through `claimIdempotencyKey`
 /// first; otherwise it silently loses its retry protection.
 fn handleChatCommand(cmd: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, cmd, "/clear")) {
+    if (std.mem.eql(u8, cmd, "/clear") or std.mem.eql(u8, cmd, "/reset")) {
         snapshotBeforeDeletion();
         {
             g_server.mutex.lockUncancelable(g_server.io);
@@ -4814,30 +4807,10 @@ fn handleChatCommand(cmd: []const u8) ?[]const u8 {
             g_server.resetConversationKv();
             if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
         }
-        if (!g_server.persistConversations()) {
-            if (ngram_mod.global_pool) |*pool| pool.clear();
-            std.log.info("req={d} chat command /clear", .{log_request_id});
-            return persist_error_page;
-        }
+        const persisted = g_server.persistConversations();
         if (ngram_mod.global_pool) |*pool| pool.clear();
-        std.log.info("req={d} chat command /clear", .{log_request_id});
-        return "<div class=\"msg assistant\" data-tokens=\"0\" data-time=\"0\" data-tps=\"0\">Conversation cleared.</div>";
-    }
-    if (std.mem.eql(u8, cmd, "/reset")) {
-        snapshotBeforeDeletion();
-        {
-            g_server.mutex.lockUncancelable(g_server.io);
-            defer g_server.mutex.unlock(g_server.io);
-            g_server.resetConversationKv();
-            if (g_server.getActiveConv()) |conv| conv.clearMessages(g_server.allocator);
-        }
-        if (!g_server.persistConversations()) {
-            if (ngram_mod.global_pool) |*pool| pool.clear();
-            std.log.info("req={d} chat command /reset", .{log_request_id});
-            return persist_error_page;
-        }
-        if (ngram_mod.global_pool) |*pool| pool.clear();
-        std.log.info("req={d} chat command /reset", .{log_request_id});
+        std.log.info("req={d} chat command {s}", .{ log_request_id, cmd });
+        if (!persisted) return persist_error_page;
         return "<div class=\"msg assistant\" data-tokens=\"0\" data-time=\"0\" data-tps=\"0\">Conversation cleared.</div>";
     }
     if (std.mem.eql(u8, cmd, "/model")) {
@@ -6314,21 +6287,7 @@ fn sendAnthropic429(stream: http.TcpStream, retry_after: u32) void {
     std.log.warn("req={d} anthropic rate limited (retry_after={d}s)", .{ log_request_id, retry_after });
     var buf: [error_body_buf_size]u8 = undefined;
     const body = std.mem.print(&buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded. Retry after {d} seconds.\"}}}}", .{retry_after}) catch anthropic_rate_limit_fallback;
-    var hdr_buf: [hdr_buf_size]u8 = undefined;
-    const hdr = std.mem.print(&hdr_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nRetry-After: {d}\r\nX-Request-Id: {d}\r\n{s}" ++ http.security_headers ++ "Connection: close\r\n\r\n", .{ body.len, retry_after, log_request_id, http.corsHeaders() }) catch {
-        // Always respond, a hung client is worse than a response without Retry-After.
-        std.log.warn("req={d} anthropic 429 header format failed, using fallback", .{log_request_id});
-        sendResponse(stream, "429 Too Many Requests", "application/json", body);
-        return;
-    };
-    stream.writeAll(hdr) catch |err| {
-        std.log.warn("req={d} anthropic 429 write failed (headers): {}", .{ log_request_id, err });
-        return;
-    };
-    stream.writeAll(body) catch |err| {
-        std.log.warn("req={d} anthropic 429 write failed (body): {}", .{ log_request_id, err });
-        return;
-    };
+    sendRetryResponse(stream, "429 Too Many Requests", body, retry_after, "anthropic 429");
 }
 
 /// Send an SSE event with both event type and data (Anthropic streaming format).
@@ -7822,19 +7781,153 @@ fn readHttpRequestLazy(
     } };
 }
 
-fn handleConnection(stream: http.TcpStream) void {
-    // Set read/write timeouts to prevent slow loris attacks, without this,
-    // stream.read()/writeAll() block indefinitely and an attacker can exhaust
-    // all max_concurrent_connections slots with incomplete requests or stalled reads.
+const conn_pool_cap: usize = max_concurrent_connections;
+
+/// Apply read/write socket timeouts to prevent slowloris attacks.
+fn setSocketTimeouts(fd: std.posix.fd_t) void {
     const timeout = std.posix.timeval{ .sec = connection_read_timeout_sec, .usec = 0 };
-    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
         std.log.warn("failed to set connection read timeout: {}", .{err});
     };
-    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout)) catch |err| {
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout)) catch |err| {
         std.log.warn("failed to set connection write timeout: {}", .{err});
     };
+}
 
-    // active_connections already incremented by accept loop before thread spawn.
+/// Bounded, lazily spawned pool of HTTP connection handler threads.
+/// Idle workers sleep on `queue_gen` via futex (zero periodic wakeups).
+/// `submit` and `shutdownAndJoin` are called only from the accept thread.
+const ConnPool = struct {
+    io: Io,
+    mutex: Mutex = .init,
+    queue: [conn_pool_cap]http.TcpStream = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    idle_workers: usize = 0,
+    shutdown: std.atomic.Value(bool) = .init(false),
+    queue_gen: std.atomic.Value(u32) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
+    threads: [conn_pool_cap]?std.Thread = @splat(null),
+    thread_count: usize = 0,
+
+    fn init(io: Io) ConnPool {
+        return .{ .io = io };
+    }
+
+    fn workerLoop(self: *ConnPool) void {
+        while (true) {
+            const stream = self.pop() orelse return;
+            handleConnection(stream);
+        }
+    }
+
+    fn pop(self: *ConnPool) ?http.TcpStream {
+        while (true) {
+            var gen: u32 = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.count > 0) {
+                    const stream = self.queue[self.head];
+                    self.head = (self.head + 1) % conn_pool_cap;
+                    self.count -= 1;
+                    return stream;
+                }
+                if (self.shutdown.load(.acquire)) return null;
+                gen = self.queue_gen.load(.seq_cst);
+                _ = self.waiters.fetchAdd(1, .seq_cst);
+                self.idle_workers += 1;
+            }
+            defer {
+                self.mutex.lockUncancelable(self.io);
+                self.idle_workers -= 1;
+                self.mutex.unlock(self.io);
+                _ = self.waiters.fetchSub(1, .release);
+            }
+            if (!self.shutdown.load(.seq_cst) and self.queue_gen.load(.seq_cst) == gen) {
+                self.io.futexWaitUncancelable(u32, &self.queue_gen.raw, gen);
+            }
+        }
+    }
+
+    /// Enqueue `stream` and wake an idle worker or lazily spawn one up to `conn_pool_cap`.
+    /// Returns false if the queue is full or no worker is available to take `stream`
+    /// (caller still owns `stream` and must respond 503 and close it).
+    fn submit(self: *ConnPool, stream: http.TcpStream) bool {
+        var should_wake = false;
+        var need_spawn = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.count >= conn_pool_cap or self.shutdown.load(.acquire)) return false;
+            self.queue[self.tail] = stream;
+            self.tail = (self.tail + 1) % conn_pool_cap;
+            self.count += 1;
+            if (self.idle_workers > 0) {
+                should_wake = true;
+                _ = self.queue_gen.fetchAdd(1, .seq_cst);
+            }
+            if (self.idle_workers < self.count and self.thread_count < conn_pool_cap) {
+                need_spawn = true;
+            }
+        }
+        if (should_wake and self.waiters.load(.seq_cst) > 0) {
+            self.io.futexWake(u32, &self.queue_gen.raw, 1);
+        }
+        if (need_spawn) {
+            const thread = std.Thread.spawn(.{}, ConnPool.workerLoop, .{self}) catch |err| {
+                std.log.err("Failed to spawn connection handler thread: {}", .{err});
+                if (should_wake) return true;
+                // Roll back only if no existing worker already popped this connection.
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.count > 0) {
+                    const last = if (self.tail == 0) conn_pool_cap - 1 else self.tail - 1;
+                    if (self.queue[last].handle == stream.handle) {
+                        self.tail = last;
+                        self.count -= 1;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            self.threads[self.thread_count] = thread;
+            self.thread_count += 1;
+        }
+        return true;
+    }
+
+    /// Signal shutdown, wake all idle workers, and join every spawned thread.
+    /// Idempotent so it can run explicitly after drain and again via `defer`.
+    fn shutdownAndJoin(self: *ConnPool) void {
+        if (self.thread_count == 0 and self.shutdown.load(.acquire)) return;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.shutdown.store(true, .seq_cst);
+            _ = self.queue_gen.fetchAdd(1, .seq_cst);
+        }
+        self.io.futexWake(u32, &self.queue_gen.raw, std.math.maxInt(u32));
+        var i: usize = 0;
+        while (i < self.thread_count) : (i += 1) {
+            if (self.threads[i]) |t| {
+                t.join();
+                self.threads[i] = null;
+            }
+        }
+        self.thread_count = 0;
+    }
+};
+
+fn handleConnection(stream: http.TcpStream) void {
+    // On Linux, accepted sockets inherit SO_RCVTIMEO/SO_SNDTIMEO from listen_fd
+    // via sk_clone_lock; set them per connection on other platforms.
+    if (builtin.target.os.tag != .linux) {
+        setSocketTimeouts(stream.handle);
+    }
+
+    // active_connections already incremented by accept loop before pool submit.
     defer {
         _ = g_server.metrics.active_connections.fetchSub(1, .release);
         stream.close();
@@ -7850,14 +7943,15 @@ fn handleConnection(stream: http.TcpStream) void {
         if (heap_body_written > 0) @memset(b[0..heap_body_written], 0);
         g_server.allocator.free(b);
     };
-    // Assign the correlation ID before any log so socket-option failures
-    // can be grepped with the same req=N as the rest of the request.
+    // Assign the correlation ID and reset per-request threadlocals so reused
+    // worker threads never carry state across connections.
     log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
     log_client_rid_len = 0;
     log_idem_token = 0;
     log_idem_owner = Idempotency.anonymous_owner;
     log_idem_presented_owner = Idempotency.anonymous_owner;
     log_idem_route_len = 0;
+    clearPendingVision();
     // One request per connection, and every response says `Connection:
     // close`. Reuse would need length framing on SSE responses and a carry
     // for bytes read beyond the request (pipelining).
@@ -8152,6 +8246,13 @@ pub fn run(config: ServerConfig) !void {
         return error.ListenError;
     };
     defer tcp.deinit(io);
+    // On Linux, sk_clone_lock copies SO_RCVTIMEO/SO_SNDTIMEO from the listening
+    // socket to every accepted socket, skipping 2 setsockopt calls/request.
+    // The accept loop polls with timeout=-1 before accept() and handles
+    // WouldBlock, so idle wakeups stay zero.
+    if (builtin.target.os.tag == .linux) {
+        setSocketTimeouts(tcp.socket.handle);
+    }
 
     // Self-pipe wakes poll() immediately on SIGINT/SIGTERM without a periodic
     // accept timeout (std.posix.poll restarts on EINTR).
@@ -8227,7 +8328,13 @@ pub fn run(config: ServerConfig) !void {
         std.posix.sigaction(std.posix.SIG.INT, &old_int, null);
     }
 
-    // Accept loop, each connection handled on its own thread.
+    // Bounded lazy worker pool; idle workers park on futex with zero wakeups.
+    // Declared after signal-handler restore and shutdown_pipe defers so any
+    // exit joins workers before server state unwinds.
+    var conn_pool = ConnPool.init(io);
+    defer conn_pool.shutdownAndJoin();
+
+    // Accept loop dispatches each connection to the bounded worker pool.
     // Reject new connections when at the concurrency limit to prevent resource exhaustion.
     // Exit loop when graceful shutdown is requested via shutdown_pipe.
     var poll_fds = [2]std.posix.pollfd{
@@ -8269,17 +8376,15 @@ pub fn run(config: ServerConfig) !void {
             stream.close();
             continue;
         }
-        const thread = std.Thread.spawn(.{}, handleConnection, .{stream}) catch |err| {
+        if (!conn_pool.submit(stream)) {
             _ = g_server.metrics.active_connections.fetchSub(1, .release);
             log_request_id = g_server.request_counter.fetchAdd(1, .monotonic);
             g_server.metrics.recordRequest();
             g_server.metrics.recordFailure();
-            std.log.err("Failed to spawn connection handler thread: {}", .{err});
             send503Retry(stream, spawn_fail_503_body, capacity_retry_after_sec);
             stream.close();
             continue;
-        };
-        thread.detach();
+        }
     }
 
     // Log shutdown (signal handler cannot safely log, do it here)
@@ -8308,7 +8413,7 @@ pub fn run(config: ServerConfig) !void {
     while (g_server.metrics.active_connections.load(.acquire) > 0) {
         const elapsed = milliTimestamp() - drain_start;
         if (elapsed > drain_timeout_ms and !drain_warned) {
-            // Detached handler threads still use g_server (stack Server in run()).
+            // Worker threads still use g_server (stack Server in run()).
             // Freeing conversations / prefix IDs while they run is a use-after-free.
             // Keep waiting; connection read timeouts and the cancelled scheduler
             // make in-flight handlers exit.
@@ -8320,6 +8425,9 @@ pub fn run(config: ServerConfig) !void {
         }
         sleepNs(drain_poll_interval_ms * std.time.ns_per_ms);
     }
+
+    // Wake and join all pooled workers before freeing server state.
+    conn_pool.shutdownAndJoin();
 
     // Free conversation storage under mutex. Handlers have all exited
     // (active_connections == 0), so they cannot still be reading these.
@@ -10284,11 +10392,12 @@ test "fuzz: all server functions" {
                 }
             }
 
-            // http.HttpReadResult union: verify layout at comptime
+            // LazyReadResult union: verify layout at comptime
             comptime {
-                _ = @as(?http.HttpReadResult, null);
-                _ = http.HttpReadResult{ .malformed = "" };
-                _ = http.HttpReadResult{ .body_too_large = "" };
+                _ = @as(?LazyReadResult, null);
+                _ = LazyReadResult{ .malformed = "" };
+                _ = LazyReadResult{ .body_too_large = "" };
+                _ = LazyReadResult{ .oom = 0 };
             }
 
             // splitPathQuery + extractQueryParam, untrusted request-target / query string
@@ -10391,7 +10500,7 @@ test "fuzz: all server functions" {
     }.f, .{});
 }
 
-test "fuzz: http.readHttpRequest over socket" {
+test "fuzz: readHttpRequestLazy over socket" {
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
             // Build the raw request bytes sent by the "client".
@@ -10418,7 +10527,7 @@ test "fuzz: http.readHttpRequest over socket" {
             }
             const payload = payload_buf[0..payload_len];
 
-            // AF_UNIX socketpair so readHttpRequest sees EOF after the payload:
+            // AF_UNIX socketpair so readHttpRequestLazy sees EOF after the payload:
             // reads return 0 instead of blocking, so no iteration can hang.
             var fds: [2]std.posix.fd_t = undefined;
             if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return;
@@ -10430,32 +10539,38 @@ test "fuzz: http.readHttpRequest over socket" {
             client.writeAll(payload) catch {};
             _ = std.c.shutdown(fds[0], std.posix.SHUT.WR);
 
-            // Deliberately small buffer: oversized Content-Length must land in
-            // `.body_too_large`, exercising that branch without a 1 MB array.
-            var read_buf: [256]u8 = undefined;
-            switch (http.readHttpRequest(conn, &read_buf, max_request_body_size)) {
+            var hdr_buf: [http_header_buf_size]u8 = undefined;
+            var hdr_read: usize = 0;
+            var heap_body: ?[]u8 = null;
+            var heap_body_written: usize = 0;
+            defer if (heap_body) |b| std.testing.allocator.free(b);
+            switch (readHttpRequestLazy(conn, std.testing.allocator, &hdr_buf, &hdr_read, &heap_body, &heap_body_written, max_request_body_size)) {
                 .ok => |req| {
                     // Pair assertion across the trust boundary: the declared
                     // Content-Length must equal the delivered body byte count.
                     try std.testing.expectEqual(http.parseContentLength(req.headers).?, req.body.len);
-                    // Every parsed slice must live inside the read buffer.
-                    // Empty slices may be static literals, only check real ones.
-                    const slices = [_][]const u8{ req.method, req.path, req.query, req.headers, req.body };
-                    for (slices) |s| {
+                    // Header slices must live inside the received portion of hdr_buf.
+                    const hdr_slices = [_][]const u8{ req.method, req.path, req.query, req.headers };
+                    for (hdr_slices) |s| {
                         if (s.len == 0) continue;
-                        try std.testing.expect(@intFromPtr(s.ptr) >= @intFromPtr(&read_buf));
-                        try std.testing.expect(@intFromPtr(s.ptr) + s.len <= @intFromPtr(&read_buf) + read_buf.len);
+                        try std.testing.expect(@intFromPtr(s.ptr) >= @intFromPtr(&hdr_buf));
+                        try std.testing.expect(@intFromPtr(s.ptr) + s.len <= @intFromPtr(&hdr_buf) + hdr_read);
+                    }
+                    // Body lives in heap_body when heap-allocated, else in hdr_buf.
+                    if (req.body.len > 0) {
+                        if (heap_body) |b| {
+                            try std.testing.expect(@intFromPtr(req.body.ptr) >= @intFromPtr(b.ptr));
+                            try std.testing.expect(@intFromPtr(req.body.ptr) + req.body.len <= @intFromPtr(b.ptr) + b.len);
+                        } else {
+                            try std.testing.expect(@intFromPtr(req.body.ptr) >= @intFromPtr(&hdr_buf));
+                            try std.testing.expect(@intFromPtr(req.body.ptr) + req.body.len <= @intFromPtr(&hdr_buf) + hdr_read);
+                        }
                     }
                     // The request-target is split on spaces before path/query exist.
                     try std.testing.expect(std.mem.findScalar(u8, req.path, ' ') == null);
                 },
-                // Both are valid outcomes for arbitrary input.
-                .malformed => {},
-                .body_too_large => {},
-                // EOF after a partial payload is the common fuzz outcome.
-                .connection_closed => {},
-                // EPIPE/reset from the socketpair teardown race.
-                .read_error => {},
+                // Valid outcomes for arbitrary input.
+                .malformed, .body_too_large, .connection_closed, .read_error, .oom => {},
             }
         }
     }.f, .{});

@@ -381,27 +381,6 @@ pub fn extractQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Result of reading an HTTP request, distinguishes malformed requests from
-/// oversized bodies so the caller can return the correct status code.
-/// Connection failures (`connection_closed`, `read_error`) are kept separate
-/// from `malformed` so logs and client-error metrics do not blame the request
-/// content when the peer vanished before sending a complete request.
-pub const HttpReadResult = union(enum) {
-    ok: HttpRequest,
-    /// Request line or headers were unreadable. Payload is the request path
-    /// when the request line parsed, "" otherwise, so the caller can pick the
-    /// error envelope of the route the client addressed.
-    malformed: []const u8,
-    /// Payload is the request path, so an oversized body to `/v1/messages`
-    /// still gets the Anthropic error shape.
-    body_too_large: []const u8,
-    /// Peer closed the connection before a complete request arrived
-    /// (probes, port scans, health checks dialing the raw port).
-    connection_closed,
-    /// Socket read failed (timeout or reset) before a complete request arrived.
-    read_error,
-};
-
 /// Check whether a given header name is present in raw HTTP headers.
 pub fn hasHeader(headers: []const u8, name: []const u8) bool {
     var iter = std.mem.splitSequence(u8, headers, "\r\n");
@@ -436,65 +415,6 @@ pub fn parseContentLength(headers: []const u8) ?usize {
         }
     }
     return found orelse 0;
-}
-
-/// Read a complete HTTP/1.1 request from a TCP stream. Returns `.malformed`
-/// on parse errors, `.connection_closed`/`.read_error` when the peer vanished
-/// or the socket failed before a complete request arrived, `.body_too_large`
-/// when Content-Length exceeds `max_body` (RFC 7231 §6.5.11).
-/// Both failure variants carry the request path (empty when the request line
-/// did not parse) so the caller can answer in the addressed route's envelope.
-pub fn readHttpRequest(stream: TcpStream, buf: []u8, max_body: usize) HttpReadResult {
-    var total: usize = 0;
-    var hdr_end: usize = undefined;
-
-    // Read until we have complete headers (\r\n\r\n).
-    // Scan only the newly-received region (plus 3-byte overlap for split boundary).
-    while (total < buf.len) {
-        const n = stream.read(buf[total..]) catch return .read_error;
-        if (n == 0) return .connection_closed;
-        const scan_start = if (total >= 3) total - 3 else 0;
-        total += n;
-        if (std.mem.find(u8, buf[scan_start..total], "\r\n\r\n")) |pos| {
-            hdr_end = scan_start + pos;
-            break;
-        }
-    } else return .{ .malformed = "" };
-
-    // Parse request line: "GET /path HTTP/1.1"
-    const req_line_end = std.mem.find(u8, buf[0..hdr_end], "\r\n") orelse return .{ .malformed = "" };
-    const req_line = buf[0..req_line_end];
-    const parsed_line = parseRequestLine(req_line) orelse return .{ .malformed = "" };
-    const method = parsed_line.method;
-    const path = parsed_line.path;
-    const query = parsed_line.query;
-    const version = parsed_line.version;
-
-    // Parse Content-Length (null = duplicate headers, reject per RFC 7230)
-    const headers = buf[req_line_end + 2 .. hdr_end];
-
-    // Reject Transfer-Encoding, this server only supports identity encoding.
-    // Accepting chunked requests without parsing them enables HTTP request
-    // smuggling (CWE-444) when behind a reverse proxy.
-    if (hasHeader(headers, "transfer-encoding")) return .{ .malformed = path };
-
-    const content_length = parseContentLength(headers) orelse return .{ .malformed = path };
-    const body_start = hdr_end + 4;
-
-    // Read remaining body bytes if needed
-    if (content_length > 0) {
-        if (content_length > max_body) return .{ .body_too_large = path };
-        const body_end = std.math.add(usize, body_start, content_length) catch return .{ .body_too_large = path };
-        if (body_end > buf.len) return .{ .body_too_large = path };
-        while (total < body_end) {
-            const n = stream.read(buf[total..body_end]) catch return .read_error;
-            if (n == 0) return .connection_closed;
-            total += n;
-        }
-        return .{ .ok = .{ .method = method, .path = path, .query = query, .headers = headers, .body = buf[body_start..body_end], .version = version } };
-    }
-
-    return .{ .ok = .{ .method = method, .path = path, .query = query, .headers = headers, .body = "", .version = version } };
 }
 
 /// Security headers without Cache-Control. API/SSE/error responses append
