@@ -853,51 +853,6 @@ const gguf_hf_toplevel_map = [_]struct { []const u8, []const u8 }{
     .{ "output_hc_scale.", "hc_head_scale." },
 };
 
-/// Translate a GGUF-style tensor name to HuggingFace-style using a given prefix.
-/// Returns the translated name written into `buf`, or null if no mapping exists.
-/// For top-level tensors, returns only the FIRST matching translation;
-/// use `GgufHfNameIter` to iterate all alternatives.
-fn ggufToHfName(name: []const u8, buf: *[name_buf_size]u8, prefix: []const u8) ?[]const u8 {
-    // Top-level tensors (table-driven)
-    for (gguf_hf_toplevel_map) |entry| {
-        if (std.mem.startsWith(u8, name, entry[0])) {
-            const attr = name[entry[0].len..];
-            return std.mem.print(buf, "{s}{s}{s}", .{ prefix, entry[1], attr }) catch null;
-        }
-    }
-
-    // Layer tensors: "blk.{i}.{component}.{attr}"
-    if (std.mem.startsWith(u8, name, "blk.")) {
-        const rest = name["blk.".len..];
-        const dot1 = std.mem.findScalar(u8, rest, '.') orelse return null;
-        const layer_str = rest[0..dot1];
-        const suffix = rest[dot1 + 1 ..]; // e.g. "attn_q.weight"
-        const dot2 = std.mem.findScalar(u8, suffix, '.') orelse {
-            // No attribute suffix (e.g., "ssm_a" → "linear_attn.A_log")
-            for (gguf_hf_layer_map) |mapping| {
-                if (std.mem.eql(u8, suffix, mapping[0])) {
-                    return std.mem.print(buf, "{s}layers.{s}.{s}", .{ prefix, layer_str, mapping[1] }) catch null;
-                }
-            }
-            return null;
-        };
-        const component = suffix[0..dot2]; // e.g. "attn_q"
-        const attr = suffix[dot2 + 1 ..]; // e.g. "weight"
-
-        // Special case: ssm_dt.bias → linear_attn.dt_bias (HF uses underscore, not dot)
-        if (std.mem.eql(u8, component, "ssm_dt") and std.mem.eql(u8, attr, "bias")) {
-            return std.mem.print(buf, "{s}layers.{s}.linear_attn.dt_bias", .{ prefix, layer_str }) catch null;
-        }
-
-        for (gguf_hf_layer_map) |mapping| {
-            if (std.mem.eql(u8, component, mapping[0])) {
-                return std.mem.print(buf, "{s}layers.{s}.{s}.{s}", .{ prefix, layer_str, mapping[1], attr }) catch null;
-            }
-        }
-    }
-    return null;
-}
-
 /// Iterator over all possible GGUF→HF name translations for a layer tensor.
 /// Handles components with multiple HF mappings (e.g., ffn_gate_inp → mlp.router, mlp.gate).
 const GgufHfNameIter = struct {
@@ -2593,6 +2548,58 @@ fn parseConfigJson(
     _ = try parseConfigObject(allocator, json, 0, meta, owned, false, 0);
 }
 
+/// Parse a JSON scalar value (string, bool, null, uint, float) at `start` and
+/// store it in `meta` under `owned_key` when `put` is true. Nested objects and
+/// null are skipped via `skipValue`; callers handle arrays before calling.
+/// Returns the byte offset immediately after the consumed value.
+fn parseConfigScalar(
+    allocator: Allocator,
+    json: []const u8,
+    start: usize,
+    meta: *std.StringHashMap(MetaValue),
+    owned: *std.ArrayList([]u8),
+    owned_key: []const u8,
+    put: bool,
+) !usize {
+    var i = start;
+    switch (json[i]) {
+        '"' => {
+            const val_res = try parseString(json, i);
+            i = val_res.next;
+            if (put) {
+                const owned_val = try dupeString(allocator, owned, val_res.val);
+                try meta.put(owned_key, .{ .string = owned_val });
+            }
+        },
+        '{', 'n' => {
+            i = try skipValue(json, i);
+        },
+        't', 'f' => {
+            const val = json[i] == 't';
+            i = try skipValue(json, i);
+            if (put) try meta.put(owned_key, .{ .bool_val = val });
+        },
+        else => {
+            const num_start = i;
+            while (i < json.len and json[i] != ',' and json[i] != '}' and
+                json[i] != ' ' and json[i] != '\n' and json[i] != '\r' and
+                json[i] != '\t') : (i += 1)
+            {}
+            if (put) {
+                const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
+                if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
+                    try meta.put(owned_key, .{ .uint = u });
+                } else |_| {
+                    if (std.fmt.parseFloat(f64, num_str)) |f| {
+                        try meta.put(owned_key, .{ .float = f });
+                    } else |_| {}
+                }
+            }
+        },
+    }
+    return i;
+}
+
 /// Parse a JSON object's scalar values into the meta map.
 /// If `is_override` is true, existing keys are overwritten (for nested text_config).
 /// `depth` counts nested `parseConfigObject` calls; exceeding `max_json_depth`
@@ -2644,66 +2651,26 @@ fn parseConfigObject(
             // text_config.eos_token_id is often pad/EOT (248044). Top-level
             // eos_token_id is [im_end, eot]; keep the chat stop id.
             const preserve_top_level = is_override and std.mem.eql(u8, key_res.val, "eos_token_id");
+            const should_put = !preserve_top_level and (is_override or !meta.contains(owned_key));
 
-            switch (json[i]) {
-                '"' => {
-                    const val_res = try parseString(json, i);
-                    i = val_res.next;
-                    const owned_val = try dupeString(allocator, owned, val_res.val);
-                    if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                        try meta.put(owned_key, .{ .string = owned_val });
-                },
-                '{' => {
-                    i = try skipValue(json, i);
-                },
-                '[' => {
-                    // For integer arrays (e.g. eos_token_id: [154820, 154827]),
-                    // store the first element as a uint value.
-                    const arr_start = i;
-                    i += 1; // skip '['
-                    i = skipWs(json, i);
-                    if (i < json.len and json[i] != ']' and json[i] != '"' and json[i] != '{' and json[i] != '[') {
-                        // Looks like a number, try to parse the first element.
-                        const num_start = i;
-                        while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
-                        if (parseU64Slice(json[num_start..i])) |u| {
-                            if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                                try meta.put(owned_key, .{ .uint = u });
-                        } else |_| {}
-                    }
-                    // Skip the rest of the array.
-                    i = try skipValue(json, arr_start);
-                },
-                't' => {
-                    i = try skipValue(json, i);
-                    if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                        try meta.put(owned_key, .{ .bool_val = true });
-                },
-                'f' => {
-                    i = try skipValue(json, i);
-                    if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                        try meta.put(owned_key, .{ .bool_val = false });
-                },
-                'n' => {
-                    i = try skipValue(json, i);
-                },
-                else => {
+            if (json[i] == '[') {
+                // For integer arrays (e.g. eos_token_id: [154820, 154827]),
+                // store the first element as a uint value.
+                const arr_start = i;
+                i += 1; // skip '['
+                i = skipWs(json, i);
+                if (i < json.len and json[i] != ']' and json[i] != '"' and json[i] != '{' and json[i] != '[') {
+                    // Looks like a number, try to parse the first element.
                     const num_start = i;
-                    while (i < json.len and json[i] != ',' and json[i] != '}' and
-                        json[i] != ' ' and json[i] != '\n' and json[i] != '\r' and
-                        json[i] != '\t') : (i += 1)
-                    {}
-                    const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
-                    if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
-                        if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                            try meta.put(owned_key, .{ .uint = u });
-                    } else |_| {
-                        if (std.fmt.parseFloat(f64, num_str)) |f| {
-                            if (!preserve_top_level and (is_override or !meta.contains(owned_key)))
-                                try meta.put(owned_key, .{ .float = f });
-                        } else |_| {}
-                    }
-                },
+                    while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
+                    if (parseU64Slice(json[num_start..i])) |u| {
+                        if (should_put) try meta.put(owned_key, .{ .uint = u });
+                    } else |_| {}
+                }
+                // Skip the rest of the array.
+                i = try skipValue(json, arr_start);
+            } else {
+                i = try parseConfigScalar(allocator, json, i, meta, owned, owned_key, should_put);
             }
         }
 
@@ -2742,71 +2709,45 @@ fn parseDflashConfigObject(
             try owned.append(allocator, owned_key);
         }
 
-        switch (json[i]) {
-            '[' => {
-                // Integer list: store "v1,v2,..." plus element count.
-                var vals: std.ArrayList(u64) = .empty;
-                defer vals.deinit(allocator);
-                i += 1;
-                while (true) {
-                    i = skipWs(json, i);
-                    if (i >= json.len) break;
-                    if (json[i] == ']') {
-                        i += 1;
-                        break;
-                    }
-                    const num_start = i;
-                    while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
-                    const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
-                    if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
-                        try vals.append(allocator, u);
-                    } else |_| {}
-                    i = skipWs(json, i);
-                    if (i < json.len and json[i] == ',') i += 1;
+        if (json[i] == '[') {
+            // Integer list: store "v1,v2,..." plus element count.
+            var vals: std.ArrayList(u64) = .empty;
+            defer vals.deinit(allocator);
+            i += 1;
+            while (true) {
+                i = skipWs(json, i);
+                if (i >= json.len) break;
+                if (json[i] == ']') {
+                    i += 1;
+                    break;
                 }
-                var joined: std.ArrayList(u8) = .empty;
-                defer joined.deinit(allocator);
-                for (vals.items, 0..) |v, vi| {
-                    if (vi > 0) try joined.append(allocator, ',');
-                    var num_buf: [24]u8 = undefined;
-                    const s = std.mem.print(&num_buf, "{d}", .{v}) catch continue;
-                    try joined.appendSlice(allocator, s);
-                }
-                const owned_val = try dupeString(allocator, owned, joined.items);
-                try meta.put(owned_key, .{ .string = owned_val });
-                const owned_len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
-                {
-                    errdefer allocator.free(owned_len_key);
-                    try owned.append(allocator, owned_len_key);
-                }
-                try meta.put(owned_len_key, .{ .uint = vals.items.len });
-            },
-            '"' => {
-                const val_res = try parseString(json, i);
-                i = val_res.next;
-                const owned_val = try dupeString(allocator, owned, val_res.val);
-                try meta.put(owned_key, .{ .string = owned_val });
-            },
-            't' => {
-                i = try skipValue(json, i);
-                try meta.put(owned_key, .{ .bool_val = true });
-            },
-            'f' => {
-                i = try skipValue(json, i);
-                try meta.put(owned_key, .{ .bool_val = false });
-            },
-            else => {
                 const num_start = i;
-                while (i < json.len and json[i] != ',' and json[i] != '}') : (i += 1) {}
+                while (i < json.len and json[i] != ',' and json[i] != ']') : (i += 1) {}
                 const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
                 if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
-                    try meta.put(owned_key, .{ .uint = u });
-                } else |_| {
-                    if (std.fmt.parseFloat(f64, num_str)) |fl| {
-                        try meta.put(owned_key, .{ .float = fl });
-                    } else |_| {}
-                }
-            },
+                    try vals.append(allocator, u);
+                } else |_| {}
+                i = skipWs(json, i);
+                if (i < json.len and json[i] == ',') i += 1;
+            }
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(allocator);
+            for (vals.items, 0..) |v, vi| {
+                if (vi > 0) try joined.append(allocator, ',');
+                var num_buf: [24]u8 = undefined;
+                const s = std.mem.print(&num_buf, "{d}", .{v}) catch continue;
+                try joined.appendSlice(allocator, s);
+            }
+            const owned_val = try dupeString(allocator, owned, joined.items);
+            try meta.put(owned_key, .{ .string = owned_val });
+            const owned_len_key = try allocator.print("dflash.{s}_len", .{key_res.val});
+            {
+                errdefer allocator.free(owned_len_key);
+                try owned.append(allocator, owned_len_key);
+            }
+            try meta.put(owned_len_key, .{ .uint = vals.items.len });
+        } else {
+            i = try parseConfigScalar(allocator, json, i, meta, owned, owned_key, true);
         }
 
         i = skipWs(json, i);
@@ -2872,45 +2813,7 @@ fn parseVisionConfigObject(
             i = try skipValue(json, i);
         } else {
             const owned_key = try dupeString(allocator, owned, mapped.?);
-            switch (json[i]) {
-                '"' => {
-                    const val_res = try parseString(json, i);
-                    i = val_res.next;
-                    const owned_val = try dupeString(allocator, owned, val_res.val);
-                    if (!meta.contains(owned_key))
-                        try meta.put(owned_key, .{ .string = owned_val });
-                },
-                't' => {
-                    i = try skipValue(json, i);
-                    if (!meta.contains(owned_key))
-                        try meta.put(owned_key, .{ .bool_val = true });
-                },
-                'f' => {
-                    i = try skipValue(json, i);
-                    if (!meta.contains(owned_key))
-                        try meta.put(owned_key, .{ .bool_val = false });
-                },
-                'n' => {
-                    i = try skipValue(json, i);
-                },
-                else => {
-                    const num_start = i;
-                    while (i < json.len and json[i] != ',' and json[i] != '}' and
-                        json[i] != ' ' and json[i] != '\n' and json[i] != '\r' and
-                        json[i] != '\t') : (i += 1)
-                    {}
-                    const num_str = std.mem.trim(u8, json[num_start..i], " \t\r\n");
-                    if (std.fmt.parseUnsigned(u64, num_str, 10)) |u| {
-                        if (!meta.contains(owned_key))
-                            try meta.put(owned_key, .{ .uint = u });
-                    } else |_| {
-                        if (std.fmt.parseFloat(f64, num_str)) |f| {
-                            if (!meta.contains(owned_key))
-                                try meta.put(owned_key, .{ .float = f });
-                        } else |_| {}
-                    }
-                },
-            }
+            i = try parseConfigScalar(allocator, json, i, meta, owned, owned_key, !meta.contains(owned_key));
         }
 
         i = skipWs(json, i);
@@ -3642,39 +3545,51 @@ test "parseConfigJson nested rope_parameters hits max depth" {
     try std.testing.expectError(error.JsonUnexpected, parseConfigJson(allocator, json.items, &meta, &owned));
 }
 
-test "ggufToHfName top-level tensors" {
+test "ggufToHfNameIter top-level tensors" {
     var buf: [name_buf_size]u8 = undefined;
     // token_embd → embed_tokens
-    try std.testing.expectEqualStrings("model.embed_tokens.weight", ggufToHfName("token_embd.weight", &buf, "model.").?);
+    var iter = ggufToHfNameIter("token_embd.weight", "model.");
+    try std.testing.expectEqualStrings("model.embed_tokens.weight", iter.next(&buf).?);
     // output_norm → norm
-    try std.testing.expectEqualStrings("model.norm.weight", ggufToHfName("output_norm.weight", &buf, "model.").?);
+    iter = ggufToHfNameIter("output_norm.weight", "model.");
+    try std.testing.expectEqualStrings("model.norm.weight", iter.next(&buf).?);
     // output → lm_head
-    try std.testing.expectEqualStrings("model.lm_head.weight", ggufToHfName("output.weight", &buf, "model.").?);
+    iter = ggufToHfNameIter("output.weight", "model.");
+    try std.testing.expectEqualStrings("model.lm_head.weight", iter.next(&buf).?);
 }
 
-test "ggufToHfName layer tensors" {
+test "ggufToHfNameIter layer tensors" {
     var buf: [name_buf_size]u8 = undefined;
     // Standard attention
-    try std.testing.expectEqualStrings("model.layers.0.self_attn.q_proj.weight", ggufToHfName("blk.0.attn_q.weight", &buf, "model.").?);
-    try std.testing.expectEqualStrings("model.layers.5.self_attn.k_proj.weight", ggufToHfName("blk.5.attn_k.weight", &buf, "model.").?);
+    var iter = ggufToHfNameIter("blk.0.attn_q.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.self_attn.q_proj.weight", iter.next(&buf).?);
+    iter = ggufToHfNameIter("blk.5.attn_k.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.5.self_attn.k_proj.weight", iter.next(&buf).?);
     // FFN
-    try std.testing.expectEqualStrings("model.layers.0.mlp.gate_proj.weight", ggufToHfName("blk.0.ffn_gate.weight", &buf, "model.").?);
+    iter = ggufToHfNameIter("blk.0.ffn_gate.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.mlp.gate_proj.weight", iter.next(&buf).?);
     // MoE
-    try std.testing.expectEqualStrings("model.layers.0.mlp.experts.gate_proj.weight", ggufToHfName("blk.0.ffn_gate_exps.weight", &buf, "model.").?);
+    iter = ggufToHfNameIter("blk.0.ffn_gate_exps.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.mlp.experts.gate_proj.weight", iter.next(&buf).?);
 }
 
-test "ggufToHfName ssm_dt.bias special case" {
+test "ggufToHfNameIter ssm_dt.bias special case" {
     var buf: [name_buf_size]u8 = undefined;
     // ssm_dt.bias → linear_attn.dt_bias (underscore, not dot)
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.dt_bias", ggufToHfName("blk.0.ssm_dt.bias", &buf, "model.").?);
+    var iter = ggufToHfNameIter("blk.0.ssm_dt.bias", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.dt_bias", iter.next(&buf).?);
 }
 
-test "ggufToHfName DeltaNet SSM mappings" {
+test "ggufToHfNameIter DeltaNet SSM mappings" {
     var buf: [name_buf_size]u8 = undefined;
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_qkv.weight", ggufToHfName("blk.0.attn_qkv.weight", &buf, "model.").?);
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_z.weight", ggufToHfName("blk.0.attn_gate.weight", &buf, "model.").?);
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_a.weight", ggufToHfName("blk.0.ssm_alpha.weight", &buf, "model.").?);
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.out_proj.weight", ggufToHfName("blk.0.ssm_out.weight", &buf, "model.").?);
+    var iter = ggufToHfNameIter("blk.0.attn_qkv.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_qkv.weight", iter.next(&buf).?);
+    iter = ggufToHfNameIter("blk.0.attn_gate.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_z.weight", iter.next(&buf).?);
+    iter = ggufToHfNameIter("blk.0.ssm_alpha.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_a.weight", iter.next(&buf).?);
+    iter = ggufToHfNameIter("blk.0.ssm_out.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.out_proj.weight", iter.next(&buf).?);
 }
 
 test "qwen38HfAliasAt vision and MTP" {
@@ -3706,28 +3621,34 @@ test "qwen38HfAliasAt vision and MTP" {
     try std.testing.expect(qwen38HfAliasAt("blk.0.attn_q.weight", 64, 0, &buf) == null);
 }
 
-test "ggufToHfName with different prefixes" {
+test "ggufToHfNameIter with different prefixes" {
     var buf: [name_buf_size]u8 = undefined;
     // language_model.model. prefix
-    try std.testing.expectEqualStrings("language_model.model.embed_tokens.weight", ggufToHfName("token_embd.weight", &buf, "language_model.model.").?);
+    var iter = ggufToHfNameIter("token_embd.weight", "language_model.model.");
+    try std.testing.expectEqualStrings("language_model.model.embed_tokens.weight", iter.next(&buf).?);
     // language_model. prefix
-    try std.testing.expectEqualStrings("language_model.lm_head.weight", ggufToHfName("output.weight", &buf, "language_model.").?);
+    iter = ggufToHfNameIter("output.weight", "language_model.");
+    try std.testing.expectEqualStrings("language_model.lm_head.weight", iter.next(&buf).?);
 }
 
-test "ggufToHfName no attribute suffix (bare component)" {
+test "ggufToHfNameIter no attribute suffix (bare component)" {
     var buf: [name_buf_size]u8 = undefined;
     // SSM A_log has no .weight suffix (bare tensor name)
-    try std.testing.expectEqualStrings("model.layers.0.linear_attn.A_log", ggufToHfName("blk.0.ssm_a", &buf, "model.").?);
+    var iter = ggufToHfNameIter("blk.0.ssm_a", "model.");
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.A_log", iter.next(&buf).?);
 }
 
-test "ggufToHfName returns null for unrecognized" {
+test "ggufToHfNameIter returns null for unrecognized" {
     var buf: [name_buf_size]u8 = undefined;
-    try std.testing.expect(ggufToHfName("blk.0.unknown_layer.weight", &buf, "model.") == null);
-    try std.testing.expect(ggufToHfName("random.tensor.name", &buf, "model.") == null);
+    var iter = ggufToHfNameIter("blk.0.unknown_layer.weight", "model.");
+    try std.testing.expect(iter.next(&buf) == null);
+    iter = ggufToHfNameIter("random.tensor.name", "model.");
+    try std.testing.expect(iter.next(&buf) == null);
     // Missing layer number: dot1 at 0, so layer="" and the mapping still
     // fires. Pin the exact string: a regression that returned a plausible
     // but wrong name (or null) must fail here, not just "non-null".
-    try std.testing.expectEqualStrings("model.layers..self_attn.q_proj.weight", ggufToHfName("blk..attn_q.weight", &buf, "model.").?);
+    iter = ggufToHfNameIter("blk..attn_q.weight", "model.");
+    try std.testing.expectEqualStrings("model.layers..self_attn.q_proj.weight", iter.next(&buf).?);
 }
 
 test "ggufToHfNameIter toplevel emits alternatives" {
@@ -3900,7 +3821,7 @@ test "parseIndexJson deduplicates shards" {
     try std.testing.expectEqualStrings("shard2.safetensors", shard_list.items[1]);
 }
 
-test "ggufToHfName maps the core layer tensors" {
+test "ggufToHfNameIter maps the core layer tensors" {
     // GGUF to HF only. The reverse direction for the same pairs is pinned in
     // gguf.zig tests "hfNameToGguf standard attention and FFN" and
     // "hfNameToGguf MoE expert mappings".
@@ -3923,7 +3844,8 @@ test "ggufToHfName maps the core layer tensors" {
         // GGUF→HF: blk.0.{gguf}.weight → model.layers.0.{hf}.weight
         const gguf_name_str = std.mem.print(&buf, "blk.0.{s}.weight", .{rt.gguf}) catch unreachable;
         var name_buf2: [name_buf_size]u8 = undefined;
-        const hf_result = ggufToHfName(gguf_name_str, &name_buf2, "model.") orelse {
+        var iter = ggufToHfNameIter(gguf_name_str, "model.");
+        const hf_result = iter.next(&name_buf2) orelse {
             std.debug.print("GGUF→HF failed for: {s}\n", .{rt.gguf});
             return error.MissingMapping;
         };

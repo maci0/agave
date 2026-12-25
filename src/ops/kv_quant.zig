@@ -326,15 +326,21 @@ inline fn rotorInverse(buf: *[32]f32) void {
 
 /// A block-rotation family that maps the unit sphere to itself and back
 /// (Givens for PlanarQuant, quaternion for IsoQuant, Cl(3,0) rotor for
-/// RotorQuant). All three share one block format, so the store, dot, and
-/// mul-accumulate paths are written once and parameterized on the pair.
-/// TurboQuant is orthonormal too but folds a `1/sqrt(32)` scale through the
-/// WHT, so it keeps its own three functions.
+/// RotorQuant, WHT for TurboQuant). All four share one block format, so the
+/// store, dot, and mul-accumulate paths are written once and parameterized
+/// comptime on the rotation pair and optional `post_scale` (`1/sqrt(32)` for
+/// unnormalized WHT).
 const Rotation = struct {
     forward: *const fn (*[32]f32) callconv(.@"inline") void,
     inverse: *const fn (*[32]f32) callconv(.@"inline") void,
+    post_scale: ?f32 = null,
 };
 
+const turbo_rotation: Rotation = .{
+    .forward = wht32,
+    .inverse = wht32,
+    .post_scale = wht_inv_sqrt,
+};
 const givens_rotation: Rotation = .{
     .forward = givensRotateForward,
     .inverse = givensRotateInverse,
@@ -348,9 +354,11 @@ const rotor_rotation: Rotation = .{
     .inverse = rotorInverse,
 };
 
-/// Store for every `Rotation` family: normalize the block, run the family's
-/// forward rotation, quantize to Lloyd-Max centroids. Block layout matches
-/// TurboQuant (f16 norm + packed indices).
+/// Store for every `Rotation` family (including TurboQuant WHT): compute L2
+/// norm, guard NaN/near-zero, normalize and forward-rotate, quantize to
+/// Lloyd-Max centroids, and write [f16 norm][packed indices].
+/// When `rot.post_scale` is set (linear unnormalized transform like WHT),
+/// normalization folds into the post-transform SIMD scale.
 fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]const f32, n: usize) void {
     const bb = comptime turboBlockBytes(bits);
     const nb = @divCeil(n, turbo_block_size);
@@ -379,9 +387,20 @@ fn rotorStore(comptime bits: u3, comptime rot: Rotation, dst: [*]u8, src: [*]con
             continue;
         }
 
-        const inv_norm = 1.0 / norm;
-        for (0..turbo_block_size) |i| buf[i] *= inv_norm;
-        rot.forward(&buf);
+        if (rot.post_scale) |ps| {
+            // Linear unnormalized transform: fold 1/norm into post-transform scale.
+            // WHT(x/norm) * (1/sqrt(32)) == WHT(x) * (1 / (norm * sqrt(32)))
+            rot.forward(&buf);
+            const combined_scale: V8 = @splat(ps / norm);
+            comptime var vi: usize = 0;
+            inline while (vi + 8 <= turbo_block_size) : (vi += 8) {
+                buf[vi..][0..8].* = @as(V8, buf[vi..][0..8].*) * combined_scale;
+            }
+        } else {
+            const inv_norm = 1.0 / norm;
+            for (0..turbo_block_size) |i| buf[i] *= inv_norm;
+            rot.forward(&buf);
+        }
 
         var indices: [turbo_block_size]u8 = undefined;
         for (0..turbo_block_size) |i| indices[i] = nearestCentroid(bits, buf[i]);
@@ -424,7 +443,8 @@ fn rotorDot(comptime bits: u3, comptime rot: Rotation, q_vec: [*]const f32, kv_d
             const cv: V8 = vals[si..][0..8].*;
             acc = @mulAdd(V8, qv, cv, acc);
         }
-        sum += norm * @reduce(.Add, acc);
+        const block_dot = norm * @reduce(.Add, acc);
+        sum += if (rot.post_scale) |ps| block_dot * ps else block_dot;
     }
     return sum;
 }
@@ -449,7 +469,7 @@ fn rotorMulAccum(comptime bits: u3, comptime rot: Rotation, acc: [*]f32, weight:
         for (0..turbo_block_size) |i| buf[i] = codebook[indices[i]];
         rot.inverse(&buf);
 
-        const scale = weight * norm;
+        const scale = if (rot.post_scale) |ps| weight * norm * ps else weight * norm;
         const scale_v: V8 = @splat(scale);
         const count = @min(turbo_block_size, n - base);
         var si: usize = 0;
@@ -762,9 +782,9 @@ pub fn kvStore(dst: [*]u8, src: [*]const f32, n: usize, kv_type: KvQuantType) vo
         .fp8_e4m3 => storeFp8(dst, src, n),
         .nvfp4 => storeNvfp4(dst, src, n),
         .nvfp4_ds_mla => storeNvfp4DsMla(dst, src, n),
-        .turbo2 => turboStore(2, dst, src, n),
-        .turbo3 => turboStore(3, dst, src, n),
-        .turbo4 => turboStore(4, dst, src, n),
+        .turbo2 => rotorStore(2, turbo_rotation, dst, src, n),
+        .turbo3 => rotorStore(3, turbo_rotation, dst, src, n),
+        .turbo4 => rotorStore(4, turbo_rotation, dst, src, n),
         .planar2 => rotorStore(2, givens_rotation, dst, src, n),
         .planar3 => rotorStore(3, givens_rotation, dst, src, n),
         .planar4 => rotorStore(4, givens_rotation, dst, src, n),
@@ -925,9 +945,9 @@ pub inline fn kvDotComptime(comptime kv_type: KvQuantType, q_vec: [*]const f32, 
         .fp8_e4m3 => dotFp8(q_vec, kv_data, n),
         .nvfp4 => dotNvfp4(q_vec, kv_data, n),
         .nvfp4_ds_mla => dotNvfp4DsMla(q_vec, kv_data, n),
-        .turbo2 => turboDot(2, q_vec, kv_data, n),
-        .turbo3 => turboDot(3, q_vec, kv_data, n),
-        .turbo4 => turboDot(4, q_vec, kv_data, n),
+        .turbo2 => rotorDot(2, turbo_rotation, q_vec, kv_data, n),
+        .turbo3 => rotorDot(3, turbo_rotation, q_vec, kv_data, n),
+        .turbo4 => rotorDot(4, turbo_rotation, q_vec, kv_data, n),
         .planar2 => rotorDot(2, givens_rotation, q_vec, kv_data, n),
         .planar3 => rotorDot(3, givens_rotation, q_vec, kv_data, n),
         .planar4 => rotorDot(4, givens_rotation, q_vec, kv_data, n),
@@ -1166,9 +1186,9 @@ pub inline fn kvMulAccumComptime(comptime kv_type: KvQuantType, acc: [*]f32, wei
         .fp8_e4m3 => mulAccFp8(acc, weight, kv_data, n),
         .nvfp4 => mulAccNvfp4(acc, weight, kv_data, n),
         .nvfp4_ds_mla => mulAccNvfp4DsMla(acc, weight, kv_data, n),
-        .turbo2 => turboMulAccum(2, acc, weight, kv_data, n),
-        .turbo3 => turboMulAccum(3, acc, weight, kv_data, n),
-        .turbo4 => turboMulAccum(4, acc, weight, kv_data, n),
+        .turbo2 => rotorMulAccum(2, turbo_rotation, acc, weight, kv_data, n),
+        .turbo3 => rotorMulAccum(3, turbo_rotation, acc, weight, kv_data, n),
+        .turbo4 => rotorMulAccum(4, turbo_rotation, acc, weight, kv_data, n),
         .planar2 => rotorMulAccum(2, givens_rotation, acc, weight, kv_data, n),
         .planar3 => rotorMulAccum(3, givens_rotation, acc, weight, kv_data, n),
         .planar4 => rotorMulAccum(4, givens_rotation, acc, weight, kv_data, n),
@@ -1316,78 +1336,7 @@ fn mulAccNvfp4DsMla(acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) vo
     }
 }
 
-// ── TurboQuant store/dot/mulAccum ────────────────────────────────
-
-/// Quantize `n` f32 values into TurboQuant format at the given bit width.
-///
-/// Per 32-element block:
-///   1. Compute L2 norm and normalize to unit vector
-///   2. Apply Walsh-Hadamard Transform (decorrelates coefficients)
-///   3. Scale by 1/sqrt(32) (WHT normalization)
-///   4. Quantize each coefficient to nearest Lloyd-Max centroid
-///   5. Pack centroid indices and store f16 norm header
-///
-/// Block layout: [f16 norm (2 bytes)] [packed indices (bits*32/8 bytes)]
-fn turboStore(comptime bits: u3, dst: [*]u8, src: [*]const f32, n: usize) void {
-    const bb = comptime turboBlockBytes(bits);
-    const nb = @divCeil(n, turbo_block_size);
-
-    for (0..nb) |blk| {
-        const base = blk * turbo_block_size;
-        const count = @min(turbo_block_size, n - base);
-
-        // Load and compute L2 norm
-        var buf: [turbo_block_size]f32 = undefined;
-        @memcpy(buf[0..count], src[base..][0..count]);
-        // Zero-pad remainder
-        @memset(buf[count..], 0);
-        // SIMD L2 norm (buf is always 32 elements = 4 SIMD iterations)
-        var norm_acc: V8 = @splat(@as(f32, 0.0));
-        inline for (0..4) |qi| {
-            const bv: V8 = buf[qi * 8 ..][0..8].*;
-            norm_acc = @mulAdd(V8, bv, bv, norm_acc);
-        }
-        const norm_sq = @reduce(.Add, norm_acc);
-
-        const norm = @sqrt(norm_sq);
-        const bp = dst + blk * bb;
-
-        // A NaN norm fails `norm < absmax_epsilon`; 1.0 / NaN would then
-        // normalize the block to NaN and nearestCentroid would return index 0
-        // for every lane, silently collapsing it onto the first centroid.
-        if (!std.math.isFinite(norm) or norm < absmax_epsilon) {
-            // Near-zero vector: store zero norm and zero indices
-            @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, 0));
-            @memset(bp[2..bb], 0);
-            continue;
-        }
-
-        // Walsh-Hadamard Transform (on un-normalized data, WHT linearity
-        // lets us fold normalization into the post-WHT scale below).
-        wht32(&buf);
-
-        // Combined normalize + WHT scale in single SIMD pass:
-        // WHT(x/norm) * (1/sqrt(32)) == WHT(x) * (1 / (norm * sqrt(32)))
-
-        const combined_scale: V8 = @splat(wht_inv_sqrt / norm);
-        comptime var vi: usize = 0;
-        inline while (vi + 8 <= turbo_block_size) : (vi += 8) {
-            buf[vi..][0..8].* = @as(V8, buf[vi..][0..8].*) * combined_scale;
-        }
-
-        // Quantize to nearest Lloyd-Max centroid
-        var indices: [turbo_block_size]u8 = undefined;
-        for (0..turbo_block_size) |i| {
-            indices[i] = nearestCentroid(bits, buf[i]);
-        }
-
-        // Store f16 norm header
-        @as(*align(1) u16, @ptrCast(bp)).* = @bitCast(@as(f16, @floatCast(norm)));
-
-        // Pack indices
-        packIndices(bits, bp[2..bb], &indices);
-    }
-}
+// ── TurboQuant centroid / bit-packing helpers ────────────────────
 
 /// Find the nearest centroid index via binary search over precomputed boundaries.
 /// Decision boundaries (midpoints between adjacent centroids) are resolved at
@@ -1478,108 +1427,6 @@ inline fn unpackIndices(comptime bits: u3, src: []const u8, indices: *[32]u8) vo
                 val |= src[byte_idx + 1] << @as(u3, @intCast(8 - bit_off_wide));
             }
             indices[i] = val & mask;
-        }
-    }
-}
-
-/// Optimized asymmetric dot product: query · dequant(turbo_data).
-///
-/// Instead of inverse-WHT on the cached data, we forward-WHT the query block:
-///   dot(q, dequant(data)) = norm / sqrt(32) * dot(WHT(q_block), codebook_values)
-///
-/// This avoids materializing the full dequantized vector.
-fn turboDot(comptime bits: u3, q_vec: [*]const f32, kv_data: [*]const u8, n: usize) f32 {
-    const bb = comptime turboBlockBytes(bits);
-    const codebook = comptime lloydMaxCodebook(bits);
-    const nb = @divCeil(n, turbo_block_size);
-    const data_bytes = comptime bb - 2; // packed index bytes per block
-
-    var sum: f32 = 0;
-
-    for (0..nb) |blk| {
-        const base = blk * turbo_block_size;
-        const bp = kv_data + blk * bb;
-
-        // Read f16 norm
-        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
-        if (norm == 0) continue;
-
-        // Copy and WHT the query block
-        var q_buf: [turbo_block_size]f32 = undefined;
-        const count = @min(turbo_block_size, n - base);
-        @memcpy(q_buf[0..count], q_vec[base..][0..count]);
-        @memset(q_buf[count..], 0);
-        wht32(&q_buf);
-
-        // Unpack indices
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
-
-        // Dot product in WHT domain: pre-expand codebook values then SIMD mulAdd.
-        // 4 SIMD iterations (32 elements / 8 lanes) vs 32 scalar multiply-adds.
-        var vals: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| {
-            vals[i] = codebook[indices[i]];
-        }
-
-        var acc: V8 = @splat(@as(f32, 0.0));
-        comptime var si: usize = 0;
-        inline while (si + 8 <= turbo_block_size) : (si += 8) {
-            const qv: V8 = q_buf[si..][0..8].*;
-            const cv: V8 = vals[si..][0..8].*;
-            acc = @mulAdd(V8, qv, cv, acc);
-        }
-
-        // Scale: norm / sqrt(32) accounts for WHT normalization in both store and inverse
-        sum += norm * @reduce(.Add, acc) * wht_inv_sqrt;
-    }
-
-    return sum;
-}
-
-/// Full dequant accumulate: acc[0..n] += weight * dequant(turbo_data).
-///
-/// Per block: unpack → codebook lookup → inverse WHT → rescale by weight * norm / sqrt(32).
-fn turboMulAccum(comptime bits: u3, acc: [*]f32, weight: f32, kv_data: [*]const u8, n: usize) void {
-    const bb = comptime turboBlockBytes(bits);
-    const codebook = comptime lloydMaxCodebook(bits);
-    const nb = @divCeil(n, turbo_block_size);
-    const data_bytes = comptime bb - 2;
-
-    for (0..nb) |blk| {
-        const base = blk * turbo_block_size;
-        const bp = kv_data + blk * bb;
-
-        // Read f16 norm
-        const norm: f32 = @floatCast(@as(f16, @bitCast(@as(*align(1) const u16, @ptrCast(bp)).*)));
-        if (norm == 0) continue;
-
-        // Unpack indices and look up codebook values
-        var indices: [turbo_block_size]u8 = undefined;
-        unpackIndices(bits, bp[2..][0..data_bytes], &indices);
-
-        var buf: [turbo_block_size]f32 = undefined;
-        for (0..turbo_block_size) |i| {
-            buf[i] = codebook[indices[i]];
-        }
-
-        // Inverse WHT: forward WHT followed by 1/sqrt(32) gives the orthonormal inverse,
-        // matching the 1/sqrt(32) normalization applied during store.
-        wht32(&buf);
-
-        // Accumulate: rescale by weight * norm / sqrt(32) (orthonormal WHT inverse + denormalization)
-
-        const scale = weight * norm * wht_inv_sqrt;
-        const scale_v: V8 = @splat(scale);
-        const count = @min(turbo_block_size, n - base);
-        var si: usize = 0;
-        while (si + 8 <= count) : (si += 8) {
-            const bv: V8 = buf[si..][0..8].*;
-            const cv: V8 = acc[base + si ..][0..8].*;
-            acc[base + si ..][0..8].* = @mulAdd(V8, bv, scale_v, cv);
-        }
-        while (si < count) : (si += 1) {
-            acc[base + si] = @mulAdd(f32, buf[si], scale, acc[base + si]);
         }
     }
 }

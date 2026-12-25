@@ -1,14 +1,12 @@
 //! Scaled dot-product attention kernels.
 //! Provides shared SDPA implementations used by all model architectures:
-//! full causal, sliding-window, tiered (split VRAM+RAM), and paged variants.
+//! full causal and sliding-window variants.
 
 const std = @import("std");
 const backend_mod = @import("../backend/backend.zig");
 const Backend = backend_mod.Backend;
 const kv_quant = @import("kv_quant.zig");
 const KvQuantType = kv_quant.KvQuantType;
-const split_attn = @import("split_attention.zig");
-const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const softmax_kernel = backend_mod.CpuSoftmax;
 
 /// SIMD vector width (number of f32 lanes) used for dot-product and accumulation loops.
@@ -234,194 +232,6 @@ pub fn scaledDotProductAttentionWindowed(
     }
 }
 
-// ── Tiered split-attention ────────────────────────────────────────
-
-/// Info struct for tiered KV cache split-attention dispatch.
-/// Passed to `scaledDotProductAttentionTiered()` to enable split
-/// CPU-then-GPU SDPA when KV blocks span VRAM and RAM tiers.
-pub const TieredSdpaInfo = struct {
-    /// Block tier partition for this layer (from partitionBlocks). Borrowed:
-    /// an 8 KiB value copied by value here would cost more than the CPU SDPA
-    /// it feeds on a short sequence.
-    partition: *const split_attn.Partition,
-    /// Thread pool for parallel CPU SDPA (null = single-threaded).
-    pool: ?*ThreadPool,
-    /// Pre-allocated GPU output buffer [nh * hd].
-    gpu_out: [*]f32,
-    /// Pre-allocated CPU output buffer [nh * hd].
-    cpu_out: [*]f32,
-};
-
-/// Scaled dot-product attention with tiered KV cache support.
-///
-/// When `tiered_info.partition` has CPU-resident blocks, runs split-attention:
-/// CPU SDPA over the host prefix on the thread pool, then GPU SDPA with stats
-/// over the resident suffix, merged via online softmax correction. Otherwise,
-/// falls through to the regular backend SDPA path.
-///
-/// This is a separate function to avoid changing the signature of
-/// `scaledDotProductAttentionWindowed()` and all its existing call sites.
-///
-/// Parameters: Subset of scaledDotProductAttentionWindowed (no scores or
-/// window, these are handled internally by split-attention), plus tiered_info.
-pub fn scaledDotProductAttentionTiered(
-    q: [*]const f32,
-    kv_keys: []u8,
-    kv_values: []u8,
-    k_buf: []const f32,
-    v_buf: []const f32,
-    attn_out: [*]f32,
-    nh: usize,
-    nkv: usize,
-    hd: usize,
-    seq_len: usize,
-    scale: f32,
-    be: Backend,
-    kv_type_k: KvQuantType,
-    kv_type_v: KvQuantType,
-    tiered_info: TieredSdpaInfo,
-) void {
-    split_attn.splitAttention(
-        q,
-        kv_keys,
-        kv_values,
-        k_buf.ptr,
-        v_buf.ptr,
-        attn_out,
-        tiered_info.gpu_out,
-        tiered_info.cpu_out,
-        nh,
-        nkv,
-        hd,
-        seq_len,
-        scale,
-        be,
-        kv_type_k,
-        kv_type_v,
-        tiered_info.partition,
-        tiered_info.pool,
-    );
-}
-
-// ── PagedAttention ────────────────────────────────────────────────
-
-const CacheBlock = @import("../kvcache/view.zig").CacheBlock;
-
-/// Paged SDPA: block-table-based attention (f32 KV cache only, no windowing/offsets).
-///
-/// Parameters:
-///   - q: Query buffer [nh * hd].
-///   - blocks: Pool of physical cache blocks.
-///   - block_table: Mapping from logical block index to physical block id [num_blocks].
-///   - k_buf: Current key vector [kvd] to append to cache.
-///   - v_buf: Current value vector [kvd] to append to cache.
-///   - attn_out: Output buffer [nh * hd].
-///   - scores: Scratch buffer [seq_len + 1].
-///   - nh, nkv, hd: Head configuration.
-///   - seq_len: Current sequence position (before appending).
-///   - scale: Attention scale factor.
-///   - block_size: Positions per cache block.
-pub fn pagedAttention(
-    q: [*]const f32,
-    blocks: []CacheBlock,
-    block_table: []const u32,
-    k_buf: []const f32,
-    v_buf: []const f32,
-    attn_out: [*]f32,
-    scores: [*]f32,
-    nh: usize,
-    nkv: usize,
-    hd: usize,
-    seq_len: usize,
-    scale: f32,
-    block_size: usize,
-) void {
-    std.debug.assert(nkv > 0);
-    std.debug.assert(hd > 0 and nh > 0);
-    std.debug.assert(nh % nkv == 0);
-    std.debug.assert(block_size > 0);
-    const kvd = std.math.mul(usize, nkv, hd) catch @panic("kvd overflow");
-    const qkv_dim = std.math.mul(usize, nh, hd) catch @panic("qkv_dim overflow");
-
-    // Append current K/V to the block for position seq_len
-    const logical_block = seq_len / block_size;
-    const block_offset = seq_len % block_size;
-    std.debug.assert(logical_block < block_table.len);
-    {
-        const phys = block_table[logical_block];
-        std.debug.assert(phys < blocks.len);
-        const blk = &blocks[phys];
-        const off = std.math.mul(usize, block_offset, kvd) catch @panic("paged off overflow");
-        std.debug.assert(off + kvd <= blk.keys.len and off + kvd <= blk.values.len);
-        @memcpy(blk.keys[off..][0..kvd], k_buf[0..kvd]);
-        @memcpy(blk.values[off..][0..kvd], v_buf[0..kvd]);
-        blk.used = @intCast(@min(block_offset + 1, block_size));
-    }
-
-    const sl = std.math.add(usize, seq_len, 1) catch @panic("seq len overflow");
-    const hpg = nh / nkv;
-    const SimdVec = @Vector(simd_width, f32);
-    const blk_shift: std.math.Log2Int(usize) = if (std.math.isPowerOfTwo(block_size)) @intCast(@ctz(block_size)) else 0;
-    const blk_mask: usize = if (blk_shift != 0) block_size - 1 else 0;
-
-    @memset(attn_out[0..qkv_dim], 0);
-
-    for (0..nh) |h| {
-        const kvh = h / hpg;
-        const q_base = std.math.mul(usize, h, hd) catch @panic("q_base overflow");
-        const kvh_hd = std.math.mul(usize, kvh, hd) catch @panic("kvh hd overflow");
-
-        // QK dot products, look up K from block table
-        for (0..sl) |t| {
-            const lb = if (blk_mask != 0) t >> blk_shift else t / block_size;
-            const bo = if (blk_mask != 0) t & blk_mask else t % block_size;
-            std.debug.assert(lb < block_table.len);
-            const phys = block_table[lb];
-            std.debug.assert(phys < blocks.len);
-            const k_start = std.math.add(usize, std.math.mul(usize, bo, kvd) catch @panic("k_start overflow"), kvh_hd) catch @panic("k_start overflow");
-
-            var acc: SimdVec = @splat(0.0);
-            var d: usize = 0;
-            while (d + simd_width <= hd) : (d += simd_width) {
-                const qv: SimdVec = q[q_base + d ..][0..simd_width].*;
-                const kv: SimdVec = blocks[phys].keys[k_start + d ..][0..simd_width].*;
-                acc = @mulAdd(SimdVec, qv, kv, acc);
-            }
-            var dot = @reduce(.Add, acc);
-            while (d < hd) : (d += 1) dot = @mulAdd(f32, q[q_base + d], blocks[phys].keys[k_start + d], dot);
-            scores[t] = dot * scale;
-        }
-
-        cpuSoftmax(scores, sl);
-
-        // Value accumulation from block table, t-outer loop to compute
-        // block lookups (div/mod) once per position instead of per dimension.
-        {
-            for (0..sl) |t| {
-                if (scores[t] < sparse_v_threshold) continue;
-                const lb = if (blk_mask != 0) t >> blk_shift else t / block_size;
-                const bo = if (blk_mask != 0) t & blk_mask else t % block_size;
-                std.debug.assert(lb < block_table.len);
-                const phys = block_table[lb];
-                std.debug.assert(phys < blocks.len);
-                const v_start = std.math.add(usize, std.math.mul(usize, bo, kvd) catch @panic("v_start overflow"), kvh_hd) catch @panic("v_start overflow");
-                const sv: SimdVec = @splat(scores[t]);
-                const v_row = blocks[phys].values;
-
-                var d: usize = 0;
-                while (d + simd_width <= hd) : (d += simd_width) {
-                    const vv: SimdVec = v_row[v_start + d ..][0..simd_width].*;
-                    const cur: SimdVec = attn_out[q_base + d ..][0..simd_width].*;
-                    attn_out[q_base + d ..][0..simd_width].* = @mulAdd(SimdVec, sv, vv, cur);
-                }
-                while (d < hd) : (d += 1) {
-                    attn_out[q_base + d] = @mulAdd(f32, scores[t], v_row[v_start + d], attn_out[q_base + d]);
-                }
-            }
-        }
-    }
-}
-
 // ── Tests ─────────────────────────────────────────────────────────
 
 test "sdpa single head single token" {
@@ -509,46 +319,6 @@ test "sdpa multi-token with GQA" {
     // Head 1 shares same KV (GQA), should produce same result
     try std.testing.expectApproxEqAbs(w0, attn_out[4], 1e-4);
     try std.testing.expectApproxEqAbs(w1, attn_out[5], 1e-4);
-}
-
-test "paged attention single head single token" {
-    const allocator = std.testing.allocator;
-    const manager = @import("../kvcache/manager.zig");
-
-    // Create a paged cache with 1 block of size 16
-    var paged = try manager.PagedKvCache.init(allocator, 1, 4, 2, 16);
-    defer paged.deinit();
-
-    // Allocate one block (must succeed, we configured 1 layer × block capacity)
-    const blk_id = paged.allocBlock() orelse return error.TestUnexpectedResult;
-    var block_table = [_]u32{blk_id};
-
-    var q: [4]f32 = @splat(1.0);
-    var k_buf: [4]f32 = @splat(1.0);
-    var v_buf: [4]f32 = @splat(0.5);
-    var attn_out: [4]f32 = @splat(0);
-    var scores: [64]f32 = @splat(0);
-
-    pagedAttention(
-        &q,
-        paged.blocks,
-        &block_table,
-        &k_buf,
-        &v_buf,
-        &attn_out,
-        &scores,
-        1, // nh
-        1, // nkv
-        4, // hd
-        0, // seq_len
-        1.0,
-        16, // block_size
-    );
-
-    // Single token: softmax([score]) = [1.0], output = V
-    for (0..4) |i| {
-        try std.testing.expectApproxEqAbs(@as(f32, 0.5), attn_out[i], 1e-5);
-    }
 }
 
 test "sdpa asymmetric kv types" {
@@ -896,12 +666,10 @@ pub fn scaledDotProductAttentionCanvas(
 }
 
 test "fuzz: all attention functions" {
-    // Exercises ALL pub functions: scaledDotProductAttention,
-    // scaledDotProductAttentionTiered, pagedAttention, TieredSdpaInfo.
+    // Exercises scaledDotProductAttentionWindowed.
     try std.testing.fuzz({}, struct {
         fn f(_: void, smith: *std.testing.Smith) !void {
             const BackendState = backend_mod.BackendState;
-            const manager = @import("../kvcache/manager.zig");
 
             // Fixed geometry: 1 head, 1 KV head, hd=8 (covers SIMD path)
             const hd = 8;
@@ -909,7 +677,6 @@ test "fuzz: all attention functions" {
             const nkv = 1;
             const kvd = nkv * hd;
             const max_sl = 4;
-            const block_size = 4;
 
             // Generate random Q/K/V vectors clamped to finite range
             var q_buf: [nh * hd]f32 = undefined;
@@ -964,84 +731,6 @@ test "fuzz: all attention functions" {
                     .f32,
                 );
                 // Output must be finite
-                for (attn_out[0 .. nh * hd]) |v| {
-                    if (!std.math.isFinite(v)) return error.TestUnexpectedResult;
-                }
-            }
-
-            // --- 2. scaledDotProductAttentionTiered (all-GPU partition fast path) ---
-            {
-                var kv_keys_f32: [(max_sl * kvd)]f32 = @splat(0);
-                var kv_values_f32: [(max_sl * kvd)]f32 = @splat(0);
-                const kv_keys = std.mem.sliceAsBytes(&kv_keys_f32);
-                const kv_values = std.mem.sliceAsBytes(&kv_values_f32);
-                var attn_out: [(nh * hd)]f32 = @splat(0);
-                var gpu_out: [(nh * hd)]f32 = @splat(0);
-                var cpu_out: [(nh * hd)]f32 = @splat(0);
-
-                var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-                defer threaded.deinit();
-                var bs = BackendState{};
-                bs.init(std.testing.allocator, .cpu, threaded.io(), 0);
-                defer if (bs.pool) |*p| p.deinit();
-
-                // TieredSdpaInfo exercised here (struct construction)
-                const pool_ptr: ?*ThreadPool = if (bs.pool != null) &bs.pool.? else null;
-                const all_gpu_partition = split_attn.Partition{}; // zero counts = all-GPU fast path
-                const tiered_info = TieredSdpaInfo{
-                    .partition = &all_gpu_partition,
-                    .pool = pool_ptr,
-                    .gpu_out = &gpu_out,
-                    .cpu_out = &cpu_out,
-                };
-
-                scaledDotProductAttentionTiered(
-                    &q_buf,
-                    kv_keys,
-                    kv_values,
-                    &k_buf,
-                    &v_buf,
-                    &attn_out,
-                    nh,
-                    nkv,
-                    hd,
-                    0,
-                    scale,
-                    bs.be,
-                    .f32,
-                    .f32,
-                    tiered_info,
-                );
-                for (attn_out[0 .. nh * hd]) |v| {
-                    if (!std.math.isFinite(v)) return error.TestUnexpectedResult;
-                }
-            }
-
-            // --- 3. pagedAttention ---
-            {
-                var paged = manager.PagedKvCache.init(std.testing.allocator, 1, kvd, 2, block_size) catch return;
-                defer paged.deinit();
-
-                const blk_id = paged.allocBlock() orelse return;
-                var block_table = [_]u32{blk_id};
-                var attn_out: [(nh * hd)]f32 = @splat(0);
-                var scores: [(max_sl + 4)]f32 = @splat(0);
-
-                pagedAttention(
-                    &q_buf,
-                    paged.blocks,
-                    &block_table,
-                    &k_buf,
-                    &v_buf,
-                    &attn_out,
-                    &scores,
-                    nh,
-                    nkv,
-                    hd,
-                    0,
-                    scale,
-                    block_size,
-                );
                 for (attn_out[0 .. nh * hd]) |v| {
                     if (!std.math.isFinite(v)) return error.TestUnexpectedResult;
                 }

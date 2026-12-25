@@ -1,5 +1,5 @@
-//! DFlash2 algorithm kernels: grouped dynamic depthwise convolution and the
-//! candidate path selector (Inco AI, "DFlash 2: Keep Drafting Parallel", 2026).
+//! DFlash2 algorithm kernels: grouped dynamic depthwise convolution and top-K
+//! selection (Inco AI, "DFlash 2: Keep Drafting Parallel", 2026).
 //!
 //! Pure, backend-independent math operating on caller-owned f32 buffers so it
 //! can be unit-tested without a model or backend. The drafter model
@@ -8,13 +8,8 @@
 //!
 //! Reference semantics follow z-lab/dflash `model_mlx.py`:
 //!   Conv_k(x)_t = Σ_{j<k} (base[j] + dyn[t,j,g(c)]) ⊙ x[t-j]
-//!   edge(p→c)   = U_t(c) + ⟨A[p] ⊙ H(h_t), B[c]⟩
 
 const std = @import("std");
-
-/// Floor on the chosen candidate probability before its log, so a
-/// zero-probability pick yields a large finite negative log-q, not -inf.
-const min_chosen_prob: f32 = 1e-30;
 
 /// Grouped dynamic depthwise convolution over row-major [L][E] buffers.
 ///
@@ -111,116 +106,6 @@ pub fn topK(
     return n;
 }
 
-/// Outcome of `selectPath`: the number of slots it chose a token for.
-pub const SelectResult = struct {
-    /// Number of proposal slots resolved.
-    slots: usize,
-};
-
-/// Walk the candidate lattice selecting one token per slot.
-///
-/// For slot t with predecessor token p and candidate c:
-///   score(t, c) = unary[t*K + ci] + Σ_r A[p*R + r] * hid[t*R + r] * B[c*R + r]
-/// where A/B are the predecessor/successor codebooks and hid is the projected
-/// selector hidden H(h_t).
-///
-/// temperature == 0: greedy argmax walk.
-/// temperature > 0: sample via inverse-CDF over softmax(score/T); the full
-/// candidate distribution q_t is written to `q_out[t][ci]` (length K per slot)
-/// and the log-probability of the chosen candidate to `chosen_logq[t]`, which
-/// the lossless rejection-sampling verifier consumes.
-pub fn selectPath(
-    unary: []const f32,
-    cand_ids: []const u32,
-    hid: []const f32,
-    a_codebook: []const f32,
-    b_codebook: []const f32,
-    anchor: u32,
-    slots: usize,
-    k: usize,
-    rank: usize,
-    temperature: f32,
-    rng: std.Random,
-    edge_scratch: []f32,
-    path_out: []u32,
-    q_out: ?[]f32,
-    chosen_logq: ?[]f32,
-) SelectResult {
-    const max_stack_rank: usize = 256;
-    var g_buf: [max_stack_rank]f32 = undefined;
-    var pred = anchor;
-    for (0..slots) |t| {
-        const a_row = a_codebook[@as(usize, pred) * rank ..][0..rank];
-        const hid_row = hid[t * rank ..][0..rank];
-        // Precompute gated predecessor embedding: g[r] = A[p,r] * H[h,r]
-        if (rank <= max_stack_rank) {
-            const g = g_buf[0..rank];
-            for (0..rank) |r| g[r] = a_row[r] * hid_row[r];
-            for (0..k) |ci| {
-                const b_row = b_codebook[@as(usize, cand_ids[t * k + ci]) * rank ..][0..rank];
-                var dot: f32 = 0;
-                for (0..rank) |r| {
-                    dot += b_row[r] * g[r];
-                }
-                edge_scratch[ci] = unary[t * k + ci] + dot;
-            }
-        } else {
-            for (0..k) |ci| {
-                const b_row = b_codebook[@as(usize, cand_ids[t * k + ci]) * rank ..][0..rank];
-                var dot: f32 = 0;
-                for (0..rank) |r| {
-                    dot += b_row[r] * (a_row[r] * hid_row[r]);
-                }
-                edge_scratch[ci] = unary[t * k + ci] + dot;
-            }
-        }
-        if (temperature <= 0) {
-            var best: usize = 0;
-            var best_val = edge_scratch[0];
-            for (1..k) |ci| {
-                if (edge_scratch[ci] > best_val) {
-                    best_val = edge_scratch[ci];
-                    best = ci;
-                }
-            }
-            pred = cand_ids[t * k + best];
-            path_out[t] = pred;
-        } else {
-            // In-place softmax over the K edge scores at temperature T.
-            var max_v = edge_scratch[0];
-            for (edge_scratch[1..k]) |s| max_v = @max(max_v, s);
-            var sum: f32 = 0;
-            for (0..k) |ci| {
-                const e = @exp((edge_scratch[ci] - max_v) / temperature);
-                edge_scratch[ci] = e;
-                sum += e;
-            }
-            const inv_sum = if (sum > 0) 1.0 / sum else 0;
-            if (q_out) |q| {
-                const q_row = q[t * k ..][0..k];
-                for (0..k) |ci| q_row[ci] = edge_scratch[ci] * inv_sum;
-            }
-            // Inverse-CDF draw.
-            const r = rng.float(f32);
-            var chosen: usize = k - 1;
-            var cdf: f32 = 0;
-            for (0..k) |ci| {
-                cdf += edge_scratch[ci] * inv_sum;
-                if (r < cdf) {
-                    chosen = ci;
-                    break;
-                }
-            }
-            pred = cand_ids[t * k + chosen];
-            path_out[t] = pred;
-            if (chosen_logq) |lq| {
-                lq[t] = @log(@max(edge_scratch[chosen] * inv_sum, min_chosen_prob));
-            }
-        }
-    }
-    return .{ .slots = slots };
-}
-
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 test "groupedDynamicConv matches hand computation" {
@@ -273,106 +158,6 @@ test "topK handles short inputs" {
     const n = topK(&scores, &ids, &vals);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqual(@as(u32, 0), ids[0]);
-}
-
-test "selectPath greedy follows strongest edges" {
-    // 2 slots, K=2 candidates each, rank=2 codebooks.
-    const k = 2;
-    const rank = 2;
-    const unary = [_]f32{
-        10.0, 0.0, // slot 0: candidate 0 strongly preferred by logits
-        0.0, 20.0, // slot 1: candidate 1 preferred by logits
-    };
-    const cand_ids = [_]u32{ 1, 3, 5, 7 };
-    // Hidden projection all zeros → edges vanish → pure unary walk.
-    const hid = [_]f32{ 0, 0, 0, 0 };
-    var a_codebook: [8 * rank]f32 = @splat(1);
-    var b_codebook: [8 * rank]f32 = @splat(1);
-    var path: [2]u32 = undefined;
-    var edge: [2]f32 = undefined;
-    var prng = std.Random.Xoshiro256.init(1);
-    _ = selectPath(&unary, &cand_ids, &hid, &a_codebook, &b_codebook, 3, 2, k, rank, 0, prng.random(), &edge, &path, null, null);
-    try std.testing.expectEqual(@as(u32, 1), path[0]);
-    try std.testing.expectEqual(@as(u32, 7), path[1]);
-}
-
-test "selectPath edge term overrides weak unary preference" {
-    // Slot 0: unary prefers cand id 1 (val 12 vs 10), but the bilinear edge
-    // strongly favors cand id 0. Edge must win.
-    const k = 2;
-    const rank = 2;
-    const unary = [_]f32{ 10.0, 12.0 };
-    const cand_ids = [_]u32{ 0, 1 };
-    // gate vector g = A[anchor]⊙H = [2, 2]; B[cand0]=[3,3] → edge 12; B[cand1]=[-3,-3] → −12.
-    const hid = [_]f32{ 2.0, 2.0 };
-    var a_codebook: [4 * rank]f32 = @splat(1);
-    var b_codebook: [2 * rank]f32 = undefined;
-    b_codebook[0] = 3;
-    b_codebook[1] = 3;
-    b_codebook[2] = -3;
-    b_codebook[3] = -3;
-    var path: [1]u32 = undefined;
-    var edge: [2]f32 = undefined;
-    var prng = std.Random.Xoshiro256.init(1);
-    _ = selectPath(&unary, &cand_ids, &hid, &a_codebook, &b_codebook, 0, 1, k, rank, 0, prng.random(), &edge, &path, null, null);
-    try std.testing.expectEqual(@as(u32, 0), path[0]);
-}
-
-test "selectPath sampling produces valid distribution" {
-    const k = 4;
-    const rank = 2;
-    const unary = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-    const cand_ids = [_]u32{ 0, 1, 2, 3 };
-    const hid = [_]f32{ 0, 0 };
-    var a_codebook: [4 * rank]f32 = @splat(0);
-    var b_codebook: [4 * rank]f32 = @splat(0);
-    var path: [1]u32 = undefined;
-    var edge: [4]f32 = undefined;
-    var q: [4]f32 = undefined;
-    var lq: [1]f32 = undefined;
-    var counts = [_]f32{ 0, 0, 0, 0 };
-    const trials = 2000;
-    for (0..trials) |seed| {
-        var prng = std.Random.Xoshiro256.init(seed);
-        _ = selectPath(&unary, &cand_ids, &hid, &a_codebook, &b_codebook, 0, 1, k, rank, 1.0, prng.random(), &edge, &path, &q, &lq);
-        var qsum: f32 = 0;
-        for (q) |v| {
-            try std.testing.expect(v >= 0);
-            qsum += v;
-        }
-        try std.testing.expectApproxEqAbs(@as(f32, 1.0), qsum, 1e-4);
-        counts[path[0]] += 1;
-        try std.testing.expect(lq[0] <= 0);
-    }
-    // Higher-scored candidates must be drawn more often.
-    try std.testing.expect(counts[3] > counts[0]);
-}
-
-test "selectPath multi-slot chains through predecessors" {
-    // Slot 1's edge depends on slot 0's pick: A rows differ per token so the
-    // second-slot decision flips based on which token slot 0 chose.
-    const k = 2;
-    const rank = 1;
-    const unary = [_]f32{
-        5.0, 5.0, // slot 0 tied on unary
-        0.0, 1.0, // slot 1: slight unary preference for cand 1
-    };
-    const cand_ids = [_]u32{ 0, 1, 0, 1 };
-    // A[token0]=[10], A[token1]=[-10]; H=[1].
-    // B[cand0(slot1)]=[1] → edge(A0)=10, edge(A1)=−10
-    // B[cand1(slot1)]=[−1] → edge(A0)=−10, edge(A1)=10
-    const hid = [_]f32{ 1.0, 1.0 };
-    var a_codebook: [2]f32 = .{ 10.0, -10.0 };
-    var b_codebook: [2 * 2]f32 = .{ 1.0, -1.0, 1.0, -1.0 };
-    var path: [2]u32 = undefined;
-    var edge: [2]f32 = undefined;
-    var prng = std.Random.Xoshiro256.init(7);
-    _ = selectPath(&unary, &cand_ids, &hid, &a_codebook, &b_codebook, 0, 2, k, rank, 0, prng.random(), &edge, &path, null, null);
-    // Slot 0 ties at 5 → first index wins → token 0. Slot 1 then sees
-    // edge(token0→cand0)=10 vs edge(token0→cand1)=−10 → cand0 wins despite
-    // its weaker unary score.
-    try std.testing.expectEqual(@as(u32, 0), path[0]);
-    try std.testing.expectEqual(@as(u32, 0), path[1]);
 }
 
 test "fuzz conv against naive reference" {

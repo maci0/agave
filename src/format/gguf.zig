@@ -1101,7 +1101,7 @@ pub const GGUFFile = struct {
 
 // ── HF → GGUF name translation ────────────────────────────────────────────────
 // Used as fallback when models (e.g. GLM-4) use HuggingFace-style tensor names
-// with a GGUF format file. Reverse of safetensors.zig's ggufToHfName.
+// with a GGUF format file. Reverse of safetensors.zig's ggufToHfNameIter.
 
 /// HF layer component → GGUF layer component (longest-prefix match order).
 const hf_gguf_layer_map = [_]struct { []const u8, []const u8 }{
