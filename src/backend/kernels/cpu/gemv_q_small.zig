@@ -41,14 +41,18 @@ inline fn q5_0Chunk(nib: V8u, qh_byte: u8) V8 {
     return @floatFromInt(@as(V8i8, @intCast(nib)) + @select(i8, has_hi, common.v8i8_zero, q5_0_bias_i8));
 }
 
-/// Decode one Q3_K signed 6-bit sub-block scale directly from the 3 packed `u32` words
-/// (matching ggml's `aux[]` shuffle with zero stack array).
-inline fn q3Scale(s0: u32, s1: u32, s2: u32, comptime g: usize) f32 {
+inline fn q3ScaleI32(s0: u32, s1: u32, s2: u32, comptime g: usize) i32 {
     const lo_word = if ((g & 4) == 0) s0 else s1;
     const lo_shift: u5 = @intCast((g & 3) * 8 + (if (g >= 8) @as(usize, 4) else 0));
     const hi_shift: u5 = @intCast((g & 3) * 8 + (g / 4) * 2);
     const sc: u32 = ((lo_word >> lo_shift) & 0x0F) | (((s2 >> hi_shift) & 0x03) << 4);
-    return @floatFromInt(@as(i32, @intCast(sc)) + q3_k_scale_bias);
+    return @as(i32, @intCast(sc)) + q3_k_scale_bias;
+}
+
+/// Decode one Q3_K signed 6-bit sub-block scale directly from the 3 packed `u32` words
+/// (matching ggml's `aux[]` shuffle with zero stack array).
+inline fn q3Scale(s0: u32, s1: u32, s2: u32, comptime g: usize) f32 {
+    return @floatFromInt(q3ScaleI32(s0, s1, s2, g));
 }
 
 inline fn q3ScaleRt(s0: u32, s1: u32, s2: u32, g: usize) f32 {
@@ -73,7 +77,7 @@ pub fn gemvQ4_1Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
             var rp: [R][*]const u8 = undefined;
             inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
             for (0..nb) |b| {
-                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
                 prefetch.activation(c.x, (b + 1) * qk);
                 if (c.mask.isSparse(b)) continue;
                 var bp: [R][*]const u8 = undefined;
@@ -123,6 +127,41 @@ pub fn gemvQ4_1Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
     }.run);
 }
 
+/// Q4_1 GEMV using pre-quantized `XQuant` and AVX2 unsigned `vpmaddubsw` + `vpmaddwd`.
+/// Caller guarantees `k == xq.n_blocks * 32`.
+pub fn gemvQ4_1_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const nb = k / quant.quant_block_elems;
+    std.debug.assert(nb == xq.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q4_1_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                const xd = c.xq.d[b];
+                if (xd == 0.0) continue;
+                const xv: common.V32i8 = c.xq.q[b];
+                const xs: f32 = @floatFromInt(c.xq.sum_i32[b]);
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    const d = common.readF16LE(bp, 0);
+                    const m = common.readF16LE(bp, 2);
+                    const raw16: common.V16u = bp[4..20].*;
+                    const w_u8 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
+                    const dot = common.dotU8I8_32(w_u8, xv);
+                    acc[r] = @mulAdd(f32, @mulAdd(f32, @floatFromInt(dot), d, xs * m), xd, acc[r]);
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
+        }
+    }.run);
+}
+
 /// Q4_1 GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ4_1Masked`.
 pub fn gemvQ4_1(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
     const qk = quant.quant_block_elems;
@@ -145,7 +184,7 @@ pub fn gemvQ5_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
             var rp: [R][*]const u8 = undefined;
             inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
             for (0..nb) |b| {
-                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
                 prefetch.activation(c.x, (b + 1) * qk);
                 if (c.mask.isSparse(b)) continue;
                 var bp: [R][*]const u8 = undefined;
@@ -196,6 +235,54 @@ pub fn gemvQ5_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
                 }
             }
             inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
+        }
+    }.run);
+}
+
+/// Q5_0 GEMV using pre-quantized `XQuant` and AVX2 unsigned 5-bit `vpmaddubsw` + `vpmaddwd`.
+/// Caller guarantees `k == xq.n_blocks * 32`.
+pub fn gemvQ5_0_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const nb = k / quant.quant_block_elems;
+    std.debug.assert(nb == xq.n_blocks);
+    const bit_m: common.V32u = .{
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+    };
+    const v32u_16: common.V32u = @splat(16);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q5_0_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                const xd = c.xq.d[b];
+                if (xd == 0.0) continue;
+                const xv: common.V32i8 = c.xq.q[b];
+                const bias_sum = 16 * c.xq.sum_i32[b];
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    const d = common.readF16LE(bp, 0);
+                    const qh_rep: common.V32u = .{
+                        bp[2], bp[2], bp[2], bp[2], bp[2], bp[2], bp[2], bp[2],
+                        bp[3], bp[3], bp[3], bp[3], bp[3], bp[3], bp[3], bp[3],
+                        bp[4], bp[4], bp[4], bp[4], bp[4], bp[4], bp[4], bp[4],
+                        bp[5], bp[5], bp[5], bp[5], bp[5], bp[5], bp[5], bp[5],
+                    };
+                    const hi_bit: common.V32u = @select(u8, (qh_rep & bit_m) != common.v32u_zero, v32u_16, common.v32u_zero);
+                    const raw16: common.V16u = bp[6..22].*;
+                    const w_u8 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16) | hi_bit;
+                    const dot = common.dotU8I8_32(w_u8, xv);
+                    acc[r] = @mulAdd(f32, @floatFromInt(dot - bias_sum), d * xd, acc[r]);
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }
@@ -289,6 +376,63 @@ pub fn gemvQ2_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
                 }
             }
             inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
+        }
+    }.run);
+}
+
+/// Q2_K GEMV using pre-quantized stride-4 `XQuant` (`permuteXQuantStride4`) and AVX2 int-dot.
+/// Caller guarantees `k` is a multiple of 256 matching `xq_s4.n_blocks * 32`.
+pub fn gemvQ2_K_Q8(xq_s4: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const bs = quant.quant_super_block_elems;
+    const nb = k / bs;
+    std.debug.assert(nb * 8 == xq_s4.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq_s4, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q2_k_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                var bp: [R][*]const u8 = undefined;
+                var d: [R]f32 = undefined;
+                var dm: [R]f32 = undefined;
+                var d_acc: [R]f32 = @splat(0.0);
+                var m_acc: [R]f32 = @splat(0.0);
+                inline for (0..R) |r| {
+                    bp[r] = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp[r], 80);
+                    dm[r] = common.readF16LE(bp[r], 82);
+                }
+                const q8_base = b * 8;
+                inline for (0..8) |pair| {
+                    const q8_b = q8_base + pair;
+                    const xd = c.xq.d[q8_b];
+                    if (xd != 0.0) {
+                        const xv: common.V32i8 = c.xq.q[q8_b];
+                        const s_lo = c.xq.sum_lo[q8_b];
+                        const s_hi = c.xq.sum_hi[q8_b];
+                        const q_off = 16 + pair * 8;
+                        inline for (0..R) |r| {
+                            const w_u8 = common.unpackQ2Stride4(bp[r] + q_off);
+                            const h = common.reduceStride4Half16(common.dotU8I8_32Vec(w_u8, xv));
+                            const sb0 = bp[r][pair * 2];
+                            const sb1 = bp[r][pair * 2 + 1];
+                            const d_sum = h[0] * @as(i32, sb0 & 0x0F) + h[1] * @as(i32, sb1 & 0x0F);
+                            const m_sum = s_lo * @as(i32, sb0 >> 4) + s_hi * @as(i32, sb1 >> 4);
+                            d_acc[r] = @mulAdd(f32, @floatFromInt(d_sum), xd, d_acc[r]);
+                            m_acc[r] = @mulAdd(f32, @floatFromInt(m_sum), xd, m_acc[r]);
+                        }
+                    }
+                }
+                inline for (0..R) |r| {
+                    acc[r] = @mulAdd(f32, d_acc[r], d[r], @mulAdd(f32, -m_acc[r], dm[r], acc[r]));
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }
@@ -393,6 +537,69 @@ pub fn gemvQ3_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
                 }
             }
             inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
+        }
+    }.run);
+}
+
+/// Q3_K GEMV using pre-quantized stride-4 `XQuant` (`permuteXQuantStride4`) and AVX2 unsigned int-dot.
+/// Uses unsigned 3-bit `[0..7]` with `-4 * sum_lo/sum_hi` bias subtraction (skips `vpabsb`/`vpsignb`).
+/// Caller guarantees `k` is a multiple of 256 matching `xq_s4.n_blocks * 32`.
+pub fn gemvQ3_K_Q8(xq_s4: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const bs = quant.quant_super_block_elems;
+    const nb = k / bs;
+    std.debug.assert(nb * 8 == xq_s4.n_blocks);
+    const v32u_4: common.V32u = @splat(4);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq_s4, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q3_k_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                var bp: [R][*]const u8 = undefined;
+                var d: [R]f32 = undefined;
+                var sc_w0: [R]u32 = undefined;
+                var sc_w1: [R]u32 = undefined;
+                var sc_w2: [R]u32 = undefined;
+                var hm_s4: [R]common.V32u = undefined;
+                var d_acc: [R]f32 = @splat(0.0);
+                inline for (0..R) |r| {
+                    bp[r] = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp[r], 108);
+                    sc_w0[r] = std.mem.readInt(u32, bp[r][96..100], .little);
+                    sc_w1[r] = std.mem.readInt(u32, bp[r][100..104], .little);
+                    sc_w2[r] = std.mem.readInt(u32, bp[r][104..108], .little);
+                    const hm_raw: common.V32u = bp[r][0..32].*;
+                    hm_s4[r] = @shuffle(u8, hm_raw, undefined, common.stride4_shuffle32);
+                }
+                const q8_base = b * 8;
+                inline for (0..8) |pair| {
+                    const q8_b = q8_base + pair;
+                    const xd = c.xq.d[q8_b];
+                    if (xd != 0.0) {
+                        const xv: common.V32i8 = c.xq.q[q8_b];
+                        const b4_lo = 4 * c.xq.sum_lo[q8_b];
+                        const b4_hi = 4 * c.xq.sum_hi[q8_b];
+                        const bit_m: common.V32u = @splat(@as(u8, 1) << pair);
+                        const qs_off: usize = 32 + pair * 8;
+                        inline for (0..R) |r| {
+                            const lo2 = common.unpackQ2Stride4(bp[r] + qs_off);
+                            const hi_bit: common.V32u = @select(u8, (hm_s4[r] & bit_m) != common.v32u_zero, v32u_4, common.v32u_zero);
+                            const h = common.reduceStride4Half16(common.dotU8I8_32Vec(lo2 | hi_bit, xv));
+                            const sc0 = q3ScaleI32(sc_w0[r], sc_w1[r], sc_w2[r], pair * 2);
+                            const sc1 = q3ScaleI32(sc_w0[r], sc_w1[r], sc_w2[r], pair * 2 + 1);
+                            const sum_i = sc0 * (h[0] - b4_lo) + sc1 * (h[1] - b4_hi);
+                            d_acc[r] = @mulAdd(f32, @floatFromInt(sum_i), xd, d_acc[r]);
+                        }
+                    }
+                }
+                inline for (0..R) |r| acc[r] = @mulAdd(f32, d_acc[r], d[r], acc[r]);
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }

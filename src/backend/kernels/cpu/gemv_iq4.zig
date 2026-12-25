@@ -134,6 +134,8 @@ inline fn dotIq4Sub32(
     }
 }
 
+const iq4nl_v32: common.V32i8 = quant.iq4nl_table ++ quant.iq4nl_table;
+
 /// IQ4_NL: 32 values per block, 18 bytes (f16 scale + 16 nibble-packed bytes).
 /// Uses a caller-computed BlockMask, 4-row batching, V8 SIMD, and deferred @reduce.
 pub fn gemvIQ4_NLMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
@@ -148,7 +150,7 @@ pub fn gemvIQ4_NLMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k:
             var rp: [R][*]const u8 = undefined;
             inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
             for (0..nb) |b| {
-                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
                 prefetch.activation(c.x, (b + 1) * qk);
                 if (c.mask.isSparse(b)) continue;
                 var qs: [R][*]const u8 = undefined;
@@ -161,6 +163,40 @@ pub fn gemvIQ4_NLMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k:
                 dotIq4Sub32(R, c.x, c.k, b * qk, qs, d, &acc);
             }
             inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
+        }
+    }.run);
+}
+
+/// IQ4_NL GEMV using pre-quantized `XQuant`, dual-lane `vpshufb`, and signed AVX2 dot product.
+/// Caller guarantees `k == xq.n_blocks * 32`.
+pub fn gemvIQ4_NL_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const nb = k / quant.quant_block_elems;
+    std.debug.assert(nb == xq.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.iq4_nl_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                const xd = c.xq.d[b];
+                if (xd == 0.0) continue;
+                const xv: common.V32i8 = c.xq.q[b];
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    const d = common.readF16LE(bp, 0);
+                    const raw16: V16u = bp[2..18].*;
+                    const idx32 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
+                    const w_i8 = common.shuffleTable32(iq4nl_v32, idx32);
+                    const dot = common.dotI8I8_32(w_i8, xv);
+                    acc[r] = @mulAdd(f32, @floatFromInt(dot), d * xd, acc[r]);
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }
@@ -218,6 +254,53 @@ pub fn gemvIQ4_XSMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k:
                 }
             }
             inline for (0..R) |r| c.y[row + r] = @reduce(.Add, acc[r]);
+        }
+    }.run);
+}
+
+/// IQ4_XS GEMV using pre-quantized `XQuant`, dual-lane `vpshufb`, and signed AVX2 dot product.
+/// Caller guarantees `k` is a multiple of 256 matching `xq.n_blocks * 32`.
+pub fn gemvIQ4_XS_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const super_block_size = quant.quant_super_block_elems;
+    const nb = k / super_block_size;
+    std.debug.assert(nb * 8 == xq.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.iq4_xs_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                var bp: [R][*]const u8 = undefined;
+                var d: [R]f32 = undefined;
+                var sh: [R]u16 = undefined;
+                inline for (0..R) |r| {
+                    bp[r] = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp[r], 0);
+                    sh[r] = std.mem.readInt(u16, bp[r][2..4], .little);
+                }
+                const q8_base = b * 8;
+                inline for (0..8) |sb| {
+                    const xd = c.xq.d[q8_base + sb];
+                    if (xd != 0.0) {
+                        const xv: common.V32i8 = c.xq.q[q8_base + sb];
+                        const qs_off = 8 + sb * 16;
+                        inline for (0..R) |r| {
+                            const raw16: V16u = bp[r][qs_off..][0..16].*;
+                            const idx32 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
+                            const w_i8 = common.shuffleTable32(iq4nl_v32, idx32);
+                            const dot = common.dotI8I8_32(w_i8, xv);
+                            const sc = iq4xsSubScale(d[r], sh[r], bp[r][4..8], sb);
+                            acc[r] = @mulAdd(f32, @floatFromInt(dot), sc * xd, acc[r]);
+                        }
+                    }
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }

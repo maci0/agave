@@ -176,6 +176,71 @@ pub fn gemvQ4_KMasked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
     }.run);
 }
 
+/// Q4_K GEMV using pre-quantized `XQuant` and AVX2 unsigned `vpmaddubsw` + `vpmaddwd`.
+/// Caller guarantees `k` is a multiple of 256 matching `xq.n_blocks * 32`.
+pub fn gemvQ4_K_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const bs = quant.quant_super_block_elems;
+    const nb = k / bs;
+    std.debug.assert(nb * 8 == xq.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(2, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q4_k_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                var d: [R]f32 = undefined;
+                var dmin: [R]f32 = undefined;
+                var scales: [R][]const u8 = undefined;
+                var qs: [R][*]const u8 = undefined;
+                var d_acc: [R]f32 = @splat(0.0);
+                var m_acc: [R]f32 = @splat(0.0);
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    d[r] = common.readF16LE(bp, 0);
+                    dmin[r] = common.readF16LE(bp, 2);
+                    scales[r] = bp[4..16];
+                    qs[r] = bp + 16;
+                }
+                const q8_base = b * 8;
+                inline for (0..4) |g| {
+                    const q8_lo = q8_base + g * 2;
+                    const q8_hi = q8_lo + 1;
+                    const x_lo: common.V32i8 = c.xq.q[q8_lo];
+                    const x_hi: common.V32i8 = c.xq.q[q8_hi];
+                    const xd_lo = c.xq.d[q8_lo];
+                    const xd_hi = c.xq.d[q8_hi];
+                    const xs_lo = c.xq.sum_i32[q8_lo];
+                    const xs_hi = c.xq.sum_i32[q8_hi];
+                    inline for (0..R) |r| {
+                        var sc_lo: u8 = undefined;
+                        var m_lo: u8 = undefined;
+                        var sc_hi: u8 = undefined;
+                        var m_hi: u8 = undefined;
+                        quant.getScaleMinK4(g * 2 + 0, scales[r], &sc_lo, &m_lo);
+                        quant.getScaleMinK4(g * 2 + 1, scales[r], &sc_hi, &m_hi);
+                        const raw32: common.V32u = qs[r][g * 32 ..][0..32].*;
+                        const dot_lo = common.dotU8I8_32(raw32 & common.nib_mask_32, x_lo);
+                        const dot_hi = common.dotU8I8_32(raw32 >> common.shift4_32, x_hi);
+                        d_acc[r] = @mulAdd(f32, @floatFromInt(dot_lo * @as(i32, sc_lo)), xd_lo, d_acc[r]);
+                        d_acc[r] = @mulAdd(f32, @floatFromInt(dot_hi * @as(i32, sc_hi)), xd_hi, d_acc[r]);
+                        m_acc[r] = @mulAdd(f32, @floatFromInt(xs_lo * @as(i32, m_lo)), xd_lo, m_acc[r]);
+                        m_acc[r] = @mulAdd(f32, @floatFromInt(xs_hi * @as(i32, m_hi)), xd_hi, m_acc[r]);
+                    }
+                }
+                inline for (0..R) |r| {
+                    acc[r] = @mulAdd(f32, d_acc[r], d[r], @mulAdd(f32, -m_acc[r], dmin[r], acc[r]));
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
+        }
+    }.run);
+}
+
 /// Q4_K GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ4_KMasked`.
 pub fn gemvQ4_K(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
     const bs = quant.quant_super_block_elems;

@@ -26,6 +26,16 @@ const math_ops = @import("../ops/math.zig");
 const ssm_ops = @import("../ops/ssm.zig");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const gemv_kernel = @import("kernels/cpu/gemv.zig");
+const gemv_common = @import("kernels/cpu/gemv_common.zig");
+const gemv_q8_0_k = @import("kernels/cpu/gemv_q8_0.zig");
+const gemv_q4_0_k = @import("kernels/cpu/gemv_q4_0.zig");
+const gemv_q4_k_k = @import("kernels/cpu/gemv_q4_k.zig");
+const gemv_q5_k_k = @import("kernels/cpu/gemv_q5_k.zig");
+const gemv_q6_k_k = @import("kernels/cpu/gemv_q6_k.zig");
+const gemv_q_small_k = @import("kernels/cpu/gemv_q_small.zig");
+const gemv_iq4_k = @import("kernels/cpu/gemv_iq4.zig");
+const gemv_tq1_0_k = @import("kernels/cpu/gemv_tq1_0.zig");
+const gemv_tq2_0_k = @import("kernels/cpu/gemv_tq2_0.zig");
 const emb_kernel = @import("kernels/cpu/embedding.zig");
 const norm_kernel = @import("kernels/cpu/norm.zig");
 const softmax_kernel = @import("kernels/cpu/softmax.zig");
@@ -452,6 +462,11 @@ const parallel_min_rows: usize = 32;
 /// gate the sequential kernel is never materially slower; above it the
 /// dispatch cost amortizes.
 const parallel_min_weight_bytes: usize = 2 * 1024 * 1024;
+/// Minimum matrix work (`n * k` elements) to parallelize GEMV/GEMM regardless of
+/// compressed byte size. At 2048x2048 (4M elems), ultra-low-bit formats (`q2_k`,
+/// `q3_k`, `tq1_0`, `tq2_0`) fall below `parallel_min_weight_bytes` (0.84-1.72 MiB)
+/// yet have substantial compute work.
+const parallel_min_gemv_elems: usize = 512 * 1024;
 /// Element-count equivalent for paths without a row-byte stride (MLX-Q,
 /// MXFP4, GPTQ): work scales with n*k, at roughly 0.5-1 byte per element,
 /// so 4M elements sits just above the byte gate. Kept conservative so a
@@ -462,6 +477,53 @@ const parallel_grain: usize = 16;
 const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
 /// Minimum v-heads to parallelize DeltaNet recurrence across the thread pool.
 const deltanet_parallel_min_heads: usize = 4;
+
+fn canUseQ8Gemv(dtype: DType, n: usize, k: usize) bool {
+    if (n < gemv_common.q8_min_n or k < gemv_common.q8_min_k or
+        k > gemv_common.max_q8_blocks * gemv_common.q8_input_block_elems)
+    {
+        return false;
+    }
+    return switch (dtype) {
+        .q8_0, .q4_0, .q4_1, .q5_0, .iq4_nl => (k & 31) == 0,
+        .q4_k, .q5_k, .q6_k, .q2_k, .q3_k, .iq4_xs, .tq2_0, .tq1_0 => (k & 255) == 0,
+        else => false,
+    };
+}
+
+fn needsStride4X(dtype: DType) bool {
+    return switch (dtype) {
+        .q2_k, .q3_k, .tq2_0 => true,
+        else => false,
+    };
+}
+
+fn gemvQ8SeqMasked(
+    xq: *const gemv_common.XQuant,
+    w_data: [*]const u8,
+    dtype: DType,
+    y: [*]f32,
+    n: usize,
+    k: usize,
+    mask: *const gemv_kernel.BlockMask,
+) void {
+    switch (dtype) {
+        .q8_0 => gemv_q8_0_k.gemvQ8_0_Q8(xq, w_data, y, n, k, mask),
+        .q4_0 => gemv_q4_0_k.gemvQ4_0_Q8(xq, w_data, y, n, k, mask),
+        .q4_1 => gemv_q_small_k.gemvQ4_1_Q8(xq, w_data, y, n, k, mask),
+        .q5_0 => gemv_q_small_k.gemvQ5_0_Q8(xq, w_data, y, n, k, mask),
+        .q4_k => gemv_q4_k_k.gemvQ4_K_Q8(xq, w_data, y, n, k, mask),
+        .q5_k => gemv_q5_k_k.gemvQ5_K_Q8(xq, w_data, y, n, k, mask),
+        .q6_k => gemv_q6_k_k.gemvQ6_K_Q8(xq, w_data, y, n, k, mask),
+        .q2_k => gemv_q_small_k.gemvQ2_K_Q8(xq, w_data, y, n, k, mask),
+        .q3_k => gemv_q_small_k.gemvQ3_K_Q8(xq, w_data, y, n, k, mask),
+        .iq4_nl => gemv_iq4_k.gemvIQ4_NL_Q8(xq, w_data, y, n, k, mask),
+        .iq4_xs => gemv_iq4_k.gemvIQ4_XS_Q8(xq, w_data, y, n, k, mask),
+        .tq2_0 => gemv_tq2_0_k.gemvTQ2_0_Q8(xq, w_data, y, n, k, mask),
+        .tq1_0 => gemv_tq1_0_k.gemvTQ1_0_Q8(xq, w_data, y, n, k, mask),
+        else => unreachable,
+    }
+}
 
 /// Scale row granularity dynamically to reduce atomic work-stealing overhead
 /// while keeping >= 4 chunks per thread for load balance.
@@ -499,14 +561,48 @@ pub const CpuBackend = struct {
 
     pub fn hostUnregister(_: *CpuBackend, _: [*]const u8, _: usize) void {}
 
+    noinline fn tryGemvQ8(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) bool {
+        var xq: gemv_common.XQuant = undefined;
+        if (!gemv_common.quantizeXToQ8(x, k, &xq)) return false;
+        if (needsStride4X(w.dtype)) gemv_common.permuteXQuantStride4(&xq);
+        const mask_bs = gemv_kernel.maskBlockElems(w.dtype);
+        const mask = if (mask_bs > 0)
+            gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
+        else
+            gemv_kernel.empty_block_mask;
+        const rb = gemvRowBytes(w.dtype, k);
+        if (self.pool) |pool| {
+            if (n >= parallel_min_rows and rb > 0 and (n *| rb >= parallel_min_weight_bytes or n *| k >= parallel_min_gemv_elems)) {
+                var ctx = GemvQ8Ctx{
+                    .xq = &xq,
+                    .w_data = w.data,
+                    .y = y,
+                    .k = k,
+                    .row_bytes = rb,
+                    .dtype = w.dtype,
+                    .mask = &mask,
+                };
+                pool.parallelFor(n, dynamicParallelGrain(n, pool.n_workers), @ptrCast(&ctx), GemvQ8Ctx.work);
+                return true;
+            }
+        }
+        gemvQ8SeqMasked(&xq, w.data, w.dtype, y, n, k, &mask);
+        return true;
+    }
+
     /// Performs general matrix-vector multiplication: y = W @ x.
     /// When a thread pool is available and n >= parallel_min_rows,
     /// rows are distributed across worker threads automatically.
     pub fn gemv(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n: usize, k: usize) void {
+        if (comptime gemv_common.has_avx2) {
+            if (canUseQ8Gemv(w.dtype, n, k)) {
+                if (self.tryGemvQ8(x, w, y, n, k)) return;
+            }
+        }
         if (self.pool) |pool| {
             if (n >= parallel_min_rows) {
                 const rb = gemvRowBytes(w.dtype, k);
-                if (rb > 0 and n *| rb >= parallel_min_weight_bytes) {
+                if (rb > 0 and (n *| rb >= parallel_min_weight_bytes or n *| k >= parallel_min_gemv_elems)) {
                     const mask_bs = gemv_kernel.maskBlockElems(w.dtype);
                     const mask = if (mask_bs > 0)
                         gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
@@ -528,6 +624,24 @@ pub const CpuBackend = struct {
         }
         gemvSeq(x, w, y, n, k);
     }
+
+    /// Context for parallel pre-quantized AVX2 GEMV dispatch.
+    const GemvQ8Ctx = struct {
+        xq: *const gemv_common.XQuant,
+        w_data: [*]const u8,
+        y: [*]f32,
+        k: usize,
+        row_bytes: usize,
+        dtype: DType,
+        mask: *const gemv_kernel.BlockMask,
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const GemvQ8Ctx = @ptrCast(@alignCast(ctx_ptr));
+            const n_rows = end - start;
+            const w_off = ctx.w_data + start * ctx.row_bytes;
+            gemvQ8SeqMasked(ctx.xq, w_off, ctx.dtype, ctx.y + start, n_rows, ctx.k, ctx.mask);
+        }
+    };
 
     /// Context for parallel GEMV dispatch. Each worker processes a slice of rows.
     const GemvCtx = struct {
@@ -956,6 +1070,39 @@ pub const CpuBackend = struct {
         }
     };
 
+    noinline fn tryGemvMultiQ8(
+        self: *CpuBackend,
+        x: [*]const f32,
+        ops: []const backend_mod.GemvOp,
+        total_n: usize,
+        k: usize,
+        rb: usize,
+        dtype: DType,
+    ) bool {
+        var xq: gemv_common.XQuant = undefined;
+        if (!gemv_common.quantizeXToQ8(x, k, &xq)) return false;
+        if (needsStride4X(dtype)) gemv_common.permuteXQuantStride4(&xq);
+        const mask_bs = gemv_kernel.maskBlockElems(dtype);
+        const mask = if (mask_bs > 0)
+            gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
+        else
+            gemv_kernel.empty_block_mask;
+        var ctx = GemvMultiQ8Ctx{
+            .xq = &xq,
+            .k = k,
+            .row_bytes = rb,
+            .dtype = dtype,
+            .ops = ops,
+            .mask = &mask,
+        };
+        if (self.pool) |pool| {
+            pool.parallelFor(total_n, dynamicParallelGrain(total_n, pool.n_workers), @ptrCast(&ctx), GemvMultiQ8Ctx.work);
+        } else {
+            GemvMultiQ8Ctx.work(@ptrCast(&ctx), 0, total_n);
+        }
+        return true;
+    }
+
     /// Batched GEMV, fuses all ops into a single parallelFor to minimize
     /// thread wake/sleep overhead (~250 GEMV dispatches per token).
     pub fn gemvMulti(self: *CpuBackend, x: [*]const f32, ops: []const backend_mod.GemvOp, k: usize) void {
@@ -975,7 +1122,12 @@ pub const CpuBackend = struct {
                 if (op.w.dtype != dtype or op.mlx_scales != null) all_same = false;
             }
 
-            if (all_same and total_n >= parallel_min_rows and total_n *| @as(usize, @intCast(rb)) >= parallel_min_weight_bytes) {
+            if (all_same and total_n >= parallel_min_rows and (total_n *| rb >= parallel_min_weight_bytes or total_n *| k >= parallel_min_gemv_elems)) {
+                if (comptime gemv_common.has_avx2) {
+                    if (canUseQ8Gemv(dtype, total_n, k)) {
+                        if (self.tryGemvMultiQ8(x, ops, total_n, k, rb, dtype)) return;
+                    }
+                }
                 const mask_bs = gemv_kernel.maskBlockElems(dtype);
                 const mask = if (mask_bs > 0)
                     gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
@@ -1003,6 +1155,33 @@ pub const CpuBackend = struct {
             }
         }
     }
+
+    /// Context for batched parallel pre-quantized AVX2 GEMV.
+    const GemvMultiQ8Ctx = struct {
+        xq: *const gemv_common.XQuant,
+        k: usize,
+        row_bytes: usize,
+        dtype: DType,
+        ops: []const backend_mod.GemvOp,
+        mask: *const gemv_kernel.BlockMask,
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const GemvMultiQ8Ctx = @ptrCast(@alignCast(ctx_ptr));
+            var pos: usize = 0;
+            for (ctx.ops) |op| {
+                const op_end = pos + op.n;
+                if (start < op_end and end > pos) {
+                    const local_start = if (start > pos) start - pos else 0;
+                    const local_end = if (end < op_end) end - pos else op.n;
+                    const n_rows = local_end - local_start;
+                    const w_off = op.w.data + local_start * ctx.row_bytes;
+                    gemvQ8SeqMasked(ctx.xq, w_off, ctx.dtype, op.y + local_start, n_rows, ctx.k, ctx.mask);
+                }
+                pos = op_end;
+                if (pos >= end) break;
+            }
+        }
+    };
 
     /// Context for batched parallel GEMV. Maps virtual row indices to specific ops.
     const GemvMultiCtx = struct {
@@ -1099,7 +1278,7 @@ pub const CpuBackend = struct {
                     .dtype = w.dtype,
                 };
                 if (self.pool) |pool| {
-                    if (n_out >= parallel_min_rows and n_tok *| (n_out *| rb) >= parallel_min_weight_bytes) {
+                    if (n_out >= parallel_min_rows and (n_tok *| (n_out *| rb) >= parallel_min_weight_bytes or n_tok *| (n_out *| n_in) >= parallel_min_gemv_elems)) {
                         pool.parallelFor(n_out, dynamicParallelGrain(n_out, pool.n_workers), @ptrCast(&ctx), GemmTiledCtx.work);
                         return;
                     }

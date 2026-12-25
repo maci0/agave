@@ -39,8 +39,8 @@ inline fn dotQ4_0Tile(
     inline for (0..R) |r| rp[r] = w + (row_start + r) * row_bytes;
 
     for (0..nb) |b| {
-        // Weight stream: read once per call, hint non-temporal ahead of sparse skip.
-        inline for (0..R) |r| prefetch.weightBlock(rp[r], b, bpb);
+        // Weight stream: temporal hint paced at 64B cache-line cadence.
+        inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
         if (comptime T == 1) {
             prefetch.activation(x, (b + 1) * qk);
             if (mask) |m| if (m.isSparse(b)) continue;
@@ -124,6 +124,40 @@ pub fn gemvQ4_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: u
     common.gemvRowLoop(4, n, Ctx{ .x = x, .w = w, .y = y, .k = k, .mask = mask }, struct {
         inline fn run(comptime R: usize, row: usize, c: Ctx) void {
             dotQ4_0Tile(R, 1, c.x, c.w, c.y, 0, row, c.k, c.mask);
+        }
+    }.run);
+}
+
+/// Q4_0 GEMV using pre-quantized `XQuant` and AVX2 unsigned `vpmaddubsw` + `vpmaddwd`.
+/// Caller guarantees `k == xq.n_blocks * 32`.
+pub fn gemvQ4_0_Q8(xq: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const nb = k / quant.quant_block_elems;
+    std.debug.assert(nb == xq.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const bpb = quant.q4_0_block_bytes;
+            const row_bytes = c.nb * bpb;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlockLine(rp[r], b, bpb);
+                if (c.mask.isSparse(b)) continue;
+                const xd = c.xq.d[b];
+                if (xd == 0.0) continue;
+                const xv: common.V32i8 = c.xq.q[b];
+                const bias_sum = 8 * c.xq.sum_i32[b];
+                inline for (0..R) |r| {
+                    const bp = rp[r] + b * bpb;
+                    const d = common.readF16LE(bp, 0);
+                    const raw16: common.V16u = bp[2..18].*;
+                    const w_u8 = common.join16To32(raw16 & common.nib_mask_16, raw16 >> common.shift4_16);
+                    const dot = common.dotU8I8_32(w_u8, xv);
+                    acc[r] = @mulAdd(f32, @floatFromInt(dot - bias_sum), d * xd, acc[r]);
+                }
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
         }
     }.run);
 }

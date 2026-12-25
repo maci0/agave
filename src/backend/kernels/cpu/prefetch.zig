@@ -1,37 +1,29 @@
 //! Software prefetch hints for the quantized CPU GEMV kernels.
 //!
-//! A decode-step GEMV reads each weight row exactly once and re-reads the same
-//! activation vector for every row, so the two streams want opposite cache
-//! treatment:
-//!
-//!   * **Weights: non-temporal.** They are consumed once and never revisited
-//!     within the call. Prefetching them at locality 0 keeps them from evicting
-//!     the activations, which are the only thing worth keeping resident.
-//!   * **Activations: temporal.** Every row re-reads them, so they belong in L1.
-//!
-//! The kernels are DRAM-bandwidth-bound, and the interleaved unpack work lowers
-//! the L1-miss concurrency the hardware prefetcher sustains on its own, so the
-//! explicit hint measurably raises achieved bandwidth even though the access
-//! pattern is a pure forward scan.
+//! Hints keep both L3-resident weight rows and reused activations warm in
+//! cache (locality 3 / `prefetcht0`) instead of evicting L3 lines with NT
+//! hints. Sub-cache-line formats use `weightBlockLine` to issue at most about
+//! one hint per 64-byte cache line.
 //!
 //! Hints only: an out-of-range or already-resident address costs nothing and
-//! faults nothing, so the callers do not bound-check the lookahead against the
+//! faults nothing, so callers do not bound-check the lookahead against the
 //! end of a row.
 
 const std = @import("std");
 
+/// Cache line size in bytes used to pace sub-cache-line weight prefetches.
+pub const cache_line_bytes: usize = 64;
+
 /// Blocks of lookahead for the weight stream.
 ///
-/// Quantized blocks run 18 to 144 bytes, so this is roughly 1 to 8 KB ahead:
-/// far enough to cover DRAM latency, near enough that a row's tail overshoot
-/// stays within the next row of the same matrix rather than reaching into
-/// another thread's row band, where it would duplicate DRAM traffic at exactly
-/// the bandwidth ceiling the kernel is trying to reach.
+/// Quantized blocks run 18 to 210 bytes, so this stays within a few KB ahead:
+/// far enough to hide cache/DRAM latency, near enough that a row's tail
+/// overshoot does not pull in another thread's row band.
 pub const weight_blocks_ahead: usize = 8;
 
-/// Hint that a weight block will be read once and not reused.
+/// Hint that a weight block will be read soon and kept cache-resident (L1/L2/L3).
 pub inline fn weight(ptr: [*]const u8, byte_offset: usize) void {
-    @prefetch(ptr + byte_offset, .{ .rw = .read, .locality = 0, .cache = .data });
+    @prefetch(ptr + byte_offset, .{ .rw = .read, .locality = 3, .cache = .data });
 }
 
 /// Hint that an activation range will be read again by later rows.
@@ -40,10 +32,18 @@ pub inline fn activation(ptr: [*]const f32, elem_offset: usize) void {
 }
 
 /// Weight-stream hint for block `b + weight_blocks_ahead` of a row whose blocks
-/// are `block_bytes` apart, starting at `row`. The common call shape: the
-/// kernels walk blocks in order and only need the next address.
+/// are `block_bytes` apart, starting at `row`.
 pub inline fn weightBlock(row: [*]const u8, b: usize, block_bytes: usize) void {
     weight(row, (b + weight_blocks_ahead) * block_bytes);
+}
+
+/// Cache-line-cadence weight-stream hint: skips redundant prefetches when
+/// `block_bytes < cache_line_bytes`.
+pub inline fn weightBlockLine(row: [*]const u8, b: usize, block_bytes: usize) void {
+    const stride: usize = if (block_bytes >= cache_line_bytes) 1 else if (block_bytes >= cache_line_bytes / 2) 2 else 4;
+    if ((b & (stride - 1)) == 0) {
+        weight(row, (b + weight_blocks_ahead) * block_bytes);
+    }
 }
 
 test "prefetch helpers accept in-range and past-the-end offsets" {

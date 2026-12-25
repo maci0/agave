@@ -89,6 +89,49 @@ pub fn gemvTQ2_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: 
     }.run);
 }
 
+/// TQ2_0 GEMV using pre-quantized stride-4 `XQuant` (`permuteXQuantStride4`) and AVX2 int-dot.
+/// Caller guarantees `k` is a multiple of 256 matching `xq_s4.n_blocks * 32`.
+pub fn gemvTQ2_0_Q8(xq_s4: *const common.XQuant, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    const nb = k / block_elems;
+    std.debug.assert(nb * 8 == xq_s4.n_blocks);
+    const Ctx = struct { xq: *const common.XQuant, w: [*]const u8, y: [*]f32, nb: usize, mask: *const sparsity.BlockMask };
+    common.gemvRowLoop(4, n, Ctx{ .xq = xq_s4, .w = w, .y = y, .nb = nb, .mask = mask }, struct {
+        inline fn run(comptime R: usize, row: usize, c: Ctx) void {
+            const row_bytes = c.nb * block_bytes;
+            var acc: [R]f32 = @splat(0.0);
+            var rp: [R][*]const u8 = undefined;
+            inline for (0..R) |r| rp[r] = c.w + (row + r) * row_bytes;
+            for (0..c.nb) |b| {
+                inline for (0..R) |r| prefetch.weightBlock(rp[r], b, block_bytes);
+                if (c.mask.isSparse(b)) continue;
+                var bp: [R][*]const u8 = undefined;
+                var s: [R]f32 = undefined;
+                var blk_sum: [R]f32 = @splat(0.0);
+                inline for (0..R) |r| {
+                    bp[r] = rp[r] + b * block_bytes;
+                    s[r] = common.readF16LE(bp[r], 0);
+                }
+                const q8_base = b * 8;
+                inline for (0..8) |pair| {
+                    const xd = c.xq.d[q8_base + pair];
+                    if (xd != 0.0) {
+                        const xv: common.V32i8 = c.xq.q[q8_base + pair];
+                        const xs = c.xq.sum_i32[q8_base + pair];
+                        const qo = scale_bytes + pair * 8;
+                        inline for (0..R) |r| {
+                            const w_u8 = common.unpackQ2Stride4(bp[r] + qo);
+                            const dot = common.dotU8I8_32(w_u8, xv);
+                            blk_sum[r] = @mulAdd(f32, @floatFromInt(dot - xs), xd, blk_sum[r]);
+                        }
+                    }
+                }
+                inline for (0..R) |r| acc[r] = @mulAdd(f32, blk_sum[r], s[r], acc[r]);
+            }
+            inline for (0..R) |r| c.y[row + r] = acc[r];
+        }
+    }.run);
+}
+
 /// TQ2_0 GEMV: computes the sparsity mask once and delegates to `gemvTQ2_0Masked`.
 pub fn gemvTQ2_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
     const nb = (k + block_elems - 1) / block_elems;
