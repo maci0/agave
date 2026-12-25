@@ -569,6 +569,25 @@ const useEscapeToCancel = (armed: boolean, cancel: () => void): void => {
   }, [armed, cancel]);
 };
 
+/** Mirror document.hidden onto <html> so theme.css pauses animations on hidden tabs. */
+const usePageHiddenAttribute = (): void => {
+  useEffect(() => {
+    const sync = function () {
+      if (document.hidden) {
+        document.documentElement.dataset['pageHidden'] = 'true';
+      } else {
+        delete document.documentElement.dataset['pageHidden'];
+      }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return function () {
+      document.removeEventListener('visibilitychange', sync);
+      delete document.documentElement.dataset['pageHidden'];
+    };
+  }, []);
+};
+
 /** The transcript, the composer, and the send and clear actions. */
 const useShellChat = (engine: AgaveEngine) => {
   const [messages, setMessages] = useState<Array<Message>>([]);
@@ -660,6 +679,7 @@ const useShellChat = (engine: AgaveEngine) => {
 };
 
 const Shell = () => {
+  usePageHiddenAttribute();
   /* One engine per mount, not per render: `new AgaveEngine()` in the component
      body threw away the instantiated module and the loaded model on every state
      change, so the composer came back "Load a GGUF model first." after a load.

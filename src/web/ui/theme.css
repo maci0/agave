@@ -376,6 +376,14 @@
   }
 }
 
+/* Pause animations while the tab is hidden or occluded so background tabs
+   do not schedule unnecessary compositor frames. */
+html[data-page-hidden="true"] *,
+html[data-page-hidden="true"] *::before,
+html[data-page-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

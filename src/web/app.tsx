@@ -179,6 +179,25 @@ const useFocusToken = () => {
   return { focusToken, focusComposer };
 };
 
+/** Mirror document.hidden onto <html> so theme.css pauses animations on hidden tabs. */
+const usePageHiddenAttribute = (): void => {
+  useEffect(() => {
+    const sync = function () {
+      if (document.hidden) {
+        document.documentElement.dataset['pageHidden'] = 'true';
+      } else {
+        delete document.documentElement.dataset['pageHidden'];
+      }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return function () {
+      document.removeEventListener('visibilitychange', sync);
+      delete document.documentElement.dataset['pageHidden'];
+    };
+  }, []);
+};
+
 /** The chrome around the conversation: the About dialog, the mobile drawer, the
  *  viewport breakpoint, and the Escape ladder that closes one layer at a time. */
 const useShellChrome = (settings: ReturnType<typeof useSettings>, stopGeneration: () => void, pendingConfirm: ReturnType<typeof useConversations>['pendingConfirm'], cancelPending: () => void, focusComposer: () => void) => {
@@ -492,6 +511,7 @@ const ChatLogPanel = ({ log, toasts, settings, model, turn, convs, commands, dis
 );
 
 const ChatApp = () => {
+  usePageHiddenAttribute();
   const { announcement, announce } = useAnnouncer();
   const { focusToken, focusComposer } = useFocusToken();
   const { toasts, pushToast, dismissToast, model, log, convs, image, turn, settings, activeId } = useChatState(announce, focusComposer);
