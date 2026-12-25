@@ -12,8 +12,29 @@ const Allocator = std.mem.Allocator;
 /// U+FFFD as UTF-8. Substituted for invalid byte sequences so JSON stays well-formed.
 pub const utf8_replacement = "\xef\xbf\xbd";
 
+/// Extra bytes reserved above `input.len` when escaping allocates.
+const escape_initial_headroom: usize = 16;
+
 /// One escape step: bytes to emit and source bytes consumed.
 const EscapeStep = struct { out: []const u8, n: usize };
+
+/// Comptime lookup table marking ASCII bytes that need no escaping.
+/// Non-ASCII bytes (0x80..0xFF) are always false so they route through UTF-8 validation.
+fn safeAsciiTable(comptime escape_fn: fn (u8) ?[]const u8) [256]bool {
+    var tbl: [256]bool = @splat(false);
+    for (0..0x80) |b| {
+        tbl[b] = escape_fn(@intCast(b)) == null;
+    }
+    return tbl;
+}
+
+/// Return the end index of the contiguous safe ASCII run starting at `start`.
+fn scanSafeAscii(src: []const u8, start: usize, comptime escape_fn: fn (u8) ?[]const u8) usize {
+    const safe = comptime safeAsciiTable(escape_fn);
+    var i = start;
+    while (i < src.len and safe[src[i]]) : (i += 1) {}
+    return i;
+}
 
 /// Pass-through step for `src[i]`: the valid UTF-8 sequence starting at `i`,
 /// or U+FFFD consuming one byte when `i` does not start a valid sequence
@@ -22,6 +43,7 @@ const EscapeStep = struct { out: []const u8, n: usize };
 fn utf8PassthroughStep(src: []const u8, i: usize) EscapeStep {
     std.debug.assert(i < src.len);
     const c = src[i];
+    if (c < 0x80) return .{ .out = src[i .. i + 1], .n = 1 };
     const seq_len = std.unicode.utf8ByteSequenceLength(c) catch
         return .{ .out = utf8_replacement, .n = 1 };
     if (i + seq_len > src.len)
@@ -31,39 +53,48 @@ fn utf8PassthroughStep(src: []const u8, i: usize) EscapeStep {
     return .{ .out = src[i .. i + seq_len], .n = seq_len };
 }
 
-/// Escape one byte for HTML: `escape_fn` replacement, or null (pass through).
-/// Callers must compare `result.ptr != input.ptr` before freeing the result.
-fn htmlEscapeStep(src: []const u8, i: usize, comptime escape_fn: fn (u8) ?[]const u8) EscapeStep {
-    const c = src[i];
-    if (escape_fn(c)) |rep| return .{ .out = rep, .n = 1 };
-    // Responses declare charset=utf-8 (sendHtml), so invalid UTF-8 must not
-    // pass through raw: emit U+FFFD per bad byte, as the JSON path does.
-    return utf8PassthroughStep(src, i);
-}
-
-/// HTML-escape `input`, replacing invalid UTF-8 with U+FFFD.
+/// Escape `input` using `escape_fn`, replacing invalid UTF-8 with U+FFFD.
 /// Returns the input pointer unchanged (no allocation) when no escaping is needed.
 /// Callers must compare `result.ptr != input.ptr` before freeing the result.
 fn escapeWith(allocator: Allocator, input: []const u8, comptime escape_fn: fn (u8) ?[]const u8) ![]u8 {
-    var out_len: usize = 0;
     var i: usize = 0;
     while (i < input.len) {
-        const step = htmlEscapeStep(input, i, escape_fn);
-        out_len += step.out.len;
+        const run_end = scanSafeAscii(input, i, escape_fn);
+        if (run_end > i) {
+            i = run_end;
+            continue;
+        }
+        if (escape_fn(input[i]) != null) break;
+        const step = utf8PassthroughStep(input, i);
+        // Valid UTF-8 passes through unchanged; invalid UTF-8 expands to U+FFFD.
+        if (step.out.len != step.n) break;
         i += step.n;
     }
-    if (out_len == input.len) return @constCast(input);
+    // Escapes and U+FFFD replacement always expand, so reaching the end means a
+    // byte-identical copy of valid UTF-8 with no specials.
+    if (i == input.len) return @constCast(input);
 
-    const buf = try allocator.alloc(u8, out_len);
-    var pos: usize = 0;
-    i = 0;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, input.len +| escape_initial_headroom);
+    try out.appendSlice(allocator, input[0..i]);
+
     while (i < input.len) {
-        const step = htmlEscapeStep(input, i, escape_fn);
-        @memcpy(buf[pos..][0..step.out.len], step.out);
-        pos += step.out.len;
+        const run_end = scanSafeAscii(input, i, escape_fn);
+        if (run_end > i) {
+            try out.appendSlice(allocator, input[i..run_end]);
+            i = run_end;
+            continue;
+        }
+        const c = input[i];
+        const step: EscapeStep = if (escape_fn(c)) |rep|
+            .{ .out = rep, .n = 1 }
+        else
+            utf8PassthroughStep(input, i);
+        try out.appendSlice(allocator, step.out);
         i += step.n;
     }
-    return buf;
+    return try out.toOwnedSlice(allocator);
 }
 
 /// One JSON-escape step at `src[i]`: the bytes to emit and how many source bytes
@@ -83,9 +114,17 @@ fn jsonEscapeStep(src: []const u8, i: usize) EscapeStep {
 pub fn jsonEscapeBounded(src: []const u8, buf: []u8) []const u8 {
     var pos: usize = 0;
     var i: usize = 0;
-    while (i < src.len) {
+    while (i < src.len and pos < buf.len) {
+        const run_end = scanSafeAscii(src, i, jsonEscapeChar);
+        if (run_end > i) {
+            const n = @min(run_end - i, buf.len - pos);
+            @memcpy(buf[pos..][0..n], src[i..][0..n]);
+            pos += n;
+            i += n;
+            continue;
+        }
         const step = jsonEscapeStep(src, i);
-        if (pos + step.out.len > buf.len) break;
+        if (step.out.len > buf.len - pos) break;
         @memcpy(buf[pos..][0..step.out.len], step.out);
         pos += step.out.len;
         i += step.n;
@@ -150,27 +189,7 @@ fn htmlEscapeChar(c: u8) ?[]const u8 {
 /// Returns the input pointer unchanged (no allocation) when no escaping is needed.
 /// Callers must compare `result.ptr != input.ptr` before freeing the result.
 pub fn jsonEscape(allocator: Allocator, input: []const u8) ![]u8 {
-    var out_len: usize = 0;
-    var i: usize = 0;
-    while (i < input.len) {
-        const step = jsonEscapeStep(input, i);
-        out_len += step.out.len;
-        i += step.n;
-    }
-    // Escapes and U+FFFD replacement always expand, so equal length means a
-    // byte-identical copy of valid UTF-8 with no JSON specials.
-    if (out_len == input.len) return @constCast(input);
-
-    const buf = try allocator.alloc(u8, out_len);
-    var pos: usize = 0;
-    i = 0;
-    while (i < input.len) {
-        const step = jsonEscapeStep(input, i);
-        @memcpy(buf[pos..][0..step.out.len], step.out);
-        pos += step.out.len;
-        i += step.n;
-    }
-    return buf;
+    return escapeWith(allocator, input, jsonEscapeChar);
 }
 
 /// Escape `src` for safe embedding in JSON into `dst` without allocating.
@@ -184,8 +203,17 @@ pub fn jsonEscapeInto(dst: []u8, src: []const u8) ?[]const u8 {
     var pos: usize = 0;
     var i: usize = 0;
     while (i < src.len) {
+        const run_end = scanSafeAscii(src, i, jsonEscapeChar);
+        if (run_end > i) {
+            const n = run_end - i;
+            if (n > dst.len - pos) return null;
+            @memcpy(dst[pos..][0..n], src[i..][0..n]);
+            pos += n;
+            i = run_end;
+            continue;
+        }
         const step = jsonEscapeStep(src, i);
-        if (pos + step.out.len > dst.len) return null;
+        if (step.out.len > dst.len - pos) return null;
         @memcpy(dst[pos..][0..step.out.len], step.out);
         pos += step.out.len;
         i += step.n;
@@ -546,4 +574,33 @@ test "promLabelEscapeInto escapes quote backslash newline, rejects overflow" {
     try std.testing.expectEqualStrings("cpu\\\"x\\nforged", promLabelEscapeInto(&buf, "cpu\"x\nforged").?);
     try std.testing.expectEqualStrings("a\\\\b", promLabelEscapeInto(&buf, "a\\b").?);
     try std.testing.expect(promLabelEscapeInto(buf[0..2], "a\"b") == null);
+}
+
+test "escapeWith preserves zero-alloc passthrough, control table, and UTF-8 handling" {
+    const allocator = std.testing.allocator;
+
+    // Pure safe ASCII and valid multi-byte UTF-8 must not allocate.
+    const plain = "plain ASCII 0123456789 \x7f caf\xc3\xa9 \xe2\x9c\x93";
+    const json_plain = try jsonEscape(allocator, plain);
+    try std.testing.expectEqual(plain.ptr, json_plain.ptr);
+    const html_plain = try htmlEscape(allocator, plain);
+    try std.testing.expectEqual(plain.ptr, html_plain.ptr);
+
+    // Control byte 0x00..0x1F table + quotes + backslash + valid UTF-8 + invalid UTF-8.
+    const mixed = "prefix\x00\x08\x09\x0a\x0b\x0c\x0d\x1f\"\\ok\xc3\xa9\xff\x80tail";
+    const want_json = "prefix\\u0000\\b\\t\\n\\u000b\\f\\r\\u001f\\\"\\\\ok\xc3\xa9\xef\xbf\xbd\xef\xbf\xbdtail";
+    const got_json = try jsonEscape(allocator, mixed);
+    defer if (got_json.ptr != mixed.ptr) allocator.free(got_json);
+    try std.testing.expectEqualStrings(want_json, got_json);
+
+    var into_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(want_json, jsonEscapeInto(&into_buf, mixed).?);
+    try std.testing.expectEqualStrings(want_json, jsonEscapeBounded(mixed, &into_buf));
+
+    // HTML escapes markup chars and invalid UTF-8, leaves control bytes untouched.
+    const html_in = "a\x01<b>\"c'&d\xc3\xa9\xff";
+    const want_html = "a\x01&lt;b&gt;&quot;c&#39;&amp;d\xc3\xa9\xef\xbf\xbd";
+    const got_html = try htmlEscape(allocator, html_in);
+    defer if (got_html.ptr != html_in.ptr) allocator.free(got_html);
+    try std.testing.expectEqualStrings(want_html, got_html);
 }

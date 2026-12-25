@@ -397,15 +397,37 @@ pub const BpeTokenizer = struct {
         return null;
     }
 
+    /// Composite key for zero-copy lookup in `merge_map` (stored as `"a\x00b"`).
+    const MergePair = struct {
+        a: []const u8,
+        b: []const u8,
+    };
+
+    /// Hash/eql adapter matching `std.hash_map.StringContext` for `"a\x00b"` keys.
+    const MergePairContext = struct {
+        pub fn hash(_: @This(), k: MergePair) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(k.a);
+            const sep = [1]u8{0};
+            h.update(&sep);
+            h.update(k.b);
+            return h.final();
+        }
+
+        pub fn eql(_: @This(), k: MergePair, stored: []const u8) bool {
+            if (k.a.len >= stored.len) return false;
+            if (stored.len - k.a.len - 1 != k.b.len) return false;
+            if (stored[k.a.len] != 0) return false;
+            return std.mem.eql(u8, stored[0..k.a.len], k.a) and
+                std.mem.eql(u8, stored[k.a.len + 1 ..], k.b);
+        }
+    };
+
     /// Merge-rule priority for adjacent pieces `a`,`b`, or null if none.
     fn mergePriority(self: *const BpeTokenizer, a: []const u8, b: []const u8) ?u32 {
-        var key_buf: [merge_key_buf_size]u8 = undefined;
         const kl = std.math.add(usize, std.math.add(usize, a.len, 1) catch return null, b.len) catch return null;
-        if (kl > key_buf.len) return null;
-        @memcpy(key_buf[0..a.len], a);
-        key_buf[a.len] = 0;
-        @memcpy(key_buf[a.len + 1 ..][0..b.len], b);
-        return self.merge_map.get(key_buf[0..kl]);
+        if (kl > merge_key_buf_size) return null;
+        return self.merge_map.getAdapted(MergePair{ .a = a, .b = b }, MergePairContext{});
     }
 
     /// One GPT-2 unicode char to byte. Mapped codepoints (0..512) read the
@@ -564,22 +586,26 @@ pub const BpeTokenizer = struct {
     }
 
     /// Iteratively apply BPE merges to a list of unicode character slices until
-    /// no more merges are possible. Returns the merged token list; intermediate
-    /// allocations that are not part of the final result are freed before return.
+    /// no more merges are possible. Returns the merged token slices pointing
+    /// directly into `unicode_text` (zero allocation or copy per merge).
     ///
-    /// Uses a linked list of pieces plus a min-heap of adjacent pairs so each
-    /// merge is O(log n) rather than a full O(n) rescan. Same merge order as
-    /// `findBestMerge` (lowest priority, leftmost on ties).
-    fn applyBpe(self: *const BpeTokenizer, chars: []const []const u8) !std.ArrayList([]const u8) {
+    /// Uses a linked list of `{ start, len }` spans plus a min-heap of adjacent
+    /// pairs so each merge is O(log n) rather than a full O(n) rescan. Same
+    /// merge order as `findBestMerge` (lowest priority, leftmost on ties).
+    /// `chars` must be contiguous, non-overlapping slices covering `unicode_text`
+    /// in order (as produced by `splitUtfChars`).
+    fn applyBpe(self: *const BpeTokenizer, unicode_text: []const u8, chars: []const []const u8) !std.ArrayList([]const u8) {
         var current: std.ArrayList([]const u8) = .empty;
         errdefer current.deinit(self.allocator);
         if (chars.len <= 1) {
             try current.appendSlice(self.allocator, chars);
             return current;
         }
+        std.debug.assert(unicode_text.len <= std.math.maxInt(u32));
 
         const Node = struct {
-            piece: []const u8,
+            start: u32,
+            len: u32,
             prev: u32,
             next: u32,
             live: bool,
@@ -588,29 +614,22 @@ pub const BpeTokenizer = struct {
         const nodes = try self.allocator.alloc(Node, chars.len);
         defer self.allocator.free(nodes);
 
-        const orig_lo = @intFromPtr(chars[0].ptr);
-        const last_ch = chars[chars.len - 1];
-        const orig_hi = @intFromPtr(last_ch.ptr) + last_ch.len;
-
+        var offset: u32 = 0;
         for (chars, 0..) |ch, i| {
             const idx: u32 = @intCast(i);
+            const ch_len: u32 = @intCast(ch.len);
+            std.debug.assert(ch.ptr == unicode_text.ptr + offset);
             nodes[i] = .{
-                .piece = ch,
+                .start = offset,
+                .len = ch_len,
                 .prev = if (i == 0) bpe_none else idx - 1,
                 .next = if (i + 1 == chars.len) bpe_none else idx + 1,
                 .live = true,
                 .gen = 0,
             };
+            offset += ch_len;
         }
-
-        var pieces_in_nodes = true;
-        errdefer if (pieces_in_nodes) {
-            for (nodes) |nd| {
-                if (nd.live and !pieceIsOrig(nd.piece, orig_lo, orig_hi)) {
-                    self.allocator.free(nd.piece);
-                }
-            }
-        };
+        std.debug.assert(offset == unicode_text.len);
 
         var heap = BpeHeap.initContext({});
         defer heap.deinit(self.allocator);
@@ -637,20 +656,11 @@ pub const BpeTokenizer = struct {
             if (left.next != item.right) continue;
             if (left.gen != item.left_gen or right.gen != item.right_gen) continue;
 
-            const a = left.piece;
-            const b = right.piece;
-            const merged_len = std.math.add(usize, a.len, b.len) catch |err| {
-                std.log.warn("bpe: merge length overflow at token {d}: {}; stopping merges", .{ item.left, err });
-                break;
-            };
-            const merged = try self.allocator.alloc(u8, merged_len);
-            @memcpy(merged[0..a.len], a);
-            @memcpy(merged[a.len..], b);
+            std.debug.assert(left.start + left.len == right.start);
+            const merged_len = left.len + right.len;
+            const merged = unicode_text[left.start..][0..merged_len];
 
-            if (!pieceIsOrig(a, orig_lo, orig_hi)) self.allocator.free(a);
-            if (!pieceIsOrig(b, orig_lo, orig_hi)) self.allocator.free(b);
-
-            left.piece = merged;
+            left.len = merged_len;
             left.gen += 1;
             right.live = false;
             const new_next = right.next;
@@ -659,7 +669,7 @@ pub const BpeTokenizer = struct {
 
             if (left.prev != bpe_none) {
                 const p = &nodes[left.prev];
-                if (self.mergePriority(p.piece, merged)) |pri| {
+                if (self.mergePriority(unicode_text[p.start..][0..p.len], merged)) |pri| {
                     try heap.push(self.allocator, .{
                         .pri = pri,
                         .left = left.prev,
@@ -671,7 +681,7 @@ pub const BpeTokenizer = struct {
             }
             if (new_next != bpe_none) {
                 const nxt = &nodes[new_next];
-                if (self.mergePriority(merged, nxt.piece)) |pri| {
+                if (self.mergePriority(merged, unicode_text[nxt.start..][0..nxt.len])) |pri| {
                     try heap.push(self.allocator, .{
                         .pri = pri,
                         .left = item.left,
@@ -686,10 +696,10 @@ pub const BpeTokenizer = struct {
         try current.ensureTotalCapacity(self.allocator, chars.len);
         var nidx: u32 = 0;
         while (nidx != bpe_none) {
-            if (nodes[nidx].live) current.appendAssumeCapacity(nodes[nidx].piece);
-            nidx = nodes[nidx].next;
+            const nd = nodes[nidx];
+            if (nd.live) current.appendAssumeCapacity(unicode_text[nd.start..][0..nd.len]);
+            nidx = nd.next;
         }
-        pieces_in_nodes = false;
         return current;
     }
 
@@ -780,14 +790,8 @@ pub const BpeTokenizer = struct {
             defer self.allocator.free(unicode_text);
             var chars = try self.splitUtfChars(unicode_text);
             defer chars.deinit(self.allocator);
-            var bpe_tokens = try self.applyBpe(chars.items);
-            defer {
-                const lo = @intFromPtr(unicode_text.ptr);
-                for (bpe_tokens.items) |s| {
-                    if (!pieceIsOrig(s, lo, lo + unicode_text.len)) self.allocator.free(s);
-                }
-                bpe_tokens.deinit(self.allocator);
-            }
+            var bpe_tokens = try self.applyBpe(unicode_text, chars.items);
+            defer bpe_tokens.deinit(self.allocator);
             // Collect IDs for this segment.
             const seg_start = result.items.len;
             for (bpe_tokens.items) |tok| {
@@ -1862,4 +1866,104 @@ test "initByteMappings rollback clears unicode_to_byte on OOM" {
         if (v != bpe_no_byte) mapped += 1;
     }
     try std.testing.expectEqual(@as(usize, 256), mapped);
+}
+
+test "MergePairContext matches StringHashMap across lengths and NUL bytes" {
+    const allocator = std.testing.allocator;
+    var tok = BpeTokenizer.init(allocator);
+    defer tok.deinit();
+
+    const Pair = struct { a: []const u8, b: []const u8, pri: u32 };
+    const long_47: [47]u8 = @splat('x');
+    const long_48: [48]u8 = @splat('y');
+    const long_255: [255]u8 = @splat('z');
+    const long_256: [256]u8 = @splat('w');
+    const pairs = [_]Pair{
+        .{ .a = "", .b = "", .pri = 1 },
+        .{ .a = "", .b = "b", .pri = 2 },
+        .{ .a = "a", .b = "", .pri = 3 },
+        .{ .a = "a\x00x", .b = "b", .pri = 4 },
+        .{ .a = "a", .b = "y\x00b", .pri = 5 },
+        .{ .a = &long_47, .b = "", .pri = 6 },
+        .{ .a = &long_48, .b = "!", .pri = 7 },
+        .{ .a = "abcdefgh", .b = "01234567", .pri = 8 },
+        .{ .a = &long_255, .b = &long_256, .pri = 9 },
+    };
+
+    for (pairs) |p| {
+        const key = try allocator.alloc(u8, p.a.len + 1 + p.b.len);
+        defer allocator.free(key);
+        @memcpy(key[0..p.a.len], p.a);
+        key[p.a.len] = 0;
+        @memcpy(key[p.a.len + 1 ..], p.b);
+        const owned = try tok.own(key);
+        try tok.merge_map.put(owned, p.pri);
+
+        const want = std.hash_map.StringContext.hash(.{}, key);
+        const got = BpeTokenizer.MergePairContext.hash(.{}, .{ .a = p.a, .b = p.b });
+        try std.testing.expectEqual(want, got);
+    }
+
+    for (pairs) |p| {
+        try std.testing.expectEqual(@as(?u32, p.pri), tok.mergePriority(p.a, p.b));
+    }
+    try std.testing.expectEqual(@as(?u32, null), tok.mergePriority("a", "x\x00c"));
+    try std.testing.expectEqual(@as(?u32, null), tok.mergePriority(&long_256, &long_256));
+    try std.testing.expect(!BpeTokenizer.MergePairContext.eql(.{}, .{ .a = "", .b = "" }, ""));
+}
+
+test "applyBpe spans return slices into unicode_text with exact tie order" {
+    const allocator = std.testing.allocator;
+    var tok = BpeTokenizer.init(allocator);
+    defer tok.deinit();
+
+    const vocab = [_][]const u8{ "a", "b", "c", "aa", "ab", "ba", "aaa", "aab", "aba", "baba" };
+    const merges = [_][]const u8{ "a a", "a b", "b a", "aa a", "aa b", "ab a", "ba ba" };
+    try tok.loadFromGGUF(&vocab, &merges, 0);
+
+    const cases = [_][]const u8{ "a", "aaaaa", "ababab", "aabbab", "baaabaab" };
+    for (cases) |text| {
+        const unicode = try tok.bytesToUnicode(text);
+        defer allocator.free(unicode);
+        var chars = try tok.splitUtfChars(unicode);
+        defer chars.deinit(allocator);
+
+        var got = try tok.applyBpe(unicode, chars.items);
+        defer got.deinit(allocator);
+
+        const lo = @intFromPtr(unicode.ptr);
+        const hi = lo + unicode.len;
+        for (got.items) |s| {
+            try std.testing.expect(@intFromPtr(s.ptr) >= lo);
+            try std.testing.expect(@intFromPtr(s.ptr) + s.len <= hi);
+        }
+
+        // Compare against naive findBestMerge oracle.
+        var naive: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (naive.items) |s| {
+                if (!BpeTokenizer.pieceIsOrig(s, lo, hi)) allocator.free(s);
+            }
+            naive.deinit(allocator);
+        }
+        try naive.appendSlice(allocator, chars.items);
+        while (naive.items.len > 1) {
+            const m = tok.findBestMerge(naive.items);
+            if (m.pos < 0) break;
+            const pos: usize = @intCast(m.pos);
+            const a = naive.items[pos];
+            const b = naive.items[pos + 1];
+            const merged = try allocator.alloc(u8, a.len + b.len);
+            @memcpy(merged[0..a.len], a);
+            @memcpy(merged[a.len..], b);
+            naive.items[pos] = merged;
+            _ = naive.orderedRemove(pos + 1);
+            if (!BpeTokenizer.pieceIsOrig(a, lo, hi)) allocator.free(a);
+            if (!BpeTokenizer.pieceIsOrig(b, lo, hi)) allocator.free(b);
+        }
+        try std.testing.expectEqual(naive.items.len, got.items.len);
+        for (naive.items, got.items) |want_s, got_s| {
+            try std.testing.expectEqualStrings(want_s, got_s);
+        }
+    }
 }

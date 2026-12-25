@@ -193,12 +193,24 @@ pub const Grammar = struct {
         std.debug.assert(state.grammar == self);
         if (state.isComplete()) return;
 
+        var first_byte: [256]u8 = undefined;
+        state.initFirstByteCache(&first_byte);
+
         for (logits, 0..) |*logit, token_id| {
             if (token_id >= vocab.len) break;
             const text = vocab[token_id];
             if (text.len == 0) continue;
             const effective = getEffectiveText(text);
-            if (effective.len == 0 or !state.acceptsText(effective)) {
+            if (effective.len == 0) {
+                logit.* = -std.math.inf(f32);
+                continue;
+            }
+            const ok = switch (state.checkFirstByte(&first_byte, effective)) {
+                .reject => false,
+                .accept_single => true,
+                .check_full => state.acceptsText(effective),
+            };
+            if (!ok) {
                 logit.* = -std.math.inf(f32);
             }
         }
@@ -211,12 +223,20 @@ pub const Grammar = struct {
         std.debug.assert(state.grammar == self);
         if (state.isComplete()) return null;
 
+        var first_byte: [256]u8 = undefined;
+        state.initFirstByteCache(&first_byte);
+
         var valid_id: ?u32 = null;
         for (vocab, 0..) |text, token_id| {
             if (text.len == 0) continue;
             const effective = getEffectiveText(text);
             if (effective.len == 0) continue;
-            if (state.acceptsText(effective)) {
+            const ok = switch (state.checkFirstByte(&first_byte, effective)) {
+                .reject => false,
+                .accept_single => true,
+                .check_full => state.acceptsText(effective),
+            };
+            if (ok) {
                 if (valid_id != null) return null;
                 valid_id = @intCast(token_id);
             }
@@ -268,44 +288,96 @@ const max_live_positions: usize = max_live_stacks * 32;
 const max_work_stacks: usize = 512;
 const max_work_positions: usize = max_work_stacks * 32;
 
+/// Stack count at which `StackSet.addUnique` builds its open-addressing index
+/// to avoid O(n^2) linear scans during `expand`.
+const stack_hash_threshold: u32 = 16;
+const stack_empty_slot: u32 = std.math.maxInt(u32);
+
 /// A deduplicated set of rule stacks in one preallocated position pool.
 /// Fixed capacity: matching never allocates after `init`.
 const StackSet = struct {
     positions: []Pos,
     starts: []u32,
     lens: []u32,
+    /// Open-addressing slot -> stack index map (`stack_empty_slot` = vacant).
+    /// Sized to `2 * max_stacks` (load factor <= 0.5). Built lazily on the
+    /// first insert past `stack_hash_threshold` so small sets skip clearing it.
+    hash_table: []u32,
     n: u32 = 0,
     used: u32 = 0,
+    hash_indexed: bool = false,
 
     fn init(allocator: std.mem.Allocator, max_stacks: usize, max_positions: usize) error{OutOfMemory}!StackSet {
+        std.debug.assert(std.math.isPowerOfTwo(max_stacks));
         const positions = try allocator.alloc(Pos, max_positions);
         errdefer allocator.free(positions);
         const starts = try allocator.alloc(u32, max_stacks);
         errdefer allocator.free(starts);
         const lens = try allocator.alloc(u32, max_stacks);
-        return .{ .positions = positions, .starts = starts, .lens = lens };
+        errdefer allocator.free(lens);
+        const hash_table = try allocator.alloc(u32, max_stacks * 2);
+        return .{ .positions = positions, .starts = starts, .lens = lens, .hash_table = hash_table };
     }
 
     fn deinit(self: *StackSet, allocator: std.mem.Allocator) void {
         allocator.free(self.positions);
         allocator.free(self.starts);
         allocator.free(self.lens);
+        allocator.free(self.hash_table);
     }
 
     fn clear(self: *StackSet) void {
         self.n = 0;
         self.used = 0;
+        self.hash_indexed = false;
     }
 
     fn get(self: *const StackSet, i: usize) []const Pos {
         return self.positions[self.starts[i]..][0..self.lens[i]];
     }
 
+    fn hashStack(s: []const Pos) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s));
+    }
+
+    fn buildHashIndex(self: *StackSet) void {
+        @memset(self.hash_table, stack_empty_slot);
+        const mask = self.hash_table.len - 1;
+        for (0..self.n) |i| {
+            var slot = @as(usize, @truncate(hashStack(self.get(i)))) & mask;
+            while (self.hash_table[slot] != stack_empty_slot) {
+                slot = (slot + 1) & mask;
+            }
+            self.hash_table[slot] = @intCast(i);
+        }
+        self.hash_indexed = true;
+    }
+
     /// Add `s` unless an equal stack is already present.
     fn addUnique(self: *StackSet, s: []const Pos) error{GrammarStateOverflow}!void {
         const bytes = std.mem.sliceAsBytes(s);
+        if (self.n >= stack_hash_threshold) {
+            if (!self.hash_indexed) self.buildHashIndex();
+            const mask = self.hash_table.len - 1;
+            var slot = @as(usize, @truncate(hashStack(s))) & mask;
+            while (true) {
+                const idx = self.hash_table[slot];
+                if (idx == stack_empty_slot) {
+                    if (self.n == self.starts.len or self.used + s.len > self.positions.len) return error.GrammarStateOverflow;
+                    @memcpy(self.positions[self.used..][0..s.len], s);
+                    self.starts[self.n] = self.used;
+                    self.lens[self.n] = @intCast(s.len);
+                    self.used += @intCast(s.len);
+                    self.hash_table[slot] = self.n;
+                    self.n += 1;
+                    return;
+                }
+                if (self.lens[idx] == s.len and std.mem.eql(u8, std.mem.sliceAsBytes(self.get(idx)), bytes)) return;
+                slot = (slot + 1) & mask;
+            }
+        }
         for (0..self.n) |i| {
-            if (std.mem.eql(u8, std.mem.sliceAsBytes(self.get(i)), bytes)) return;
+            if (self.lens[i] == s.len and std.mem.eql(u8, std.mem.sliceAsBytes(self.get(i)), bytes)) return;
         }
         if (self.n == self.starts.len or self.used + s.len > self.positions.len) return error.GrammarStateOverflow;
         @memcpy(self.positions[self.used..][0..s.len], s);
@@ -448,6 +520,55 @@ pub const GrammarState = struct {
             dst = if (dst == &self.next) &self.spare else &self.next;
         }
         return true;
+    }
+
+    const FirstByteVerdict = enum { reject, accept_single, check_full };
+
+    /// True if any live stack top can match a codepoint >= 0x80 (either via a
+    /// char_range whose upper bound reaches 0x80 or via a negated class).
+    fn allowsAnyNonAscii(self: *const GrammarState) bool {
+        const rules = self.grammar.rules;
+        for (0..self.live.n) |i| {
+            const s = self.live.get(i);
+            if (s.len == 0) continue;
+            const top = s[s.len - 1];
+            const e = rules[top.rule].elements[top.elem];
+            switch (e.type) {
+                .char_range, .char_range_opt, .char_range_star => {
+                    if (e.hi >= 0x80) return true;
+                },
+                .char_not, .char_not_opt, .char_not_star => return true,
+                else => unreachable,
+            }
+        }
+        return false;
+    }
+
+    /// Initialize a stack-local tri-state first-byte cache:
+    /// 0 = unknown, 1 = reject, 2 = single byte accepted.
+    /// Rejects bytes >= 0x80 upfront only when no live stack can accept any
+    /// codepoint >= 0x80.
+    fn initFirstByteCache(self: *const GrammarState, cache: *[256]u8) void {
+        @memset(cache, 0);
+        if (!self.allowsAnyNonAscii()) {
+            @memset(cache[0x80..], 1);
+        }
+    }
+
+    /// Check `effective[0]` against the lazy tri-state cache. Only single-byte
+    /// UTF-8 outcomes are cached directly (ASCII 0x00..0x7F and bytes outside
+    /// 0xC2..0xF4, which `decodeCodepoint` always yields as raw 1-byte values);
+    /// valid multi-byte UTF-8 lead bytes fall through unless rejected upfront
+    /// by `initFirstByteCache`.
+    fn checkFirstByte(self: *GrammarState, cache: *[256]u8, effective: []const u8) FirstByteVerdict {
+        std.debug.assert(effective.len > 0);
+        const b = effective[0];
+        if (cache[b] == 0) {
+            if (b >= 0xC2 and b <= 0xF4) return .check_full;
+            cache[b] = if (self.acceptsText(&.{b})) 2 else 1;
+        }
+        if (cache[b] == 1) return .reject;
+        return if (effective.len == 1) .accept_single else .check_full;
     }
 
     /// Match `c` against every stack in `src` and write the expanded result to `dst`.
@@ -2028,4 +2149,104 @@ test "schema property names are escaped as JSON" {
     );
     defer g.deinit();
     try expectAccepts(&g, "{\"say \\\"hi\\\"\": true}");
+}
+
+test "maskLogits first-byte cache matches acceptsText for BPE prefixes and UTF-8" {
+    const allocator = std.testing.allocator;
+    const vocab = [_][]const u8{
+        "",
+        " ",
+        " yes",
+        "\xc4\xa0yes",
+        "\xc4\x8ayes",
+        "\xc3\x83yes",
+        "\xc4\xa0",
+        "y",
+        "ye",
+        "yes",
+        "yx",
+        "n",
+        "\xc3\xa9",
+        "\xc3\xa9x",
+        "\xce\xb1",
+        "\xce\xb1\xce\xb2",
+        "\x80",
+        "\xc0\x80",
+        "\xff",
+        "\"",
+        "{",
+        "a",
+        "ab",
+    };
+
+    const grammars = [_][]const u8{
+        "root ::= \"yes\"",
+        "root ::= \"caf\xc3\xa9\" | \"\xc3\xa9\"",
+        "root ::= [\xce\xb1-\xcf\x89]+",
+        Grammar.json_grammar,
+    };
+
+    for (grammars) |src| {
+        var g = try Grammar.parse(allocator, src);
+        defer g.deinit();
+        var state = try g.initState();
+        defer state.deinit();
+
+        var logits: [vocab.len]f32 = @splat(1.0);
+        try g.maskLogits(&state, &logits, &vocab);
+
+        var expected_single: ?u32 = null;
+        var single_count: usize = 0;
+        for (vocab, 0..) |text, i| {
+            if (text.len == 0) {
+                try std.testing.expectEqual(@as(f32, 1.0), logits[i]);
+                continue;
+            }
+            const effective = Grammar.getEffectiveText(text);
+            const want_ok = effective.len > 0 and state.acceptsText(effective);
+            if (want_ok) {
+                try std.testing.expectEqual(@as(f32, 1.0), logits[i]);
+                expected_single = @intCast(i);
+                single_count += 1;
+            } else {
+                try std.testing.expectEqual(-std.math.inf(f32), logits[i]);
+            }
+        }
+        const want_single = if (single_count == 1) expected_single else null;
+        try std.testing.expectEqual(want_single, g.singleValidToken(&state, &vocab));
+    }
+}
+
+test "StackSet.addUnique deduplicates past hash threshold and across clear" {
+    const allocator = std.testing.allocator;
+    var set = try StackSet.init(allocator, max_live_stacks, max_live_positions);
+    defer set.deinit(allocator);
+
+    // Empty stack + 64 unique stacks crosses stack_hash_threshold (16).
+    try set.addUnique(&.{});
+    for (0..64) |i| {
+        const s = [_]Pos{.{ .rule = @intCast(i % 7), .elem = @intCast(i) }};
+        try set.addUnique(&s);
+    }
+    try std.testing.expect(set.hash_indexed);
+    try std.testing.expectEqual(@as(u32, 65), set.n);
+
+    // Re-inserting every existing stack must not grow the set.
+    try set.addUnique(&.{});
+    for (0..64) |i| {
+        const s = [_]Pos{.{ .rule = @intCast(i % 7), .elem = @intCast(i) }};
+        try set.addUnique(&s);
+    }
+    try std.testing.expectEqual(@as(u32, 65), set.n);
+
+    // Clear resets hash_indexed cleanly and small sets stay valid.
+    set.clear();
+    try std.testing.expect(!set.hash_indexed);
+    try std.testing.expectEqual(@as(u32, 0), set.n);
+    for (0..32) |i| {
+        const s = [_]Pos{.{ .rule = 1, .elem = @intCast(i) }};
+        try set.addUnique(&s);
+        try set.addUnique(&s);
+    }
+    try std.testing.expectEqual(@as(u32, 32), set.n);
 }
