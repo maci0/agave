@@ -10,7 +10,7 @@
 //!
 //! Protocol (all sockets on the caller's `port` base: rank 0 owns `port`,
 //! workers own `port + 1`):
-//!   Rank 0: broadcast "AGAVE-DISCOVER:<port>:<world_size>:<tag>" every 500ms
+//!   Rank 0: broadcast "AGAVE-DISCOVER:<port>:<world_size>:<tag>" with backoff (250ms to 2s)
 //!   Rank 1+: listen for beacon, respond with "AGAVE-JOIN:<rank>:<tag>" via unicast
 //!   Rank 0: collect responses until world_size peers joined
 //!
@@ -28,6 +28,10 @@ const sim_clock = @import("../sim_clock.zig");
 const peer_auth = @import("peer_auth.zig");
 
 const beacon_interval_ms: u32 = 500;
+/// Initial beacon/poll interval (250ms) before exponential backoff.
+const beacon_interval_init_ms: u32 = 250;
+/// Maximum beacon/poll interval (2s) under exponential backoff.
+const beacon_interval_max_ms: u32 = 2000;
 const discovery_timeout_ms: u32 = 30000;
 const beacon_prefix = "AGAVE-DISCOVER:";
 const join_prefix = "AGAVE-JOIN:";
@@ -53,6 +57,11 @@ fn msToTimeval(interval_ms: u32) posix.system.timeval {
         .sec = @intCast(interval_ms / std.time.ms_per_s),
         .usec = @intCast((interval_ms % std.time.ms_per_s) * usec_per_ms),
     };
+}
+
+/// Double the beacon interval up to `beacon_interval_max_ms`.
+fn nextBeaconInterval(current_ms: u32) u32 {
+    return @min(current_ms *| 2, beacon_interval_max_ms);
 }
 
 /// A peer node discovered via UDP broadcast, identified by IPv4 address and rank.
@@ -138,11 +147,11 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16, token: []const u8) ?
         return null;
     }
 
-    // Recv timeout matches the beacon interval so each empty poll waits ~500ms,
-    // not 1s (which previously doubled the advertised 30s discovery window).
-    const tv = msToTimeval(beacon_interval_ms);
-    if (c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv))) != 0) {
-        std.log.warn("discovery: could not set the {d}ms receive timeout on the rank 0 socket; each poll can block indefinitely", .{beacon_interval_ms});
+    // Start at beacon_interval_init_ms and double up to beacon_interval_max_ms,
+    // clamping the final poll so total wait stays within discovery_timeout_ms.
+    const tv_init = msToTimeval(beacon_interval_init_ms);
+    if (c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv_init), @sizeOf(@TypeOf(tv_init))) != 0) {
+        std.log.warn("discovery: could not set the {d}ms receive timeout on the rank 0 socket; each poll can block indefinitely", .{beacon_interval_init_ms});
     }
 
     // Broadcast address
@@ -158,9 +167,29 @@ fn discoverAsRank0(sock: c_int, world_size: u32, port: u16, token: []const u8) ?
     std.log.info("discovery: broadcasting on UDP port {d}...", .{port});
 
     const start_ms = monoMilli();
-    while (monoMilli() - start_ms < discovery_timeout_ms) {
-        // Broadcast beacon
-        _ = c.sendto(sock, beacon_msg.ptr, beacon_msg.len, 0, @ptrCast(&bcast_addr), @sizeOf(@TypeOf(bcast_addr)));
+    var interval_ms: u32 = beacon_interval_init_ms;
+    var next_beacon_ms: u64 = start_ms;
+    var last_rcvtimeo_ms: u32 = beacon_interval_init_ms;
+    while (true) {
+        const now = monoMilli();
+        const elapsed = now - start_ms;
+        if (elapsed >= discovery_timeout_ms) break;
+        const remaining_ms: u64 = discovery_timeout_ms - elapsed;
+
+        if (now >= next_beacon_ms) {
+            _ = c.sendto(sock, beacon_msg.ptr, beacon_msg.len, 0, @ptrCast(&bcast_addr), @sizeOf(@TypeOf(bcast_addr)));
+            next_beacon_ms = now + interval_ms;
+            interval_ms = nextBeaconInterval(interval_ms);
+        }
+
+        const wait_ms: u64 = next_beacon_ms - now;
+        // Never pass 0 to SO_RCVTIMEO: POSIX treats {0, 0} as infinite wait.
+        const poll_ms: u32 = @max(1, @as(u32, @intCast(@min(wait_ms, remaining_ms))));
+        if (poll_ms != last_rcvtimeo_ms) {
+            const tv = msToTimeval(poll_ms);
+            _ = c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(@TypeOf(tv)));
+            last_rcvtimeo_ms = poll_ms;
+        }
 
         // Listen for responses
         var resp: [max_msg_len]u8 = undefined;
@@ -235,6 +264,14 @@ test "msToTimeval splits seconds and microseconds" {
     const thirty = msToTimeval(discovery_timeout_ms);
     try std.testing.expectEqual(@as(@TypeOf(thirty.sec), 30), thirty.sec);
     try std.testing.expectEqual(@as(@TypeOf(thirty.usec), 0), thirty.usec);
+}
+
+test "nextBeaconInterval doubles from 250ms up to 2s cap" {
+    try std.testing.expectEqual(@as(u32, 500), nextBeaconInterval(beacon_interval_init_ms));
+    try std.testing.expectEqual(@as(u32, 1000), nextBeaconInterval(500));
+    try std.testing.expectEqual(@as(u32, 2000), nextBeaconInterval(1000));
+    try std.testing.expectEqual(@as(u32, 2000), nextBeaconInterval(2000));
+    try std.testing.expectEqual(@as(u32, 2000), nextBeaconInterval(std.math.maxInt(u32)));
 }
 
 test "discovery, world_size < 2 returns null" {

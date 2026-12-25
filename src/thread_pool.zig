@@ -15,6 +15,23 @@ const min_grain: usize = 4;
 /// Cache line size for padding to prevent false sharing between hot atomics.
 const cache_line: usize = 64;
 
+/// Spin iterations before yielding the dispatcher while waiting for workers.
+/// Keeps microsecond GEMV batches syscall-free without burning a full OS
+/// timeslice when a worker is preempted.
+const wait_spin_budget: u32 = 256;
+
+/// One bounded backoff step: hint during the fast spin budget, then yield.
+inline fn spinOrYield(spins: *u32) void {
+    if (spins.* < wait_spin_budget) {
+        spins.* += 1;
+        std.atomic.spinLoopHint();
+    } else if (comptime builtin.target.os.tag != .freestanding) {
+        std.Thread.yield() catch {};
+    } else {
+        std.atomic.spinLoopHint();
+    }
+}
+
 /// Futex-based thread pool for parallel GEMV and other data-parallel ops.
 pub const ThreadPool = struct {
     workers: [max_workers]Worker = undefined,
@@ -35,14 +52,13 @@ pub const ThreadPool = struct {
     task_ctx: ?*anyopaque = null,
     task_total: usize = 0,
     task_grain: usize = 1,
-    task_counter: std.atomic.Value(usize) = .init(0),
 
-    // Pad task_counter onto its own cache line. task_counter is the hottest
-    // field, every worker does fetchAdd per grain chunk. Without padding,
-    // generation/active share the same cache line, causing cross-core
-    // invalidation traffic when workers finish and decrement active while
-    // remaining workers are still pulling from task_counter.
-    _counter_pad: [cache_line - @sizeOf(std.atomic.Value(usize))]u8 = undefined,
+    // Isolate task_counter on its own cache line. Zig reorders non-extern
+    // struct fields by alignment, so raw `[cache_line]u8` padding fields do
+    // not stay adjacent to task_counter. An aligned 64-byte extern struct
+    // prevents read-only task descriptor fields and generation/active from
+    // sharing task_counter's cache line during fetchAdd invalidations.
+    task_counter: PaddedCounter align(cache_line) = .{},
 
     // ── Synchronization ─────────────────────────────────────────
     /// Incremented each time new work is posted. Workers compare against
@@ -51,6 +67,11 @@ pub const ThreadPool = struct {
     /// Number of workers still processing. Dispatcher waits until 0.
     active: std.atomic.Value(u32) = .init(0),
     shutdown: std.atomic.Value(bool) = .init(false),
+
+    const PaddedCounter = extern struct {
+        value: std.atomic.Value(usize) = .init(0),
+        _pad: [cache_line - @sizeOf(std.atomic.Value(usize))]u8 = undefined,
+    };
 
     const Worker = struct {
         thread: std.Thread,
@@ -124,8 +145,9 @@ pub const ThreadPool = struct {
     /// and `parallelFor` spins on `active` forever.
     pub fn deinit(self: *ThreadPool) void {
         self.shutdown.store(true, .seq_cst);
+        var spins: u32 = 0;
         while (self.active.load(.seq_cst) != 0) {
-            std.atomic.spinLoopHint();
+            spinOrYield(&spins);
         }
         _ = self.generation.fetchAdd(1, .release);
         self.io.futexWake(u32, &self.generation.raw, @intCast(self.n_workers));
@@ -136,7 +158,7 @@ pub const ThreadPool = struct {
     }
 
     /// Execute `func(ctx, start, end)` over the range [0, total) in parallel.
-    /// Splits work into chunks of `grain` items. Main thread participates.
+    /// Splits work into chunks of `max(grain, min_grain)` items. Main thread participates.
     /// Blocks until all work is complete.
     pub fn parallelFor(
         self: *ThreadPool,
@@ -145,9 +167,31 @@ pub const ThreadPool = struct {
         ctx: *anyopaque,
         func: *const fn (*anyopaque, usize, usize) void,
     ) void {
-        if (total == 0) return;
+        self.parallelForImpl(total, @max(grain, min_grain), ctx, func);
+    }
 
-        const effective_grain = @max(grain, min_grain);
+    /// Execute `func(ctx, start, end)` over the range [0, total) in parallel
+    /// without clamping `grain` up to `min_grain`. Intended for small work
+    /// counts (e.g. attention heads) where per-item cost justifies dispatch.
+    /// Main thread participates. Blocks until all work is complete.
+    pub fn parallelForExact(
+        self: *ThreadPool,
+        total: usize,
+        grain: usize,
+        ctx: *anyopaque,
+        func: *const fn (*anyopaque, usize, usize) void,
+    ) void {
+        self.parallelForImpl(total, @max(grain, 1), ctx, func);
+    }
+
+    fn parallelForImpl(
+        self: *ThreadPool,
+        total: usize,
+        effective_grain: usize,
+        ctx: *anyopaque,
+        func: *const fn (*anyopaque, usize, usize) void,
+    ) void {
+        if (total == 0) return;
 
         // If work is too small for parallelism, run inline
         if (self.n_workers == 0 or total <= effective_grain or self.shutdown.load(.seq_cst)) {
@@ -155,7 +199,7 @@ pub const ThreadPool = struct {
             return;
         }
 
-        // Atomically claim the pool: active 0 → n_workers.
+        // Atomically claim the pool: active 0 -> n_workers.
         // CAS eliminates the TOCTOU in a load-then-store guard: if two callers
         // race, only one succeeds; the other falls back to inline execution.
         if (self.active.cmpxchgStrong(0, @intCast(self.n_workers), .seq_cst, .monotonic)) |still_active| {
@@ -177,7 +221,7 @@ pub const ThreadPool = struct {
         self.task_ctx = ctx;
         self.task_total = total;
         self.task_grain = effective_grain;
-        self.task_counter.store(0, .release);
+        self.task_counter.value.store(0, .release);
 
         // Wake workers by bumping generation
         _ = self.generation.fetchAdd(1, .release);
@@ -186,14 +230,13 @@ pub const ThreadPool = struct {
         // Main thread participates
         self.doWork();
 
-        // Spin-wait for workers. GEMV chunks are microsecond-scale,
-        // so spinning avoids futex syscall overhead and is simpler to reason about.
-        // Bounded: every worker claims active via fetchAdd before doWork and
-        // releases it with fetchSub after, so active reaches 0 exactly when all
-        // claimed workers finish; the main thread's own doWork detaches the
-        // last claim (see parallelFor) without help from worker completions.
+        // Spin briefly for microsecond GEMV chunks, then yield so a preempted
+        // worker does not burn the dispatcher core for a full OS timeslice.
+        // Bounded: every worker sees the new generation and decrements active
+        // via fetchSub after doWork, so active reaches 0 once all finish.
+        var spins: u32 = 0;
         while (self.active.load(.acquire) != 0) {
-            std.atomic.spinLoopHint();
+            spinOrYield(&spins);
         }
     }
 
@@ -208,7 +251,7 @@ pub const ThreadPool = struct {
         // grain until a claim lands at/past total, so the loop terminates.
         var start: usize = 0;
         while (start < total) {
-            start = self.task_counter.fetchAdd(grain, .monotonic);
+            start = self.task_counter.value.fetchAdd(grain, .monotonic);
             if (start >= total) break;
             const end = @min(start + grain, total);
             func(ctx, start, end);
@@ -488,4 +531,49 @@ test "parallelFor banded output equals one-thread output, every index once, over
     // At least two distinct threads ran callbacks across the batches:
     // fails if the banded path ever fell back to the calling thread alone.
     try std.testing.expect(ctx.tid1.load(.acquire) != 0);
+}
+
+test "ThreadPool isolates task_counter on its own cache line" {
+    const counter_off = @offsetOf(ThreadPool, "task_counter");
+    try std.testing.expectEqual(@as(usize, 0), counter_off % cache_line);
+    try std.testing.expectEqual(cache_line, @sizeOf(ThreadPool.PaddedCounter));
+    const counter_line = counter_off / cache_line;
+    const neighbors = [_][]const u8{
+        "task_func",
+        "task_ctx",
+        "task_total",
+        "task_grain",
+        "generation",
+        "active",
+        "shutdown",
+    };
+    inline for (neighbors) |field| {
+        try std.testing.expect(@offsetOf(ThreadPool, field) / cache_line != counter_line);
+    }
+}
+
+test "parallelForExact dispatches below min_grain" {
+    const allocator = std.testing.allocator;
+    var threaded = Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+
+    var pool = ThreadPool.init(4);
+    pool.spawn(threaded.io());
+    defer pool.deinit();
+    try std.testing.expect(pool.n_workers >= 2);
+
+    const total: usize = 4;
+    const hits = try allocator.alloc(std.atomic.Value(u32), total);
+    defer allocator.free(hits);
+    for (0..total) |i| hits[i] = .init(0);
+    const out = try allocator.alloc(f32, total);
+    defer allocator.free(out);
+
+    var ctx = BandedContext{ .out = out, .hits = hits };
+    pool.parallelForExact(total, 1, @ptrCast(&ctx), BandedContext.callback);
+    for (0..total) |i| {
+        try std.testing.expectEqual(BandedContext.expected(i), out[i]);
+        try std.testing.expectEqual(@as(u32, 1), hits[i].load(.acquire));
+    }
+    try std.testing.expectEqual(total, ctx.calls.load(.acquire));
 }

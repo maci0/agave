@@ -11,23 +11,25 @@ const posix = std.posix;
 const max_peers: usize = 8;
 const shm_buf_size: usize = 16 * 1024 * 1024;
 const shm_region_size: usize = shm_buf_size + @sizeOf(ShmHeader);
-const shm_peer_retries: u32 = 5000;
-/// Delay between shm_open retries while waiting for the peer region.
+/// Initial delay (1ms) between shm_open retries while waiting for the peer region.
 const shm_peer_retry_ns: u64 = 1_000_000;
-/// Maximum spin iterations for SHM send/recv before declaring peer unresponsive.
-/// ~100M spins ≈ several seconds at GHz clock rates. Prevents infinite hang
-/// when a peer process crashes mid-transfer.
-const shm_spin_max: u32 = 100_000_000;
-/// Virtual-time budget for an SHM send/recv wait, in milliseconds. A spin
-/// count is a wall-clock bound in disguise: at 100M spins the wait lasts
-/// seconds on a fast host and minutes on a loaded one, so a replay would time
-/// out at a different point. Under a clock override the wait is bounded on
-/// the virtual timeline instead, identically on every host.
+/// Maximum delay (50ms) between shm_open retries under exponential backoff.
+const shm_peer_retry_max_ns: u64 = 50_000_000;
+/// Total timeout (5s) while waiting for the peer to create its SHM region.
+const shm_peer_timeout_ms: i64 = 5_000;
+/// Fast spin iterations before yielding during SHM send/recv wait.
+const shm_spin_fast: u32 = 4096;
+/// Yield iterations after fast spin before falling back to short sleeps.
+const shm_yield_max: u32 = 64;
+/// Sleep interval (100us) once SHM spin and yield budgets are exhausted.
+const shm_wait_sleep_ns: u64 = 100_000;
+/// Wall-clock and virtual-time budget for an SHM send/recv wait, in milliseconds.
+/// Under a clock override the wait is bounded on the virtual timeline instead,
+/// identically on every host.
 const shm_wait_budget_ms: i64 = 5_000;
 /// Virtual time one SHM wait iteration costs under a clock override.
 const shm_wait_step_ms: i64 = 1;
-/// Granularity of the sliced poll(2) wait, in milliseconds. Also the amount of
-/// virtual time one empty probe advances.
+/// Granularity of virtual poll(2) probes, in milliseconds, under a clock override.
 const poll_slice_ms: i32 = 50;
 /// Maximum wall-clock wait for a TCP peer connect before failing. A blocking
 /// connect(2) to an unreachable address otherwise stalls distributed startup
@@ -115,30 +117,38 @@ fn fdInfo(fd: c_int) !FdInfo {
 /// clock. Returns the poll result (0 on timeout), or `poll_error` if poll(2)
 /// itself fails.
 ///
-/// A single long poll(2) timeout is host-timed: under a clock override the
-/// call would still block for that many milliseconds of wall time, and the
-/// point at which a peer gives up would depend on host speed. The wait is
-/// therefore sliced, the deadline is read from sim_clock, and under an
-/// override the probe is non-blocking with virtual time advanced by the slice,
-/// so the timeout lands after the same number of probes on every host.
+/// On the real clock, `posix.poll` blocks for the remaining `budget_ms`
+/// (capped to `i32` max) to avoid periodic wakeup overhead. Under a clock
+/// override, the probe is non-blocking with a yield and `poll_slice_ms`
+/// virtual advance so the timeout lands after the same number of probes on
+/// every host.
 fn waitReady(fd: c_int, events: @TypeOf(posix.POLL.IN), budget_ms: i64, poll_error: PollError) PollError!usize {
     const deadline = sim_clock.monoMilli() + budget_ms;
     while (true) {
         const virtual = sim_clock.isOverridden();
+        const timeout_ms: i32 = if (virtual) 0 else blk: {
+            const remaining = deadline - sim_clock.monoMilli();
+            break :blk if (remaining <= 0) 0 else @intCast(@min(remaining, std.math.maxInt(i32)));
+        };
         var pfd = [1]posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-        const ready = posix.poll(&pfd, if (virtual) 0 else poll_slice_ms) catch return poll_error;
+        const ready = posix.poll(&pfd, timeout_ms) catch return poll_error;
         if (ready != 0) return ready;
         if (sim_clock.monoMilli() >= deadline) return 0;
-        if (virtual) sim_clock.advanceMs(poll_slice_ms);
+        if (virtual) {
+            std.Thread.yield() catch {};
+            sim_clock.advanceMs(poll_slice_ms);
+        }
     }
 }
 
-/// Wait until `flag` equals `want`, or return `error.Timeout` once the bound is
-/// reached. Production keeps the spin count; under a clock override the bound
-/// is `shm_wait_budget_ms` of virtual time, so the same number of iterations
-/// elapse on every host. The timeout stays concrete so callers pick their own
-/// error: a `!void` inferred from an `anyerror` parameter would widen every
-/// caller's error set to the global one all the way up to the model vtable.
+/// Wait until `flag` equals `want`, or return `error.Timeout` once
+/// `shm_wait_budget_ms` elapses. On the real clock, uses progressive backoff
+/// (short spin, yield, then 100us sleep) so fast handoffs stay syscall-free
+/// while stalled peers do not burn a core. Under a clock override the bound is
+/// virtual time, so the same number of iterations elapse on every host. The
+/// timeout stays concrete so callers pick their own error: a `!void` inferred
+/// from an `anyerror` parameter would widen every caller's error set to the
+/// global one all the way up to the model vtable.
 fn waitShmFlag(flag: *const std.atomic.Value(u32), want: u32) error{Timeout}!void {
     if (sim_clock.isOverridden()) {
         const deadline = sim_clock.monoMilli() + shm_wait_budget_ms;
@@ -153,9 +163,19 @@ fn waitShmFlag(flag: *const std.atomic.Value(u32), want: u32) error{Timeout}!voi
         return;
     }
     var spins: u32 = 0;
-    while (flag.load(.acquire) != want) : (spins += 1) {
-        if (spins >= shm_spin_max) return error.Timeout;
+    while (spins < shm_spin_fast) : (spins += 1) {
+        if (flag.load(.acquire) == want) return;
         std.atomic.spinLoopHint();
+    }
+    var yields: u32 = 0;
+    while (yields < shm_yield_max) : (yields += 1) {
+        if (flag.load(.acquire) == want) return;
+        std.Thread.yield() catch {};
+    }
+    const deadline = sim_clock.monoMilli() + shm_wait_budget_ms;
+    while (flag.load(.acquire) != want) {
+        if (sim_clock.monoMilli() >= deadline) return error.Timeout;
+        sim_clock.sleepNs(shm_wait_sleep_ns);
     }
 }
 
@@ -446,12 +466,17 @@ pub const Transport = struct {
         send_hdr.size = 0;
 
         // Wait for peer to create their send region (our recv), then open it
-        var retry: u32 = 0;
-        while (retry < shm_peer_retries) : (retry += 1) {
+        const peer_deadline = sim_clock.monoMilli() + shm_peer_timeout_ms;
+        var delay_ns: u64 = shm_peer_retry_ns;
+        while (true) {
             self.shm_recv_fd = std.c.shm_open(&self.shm_name_recv, shm_O_RDWR, @as(c.mode_t, 0o600));
             if (self.shm_recv_fd >= 0) break;
+            const remaining_ms = peer_deadline - sim_clock.monoMilli();
+            if (remaining_ms <= 0) break;
+            const sleep_ns = @min(delay_ns, @as(u64, @intCast(remaining_ms)) * std.time.ns_per_ms);
             // sim_clock: under override advances virtual time and returns immediately.
-            sim_clock.sleepNs(shm_peer_retry_ns);
+            sim_clock.sleepNs(sleep_ns);
+            delay_ns = @min(delay_ns * 2, shm_peer_retry_max_ns);
         }
         if (self.shm_recv_fd < 0) return error.ShmPeerTimeout;
         errdefer {

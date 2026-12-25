@@ -197,9 +197,10 @@ pub const TieredKvCache = struct {
     /// Bytes per block (kv_dim × block_size × @sizeOf(f32) × 2).
     block_bytes: usize,
 
-    /// Tier-mutation lock: serializes promoteFromSsd/promoteToVram/demoteToRam
-    /// across scheduler and prefetch worker threads. Critical sections cover a
-    /// full block migration, including SSD reads on the promote path.
+    /// Tier-mutation lock: serializes metadata updates and tier transitions
+    /// across scheduler and prefetch worker threads. Promote paths release
+    /// this lock across blocking SSD reads (`readSpill`) and re-validate
+    /// `generation` on re-entry; `demoteToSsd` and `allocBlockInner` hold it.
     tier_lock: std.atomic.Value(u32) = .init(0),
 
     /// Acquire the tier-mutation spinlock. Callers must hold this lock for
@@ -502,7 +503,10 @@ pub const TieredKvCache = struct {
     /// Sparse file format: each block occupies a fixed slot regardless of content.
     ///
     /// After spill, frees RAM backing and sets tier tag to .ssd.
-    /// Caller must hold tier_lock.
+    /// Caller must hold tier_lock. `tier_lock` stays held across `writeSlot`:
+    /// releasing it without an in-flight-spill state would allow concurrent
+    /// `freeBlock`/`allocBlock`/`promote` to recycle or mutate the live K/V
+    /// slices mid-write while `demoteToRam`'s tier counts are transiently over budget.
     fn demoteToSsd(self: *TieredKvCache, block_id: u32) PromoteError!void {
         const blk = &self.blocks[block_id];
         const m = &self.meta[block_id];
@@ -670,6 +674,31 @@ pub const TieredKvCache = struct {
         }
     }
 
+    /// Restore an SSD block outside `tier_lock`, re-acquiring the lock before
+    /// returning. Caller must hold `tier_lock` on entry with `meta[block_id].tier == .ssd`.
+    /// On error, `tier_lock` is released before returning. On success, `tier_lock`
+    /// is held again and the caller re-checks `meta[block_id].tier` (it may now be
+    /// `.ram`, `.vram`, or a newer `.ssd` generation if concurrently re-spilled).
+    fn restoreSsdUnlocked(self: *TieredKvCache, block_id: u32) RestoreError!void {
+        const slot = self.spillSlot(block_id) catch |err| {
+            self.unlockTier();
+            return err;
+        };
+        const generation = self.meta[block_id].generation;
+        self.unlockTier();
+
+        const kv = try self.readSpill(slot);
+
+        self.lockTier();
+        const m = self.meta[block_id];
+        if (m.tier != .ssd or m.generation != generation) {
+            self.allocator.free(kv.keys);
+            self.allocator.free(kv.values);
+            return;
+        }
+        self.installRestored(block_id, kv);
+    }
+
     /// Promote block from RAM or SSD to VRAM tier.
     ///
     /// RAM→VRAM is a tier tag change, no data movement. Physical memory is
@@ -678,25 +707,34 @@ pub const TieredKvCache = struct {
     /// CUDA cuMemAllocManaged, Vulkan HOST_VISIBLE|DEVICE_LOCAL).
     ///
     /// SSD→VRAM promotion requires two steps:
-    /// 1. Restore SSD block to RAM (promoteFromSsd)
-    /// 2. Promote RAM block to VRAM (tier tag change)
+    /// 1. Restore SSD block to RAM (outside `tier_lock`, with `generation` ABA guard)
+    /// 2. Promote RAM block to VRAM (tier tag change under `tier_lock`)
     ///
     /// If VRAM is full, evicts coldest VRAM block to make room.
     pub fn promoteToVram(self: *TieredKvCache, block_id: u32) PromoteError!void {
         self.lockTier();
-        defer self.unlockTier();
-        try self.promoteToVramInner(block_id);
-        std.log.debug("Promoted block {d} to VRAM", .{block_id});
-    }
-
-    /// `promoteToVram` body. Caller must hold tier_lock.
-    fn promoteToVramInner(self: *TieredKvCache, block_id: u32) PromoteError!void {
-        switch (self.meta[block_id].tier) {
-            .vram => return,
-            .ssd => try self.promoteFromSsdInner(block_id),
-            .ram => {},
+        while (true) {
+            switch (self.meta[block_id].tier) {
+                .vram => {
+                    self.unlockTier();
+                    return;
+                },
+                .ssd => {
+                    // Releases tier_lock on error; re-acquires it on success.
+                    try self.restoreSsdUnlocked(block_id);
+                    continue;
+                },
+                .ram => {
+                    self.retagRamToVram(block_id) catch |err| {
+                        self.unlockTier();
+                        return err;
+                    };
+                    self.unlockTier();
+                    std.log.debug("Promoted block {d} to VRAM", .{block_id});
+                    return;
+                },
+            }
         }
-        try self.retagRamToVram(block_id);
     }
 
     /// Re-tag a RAM block as VRAM, demoting the coldest other VRAM block when
@@ -724,22 +762,20 @@ pub const TieredKvCache = struct {
         m.access_count +|= 1;
     }
 
-    /// Batch promote multiple blocks to VRAM under one lock acquisition.
-    /// The per-block VRAM budget check and eviction run once per block, but the
-    /// lock is taken and released once for the whole batch.
+    /// Batch promote multiple blocks to VRAM under one lock acquisition for
+    /// in-memory promotions; releases `tier_lock` across any SSD `readSpill`.
     ///
     /// Steady state (every block already on VRAM, the common case once a
-    /// table is promoted) returns without the lock, the per-block loop, or
-    /// the access restamp `promoteToVramInner` does on a real promotion:
-    /// the scheduler calls this per request per decode step, so that lock
-    /// spin pre-empts the prefetcher lookahead every token. A block demoted
-    /// after the probe is still promoted on the next step's call.
+    /// table is promoted) returns after the probe without per-block work or
+    /// the access restamp `retagRamToVram` does on a real promotion: the
+    /// scheduler calls this per request per decode step, so skipping restamp
+    /// keeps lock hold minimal. A block demoted after the probe is still
+    /// promoted on the next step's call.
     pub fn batchPromoteToVram(self: *TieredKvCache, block_ids: []const u32) PromoteError!void {
         // The probe runs under tier_lock: the prefetcher thread mutates
         // tier/ref_count under the same lock, so an unlocked needsPromotion
-        // read races demoteToRam/promoteToVramInner writes (TSan-confirmed,
-        // tiered.zig:779 read vs :492 write). The probe is a few loads and
-        // shares the lock hold with the promotion loop below.
+        // read races demoteToRam/retagRamToVram writes (TSan-confirmed).
+        // The probe is a few loads and shares the lock hold with RAM retags.
         self.lockTier();
         var all_resident = true;
         for (block_ids) |bid| {
@@ -751,14 +787,34 @@ pub const TieredKvCache = struct {
             self.unlockTier();
             return;
         }
-        defer self.unlockTier();
-        for (block_ids) |bid| try self.promoteToVramInner(bid);
+
+        // Promote in order so each restored SSD block leaves RAM before later
+        // SSD blocks are read, avoiding spurious spills from inflating ram_used.
+        var idx: usize = 0;
+        while (idx < block_ids.len) {
+            const bid = block_ids[idx];
+            switch (self.meta[bid].tier) {
+                .vram => idx += 1,
+                .ssd => try self.restoreSsdUnlocked(bid),
+                .ram => {
+                    self.retagRamToVram(bid) catch |err| {
+                        self.unlockTier();
+                        return err;
+                    };
+                    idx += 1;
+                },
+            }
+        }
+        self.unlockTier();
     }
 
     /// Restore every SSD block in `block_table` to RAM and return the block
     /// array for `PagedKvView.initView(block_table, blocks, block_size,
     /// kv_dim, seq_len)`, so one sequence can attend across many tiered
     /// blocks through `sdpaPaged` like a `PagedKvCache` sequence.
+    ///
+    /// Releases `tier_lock` across each SSD `readSpill` and re-validates
+    /// `generation` on re-entry.
     ///
     /// The slice lives as long as the cache. Each listed block's K/V stay
     /// valid until that block is freed or spilled to SSD; a spill happens only
@@ -769,11 +825,17 @@ pub const TieredKvCache = struct {
     /// Errors: `RestoreError`; blocks restored before the failure stay restored.
     pub fn residentBlocks(self: *TieredKvCache, block_table: []const u32) RestoreError![]const CacheBlock {
         self.lockTier();
-        defer self.unlockTier();
-        for (block_table) |id| {
+        var idx: usize = 0;
+        while (idx < block_table.len) {
+            const id = block_table[idx];
             std.debug.assert(id < self.blocks.len);
-            try self.promoteFromSsdInner(id);
+            if (self.meta[id].tier == .ssd) {
+                try self.restoreSsdUnlocked(id);
+                continue;
+            }
+            idx += 1;
         }
+        self.unlockTier();
         return self.blocks;
     }
 
@@ -1303,4 +1365,52 @@ test "fuzz: all tiered functions" {
             std.debug.assert(cache.ram_used.load(.monotonic) == 0);
         }
     }.f, .{});
+}
+
+test "promoteToVram and batchPromoteToVram restore SSD blocks and release tier_lock" {
+    var path_buf: [128]u8 = undefined;
+    const ssd_path = std.mem.print(&path_buf, "test_ssd_promote_vram_{d}.tmp", .{std.c.getpid()}) catch unreachable;
+    var cache = try TieredKvCache.initIo(std.testing.allocator, std.testing.io, 1, 4, 2, 1, 2, 8, ssd_path);
+    defer {
+        cache.deinit();
+        deleteSpill(std.testing.io, ssd_path);
+    }
+
+    const b0 = try cache.allocBlock();
+    const b1 = try cache.allocBlock();
+    const slot_size = @as(usize, cache.block_size) * cache.kv_dim;
+    for (0..slot_size) |i| {
+        cache.blocks[b0].keys[i] = @floatFromInt(i + 1);
+        cache.blocks[b0].values[i] = @floatFromInt(i + 200);
+        cache.blocks[b1].keys[i] = @floatFromInt(i + 50);
+        cache.blocks[b1].values[i] = @floatFromInt(i + 300);
+    }
+
+    // Move both blocks to SSD.
+    cache.lockTier();
+    cache.meta[b0].tier = .ram;
+    cache.meta[b1].tier = .ram;
+    _ = cache.vram_used.fetchSub(2, .monotonic);
+    _ = cache.ram_used.fetchAdd(2, .monotonic);
+    try cache.demoteToSsd(b0);
+    try cache.demoteToSsd(b1);
+    cache.unlockTier();
+
+    try cache.promoteToVram(b0);
+    try std.testing.expectEqual(@as(u32, 0), cache.tier_lock.load(.monotonic));
+    try std.testing.expectEqual(BlockTier.vram, cache.meta[b0].tier);
+
+    try cache.batchPromoteToVram(&.{ b0, b1 });
+    try std.testing.expectEqual(@as(u32, 0), cache.tier_lock.load(.monotonic));
+    try std.testing.expectEqual(BlockTier.vram, cache.meta[b1].tier);
+
+    for (0..slot_size) |i| {
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i + 1)), cache.blocks[b0].keys[i]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i + 200)), cache.blocks[b0].values[i]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i + 50)), cache.blocks[b1].keys[i]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i + 300)), cache.blocks[b1].values[i]);
+    }
+
+    cache.freeBlock(b0);
+    cache.freeBlock(b1);
 }
