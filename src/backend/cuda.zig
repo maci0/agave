@@ -152,8 +152,6 @@ const FnModuleGetFunction = *const fn (*CUfunction, CUmodule, [*:0]const u8) cal
 const FnMemAlloc = *const fn (*CUdeviceptr, usize) callconv(.c) CUresult;
 const FnMemFree = *const fn (CUdeviceptr) callconv(.c) CUresult;
 const FnMemAllocManaged = *const fn (*CUdeviceptr, usize, c_uint) callconv(.c) CUresult;
-/// CU_MEM_ATTACH_GLOBAL: memory is accessible from any stream on any device.
-const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
 const FnMemcpyHtoD = *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult;
 const FnMemcpyDtoH = *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult;
 const FnMemcpyDtoD = *const fn (CUdeviceptr, CUdeviceptr, usize) callconv(.c) CUresult;
@@ -1370,18 +1368,30 @@ pub const CudaBackend = struct {
         self.launch(self.fn_sigmoid_mul, grid, block_size, 0, &params);
     }
 
-    /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i].
-    pub fn siluMul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+    fn dispatchUnary(self: *CudaBackend, func: CUfunction, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
+        const sz = n * @sizeOf(f32);
+        var d_in = self.getInputBuf(input, sz);
+        var d_out = self.getOutputBuf(output, sz);
+        var n_u32: u32 = @intCast(n);
+        var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
+        self.launch(func, @intCast(@divCeil(n, block_size)), block_size, 0, &params);
+    }
+
+    fn dispatchBinary(self: *CudaBackend, func: CUfunction, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
         if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(out, sz);
-
+        var d_out = self.getOutputBuf(output, sz);
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_silu_mul, grid, block_size, 0, &params);
+        self.launch(func, @intCast(@divCeil(n, block_size)), block_size, 0, &params);
+    }
+
+    /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i].
+    pub fn siluMul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        self.dispatchBinary(self.fn_silu_mul, a, b, out, n);
     }
 
     /// SwiGLU with clamped gate/up values to [-10, 10] (prevents exp overflow in SiLU).
@@ -1394,16 +1404,7 @@ pub const CudaBackend = struct {
 
     /// Fused GELU + multiply: out[i] = gelu(a[i]) * b[i].
     pub fn geluMul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(out, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_gelu_mul, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_gelu_mul, a, b, out, n);
     }
 
     // ── Fused FFN Gate+Up+SiLU (megakernel) ──────────────────────
@@ -1486,6 +1487,105 @@ pub const CudaBackend = struct {
 
     // ── True Megakernel Dispatch ──────────────────────────────────
 
+    const MegaBufs = struct {
+        d_weights: CUdeviceptr,
+        d_layer_offsets: CUdeviceptr,
+        d_kv_keys: CUdeviceptr,
+        d_kv_values: CUdeviceptr,
+        d_hidden: CUdeviceptr,
+        d_scratch: CUdeviceptr,
+        d_sync_ctrs: CUdeviceptr,
+        d_ss_scratch: CUdeviceptr,
+    };
+
+    fn bindMegaBufs(
+        self: *CudaBackend,
+        weights: [*]const u8,
+        layer_offsets: [*]const u8,
+        kv_keys: [*]f32,
+        kv_values: [*]f32,
+        hidden: [*]f32,
+        scratch: [*]f32,
+        sync_ctrs: [*]u32,
+        ss_scratch: *u32,
+        n_layers: u32,
+        n_embd: u32,
+        n_kv: u32,
+        head_dim: u32,
+        n_ff: u32,
+        max_seq_len: u32,
+        qkv_size: u32,
+    ) MegaBufs {
+        // On UMA this is zero-copy; on discrete GPU this uploads once and caches.
+        const kv_bytes = @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32);
+        const scratch_elems = n_embd + 2 * n_ff + qkv_size + 1;
+        return .{
+            .d_weights = self.getOrUpload(weights, @as(usize, n_layers) * n_ff * n_embd),
+            .d_layer_offsets = self.getInputBuf(layer_offsets, @as(usize, n_layers) * mega_layer_offsets_bytes),
+            .d_kv_keys = self.getInPlaceBuf(kv_keys, kv_bytes),
+            .d_kv_values = self.getInPlaceBuf(kv_values, kv_bytes),
+            .d_hidden = self.getInPlaceBuf(hidden, n_embd * @sizeOf(f32)),
+            .d_scratch = self.getOutputBuf(scratch, scratch_elems * @sizeOf(f32)),
+            .d_sync_ctrs = self.getInPlaceBuf(sync_ctrs, mega_sync_ctr_count * @sizeOf(u32)),
+            .d_ss_scratch = self.getInPlaceBuf(ss_scratch, @sizeOf(u32)),
+        };
+    }
+
+    fn launchMegakernel(
+        self: *CudaBackend,
+        func: CUfunction,
+        bufs: *MegaBufs,
+        n_layers: u32,
+        n_embd: u32,
+        n_head: u32,
+        n_kv: u32,
+        head_dim: u32,
+        n_ff: u32,
+        rope_dim: u32,
+        rope_theta: f32,
+        rms_eps: f32,
+        slot17: ?*anyopaque,
+        max_seq_len: u32,
+        seq_pos: u32,
+        n_blocks: u32,
+    ) void {
+        var p_n_layers: u32 = n_layers;
+        var p_n_embd: u32 = n_embd;
+        var p_n_head: u32 = n_head;
+        var p_n_kv: u32 = n_kv;
+        var p_head_dim: u32 = head_dim;
+        var p_n_ff: u32 = n_ff;
+        var p_rope_dim: u32 = rope_dim;
+        var p_rope_theta: f32 = rope_theta;
+        var p_rms_eps: f32 = rms_eps;
+        var p_max_seq_len: u32 = max_seq_len;
+        var p_seq_pos: u32 = seq_pos;
+        var params = [_]?*anyopaque{
+            @ptrCast(&bufs.d_weights),
+            @ptrCast(&bufs.d_layer_offsets),
+            @ptrCast(&bufs.d_kv_keys),
+            @ptrCast(&bufs.d_kv_values),
+            @ptrCast(&bufs.d_hidden),
+            @ptrCast(&bufs.d_scratch),
+            @ptrCast(&bufs.d_sync_ctrs),
+            @ptrCast(&bufs.d_ss_scratch),
+            @ptrCast(&p_n_layers),
+            @ptrCast(&p_n_embd),
+            @ptrCast(&p_n_head),
+            @ptrCast(&p_n_kv),
+            @ptrCast(&p_head_dim),
+            @ptrCast(&p_n_ff),
+            @ptrCast(&p_rope_dim),
+            @ptrCast(&p_rope_theta),
+            @ptrCast(&p_rms_eps),
+            slot17,
+            @ptrCast(&p_max_seq_len),
+            @ptrCast(&p_seq_pos),
+        };
+        // Standard launch works when n_blocks <= device occupancy limit.
+        self.launch(func, n_blocks, block_size, reduction_smem, &params);
+    }
+
     /// Dispatch the Qwen 3.5 Q8_0 true megakernel: single launch for all layers.
     /// Requires cooperative launch (all blocks co-resident for grid sync).
     /// weights: mmap'd GGUF weight base pointer.
@@ -1519,69 +1619,10 @@ pub const CudaBackend = struct {
         seq_pos: u32,
         n_blocks: u32,
     ) void {
-        // Weight buffer: register entire mmap'd weight file for GPU access.
-        // On UMA this is zero-copy; on discrete GPU this uploads once and caches.
-        // We use a large size estimate since the megakernel accesses all layer weights.
-        var d_weights = self.getOrUpload(weights, @as(usize, n_layers) * n_ff * n_embd);
-        var d_layer_offsets = self.getInputBuf(layer_offsets, @as(usize, n_layers) * mega_layer_offsets_bytes);
-        var d_kv_keys = self.getInPlaceBuf(kv_keys, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
-        var d_kv_values = self.getInPlaceBuf(kv_values, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
-        var d_hidden = self.getInPlaceBuf(hidden, n_embd * @sizeOf(f32));
-
-        // Scratch: hidden2 + ff_gate + ff_up + qkv_buf + ss_scratch
         const qkv_size = n_head * head_dim * 2 + n_kv * head_dim * 2;
-        const scratch_elems = n_embd + 2 * n_ff + qkv_size + 1;
-        var d_scratch = self.getOutputBuf(scratch, scratch_elems * @sizeOf(f32));
-
-        // Sync counters: 32 u32 values, zero-initialized
-        var d_sync_ctrs = self.getInPlaceBuf(sync_ctrs, mega_sync_ctr_count * @sizeOf(u32));
-
-        // SS scratch: single u32 for sum-of-squares accumulation
-        var d_ss_scratch = self.getInPlaceBuf(ss_scratch, @sizeOf(u32));
-
-        var p_n_layers: u32 = n_layers;
-        var p_n_embd: u32 = n_embd;
-        var p_n_head: u32 = n_head;
-        var p_n_kv: u32 = n_kv;
-        var p_head_dim: u32 = head_dim;
-        var p_n_ff: u32 = n_ff;
-        var p_rope_dim: u32 = rope_dim;
-        var p_rope_theta: f32 = rope_theta;
-        var p_rms_eps: f32 = rms_eps;
+        var bufs = self.bindMegaBufs(weights, layer_offsets, kv_keys, kv_values, hidden, scratch, sync_ctrs, ss_scratch, n_layers, n_embd, n_kv, head_dim, n_ff, max_seq_len, qkv_size);
         var p_full_attn_interval: u32 = full_attn_interval;
-        var p_max_seq_len: u32 = max_seq_len;
-        var p_seq_pos: u32 = seq_pos;
-
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_weights),
-            @ptrCast(&d_layer_offsets),
-            @ptrCast(&d_kv_keys),
-            @ptrCast(&d_kv_values),
-            @ptrCast(&d_hidden),
-            @ptrCast(&d_scratch),
-            @ptrCast(&d_sync_ctrs),
-            @ptrCast(&d_ss_scratch),
-            @ptrCast(&p_n_layers),
-            @ptrCast(&p_n_embd),
-            @ptrCast(&p_n_head),
-            @ptrCast(&p_n_kv),
-            @ptrCast(&p_head_dim),
-            @ptrCast(&p_n_ff),
-            @ptrCast(&p_rope_dim),
-            @ptrCast(&p_rope_theta),
-            @ptrCast(&p_rms_eps),
-            @ptrCast(&p_full_attn_interval),
-            @ptrCast(&p_max_seq_len),
-            @ptrCast(&p_seq_pos),
-        };
-
-        // Launch: n_blocks blocks x 256 threads, shared memory for block reductions.
-        // All blocks must be co-resident for grid sync to work.
-        // cuLaunchKernel is used (standard launch); cooperative launch
-        // (cuLaunchCooperativeKernel) would be preferred but requires
-        // additional driver API symbol. Standard launch works when
-        // n_blocks <= device occupancy limit (typical for models < 10K blocks).
-        self.launch(self.fn_mega_qwen35_q8, n_blocks, block_size, reduction_smem, &params);
+        self.launchMegakernel(self.fn_mega_qwen35_q8, &bufs, n_layers, n_embd, n_head, n_kv, head_dim, n_ff, rope_dim, rope_theta, rms_eps, @ptrCast(&p_full_attn_interval), max_seq_len, seq_pos, n_blocks);
     }
 
     /// Dispatch the Gemma 4 Q4_K true megakernel: single launch for all layers.
@@ -1610,56 +1651,10 @@ pub const CudaBackend = struct {
         seq_pos: u32,
         n_blocks: u32,
     ) void {
-        var d_weights = self.getOrUpload(weights, @as(usize, n_layers) * n_ff * n_embd);
-        var d_layer_offsets = self.getInputBuf(layer_offsets, @as(usize, n_layers) * mega_layer_offsets_bytes);
-        var d_kv_keys = self.getInPlaceBuf(kv_keys, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
-        var d_kv_values = self.getInPlaceBuf(kv_values, @as(usize, n_layers) * max_seq_len * n_kv * head_dim * @sizeOf(f32));
-        var d_hidden = self.getInPlaceBuf(hidden, n_embd * @sizeOf(f32));
-
         const qkv_size = (n_head + 2 * n_kv) * head_dim;
-        const scratch_elems = n_embd + 2 * n_ff + qkv_size + 1;
-        var d_scratch = self.getOutputBuf(scratch, scratch_elems * @sizeOf(f32));
-
-        var d_sync_ctrs = self.getInPlaceBuf(sync_ctrs, mega_sync_ctr_count * @sizeOf(u32));
-        var d_ss_scratch = self.getInPlaceBuf(ss_scratch, @sizeOf(u32));
-
-        var p_n_layers: u32 = n_layers;
-        var p_n_embd: u32 = n_embd;
-        var p_n_head: u32 = n_head;
-        var p_n_kv: u32 = n_kv;
-        var p_head_dim: u32 = head_dim;
-        var p_n_ff: u32 = n_ff;
-        var p_rope_dim: u32 = rope_dim;
-        var p_rope_theta: f32 = rope_theta;
-        var p_rms_eps: f32 = rms_eps;
+        var bufs = self.bindMegaBufs(weights, layer_offsets, kv_keys, kv_values, hidden, scratch, sync_ctrs, ss_scratch, n_layers, n_embd, n_kv, head_dim, n_ff, max_seq_len, qkv_size);
         var p_embd_scale: f32 = embd_scale;
-        var p_max_seq_len: u32 = max_seq_len;
-        var p_seq_pos: u32 = seq_pos;
-
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_weights),
-            @ptrCast(&d_layer_offsets),
-            @ptrCast(&d_kv_keys),
-            @ptrCast(&d_kv_values),
-            @ptrCast(&d_hidden),
-            @ptrCast(&d_scratch),
-            @ptrCast(&d_sync_ctrs),
-            @ptrCast(&d_ss_scratch),
-            @ptrCast(&p_n_layers),
-            @ptrCast(&p_n_embd),
-            @ptrCast(&p_n_head),
-            @ptrCast(&p_n_kv),
-            @ptrCast(&p_head_dim),
-            @ptrCast(&p_n_ff),
-            @ptrCast(&p_rope_dim),
-            @ptrCast(&p_rope_theta),
-            @ptrCast(&p_rms_eps),
-            @ptrCast(&p_embd_scale),
-            @ptrCast(&p_max_seq_len),
-            @ptrCast(&p_seq_pos),
-        };
-
-        self.launch(self.fn_mega_gemma_q4k, n_blocks, block_size, reduction_smem, &params);
+        self.launchMegakernel(self.fn_mega_gemma_q4k, &bufs, n_layers, n_embd, n_head, n_kv, head_dim, n_ff, rope_dim, rope_theta, rms_eps, @ptrCast(&p_embd_scale), max_seq_len, seq_pos, n_blocks);
     }
 
     /// In-place per-head rmsNorm: n_heads independent heads, each head_dim elements.
@@ -1828,42 +1823,17 @@ pub const CudaBackend = struct {
 
     /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
     pub fn silu(self: *CudaBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_in = self.getInputBuf(input, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_silu, grid, block_size, 0, &params);
+        self.dispatchUnary(self.fn_silu, input, output, n);
     }
 
     /// GELU activation
     pub fn gelu(self: *CudaBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_in = self.getInputBuf(input, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_gelu, grid, block_size, 0, &params);
+        self.dispatchUnary(self.fn_gelu, input, output, n);
     }
 
     /// Element-wise add
     pub fn add(self: *CudaBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_add, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_add, a, b, output, n);
     }
 
     /// Fused add + rmsNorm: a[i] += b[i], output = rmsNorm(a, weight, eps).
@@ -1942,16 +1912,7 @@ pub const CudaBackend = struct {
 
     /// Element-wise mul
     pub fn mul(self: *CudaBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_mul, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_mul, a, b, output, n);
     }
 
     /// In-place softmax
@@ -2241,19 +2202,27 @@ pub const CudaBackend = struct {
         for (0..n_slots) |i| self.syncGemvOutput(y_hosts[i], n);
     }
 
-    /// GPTQ INT4 GEMV on CUDA GPU.
-    pub fn gemvGptq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        if (n == 0) return;
-        const func = self.fn_gemv_gptq orelse @panic("CUDA gemvGptq: kernel not loaded");
-        const words_per_row = k / 8;
-        const n_groups = @divCeil(k, group_size);
-
+    fn dispatchInt4Gemv(
+        self: *CudaBackend,
+        func: CUfunction,
+        x: [*]const f32,
+        w: [*]const u8,
+        w_bytes: usize,
+        s: [*]const u8,
+        s_bytes: usize,
+        z: [*]const u8,
+        z_bytes: usize,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        group_size: u32,
+        grid: u32,
+    ) void {
         var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_w = self.getOrUpload(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
-        var d_s = self.getOrUpload(@ptrCast(scales), n * n_groups * @sizeOf(u16));
-        var d_z = self.getOrUpload(@ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32));
+        var d_w = self.getOrUpload(w, w_bytes);
+        var d_s = self.getOrUpload(s, s_bytes);
+        var d_z = self.getOrUpload(z, z_bytes);
         var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
         var n_u32: u32 = @intCast(n);
         var k_u32: u32 = @intCast(k);
         var gs_u32: u32 = group_size;
@@ -2262,7 +2231,16 @@ pub const CudaBackend = struct {
             @ptrCast(&d_z),   @ptrCast(&d_y),    @ptrCast(&n_u32),
             @ptrCast(&k_u32), @ptrCast(&gs_u32),
         };
-        self.launch(func, @intCast(n), block_size, reduction_smem, &params);
+        self.launch(func, grid, block_size, reduction_smem, &params);
+    }
+
+    /// GPTQ INT4 GEMV on CUDA GPU.
+    pub fn gemvGptq(self: *CudaBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
+        const func = self.fn_gemv_gptq orelse @panic("CUDA gemvGptq: kernel not loaded");
+        const words_per_row = k / 8;
+        const n_groups = @divCeil(k, group_size);
+        self.dispatchInt4Gemv(func, x, @ptrCast(qweight), n * words_per_row * @sizeOf(u32), @ptrCast(scales), n * n_groups * @sizeOf(u16), @ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32), y, n, k, group_size, @intCast(n));
     }
 
     /// AWQ INT4 GEMV on CUDA GPU.
@@ -2271,22 +2249,7 @@ pub const CudaBackend = struct {
         const func = self.fn_gemv_awq orelse @panic("CUDA gemvAwq: kernel not loaded");
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
-
-        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_w = self.getOrUpload(@ptrCast(qweight), k * n_words * @sizeOf(u32));
-        var d_s = self.getOrUpload(@ptrCast(scales), n_groups * n * @sizeOf(u16));
-        var d_z = self.getOrUpload(@ptrCast(qzeros), n_groups * n_words * @sizeOf(u32));
-        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
-        var n_u32: u32 = @intCast(n);
-        var k_u32: u32 = @intCast(k);
-        var gs_u32: u32 = group_size;
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_x),   @ptrCast(&d_w),    @ptrCast(&d_s),
-            @ptrCast(&d_z),   @ptrCast(&d_y),    @ptrCast(&n_u32),
-            @ptrCast(&k_u32), @ptrCast(&gs_u32),
-        };
-        self.launch(func, @intCast(n), block_size, reduction_smem, &params);
+        self.dispatchInt4Gemv(func, x, @ptrCast(qweight), k * n_words * @sizeOf(u32), @ptrCast(scales), n_groups * n * @sizeOf(u16), @ptrCast(qzeros), n_groups * n_words * @sizeOf(u32), y, n, k, group_size, @intCast(n));
     }
 
     /// HQQ 4-bit GEMV on CUDA GPU.
@@ -2297,23 +2260,8 @@ pub const CudaBackend = struct {
         const func = self.fn_gemv_hqq orelse @panic("CUDA gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
         const n_groups = @divCeil(k, group_size);
-
-        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_wq = self.getOrUpload(@ptrCast(w_q), n * bytes_per_row * @sizeOf(u8));
-        var d_sc = self.getOrUpload(@ptrCast(scale), n * n_groups * @sizeOf(u16));
-        var d_zr = self.getOrUpload(@ptrCast(zero), n * n_groups * @sizeOf(u16));
-        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
-        var n_u32: u32 = @intCast(n);
-        var k_u32: u32 = @intCast(k);
-        var gs_u32: u32 = group_size;
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_x),   @ptrCast(&d_wq),   @ptrCast(&d_sc),
-            @ptrCast(&d_zr),  @ptrCast(&d_y),    @ptrCast(&n_u32),
-            @ptrCast(&k_u32), @ptrCast(&gs_u32),
-        };
-        const grid: u32 = @intCast((n + 3) / 4);
-        self.launch(func, grid, block_size, reduction_smem, &params);
+        const sb_bytes = n * n_groups * @sizeOf(u16);
+        self.dispatchInt4Gemv(func, x, w_q, n * bytes_per_row * @sizeOf(u8), scale, sb_bytes, zero, sb_bytes, y, n, k, group_size, @intCast((n + 3) / 4));
     }
 
     /// Commit pending GPU work and download results to host.
@@ -2753,22 +2701,8 @@ pub const CudaBackend = struct {
         const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("CUDA sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
-            const doubled = if (self.sdpa_flat_keys) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap = @max(flat_elems, doubled);
-            const new_buf = self.allocator.alloc(f32, new_cap) catch @panic("CUDA sdpaPaged: out of memory for flat key staging buffer");
-            if (self.sdpa_flat_keys) |old| self.allocator.free(old);
-            self.sdpa_flat_keys = new_buf;
-        }
-        if (self.sdpa_flat_vals == null or self.sdpa_flat_vals.?.len < flat_elems) {
-            const doubled_v = if (self.sdpa_flat_vals) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap_v = @max(flat_elems, doubled_v);
-            const new_buf_v = self.allocator.alloc(f32, new_cap_v) catch @panic("CUDA sdpaPaged: out of memory for flat value staging buffer");
-            if (self.sdpa_flat_vals) |old| self.allocator.free(old);
-            self.sdpa_flat_vals = new_buf_v;
-        }
-        const flat_keys = self.sdpa_flat_keys.?;
-        const flat_vals = self.sdpa_flat_vals.?;
+        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "CUDA sdpaPaged: out of memory for flat key staging buffer");
+        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "CUDA sdpaPaged: out of memory for flat value staging buffer");
 
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
             const dst_off = @as(usize, phys_id) * block_stride;

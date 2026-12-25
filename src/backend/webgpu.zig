@@ -1090,9 +1090,9 @@ pub const WebGpuBackend = struct {
 
     // ── Core Compute Operations ─────────────────────────────────
 
-    /// Element-wise SiLU activation: output[i] = input[i] * sigmoid(input[i]).
-    pub fn silu(self: *WebGpuBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
+    /// Shared elementwise unary-op dispatch: upload f32 input, bind [in, out, params],
+    /// launch chunked workgroups, and cache the GPU result for `output`.
+    fn dispatchUnaryOp(self: *WebGpuBackend, pipe: PipelineInfo, input: [*]const f32, output: [*]f32, n: usize) void {
         const size = n * @sizeOf(f32);
         const in_buf = self.getOrUpload(@ptrCast(input), size);
         const out_buf = self.createOutputBuf(size);
@@ -1107,33 +1107,22 @@ pub const WebGpuBackend = struct {
                 storageEntry(1, out_buf, size),
                 uniformEntry(2, params_buf, Params),
             };
-            self.dispatchCompute(self.pipe_silu, &entries, @intCast(@divCeil(chunk, workgroup_size)));
+            self.dispatchCompute(pipe, &entries, @intCast(@divCeil(chunk, workgroup_size)));
             elem_offset += chunk;
         }
         self.cacheGpuResult(output, out_buf, size);
     }
 
+    /// Element-wise SiLU activation: output[i] = input[i] * sigmoid(input[i]).
+    pub fn silu(self: *WebGpuBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
+        self.dispatchUnaryOp(self.pipe_silu, input, output, n);
+    }
+
     /// Element-wise GELU activation: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715*x^3))).
     pub fn gelu(self: *WebGpuBackend, input: [*]const f32, output: [*]f32, n: usize) void {
         if (n == 0) return;
-        const size = n * @sizeOf(f32);
-        const in_buf = self.getOrUpload(@ptrCast(input), size);
-        const out_buf = self.createOutputBuf(size);
-
-        const Params = extern struct { n: u32, elem_offset: u32, _pad2: [8]u8 = @splat(0) };
-        var elem_offset: u32 = 0;
-        while (elem_offset < n) {
-            const chunk = @min(@as(u32, @intCast(n)) - elem_offset, max_elems_per_dispatch);
-            const params_buf = self.createUniformBuf(Params, .{ .n = @intCast(n), .elem_offset = elem_offset });
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, in_buf, size),
-                storageEntry(1, out_buf, size),
-                uniformEntry(2, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gelu, &entries, @intCast(@divCeil(chunk, workgroup_size)));
-            elem_offset += chunk;
-        }
-        self.cacheGpuResult(output, out_buf, size);
+        self.dispatchUnaryOp(self.pipe_gelu, input, output, n);
     }
 
     /// Shared elementwise binary-op dispatch: upload both f32 inputs, bind
@@ -1685,22 +1674,8 @@ pub const WebGpuBackend = struct {
         const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("WebGPU sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
-            const doubled = if (self.sdpa_flat_keys) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap = @max(flat_elems, doubled);
-            const new_buf = self.allocator.alloc(f32, new_cap) catch @panic("WebGPU sdpaPaged: out of memory for flat key staging buffer");
-            if (self.sdpa_flat_keys) |old| self.allocator.free(old);
-            self.sdpa_flat_keys = new_buf;
-        }
-        if (self.sdpa_flat_vals == null or self.sdpa_flat_vals.?.len < flat_elems) {
-            const doubled_v = if (self.sdpa_flat_vals) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap_v = @max(flat_elems, doubled_v);
-            const new_buf_v = self.allocator.alloc(f32, new_cap_v) catch @panic("WebGPU sdpaPaged: out of memory for flat value staging buffer");
-            if (self.sdpa_flat_vals) |old| self.allocator.free(old);
-            self.sdpa_flat_vals = new_buf_v;
-        }
-        const flat_keys = self.sdpa_flat_keys.?;
-        const flat_vals = self.sdpa_flat_vals.?;
+        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "WebGPU sdpaPaged: out of memory for flat key staging buffer");
+        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "WebGPU sdpaPaged: out of memory for flat value staging buffer");
 
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
             const dst_off = @as(usize, phys_id) * block_stride;
@@ -1981,20 +1956,27 @@ pub const WebGpuBackend = struct {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
-    pub fn gemvGptq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        if (n == 0) return;
-        const words_per_row = k / 8;
-        const n_groups = @divCeil(k, group_size);
+    fn dispatchInt4Gemv(
+        self: *WebGpuBackend,
+        pipe: PipelineInfo,
+        x: [*]const f32,
+        w: [*]const u8,
+        w_sz: usize,
+        s: [*]const u8,
+        s_sz: usize,
+        z: [*]const u8,
+        z_sz: usize,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        group_size: u32,
+    ) void {
         const x_sz = k * @sizeOf(f32);
-        const w_sz = n * words_per_row * @sizeOf(u32);
-        const s_sz = n * n_groups * @sizeOf(u16);
-        const z_sz = n_groups * ((n + 7) / 8) * @sizeOf(u32);
         const y_sz = n * @sizeOf(f32);
-
         const x_buf = self.getOrUpload(@ptrCast(x), x_sz);
-        const w_buf = self.getOrUpload(@ptrCast(qweight), w_sz);
-        const s_buf = self.getOrUpload(@ptrCast(scales), s_sz);
-        const z_buf = self.getOrUpload(@ptrCast(qzeros), z_sz);
+        const w_buf = self.getOrUpload(w, w_sz);
+        const s_buf = self.getOrUpload(s, s_sz);
+        const z_buf = self.getOrUpload(z, z_sz);
         const y_buf = self.createOutputBuf(y_sz);
 
         const Params = extern struct { n_v: u32, k_v: u32, gs: u32, row_offset: u32 = 0 };
@@ -2002,8 +1984,7 @@ pub const WebGpuBackend = struct {
         const n_u: u32 = @intCast(n);
         while (row_offset < n_u) {
             const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
-            const params_buf = self.createUniformBuf(Params, p);
+            const params_buf = self.createUniformBuf(Params, .{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset });
             const entries = [_]WGPUBindGroupEntry{
                 storageEntry(0, x_buf, x_sz),
                 storageEntry(1, w_buf, w_sz),
@@ -2012,46 +1993,23 @@ pub const WebGpuBackend = struct {
                 storageEntry(4, y_buf, y_sz),
                 uniformEntry(5, params_buf, Params),
             };
-            self.dispatchCompute(self.pipe_gemv_gptq, &entries, chunk);
+            self.dispatchCompute(pipe, &entries, chunk);
             row_offset += chunk;
         }
         self.cacheGpuResult(y, y_buf, y_sz);
     }
 
+    pub fn gemvGptq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
+        const words_per_row = k / 8;
+        const n_groups = @divCeil(k, group_size);
+        self.dispatchInt4Gemv(self.pipe_gemv_gptq, x, @ptrCast(qweight), n * words_per_row * @sizeOf(u32), @ptrCast(scales), n * n_groups * @sizeOf(u16), @ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32), y, n, k, group_size);
+    }
+
     pub fn gemvAwq(self: *WebGpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
-        const x_sz = k * @sizeOf(f32);
-        const w_sz = k * (n / 8) * @sizeOf(u32);
-        const s_sz = n_groups * n * @sizeOf(u16);
-        const z_sz = n_groups * (n / 8) * @sizeOf(u32);
-        const y_sz = n * @sizeOf(f32);
-
-        const x_buf = self.getOrUpload(@ptrCast(x), x_sz);
-        const w_buf = self.getOrUpload(@ptrCast(qweight), w_sz);
-        const s_buf = self.getOrUpload(@ptrCast(scales), s_sz);
-        const z_buf = self.getOrUpload(@ptrCast(qzeros), z_sz);
-        const y_buf = self.createOutputBuf(y_sz);
-
-        const Params = extern struct { n_v: u32, k_v: u32, gs: u32, row_offset: u32 = 0 };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
-            const params_buf = self.createUniformBuf(Params, p);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_buf, x_sz),
-                storageEntry(1, w_buf, w_sz),
-                storageEntry(2, s_buf, s_sz),
-                storageEntry(3, z_buf, z_sz),
-                storageEntry(4, y_buf, y_sz),
-                uniformEntry(5, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gemv_awq, &entries, chunk);
-            row_offset += chunk;
-        }
-        self.cacheGpuResult(y, y_buf, y_sz);
+        self.dispatchInt4Gemv(self.pipe_gemv_awq, x, @ptrCast(qweight), k * (n / 8) * @sizeOf(u32), @ptrCast(scales), n_groups * n * @sizeOf(u16), @ptrCast(qzeros), n_groups * (n / 8) * @sizeOf(u32), y, n, k, group_size);
     }
 
     /// HQQ INT4 GEMV on WebGPU.
@@ -2059,37 +2017,8 @@ pub const WebGpuBackend = struct {
     pub fn gemvHqq(self: *WebGpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
-        const x_sz = k * @sizeOf(f32);
-        const wq_sz = n * (k / 2); // packed nibbles: 2 per byte
-        const sq_sz = n * n_groups * @sizeOf(u16); // bf16 scale
-        const zr_sz = n * n_groups * @sizeOf(u16); // bf16 zero
-        const y_sz = n * @sizeOf(f32);
-
-        const x_buf = self.getOrUpload(@ptrCast(x), x_sz);
-        const wq_buf = self.getOrUpload(@ptrCast(w_q), wq_sz);
-        const sc_buf = self.getOrUpload(@ptrCast(scale), sq_sz);
-        const zr_buf = self.getOrUpload(@ptrCast(zero), zr_sz);
-        const y_buf = self.createOutputBuf(y_sz);
-
-        const Params = extern struct { n_v: u32, k_v: u32, gs: u32, row_offset: u32 = 0 };
-        var row_offset: u32 = 0;
-        const n_u: u32 = @intCast(n);
-        while (row_offset < n_u) {
-            const chunk = @min(n_u - row_offset, max_workgroups_per_dim);
-            const p = Params{ .n_v = n_u, .k_v = @intCast(k), .gs = group_size, .row_offset = row_offset };
-            const params_buf = self.createUniformBuf(Params, p);
-            const entries = [_]WGPUBindGroupEntry{
-                storageEntry(0, x_buf, x_sz),
-                storageEntry(1, wq_buf, wq_sz),
-                storageEntry(2, sc_buf, sq_sz),
-                storageEntry(3, zr_buf, zr_sz),
-                storageEntry(4, y_buf, y_sz),
-                uniformEntry(5, params_buf, Params),
-            };
-            self.dispatchCompute(self.pipe_gemv_hqq, &entries, chunk);
-            row_offset += chunk;
-        }
-        self.cacheGpuResult(y, y_buf, y_sz);
+        const sb_sz = n * n_groups * @sizeOf(u16);
+        self.dispatchInt4Gemv(self.pipe_gemv_hqq, x, w_q, n * (k / 2), scale, sb_sz, zero, sb_sz, y, n, k, group_size);
     }
 
     pub fn gemvMulti(self: *WebGpuBackend, x: [*]const f32, ops: []const backend_mod.GemvOp, k: usize) void {

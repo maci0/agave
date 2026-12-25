@@ -1926,11 +1926,22 @@ pub const VulkanBackend = struct {
         self.vkCmdDispatch(self.cmd_buf, gx, gy, 1);
     }
 
-    /// Dispatch a one-workgroup-per-row grid (GEMV, SDPA heads), splitting
-    /// across Y once X saturates. Identical to `dispatchWorkgroups` today;
-    /// kept separate so elementwise chunking never inherits Y semantics.
-    fn dispatchRows(self: *VulkanBackend, n_rows: u32) void {
-        self.dispatchWorkgroups(n_rows);
+    fn beginOrBarrier(self: *VulkanBackend) void {
+        if (!self.cmd_recording) {
+            _ = self.vkResetCommandBuffer(self.cmd_buf, 0);
+            _ = self.vkBeginCommandBuffer(self.cmd_buf, &.{
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .pNext = null,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                .pInheritanceInfo = null,
+            });
+            self.cmd_recording = true;
+        } else {
+            self.vkCmdPipelineBarrier(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &VkMemoryBarrier{
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            }, 0, null, 0, null);
+        }
     }
 
     fn dispatch(self: *VulkanBackend, pipe: PipelineInfo, bufs: []const VkBuf, buf_sizes: []const usize, push_data: [*]const u8, push_size: u32, n_groups: u32) void {
@@ -1958,22 +1969,7 @@ pub const VulkanBackend = struct {
 
         if (self.vkCmdPushDescriptorSet) |pushDesc| {
             // Deferred path: push descriptors into command buffer (no descriptor set reuse issues)
-            if (!self.cmd_recording) {
-                _ = self.vkResetCommandBuffer(self.cmd_buf, 0);
-                _ = self.vkBeginCommandBuffer(self.cmd_buf, &.{
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    .pNext = null,
-                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    .pInheritanceInfo = null,
-                });
-                self.cmd_recording = true;
-            } else {
-                self.vkCmdPipelineBarrier(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &VkMemoryBarrier{
-                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                }, 0, null, 0, null);
-            }
-
+            self.beginOrBarrier();
             self.vkCmdBindPipeline(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
             pushDesc(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, @intCast(bufs.len), &writes);
             self.vkCmdPushConstants(self.cmd_buf, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
@@ -1998,22 +1994,7 @@ pub const VulkanBackend = struct {
             for (0..bufs.len) |i| writes[i].dstSet = desc_set;
             self.vkUpdateDescriptorSets(self.device, @intCast(bufs.len), &writes, 0, null);
 
-            if (!self.cmd_recording) {
-                _ = self.vkResetCommandBuffer(self.cmd_buf, 0);
-                _ = self.vkBeginCommandBuffer(self.cmd_buf, &.{
-                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    .pNext = null,
-                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    .pInheritanceInfo = null,
-                });
-                self.cmd_recording = true;
-            } else {
-                self.vkCmdPipelineBarrier(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &VkMemoryBarrier{
-                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                }, 0, null, 0, null);
-            }
-
+            self.beginOrBarrier();
             self.vkCmdBindPipeline(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
             self.vkCmdBindDescriptorSets(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &desc_set, 0, null);
             self.vkCmdPushConstants(self.cmd_buf, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
@@ -2126,63 +2107,52 @@ pub const VulkanBackend = struct {
         self.dispatch(self.pipe_rms_norm, &bufs, &sizes, @ptrCast(&params), 8, 1);
     }
 
-    /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
-    pub fn silu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(input, sz);
-        const o_buf = self.getOutputBuf(output, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + off * @sizeOf(f32) }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + off * @sizeOf(f32) } };
-            const sizes = [_]usize{ csz, csz };
-            self.dispatch(self.pipe_silu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
-    }
-
-    /// GELU activation: output[i] = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-    pub fn gelu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(input, sz);
-        const o_buf = self.getOutputBuf(output, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + off * @sizeOf(f32) }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + off * @sizeOf(f32) } };
-            const sizes = [_]usize{ csz, csz };
-            self.dispatch(self.pipe_gelu, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
-    }
-
-    /// out[i] = a[i] + b[i]
-    pub fn add(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(a, sz);
-        const b_buf = self.getInputBuf(b, sz);
-        const o_buf = self.getOutputBuf(out, sz);
-
+    fn dispatchChunkedF32(self: *VulkanBackend, pipe: PipelineInfo, base_bufs: []const VkBuf, n: usize) void {
+        var bufs: [3]VkBuf = undefined;
+        var sizes: [3]usize = undefined;
+        std.debug.assert(base_bufs.len <= bufs.len);
         var off: usize = 0;
         while (off < n) {
             const chunk = @min(n - off, max_elems_per_dispatch);
             const params = [1]u32{@intCast(chunk)};
             const csz = chunk * @sizeOf(f32);
             const eoff = off * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
-            const sizes = [_]usize{ csz, csz, csz };
-            self.dispatch(self.pipe_add, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
+            for (base_bufs, 0..) |b, i| {
+                bufs[i] = .{ .buf = b.buf, .mem = b.mem, .offset = b.offset + eoff };
+                sizes[i] = csz;
+            }
+            self.dispatch(pipe, bufs[0..base_bufs.len], sizes[0..base_bufs.len], @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
             off += chunk;
         }
+    }
+
+    fn dispatchUnaryChunked(self: *VulkanBackend, pipe: PipelineInfo, input: [*]const f32, output: [*]f32, n: usize) void {
+        if (n == 0) return;
+        const sz = n * @sizeOf(f32);
+        const bufs = [_]VkBuf{ self.getInputBuf(input, sz), self.getOutputBuf(output, sz) };
+        self.dispatchChunkedF32(pipe, &bufs, n);
+    }
+
+    fn dispatchBinaryChunked(self: *VulkanBackend, pipe: PipelineInfo, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        if (n == 0) return;
+        const sz = n * @sizeOf(f32);
+        const bufs = [_]VkBuf{ self.getInputBuf(a, sz), self.getInputBuf(b, sz), self.getOutputBuf(out, sz) };
+        self.dispatchChunkedF32(pipe, &bufs, n);
+    }
+
+    /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
+    pub fn silu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        self.dispatchUnaryChunked(self.pipe_silu, input, output, n);
+    }
+
+    /// GELU activation: output[i] = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    pub fn gelu(self: *VulkanBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        self.dispatchUnaryChunked(self.pipe_gelu, input, output, n);
+    }
+
+    /// out[i] = a[i] + b[i]
+    pub fn add(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
+        self.dispatchBinaryChunked(self.pipe_add, a, b, out, n);
     }
 
     /// Transposed GEMV for Q8_0 3D weights: y[out_dim] = W^T @ x[in_dim].
@@ -2265,23 +2235,7 @@ pub const VulkanBackend = struct {
 
     /// out[i] = a[i] * b[i]
     pub fn mul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(a, sz);
-        const b_buf = self.getInputBuf(b, sz);
-        const o_buf = self.getOutputBuf(out, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const eoff = off * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
-            const sizes = [_]usize{ csz, csz, csz };
-            self.dispatch(self.pipe_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
+        self.dispatchBinaryChunked(self.pipe_mul, a, b, out, n);
     }
 
     /// In-place softmax. Single-dispatch fused kernel with subgroup reduction.
@@ -2560,59 +2514,52 @@ pub const VulkanBackend = struct {
         self.gemvMxfp4St(x, w, s, y, n, k, gs, sf);
     }
 
+    fn dispatchInt4Gemv(
+        self: *VulkanBackend,
+        pipe: PipelineInfo,
+        x: [*]const f32,
+        w: [*]const u8,
+        w_sz: usize,
+        s: [*]const u8,
+        s_sz: usize,
+        z: [*]const u8,
+        z_sz: usize,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        group_size: u32,
+    ) void {
+        const x_sz = k * @sizeOf(f32);
+        const y_sz = n * @sizeOf(f32);
+        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
+        const x_pool = self.getPooledBuf(x_sz);
+        defer self.releasePooledBuf(x_pool);
+        const w_vk = self.getOrUpload(w, w_sz);
+        const s_vk = self.getOrUpload(s, s_sz);
+        const z_vk = self.getOrUpload(z, z_sz);
+        const y_pool = self.getPooledBuf(y_sz);
+        defer self.releasePooledBuf(y_pool);
+        self.uploadBuffer(x_pool.mem, @ptrCast(x), x_sz);
+        const params = [3]u32{ @intCast(n), @intCast(k), group_size };
+        const bufs = [_]VkBuf{ x_pool, w_vk, s_vk, z_vk, y_pool };
+        const sizes = [_]usize{ x_sz, w_sz, s_sz, z_sz, y_sz };
+        self.dispatch(pipe, &bufs, &sizes, @ptrCast(&params), 12, @intCast(n));
+        self.downloadF32(y_pool.mem, y, n);
+    }
+
     /// GPTQ INT4 GEMV on Vulkan GPU.
     pub fn gemvGptq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const words_per_row = k / 8;
         const n_groups = @divCeil(k, group_size);
-        const x_sz = k * @sizeOf(f32);
-        const w_sz = n * words_per_row * @sizeOf(u32);
-        const s_sz = n * n_groups * @sizeOf(u16);
-        const z_sz = n_groups * ((n + 7) / 8) * @sizeOf(u32);
-        const y_sz = n * @sizeOf(f32);
-
-        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
-        const x_pool = self.getPooledBuf(x_sz);
-        defer self.releasePooledBuf(x_pool);
-        const w_vk = self.getOrUpload(@ptrCast(qweight), w_sz);
-        const s_vk = self.getOrUpload(@ptrCast(scales), s_sz);
-        const z_vk = self.getOrUpload(@ptrCast(qzeros), z_sz);
-        const y_pool = self.getPooledBuf(y_sz);
-        defer self.releasePooledBuf(y_pool);
-        self.uploadBuffer(x_pool.mem, @ptrCast(x), x_sz);
-
-        const params = [3]u32{ @intCast(n), @intCast(k), group_size };
-        const bufs = [_]VkBuf{ x_pool, w_vk, s_vk, z_vk, y_pool };
-        const sizes = [_]usize{ x_sz, w_sz, s_sz, z_sz, y_sz };
-        self.dispatch(self.pipe_gemv_gptq, &bufs, &sizes, @ptrCast(&params), 12, @intCast(n));
-        self.downloadF32(y_pool.mem, y, n);
+        self.dispatchInt4Gemv(self.pipe_gemv_gptq, x, @ptrCast(qweight), n * words_per_row * @sizeOf(u32), @ptrCast(scales), n * n_groups * @sizeOf(u16), @ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32), y, n, k, group_size);
     }
 
     /// AWQ INT4 GEMV on Vulkan GPU.
     pub fn gemvAwq(self: *VulkanBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
-        const x_sz = k * @sizeOf(f32);
-        const w_sz = k * (n / 8) * @sizeOf(u32);
-        const s_sz = n_groups * n * @sizeOf(u16);
-        const z_sz = n_groups * (n / 8) * @sizeOf(u32);
-        const y_sz = n * @sizeOf(f32);
-
-        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
-        const x_pool = self.getPooledBuf(x_sz);
-        defer self.releasePooledBuf(x_pool);
-        const w_vk = self.getOrUpload(@ptrCast(qweight), w_sz);
-        const s_vk = self.getOrUpload(@ptrCast(scales), s_sz);
-        const z_vk = self.getOrUpload(@ptrCast(qzeros), z_sz);
-        const y_pool = self.getPooledBuf(y_sz);
-        defer self.releasePooledBuf(y_pool);
-        self.uploadBuffer(x_pool.mem, @ptrCast(x), x_sz);
-
-        const params = [3]u32{ @intCast(n), @intCast(k), group_size };
-        const bufs = [_]VkBuf{ x_pool, w_vk, s_vk, z_vk, y_pool };
-        const sizes = [_]usize{ x_sz, w_sz, s_sz, z_sz, y_sz };
-        self.dispatch(self.pipe_gemv_awq, &bufs, &sizes, @ptrCast(&params), 12, @intCast(n));
-        self.downloadF32(y_pool.mem, y, n);
+        self.dispatchInt4Gemv(self.pipe_gemv_awq, x, @ptrCast(qweight), k * (n / 8) * @sizeOf(u32), @ptrCast(scales), n_groups * n * @sizeOf(u16), @ptrCast(qzeros), n_groups * (n / 8) * @sizeOf(u32), y, n, k, group_size);
     }
 
     /// HQQ INT4 GEMV on Vulkan GPU.
@@ -2620,68 +2567,21 @@ pub const VulkanBackend = struct {
     pub fn gemvHqq(self: *VulkanBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
-        const x_sz = k * @sizeOf(f32);
-        const wq_sz = n * (k / 2); // bytes: 2 nibbles per byte
-        const sq_sz = n * n_groups * @sizeOf(u16); // bf16 scale array
-        const zr_sz = n * n_groups * @sizeOf(u16); // bf16 zero  array
-        const y_sz = n * @sizeOf(f32);
-
-        self.syncHostRanges(&.{HostRange.of(x, x_sz)}, &.{HostRange.of(y, y_sz)});
-        const x_pool = self.getPooledBuf(x_sz);
-        defer self.releasePooledBuf(x_pool);
-        const wq_vk = self.getOrUpload(@ptrCast(w_q), wq_sz);
-        const sc_vk = self.getOrUpload(@ptrCast(scale), sq_sz);
-        const zr_vk = self.getOrUpload(@ptrCast(zero), zr_sz);
-        const y_pool = self.getPooledBuf(y_sz);
-        defer self.releasePooledBuf(y_pool);
-        self.uploadBuffer(x_pool.mem, @ptrCast(x), x_sz);
-
-        const params = [3]u32{ @intCast(n), @intCast(k), group_size };
-        const bufs = [_]VkBuf{ x_pool, wq_vk, sc_vk, zr_vk, y_pool };
-        const sizes = [_]usize{ x_sz, wq_sz, sq_sz, zr_sz, y_sz };
-        self.dispatch(self.pipe_gemv_hqq, &bufs, &sizes, @ptrCast(&params), 12, @intCast(n));
-        self.downloadF32(y_pool.mem, y, n);
+        const sb_sz = n * n_groups * @sizeOf(u16);
+        self.dispatchInt4Gemv(self.pipe_gemv_hqq, x, w_q, n * (k / 2), scale, sb_sz, zero, sb_sz, y, n, k, group_size);
     }
 
     /// In-place sigmoid-gated multiply.
     pub fn sigmoidMul(self: *VulkanBackend, data: [*]f32, gate: [*]const f32, n: usize) void {
         if (n == 0) return;
         const sz = n * @sizeOf(f32);
-        const d_buf = self.getInPlaceBuf(data, sz);
-        const g_buf = self.getInputBuf(gate, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const eoff = off * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = d_buf.buf, .mem = d_buf.mem, .offset = d_buf.offset + eoff }, .{ .buf = g_buf.buf, .mem = g_buf.mem, .offset = g_buf.offset + eoff } };
-            const sizes = [_]usize{ csz, csz };
-            self.dispatch(self.pipe_sigmoid_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
+        const bufs = [_]VkBuf{ self.getInPlaceBuf(data, sz), self.getInputBuf(gate, sz) };
+        self.dispatchChunkedF32(self.pipe_sigmoid_mul, &bufs, n);
     }
 
     /// Fused SiLU + multiply.
     pub fn siluMul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(a, sz);
-        const b_buf = self.getInputBuf(b, sz);
-        const o_buf = self.getOutputBuf(out, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const eoff = off * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
-            const sizes = [_]usize{ csz, csz, csz };
-            self.dispatch(self.pipe_silu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
+        self.dispatchBinaryChunked(self.pipe_silu_mul, a, b, out, n);
     }
 
     /// SwiGLU with clamped gate/up values to [-10, 10] (prevents exp overflow in SiLU).
@@ -2694,23 +2594,7 @@ pub const VulkanBackend = struct {
 
     /// Fused GELU + multiply.
     pub fn geluMul(self: *VulkanBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        const a_buf = self.getInputBuf(a, sz);
-        const b_buf = self.getInputBuf(b, sz);
-        const o_buf = self.getOutputBuf(out, sz);
-
-        var off: usize = 0;
-        while (off < n) {
-            const chunk = @min(n - off, max_elems_per_dispatch);
-            const params = [1]u32{@intCast(chunk)};
-            const csz = chunk * @sizeOf(f32);
-            const eoff = off * @sizeOf(f32);
-            const bufs = [_]VkBuf{ .{ .buf = a_buf.buf, .mem = a_buf.mem, .offset = a_buf.offset + eoff }, .{ .buf = b_buf.buf, .mem = b_buf.mem, .offset = b_buf.offset + eoff }, .{ .buf = o_buf.buf, .mem = o_buf.mem, .offset = o_buf.offset + eoff } };
-            const sizes = [_]usize{ csz, csz, csz };
-            self.dispatch(self.pipe_gelu_mul, &bufs, &sizes, @ptrCast(&params), 4, @intCast(@divCeil(chunk, workgroup_size)));
-            off += chunk;
-        }
+        self.dispatchBinaryChunked(self.pipe_gelu_mul, a, b, out, n);
     }
 
     /// In-place per-head rmsNorm.
@@ -3178,22 +3062,8 @@ pub const VulkanBackend = struct {
         const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("Vulkan sdpaPaged: size overflows usize");
 
         // Reuse persistent staging buffers (grow 2x as needed, never shrink)
-        if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
-            const doubled = if (self.sdpa_flat_keys) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap = @max(flat_elems, doubled);
-            const new_buf = self.allocator.alloc(f32, new_cap) catch @panic("Vulkan sdpaPaged: out of memory for flat key staging buffer");
-            if (self.sdpa_flat_keys) |old| self.allocator.free(old);
-            self.sdpa_flat_keys = new_buf;
-        }
-        if (self.sdpa_flat_vals == null or self.sdpa_flat_vals.?.len < flat_elems) {
-            const doubled_v = if (self.sdpa_flat_vals) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap_v = @max(flat_elems, doubled_v);
-            const new_buf_v = self.allocator.alloc(f32, new_cap_v) catch @panic("Vulkan sdpaPaged: out of memory for flat value staging buffer");
-            if (self.sdpa_flat_vals) |old| self.allocator.free(old);
-            self.sdpa_flat_vals = new_buf_v;
-        }
-        const flat_keys = self.sdpa_flat_keys.?;
-        const flat_vals = self.sdpa_flat_vals.?;
+        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "Vulkan sdpaPaged: out of memory for flat key staging buffer");
+        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "Vulkan sdpaPaged: out of memory for flat value staging buffer");
 
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
             const dst_off = @as(usize, phys_id) * block_stride;

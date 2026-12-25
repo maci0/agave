@@ -26,7 +26,6 @@ const build_options = @import("build_options");
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const quant_ops = @import("../ops/quant.zig");
 const mlx_ops = @import("../ops/mlx.zig");
-const kv_quant_ops = @import("../ops/kv_quant.zig");
 
 /// Tensor data with type info for backend dispatch
 pub const TensorData = struct {
@@ -376,6 +375,18 @@ pub fn weightBytes(dtype: DType, n: usize, k: usize) usize {
         // Unsupported dtypes: assume f32 (4 bytes per element).
         .mlx_q, .unknown => std.math.mul(usize, std.math.mul(usize, n, k) catch std.math.maxInt(usize), 4) catch std.math.maxInt(usize),
     };
+}
+
+/// Ensure a reusable flat f32 staging buffer holds at least `flat_elems`.
+/// Grows by 2x (overflow-safe) and frees the old buffer only after allocation succeeds.
+pub fn ensureFlatKvBuf(allocator: std.mem.Allocator, slot: *?[]f32, flat_elems: usize, comptime oom_msg: []const u8) []f32 {
+    if (slot.* == null or slot.*.?.len < flat_elems) {
+        const doubled = if (slot.*) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
+        const new_buf = allocator.alloc(f32, @max(flat_elems, doubled)) catch @panic(oom_msg);
+        if (slot.*) |old| allocator.free(old);
+        slot.* = new_buf;
+    }
+    return slot.*.?;
 }
 
 /// Row stride in bytes for a given dtype and column count.
@@ -1570,118 +1581,58 @@ pub const BackendState = struct {
                 .auto => {
                     // Try Metal (macOS only)
                     if (comptime build_options.enable_metal and builtin.target.os.tag == .macos) {
-                        self.metal_be = MetalBackend.init(allocator) catch |metal_err| {
-                            failClosedOnKernelDefect("Metal", metal_err);
-                            noteAutoFallback("Metal", metal_err);
-                            if (comptime build_options.enable_cuda) {
-                                self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
-                                    failClosedOnKernelDefect("CUDA", cuda_err);
-                                    noteAutoFallback("CUDA", cuda_err);
-                                    if (comptime build_options.enable_vulkan) {
-                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                                            failClosedOnKernelDefect("Vulkan", vulkan_err);
-                                            noteAutoFallback("Vulkan", vulkan_err);
-                                            if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
-                                        };
-                                        self.name = "Vulkan";
-                                        break :blk .{ .vulkan = &self.vulkan_be };
-                                    }
-                                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("CUDA failed, no other backends enabled");
-                                };
-                                self.name = "CUDA";
-                                self.cuda_be.cpu.pool = &self.pool.?;
-                                break :blk .{ .cuda = &self.cuda_be };
-                            } else if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
-                                    noteAutoFallback("Vulkan", vulkan_err);
-                                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
-                                };
-                                self.name = "Vulkan";
-                                break :blk .{ .vulkan = &self.vulkan_be };
-                            } else if (comptime build_options.enable_cpu) {
-                                break :blk .{ .cpu = &self.cpu_be };
-                            } else {
-                                @panic("No backends enabled");
-                            }
-                        };
-                        self.metal_be.pool = &self.pool.?;
-                        self.name = "Metal";
-                        break :blk .{ .metal = &self.metal_be };
+                        if (MetalBackend.init(allocator)) |be| {
+                            self.metal_be = be;
+                            self.metal_be.pool = &self.pool.?;
+                            self.name = "Metal";
+                            break :blk .{ .metal = &self.metal_be };
+                        } else |err| {
+                            failClosedOnKernelDefect("Metal", err);
+                            noteAutoFallback("Metal", err);
+                        }
                     }
                     // Try CUDA
                     if (comptime build_options.enable_cuda) {
-                        self.cuda_be = CudaBackend.init(allocator, device_id) catch |cuda_err| {
-                            failClosedOnKernelDefect("CUDA", cuda_err);
-                            noteAutoFallback("CUDA", cuda_err);
-                            if (comptime build_options.enable_rocm) {
-                                self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
-                                    failClosedOnKernelDefect("ROCm", rocm_err);
-                                    noteAutoFallback("ROCm", rocm_err);
-                                    if (comptime build_options.enable_vulkan) {
-                                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                                            failClosedOnKernelDefect("Vulkan", vulkan_err);
-                                            noteAutoFallback("Vulkan", vulkan_err);
-                                            if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
-                                        };
-                                        self.name = "Vulkan";
-                                        break :blk .{ .vulkan = &self.vulkan_be };
-                                    }
-                                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
-                                };
-                                self.name = "ROCm";
-                                self.rocm_be.cpu.pool = &self.pool.?;
-                                break :blk .{ .rocm = &self.rocm_be };
-                            }
-                            if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
-                                    noteAutoFallback("Vulkan", vulkan_err);
-                                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
-                                };
-                                self.name = "Vulkan";
-                                break :blk .{ .vulkan = &self.vulkan_be };
-                            }
-                            if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("CUDA failed, no other backends enabled");
-                        };
-                        self.name = "CUDA";
-                        self.cuda_be.cpu.pool = &self.pool.?;
-                        break :blk .{ .cuda = &self.cuda_be };
+                        if (CudaBackend.init(allocator, device_id)) |be| {
+                            self.cuda_be = be;
+                            self.name = "CUDA";
+                            self.cuda_be.cpu.pool = &self.pool.?;
+                            break :blk .{ .cuda = &self.cuda_be };
+                        } else |err| {
+                            failClosedOnKernelDefect("CUDA", err);
+                            noteAutoFallback("CUDA", err);
+                        }
                     }
-                    // Try ROCm
-                    if (comptime build_options.enable_rocm) {
-                        self.rocm_be = RocmBackend.init(allocator, device_id) catch |rocm_err| {
-                            failClosedOnKernelDefect("ROCm", rocm_err);
-                            noteAutoFallback("ROCm", rocm_err);
-                            if (comptime build_options.enable_vulkan) {
-                                self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                                    failClosedOnKernelDefect("Vulkan", vulkan_err);
-                                    noteAutoFallback("Vulkan", vulkan_err);
-                                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("All GPU backends failed and CPU disabled");
-                                };
-                                self.name = "Vulkan";
-                                break :blk .{ .vulkan = &self.vulkan_be };
-                            }
-                            if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("ROCm failed, no other backends enabled");
-                        };
-                        self.name = "ROCm";
-                        self.rocm_be.cpu.pool = &self.pool.?;
-                        break :blk .{ .rocm = &self.rocm_be };
+                    // Try ROCm (not probed after Metal on macOS)
+                    if (comptime build_options.enable_rocm and !(build_options.enable_metal and builtin.target.os.tag == .macos)) {
+                        if (RocmBackend.init(allocator, device_id)) |be| {
+                            self.rocm_be = be;
+                            self.name = "ROCm";
+                            self.rocm_be.cpu.pool = &self.pool.?;
+                            break :blk .{ .rocm = &self.rocm_be };
+                        } else |err| {
+                            failClosedOnKernelDefect("ROCm", err);
+                            noteAutoFallback("ROCm", err);
+                        }
                     }
                     // Try Vulkan
                     if (comptime build_options.enable_vulkan) {
-                        self.vulkan_be = VulkanBackend.init(allocator, device_id) catch |vulkan_err| {
-                            failClosedOnKernelDefect("Vulkan", vulkan_err);
-                            noteAutoFallback("Vulkan", vulkan_err);
-                            if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be } else @panic("Vulkan failed and CPU disabled");
-                        };
-                        self.name = "Vulkan";
-                        break :blk .{ .vulkan = &self.vulkan_be };
+                        if (VulkanBackend.init(allocator, device_id)) |be| {
+                            self.vulkan_be = be;
+                            self.name = "Vulkan";
+                            break :blk .{ .vulkan = &self.vulkan_be };
+                        } else |err| {
+                            failClosedOnKernelDefect("Vulkan", err);
+                            noteAutoFallback("Vulkan", err);
+                        }
                     }
                     // CPU fallback
-                    if (comptime build_options.enable_cpu) {
-                        break :blk .{ .cpu = &self.cpu_be };
-                    }
+                    if (comptime build_options.enable_cpu) break :blk .{ .cpu = &self.cpu_be };
+                    const has_gpu = comptime (build_options.enable_metal and builtin.target.os.tag == .macos) or
+                        build_options.enable_cuda or
+                        (build_options.enable_rocm and !(build_options.enable_metal and builtin.target.os.tag == .macos)) or
+                        build_options.enable_vulkan;
+                    if (comptime has_gpu) @panic("All GPU backends failed and CPU disabled");
                     @panic("No backends enabled");
                 },
             }
@@ -2626,7 +2577,7 @@ test "Backend.sdpa f32 KV via CPU dispatch" {
 }
 
 test "Backend.sdpa nvfp4_ds_mla via CPU dispatch" {
-    const kv_quant = kv_quant_ops;
+    const kv_quant = @import("../ops/kv_quant.zig");
     var cpu = CpuBackend{};
     const be = Backend{ .cpu = &cpu };
     const nh: usize = 1;

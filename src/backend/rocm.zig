@@ -838,28 +838,46 @@ pub const RocmBackend = struct {
         self.launch(func, grid_size, block_size, reduction_smem, &params);
     }
 
+    fn dispatchInt4Gemv(
+        self: *RocmBackend,
+        func: HipFunction,
+        x: [*]const f32,
+        w: [*]const u8,
+        w_bytes: usize,
+        s: [*]const u8,
+        s_bytes: usize,
+        z: [*]const u8,
+        z_bytes: usize,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        group_size: u32,
+        grid: u32,
+    ) void {
+        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
+        var d_w = self.getOrUpload(w, w_bytes);
+        var d_s = self.getOrUpload(s, s_bytes);
+        var d_z = self.getOrUpload(z, z_bytes);
+        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
+        var n_u32: u32 = @intCast(n);
+        var k_u32: u32 = @intCast(k);
+        var gs_u32: u32 = group_size;
+        var params = [_]?*anyopaque{
+            @ptrCast(&d_x),   @ptrCast(&d_w),    @ptrCast(&d_s),
+            @ptrCast(&d_z),   @ptrCast(&d_y),    @ptrCast(&n_u32),
+            @ptrCast(&k_u32), @ptrCast(&gs_u32),
+        };
+        self.launch(func, grid, block_size, reduction_smem, &params);
+    }
+
     /// GPTQ INT4 GEMV: y[row] = dot(dequant(qweight[row,:]), x)
     pub fn gemvGptq(self: *RocmBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const func = self.fn_gemv_gptq orelse @panic("ROCm gemvGptq: kernel not loaded");
         const words_per_row = k / 8;
-        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_qw = self.getOrUpload(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
         const n_groups = @divCeil(k, group_size);
-        var d_sc = self.getOrUpload(@ptrCast(scales), n * n_groups * @sizeOf(u16));
         const z_words = n_groups * ((n + 7) / 8);
-        var d_qz = self.getOrUpload(@ptrCast(qzeros), z_words * @sizeOf(u32));
-        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
-        var n_u32: u32 = @intCast(n);
-        var k_u32: u32 = @intCast(k);
-        var gs_u32: u32 = group_size;
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_x),   @ptrCast(&d_qw),   @ptrCast(&d_sc),
-            @ptrCast(&d_qz),  @ptrCast(&d_y),    @ptrCast(&n_u32),
-            @ptrCast(&k_u32), @ptrCast(&gs_u32),
-        };
-        self.launch(func, @intCast(n), block_size, reduction_smem, &params);
+        self.dispatchInt4Gemv(func, x, @ptrCast(qweight), n * words_per_row * @sizeOf(u32), @ptrCast(scales), n * n_groups * @sizeOf(u16), @ptrCast(qzeros), z_words * @sizeOf(u32), y, n, k, group_size, @intCast(n));
     }
 
     /// AWQ INT4 GEMV: y[col] = sum_k dequant(qweight[k, col]) * x[k]
@@ -868,21 +886,7 @@ pub const RocmBackend = struct {
         const func = self.fn_gemv_awq orelse @panic("ROCm gemvAwq: kernel not loaded");
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
-        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_qw = self.getOrUpload(@ptrCast(qweight), k * n_words * @sizeOf(u32));
-        var d_sc = self.getOrUpload(@ptrCast(scales), n_groups * n * @sizeOf(u16));
-        var d_qz = self.getOrUpload(@ptrCast(qzeros), n_groups * n_words * @sizeOf(u32));
-        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
-        var n_u32: u32 = @intCast(n);
-        var k_u32: u32 = @intCast(k);
-        var gs_u32: u32 = group_size;
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_x),   @ptrCast(&d_qw),   @ptrCast(&d_sc),
-            @ptrCast(&d_qz),  @ptrCast(&d_y),    @ptrCast(&n_u32),
-            @ptrCast(&k_u32), @ptrCast(&gs_u32),
-        };
-        self.launch(func, @intCast(n), block_size, reduction_smem, &params);
+        self.dispatchInt4Gemv(func, x, @ptrCast(qweight), k * n_words * @sizeOf(u32), @ptrCast(scales), n_groups * n * @sizeOf(u16), @ptrCast(qzeros), n_groups * n_words * @sizeOf(u32), y, n, k, group_size, @intCast(n));
     }
 
     /// HQQ 4-bit GEMV on ROCm GPU.
@@ -893,23 +897,8 @@ pub const RocmBackend = struct {
         const func = self.fn_gemv_hqq orelse @panic("ROCm gemvHqq: kernel not loaded");
         const bytes_per_row = (k + 1) / 2;
         const n_groups = @divCeil(k, group_size);
-
-        var d_x = self.getInputBuf(x, k * @sizeOf(f32));
-        var d_wq = self.getOrUpload(@ptrCast(w_q), n * bytes_per_row * @sizeOf(u8));
-        var d_sc = self.getOrUpload(@ptrCast(scale), n * n_groups * @sizeOf(u16));
-        var d_zr = self.getOrUpload(@ptrCast(zero), n * n_groups * @sizeOf(u16));
-        var d_y = self.getOutputBuf(y, n * @sizeOf(f32));
-
-        var n_u32: u32 = @intCast(n);
-        var k_u32: u32 = @intCast(k);
-        var gs_u32: u32 = group_size;
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_x),   @ptrCast(&d_wq),   @ptrCast(&d_sc),
-            @ptrCast(&d_zr),  @ptrCast(&d_y),    @ptrCast(&n_u32),
-            @ptrCast(&k_u32), @ptrCast(&gs_u32),
-        };
-        const grid: u32 = @intCast((n + 3) / 4);
-        self.launch(func, grid, block_size, reduction_smem, &params);
+        const sb_bytes = n * n_groups * @sizeOf(u16);
+        self.dispatchInt4Gemv(func, x, w_q, n * bytes_per_row * @sizeOf(u8), scale, sb_bytes, zero, sb_bytes, y, n, k, group_size, @intCast((n + 3) / 4));
     }
 
     /// output[i] = input[i] * weight[i] * rsqrt(mean(x^2) + eps)
@@ -932,44 +921,40 @@ pub const RocmBackend = struct {
         self.launch(self.fn_rms_norm, 1, block_size, reduction_smem, &params);
     }
 
-    /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
-    pub fn silu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+    fn dispatchUnary(self: *RocmBackend, func: HipFunction, input: [*]const f32, output: [*]f32, n: usize) void {
         if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_in = self.getInputBuf(input, sz);
         var d_out = self.getOutputBuf(output, sz);
-
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_silu, grid, block_size, 0, &params);
+        self.launch(func, @intCast(@divCeil(n, block_size)), block_size, 0, &params);
     }
 
-    /// GELU activation
-    pub fn gelu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_in = self.getInputBuf(input, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_in), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_gelu, grid, block_size, 0, &params);
-    }
-
-    /// Element-wise add
-    pub fn add(self: *RocmBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+    fn dispatchBinary(self: *RocmBackend, func: HipFunction, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
         if (n == 0) return;
         const sz = n * @sizeOf(f32);
         var d_a = self.getInputBuf(a, sz);
         var d_b = self.getInputBuf(b, sz);
         var d_out = self.getOutputBuf(output, sz);
-
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_add, grid, block_size, 0, &params);
+        self.launch(func, @intCast(@divCeil(n, block_size)), block_size, 0, &params);
+    }
+
+    /// SiLU activation: output[i] = input[i] * sigmoid(input[i])
+    pub fn silu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        self.dispatchUnary(self.fn_silu, input, output, n);
+    }
+
+    /// GELU activation
+    pub fn gelu(self: *RocmBackend, input: [*]const f32, output: [*]f32, n: usize) void {
+        self.dispatchUnary(self.fn_gelu, input, output, n);
+    }
+
+    /// Element-wise add
+    pub fn add(self: *RocmBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
+        self.dispatchBinary(self.fn_add, a, b, output, n);
     }
 
     /// Fused add + RMS normalization: computes `a = a + b`, then RMS-normalizes the
@@ -1036,28 +1021,13 @@ pub const RocmBackend = struct {
     pub fn addScaled(self: *RocmBackend, src: [*]const f32, dst: [*]f32, scale: f32, n: usize) void {
         if (n == 0) return;
         self.flushActivations();
-        const V8 = @Vector(8, f32);
-        const sv: V8 = @splat(scale);
-        var i: usize = 0;
-        while (i + 8 <= n) : (i += 8) {
-            dst[i..][0..8].* = @mulAdd(V8, @as(V8, src[i..][0..8].*), sv, @as(V8, dst[i..][0..8].*));
-        }
-        while (i < n) : (i += 1) dst[i] += src[i] * scale;
+        self.cpu.addScaled(src, dst, scale, n);
         self.invalidateAct(dst);
     }
 
     /// Element-wise mul
     pub fn mul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, output: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(output, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_out), @ptrCast(&n_u32) };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_mul, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_mul, a, b, output, n);
     }
 
     /// In-place softmax
@@ -1207,21 +1177,7 @@ pub const RocmBackend = struct {
 
     /// Fused SiLU + multiply: out[i] = silu(a[i]) * b[i]
     pub fn siluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(out, sz);
-
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_a),
-            @ptrCast(&d_b),
-            @ptrCast(&d_out),
-            @ptrCast(&n_u32),
-        };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_silu_mul, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_silu_mul, a, b, out, n);
     }
 
     /// SwiGLU with clamped gate/up values to [-10, 10] (prevents exp overflow in SiLU).
@@ -1233,20 +1189,7 @@ pub const RocmBackend = struct {
 
     /// Sequential GELU + multiply: out[i] = gelu(a[i]) * b[i] (two dispatches, not fused).
     pub fn geluMul(self: *RocmBackend, a: [*]const f32, b: [*]const f32, out: [*]f32, n: usize) void {
-        if (n == 0) return;
-        const sz = n * @sizeOf(f32);
-        var d_a = self.getInputBuf(a, sz);
-        var d_b = self.getInputBuf(b, sz);
-        var d_out = self.getOutputBuf(out, sz);
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{
-            @ptrCast(&d_a),
-            @ptrCast(&d_b),
-            @ptrCast(&d_out),
-            @ptrCast(&n_u32),
-        };
-        const grid: u32 = @intCast(@divCeil(n, block_size));
-        self.launch(self.fn_gelu_mul.?, grid, block_size, 0, &params);
+        self.dispatchBinary(self.fn_gelu_mul.?, a, b, out, n);
     }
 
     /// In-place per-head rmsNorm.
@@ -1427,28 +1370,7 @@ pub const RocmBackend = struct {
         seq_pos: u32,
         n_blocks: u32,
     ) void {
-        _ = self;
-        _ = weights;
-        _ = layer_offsets;
-        _ = kv_keys;
-        _ = kv_values;
-        _ = hidden;
-        _ = scratch;
-        _ = sync_ctrs;
-        _ = ss_scratch;
-        _ = n_layers;
-        _ = n_embd;
-        _ = n_head;
-        _ = n_kv;
-        _ = head_dim;
-        _ = n_ff;
-        _ = rope_dim;
-        _ = rope_theta;
-        _ = rms_eps;
-        _ = embd_scale;
-        _ = max_seq_len;
-        _ = seq_pos;
-        _ = n_blocks;
+        _ = .{ self, weights, layer_offsets, kv_keys, kv_values, hidden, scratch, sync_ctrs, ss_scratch, n_layers, n_embd, n_head, n_kv, head_dim, n_ff, rope_dim, rope_theta, rms_eps, embd_scale, max_seq_len, seq_pos, n_blocks };
         @panic("ROCm megakernel_gemma_q4k: not yet implemented, add a ROCm kernel");
     }
 
@@ -1751,22 +1673,8 @@ pub const RocmBackend = struct {
         const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("ROCm sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
-            const doubled = if (self.sdpa_flat_keys) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap = @max(flat_elems, doubled);
-            const new_buf = self.allocator.alloc(f32, new_cap) catch @panic("ROCm sdpaPaged: OOM for key staging");
-            if (self.sdpa_flat_keys) |old| self.allocator.free(old);
-            self.sdpa_flat_keys = new_buf;
-        }
-        if (self.sdpa_flat_vals == null or self.sdpa_flat_vals.?.len < flat_elems) {
-            const doubled_v = if (self.sdpa_flat_vals) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap_v = @max(flat_elems, doubled_v);
-            const new_buf_v = self.allocator.alloc(f32, new_cap_v) catch @panic("ROCm sdpaPaged: OOM for value staging");
-            if (self.sdpa_flat_vals) |old| self.allocator.free(old);
-            self.sdpa_flat_vals = new_buf_v;
-        }
-        const flat_keys = self.sdpa_flat_keys.?;
-        const flat_vals = self.sdpa_flat_vals.?;
+        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "ROCm sdpaPaged: OOM for key staging");
+        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "ROCm sdpaPaged: OOM for value staging");
 
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
             const dst_off = @as(usize, phys_id) * block_stride;

@@ -13,7 +13,6 @@ const std = @import("std");
 const objc = @import("objc.zig");
 const backend_mod = @import("backend.zig");
 const TensorData = backend_mod.TensorData;
-const math_ops = @import("../ops/math.zig");
 const DType = backend_mod.DType;
 const CpuBackend = @import("cpu.zig").CpuBackend;
 const KvQuantType = backend_mod.KvQuantType;
@@ -1327,35 +1326,8 @@ pub const MetalBackend = struct {
             .iq1_m => "gemv_iq1_m",
             else => "gemv",
         };
-        const pipeline: objc.id = switch (w.dtype) {
-            .f32 => self.pipe_gemv_f32,
-            .q8_0 => self.pipe_gemv_q8_0,
-            .q4_0 => self.pipe_gemv_q4_0,
-            .q4_1 => self.pipe_gemv_q4_1,
-            .q4_k => self.pipe_gemv_q4_k,
-            .q5_k => self.pipe_gemv_q5_k,
-            .q6_k => self.pipe_gemv_q6_k,
-            .q2_k => self.pipe_gemv_q2_k,
-            .q3_k => self.pipe_gemv_q3_k,
-            .q5_0 => self.pipe_gemv_q5_0,
-            .iq4_nl => self.pipe_gemv_iq4_nl,
-            .iq4_xs => self.pipe_gemv_iq4_xs,
-            .bf16 => self.pipe_gemv_bf16,
-            .f16 => self.pipe_gemv_f16,
-            .fp8_e4m3 => self.pipe_gemv_fp8_e4m3,
-            .fp8_e5m2 => self.pipe_gemv_fp8_e5m2,
-            .mxfp4 => self.pipe_gemv_mxfp4,
-            .tq1_0 => self.pipe_gemv_tq1_0,
-            .tq2_0 => self.pipe_gemv_tq2_0,
-            .iq2_xxs => self.pipe_gemv_iq2_xxs,
-            .iq2_xs => self.pipe_gemv_iq2_xs,
-            .iq2_s => self.pipe_gemv_iq2_s,
-            .iq3_xxs => self.pipe_gemv_iq3_xxs,
-            .iq3_s => self.pipe_gemv_iq3_s,
-            .iq1_s => self.pipe_gemv_iq1_s,
-            .iq1_m => self.pipe_gemv_iq1_m,
-            else => std.debug.panic("Metal GEMV: unsupported dtype {t}, add a GPU kernel", .{w.dtype}),
-        };
+        const pipeline: objc.id = self.gemvPipeline(w.dtype) orelse
+            std.debug.panic("Metal GEMV: unsupported dtype {t}, add a GPU kernel", .{w.dtype});
 
         switch (w.dtype) {
             .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => if (k % quant_super_block_elems != 0) @panic("Metal GEMV: codebook kernels need k divisible by 256"),
@@ -1570,6 +1542,36 @@ pub const MetalBackend = struct {
 
     // ── Fused FFN Gate+Up+SiLU (megakernel) ──────────────────────
 
+    /// Encodes a fused gate+up+activation FFN dispatch for `dtype`.
+    fn fusedFfnGateUp(
+        self: *MetalBackend,
+        pipe: objc.id,
+        dtype: DType,
+        x: [*]const f32,
+        w_gate: [*]const u8,
+        w_up: [*]const u8,
+        ff_out: [*]f32,
+        n_ff: usize,
+        n_embd: usize,
+    ) void {
+        if (n_ff == 0) return;
+        const w_bytes = weightBytes(dtype, n_ff, n_embd);
+        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
+        const gate_ref = self.getBufRef(w_gate, w_bytes);
+        const up_ref = self.getBufRef(w_up, w_bytes);
+        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
+        const nf: u32 = @intCast(n_ff);
+        const ne: u32 = @intCast(n_embd);
+        const enc = self.getEncoder(pipe);
+        setBuf(enc, x_ref, 0);
+        setBuf(enc, gate_ref, 1);
+        setBuf(enc, up_ref, 2);
+        setBuf(enc, out_ref, 3);
+        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
+        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
+        self.endEncodeThreadgroups(enc, n_ff, gemvThreadgroupSize(dtype, n_embd));
+    }
+
     /// Fused FFN: computes silu(W_gate @ x) * (W_up @ x) in a single dispatch.
     /// Replaces 3 dispatches (gate GEMV + up GEMV + siluMul) with 1.
     /// Only supports Q8_0 weights. x is f32[k], output is f32[n].
@@ -1582,26 +1584,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        if (n_ff == 0) return;
-        const w_bytes = weightBytes(.q8_0, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-
-        const enc = self.getEncoder(self.pipe_fused_ffn_q8);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-
-        const tg = gemvThreadgroupSize(.q8_0, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_q8, .q8_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN for Q4_K weights. Same as fusedFfnGateUpSiluQ8 but Q4_K quant.
@@ -1614,25 +1597,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q4_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-
-        const enc = self.getEncoder(self.pipe_fused_ffn_q4_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-
-        const tg = gemvThreadgroupSize(.q4_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_q4_k, .q4_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN for Q4_0 weights. Same pattern, Q4_0 quant.
@@ -1645,25 +1610,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q4_0, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-
-        const enc = self.getEncoder(self.pipe_fused_ffn_q4_0);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-
-        const tg = gemvThreadgroupSize(.q4_0, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_q4_0, .q4_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with SiLU for MLX Q4 weights (GLM-4, Qwen MLX).
@@ -1719,22 +1666,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q8_0, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_gelu_q8);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q8_0, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_gelu_q8, .q8_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with GELU for Q4_K (Gemma 3/4). gelu(gate) * up in 1 dispatch.
@@ -1747,22 +1679,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q4_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_gelu_q4_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q4_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_gelu_q4_k, .q4_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with GELU for Q4_0 (Gemma 3). gelu(gate) * up in 1 dispatch.
@@ -1775,22 +1692,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q4_0, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_gelu_q4_0);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q4_0, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_gelu_q4_0, .q4_0, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with SiLU for Q6_K weights. silu(gate) * up in 1 dispatch.
@@ -1803,22 +1705,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q6_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_q6_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q6_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_q6_k, .q6_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with GELU for Q6_K weights. gelu(gate) * up in 1 dispatch.
@@ -1831,22 +1718,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q6_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_gelu_q6_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q6_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_gelu_q6_k, .q6_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with SiLU for Q5_K weights. silu(gate) * up in 1 dispatch.
@@ -1859,22 +1731,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q5_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_q5_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q5_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_q5_k, .q5_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN with GELU for Q5_K weights. gelu(gate) * up in 1 dispatch.
@@ -1887,22 +1744,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q5_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_gelu_q5_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q5_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_gelu_q5_k, .q5_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN for Q2_K weights with clamped SiLU (DeepSeek V4).
@@ -1916,22 +1758,7 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.q2_k, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_clamped_silu_q2_k);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.q2_k, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_clamped_silu_q2_k, .q2_k, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     /// Fused FFN for MXFP4 GGUF weights with clamped SiLU (DeepSeek V4).
@@ -1944,25 +1771,60 @@ pub const MetalBackend = struct {
         n_ff: usize,
         n_embd: usize,
     ) void {
-        const w_bytes = weightBytes(.mxfp4, n_ff, n_embd);
-        const x_ref = self.getBufRef(@ptrCast(x), n_embd * @sizeOf(f32));
-        const gate_ref = self.getBufRef(w_gate, w_bytes);
-        const up_ref = self.getBufRef(w_up, w_bytes);
-        const out_ref = self.getBufRef(@ptrCast(ff_out), n_ff * @sizeOf(f32));
-        const nf: u32 = @intCast(n_ff);
-        const ne: u32 = @intCast(n_embd);
-        const enc = self.getEncoder(self.pipe_fused_ffn_clamped_silu_mxfp4);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, gate_ref, 1);
-        setBuf(enc, up_ref, 2);
-        setBuf(enc, out_ref, 3);
-        setBytes(enc, @ptrCast(&nf), @sizeOf(u32), 4);
-        setBytes(enc, @ptrCast(&ne), @sizeOf(u32), 5);
-        const tg = gemvThreadgroupSize(.mxfp4, n_embd);
-        self.endEncodeThreadgroups(enc, n_ff, tg);
+        self.fusedFfnGateUp(self.pipe_fused_ffn_clamped_silu_mxfp4, .mxfp4, x, w_gate, w_up, ff_out, n_ff, n_embd);
     }
 
     // ── True Megakernel Dispatch ──────────────────────────────────
+
+    /// Shared 8-buffer binding and launch for all true/composed megakernel pipelines.
+    fn dispatchMegakernel(
+        self: *MetalBackend,
+        pipe: objc.id,
+        weights: [*]const u8,
+        weights_size: usize,
+        layer_offsets: [*]const u8,
+        layer_offsets_size: usize,
+        kv_keys: [*]f32,
+        kv_keys_size: usize,
+        kv_values: [*]f32,
+        kv_values_size: usize,
+        hidden: [*]f32,
+        hidden_size: usize,
+        scratch: [*]f32,
+        scratch_size: usize,
+        sync_ctrs: [*]f32,
+        sync_ctrs_size: usize,
+        params: *const anyopaque,
+        params_size: usize,
+        n_tgs: u32,
+    ) void {
+        const w_ref = self.getBufRef(weights, weights_size);
+        const lo_ref = self.getBufRef(layer_offsets, layer_offsets_size);
+        const kk_ref = self.getBufRef(@ptrCast(kv_keys), kv_keys_size);
+        const kv_ref = self.getBufRef(@ptrCast(kv_values), kv_values_size);
+        const h_ref = self.getBufRef(@ptrCast(hidden), hidden_size);
+        const s_ref = self.getBufRef(@ptrCast(scratch), scratch_size);
+        const sc_ref = self.getBufRef(@ptrCast(sync_ctrs), sync_ctrs_size);
+
+        const enc = self.getEncoder(pipe);
+        setBuf(enc, w_ref, 0);
+        setBuf(enc, lo_ref, 1);
+        setBuf(enc, kk_ref, 2);
+        setBuf(enc, kv_ref, 3);
+        setBuf(enc, h_ref, 4);
+        setBuf(enc, s_ref, 5);
+        setBuf(enc, sc_ref, 6);
+        setBytes(enc, params, params_size, 7);
+
+        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
+    }
+
+    fn logNsError(label: []const u8, err: ?objc.id) void {
+        const err_obj = err orelse return;
+        const desc_ns = objc.msgSend(?objc.id, err_obj, objc.sel("localizedDescription"), .{}) orelse return;
+        const cstr = objc.msgSend(?[*:0]const u8, desc_ns, objc.sel("UTF8String"), .{}) orelse return;
+        std.log.err("{s}: {s}", .{ label, cstr });
+    }
 
     /// Dispatch the Qwen 3.5 Q8_0 true megakernel: single launch for all layers.
     /// All 8 buffers bound directly; params passed as constant buffer.
@@ -1993,25 +1855,7 @@ pub const MetalBackend = struct {
         params_size: usize,
         n_tgs: u32,
     ) void {
-        const w_ref = self.getBufRef(weights, weights_size);
-        const lo_ref = self.getBufRef(layer_offsets, layer_offsets_size);
-        const kk_ref = self.getBufRef(@ptrCast(kv_keys), kv_keys_size);
-        const kv_ref = self.getBufRef(@ptrCast(kv_values), kv_values_size);
-        const h_ref = self.getBufRef(@ptrCast(hidden), hidden_size);
-        const s_ref = self.getBufRef(@ptrCast(scratch), scratch_size);
-        const sc_ref = self.getBufRef(@ptrCast(sync_ctrs), sync_ctrs_size);
-
-        const enc = self.getEncoder(self.pipe_mega_qwen35_q8);
-        setBuf(enc, w_ref, 0);
-        setBuf(enc, lo_ref, 1);
-        setBuf(enc, kk_ref, 2);
-        setBuf(enc, kv_ref, 3);
-        setBuf(enc, h_ref, 4);
-        setBuf(enc, s_ref, 5);
-        setBuf(enc, sc_ref, 6);
-        setBytes(enc, params, params_size, 7);
-
-        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
+        self.dispatchMegakernel(self.pipe_mega_qwen35_q8, weights, weights_size, layer_offsets, layer_offsets_size, kv_keys, kv_keys_size, kv_values, kv_values_size, hidden, hidden_size, scratch, scratch_size, sync_ctrs, sync_ctrs_size, params, params_size, n_tgs);
     }
 
     /// Dispatch the Gemma 3/4 Q4_K true megakernel: single launch for all layers.
@@ -2036,25 +1880,7 @@ pub const MetalBackend = struct {
         params_size: usize,
         n_tgs: u32,
     ) void {
-        const w_ref = self.getBufRef(weights, weights_size);
-        const lo_ref = self.getBufRef(layer_offsets, layer_offsets_size);
-        const kk_ref = self.getBufRef(@ptrCast(kv_keys), kv_keys_size);
-        const kv_ref = self.getBufRef(@ptrCast(kv_values), kv_values_size);
-        const h_ref = self.getBufRef(@ptrCast(hidden), hidden_size);
-        const s_ref = self.getBufRef(@ptrCast(scratch), scratch_size);
-        const sc_ref = self.getBufRef(@ptrCast(sync_ctrs), sync_ctrs_size);
-
-        const enc = self.getEncoder(self.pipe_mega_gemma_q4k);
-        setBuf(enc, w_ref, 0);
-        setBuf(enc, lo_ref, 1);
-        setBuf(enc, kk_ref, 2);
-        setBuf(enc, kv_ref, 3);
-        setBuf(enc, h_ref, 4);
-        setBuf(enc, s_ref, 5);
-        setBuf(enc, sc_ref, 6);
-        setBytes(enc, params, params_size, 7);
-
-        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
+        self.dispatchMegakernel(self.pipe_mega_gemma_q4k, weights, weights_size, layer_offsets, layer_offsets_size, kv_keys, kv_keys_size, kv_values, kv_values_size, hidden, hidden_size, scratch, scratch_size, sync_ctrs, sync_ctrs_size, params, params_size, n_tgs);
     }
 
     /// Dispatch the Qwen 3.5 Q4_K true megakernel: single launch for all layers.
@@ -2079,25 +1905,7 @@ pub const MetalBackend = struct {
         params_size: usize,
         n_tgs: u32,
     ) void {
-        const w_ref = self.getBufRef(weights, weights_size);
-        const lo_ref = self.getBufRef(layer_offsets, layer_offsets_size);
-        const kk_ref = self.getBufRef(@ptrCast(kv_keys), kv_keys_size);
-        const kv_ref = self.getBufRef(@ptrCast(kv_values), kv_values_size);
-        const h_ref = self.getBufRef(@ptrCast(hidden), hidden_size);
-        const s_ref = self.getBufRef(@ptrCast(scratch), scratch_size);
-        const sc_ref = self.getBufRef(@ptrCast(sync_ctrs), sync_ctrs_size);
-
-        const enc = self.getEncoder(self.pipe_mega_qwen35_q4k);
-        setBuf(enc, w_ref, 0);
-        setBuf(enc, lo_ref, 1);
-        setBuf(enc, kk_ref, 2);
-        setBuf(enc, kv_ref, 3);
-        setBuf(enc, h_ref, 4);
-        setBuf(enc, s_ref, 5);
-        setBuf(enc, sc_ref, 6);
-        setBytes(enc, params, params_size, 7);
-
-        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
+        self.dispatchMegakernel(self.pipe_mega_qwen35_q4k, weights, weights_size, layer_offsets, layer_offsets_size, kv_keys, kv_keys_size, kv_values, kv_values_size, hidden, hidden_size, scratch, scratch_size, sync_ctrs, sync_ctrs_size, params, params_size, n_tgs);
     }
 
     // ── Composed Megakernel (auto-generated from model metadata) ──
@@ -2133,13 +1941,7 @@ pub const MetalBackend = struct {
             objc.sel("newLibraryWithSource:options:error:"),
             .{ source_ns, @as(?objc.id, null), @as(*?objc.id, &compile_err) },
         ) orelse {
-            if (compile_err) |err_obj| {
-                const desc_ns = objc.msgSend(?objc.id, err_obj, objc.sel("localizedDescription"), .{});
-                if (desc_ns) |ns| {
-                    const cstr = objc.msgSend(?[*:0]const u8, ns, objc.sel("UTF8String"), .{});
-                    if (cstr) |d| std.log.err("Composed megakernel compile error: {s}", .{d});
-                }
-            }
+            logNsError("Composed megakernel compile error", compile_err);
             return error.ShaderCompileFailed;
         };
         defer release(lib);
@@ -2167,13 +1969,7 @@ pub const MetalBackend = struct {
             objc.sel("newComputePipelineStateWithFunction:error:"),
             .{ func, @as(*?objc.id, &pipe_err) },
         ) orelse {
-            if (pipe_err) |err_obj| {
-                const desc_ns = objc.msgSend(?objc.id, err_obj, objc.sel("localizedDescription"), .{});
-                if (desc_ns) |ns| {
-                    const cstr = objc.msgSend(?[*:0]const u8, ns, objc.sel("UTF8String"), .{});
-                    if (cstr) |d| std.log.err("Composed megakernel pipeline error: {s}", .{d});
-                }
-            }
+            logNsError("Composed megakernel pipeline error", pipe_err);
             return error.PipelineCreationFailed;
         };
         if (self.pipe_mega_auto) |old| release(old);
@@ -2203,25 +1999,7 @@ pub const MetalBackend = struct {
         n_tgs: u32,
     ) void {
         const pipe = self.pipe_mega_auto orelse @panic("composed megakernel not compiled, call compileComposedMegakernel first");
-        const w_ref = self.getBufRef(weights, weights_size);
-        const lo_ref = self.getBufRef(layer_offsets, layer_offsets_size);
-        const kk_ref = self.getBufRef(@ptrCast(kv_keys), kv_keys_size);
-        const kv_ref = self.getBufRef(@ptrCast(kv_values), kv_values_size);
-        const h_ref = self.getBufRef(@ptrCast(hidden), hidden_size);
-        const s_ref = self.getBufRef(@ptrCast(scratch), scratch_size);
-        const sc_ref = self.getBufRef(@ptrCast(sync_ctrs), sync_ctrs_size);
-
-        const enc = self.getEncoder(pipe);
-        setBuf(enc, w_ref, 0);
-        setBuf(enc, lo_ref, 1);
-        setBuf(enc, kk_ref, 2);
-        setBuf(enc, kv_ref, 3);
-        setBuf(enc, h_ref, 4);
-        setBuf(enc, s_ref, 5);
-        setBuf(enc, sc_ref, 6);
-        setBytes(enc, params, params_size, 7);
-
-        self.endEncodeThreadgroups(enc, n_tgs, threadgroup_size);
+        self.dispatchMegakernel(pipe, weights, weights_size, layer_offsets, layer_offsets_size, kv_keys, kv_keys_size, kv_values, kv_values_size, hidden, hidden_size, scratch, scratch_size, sync_ctrs, sync_ctrs_size, params, params_size, n_tgs);
     }
 
     // ── Per-Head RMS Norm ──────────────────────────────────────
@@ -2600,23 +2378,62 @@ pub const MetalBackend = struct {
         cpu.gemvMxfp4St(x, weight, scale, y, n, k, gs, sf);
     }
 
-    /// GPTQ INT4 GEMV on Metal GPU.
-    pub fn gemvGptq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        if (n == 0) return;
-        const words_per_row = k / 8;
-        const n_groups = @divCeil(k, group_size);
+    fn gemvPipeline(self: *const MetalBackend, dt: DType) ?objc.id {
+        return switch (dt) {
+            .f32 => self.pipe_gemv_f32,
+            .q8_0 => self.pipe_gemv_q8_0,
+            .q4_0 => self.pipe_gemv_q4_0,
+            .q4_1 => self.pipe_gemv_q4_1,
+            .q4_k => self.pipe_gemv_q4_k,
+            .q5_k => self.pipe_gemv_q5_k,
+            .q6_k => self.pipe_gemv_q6_k,
+            .q2_k => self.pipe_gemv_q2_k,
+            .q3_k => self.pipe_gemv_q3_k,
+            .q5_0 => self.pipe_gemv_q5_0,
+            .iq4_nl => self.pipe_gemv_iq4_nl,
+            .iq4_xs => self.pipe_gemv_iq4_xs,
+            .bf16 => self.pipe_gemv_bf16,
+            .f16 => self.pipe_gemv_f16,
+            .fp8_e4m3 => self.pipe_gemv_fp8_e4m3,
+            .fp8_e5m2 => self.pipe_gemv_fp8_e5m2,
+            .mxfp4 => self.pipe_gemv_mxfp4,
+            .tq1_0 => self.pipe_gemv_tq1_0,
+            .tq2_0 => self.pipe_gemv_tq2_0,
+            .iq2_xxs => self.pipe_gemv_iq2_xxs,
+            .iq2_xs => self.pipe_gemv_iq2_xs,
+            .iq2_s => self.pipe_gemv_iq2_s,
+            .iq3_xxs => self.pipe_gemv_iq3_xxs,
+            .iq3_s => self.pipe_gemv_iq3_s,
+            .iq1_s => self.pipe_gemv_iq1_s,
+            .iq1_m => self.pipe_gemv_iq1_m,
+            else => null,
+        };
+    }
 
+    fn dispatchInt4Gemv(
+        self: *MetalBackend,
+        pipe: objc.id,
+        x: [*]const f32,
+        w: [*]const u8,
+        w_bytes: usize,
+        s: [*]const u8,
+        s_bytes: usize,
+        z: [*]const u8,
+        z_bytes: usize,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        group_size: u32,
+    ) void {
         const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
-        const w_ref = self.getBufRef(@ptrCast(qweight), n * words_per_row * @sizeOf(u32));
-        const s_ref = self.getBufRef(@ptrCast(scales), n * n_groups * @sizeOf(u16));
-        const z_ref = self.getBufRef(@ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32));
+        const w_ref = self.getBufRef(w, w_bytes);
+        const s_ref = self.getBufRef(s, s_bytes);
+        const z_ref = self.getBufRef(z, z_bytes);
         const y_ref = self.getBufRef(@ptrCast(y), n * @sizeOf(f32));
-
         const n_val: u32 = @intCast(n);
         const k_val: u32 = @intCast(k);
         const gs_val: u32 = group_size;
-
-        const enc = self.getEncoder(self.pipe_gemv_gptq);
+        const enc = self.getEncoder(pipe);
         setBuf(enc, x_ref, 0);
         setBuf(enc, w_ref, 1);
         setBuf(enc, s_ref, 2);
@@ -2626,6 +2443,14 @@ pub const MetalBackend = struct {
         setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 6);
         setBytes(enc, @ptrCast(&gs_val), @sizeOf(u32), 7);
         self.endEncodeThreadgroups(enc, n, threadgroup_size);
+    }
+
+    /// GPTQ INT4 GEMV on Metal GPU.
+    pub fn gemvGptq(self: *MetalBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (n == 0) return;
+        const words_per_row = k / 8;
+        const n_groups = @divCeil(k, group_size);
+        self.dispatchInt4Gemv(self.pipe_gemv_gptq, x, @ptrCast(qweight), n * words_per_row * @sizeOf(u32), @ptrCast(scales), n * n_groups * @sizeOf(u16), @ptrCast(qzeros), n_groups * ((n + 7) / 8) * @sizeOf(u32), y, n, k, group_size);
     }
 
     /// HQQ INT4 GEMV on Metal GPU.
@@ -2633,27 +2458,8 @@ pub const MetalBackend = struct {
     pub fn gemvHqq(self: *MetalBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
         if (n == 0) return;
         const n_groups = @divCeil(k, group_size);
-
-        const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
-        const w_ref = self.getBufRef(@ptrCast(w_q), n * (k / 2) * @sizeOf(u8));
-        const s_ref = self.getBufRef(@ptrCast(scale), n * n_groups * @sizeOf(u16));
-        const z_ref = self.getBufRef(@ptrCast(zero), n * n_groups * @sizeOf(u16));
-        const y_ref = self.getBufRef(@ptrCast(y), n * @sizeOf(f32));
-
-        const n_val: u32 = @intCast(n);
-        const k_val: u32 = @intCast(k);
-        const gs_val: u32 = group_size;
-
-        const enc = self.getEncoder(self.pipe_gemv_hqq);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, w_ref, 1);
-        setBuf(enc, s_ref, 2);
-        setBuf(enc, z_ref, 3);
-        setBuf(enc, y_ref, 4);
-        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 5);
-        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 6);
-        setBytes(enc, @ptrCast(&gs_val), @sizeOf(u32), 7);
-        self.endEncodeThreadgroups(enc, n, threadgroup_size);
+        const sb_bytes = n * n_groups * @sizeOf(u16);
+        self.dispatchInt4Gemv(self.pipe_gemv_hqq, x, w_q, n * (k / 2) * @sizeOf(u8), scale, sb_bytes, zero, sb_bytes, y, n, k, group_size);
     }
 
     /// AWQ INT4 GEMV on Metal GPU.
@@ -2661,27 +2467,7 @@ pub const MetalBackend = struct {
         if (n == 0) return;
         const n_words = n / 8;
         const n_groups = @divCeil(k, group_size);
-
-        const x_ref = self.getBufRef(@ptrCast(x), k * @sizeOf(f32));
-        const w_ref = self.getBufRef(@ptrCast(qweight), k * n_words * @sizeOf(u32));
-        const s_ref = self.getBufRef(@ptrCast(scales), n_groups * n * @sizeOf(u16));
-        const z_ref = self.getBufRef(@ptrCast(qzeros), n_groups * n_words * @sizeOf(u32));
-        const y_ref = self.getBufRef(@ptrCast(y), n * @sizeOf(f32));
-
-        const n_val: u32 = @intCast(n);
-        const k_val: u32 = @intCast(k);
-        const gs_val: u32 = group_size;
-
-        const enc = self.getEncoder(self.pipe_gemv_awq);
-        setBuf(enc, x_ref, 0);
-        setBuf(enc, w_ref, 1);
-        setBuf(enc, s_ref, 2);
-        setBuf(enc, z_ref, 3);
-        setBuf(enc, y_ref, 4);
-        setBytes(enc, @ptrCast(&n_val), @sizeOf(u32), 5);
-        setBytes(enc, @ptrCast(&k_val), @sizeOf(u32), 6);
-        setBytes(enc, @ptrCast(&gs_val), @sizeOf(u32), 7);
-        self.endEncodeThreadgroups(enc, n, threadgroup_size);
+        self.dispatchInt4Gemv(self.pipe_gemv_awq, x, @ptrCast(qweight), k * n_words * @sizeOf(u32), @ptrCast(scales), n_groups * n * @sizeOf(u16), @ptrCast(qzeros), n_groups * n_words * @sizeOf(u32), y, n, k, group_size);
     }
 
     /// Batched GEMV: dispatches all ops sharing input x without inter-dispatch
@@ -2746,24 +2532,11 @@ pub const MetalBackend = struct {
             }
 
             const pipeline: objc.id = switch (op.w.dtype) {
-                .f32 => self.pipe_gemv_f32,
-                .q8_0 => self.pipe_gemv_q8_0,
-                .q4_0 => self.pipe_gemv_q4_0,
-                .q4_1 => self.pipe_gemv_q4_1,
-                .q4_k => self.pipe_gemv_q4_k,
-                .q5_k => self.pipe_gemv_q5_k,
-                .q6_k => self.pipe_gemv_q6_k,
-                .q2_k => self.pipe_gemv_q2_k,
-                .q3_k => self.pipe_gemv_q3_k,
-                .q5_0 => self.pipe_gemv_q5_0,
-                .iq4_nl => self.pipe_gemv_iq4_nl,
-                .iq4_xs => self.pipe_gemv_iq4_xs,
-                .bf16 => self.pipe_gemv_bf16,
-                .f16 => self.pipe_gemv_f16,
-                .fp8_e4m3 => self.pipe_gemv_fp8_e4m3,
-                .fp8_e5m2 => self.pipe_gemv_fp8_e5m2,
-                .mxfp4 => self.pipe_gemv_mxfp4,
-                else => {
+                .tq1_0, .tq2_0, .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .iq1_s, .iq1_m => {
+                    self.gemv(x, op.w, op.y, op.n, k);
+                    continue;
+                },
+                else => self.gemvPipeline(op.w.dtype) orelse {
                     self.gemv(x, op.w, op.y, op.n, k);
                     continue;
                 },
@@ -3298,22 +3071,8 @@ pub const MetalBackend = struct {
         const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("Metal sdpaPaged: size overflows usize");
 
         // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        if (self.sdpa_flat_keys == null or self.sdpa_flat_keys.?.len < flat_elems) {
-            const doubled = if (self.sdpa_flat_keys) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap = @max(flat_elems, doubled);
-            const new_buf = self.allocator.alloc(f32, new_cap) catch @panic("Metal sdpaPaged: out of memory for flat key staging buffer");
-            if (self.sdpa_flat_keys) |old| self.allocator.free(old);
-            self.sdpa_flat_keys = new_buf;
-        }
-        if (self.sdpa_flat_vals == null or self.sdpa_flat_vals.?.len < flat_elems) {
-            const doubled_v = if (self.sdpa_flat_vals) |old| std.math.mul(usize, old.len, 2) catch flat_elems else flat_elems;
-            const new_cap_v = @max(flat_elems, doubled_v);
-            const new_buf_v = self.allocator.alloc(f32, new_cap_v) catch @panic("Metal sdpaPaged: out of memory for flat value staging buffer");
-            if (self.sdpa_flat_vals) |old| self.allocator.free(old);
-            self.sdpa_flat_vals = new_buf_v;
-        }
-        const flat_keys = self.sdpa_flat_keys.?;
-        const flat_vals = self.sdpa_flat_vals.?;
+        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "Metal sdpaPaged: out of memory for flat key staging buffer");
+        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "Metal sdpaPaged: out of memory for flat value staging buffer");
 
         for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
             const dst_off = @as(usize, phys_id) * block_stride;
@@ -4524,7 +4283,7 @@ test "MetalBackend batched MoE (moeRoute, gemvExperts, moeWeightedSum) matches a
     }
     var top_ids: [top_k]usize = undefined;
     var top_p: [top_k]f32 = undefined;
-    math_ops.topKExperts(&p, top_k, &top_ids, &top_p);
+    @import("../ops/math.zig").topKExperts(&p, top_k, &top_ids, &top_p);
     var sel: f32 = 0;
     for (top_p) |v| sel += v;
     var want: [ff]f32 = @splat(0);
