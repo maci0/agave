@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const sparsity = @import("activation_sparsity.zig");
+const prefetch = @import("prefetch.zig");
 
 const block_elems: usize = 256;
 const block_bytes: usize = 54;
@@ -16,14 +17,14 @@ const packed_bytes_4: usize = 4;
 
 /// Lookup tables for unpacking 5 trits from a byte (base-3: 3^5 = 243 values).
 /// Each byte encodes 5 ternary digits d0..d4 where byte = d0 + 3*d1 + 9*d2 + 27*d3 + 81*d4.
-/// Decoded as (digit - 1) to get {-1, 0, +1}.
-const trit5_table: [243][5]i8 = blk: {
+/// Decoded as (digit - 1) to get {-1, 0, +1} in f32 to skip runtime casts.
+const trit5_table: [243][5]f32 = blk: {
     @setEvalBranchQuota(10000);
-    var table: [243][5]i8 = undefined;
+    var table: [243][5]f32 = undefined;
     for (0..243) |v| {
         var rem: usize = v;
         for (0..5) |i| {
-            table[v][i] = @as(i8, @intCast(rem % 3)) - 1;
+            table[v][i] = @floatFromInt(@as(i8, @intCast(rem % 3)) - 1);
             rem /= 3;
         }
     }
@@ -31,71 +32,195 @@ const trit5_table: [243][5]i8 = blk: {
 };
 
 /// Unpack 4 trits from a byte (base-3: 3^4 = 81 values, upper bits ignored).
-const trit4_table: [81][4]i8 = blk: {
-    var table: [81][4]i8 = undefined;
+const trit4_table: [81][4]f32 = blk: {
+    var table: [81][4]f32 = undefined;
     for (0..81) |v| {
         var rem: usize = v;
         for (0..4) |i| {
-            table[v][i] = @as(i8, @intCast(rem % 3)) - 1;
+            table[v][i] = @floatFromInt(@as(i8, @intCast(rem % 3)) - 1);
             rem /= 3;
         }
     }
     break :blk table;
 };
 
-/// Entry point for TQ1_0 GEMV: y[row] = sum over blocks of (dequant(w) * x).
-pub fn gemvTQ1_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+/// Entry point for TQ1_0 GEMV using a caller-computed BlockMask.
+/// 4-row batched with factored block scale and hoisted full-block bounds check.
+pub fn gemvTQ1_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
     const nb = (k + block_elems - 1) / block_elems;
     const row_bytes = nb * block_bytes;
 
     var row: usize = 0;
+    while (row + 4 <= n) : (row += 4) {
+        var sum0: f32 = 0.0;
+        var sum1: f32 = 0.0;
+        var sum2: f32 = 0.0;
+        var sum3: f32 = 0.0;
+        const rp0 = w + row * row_bytes;
+        const rp1 = w + (row + 1) * row_bytes;
+        const rp2 = w + (row + 2) * row_bytes;
+        const rp3 = w + (row + 3) * row_bytes;
+
+        for (0..nb) |b| {
+            prefetch.weightBlock(rp0, b, block_bytes);
+            prefetch.weightBlock(rp1, b, block_bytes);
+            prefetch.weightBlock(rp2, b, block_bytes);
+            prefetch.weightBlock(rp3, b, block_bytes);
+            prefetch.activation(x, (b + 1) * block_elems);
+            if (mask.isSparse(b)) continue;
+
+            const bk = b * block_elems;
+            const bp0 = rp0 + b * block_bytes;
+            const bp1 = rp1 + b * block_bytes;
+            const bp2 = rp2 + b * block_bytes;
+            const bp3 = rp3 + b * block_bytes;
+            const s0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp0[0..2], .little))));
+            const s1: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp1[0..2], .little))));
+            const s2: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp2[0..2], .little))));
+            const s3: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp3[0..2], .little))));
+            const td0 = bp0 + scale_bytes;
+            const td1 = bp1 + scale_bytes;
+            const td2 = bp2 + scale_bytes;
+            const td3 = bp3 + scale_bytes;
+            var bs0: f32 = 0.0;
+            var bs1: f32 = 0.0;
+            var bs2: f32 = 0.0;
+            var bs3: f32 = 0.0;
+
+            if (bk + block_elems - 1 < k) {
+                for (0..packed_bytes_5) |bi| {
+                    const base = bk + bi * 5;
+                    const x0 = x[base];
+                    const x1 = x[base + 1];
+                    const x2 = x[base + 2];
+                    const x3 = x[base + 3];
+                    const x4 = x[base + 4];
+                    inline for (.{ .{ td0[bi], &bs0 }, .{ td1[bi], &bs1 }, .{ td2[bi], &bs2 }, .{ td3[bi], &bs3 } }) |item| {
+                        const bv = item[0];
+                        if (bv < 243) {
+                            const t = trit5_table[bv];
+                            item[1].* = @mulAdd(f32, t[0], x0, @mulAdd(f32, t[1], x1, @mulAdd(f32, t[2], x2, @mulAdd(f32, t[3], x3, @mulAdd(f32, t[4], x4, item[1].*)))));
+                        }
+                    }
+                }
+                for (0..packed_bytes_4) |bi| {
+                    const base = bk + packed_bytes_5 * 5 + bi * 4;
+                    const x0 = x[base];
+                    const x1 = x[base + 1];
+                    const x2 = x[base + 2];
+                    const x3 = x[base + 3];
+                    inline for (.{ .{ td0[packed_bytes_5 + bi], &bs0 }, .{ td1[packed_bytes_5 + bi], &bs1 }, .{ td2[packed_bytes_5 + bi], &bs2 }, .{ td3[packed_bytes_5 + bi], &bs3 } }) |item| {
+                        const bv = item[0];
+                        if (bv < 81) {
+                            const t = trit4_table[bv];
+                            item[1].* = @mulAdd(f32, t[0], x0, @mulAdd(f32, t[1], x1, @mulAdd(f32, t[2], x2, @mulAdd(f32, t[3], x3, item[1].*))));
+                        }
+                    }
+                }
+            } else {
+                var elem: usize = 0;
+                for (0..packed_bytes_5) |bi| {
+                    inline for (.{ .{ td0[bi], &bs0 }, .{ td1[bi], &bs1 }, .{ td2[bi], &bs2 }, .{ td3[bi], &bs3 } }) |item| {
+                        const bv = item[0];
+                        if (bv < 243) {
+                            const t = trit5_table[bv];
+                            inline for (0..5) |ti| {
+                                if (bk + elem + ti < k) item[1].* = @mulAdd(f32, t[ti], x[bk + elem + ti], item[1].*);
+                            }
+                        }
+                    }
+                    elem += 5;
+                }
+                for (0..packed_bytes_4) |bi| {
+                    inline for (.{ .{ td0[packed_bytes_5 + bi], &bs0 }, .{ td1[packed_bytes_5 + bi], &bs1 }, .{ td2[packed_bytes_5 + bi], &bs2 }, .{ td3[packed_bytes_5 + bi], &bs3 } }) |item| {
+                        const bv = item[0];
+                        if (bv < 81) {
+                            const t = trit4_table[bv];
+                            inline for (0..4) |ti| {
+                                if (bk + elem + ti < k) item[1].* = @mulAdd(f32, t[ti], x[bk + elem + ti], item[1].*);
+                            }
+                        }
+                    }
+                    elem += 4;
+                }
+            }
+            sum0 = @mulAdd(f32, bs0, s0, sum0);
+            sum1 = @mulAdd(f32, bs1, s1, sum1);
+            sum2 = @mulAdd(f32, bs2, s2, sum2);
+            sum3 = @mulAdd(f32, bs3, s3, sum3);
+        }
+        y[row] = sum0;
+        y[row + 1] = sum1;
+        y[row + 2] = sum2;
+        y[row + 3] = sum3;
+    }
+
     while (row < n) : (row += 1) {
         var sum: f32 = 0.0;
         const rp = w + row * row_bytes;
 
         for (0..nb) |b| {
-            const bk = b * block_elems;
-            if (sparsity.isBlockSparse(x, bk, @min(block_elems, k - bk))) continue;
+            prefetch.weightBlock(rp, b, block_bytes);
+            prefetch.activation(x, (b + 1) * block_elems);
+            if (mask.isSparse(b)) continue;
 
+            const bk = b * block_elems;
             const bp = rp + b * block_bytes;
             const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
             const trit_data = bp + scale_bytes;
+            var block_sum: f32 = 0.0;
 
-            // First 240 elements: 5 trits per byte, 48 bytes
-            var elem: usize = 0;
-            for (0..packed_bytes_5) |bi| {
-                const byte_val = trit_data[bi];
-                if (byte_val < 243) {
-                    const trits = trit5_table[byte_val];
-                    inline for (0..5) |ti| {
-                        if (bk + elem < k) {
-                            sum += @as(f32, @floatFromInt(trits[ti])) * scale * x[bk + elem];
-                        }
-                        elem += 1;
+            if (bk + block_elems - 1 < k) {
+                for (0..packed_bytes_5) |bi| {
+                    const bv = trit_data[bi];
+                    if (bv < 243) {
+                        const t = trit5_table[bv];
+                        const base = bk + bi * 5;
+                        block_sum = @mulAdd(f32, t[0], x[base], @mulAdd(f32, t[1], x[base + 1], @mulAdd(f32, t[2], x[base + 2], @mulAdd(f32, t[3], x[base + 3], @mulAdd(f32, t[4], x[base + 4], block_sum)))));
                     }
-                } else {
+                }
+                for (0..packed_bytes_4) |bi| {
+                    const bv = trit_data[packed_bytes_5 + bi];
+                    if (bv < 81) {
+                        const t = trit4_table[bv];
+                        const base = bk + packed_bytes_5 * 5 + bi * 4;
+                        block_sum = @mulAdd(f32, t[0], x[base], @mulAdd(f32, t[1], x[base + 1], @mulAdd(f32, t[2], x[base + 2], @mulAdd(f32, t[3], x[base + 3], block_sum))));
+                    }
+                }
+            } else {
+                var elem: usize = 0;
+                for (0..packed_bytes_5) |bi| {
+                    const bv = trit_data[bi];
+                    if (bv < 243) {
+                        const t = trit5_table[bv];
+                        inline for (0..5) |ti| {
+                            if (bk + elem + ti < k) block_sum = @mulAdd(f32, t[ti], x[bk + elem + ti], block_sum);
+                        }
+                    }
                     elem += 5;
                 }
-            }
-
-            // Last 16 elements: 4 trits per byte, 4 bytes
-            for (0..packed_bytes_4) |bi| {
-                const byte_val = trit_data[packed_bytes_5 + bi];
-                if (byte_val < 81) {
-                    const trits = trit4_table[byte_val];
-                    inline for (0..4) |ti| {
-                        if (bk + elem < k) {
-                            sum += @as(f32, @floatFromInt(trits[ti])) * scale * x[bk + elem];
+                for (0..packed_bytes_4) |bi| {
+                    const bv = trit_data[packed_bytes_5 + bi];
+                    if (bv < 81) {
+                        const t = trit4_table[bv];
+                        inline for (0..4) |ti| {
+                            if (bk + elem + ti < k) block_sum = @mulAdd(f32, t[ti], x[bk + elem + ti], block_sum);
                         }
-                        elem += 1;
                     }
-                } else {
                     elem += 4;
                 }
             }
+            sum = @mulAdd(f32, block_sum, scale, sum);
         }
         y[row] = sum;
     }
+}
+
+/// TQ1_0 GEMV: computes the sparsity mask once and delegates to `gemvTQ1_0Masked`.
+pub fn gemvTQ1_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+    const nb = (k + block_elems - 1) / block_elems;
+    const mask = sparsity.blockMask(x, nb, block_elems, k);
+    gemvTQ1_0Masked(x, w, y, n, k, &mask);
 }
 
 // Tests.

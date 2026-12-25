@@ -17,16 +17,12 @@ const shift4: @Vector(8, u3) = @splat(4);
 const q4_0_dequant_bias: i8 = -8;
 const q4_bias: V8i16 = @splat(q4_0_dequant_bias);
 
-/// Q4_0 GEMV: y = W @ x. 4-row batched with V8 SIMD for x-vector cache reuse.
-pub fn gemvQ4_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+/// Q4_0 GEMV: y = W @ x. 4-row batched with V8 SIMD using a caller-computed BlockMask.
+pub fn gemvQ4_0Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
     const bpb = quant.q4_0_block_bytes;
     const qk = quant.quant_block_elems;
     const nb = (k + qk - 1) / qk;
     const row_bytes = nb * bpb;
-
-    // The activation vector is fixed for the whole GEMV, so its per-block
-    // sparsity is computed once here instead of once per row group.
-    const mask = sparsity.blockMask(x, nb, qk, k);
 
     // Process 4 rows at a time for better x-vector cache reuse.
     var row: usize = 0;
@@ -72,15 +68,15 @@ pub fn gemvQ4_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) 
                     const acc = pair[1];
                     const d = pair[2];
                     // Vector byte extraction: load 16 bytes, split nibbles via AND/SHIFT,
-                    // widen i8→i16→f32 via SIMD widening.
+                    // widen i8->i16->f32 via SIMD widening.
                     const raw0: V8u = bp[2..10].*;
                     const raw1: V8u = bp[10..18].*;
                     const lo: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 & nib_mask)) + q4_bias);
                     const hi: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 >> shift4)) + q4_bias);
                     const lo2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 & nib_mask)) + q4_bias);
                     const hi2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 >> shift4)) + q4_bias);
-                    const block_v = x_lo * lo + x_lo2 * lo2 + x_hi * hi + x_hi2 * hi2;
-                    acc.* += @as(V8, @splat(d)) * block_v;
+                    const block_v = @mulAdd(V8, x_lo, lo, @mulAdd(V8, x_lo2, lo2, @mulAdd(V8, x_hi, hi, x_hi2 * hi2)));
+                    acc.* = @mulAdd(V8, @as(V8, @splat(d)), block_v, acc.*);
                 }
             } else {
                 var bs0: f32 = 0.0;
@@ -96,23 +92,23 @@ pub fn gemvQ4_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) 
                     const gi1 = bk + j + qk / 2;
                     if (gi0 < k) {
                         const xv = x[gi0];
-                        bs0 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte0 & 0x0F)) + q4_0_dequant_bias));
-                        bs1 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte1 & 0x0F)) + q4_0_dequant_bias));
-                        bs2 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte2 & 0x0F)) + q4_0_dequant_bias));
-                        bs3 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte3 & 0x0F)) + q4_0_dequant_bias));
+                        bs0 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte0 & 0x0F)) + q4_0_dequant_bias)), bs0);
+                        bs1 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte1 & 0x0F)) + q4_0_dequant_bias)), bs1);
+                        bs2 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte2 & 0x0F)) + q4_0_dequant_bias)), bs2);
+                        bs3 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte3 & 0x0F)) + q4_0_dequant_bias)), bs3);
                     }
                     if (gi1 < k) {
                         const xv = x[gi1];
-                        bs0 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte0 >> 4)) + q4_0_dequant_bias));
-                        bs1 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte1 >> 4)) + q4_0_dequant_bias));
-                        bs2 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte2 >> 4)) + q4_0_dequant_bias));
-                        bs3 += xv * @as(f32, @floatFromInt(@as(i8, @intCast(byte3 >> 4)) + q4_0_dequant_bias));
+                        bs0 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte0 >> 4)) + q4_0_dequant_bias)), bs0);
+                        bs1 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte1 >> 4)) + q4_0_dequant_bias)), bs1);
+                        bs2 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte2 >> 4)) + q4_0_dequant_bias)), bs2);
+                        bs3 = @mulAdd(f32, xv, @as(f32, @floatFromInt(@as(i8, @intCast(byte3 >> 4)) + q4_0_dequant_bias)), bs3);
                     }
                 }
-                acc0[0] += bs0 * d0;
-                acc1[0] += bs1 * d1;
-                acc2[0] += bs2 * d2;
-                acc3[0] += bs3 * d3;
+                acc0[0] = @mulAdd(f32, bs0, d0, acc0[0]);
+                acc1[0] = @mulAdd(f32, bs1, d1, acc1[0]);
+                acc2[0] = @mulAdd(f32, bs2, d2, acc2[0]);
+                acc3[0] = @mulAdd(f32, bs3, d3, acc3[0]);
             }
         }
         y[row] = @reduce(.Add, acc0);
@@ -122,42 +118,116 @@ pub fn gemvQ4_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) 
     }
 
     while (row < n) : (row += 1) {
-        var sum: f32 = 0.0;
+        var acc: V8 = v8zero;
         const rp = w + row * row_bytes;
         for (0..nb) |b| {
+            prefetch.weightBlock(rp, b, bpb);
+            prefetch.activation(x, (b + 1) * qk);
             if (mask.isSparse(b)) continue;
 
             const bp = rp + b * bpb;
             const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
             const bk = b * qk;
-            var block_sum: f32 = 0.0;
             if (bk + qk - 1 < k) {
                 const x_lo: V8 = x[bk..][0..8].*;
                 const x_lo2: V8 = x[bk + 8 ..][0..8].*;
                 const x_hi: V8 = x[bk + 16 ..][0..8].*;
                 const x_hi2: V8 = x[bk + 24 ..][0..8].*;
-                // Vectorized nibble extraction (same as 4-row batched path)
                 const raw0: V8u = bp[2..10].*;
                 const raw1: V8u = bp[10..18].*;
                 const lo: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 & nib_mask)) + q4_bias);
                 const hi: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 >> shift4)) + q4_bias);
                 const lo2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 & nib_mask)) + q4_bias);
                 const hi2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 >> shift4)) + q4_bias);
-                block_sum = @reduce(.Add, x_lo * lo + x_lo2 * lo2 + x_hi * hi + x_hi2 * hi2);
+                const block_v = @mulAdd(V8, x_lo, lo, @mulAdd(V8, x_lo2, lo2, @mulAdd(V8, x_hi, hi, x_hi2 * hi2)));
+                acc = @mulAdd(V8, @as(V8, @splat(d)), block_v, acc);
             } else {
+                var block_sum: f32 = 0.0;
                 for (0..qk / 2) |j| {
                     const byte = bp[2 + j];
                     const x0 = @as(i8, @intCast(byte & 0x0F)) + q4_0_dequant_bias;
                     const x1 = @as(i8, @intCast(byte >> 4)) + q4_0_dequant_bias;
                     const gi0 = bk + j;
                     const gi1 = bk + j + qk / 2;
-                    if (gi0 < k) block_sum += x[gi0] * @as(f32, @floatFromInt(x0));
-                    if (gi1 < k) block_sum += x[gi1] * @as(f32, @floatFromInt(x1));
+                    if (gi0 < k) block_sum = @mulAdd(f32, x[gi0], @as(f32, @floatFromInt(x0)), block_sum);
+                    if (gi1 < k) block_sum = @mulAdd(f32, x[gi1], @as(f32, @floatFromInt(x1)), block_sum);
                 }
+                acc[0] = @mulAdd(f32, block_sum, d, acc[0]);
             }
-            sum += block_sum * d;
         }
-        y[row] = sum;
+        y[row] = @reduce(.Add, acc);
+    }
+}
+
+/// Q4_0 GEMV: y = W @ x. Computes the sparsity mask once and delegates to `gemvQ4_0Masked`.
+pub fn gemvQ4_0(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+    const qk = quant.quant_block_elems;
+    const nb = (k + qk - 1) / qk;
+    const mask = sparsity.blockMask(x, nb, qk, k);
+    gemvQ4_0Masked(x, w, y, n, k, &mask);
+}
+
+/// Tiled Q4_0 GEMM for `T` tokens over `n_rows` output rows: dequantizes each
+/// weight block once and accumulates against `T` activation vectors in registers.
+/// `x` has shape [T][n_in]; `y` has stride `y_stride` between token rows.
+pub fn gemmQ4_0Rows(
+    comptime T: usize,
+    x: [*]const f32,
+    w: [*]const u8,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    n_in: usize,
+) void {
+    const bpb = quant.q4_0_block_bytes;
+    const qk = quant.quant_block_elems;
+    const nb = (n_in + qk - 1) / qk;
+    const row_bytes = nb * bpb;
+
+    for (0..n_rows) |row| {
+        var acc: [T]V8 = @splat(v8zero);
+        const rp = w + row * row_bytes;
+        for (0..nb) |b| {
+            prefetch.weightBlock(rp, b, bpb);
+            const bp = rp + b * bpb;
+            const d: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bp[0..2], .little))));
+            const dv: V8 = @splat(d);
+            const bk = b * qk;
+            if (bk + qk - 1 < n_in) {
+                const raw0: V8u = bp[2..10].*;
+                const raw1: V8u = bp[10..18].*;
+                const lo: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 & nib_mask)) + q4_bias);
+                const hi: V8 = @floatFromInt(@as(V8i16, @intCast(raw0 >> shift4)) + q4_bias);
+                const lo2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 & nib_mask)) + q4_bias);
+                const hi2: V8 = @floatFromInt(@as(V8i16, @intCast(raw1 >> shift4)) + q4_bias);
+                inline for (0..T) |t| {
+                    const x_base = t * n_in + bk;
+                    const x_lo: V8 = x[x_base..][0..8].*;
+                    const x_lo2: V8 = x[x_base + 8 ..][0..8].*;
+                    const x_hi: V8 = x[x_base + 16 ..][0..8].*;
+                    const x_hi2: V8 = x[x_base + 24 ..][0..8].*;
+                    const block_v = @mulAdd(V8, x_lo, lo, @mulAdd(V8, x_lo2, lo2, @mulAdd(V8, x_hi, hi, x_hi2 * hi2)));
+                    acc[t] = @mulAdd(V8, dv, block_v, acc[t]);
+                }
+            } else {
+                var bs: [T]f32 = @splat(0.0);
+                for (0..qk / 2) |j| {
+                    const byte = bp[2 + j];
+                    const w0: f32 = @floatFromInt(@as(i8, @intCast(byte & 0x0F)) + q4_0_dequant_bias);
+                    const w1: f32 = @floatFromInt(@as(i8, @intCast(byte >> 4)) + q4_0_dequant_bias);
+                    const gi0 = bk + j;
+                    const gi1 = bk + j + qk / 2;
+                    if (gi0 < n_in) {
+                        inline for (0..T) |t| bs[t] = @mulAdd(f32, x[t * n_in + gi0], w0, bs[t]);
+                    }
+                    if (gi1 < n_in) {
+                        inline for (0..T) |t| bs[t] = @mulAdd(f32, x[t * n_in + gi1], w1, bs[t]);
+                    }
+                }
+                inline for (0..T) |t| acc[t][0] = @mulAdd(f32, bs[t], d, acc[t][0]);
+            }
+        }
+        inline for (0..T) |t| y[t * y_stride + row] = @reduce(.Add, acc[t]);
     }
 }
 

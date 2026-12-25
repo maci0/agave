@@ -4,14 +4,23 @@
 
 const quant = @import("../../../ops/quant.zig");
 const sparsity = @import("activation_sparsity.zig");
+const prefetch = @import("prefetch.zig");
 const V8 = @Vector(8, f32);
 const v8zero: V8 = @splat(0.0);
 /// Sparse block-skip chunk size for element-level formats.
 const sparse_chunk = 32;
 
-/// FP8_E4M3: 1 byte per element (4 exponent, 3 mantissa, bias=7).
-/// 4-row batched with V8 SIMD for instruction-level parallelism.
-inline fn gemvFP8Impl(comptime to_f32: *const fn (u8) callconv(.@"inline") f32, x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
+/// FP8 GEMV implementation: 4-row batched with V8 SIMD and caller-computed BlockMask.
+inline fn gemvFP8Impl(
+    comptime to_f32: *const fn (u8) callconv(.@"inline") f32,
+    x: [*]const f32,
+    w: [*]const u8,
+    y: [*]f32,
+    n: usize,
+    k: usize,
+    mask: *const sparsity.BlockMask,
+) void {
+    const nb = (k + sparse_chunk - 1) / sparse_chunk;
     var row: usize = 0;
     while (row + 4 <= n) : (row += 4) {
         var acc0: V8 = v8zero;
@@ -22,39 +31,64 @@ inline fn gemvFP8Impl(comptime to_f32: *const fn (u8) callconv(.@"inline") f32, 
         const r1 = r0 + k;
         const r2 = r1 + k;
         const r3 = r2 + k;
-        var i: usize = 0;
-        while (i + 8 <= k) {
-            if (i % sparse_chunk == 0 and i + sparse_chunk <= k and sparsity.isBlockSparse(x, i, sparse_chunk)) {
-                i += sparse_chunk;
-                continue;
-            }
-            const xv: V8 = x[i..][0..8].*;
-            var w0: V8 = undefined;
-            var w1: V8 = undefined;
-            var w2: V8 = undefined;
-            var w3: V8 = undefined;
-            inline for (0..8) |idx| {
-                w0[idx] = to_f32(w[r0 + i + idx]);
-                w1[idx] = to_f32(w[r1 + i + idx]);
-                w2[idx] = to_f32(w[r2 + i + idx]);
-                w3[idx] = to_f32(w[r3 + i + idx]);
-            }
-            acc0 = @mulAdd(V8, xv, w0, acc0);
-            acc1 = @mulAdd(V8, xv, w1, acc1);
-            acc2 = @mulAdd(V8, xv, w2, acc2);
-            acc3 = @mulAdd(V8, xv, w3, acc3);
-            i += 8;
-        }
         var t0: f32 = 0.0;
         var t1: f32 = 0.0;
         var t2: f32 = 0.0;
         var t3: f32 = 0.0;
-        while (i < k) : (i += 1) {
-            const xv = x[i];
-            t0 = @mulAdd(f32, xv, to_f32(w[r0 + i]), t0);
-            t1 = @mulAdd(f32, xv, to_f32(w[r1 + i]), t1);
-            t2 = @mulAdd(f32, xv, to_f32(w[r2 + i]), t2);
-            t3 = @mulAdd(f32, xv, to_f32(w[r3 + i]), t3);
+        for (0..nb) |b| {
+            prefetch.weightBlock(w + r0, b, sparse_chunk);
+            prefetch.weightBlock(w + r1, b, sparse_chunk);
+            prefetch.weightBlock(w + r2, b, sparse_chunk);
+            prefetch.weightBlock(w + r3, b, sparse_chunk);
+            prefetch.activation(x, (b + 1) * sparse_chunk);
+            if (mask.isSparse(b)) continue;
+            const bk = b * sparse_chunk;
+            if (bk + sparse_chunk <= k) {
+                inline for (0..4) |chunk| {
+                    const i = bk + chunk * 8;
+                    const xv: V8 = x[i..][0..8].*;
+                    var w0: V8 = undefined;
+                    var w1: V8 = undefined;
+                    var w2: V8 = undefined;
+                    var w3: V8 = undefined;
+                    inline for (0..8) |idx| {
+                        w0[idx] = to_f32(w[r0 + i + idx]);
+                        w1[idx] = to_f32(w[r1 + i + idx]);
+                        w2[idx] = to_f32(w[r2 + i + idx]);
+                        w3[idx] = to_f32(w[r3 + i + idx]);
+                    }
+                    acc0 = @mulAdd(V8, xv, w0, acc0);
+                    acc1 = @mulAdd(V8, xv, w1, acc1);
+                    acc2 = @mulAdd(V8, xv, w2, acc2);
+                    acc3 = @mulAdd(V8, xv, w3, acc3);
+                }
+            } else {
+                var i: usize = bk;
+                while (i + 8 <= k) : (i += 8) {
+                    const xv: V8 = x[i..][0..8].*;
+                    var w0: V8 = undefined;
+                    var w1: V8 = undefined;
+                    var w2: V8 = undefined;
+                    var w3: V8 = undefined;
+                    inline for (0..8) |idx| {
+                        w0[idx] = to_f32(w[r0 + i + idx]);
+                        w1[idx] = to_f32(w[r1 + i + idx]);
+                        w2[idx] = to_f32(w[r2 + i + idx]);
+                        w3[idx] = to_f32(w[r3 + i + idx]);
+                    }
+                    acc0 = @mulAdd(V8, xv, w0, acc0);
+                    acc1 = @mulAdd(V8, xv, w1, acc1);
+                    acc2 = @mulAdd(V8, xv, w2, acc2);
+                    acc3 = @mulAdd(V8, xv, w3, acc3);
+                }
+                while (i < k) : (i += 1) {
+                    const xv = x[i];
+                    t0 = @mulAdd(f32, xv, to_f32(w[r0 + i]), t0);
+                    t1 = @mulAdd(f32, xv, to_f32(w[r1 + i]), t1);
+                    t2 = @mulAdd(f32, xv, to_f32(w[r2 + i]), t2);
+                    t3 = @mulAdd(f32, xv, to_f32(w[r3 + i]), t3);
+                }
+            }
         }
         y[row] = @reduce(.Add, acc0) + t0;
         y[row + 1] = @reduce(.Add, acc1) + t1;
@@ -65,46 +99,69 @@ inline fn gemvFP8Impl(comptime to_f32: *const fn (u8) callconv(.@"inline") f32, 
         var acc: V8 = v8zero;
         var tail: f32 = 0.0;
         const roff = row * k;
-        var i: usize = 0;
-        while (i + 8 <= k) {
-            if (i % sparse_chunk == 0 and i + sparse_chunk <= k and sparsity.isBlockSparse(x, i, sparse_chunk)) {
-                i += sparse_chunk;
-                continue;
+        for (0..nb) |b| {
+            prefetch.weightBlock(w + roff, b, sparse_chunk);
+            prefetch.activation(x, (b + 1) * sparse_chunk);
+            if (mask.isSparse(b)) continue;
+            const bk = b * sparse_chunk;
+            if (bk + sparse_chunk <= k) {
+                inline for (0..4) |chunk| {
+                    const i = bk + chunk * 8;
+                    const xv: V8 = x[i..][0..8].*;
+                    var wv: V8 = undefined;
+                    inline for (0..8) |idx| wv[idx] = to_f32(w[roff + i + idx]);
+                    acc = @mulAdd(V8, xv, wv, acc);
+                }
+            } else {
+                var i: usize = bk;
+                while (i + 8 <= k) : (i += 8) {
+                    const xv: V8 = x[i..][0..8].*;
+                    var wv: V8 = undefined;
+                    inline for (0..8) |idx| wv[idx] = to_f32(w[roff + i + idx]);
+                    acc = @mulAdd(V8, xv, wv, acc);
+                }
+                while (i < k) : (i += 1) tail = @mulAdd(f32, x[i], to_f32(w[roff + i]), tail);
             }
-            const xv: V8 = x[i..][0..8].*;
-            var wv: V8 = undefined;
-            inline for (0..8) |idx| {
-                wv[idx] = to_f32(w[roff + i + idx]);
-            }
-            acc = @mulAdd(V8, xv, wv, acc);
-            i += 8;
         }
-        while (i < k) : (i += 1) tail = @mulAdd(f32, x[i], to_f32(w[roff + i]), tail);
         y[row] = @reduce(.Add, acc) + tail;
     }
 }
 
-/// FP8 E4M3 encoding for 1.0: sign=0, exp=0111=7, mant=000 → 2^(7-7) * 1.0 = 1.0.
+/// FP8 E4M3 encoding for 1.0: sign=0, exp=0111=7, mant=000 -> 2^(7-7) * 1.0 = 1.0.
 const fp8_e4m3_one: u8 = 0x38;
-/// FP8 E4M3 encoding for 2.0: sign=0, exp=1000=8, mant=000 → 2^(8-7) * 1.0 = 2.0.
+/// FP8 E4M3 encoding for 2.0: sign=0, exp=1000=8, mant=000 -> 2^(8-7) * 1.0 = 2.0.
 const fp8_e4m3_two: u8 = 0x40;
-/// FP8 E4M3 encoding for 0.5: sign=0, exp=0110=6, mant=000 → 2^(6-7) * 1.0 = 0.5.
+/// FP8 E4M3 encoding for 0.5: sign=0, exp=0110=6, mant=000 -> 2^(6-7) * 1.0 = 0.5.
 const fp8_e4m3_half: u8 = 0x30;
-/// FP8 E5M2 encoding for 1.0: sign=0, exp=01111=15, mant=00 → 2^(15-15) * 1.0 = 1.0.
+/// FP8 E5M2 encoding for 1.0: sign=0, exp=01111=15, mant=00 -> 2^(15-15) * 1.0 = 1.0.
 const fp8_e5m2_one: u8 = 0x3C;
-/// FP8 E5M2 encoding for 2.0: sign=0, exp=10000=16, mant=00 → 2^(16-15) * 1.0 = 2.0.
+/// FP8 E5M2 encoding for 2.0: sign=0, exp=10000=16, mant=00 -> 2^(16-15) * 1.0 = 2.0.
 const fp8_e5m2_two: u8 = 0x40;
-/// FP8 E5M2 encoding for 0.5: sign=0, exp=01110=14, mant=00 → 2^(14-15) * 1.0 = 0.5.
+/// FP8 E5M2 encoding for 0.5: sign=0, exp=01110=14, mant=00 -> 2^(14-15) * 1.0 = 0.5.
 const fp8_e5m2_half: u8 = 0x38;
+
+/// FP8_E4M3 GEMV using a caller-computed BlockMask.
+pub fn gemvFP8_E4M3Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    gemvFP8Impl(quant.fp8e4m3ToF32, x, w, y, n, k, mask);
+}
+
+/// FP8_E5M2 GEMV using a caller-computed BlockMask.
+pub fn gemvFP8_E5M2Masked(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize, mask: *const sparsity.BlockMask) void {
+    gemvFP8Impl(quant.fp8e5m2ToF32, x, w, y, n, k, mask);
+}
 
 /// FP8_E4M3: 1 byte per element (4 exponent, 3 mantissa, bias=7).
 pub fn gemvFP8_E4M3(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    gemvFP8Impl(quant.fp8e4m3ToF32, x, w, y, n, k);
+    const nb = (k + sparse_chunk - 1) / sparse_chunk;
+    const mask = sparsity.blockMask(x, nb, sparse_chunk, k);
+    gemvFP8_E4M3Masked(x, w, y, n, k, &mask);
 }
 
 /// FP8_E5M2: 1 byte per element (5 exponent, 2 mantissa, bias=15).
 pub fn gemvFP8_E5M2(x: [*]const f32, w: [*]const u8, y: [*]f32, n: usize, k: usize) void {
-    gemvFP8Impl(quant.fp8e5m2ToF32, x, w, y, n, k);
+    const nb = (k + sparse_chunk - 1) / sparse_chunk;
+    const mask = sparsity.blockMask(x, nb, sparse_chunk, k);
+    gemvFP8_E5M2Masked(x, w, y, n, k, &mask);
 }
 
 const std = @import("std");

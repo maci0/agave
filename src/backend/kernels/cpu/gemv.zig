@@ -12,8 +12,12 @@ const quant = @import("../../../ops/quant.zig");
 // ── Activation Sparsity ────────────────────────────────────────
 /// Shared sparsity helper, extracted to a leaf module so per-format kernels
 /// can use it without importing this dispatcher back (avoids an import cycle).
-pub const sparse_threshold = @import("activation_sparsity.zig").sparse_threshold;
-pub const isBlockSparse = @import("activation_sparsity.zig").isBlockSparse;
+const sparsity = @import("activation_sparsity.zig");
+pub const sparse_threshold = sparsity.sparse_threshold;
+pub const isBlockSparse = sparsity.isBlockSparse;
+pub const BlockMask = sparsity.BlockMask;
+pub const blockMask = sparsity.blockMask;
+pub const empty_block_mask: BlockMask = .{ .bits = @splat(0), .covered = 0 };
 
 /// Weight/activation prefetch hints shared by the quantized kernels.
 pub const prefetch = @import("prefetch.zig");
@@ -33,6 +37,7 @@ const gemv_iq4 = @import("gemv_iq4.zig");
 const gemv_q_small = @import("gemv_q_small.zig");
 const gemv_tq1_0 = @import("gemv_tq1_0.zig");
 const gemv_tq2_0 = @import("gemv_tq2_0.zig");
+const gemv_iq_small = @import("gemv_iq_small.zig");
 
 // ── Re-exports for direct access ─────────────────────────────────
 pub const gemvQ4_0 = gemv_q4_0.gemvQ4_0;
@@ -55,45 +60,97 @@ pub const gemvQ5_0 = gemv_q_small.gemvQ5_0;
 pub const gemvQ2_K = gemv_q_small.gemvQ2_K;
 pub const gemvQ3_K = gemv_q_small.gemvQ3_K;
 
+pub const gemmQ4_0Rows = gemv_q4_0.gemmQ4_0Rows;
+pub const gemmQ8_0Rows = gemv_q8_0.gemmQ8_0Rows;
+pub const gemmQ4_KRows = gemv_q4_k.gemmQ4_KRows;
+pub const gemmQ5_KRows = gemv_q5_k.gemmQ5_KRows;
+pub const gemmQ6_KRows = gemv_q6_k.gemmQ6_KRows;
+
 /// Computes the byte stride of one GEMV row for a given dtype and column count.
 /// Re-exported from the quant leaf so callers keep one import path.
 pub const gemvRowBytes = quant.gemvRowBytes;
 
-/// Sequential GEMV, dispatches to the appropriate quantized kernel.
-pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n: usize, k: usize) void {
+/// Activation sparsity block size (in elements) used by `dtype`, or 0 when unused.
+pub fn maskBlockElems(dtype: DType) usize {
+    return switch (dtype) {
+        .q4_0, .q4_1, .q5_0, .q8_0, .iq4_nl, .mxfp4, .f16, .bf16, .fp8_e4m3, .fp8_e5m2 => quant.quant_block_elems,
+        .nvfp4 => quant.nvfp4_block_elems,
+        .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_xs, .tq1_0, .tq2_0, .iq3_xxs, .iq3_s, .iq2_xxs, .iq2_xs, .iq2_s, .iq1_s, .iq1_m => quant.quant_super_block_elems,
+        else => 0,
+    };
+}
+
+/// Whether `dtype` has a tiled multi-token GEMM micro-kernel.
+pub inline fn hasTiledGemm(dtype: DType) bool {
+    return switch (dtype) {
+        .q4_0, .q8_0, .q4_k, .q5_k, .q6_k => true,
+        else => false,
+    };
+}
+
+/// Dispatch tiled multi-token GEMM for `T` tokens over `n_rows` output rows.
+pub fn gemmTiledRows(
+    comptime T: usize,
+    x: [*]const f32,
+    w_data: [*]const u8,
+    dtype: DType,
+    y: [*]f32,
+    y_stride: usize,
+    n_rows: usize,
+    n_in: usize,
+) void {
     switch (dtype) {
-        .q4_0 => gemvQ4_0(x, w_data, y, n, k),
-        .q4_1 => gemvQ4_1(x, w_data, y, n, k),
-        .q5_0 => gemvQ5_0(x, w_data, y, n, k),
-        .q5_k => gemvQ5_K(x, w_data, y, n, k),
-        .q6_k => gemvQ6_K(x, w_data, y, n, k),
-        .q8_0 => gemvQ8_0(x, w_data, y, n, k),
-        .f16 => gemvF16(x, @ptrCast(@alignCast(w_data)), y, n, k),
+        .q4_0 => gemv_q4_0.gemmQ4_0Rows(T, x, w_data, y, y_stride, n_rows, n_in),
+        .q8_0 => gemv_q8_0.gemmQ8_0Rows(T, x, w_data, y, y_stride, n_rows, n_in),
+        .q4_k => gemv_q4_k.gemmQ4_KRows(T, x, w_data, y, y_stride, n_rows, n_in),
+        .q5_k => gemv_q5_k.gemmQ5_KRows(T, x, w_data, y, y_stride, n_rows, n_in),
+        .q6_k => gemv_q6_k.gemmQ6_KRows(T, x, w_data, y, y_stride, n_rows, n_in),
+        else => unreachable,
+    }
+}
+
+/// Sequential GEMV using a caller-computed activation sparsity `mask`.
+pub fn gemvSeqMasked(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n: usize, k: usize, mask: *const BlockMask) void {
+    switch (dtype) {
+        .q4_0 => gemv_q4_0.gemvQ4_0Masked(x, w_data, y, n, k, mask),
+        .q4_1 => gemv_q_small.gemvQ4_1Masked(x, w_data, y, n, k, mask),
+        .q5_0 => gemv_q_small.gemvQ5_0Masked(x, w_data, y, n, k, mask),
+        .q5_k => gemv_q5_k.gemvQ5_KMasked(x, w_data, y, n, k, mask),
+        .q6_k => gemv_q6_k.gemvQ6_KMasked(x, w_data, y, n, k, mask),
+        .q8_0 => gemv_q8_0.gemvQ8_0Masked(x, w_data, y, n, k, mask),
+        .f16 => gemv_f16.gemvF16Masked(x, @ptrCast(@alignCast(w_data)), y, n, k, mask),
         .f32 => gemvF32(x, @ptrCast(@alignCast(w_data)), y, n, k),
-        .bf16 => gemvBF16(x, w_data, y, n, k),
-        .mxfp4 => gemvMXFP4(x, w_data, y, n, k),
-        .q2_k => gemvQ2_K(x, w_data, y, n, k),
-        .q3_k => gemvQ3_K(x, w_data, y, n, k),
-        .q4_k => gemvQ4_K(x, w_data, y, n, k),
-        .iq4_nl => gemvIQ4_NL(x, w_data, y, n, k),
-        .iq4_xs => gemvIQ4_XS(x, w_data, y, n, k),
-        .fp8_e4m3 => gemvFP8_E4M3(x, w_data, y, n, k),
-        .fp8_e5m2 => gemvFP8_E5M2(x, w_data, y, n, k),
-        .nvfp4 => gemvNVFP4(x, w_data, y, n, k),
-        .tq1_0 => gemv_tq1_0.gemvTQ1_0(x, w_data, y, n, k),
-        .tq2_0 => gemv_tq2_0.gemvTQ2_0(x, w_data, y, n, k),
-        .iq3_xxs => @import("gemv_iq_small.zig").gemvIQ3_XXS(x, w_data, y, n, k),
-        .iq3_s => @import("gemv_iq_small.zig").gemvIQ3_S(x, w_data, y, n, k),
-        .iq2_xxs => @import("gemv_iq_small.zig").gemvIQ2_XXS(x, w_data, y, n, k),
-        .iq2_xs => @import("gemv_iq_small.zig").gemvIQ2_XS(x, w_data, y, n, k),
-        .iq2_s => @import("gemv_iq_small.zig").gemvIQ2_S(x, w_data, y, n, k),
-        .iq1_s => @import("gemv_iq_small.zig").gemvIQ1_S(x, w_data, y, n, k),
-        .iq1_m => @import("gemv_iq_small.zig").gemvIQ1_M(x, w_data, y, n, k),
+        .bf16 => gemv_bf16.gemvBF16Masked(x, w_data, y, n, k, mask),
+        .mxfp4 => gemv_fp4.gemvMXFP4Masked(x, w_data, y, n, k, mask),
+        .q2_k => gemv_q_small.gemvQ2_KMasked(x, w_data, y, n, k, mask),
+        .q3_k => gemv_q_small.gemvQ3_KMasked(x, w_data, y, n, k, mask),
+        .q4_k => gemv_q4_k.gemvQ4_KMasked(x, w_data, y, n, k, mask),
+        .iq4_nl => gemv_iq4.gemvIQ4_NLMasked(x, w_data, y, n, k, mask),
+        .iq4_xs => gemv_iq4.gemvIQ4_XSMasked(x, w_data, y, n, k, mask),
+        .fp8_e4m3 => gemv_fp8.gemvFP8_E4M3Masked(x, w_data, y, n, k, mask),
+        .fp8_e5m2 => gemv_fp8.gemvFP8_E5M2Masked(x, w_data, y, n, k, mask),
+        .nvfp4 => gemv_fp4.gemvNVFP4Masked(x, w_data, y, n, k, mask),
+        .tq1_0 => gemv_tq1_0.gemvTQ1_0Masked(x, w_data, y, n, k, mask),
+        .tq2_0 => gemv_tq2_0.gemvTQ2_0Masked(x, w_data, y, n, k, mask),
+        .iq3_xxs => gemv_iq_small.gemvIQ3_XXSMasked(x, w_data, y, n, k, mask),
+        .iq3_s => gemv_iq_small.gemvIQ3_SMasked(x, w_data, y, n, k, mask),
+        .iq2_xxs => gemv_iq_small.gemvIQ2_XXSMasked(x, w_data, y, n, k, mask),
+        .iq2_xs => gemv_iq_small.gemvIQ2_XSMasked(x, w_data, y, n, k, mask),
+        .iq2_s => gemv_iq_small.gemvIQ2_SMasked(x, w_data, y, n, k, mask),
+        .iq1_s => gemv_iq_small.gemvIQ1_SMasked(x, w_data, y, n, k, mask),
+        .iq1_m => gemv_iq_small.gemvIQ1_MMasked(x, w_data, y, n, k, mask),
         // No CPU kernel. Fail closed like the GPU backends instead of
         // returning fabricated logits.
         // Q5_1 only stores embedding/PLE tables (`embLookup`), never a GEMV weight.
         inline .q5_1, .mlx_q, .gptq, .awq, .hqq, .unknown => |t| @panic("CPU GEMV: no kernel for dtype " ++ @tagName(t)),
     }
+}
+
+/// Sequential GEMV, dispatches to the appropriate quantized kernel.
+pub fn gemvSeq(x: [*]const f32, w_data: [*]const u8, dtype: DType, y: [*]f32, n: usize, k: usize) void {
+    const mask_bs = maskBlockElems(dtype);
+    const mask = if (mask_bs > 0) blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k) else empty_block_mask;
+    gemvSeqMasked(x, w_data, dtype, y, n, k, &mask);
 }
 
 // ── Tests ────────────────────────────────────────────────────────

@@ -463,6 +463,15 @@ const max_deltanet_v_heads = deltanet_kernel.max_deltanet_v_heads;
 /// Minimum v-heads to parallelize DeltaNet recurrence across the thread pool.
 const deltanet_parallel_min_heads: usize = 4;
 
+/// Scale row granularity dynamically to reduce atomic work-stealing overhead
+/// while keeping >= 4 chunks per thread for load balance.
+fn dynamicParallelGrain(total: usize, n_workers: usize) usize {
+    const n_threads = n_workers + 1;
+    const raw = total / (4 * n_threads);
+    const aligned = (raw / 4) * 4;
+    return @max(parallel_grain, aligned);
+}
+
 /// CPU backend with SIMD-optimized compute kernels.
 /// Provides fallback implementations for all backend operations using
 /// 8-wide SIMD vectors (V8) where beneficial. Supports all DType
@@ -498,6 +507,11 @@ pub const CpuBackend = struct {
             if (n >= parallel_min_rows) {
                 const rb = gemvRowBytes(w.dtype, k);
                 if (rb > 0 and n *| rb >= parallel_min_weight_bytes) {
+                    const mask_bs = gemv_kernel.maskBlockElems(w.dtype);
+                    const mask = if (mask_bs > 0)
+                        gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
+                    else
+                        gemv_kernel.empty_block_mask;
                     var ctx = GemvCtx{
                         .x = x,
                         .w_data = w.data,
@@ -505,8 +519,9 @@ pub const CpuBackend = struct {
                         .k = k,
                         .row_bytes = rb,
                         .dtype = w.dtype,
+                        .mask = &mask,
                     };
-                    pool.parallelFor(n, parallel_grain, @ptrCast(&ctx), GemvCtx.work);
+                    pool.parallelFor(n, dynamicParallelGrain(n, pool.n_workers), @ptrCast(&ctx), GemvCtx.work);
                     return;
                 }
             }
@@ -522,12 +537,13 @@ pub const CpuBackend = struct {
         k: usize,
         row_bytes: usize,
         dtype: DType,
+        mask: *const gemv_kernel.BlockMask,
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const GemvCtx = @ptrCast(@alignCast(ctx_ptr));
             const n_rows = end - start;
             const w_off = ctx.w_data + start * ctx.row_bytes;
-            gemv_kernel.gemvSeq(ctx.x, w_off, ctx.dtype, ctx.y + start, n_rows, ctx.k);
+            gemv_kernel.gemvSeqMasked(ctx.x, w_off, ctx.dtype, ctx.y + start, n_rows, ctx.k, ctx.mask);
         }
     };
 
@@ -882,14 +898,63 @@ pub const CpuBackend = struct {
     };
 
     /// AWQ INT4 GEMV with thread pool parallelism.
-    pub fn gemvAwq(_: *CpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+    pub fn gemvAwq(self: *CpuBackend, x: [*]const f32, qweight: [*]const u32, scales: [*]const u16, qzeros: [*]const u32, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        if (self.pool) |pool| {
+            if (n % 8 == 0 and n >= parallel_min_rows and n *| k >= parallel_min_elements) {
+                const n_chunks = n / 8;
+                const chunk_grain = @max(@as(usize, 2), dynamicParallelGrain(n_chunks, pool.n_workers));
+                var ctx = AwqCtx{ .x = x, .qw = qweight, .scales = scales, .qzeros = qzeros, .y = y, .n = n, .k = k, .gs = group_size };
+                pool.parallelFor(n_chunks, chunk_grain, @ptrCast(&ctx), AwqCtx.work);
+                return;
+            }
+        }
         awq_ops.awqGemv(x, qweight, scales, qzeros, y, n, k, group_size);
     }
 
+    const AwqCtx = struct {
+        x: [*]const f32,
+        qw: [*]const u32,
+        scales: [*]const u16,
+        qzeros: [*]const u32,
+        y: [*]f32,
+        n: usize,
+        k: usize,
+        gs: u32,
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const AwqCtx = @ptrCast(@alignCast(ctx_ptr));
+            awq_ops.awqGemvRows(ctx.x, ctx.qw, ctx.scales, ctx.qzeros, ctx.y, start * 8, (end - start) * 8, ctx.n, ctx.k, ctx.gs);
+        }
+    };
+
     /// HQQ (Half-Quadratic Quantization) GEMV: y = HQQ_dequant(w_q, scale, zero) @ x.
-    pub fn gemvHqq(_: *CpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
-        hqq_ops.hqqGemv(x, w_q, @ptrCast(@alignCast(scale)), @ptrCast(@alignCast(zero)), y, n, k, group_size);
+    pub fn gemvHqq(self: *CpuBackend, x: [*]const f32, w_q: [*]const u8, scale: [*]const u8, zero: [*]const u8, y: [*]f32, n: usize, k: usize, group_size: u32) void {
+        const s16: [*]const u16 = @ptrCast(@alignCast(scale));
+        const z16: [*]const u16 = @ptrCast(@alignCast(zero));
+        if (self.pool) |pool| {
+            if (n >= parallel_min_rows and n *| k >= parallel_min_elements) {
+                var ctx = HqqCtx{ .x = x, .w_q = w_q, .scale = s16, .zero = z16, .y = y, .k = k, .gs = group_size };
+                pool.parallelFor(n, dynamicParallelGrain(n, pool.n_workers), @ptrCast(&ctx), HqqCtx.work);
+                return;
+            }
+        }
+        hqq_ops.hqqGemv(x, w_q, s16, z16, y, n, k, group_size);
     }
+
+    const HqqCtx = struct {
+        x: [*]const f32,
+        w_q: [*]const u8,
+        scale: [*]const u16,
+        zero: [*]const u16,
+        y: [*]f32,
+        k: usize,
+        gs: u32,
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const HqqCtx = @ptrCast(@alignCast(ctx_ptr));
+            hqq_ops.hqqGemvRows(ctx.x, ctx.w_q, ctx.scale, ctx.zero, ctx.y, start, end - start, ctx.k, ctx.gs);
+        }
+    };
 
     /// Batched GEMV, fuses all ops into a single parallelFor to minimize
     /// thread wake/sleep overhead (~250 GEMV dispatches per token).
@@ -911,14 +976,20 @@ pub const CpuBackend = struct {
             }
 
             if (all_same and total_n >= parallel_min_rows and total_n *| @as(usize, @intCast(rb)) >= parallel_min_weight_bytes) {
+                const mask_bs = gemv_kernel.maskBlockElems(dtype);
+                const mask = if (mask_bs > 0)
+                    gemv_kernel.blockMask(x, (k + mask_bs - 1) / mask_bs, mask_bs, k)
+                else
+                    gemv_kernel.empty_block_mask;
                 var ctx = GemvMultiCtx{
                     .x = x,
                     .k = k,
                     .row_bytes = rb,
                     .dtype = dtype,
                     .ops = ops,
+                    .mask = &mask,
                 };
-                pool.parallelFor(total_n, parallel_grain, @ptrCast(&ctx), GemvMultiCtx.work);
+                pool.parallelFor(total_n, dynamicParallelGrain(total_n, pool.n_workers), @ptrCast(&ctx), GemvMultiCtx.work);
                 return;
             }
         }
@@ -940,6 +1011,7 @@ pub const CpuBackend = struct {
         row_bytes: usize,
         dtype: DType,
         ops: []const backend_mod.GemvOp,
+        mask: *const gemv_kernel.BlockMask,
 
         fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
             const ctx: *const GemvMultiCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -953,7 +1025,7 @@ pub const CpuBackend = struct {
                     const local_end = if (end < op_end) end - pos else op.n;
                     const n_rows = local_end - local_start;
                     const w_off = op.w.data + local_start * ctx.row_bytes;
-                    gemv_kernel.gemvSeq(ctx.x, w_off, ctx.dtype, op.y + local_start, n_rows, ctx.k);
+                    gemv_kernel.gemvSeqMasked(ctx.x, w_off, ctx.dtype, op.y + local_start, n_rows, ctx.k, ctx.mask);
                 }
                 pos = op_end;
                 if (pos >= end) break;
@@ -961,15 +1033,78 @@ pub const CpuBackend = struct {
         }
     };
 
-    /// GEMM: Y[n_tok × n_out] = X[n_tok × n_in] @ W[n_out × n_in]^T.
-    /// Each token's GEMV dispatches through the thread pool for parallelism.
+    /// Context for single-barrier tiled quantized GEMM over output row slices.
+    const GemmTiledCtx = struct {
+        x: [*]const f32,
+        w_data: [*]const u8,
+        y: [*]f32,
+        n_tok: usize,
+        n_out: usize,
+        n_in: usize,
+        row_bytes: usize,
+        dtype: DType,
+
+        fn runSlice(ctx: *const GemmTiledCtx, start: usize, end: usize) void {
+            const n_rows = end - start;
+            const w_off = ctx.w_data + start * ctx.row_bytes;
+            var t: usize = 0;
+            while (t + 4 <= ctx.n_tok) : (t += 4) {
+                gemv_kernel.gemmTiledRows(4, ctx.x + t * ctx.n_in, w_off, ctx.dtype, ctx.y + t * ctx.n_out + start, ctx.n_out, n_rows, ctx.n_in);
+            }
+            const rem = ctx.n_tok - t;
+            switch (rem) {
+                0 => {},
+                1 => gemv_kernel.gemmTiledRows(1, ctx.x + t * ctx.n_in, w_off, ctx.dtype, ctx.y + t * ctx.n_out + start, ctx.n_out, n_rows, ctx.n_in),
+                2 => gemv_kernel.gemmTiledRows(2, ctx.x + t * ctx.n_in, w_off, ctx.dtype, ctx.y + t * ctx.n_out + start, ctx.n_out, n_rows, ctx.n_in),
+                3 => gemv_kernel.gemmTiledRows(3, ctx.x + t * ctx.n_in, w_off, ctx.dtype, ctx.y + t * ctx.n_out + start, ctx.n_out, n_rows, ctx.n_in),
+                else => unreachable,
+            }
+        }
+
+        fn work(ctx_ptr: *anyopaque, start: usize, end: usize) void {
+            const ctx: *const GemmTiledCtx = @ptrCast(@alignCast(ctx_ptr));
+            ctx.runSlice(start, end);
+        }
+    };
+
+    /// GEMM: Y[n_tok x n_out] = X[n_tok x n_in] @ W[n_out x n_in]^T.
+    /// Uses Accelerate SGEMM for F32 on macOS, tiled multi-token micro-kernels
+    /// (single parallelFor barrier) for q4_0/q8_0/q4_k/q5_k/q6_k, and gemv otherwise.
     pub fn gemm(self: *CpuBackend, x: [*]const f32, w: TensorData, y: [*]f32, n_tok: usize, n_out: usize, n_in: usize) void {
-        // Accelerate.framework: full SGEMM for F32 weights (AMX-accelerated, ~4× faster)
+        if (n_tok == 0 or n_out == 0 or n_in == 0) return;
+        // Accelerate.framework: full SGEMM for F32 weights (AMX-accelerated, ~4x faster)
         // Only available when Metal/Accelerate is linked (enable_metal controls this).
         if (comptime builtin.target.os.tag == .macos and build_options.enable_metal) {
             if (w.dtype == .f32) {
                 const accel = @import("accelerate.zig");
                 accel.sgemm(n_tok, n_out, n_in, x, @ptrCast(@alignCast(w.data)), y);
+                return;
+            }
+        }
+        if (n_tok == 1) {
+            self.gemv(x, w, y, n_out, n_in);
+            return;
+        }
+        if (gemv_kernel.hasTiledGemm(w.dtype)) {
+            const rb = gemvRowBytes(w.dtype, n_in);
+            if (rb > 0) {
+                var ctx = GemmTiledCtx{
+                    .x = x,
+                    .w_data = w.data,
+                    .y = y,
+                    .n_tok = n_tok,
+                    .n_out = n_out,
+                    .n_in = n_in,
+                    .row_bytes = rb,
+                    .dtype = w.dtype,
+                };
+                if (self.pool) |pool| {
+                    if (n_out >= parallel_min_rows and n_tok *| (n_out *| rb) >= parallel_min_weight_bytes) {
+                        pool.parallelFor(n_out, dynamicParallelGrain(n_out, pool.n_workers), @ptrCast(&ctx), GemmTiledCtx.work);
+                        return;
+                    }
+                }
+                ctx.runSlice(0, n_out);
                 return;
             }
         }
@@ -1005,61 +1140,60 @@ pub const CpuBackend = struct {
             kv_quant.kvStore(kv_values.ptr + dst_byte_v, v + src_off, kvd, kv_type_v);
         }
 
-        // Per-token causal attention using decode sdpa's parallel head dispatch
-        if (kv_type_k == .f32 and kv_type_v == .f32) {
-            const f32_keys: [*]const f32 = @ptrCast(@alignCast(kv_keys.ptr));
-            const f32_values: [*]const f32 = @ptrCast(@alignCast(kv_values.ptr));
-            for (0..n_tok) |t| {
-                const sl = prev_len + t + 1;
-                const n_h_hd = nh * hd;
-                const q_off = t * n_h_hd;
-                const out_off = q_off;
-                if (self.pool) |pool| {
-                    if (nh >= sdpa_parallel_min_heads and nh *| sl >= sdpa_parallel_min_elems) {
-                        var ctx = SdpaF32Ctx{
-                            .q = q + q_off,
-                            .keys = f32_keys,
-                            .values = f32_values,
-                            .output = output + out_off,
-                            .nh = nh,
-                            .nkv = nkv,
-                            .hd = hd,
-                            .sl = sl,
-                            .scale = scale,
-                        };
-                        pool.parallelFor(nh, 1, @ptrCast(&ctx), SdpaF32Ctx.work);
-                        continue;
+        // Single pool barrier across all (token, query_head) pairs.
+        const total_tasks = n_tok * nh;
+        const max_sl = prev_len + n_tok;
+        const use_pool = if (self.pool) |_| (total_tasks >= sdpa_parallel_min_heads and total_tasks *| max_sl >= sdpa_parallel_min_elems) else false;
+        const PrefillCtx = struct {
+            q: [*]const f32,
+            keys: [*]const u8,
+            values: [*]const u8,
+            output: [*]f32,
+            nh: usize,
+            nkv: usize,
+            hd: usize,
+            prev_len: usize,
+            scale: f32,
+            kv_type_k: KvQuantType,
+            kv_type_v: KvQuantType,
+            is_f32: bool,
+
+            fn work(raw: *anyopaque, start: usize, end: usize) void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const n_h_hd = c.nh * c.hd;
+                for (start..end) |idx| {
+                    const t = idx / c.nh;
+                    const h = idx % c.nh;
+                    const sl = c.prev_len + t + 1;
+                    const off = t * n_h_hd;
+                    if (c.is_f32) {
+                        const fk: [*]const f32 = @ptrCast(@alignCast(c.keys));
+                        const fv: [*]const f32 = @ptrCast(@alignCast(c.values));
+                        sdpa_kernel.sdpaHead(c.q + off, fk, fv, c.output + off, h, c.nh, c.nkv, c.hd, sl, c.scale);
+                    } else {
+                        sdpa_kernel.sdpaQuantHead(c.q + off, c.keys, c.values, c.output + off, h, c.nh, c.nkv, c.hd, sl, c.scale, c.kv_type_k, c.kv_type_v);
                     }
                 }
-                sdpa_kernel.sdpaHeads(q + q_off, f32_keys, f32_values, output + out_off, nh, nkv, hd, sl, scale);
             }
+        };
+        var ctx = PrefillCtx{
+            .q = q,
+            .keys = kv_keys.ptr,
+            .values = kv_values.ptr,
+            .output = output,
+            .nh = nh,
+            .nkv = nkv,
+            .hd = hd,
+            .prev_len = prev_len,
+            .scale = scale,
+            .kv_type_k = kv_type_k,
+            .kv_type_v = kv_type_v,
+            .is_f32 = kv_type_k == .f32 and kv_type_v == .f32,
+        };
+        if (use_pool) {
+            self.pool.?.parallelForExact(total_tasks, 1, @ptrCast(&ctx), PrefillCtx.work);
         } else {
-            for (0..n_tok) |t| {
-                const sl = prev_len + t + 1;
-                const n_h_hd2 = nh * hd;
-                const q_off = t * n_h_hd2;
-                const out_off = q_off;
-                if (self.pool) |pool| {
-                    if (nh >= sdpa_parallel_min_heads and nh *| sl >= sdpa_parallel_min_elems) {
-                        var ctx = SdpaQuantCtx{
-                            .q = q + q_off,
-                            .keys = kv_keys.ptr,
-                            .values = kv_values.ptr,
-                            .output = output + out_off,
-                            .nh = nh,
-                            .nkv = nkv,
-                            .hd = hd,
-                            .sl = sl,
-                            .scale = scale,
-                            .kv_type_k = kv_type_k,
-                            .kv_type_v = kv_type_v,
-                        };
-                        pool.parallelFor(nh, 1, @ptrCast(&ctx), SdpaQuantCtx.work);
-                        continue;
-                    }
-                }
-                sdpa_kernel.sdpaQuantHeads(q + q_off, kv_keys.ptr, kv_values.ptr, output + out_off, nh, nkv, hd, sl, scale, kv_type_k, kv_type_v);
-            }
+            PrefillCtx.work(@ptrCast(&ctx), 0, total_tasks);
         }
     }
 
@@ -1286,7 +1420,76 @@ pub const CpuBackend = struct {
 
     /// Tree-masked SDPA for DDTree speculative decoding verification.
     /// Processes n_nodes tree queries against shared prefix KV + masked tree KV.
-    pub fn sdpaTree(_: *CpuBackend, q_all: [*]const f32, prefix_keys: [*]const u8, prefix_values: [*]const u8, tree_keys: [*]const f32, tree_values: [*]const f32, output: [*]f32, ancestor_masks: [*]const [8]u64, nh: usize, nkv: usize, hd: usize, prefix_len: usize, n_nodes: u32, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
+    pub fn sdpaTree(self: *CpuBackend, q_all: [*]const f32, prefix_keys: [*]const u8, prefix_values: [*]const u8, tree_keys: [*]const f32, tree_values: [*]const f32, output: [*]f32, ancestor_masks: [*]const [8]u64, nh: usize, nkv: usize, hd: usize, prefix_len: usize, n_nodes: u32, scale: f32, kv_type_k: KvQuantType, kv_type_v: KvQuantType) void {
+        const total: usize = @as(usize, n_nodes) * nh;
+        if (self.pool) |pool| {
+            if (total >= sdpa_parallel_min_heads and total *| (prefix_len + n_nodes) >= sdpa_parallel_min_elems) {
+                if (hd > sdpa_tree_kernel.max_head_dim) @panic("CPU tree SDPA: hd exceeds max_head_dim");
+                if (n_nodes > sdpa_tree_kernel.max_tree_nodes) @panic("CPU tree SDPA: n_nodes exceeds max_tree_nodes");
+                if (prefix_len + n_nodes > sdpa_tree_kernel.max_sdpa_seq_len) @panic("CPU tree SDPA: prefix_len + n_nodes exceeds max_sdpa_seq_len");
+                const TreeCtx = struct {
+                    q_all: [*]const f32,
+                    prefix_keys: [*]const u8,
+                    prefix_values: [*]const u8,
+                    tree_keys: [*]const f32,
+                    tree_values: [*]const f32,
+                    output: [*]f32,
+                    ancestor_masks: [*]const [8]u64,
+                    nh: usize,
+                    nkv: usize,
+                    hd: usize,
+                    prefix_len: usize,
+                    n_nodes: u32,
+                    scale: f32,
+                    kv_type_k: KvQuantType,
+                    kv_type_v: KvQuantType,
+
+                    fn work(raw: *anyopaque, start: usize, end: usize) void {
+                        const c: *@This() = @ptrCast(@alignCast(raw));
+                        for (start..end) |idx| {
+                            sdpa_tree_kernel.sdpaTreeNodeHead(
+                                c.q_all,
+                                c.prefix_keys,
+                                c.prefix_values,
+                                c.tree_keys,
+                                c.tree_values,
+                                c.output,
+                                c.ancestor_masks,
+                                idx / c.nh,
+                                idx % c.nh,
+                                c.nh,
+                                c.nkv,
+                                c.hd,
+                                c.prefix_len,
+                                c.n_nodes,
+                                c.scale,
+                                c.kv_type_k,
+                                c.kv_type_v,
+                            );
+                        }
+                    }
+                };
+                var ctx = TreeCtx{
+                    .q_all = q_all,
+                    .prefix_keys = prefix_keys,
+                    .prefix_values = prefix_values,
+                    .tree_keys = tree_keys,
+                    .tree_values = tree_values,
+                    .output = output,
+                    .ancestor_masks = ancestor_masks,
+                    .nh = nh,
+                    .nkv = nkv,
+                    .hd = hd,
+                    .prefix_len = prefix_len,
+                    .n_nodes = n_nodes,
+                    .scale = scale,
+                    .kv_type_k = kv_type_k,
+                    .kv_type_v = kv_type_v,
+                };
+                pool.parallelForExact(total, 1, @ptrCast(&ctx), TreeCtx.work);
+                return;
+            }
+        }
         sdpa_tree_kernel.sdpaTree(q_all, prefix_keys, prefix_values, tree_keys, tree_values, output, ancestor_masks, nh, nkv, hd, prefix_len, n_nodes, scale, kv_type_k, kv_type_v);
     }
 

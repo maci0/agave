@@ -7058,7 +7058,7 @@ test "fuzz: main.zig pure functions" {
 
 // Upper bound on one kernel source file the import-direction guard reads.
 // A guard against scanning an unrelated file, not a size these files reach.
-const kernel_src_max_bytes = 128 * 1024;
+const kernel_src_max_bytes = 256 * 1024;
 
 // The CPU kernels are the bottom of the compute stack. Importing
 // `backend/backend.zig` from one of them (even for a block-layout constant)
