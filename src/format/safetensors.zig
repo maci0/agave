@@ -2197,17 +2197,7 @@ fn skipValue(json: []const u8, start_pos: usize) !usize {
     var i = skipWs(json, start_pos);
     if (i >= json.len) return error.JsonUnexpected;
     switch (json[i]) {
-        '"' => {
-            i += 1;
-            while (i < json.len and json[i] != '"') {
-                if (json[i] == '\\') {
-                    i += 1;
-                    if (i >= json.len) return error.JsonUnterminated;
-                }
-                i += 1;
-            }
-            return if (i < json.len) i + 1 else error.JsonUnterminated;
-        },
+        '"' => return (try parseString(json, i)).next,
         '{', '[' => {
             const open = json[i];
             const close: u8 = if (open == '{') '}' else ']';
@@ -2220,15 +2210,8 @@ fn skipValue(json: []const u8, start_pos: usize) !usize {
                 } else if (json[i] == close) {
                     depth -= 1;
                 } else if (json[i] == '"') {
-                    i += 1;
-                    while (i < json.len and json[i] != '"') {
-                        if (json[i] == '\\') {
-                            i += 1;
-                            if (i >= json.len) return error.JsonUnterminated;
-                        }
-                        i += 1;
-                    }
-                    if (i >= json.len) return error.JsonUnterminated;
+                    // parseString returns one past the closing quote; loop increment advances to it.
+                    i = (try parseString(json, i)).next - 1;
                 }
             }
             return i;

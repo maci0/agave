@@ -857,8 +857,7 @@ pub const DFlash2Model = struct {
         const bc = try self.tensor(&.{"candidate_selector.successor_codebook"}, 0, "successor_codebook");
 
         // Path walk: score adjacent edges, pick greedily or sample at T > 0.
-        // (Inline rather than via spec/dflash2.selectPath: quantized codebook
-        // rows must dequantize through the format-aware helper.)
+        // (Inlined so quantized codebook rows dequantize via codebookRow.)
         var pred = anchor;
         for (0..@as(usize, gamma)) |t| {
             try self.codebookRow(ac, pred, self.sel_a_row);

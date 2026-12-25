@@ -936,16 +936,11 @@ pub const BpeTokenizer = struct {
         return out[0..n];
     }
 
-    /// Load vocabulary and merge rules from GGUF-embedded tokenizer data.
-    pub fn loadFromGGUF(self: *BpeTokenizer, vocab: []const []const u8, merges: []const []const u8, eos_id: u32) LoadError!void {
-        self.eos_token_id = eos_id;
-        // Reject vocab/merge counts that overflow u32 (token IDs are u32).
-        const vocab_len: u32 = std.math.cast(u32, vocab.len) orelse return error.VocabTooLarge;
-        const merges_len: u32 = std.math.cast(u32, merges.len) orelse return error.VocabTooLarge;
+    /// Populate vocab maps and special-token tables from a GGUF vocabulary slice.
+    fn loadGgufVocab(self: *BpeTokenizer, vocab: []const []const u8, vocab_len: u32, comptime log_chatml: bool) Allocator.Error!usize {
         // Pre-allocate maps to avoid repeated rehashing during bulk insert.
         try self.token_to_id.ensureTotalCapacity(vocab_len);
         try self.id_to_token.ensureTotalCapacity(self.allocator, vocab.len);
-        try self.merge_map.ensureTotalCapacity(merges_len);
         var special_count: usize = 0;
         for (vocab, 0..) |tok, i| {
             const id: u32 = std.math.cast(u32, i) orelse break;
@@ -956,7 +951,7 @@ pub const BpeTokenizer = struct {
                 (tok[0] == '[' and tok[tok.len - 1] == ']')))
             {
                 special_count += 1;
-                if (std.mem.find(u8, tok, "im_start") != null or std.mem.find(u8, tok, "im_end") != null) {
+                if (log_chatml and (std.mem.find(u8, tok, "im_start") != null or std.mem.find(u8, tok, "im_end") != null)) {
                     std.log.info("[bpe] Found ChatML special token: '{s}' = {}", .{ tok, i });
                 }
                 try self.registerSpecial(owned_tok, id);
@@ -964,6 +959,17 @@ pub const BpeTokenizer = struct {
         }
         self.sortSpecialList();
         self.vocab_size = vocab_len;
+        return special_count;
+    }
+
+    /// Load vocabulary and merge rules from GGUF-embedded tokenizer data.
+    pub fn loadFromGGUF(self: *BpeTokenizer, vocab: []const []const u8, merges: []const []const u8, eos_id: u32) LoadError!void {
+        self.eos_token_id = eos_id;
+        // Reject vocab/merge counts that overflow u32 (token IDs are u32).
+        const vocab_len: u32 = std.math.cast(u32, vocab.len) orelse return error.VocabTooLarge;
+        const merges_len: u32 = std.math.cast(u32, merges.len) orelse return error.VocabTooLarge;
+        try self.merge_map.ensureTotalCapacity(merges_len);
+        const special_count = try self.loadGgufVocab(vocab, vocab_len, true);
         std.log.info("[bpe] Loaded {} special tokens from GGUF vocab. Token 10='{s}', Token 11='{s}'", .{ special_count, if (10 < self.id_to_token.items.len) self.id_to_token.items[10] else "", if (11 < self.id_to_token.items.len) self.id_to_token.items[11] else "" });
         var priority: u32 = 0;
         for (merges) |merge_line| {
@@ -997,24 +1003,7 @@ pub const BpeTokenizer = struct {
         if (vocab.len == 0) return error.EmptyVocab;
         // Reject vocab counts that overflow u32 (token IDs are u32).
         const vocab_len: u32 = std.math.cast(u32, vocab.len) orelse return error.VocabTooLarge;
-        // Pre-allocate maps to avoid repeated rehashing during bulk insert.
-        try self.token_to_id.ensureTotalCapacity(vocab_len);
-        try self.id_to_token.ensureTotalCapacity(self.allocator, vocab.len);
-        var special_count: usize = 0;
-        for (vocab, 0..) |tok, i| {
-            const id: u32 = std.math.cast(u32, i) orelse break;
-            const owned_tok = try self.own(tok);
-            try self.token_to_id.put(owned_tok, id);
-            try self.id_to_token.append(self.allocator, owned_tok);
-            if (tok.len > 0 and ((tok[0] == '<' and tok[tok.len - 1] == '>') or
-                (tok[0] == '[' and tok[tok.len - 1] == ']')))
-            {
-                special_count += 1;
-                try self.registerSpecial(owned_tok, id);
-            }
-        }
-        self.sortSpecialList();
-        self.vocab_size = vocab_len;
+        const special_count = try self.loadGgufVocab(vocab, vocab_len, false);
         self.unk_token_id = self.token_to_id.get("<unk>") orelse 0;
         try self.spm_trie.build(self.allocator, self.id_to_token.items, &self.token_to_id);
         std.log.info("[bpe] Loaded {} special tokens from GGUF vocab (SPM mode)", .{special_count});

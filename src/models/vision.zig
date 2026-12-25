@@ -934,34 +934,7 @@ pub const VisionEncoder = struct {
         const fd: usize = self.ffn_dim;
 
         // ── 1. Pre-attention LayerNorm ───────────────────────────
-        const ln1_w = self.blockTensor(bi, "ln1.weight") orelse return error.MissingTensor;
-        const ln1_ptr = try self.normAsF32(ln1_w, ed);
-        const ln1_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "ln1.bias")) |bt| try self.tensorAsF32(bt) else null
-        else
-            null;
-
-        for (0..np) |p| {
-            const base = p * ed;
-            if (ln1_bias) |bias| {
-                layerNormCpu(
-                    self.hidden[base..][0..ed],
-                    self.norm_buf[base..][0..ed],
-                    ln1_ptr,
-                    bias,
-                    ed,
-                    self.norm_eps,
-                );
-            } else {
-                rmsNormCpu(
-                    self.hidden[base..][0..ed],
-                    self.norm_buf[base..][0..ed],
-                    ln1_ptr,
-                    ed,
-                    self.norm_eps,
-                );
-            }
-        }
+        try self.normRows(bi, "ln1.weight", "ln1.bias", np, ed);
 
         // ── 2. Q/K/V projections ────────────────────────────────
         if (self.fused_qkv) {
@@ -970,23 +943,16 @@ pub const VisionEncoder = struct {
             // ffn_up is [np * ffn_dim], and validateDims guarantees ffn_dim >= 3*embd_dim.
             std.debug.assert(self.ffn_dim >= 3 * self.embd_dim);
             const qkv_w = self.blockTensor(bi, "attn_qkv.weight") orelse return error.MissingTensor;
-            const qkv_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_qkv.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
+            const qkv_bias = try self.optBias(bi, "attn_qkv.bias");
 
             const qkv_dim = 3 * ed;
             self.batchGemm(self.norm_buf.ptr, qkv_w, self.ffn_up.ptr, np, qkv_dim, ed);
+            addBiasRows(self.ffn_up, qkv_bias, np, qkv_dim);
 
-            // Add bias and scatter into Q, K, V buffers
+            // Scatter into Q, K, V buffers
             for (0..np) |p| {
                 const qkv_base = p * qkv_dim;
                 const base = p * ed;
-                if (qkv_bias) |bias| {
-                    for (0..qkv_dim) |d| {
-                        self.ffn_up[qkv_base + d] += bias[d];
-                    }
-                }
                 @memcpy(self.q_buf[base..][0..ed], self.ffn_up[qkv_base..][0..ed]);
                 @memcpy(self.k_buf[base..][0..ed], self.ffn_up[qkv_base + ed ..][0..ed]);
                 @memcpy(self.v_buf[base..][0..ed], self.ffn_up[qkv_base + 2 * ed ..][0..ed]);
@@ -999,35 +965,17 @@ pub const VisionEncoder = struct {
             const kw = self.blockTensor(bi, "attn_k.weight") orelse return error.MissingTensor;
             const vw = self.blockTensor(bi, "attn_v.weight") orelse return error.MissingTensor;
 
-            const q_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_q.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
-            const k_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_k.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
-            const v_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "attn_v.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
+            const q_bias = try self.optBias(bi, "attn_q.bias");
+            const k_bias = try self.optBias(bi, "attn_k.bias");
+            const v_bias = try self.optBias(bi, "attn_v.bias");
 
             self.batchGemm(self.norm_buf.ptr, qw, self.q_buf.ptr, np, ed, ed);
             self.batchGemm(self.norm_buf.ptr, kw, self.k_buf.ptr, np, ed, ed);
             self.batchGemm(self.norm_buf.ptr, vw, self.v_buf.ptr, np, ed, ed);
 
-            if (q_bias) |bias| for (0..np) |p| {
-                const base = p * ed;
-                for (0..ed) |d| self.q_buf[base + d] += bias[d];
-            };
-            if (k_bias) |bias| for (0..np) |p| {
-                const base = p * ed;
-                for (0..ed) |d| self.k_buf[base + d] += bias[d];
-            };
-            if (v_bias) |bias| for (0..np) |p| {
-                const base = p * ed;
-                for (0..ed) |d| self.v_buf[base + d] += bias[d];
-            };
+            addBiasRows(self.q_buf, q_bias, np, ed);
+            addBiasRows(self.k_buf, k_bias, np, ed);
+            addBiasRows(self.v_buf, v_bias, np, ed);
         }
 
         // ── 3. Per-head QK RMSNorm (Gemma4 only) ────────────────
@@ -1074,61 +1022,16 @@ pub const VisionEncoder = struct {
 
         // ── 5. Output projection (batched across all patches) ───
         const ow = self.blockTensor(bi, "attn_out.weight") orelse return error.MissingTensor;
-        const out_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "attn_out.bias")) |bt| try self.tensorAsF32(bt) else null
-        else
-            null;
+        const out_bias = try self.optBias(bi, "attn_out.bias");
 
         self.batchGemm(self.attn_out.ptr, ow, self.ffn_down.ptr, np, ed, ed);
-        if (out_bias) |bias| for (0..np) |p| {
-            const base = p * ed;
-            for (0..ed) |d| self.ffn_down[base + d] += bias[d];
-        };
+        addBiasRows(self.ffn_down, out_bias, np, ed);
 
         // ── 6. Post-attention RMSNorm + residual ────────────────
-        if (self.has_post_norms) {
-            const post_attn_t = self.blockTensor(bi, "attn_post_norm.weight");
-            if (post_attn_t) |pan| {
-                const pan_ptr = try self.normAsF32(pan, ed);
-                for (0..np) |p| {
-                    const base = p * ed;
-                    rmsNormInPlace(self.ffn_down[base..][0..ed], pan_ptr, ed, self.norm_eps);
-                }
-            }
-        }
-        for (0..np * ed) |i| {
-            self.hidden[i] += self.ffn_down[i];
-        }
+        try self.postNormAndAdd(bi, "attn_post_norm.weight", np, ed);
 
         // ── 7. Pre-FFN LayerNorm ────────────────────────────────
-        const ln2_w = self.blockTensor(bi, "ln2.weight") orelse return error.MissingTensor;
-        const ln2_ptr = try self.normAsF32(ln2_w, ed);
-        const ln2_bias: ?[*]const f32 = if (self.has_bias)
-            if (self.blockTensor(bi, "ln2.bias")) |bt| try self.tensorAsF32(bt) else null
-        else
-            null;
-
-        for (0..np) |p| {
-            const base = p * ed;
-            if (ln2_bias) |bias| {
-                layerNormCpu(
-                    self.hidden[base..][0..ed],
-                    self.norm_buf[base..][0..ed],
-                    ln2_ptr,
-                    bias,
-                    ed,
-                    self.norm_eps,
-                );
-            } else {
-                rmsNormCpu(
-                    self.hidden[base..][0..ed],
-                    self.norm_buf[base..][0..ed],
-                    ln2_ptr,
-                    ed,
-                    self.norm_eps,
-                );
-            }
-        }
+        try self.normRows(bi, "ln2.weight", "ln2.bias", np, ed);
 
         // ── 8. FFN ──────────────────────────────────────────────
         if (self.ffn_has_gate) {
@@ -1154,46 +1057,64 @@ pub const VisionEncoder = struct {
             const uw = self.blockTensor(bi, "ffn_up.weight") orelse return error.MissingTensor;
             const dw = self.blockTensor(bi, "ffn_down.weight") orelse return error.MissingTensor;
 
-            const up_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "ffn_up.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
-            const down_bias: ?[*]const f32 = if (self.has_bias)
-                if (self.blockTensor(bi, "ffn_down.bias")) |bt| try self.tensorAsF32(bt) else null
-            else
-                null;
+            const up_bias = try self.optBias(bi, "ffn_up.bias");
+            const down_bias = try self.optBias(bi, "ffn_down.bias");
 
             self.batchGemm(self.norm_buf.ptr, uw, self.ffn_up.ptr, np, fd, ed);
-            if (up_bias) |bias| for (0..np) |p| {
-                const ff_base = p * fd;
-                for (0..fd) |d| self.ffn_up[ff_base + d] += bias[d];
-            };
+            addBiasRows(self.ffn_up, up_bias, np, fd);
 
             // GELU activation in-place (all patches contiguous)
             geluInPlace(self.ffn_up[0 .. np * fd]);
 
             // Down projection (batched)
             self.batchGemm(self.ffn_up.ptr, dw, self.ffn_down.ptr, np, ed, fd);
-            if (down_bias) |bias| for (0..np) |p| {
-                const in_base = p * ed;
-                for (0..ed) |d| self.ffn_down[in_base + d] += bias[d];
-            };
+            addBiasRows(self.ffn_down, down_bias, np, ed);
         }
 
         // ── 9. Post-FFN RMSNorm + residual ──────────────────────
-        if (self.has_post_norms) {
-            const post_ffn_t = self.blockTensor(bi, "ffn_post_norm.weight");
-            if (post_ffn_t) |pfn| {
-                const pfn_ptr = try self.normAsF32(pfn, ed);
-                for (0..np) |p| {
-                    const base = p * ed;
-                    rmsNormInPlace(self.ffn_down[base..][0..ed], pfn_ptr, ed, self.norm_eps);
-                }
+        try self.postNormAndAdd(bi, "ffn_post_norm.weight", np, ed);
+    }
+
+    /// Return optional block bias tensor as f32 when `self.has_bias` is enabled.
+    fn optBias(self: *VisionEncoder, bi: u32, suffix: []const u8) NormCacheError!?[*]const f32 {
+        if (!self.has_bias) return null;
+        const bt = self.blockTensor(bi, suffix) orelse return null;
+        return try self.tensorAsF32(bt);
+    }
+
+    /// Add a 1D `bias` vector of length `dim` to each of `np` contiguous rows.
+    fn addBiasRows(buf: []f32, bias: ?[*]const f32, np: usize, dim: usize) void {
+        const b = bias orelse return;
+        for (0..np) |p| {
+            const base = p * dim;
+            for (0..dim) |d| buf[base + d] += b[d];
+        }
+    }
+
+    /// Apply LayerNorm (with bias) or RMSNorm (no bias) across `np` rows of `hidden`.
+    fn normRows(self: *VisionEncoder, bi: u32, w_name: []const u8, b_name: []const u8, np: usize, ed: usize) !void {
+        const w = self.blockTensor(bi, w_name) orelse return error.MissingTensor;
+        const w_ptr = try self.normAsF32(w, ed);
+        const bias_opt = try self.optBias(bi, b_name);
+        for (0..np) |p| {
+            const base = p * ed;
+            if (bias_opt) |bias| {
+                layerNormCpu(self.hidden[base..][0..ed], self.norm_buf[base..][0..ed], w_ptr, bias, ed, self.norm_eps);
+            } else {
+                rmsNormCpu(self.hidden[base..][0..ed], self.norm_buf[base..][0..ed], w_ptr, ed, self.norm_eps);
             }
         }
-        for (0..np * ed) |i| {
-            self.hidden[i] += self.ffn_down[i];
+    }
+
+    /// Optionally apply post-sublayer RMSNorm to `ffn_down`, then add residual into `hidden`.
+    fn postNormAndAdd(self: *VisionEncoder, bi: u32, norm_name: []const u8, np: usize, ed: usize) NormCacheError!void {
+        if (self.has_post_norms) {
+            if (self.blockTensor(bi, norm_name)) |t| {
+                const ptr = try self.normAsF32(t, ed);
+                for (0..np) |p| rmsNormInPlace(self.ffn_down[p * ed ..][0..ed], ptr, ed, self.norm_eps);
+            }
         }
+        for (0..np * ed) |i| self.hidden[i] += self.ffn_down[i];
     }
 
     /// Non-causal multi-head self-attention over all patches.

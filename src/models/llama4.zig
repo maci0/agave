@@ -553,55 +553,7 @@ pub const Llama4Model = struct {
         self.be.add(self.pf.hidden.ptr, self.pf.hidden2.ptr, self.pf.hidden.ptr, n_tok * e);
     }
 
-    /// MoE FFN during prefill: each token is routed independently through top-K
-    /// experts plus optional shared expert. Uses per-token sequential processing
-    /// because each token routes to different experts.
-    fn prefillMoeLayer(self: *Llama4Model, li: u32, n_tok: usize) !void {
-        const e: usize = self.n_embd;
-
-        // Fetch packed expert tensor metadata
-        const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
-        const up_exps = self.fmt.layerTensor(li, "ffn_up_exps.weight") orelse return error.MissingTensor;
-        const down_exps = self.fmt.layerTensor(li, "ffn_down_exps.weight") orelse return error.MissingTensor;
-        const gate_stride = model_mod.expertWeightStride(gate_exps);
-        const up_stride = model_mod.expertWeightStride(up_exps);
-        const down_stride = model_mod.expertWeightStride(down_exps);
-        const expert_ff: usize = @intCast(gate_exps.dims[0]);
-
-        // Router weight tensor
-        const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
-
-        // Shared expert tensors (optional, fetched once)
-        const shared_gate = self.fmt.layerTensor(li, "ffn_gate_shexp.weight");
-        const shared_up = self.fmt.layerTensor(li, "ffn_up_shexp.weight");
-        const shared_down = self.fmt.layerTensor(li, "ffn_down_shexp.weight");
-
-        for (0..n_tok) |t| {
-            try self.moeToken(
-                self.pf.hidden.ptr + t * e,
-                self.pf.hidden2.ptr + t * e,
-                rw,
-                gate_exps,
-                up_exps,
-                down_exps,
-                gate_stride,
-                up_stride,
-                down_stride,
-                expert_ff,
-                shared_gate,
-                shared_up,
-                shared_down,
-                false,
-            );
-        }
-    }
-
-    /// Run MoE routing, top-K experts, optional shared expert, and residual add for one token.
-    /// When `profile` is true (decode), records perf counters and syncs after the shared expert.
-    fn moeToken(
-        self: *Llama4Model,
-        hidden_ptr: [*]f32,
-        hidden2_ptr: [*]f32,
+    const MoeLayerTensors = struct {
         rw: TensorInfo,
         gate_exps: TensorInfo,
         up_exps: TensorInfo,
@@ -613,6 +565,48 @@ pub const Llama4Model = struct {
         shared_gate: ?TensorInfo,
         shared_up: ?TensorInfo,
         shared_down: ?TensorInfo,
+    };
+
+    /// Fetch router, packed expert, and optional shared-expert tensors for MoE layer `li`.
+    fn fetchMoeTensors(self: *Llama4Model, li: u32) error{MissingTensor}!MoeLayerTensors {
+        const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
+        const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
+        const up_exps = self.fmt.layerTensor(li, "ffn_up_exps.weight") orelse return error.MissingTensor;
+        const down_exps = self.fmt.layerTensor(li, "ffn_down_exps.weight") orelse return error.MissingTensor;
+        return .{
+            .rw = rw,
+            .gate_exps = gate_exps,
+            .up_exps = up_exps,
+            .down_exps = down_exps,
+            .gate_stride = model_mod.expertWeightStride(gate_exps),
+            .up_stride = model_mod.expertWeightStride(up_exps),
+            .down_stride = model_mod.expertWeightStride(down_exps),
+            // GGUF 3D: dims = [cols, rows, n_experts], expert output = dims[0]
+            .expert_ff = @intCast(gate_exps.dims[0]),
+            .shared_gate = self.fmt.layerTensor(li, "ffn_gate_shexp.weight"),
+            .shared_up = self.fmt.layerTensor(li, "ffn_up_shexp.weight"),
+            .shared_down = self.fmt.layerTensor(li, "ffn_down_shexp.weight"),
+        };
+    }
+
+    /// MoE FFN during prefill: each token is routed independently through top-K
+    /// experts plus optional shared expert. Uses per-token sequential processing
+    /// because each token routes to different experts.
+    fn prefillMoeLayer(self: *Llama4Model, li: u32, n_tok: usize) !void {
+        const e: usize = self.n_embd;
+        const mt = try self.fetchMoeTensors(li);
+        for (0..n_tok) |t| {
+            try self.moeToken(self.pf.hidden.ptr + t * e, self.pf.hidden2.ptr + t * e, mt, false);
+        }
+    }
+
+    /// Run MoE routing, top-K experts, optional shared expert, and residual add for one token.
+    /// When `profile` is true (decode), records perf counters and syncs after the shared expert.
+    fn moeToken(
+        self: *Llama4Model,
+        hidden_ptr: [*]f32,
+        hidden2_ptr: [*]f32,
+        mt: MoeLayerTensors,
         comptime profile: bool,
     ) !void {
         const e: usize = self.n_embd;
@@ -622,7 +616,7 @@ pub const Llama4Model = struct {
         // Router: logits = router_weight @ hidden2
         var t: i128 = if (profile) self.perf.start() else 0;
         if (!profile) _ = &t;
-        self.doGemv(hidden2_ptr, rw, self.router_logits.ptr, n_exp, e);
+        self.doGemv(hidden2_ptr, mt.rw, self.router_logits.ptr, n_exp, e);
         self.be.sync();
         if (profile) self.perf.end(.gemv_ffn, t);
 
@@ -638,12 +632,12 @@ pub const Llama4Model = struct {
             const mix_weight = top_scores[ti];
 
             if (profile) t = self.perf.start();
-            const gate_data = gate_exps.data_ptr + ei * gate_stride;
-            const up_data = up_exps.data_ptr + ei * up_stride;
+            const gate_data = mt.gate_exps.data_ptr + ei * mt.gate_stride;
+            const up_data = mt.up_exps.data_ptr + ei * mt.up_stride;
             const GemvOp = backend_mod.GemvOp;
             const exp_ops = [_]GemvOp{
-                .{ .w = .{ .data = gate_data, .dtype = gate_exps.dtype }, .y = self.ff_gate.ptr, .n = expert_ff },
-                .{ .w = .{ .data = up_data, .dtype = up_exps.dtype }, .y = self.ff_up.ptr, .n = expert_ff },
+                .{ .w = .{ .data = gate_data, .dtype = mt.gate_exps.dtype }, .y = self.ff_gate.ptr, .n = mt.expert_ff },
+                .{ .w = .{ .data = up_data, .dtype = mt.up_exps.dtype }, .y = self.ff_up.ptr, .n = mt.expert_ff },
             };
             self.be.gemvMulti(hidden2_ptr, &exp_ops, e);
             if (profile) {
@@ -652,11 +646,11 @@ pub const Llama4Model = struct {
             }
 
             // SwiGLU: silu(gate) * up
-            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, expert_ff);
+            self.be.siluMul(self.ff_gate.ptr, self.ff_up.ptr, self.ff_gate.ptr, mt.expert_ff);
 
             // Down projection -> attn_out (reused as scratch, >= n_embd)
-            const down_data = down_exps.data_ptr + ei * down_stride;
-            self.be.gemv(self.ff_gate.ptr, .{ .data = down_data, .dtype = down_exps.dtype }, self.attn_out.ptr, e, expert_ff);
+            const down_data = mt.down_exps.data_ptr + ei * mt.down_stride;
+            self.be.gemv(self.ff_gate.ptr, .{ .data = down_data, .dtype = mt.down_exps.dtype }, self.attn_out.ptr, e, mt.expert_ff);
             if (profile) self.perf.end(.gemv_ffn, t);
 
             // GPU-side accumulation, no sync needed (same command queue).
@@ -664,10 +658,10 @@ pub const Llama4Model = struct {
         }
 
         // Shared expert (optional)
-        if (shared_gate) |sg| {
+        if (mt.shared_gate) |sg| {
             if (profile) t = self.perf.start();
-            const su = shared_up orelse return error.MissingTensor;
-            const sd = shared_down orelse return error.MissingTensor;
+            const su = mt.shared_up orelse return error.MissingTensor;
+            const sd = mt.shared_down orelse return error.MissingTensor;
             const shared_ff: usize = @intCast(sg.dims[0]);
 
             self.be.beginBatch();
@@ -892,35 +886,8 @@ pub const Llama4Model = struct {
         self.be.addRmsNorm(self.hidden.ptr, self.hidden2.ptr, self.normAsF32(norm_w), self.hidden2.ptr, self.hidden.len, self.rms_eps);
         self.perf.end(.rms_norm, t);
 
-        const rw = self.fmt.layerTensor(li, "ffn_gate_inp.weight") orelse return error.MissingTensor;
-        const gate_exps = self.fmt.layerTensor(li, "ffn_gate_exps.weight") orelse return error.MissingTensor;
-        const up_exps = self.fmt.layerTensor(li, "ffn_up_exps.weight") orelse return error.MissingTensor;
-        const down_exps = self.fmt.layerTensor(li, "ffn_down_exps.weight") orelse return error.MissingTensor;
-        const gate_stride = model_mod.expertWeightStride(gate_exps);
-        const up_stride = model_mod.expertWeightStride(up_exps);
-        const down_stride = model_mod.expertWeightStride(down_exps);
-        // GGUF 3D: dims = [cols, rows, n_experts], expert output = dims[0]
-        const expert_ff: usize = @intCast(gate_exps.dims[0]);
-        const shared_gate = self.fmt.layerTensor(li, "ffn_gate_shexp.weight");
-        const shared_up = self.fmt.layerTensor(li, "ffn_up_shexp.weight");
-        const shared_down = self.fmt.layerTensor(li, "ffn_down_shexp.weight");
-
-        try self.moeToken(
-            self.hidden.ptr,
-            self.hidden2.ptr,
-            rw,
-            gate_exps,
-            up_exps,
-            down_exps,
-            gate_stride,
-            up_stride,
-            down_stride,
-            expert_ff,
-            shared_gate,
-            shared_up,
-            shared_down,
-            true,
-        );
+        const mt = try self.fetchMoeTensors(li);
+        try self.moeToken(self.hidden.ptr, self.hidden2.ptr, mt, true);
     }
 
     // ── Helpers ──────────────────────────────────────────────────

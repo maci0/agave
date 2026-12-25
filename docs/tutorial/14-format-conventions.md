@@ -498,7 +498,7 @@ flowchart LR
     Model["Model code\nreads 'ssm_a'"]:::setup
     Lookup["Format.getTensor(name)"]:::sync
     GGUFLookup["Look up\n'blk.N.ssm_a.weight'\ndirectly"]:::sync
-    Translate["ggufToHfName()\n(+ ggufToHfNameIter)"]:::migration
+    Translate["ggufToHfNameIter()"]:::migration
     HFName["'model.layers.N.\nlinear_attn.A_log'\n(no .weight suffix)"]:::migration
     HFNameW["'model.layers.N.\nlinear_attn.in_proj_qkv.weight'"]:::migration
     PassThru["Pass through as-is"]:::optional
@@ -520,7 +520,7 @@ flowchart LR
 
 ### DeltaNet Tensor Names
 
-`gguf_hf_layer_map` (`src/format/safetensors.zig`) is a plain array scanned linearly by `ggufToHfName` / `ggufToHfNameIter` (not a `StaticStringMap`); HF targets include the `linear_attn.` prefix:
+`gguf_hf_layer_map` (`src/format/safetensors.zig`) is a plain array scanned linearly by `ggufToHfNameIter` (not a `StaticStringMap`); HF targets include the `linear_attn.` prefix:
 
 ```text
 attn_qkv   → linear_attn.in_proj_qkv
@@ -533,7 +533,7 @@ ssm_conv1d → linear_attn.conv1d
 ssm_norm   → linear_attn.norm
 ```
 
-`ssm_dt.bias` is not a map entry. `ggufToHfName` hardcodes it to `linear_attn.dt_bias`.
+`ssm_dt.bias` is not a map entry. `ggufToHfNameIter` hardcodes it to `linear_attn.dt_bias`.
 
 ### Attribute-less Tensor Names
 
@@ -549,7 +549,7 @@ model.layers.0.linear_attn.in_proj_qkv.weight  ← has .weight
 model.layers.0.linear_attn.A_log                ← NO .weight
 ```
 
-**Translation:** private `ggufToHfName(name, buf, prefix)` writes a full layer-indexed HF path into `buf` (e.g., `model.layers.0.linear_attn.A_log`, `model.layers.0.linear_attn.dt_bias`), never a bare component name.
+**Translation:** private `ggufToHfNameIter(name, prefix)` yields full layer-indexed HF paths (e.g., `model.layers.0.linear_attn.A_log`, `model.layers.0.linear_attn.dt_bias`), never a bare component name.
 
 ## Dimension Order Normalization
 

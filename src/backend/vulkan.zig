@@ -3018,46 +3018,24 @@ pub const VulkanBackend = struct {
         // Flush pending GPU work so CPU can read k_new/v_new
         self.flushActivations();
 
-        // Append k_new/v_new at current seq_len position
-        @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
-        @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
-
-        // Gather scattered blocks into flat contiguous buffers.
-        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch @panic("Vulkan sdpaPaged: size overflows usize")) / @as(usize, kv_view.block_size);
-        var max_phys: u32 = 0;
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("Vulkan sdpaPaged: size overflows usize");
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("Vulkan sdpaPaged: size overflows usize");
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("Vulkan sdpaPaged: size overflows usize");
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("Vulkan sdpaPaged: size overflows usize");
-
-        // Reuse persistent staging buffers (grow 2x as needed, never shrink)
-        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "Vulkan sdpaPaged: out of memory for flat key staging buffer");
-        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "Vulkan sdpaPaged: out of memory for flat value staging buffer");
-
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
-            const dst_off = @as(usize, phys_id) * block_stride;
-            const blk = kv_view.blocks[phys_id];
-            @memcpy(flat_keys[dst_off..][0..block_stride], blk.keys[0..block_stride]);
-            @memcpy(flat_vals[dst_off..][0..block_stride], blk.values[0..block_stride]);
-        }
+        const flat = backend_mod.gatherPagedKv(self.allocator, &self.sdpa_flat_keys, &self.sdpa_flat_vals, kv_view, k_new, v_new, kvd, sl, "Vulkan");
 
         // GPU dispatch
         const q_sz = nh * hd * @sizeOf(f32);
-        const bt_sz = n_logical_blocks * @sizeOf(u32);
+        const bt_sz = flat.n_logical_blocks * @sizeOf(u32);
         const o_sz = nh * hd * @sizeOf(f32);
 
         const q_buf = self.getInputBuf(q, q_sz);
         const o_buf = self.getOutputBuf(output, o_sz);
-        const k_buf = self.getPooledBuf(flat_bytes);
+        const k_buf = self.getPooledBuf(flat.flat_bytes);
         defer self.releasePooledBuf(k_buf);
-        const v_buf = self.getPooledBuf(flat_bytes);
+        const v_buf = self.getPooledBuf(flat.flat_bytes);
         defer self.releasePooledBuf(v_buf);
         const bt_buf = self.getPooledBuf(bt_sz);
         defer self.releasePooledBuf(bt_buf);
 
-        self.uploadBuffer(k_buf.mem, @ptrCast(flat_keys.ptr), flat_bytes);
-        self.uploadBuffer(v_buf.mem, @ptrCast(flat_vals.ptr), flat_bytes);
+        self.uploadBuffer(k_buf.mem, @ptrCast(flat.keys.ptr), flat.flat_bytes);
+        self.uploadBuffer(v_buf.mem, @ptrCast(flat.vals.ptr), flat.flat_bytes);
         self.uploadBuffer(bt_buf.mem, @ptrCast(kv_view.block_table.ptr), bt_sz);
 
         const params = extern struct { nh_v: u32, nkv_v: u32, hd_v: u32, sl_v: u32, scale_v: f32, paged_bs_v: u32 }{
@@ -3069,7 +3047,7 @@ pub const VulkanBackend = struct {
             .paged_bs_v = kv_view.block_size,
         };
         const bufs = [_]VkBuf{ q_buf, k_buf, v_buf, o_buf, bt_buf };
-        const sizes = [_]usize{ q_sz, flat_bytes, flat_bytes, o_sz, bt_sz };
+        const sizes = [_]usize{ q_sz, flat.flat_bytes, flat.flat_bytes, o_sz, bt_sz };
         self.dispatch(self.pipe_sdpa_paged, &bufs, &sizes, @ptrCast(&params), 24, @intCast(nh));
     }
 

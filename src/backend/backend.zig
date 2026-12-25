@@ -389,6 +389,60 @@ pub fn ensureFlatKvBuf(allocator: std.mem.Allocator, slot: *?[]f32, flat_elems: 
     return slot.*.?;
 }
 
+/// Result of gathering scattered paged KV blocks into contiguous staging buffers.
+pub const FlatPagedKv = struct {
+    keys: []f32,
+    vals: []f32,
+    flat_bytes: usize,
+    n_logical_blocks: usize,
+};
+
+/// Append `k_new`/`v_new` at `kv_view.seq_len` and gather the active physical
+/// blocks into reusable flat f32 staging buffers indexed by physical block id.
+/// Layout: block `i` at `[i * block_size * kvd .. (i + 1) * block_size * kvd]`.
+/// Panics on size overflow or allocation failure.
+pub fn gatherPagedKv(
+    allocator: std.mem.Allocator,
+    flat_keys_slot: *?[]f32,
+    flat_vals_slot: *?[]f32,
+    kv_view: PagedKvView,
+    k_new: [*]const f32,
+    v_new: [*]const f32,
+    kvd: usize,
+    sl: usize,
+    comptime tag: []const u8,
+) FlatPagedKv {
+    @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
+    @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
+
+    const bs: usize = kv_view.block_size;
+    const n_logical_blocks = (std.math.add(usize, sl, bs - 1) catch @panic(tag ++ " sdpaPaged: size overflows usize")) / bs;
+    var max_phys: u32 = 0;
+    for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
+    const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic(tag ++ " sdpaPaged: size overflows usize");
+    const block_stride = std.math.mul(usize, bs, kvd) catch @panic(tag ++ " sdpaPaged: size overflows usize");
+    const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic(tag ++ " sdpaPaged: size overflows usize");
+    const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic(tag ++ " sdpaPaged: size overflows usize");
+
+    // Grow with 2x capacity so decode rarely re-allocates as block count rises.
+    const flat_keys = ensureFlatKvBuf(allocator, flat_keys_slot, flat_elems, tag ++ " sdpaPaged: out of memory for flat key staging buffer");
+    const flat_vals = ensureFlatKvBuf(allocator, flat_vals_slot, flat_elems, tag ++ " sdpaPaged: out of memory for flat value staging buffer");
+
+    for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
+        const dst_off = @as(usize, phys_id) * block_stride;
+        const blk = kv_view.blocks[phys_id];
+        @memcpy(flat_keys[dst_off..][0..block_stride], blk.keys[0..block_stride]);
+        @memcpy(flat_vals[dst_off..][0..block_stride], blk.values[0..block_stride]);
+    }
+
+    return .{
+        .keys = flat_keys,
+        .vals = flat_vals,
+        .flat_bytes = flat_bytes,
+        .n_logical_blocks = n_logical_blocks,
+    };
+}
+
 /// Row stride in bytes for a given dtype and column count.
 /// Used by parallel GEMV and TP sharding to compute per-row offsets.
 /// Canonical implementation in `ops/quant.zig` beside the block layouts it

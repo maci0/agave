@@ -1660,45 +1660,23 @@ pub const WebGpuBackend = struct {
         // Flush pending GPU work so CPU memcpy is safe
         self.sync();
 
-        // Append k_new/v_new at current seq_len position
-        @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
-        @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
-
-        // Gather scattered blocks into flat contiguous buffers.
-        const n_logical_blocks = (std.math.add(usize, sl, @as(usize, kv_view.block_size) - 1) catch @panic("WebGPU sdpaPaged: size overflows usize")) / @as(usize, kv_view.block_size);
-        var max_phys: u32 = 0;
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("WebGPU sdpaPaged: size overflows usize");
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("WebGPU sdpaPaged: size overflows usize");
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("WebGPU sdpaPaged: size overflows usize");
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("WebGPU sdpaPaged: size overflows usize");
-
-        // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "WebGPU sdpaPaged: out of memory for flat key staging buffer");
-        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "WebGPU sdpaPaged: out of memory for flat value staging buffer");
-
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
-            const dst_off = @as(usize, phys_id) * block_stride;
-            const blk = kv_view.blocks[phys_id];
-            @memcpy(flat_keys[dst_off..][0..block_stride], blk.keys[0..block_stride]);
-            @memcpy(flat_vals[dst_off..][0..block_stride], blk.values[0..block_stride]);
-        }
+        const flat = backend_mod.gatherPagedKv(self.allocator, &self.sdpa_flat_keys, &self.sdpa_flat_vals, kv_view, k_new, v_new, kvd, sl, "WebGPU");
 
         // GPU dispatch
         const q_sz = nh * hd * @sizeOf(f32);
-        const bt_sz = n_logical_blocks * @sizeOf(u32);
+        const bt_sz = flat.n_logical_blocks * @sizeOf(u32);
         const o_sz = q_sz;
 
         const q_buf = self.getOrUpload(@ptrCast(q), q_sz);
         // Grow-only device staging, reused every token. sync() above left no
         // pending work, so growDevBuf may replace the buffers. The block
         // table can map any physical block, so the whole gather is uploaded.
-        inline for (.{ &self.paged_dev_k, &self.paged_dev_v }) |dev| self.growDevBuf(dev, flat_bytes, max_buffer_size);
+        inline for (.{ &self.paged_dev_k, &self.paged_dev_v }) |dev| self.growDevBuf(dev, flat.flat_bytes, max_buffer_size);
         self.growDevBuf(&self.paged_dev_bt, bt_sz, max_buffer_size);
         const k_buf = self.paged_dev_k.buffer;
-        self.uploadToBuffer(k_buf, @ptrCast(flat_keys.ptr), flat_bytes);
+        self.uploadToBuffer(k_buf, @ptrCast(flat.keys.ptr), flat.flat_bytes);
         const v_buf = self.paged_dev_v.buffer;
-        self.uploadToBuffer(v_buf, @ptrCast(flat_vals.ptr), flat_bytes);
+        self.uploadToBuffer(v_buf, @ptrCast(flat.vals.ptr), flat.flat_bytes);
         const o_buf = self.createOutputBuf(o_sz);
         const bt_buf = self.paged_dev_bt.buffer;
         self.uploadToBuffer(bt_buf, @ptrCast(kv_view.block_table.ptr), bt_sz);
@@ -1716,8 +1694,8 @@ pub const WebGpuBackend = struct {
 
         const entries = [_]WGPUBindGroupEntry{
             storageEntry(0, q_buf, q_sz),
-            storageEntry(1, k_buf, flat_bytes),
-            storageEntry(2, v_buf, flat_bytes),
+            storageEntry(1, k_buf, flat.flat_bytes),
+            storageEntry(2, v_buf, flat.flat_bytes),
             storageEntry(3, o_buf, o_sz),
             storageEntry(4, bt_buf, bt_sz),
             uniformEntry(5, params_buf, Params),

@@ -1638,33 +1638,13 @@ pub const RocmBackend = struct {
 
         self.flushActivations();
 
-        @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
-        @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
-
-        const n_logical_blocks = (std.math.add(usize, sl, kv_view.block_size - 1) catch @panic("ROCm sdpaPaged: size overflows usize")) / kv_view.block_size;
-        var max_phys: u32 = 0;
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("ROCm sdpaPaged: size overflows usize");
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("ROCm sdpaPaged: size overflows usize");
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("ROCm sdpaPaged: size overflows usize");
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("ROCm sdpaPaged: size overflows usize");
-
-        // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "ROCm sdpaPaged: OOM for key staging");
-        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "ROCm sdpaPaged: OOM for value staging");
-
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
-            const dst_off = @as(usize, phys_id) * block_stride;
-            const blk = kv_view.blocks[phys_id];
-            @memcpy(flat_keys[dst_off..][0..block_stride], blk.keys[0..block_stride]);
-            @memcpy(flat_vals[dst_off..][0..block_stride], blk.values[0..block_stride]);
-        }
+        const flat = backend_mod.gatherPagedKv(self.allocator, &self.sdpa_flat_keys, &self.sdpa_flat_vals, kv_view, k_new, v_new, kvd, sl, "ROCm");
 
         var d_q = self.getInputBuf(q, nh * hd * @sizeOf(f32));
-        var d_k = self.stageToDevice(&self.sdpa_paged_dev_k, @ptrCast(flat_keys.ptr), flat_bytes);
-        var d_v = self.stageToDevice(&self.sdpa_paged_dev_v, @ptrCast(flat_vals.ptr), flat_bytes);
+        var d_k = self.stageToDevice(&self.sdpa_paged_dev_k, @ptrCast(flat.keys.ptr), flat.flat_bytes);
+        var d_v = self.stageToDevice(&self.sdpa_paged_dev_v, @ptrCast(flat.vals.ptr), flat.flat_bytes);
         var d_out = self.getOutputBuf(output, nh * hd * @sizeOf(f32));
-        var d_bt = self.stageToDevice(&self.sdpa_paged_dev_bt, @ptrCast(kv_view.block_table.ptr), n_logical_blocks * @sizeOf(u32));
+        var d_bt = self.stageToDevice(&self.sdpa_paged_dev_bt, @ptrCast(kv_view.block_table.ptr), flat.n_logical_blocks * @sizeOf(u32));
 
         var nh_u: u32 = @intCast(nh);
         var nkv_u: u32 = @intCast(nkv);

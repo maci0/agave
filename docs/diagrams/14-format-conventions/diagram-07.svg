@@ -72,10 +72,9 @@ directly" data-shape="rectangle">
   <rect x="1297.8269999999998" y="40" width="159.028" height="70.7" rx="0" ry="0" fill="#d0dac9" stroke="#7d9b6a" stroke-width="0.75" />
   <text x="1377.3409999999997" y="75.35" text-anchor="middle" font-size="13" font-weight="500" fill="#2f3f26"><tspan x="1377.3409999999997" dy="-12.350000000000001">Look up</tspan><tspan x="1377.3409999999997" dy="16.900000000000002">&#39;blk.N.ssm_a.weight&#39;</tspan><tspan x="1377.3409999999997" dy="16.900000000000002">directly</tspan></text>
 </g>
-<g class="node" data-id="Translate" data-label="ggufToHfName()
-(+ ggufToHfNameIter)" data-shape="rectangle">
+<g class="node" data-id="Translate" data-label="ggufToHfNameIter()" data-shape="rectangle">
   <rect x="805.0110000000001" y="211.09449999999998" width="164.21499999999997" height="53.800000000000004" rx="0" ry="0" fill="#f9f3ea" stroke="#c4823a" stroke-width="0.75" />
-  <text x="887.1185" y="237.9945" text-anchor="middle" font-size="13" font-weight="500" fill="#4a3116"><tspan x="887.1185" dy="-3.9000000000000012">ggufToHfName()</tspan><tspan x="887.1185" dy="16.900000000000002">(+ ggufToHfNameIter)</tspan></text>
+  <text x="887.1185" y="237.9945" text-anchor="middle" font-size="13" font-weight="500" fill="#4a3116" dy="4.55">ggufToHfNameIter()</text>
 </g>
 <g class="node" data-id="HFName" data-label="'model.layers.N.
 linear_attn.A_log'

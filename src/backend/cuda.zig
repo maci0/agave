@@ -2282,9 +2282,8 @@ pub const CudaBackend = struct {
     // ── KV cache allocation ────────────────────────────────────
 
     /// Allocate a KV cache slice using the host allocator.
-    /// On UMA platforms, the host pointer is later registered for GPU access
-    /// via registerRamKv(). On discrete GPUs, the caller manages VRAM
-    /// mirroring separately via kv_dev_cache during SDPA.
+    /// On discrete GPUs, the caller manages VRAM mirroring separately via
+    /// kv_dev_cache during SDPA.
     pub fn allocKvSlice(_: *CudaBackend, allocator: std.mem.Allocator, n: usize) error{OutOfMemory}![]u8 {
         // Use host allocator, cuMemAllocManaged on UMA (GB10) returns pointers
         // that cause data corruption when used as both host and device memory.
@@ -2315,49 +2314,6 @@ pub const CudaBackend = struct {
         const unreg = self.cuMemHostUnregister orelse return;
         const r = backend_mod.pageAlignRange(ptr, len);
         _ = unreg(@ptrFromInt(r.base));
-    }
-
-    /// Register RAM-tier KV block in act_cache without upload.
-    /// On UMA platforms (GB10 Blackwell), host memory is GPU-accessible via
-    /// unified addressing, the host pointer is used directly as the device
-    /// pointer. No copy needed.
-    ///
-    /// On discrete GPUs, allocates device buffer and uploads once. Future
-    /// optimization: use cuMemAllocHost for pinned RAM tier (faster transfers).
-    pub fn registerRamKv(self: *CudaBackend, host_ptr: [*]u8, size: usize) (std.mem.Allocator.Error || error{ CudaMemAllocFailed, CudaMemcpyFailed })!void {
-        const addr = @intFromPtr(host_ptr);
-
-        // Check if already tracked
-        if (self.act_cache.get(addr)) |_| return; // Already registered
-
-        if (self.is_uma) {
-            // UMA: Host memory is GPU-accessible, no upload needed.
-            // On UMA platforms (integrated GPU), the host pointer IS the device
-            // pointer via unified addressing. Register as clean (data on device
-            // matches host).
-            try self.act_cache.put(addr, .{
-                .dptr = @intFromPtr(host_ptr), // Same address on UMA
-                .size = size,
-                .state = .clean,
-            });
-            std.log.debug("Registered RAM-tier KV block at {x} (UMA zero-copy)", .{addr});
-        } else {
-            // Discrete GPU: allocate device buffer + upload
-            // (Future optimization: use cuMemAllocHost for pinned RAM tier)
-            var dev_ptr: CUdeviceptr = 0;
-            const result = self.cuMemAlloc(&dev_ptr, size);
-            if (result != 0) return error.CudaMemAllocFailed;
-            errdefer _ = self.cuMemFree(dev_ptr);
-
-            if (self.cuMemcpyHtoD(dev_ptr, host_ptr, size) != 0) return error.CudaMemcpyFailed;
-
-            try self.act_cache.put(addr, .{
-                .dptr = dev_ptr,
-                .size = size,
-                .state = .dirty, // Device has data, host may be stale
-            });
-            std.log.debug("Uploaded RAM-tier KV block to device at {x}", .{dev_ptr});
-        }
     }
 
     // ── KV device cache (incremental upload) ───────────────────
@@ -2655,37 +2611,14 @@ pub const CudaBackend = struct {
         // Flush pending GPU ops so CPU can safely write to paged cache
         self.flushActivations();
 
-        // Append k_new/v_new at current seq_len position
-        @memcpy(kv_view.keyPtrMut(kv_view.seq_len)[0..kvd], k_new[0..kvd]);
-        @memcpy(kv_view.valuePtrMut(kv_view.seq_len)[0..kvd], v_new[0..kvd]);
-
-        // Gather scattered blocks into flat contiguous staging buffers.
-        // K_flat/V_flat layout: block i at [i * block_size * kvd .. (i+1) * block_size * kvd].
-        const n_logical_blocks = (std.math.add(usize, sl, kv_view.block_size - 1) catch @panic("CUDA sdpaPaged: size overflows usize")) / kv_view.block_size;
-        var max_phys: u32 = 0;
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| max_phys = @max(max_phys, phys_id);
-        const n_phys_blocks: usize = std.math.add(usize, @as(usize, max_phys), 1) catch @panic("CUDA sdpaPaged: size overflows usize");
-        const block_stride = std.math.mul(usize, @as(usize, kv_view.block_size), kvd) catch @panic("CUDA sdpaPaged: size overflows usize");
-        const flat_elems = std.math.mul(usize, n_phys_blocks, block_stride) catch @panic("CUDA sdpaPaged: size overflows usize");
-        const flat_bytes = std.math.mul(usize, flat_elems, @sizeOf(f32)) catch @panic("CUDA sdpaPaged: size overflows usize");
-
-        // Grow with 2x capacity so decode rarely re-allocates as block count rises.
-        const flat_keys = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_keys, flat_elems, "CUDA sdpaPaged: out of memory for flat key staging buffer");
-        const flat_vals = backend_mod.ensureFlatKvBuf(self.allocator, &self.sdpa_flat_vals, flat_elems, "CUDA sdpaPaged: out of memory for flat value staging buffer");
-
-        for (kv_view.block_table[0..n_logical_blocks]) |phys_id| {
-            const dst_off = @as(usize, phys_id) * block_stride;
-            const blk = kv_view.blocks[phys_id];
-            @memcpy(flat_keys[dst_off..][0..block_stride], blk.keys[0..block_stride]);
-            @memcpy(flat_vals[dst_off..][0..block_stride], blk.values[0..block_stride]);
-        }
+        const flat = backend_mod.gatherPagedKv(self.allocator, &self.sdpa_flat_keys, &self.sdpa_flat_vals, kv_view, k_new, v_new, kvd, sl, "CUDA");
 
         // Upload flat buffers, block_table, Q to device and launch kernel
         var d_q = self.getInputBuf(q, nh * hd * @sizeOf(f32));
-        var d_k = self.stageToDevice(&self.sdpa_paged_dev_k, @ptrCast(flat_keys.ptr), flat_bytes);
-        var d_v = self.stageToDevice(&self.sdpa_paged_dev_v, @ptrCast(flat_vals.ptr), flat_bytes);
+        var d_k = self.stageToDevice(&self.sdpa_paged_dev_k, @ptrCast(flat.keys.ptr), flat.flat_bytes);
+        var d_v = self.stageToDevice(&self.sdpa_paged_dev_v, @ptrCast(flat.vals.ptr), flat.flat_bytes);
         var d_out = self.getOutputBuf(output, nh * hd * @sizeOf(f32));
-        var d_bt = self.stageToDevice(&self.sdpa_paged_dev_bt, @ptrCast(kv_view.block_table.ptr), n_logical_blocks * @sizeOf(u32));
+        var d_bt = self.stageToDevice(&self.sdpa_paged_dev_bt, @ptrCast(kv_view.block_table.ptr), flat.n_logical_blocks * @sizeOf(u32));
 
         var nh_u: u32 = @intCast(nh);
         var nkv_u: u32 = @intCast(nkv);
@@ -3056,7 +2989,6 @@ test "CUDA backend public function signatures compile" {
         // KV cache
         _ = @TypeOf(CudaBackend.allocKvSlice);
         _ = @TypeOf(CudaBackend.freeKvSlice);
-        _ = @TypeOf(CudaBackend.registerRamKv);
         _ = @TypeOf(CudaBackend.getDevicePtr);
         _ = @TypeOf(CudaBackend.getDevicePtrOpaque);
 
@@ -3230,7 +3162,6 @@ test "fuzz: all cuda functions" {
                 _ = &CudaBackend.backendInfo;
                 _ = &CudaBackend.allocKvSlice;
                 _ = &CudaBackend.freeKvSlice;
-                _ = &CudaBackend.registerRamKv;
                 _ = &CudaBackend.sdpa;
                 _ = &CudaBackend.sdpaWithStats;
                 _ = &CudaBackend.gemm;
