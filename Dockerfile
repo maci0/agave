@@ -3,7 +3,7 @@
 # so apt could not reach the https snapshot to install it. Both stages copy this
 # file to apt's default CA path, then install the snapshot's ca-certificates,
 # which regenerates it. Digest-pinned: official Debian bookworm plus ca-certificates.
-FROM buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755 AS ca-bundle
+FROM buildpack-deps:bookworm-curl@sha256:cd11f7acb225fde8cc209fcd43d870a61a0a77cddaa7928c7f8a849ebf1c6387 AS ca-bundle
 
 # Pin to a dated Debian tag for reproducible builds (bump with dependabot/docker).
 FROM --platform=$BUILDPLATFORM debian:bookworm-20261123-slim AS build
