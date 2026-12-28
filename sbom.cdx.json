@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:c8fea185-50cf-58a8-de14-c7e8832f29d5",
+  "serialNumber": "urn:uuid:bd45f8b0-3527-a536-2895-f497b9c7c24c",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -23,10 +23,10 @@
   "components": [
     {
       "type": "library",
-      "bom-ref": "pkg:deb/debian@bookworm-20261123-slim",
+      "bom-ref": "pkg:deb/debian@bookworm-20261218-slim",
       "name": "debian",
-      "version": "bookworm-20261123-slim",
-      "purl": "pkg:deb/debian@bookworm-20261123-slim",
+      "version": "bookworm-20261218-slim",
+      "purl": "pkg:deb/debian@bookworm-20261218-slim",
       "scope": "optional"
     },
     {
