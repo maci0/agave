@@ -6,7 +6,7 @@
 FROM buildpack-deps:bookworm-curl@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755 AS ca-bundle
 
 # Pin to a dated Debian tag for reproducible builds (bump with dependabot/docker).
-FROM --platform=$BUILDPLATFORM debian:bookworm-20261123-slim AS build
+FROM --platform=$BUILDPLATFORM debian:bookworm-20261218-slim AS build
 
 # Empty default: install the version pinned in .zigversion (single source of truth).
 # Override with --build-arg ZIG_VERSION=x.y.z and matching ZIG_SHA256_* args.
@@ -172,7 +172,7 @@ RUN --mount=type=cache,target=/src/.zig-cache,sharing=locked \
 # Musl static binaries also run fine on Debian.
 # No --platform needed: under BuildKit each stage defaults to its own
 # TARGETPLATFORM, regardless of the build stage's BUILDPLATFORM pin above.
-FROM debian:bookworm-20261123-slim
+FROM debian:bookworm-20261218-slim
 
 # Keep in sync with the build stage (same FROM day / snapshot).
 ARG DEBIAN_SNAPSHOT=20261123T000000Z
