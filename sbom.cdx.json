@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:42b60dac-f67b-5a41-6de3-916249c39935",
+  "serialNumber": "urn:uuid:9f67ffb9-773c-ce5f-1372-fc5065f05a43",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -3115,6 +3115,20 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/nvidia-cublas@13.4.3.11",
+      "name": "nvidia-cublas",
+      "version": "13.4.3.11",
+      "purl": "pkg:pypi/nvidia-cublas@13.4.3.11",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6dcd22a3f6e7feaef1a22bfa98faa101c85673b4986926064f1c220437ea038e"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/nvidia-cuda-cccl@13.3.4.3.1",
       "name": "nvidia-cuda-cccl",
       "version": "13.3.4.3.1",
@@ -3199,6 +3213,20 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/nvidia-cudnn-cu13@9.28.1.4",
+      "name": "nvidia-cudnn-cu13",
+      "version": "9.28.1.4",
+      "purl": "pkg:pypi/nvidia-cudnn-cu13@9.28.1.4",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "759b6a4919951ed8ec603dec97b96f6a6396c8269b95b3d345526e2471fb433d"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/nvidia-cufft@12.2.0.57",
       "name": "nvidia-cufft",
       "version": "12.2.0.57",
@@ -3269,6 +3297,20 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:pypi/nvidia-cusparselt-cu13@0.8.1.post1",
+      "name": "nvidia-cusparselt-cu13",
+      "version": "0.8.1.post1",
+      "purl": "pkg:pypi/nvidia-cusparselt-cu13@0.8.1.post1",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a09083b10c1290385107431c834d623580ff53df7dd5acd9b25f724e67fba8bf"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:pypi/nvidia-nccl-cu13@2.30.7",
       "name": "nvidia-nccl-cu13",
       "version": "2.30.7",
@@ -3278,6 +3320,20 @@
         {
           "alg": "SHA-256",
           "content": "ca786ffa5a647c75d4d1f5cc72a6c4f537947e2ba8823d7c8aaf768e7a7b9f77"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/nvidia-nccl-cu13@2.32.3",
+      "name": "nvidia-nccl-cu13",
+      "version": "2.32.3",
+      "purl": "pkg:pypi/nvidia-nccl-cu13@2.32.3",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a5bee92b2f4af218c109f8d221c3c9adcc752b94ae0ffcb0ed5abf9341a7724c"
         }
       ]
     },
@@ -3306,6 +3362,20 @@
         {
           "alg": "SHA-256",
           "content": "0e748308b9e0a8a8d81859353f3e6c98fbe85a85f652a915a2ba60149a0bd124"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/nvidia-nvshmem-cu13@3.8.0",
+      "name": "nvidia-nvshmem-cu13",
+      "version": "3.8.0",
+      "purl": "pkg:pypi/nvidia-nvshmem-cu13@3.8.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8120175024f52a64323cfc5d645e95ac7345f1ee243a998d140ce19163285294"
         }
       ]
     },
@@ -3538,6 +3608,20 @@
         {
           "alg": "SHA-256",
           "content": "e808b63d616a43b326e1a5677d45a2e5babe7a8ce27edb03ddb48e7dd9b6d663"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/torch@2.16.0",
+      "name": "torch",
+      "version": "2.16.0",
+      "purl": "pkg:pypi/torch@2.16.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2682f1f53a707df9cbe12c9e0be89c91a005cb64a5a28148cc27413b3f45ad7a"
         }
       ]
     },
