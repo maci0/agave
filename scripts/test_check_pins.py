@@ -518,10 +518,11 @@ class CheckPinsActionPinTest(unittest.TestCase):
         wall-clock-timestamps that build, which a ci.yml-only parse missed."""
         golden = self.root / ".github/workflows/golden_tests.yml"
         text = golden.read_text(encoding="utf-8")
-        golden.write_text(
-            text.replace('  SOURCE_DATE_EPOCH: "1795392000"\n', ""),
-            encoding="utf-8",
+        without_epoch = "".join(
+            line for line in text.splitlines(keepends=True) if not line.startswith("  SOURCE_DATE_EPOCH:")
         )
+        self.assertNotEqual(text, without_epoch)
+        golden.write_text(without_epoch, encoding="utf-8")
         result = self.fixture.run()
         self.assertEqual(result.returncode, 1)
         self.assertIn("golden_tests.yml", result.stderr)

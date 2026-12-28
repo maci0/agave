@@ -84,7 +84,7 @@ env:
   PYTHONIOENCODING: utf-8
   # Same epoch the Dockerfile pins for its build stage, so a release binary
   # built here and one built in the image agree on any embedded timestamp.
-  SOURCE_DATE_EPOCH: "1795392000"
+  SOURCE_DATE_EPOCH: "1797552000"
 
 jobs:
   fmt-check:
