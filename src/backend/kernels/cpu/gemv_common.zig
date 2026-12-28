@@ -220,6 +220,8 @@ pub inline fn dotU8I8_32Vec(w_u8: V32u, x_i8: V32i8) V8i32 {
               [ones] "x" (ones),
         );
     } else {
+        // Baseline targets expand this fallback inside unrolled GEMV and GEMM loops.
+        @setEvalBranchQuota(10000);
         var out: V8i32 = @splat(0);
         inline for (0..8) |lane| {
             var s: i32 = 0;
