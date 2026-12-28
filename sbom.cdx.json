@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:9f67ffb9-773c-ce5f-1372-fc5065f05a43",
+  "serialNumber": "urn:uuid:c8fea185-50cf-58a8-de14-c7e8832f29d5",
   "version": 1,
   "metadata": {
     "timestamp": "2026-01-01T00:00:00Z",
@@ -39,10 +39,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:docker/library/buildpack-deps@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
+      "bom-ref": "pkg:docker/library/buildpack-deps@sha256:cd11f7acb225fde8cc209fcd43d870a61a0a77cddaa7928c7f8a849ebf1c6387",
       "name": "library/buildpack-deps",
-      "version": "sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
-      "purl": "pkg:docker/library/buildpack-deps@sha256:47829a8a72a39ce95fd43d0676572a3e6b7488caa2d6cadae9fe90b0ff77e755",
+      "version": "sha256:cd11f7acb225fde8cc209fcd43d870a61a0a77cddaa7928c7f8a849ebf1c6387",
+      "purl": "pkg:docker/library/buildpack-deps@sha256:cd11f7acb225fde8cc209fcd43d870a61a0a77cddaa7928c7f8a849ebf1c6387",
       "scope": "optional"
     },
     {
