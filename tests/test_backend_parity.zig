@@ -185,7 +185,33 @@ fn compareGemv(gpu: Backend, cpu: Backend, allocator: std.mem.Allocator) !void {
     const td_q8 = TensorData{ .data = wq.ptr, .dtype = .q8_0 };
     gpu.gemv(x.ptr, td_q8, got.ptr, gemv_n, gemv_k);
     gpu.sync();
-    cpu.gemv(x.ptr, td_q8, want.ptr, gemv_n, gemv_k);
+    // CPU Q8 GEMV may quantize activations. Check the original f32 input
+    // against independently decoded weights before comparing both kernels.
+    for (0..gemv_n * blocks_per_row) |b| {
+        const block = wq[b * q8_0_block_bytes ..][0..q8_0_block_bytes];
+        const scale: f32 = @floatCast(std.mem.bytesToValue(f16, block[0..2]));
+        for (block[2..], 0..) |q, i| {
+            wf[b * q8_0_block_len + i] = scale * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
+        }
+    }
+    cpu.gemv(x.ptr, td_f32, want.ptr, gemv_n, gemv_k);
+    try expectClose(got, want, "gemv q8_0 with f32 activations");
+
+    // Use a distinct buffer for device caches. Each block round-trips
+    // through the CPU activation quantizer without changing its values.
+    const xq = try allocator.alloc(f32, gemv_k);
+    defer allocator.free(xq);
+    for (0..blocks_per_row) |b| {
+        const start = b * q8_0_block_len;
+        const input = x[start..][0..q8_0_block_len];
+        var peak: f32 = 0;
+        for (input) |v| peak = @max(peak, @abs(v));
+        const step = peak / 127;
+        for (input, 0..) |v, i| xq[start + i] = if (peak == 0) 0 else @round(v / step) * step;
+    }
+    gpu.gemv(xq.ptr, td_q8, got.ptr, gemv_n, gemv_k);
+    gpu.sync();
+    cpu.gemv(xq.ptr, td_q8, want.ptr, gemv_n, gemv_k);
     try expectClose(got, want, "gemv q8_0");
 }
 
