@@ -342,11 +342,11 @@ pub fn printUsage() void {
         \\  XDG_CACHE_HOME       XDG cache base (absolute only; fallback: ~/Library/Caches on macOS, ~/.cache elsewhere)
         \\
         \\EXAMPLES:
-        \\  agave pull Qwen/Qwen3.5-27B-GGUF
-        \\  agave pull Qwen/Qwen3.5-27B-GGUF --quant Q4_K_M
+        \\  agave pull unsloth/Qwen3.5-0.8B-GGUF
+        \\  agave pull unsloth/Qwen3.5-0.8B-GGUF --quant Q4_K_M
         \\  agave pull RedHatAI/Qwen3.6-35B-A3B-NVFP4
         \\  agave pull RedHatAI/Qwen3.6-35B-A3B-NVFP4 --quant safetensors
-        \\  agave pull Qwen/Qwen3.5-27B-GGUF --list
+        \\  agave pull unsloth/Qwen3.5-0.8B-GGUF --list
         \\
         \\FORMATS:
         \\  GGUF           Single-file quantized models (auto-selected by quant preference)
@@ -456,7 +456,7 @@ pub fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.It
     }
 
     if (!have_repo) {
-        eprint("Error: repository name required (e.g. Qwen/Qwen3.5-27B-GGUF)\n", .{});
+        eprint("Error: repository name required (e.g. unsloth/Qwen3.5-0.8B-GGUF)\n", .{});
         eprint("Run 'agave pull --help' for more information.\n", .{});
         return PullError.InvalidArgument;
     }
@@ -464,7 +464,7 @@ pub fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.It
     // Validate org/repo format: exactly one slash, no path traversal.
     const slash_pos = std.mem.findScalar(u8, result.repo, '/') orelse {
         eprint("Error: repository must be in 'org/repo' format, got '{s}'\n", .{result.repo});
-        eprint("  Example: agave pull Qwen/Qwen3.5-27B-GGUF\n", .{});
+        eprint("  Example: agave pull unsloth/Qwen3.5-0.8B-GGUF\n", .{});
         return PullError.InvalidRepoFormat;
     };
     if (std.mem.findScalarPos(u8, result.repo, slash_pos + 1, '/') != null or
@@ -473,7 +473,7 @@ pub fn parseArgs(process_args: std.process.Args, args_iter: *std.process.Args.It
         !isValidRepoName(result.repo))
     {
         eprint("Error: repository must be in 'org/repo' format, got '{s}'\n", .{result.repo});
-        eprint("  Example: agave pull Qwen/Qwen3.5-27B-GGUF\n", .{});
+        eprint("  Example: agave pull unsloth/Qwen3.5-0.8B-GGUF\n", .{});
         return PullError.InvalidRepoFormat;
     }
 
@@ -869,7 +869,11 @@ fn httpGet(allocator: Allocator, url: []const u8, token: ?[]const u8) (PullError
     // Without it, a server that accepts the connection and then stops
     // responding blocks this call forever and `agave pull` never returns or
     // retries. Same bound and rationale as the download path below.
-    var req = client.request(.GET, uri, .{ .privileged_headers = priv_headers }) catch |err| {
+    // response.reader streams raw bytes. Do not advertise compression for JSON.
+    var req = client.request(.GET, uri, .{
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+        .privileged_headers = priv_headers,
+    }) catch |err| {
         eprint("Error: HTTP request failed: {}\n", .{err});
         return PullError.HttpRequestFailed;
     };
@@ -1325,16 +1329,15 @@ fn downloadFileOnce(
     }
     // Range stays in extra_headers (needed on CDN redirect).
     // Accept-Encoding: identity prevents server from gzipping JSON files.
-    var extra_storage: [2]std.http.Header = undefined;
+    var extra_storage: [1]std.http.Header = undefined;
     var ext_idx: usize = 0;
     if (range_value) |rv| {
         extra_storage[ext_idx] = .{ .name = "Range", .value = rv };
         ext_idx += 1;
     }
-    extra_storage[ext_idx] = .{ .name = "Accept-Encoding", .value = "identity" };
-    ext_idx += 1;
 
     var req = client.request(.GET, uri, .{
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
         .extra_headers = extra_storage[0..ext_idx],
         .privileged_headers = priv_storage[0..priv_idx],
         .keep_alive = false,

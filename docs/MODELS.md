@@ -3,7 +3,7 @@
 Download models directly from Hugging Face Hub:
 
 ```bash
-agave pull Qwen/Qwen3.5-9B-GGUF --quant Q4_K_M    # download specific quant
+agave pull unsloth/Qwen3.5-0.8B-GGUF --quant Q4_K_M  # download specific quant
 agave pull google/gemma-4-4b-it-gguf --list          # list available files
 ```
 

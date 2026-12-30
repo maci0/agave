@@ -79,7 +79,8 @@ A KV cache is a type of data storage system that stores key-value pairs, allowin
 zig build
 
 # Download a model from HuggingFace
-./zig-out/bin/agave pull Qwen/Qwen3.5-0.8B-GGUF
+./zig-out/bin/agave pull unsloth/Qwen3.5-0.8B-GGUF
+# Replace model.gguf below with the path printed by agave pull.
 
 # Interactive REPL
 ./zig-out/bin/agave model.gguf
@@ -198,13 +199,13 @@ Download GGUF models from HuggingFace Hub with automatic quantization selection:
 
 ```bash
 # Download best available quantization (prefers Q4_K_M)
-./zig-out/bin/agave pull Qwen/Qwen3.5-0.8B-GGUF
+./zig-out/bin/agave pull unsloth/Qwen3.5-0.8B-GGUF
 
 # Request specific quantization
-./zig-out/bin/agave pull Qwen/Qwen3.5-0.8B-GGUF --quant Q8_0
+./zig-out/bin/agave pull unsloth/Qwen3.5-0.8B-GGUF --quant Q8_0
 
 # List available GGUF files without downloading
-./zig-out/bin/agave pull Qwen/Qwen3.5-0.8B-GGUF --list
+./zig-out/bin/agave pull unsloth/Qwen3.5-0.8B-GGUF --list
 
 # Private repos
 HF_TOKEN=hf_xxxxx ./zig-out/bin/agave pull org/private-model

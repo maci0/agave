@@ -18,9 +18,9 @@ Agave inspects the path: directories load as SafeTensors; single files open as G
 Download directly from Hugging Face Hub with `pull` (picks files by quantization preference):
 
 ```bash
-agave pull Qwen/Qwen3.5-0.6B-GGUF
-agave pull Qwen/Qwen3.5-0.6B-GGUF --quant Q4_K_M
-agave pull Qwen/Qwen3.5-0.6B-GGUF --list    # list available files without downloading
+agave pull unsloth/Qwen3.5-0.8B-GGUF
+agave pull unsloth/Qwen3.5-0.8B-GGUF --quant Q4_K_M
+agave pull unsloth/Qwen3.5-0.8B-GGUF --list    # list available files without downloading
 ```
 
 Download implementation: [`src/pull.zig`](../../src/pull.zig).
