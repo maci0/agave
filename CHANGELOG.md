@@ -1,7 +1,7 @@
 # Changelog
 
 All notable user-facing changes to Agave are recorded here.
-Product version is **0.19.0** (`agave --version`, `/health`, `system_fingerprint`).
+Product version is **0.19.1** (`agave --version`, `/health`, `system_fingerprint`).
 While on **0.x**, SemVer allows breaking changes without a major bump; such changes
 must still appear under **Changed** or **Breaking** below. See
 [Versioning & Releases](docs/CONTRIBUTING.md#versioning--releases).
@@ -11,12 +11,17 @@ must still appear under **Changed** or **Breaking** below. See
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-30
+
 ### Changed
+- CPU inference uses new AVX2 paths for quantized matrix operations and KV cache unpacking. The HTTP server starts connection workers on demand and batches writes.
 - The web tools run on Bun 1.5.0, and the type check is `bun check` in place of `tsc`. The committed chat UI bundles are rebuilt with it.
 - Contributor tooling pins uv 0.14.0 (`scripts/check-pins.sh` and every setup-uv job) and ruff 0.17.7 (`ruff.toml` `required-version`).
 - The auxiliary Python under `scripts/` and `tests/` passes `zig build lint-python` again: the three ruff 0.17.7 findings are fixed and five files are reformatted.
 
 ### Fixed
+- `agave pull` requests uncompressed Hugging Face metadata and files. This fixes JSON parsing when the Hub serves gzip. Use `agave pull unsloth/Qwen3.5-0.8B-GGUF` for the public Qwen example (#22).
+- Baseline CPU builds compile the scalar KV unpack and GEMV fallback paths again.
 - `tests/harness.py --dry-run` lists the planned runs before `zig build` instead of exiting 1 on the missing binary.
 - The Docker image builds again. The https snapshot sources failed at `apt-get update` because `debian:bookworm-slim` ships no CA bundle. Both stages now copy `/etc/ssl/certs/ca-certificates.crt` from a digest-pinned `buildpack-deps:bookworm-curl` stage before apt runs, then install the snapshot's `ca-certificates`. `scripts/check-pins.sh` requires the digest pin and both copies; the image is listed in `sbom.cdx.json`.
 
@@ -2080,7 +2085,8 @@ Hardware-verified on dual NVIDIA GB10 over ConnectX RoCE RDMA:
 - 11 fuzz tests for parsers (JSON, GBNF, JSON schema) and samplers
 - Test compile fixes for device_id parameter + MockModel
 
-[unreleased]: https://github.com/maci0/agave/compare/v0.19.0...HEAD
+[unreleased]: https://github.com/maci0/agave/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/maci0/agave/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/maci0/agave/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/maci0/agave/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/maci0/agave/compare/v0.16.1...v0.17.0
